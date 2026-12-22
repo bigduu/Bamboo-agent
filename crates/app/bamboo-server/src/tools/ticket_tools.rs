@@ -91,6 +91,7 @@ struct SemanticMutation {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OverviewRequest {
+    world: Option<bamboo_orchestration::world::WorldRequest>,
     message_id: Option<String>,
 }
 
@@ -119,7 +120,7 @@ impl TicketTool {
             Error::AuthorityUnavailable("Ticket application is no longer available".into())
         })?;
         let (service, authority) = app.authority(principal.clone()).await?;
-        let binding = service.published()?.1.binding;
+        let binding = service.published_binding()?;
         if binding.scope_id != format!("supervisor/{}", reference.incarnation_id)
             || binding.supervisor_session_id != reference.session_id
         {
@@ -130,6 +131,16 @@ impl TicketTool {
         match self.name {
             "work_overview" => {
                 let request: OverviewRequest = decode(args)?;
+                if let Some(world) = request.world {
+                    if request.message_id.is_some() {
+                        return Err(Error::InvalidTransition(
+                            "choose a world view or a message_id".into(),
+                        ));
+                    }
+                    return Ok(serde_json::to_value(bamboo_orchestration::world::read(
+                        &service, &authority, &world,
+                    )?)?);
+                }
                 let pending = app
                     .pending_message(request.message_id, ctx.plan_read_only)
                     .await?;
@@ -262,7 +273,7 @@ impl Tool for TicketTool {
     }
     fn description(&self) -> &str {
         match self.name {
-            "work_overview" => "Read the current Ticket snapshot, pending ingress count and any unresolved canonical Human input from the latest admitted chat turn. Use message_id to inspect an exact earlier Human input when asked to resume it. Use the fixed candidate Ticket and request versions for semantic updates. Replay a saved proposal verbatim when retrying it. Pending Human inputs do not block independent Supervisor mutations. Partial coverage cannot establish that a matching Ticket is absent.",
+            "work_overview" => "Read the current Ticket snapshot, pending ingress count and any unresolved canonical Human input from the latest admitted chat turn. Use message_id to inspect an exact earlier Human input when asked to resume it. Use the fixed candidate Ticket and request versions for semantic updates. Replay a saved proposal verbatim when retrying it. Pending Human inputs do not block independent Supervisor mutations. Partial coverage cannot establish that a matching Ticket is absent. Alternatively use world to read global roots, an objective with descendants, or a focus Ticket and direct dependencies. Follow next_cursor and restart on resync_required. Preview text and check counts do not verify delivery or grant authority.",
             "work_search" => "Search authoritative Ticket summaries by lexical text/ID, kind, state, updated seq or archive status. Reuse the fixed commit/cursor across pages; report coverage/truncation.",
             "work_inspect" => "Inspect up to 32 scope IDs and selected sections within a byte budget. Use ticket_link.ticket_id in ids. The assignments section records the admitted Session and Run for each attempt. Only ticket.active_assignment identifies the current one. Before reviewing an exact handoff, pass its submission_id with one Ticket ID, depth 0, and empty sections. This reads the matching committed plan, artifact digests and exact terminal message reference. Add source_path for recorded Read digests and byte ranges for one Ticket file. A source digest identifies the full file even when a recorded page covers only part of it. Match each acceptance item to a performed check and evidence for this submission. For code changes, verify the cited commit, diff and check run where available. Report which checks were unavailable. A Task status is descriptive progress; judge the actual delivery against the Ticket contract.",
             "work_changes" => "Read stable published changes after since_seq. Retain the cursor high watermark; resync_required requires a fresh overview/snapshot.",
