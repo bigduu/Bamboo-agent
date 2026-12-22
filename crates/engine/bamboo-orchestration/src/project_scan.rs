@@ -74,6 +74,7 @@ pub fn eligible(snapshot: &Snapshot, project: &ProjectId, ticket: &Ticket) -> bo
 pub struct ScanReadiness {
     occupied_slots: usize,
     candidates: BTreeMap<ProjectId, BTreeMap<String, u64>>,
+    order: Vec<ProjectId>,
 }
 
 impl ScanReadiness {
@@ -82,6 +83,8 @@ impl ScanReadiness {
             occupied_slots: snapshot.occupied_dispatch_slots(),
             ..Self::default()
         };
+        let schedule = crate::scheduling::Schedule::new(snapshot);
+        let mut best = BTreeMap::new();
         for (id, project) in &snapshot.project.links {
             if !projects.contains(project) {
                 continue;
@@ -91,6 +94,11 @@ impl ScanReadiness {
                 .get(id)
                 .filter(|work| eligible(snapshot, project, work))
             {
+                let rank = schedule.rank(work);
+                let slot = best.entry(project).or_insert_with(|| schedule.rank(work));
+                if rank < *slot {
+                    *slot = rank;
+                }
                 observed
                     .candidates
                     .entry(project.clone())
@@ -98,7 +106,19 @@ impl ScanReadiness {
                     .insert(id.clone(), work.record_revision);
             }
         }
+        let mut ordered: Vec<_> = best.into_iter().map(|(id, rank)| (rank, id)).collect();
+        ordered.sort_unstable();
+        observed.order = ordered.into_iter().map(|(_, id)| id.clone()).collect();
         observed
+    }
+
+    /// A scheduling hint only. Scan rechecks authority, the current
+    /// board and physical resources after claiming a due Project.
+    pub fn preferred_project(&self, due: &BTreeSet<ProjectId>) -> Option<ProjectId> {
+        self.order
+            .iter()
+            .find(|project| due.contains(*project))
+            .cloned()
     }
 
     pub fn should_rescan(
