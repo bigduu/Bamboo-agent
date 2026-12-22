@@ -1,5 +1,6 @@
 use super::*;
-use bamboo_domain::{SessionMessageEnvelope, SupervisedRootOutcomeResult};
+use bamboo_domain::{ActorDirectoryPort, SessionMessageEnvelope, SupervisedRootOutcomeResult};
+use bamboo_engine::BashResumeHook;
 
 pub(super) const INPUT: &str = "Verify the held background command and report its result.";
 const SNAPSHOT_SOURCE: &str = "subscription-background-snapshot-source";
@@ -10,7 +11,7 @@ const EARLY_OUTPUT: &str = "building-artifact";
 const FAILED_OUTPUT: &str = "build-step-failed";
 const STOP_OUTPUT: &str = "waiting-for-artifact";
 const COMMAND: &str = "start-managed-background-exec";
-const COMMAND_WAIT: &str = "wait-for-managed-background-exec";
+const HOLD_TASK: &str = "hold-legacy-checkpoint";
 const WRITE_SCRIPT: &str = "write-managed-background-script";
 const SCRIPT_NAME: &str = "check artifact.sh";
 const SCRIPT_COMMAND: &str = "bash './check artifact.sh'";
@@ -113,10 +114,10 @@ pub(super) async fn stream(probe: &Probe, messages: &[Message]) -> Result<LLMStr
         assert_eq!(data["exit_code"], if snapshot_failure { 7 } else { 0 });
         let receipt = messages
             .iter()
-            .find(|message| message.tool_call_id.as_deref() == Some(COMMAND_WAIT))
+            .find(|message| message.tool_call_id.as_deref() == Some(COMMAND))
             .unwrap();
         let receipt: Value = serde_json::from_str(&receipt.content).unwrap();
-        assert_eq!(receipt["status"], "wait_requested");
+        assert_eq!(receipt["status"], "running");
         let result: Value = serde_json::from_str(data["result"].as_str().unwrap()).unwrap();
         if snapshot_failure {
             let output = result["output"].as_str().unwrap();
@@ -144,22 +145,33 @@ pub(super) async fn stream(probe: &Probe, messages: &[Message]) -> Result<LLMStr
             .as_ref()
             .filter(|receipt| receipt["status"] == "running")
             .and_then(|receipt| receipt["session_id"].as_str());
-        let Some(handle) = handle else {
+        if handle.is_none() {
             return Err(startup_failure(
                 probe,
                 "exec_command",
                 result,
                 started.as_ref(),
             ));
-        };
-        assert!(!messages
+        }
+        // Obtain a real suspended supervised Run and original input receipt.
+        // The fixture restores the historical command wait only after retirement.
+        if messages
             .iter()
-            .any(|message| message.tool_call_id.as_deref() == Some(COMMAND_WAIT)));
-        LLMChunk::ToolCalls(vec![tool(
-            COMMAND_WAIT.into(),
-            "SubAgent",
-            json!({"intent":"wait","target":handle}),
-        )])
+            .any(|message| message.tool_call_id.as_deref() == Some(HOLD_TASK))
+        {
+            LLMChunk::ToolCalls(vec![tool(
+                "hold-until-checkpoint".into(),
+                "SubAgent",
+                json!({"intent":"wait", "until":{"deadline_ms":120000,
+                    "conditions":[{"kind":"task_completed","target":"checkpoint"}]}}),
+            )])
+        } else {
+            LLMChunk::ToolCalls(vec![tool(
+                HOLD_TASK.into(),
+                "Task",
+                json!({"tasks":[{"id":"checkpoint","content":"Hold the fixture checkpoint","status":"pending"}]}),
+            )])
+        }
     } else {
         let home = probe.diagnostic_home.lock().unwrap();
         let home = home.as_ref().unwrap();
@@ -230,7 +242,7 @@ async fn park_background_command(
         if let Some(failure) = f.probe.background_start_failure.lock().unwrap().take() {
             panic!("native background command startup failed: {failure}");
         }
-        let source = load(&f.state, source_id).await;
+        let mut source = load(&f.state, source_id).await;
         assert!(source.pending_question.is_none());
         if let Some(fact) = source
             .runtime_metadata
@@ -239,14 +251,38 @@ async fn park_background_command(
             .and_then(|outcomes| outcomes.facts.last())
             .filter(|fact| fact.result == Some(SupervisedRootOutcomeResult::Suspended))
         {
-            let wait = source.messages.last().unwrap().metadata.as_ref().unwrap();
-            assert_eq!(wait["runtime_kind"], "background_exec_wait");
-            assert_eq!(wait["run_id"], fact.run_id);
-            return (
-                admitted,
-                fact.run_id.clone(),
-                wait["exec_session_id"].as_str().unwrap().to_owned(),
-            );
+            if !f
+                .state
+                .session_store
+                .inspect_actor(source_id)
+                .await
+                .unwrap()
+                .activation
+                .is_some_and(|activation| activation.status.is_live())
+            {
+                let run_id = fact.run_id.clone();
+                let command = source
+                    .messages
+                    .iter()
+                    .find(|message| message.tool_call_id.as_deref() == Some(COMMAND))
+                    .unwrap();
+                let result: Value = serde_json::from_str(&command.content).unwrap();
+                let handle = result["session_id"].as_str().unwrap().to_owned();
+                assert!(source
+                    .agent_runtime_state
+                    .as_ref()
+                    .unwrap()
+                    .waiting_for_conditions
+                    .is_some());
+                source.task_list = None;
+                let job = crate::legacy_exec_tests::seed_wait(&mut source, &run_id, &handle).await;
+                f.state.storage.save_session(&source).await.unwrap();
+                let saved = load(&f.state, source_id).await;
+                f.state
+                    .child_completion_coordinator
+                    .arrange_bound_exec_self_resume(job, &saved);
+                return (admitted, run_id, handle);
+            }
         }
         assert!(
             std::time::Instant::now() < deadline,
@@ -600,7 +636,7 @@ pub(in crate::app_state) async fn exercise_exact_background_stop() {
         .await
         .unwrap());
     assert_eq!(f.probe.parent_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(f.probe.source_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(f.probe.source_calls.load(Ordering::SeqCst), 3);
     f.state.shutdown().await;
 }
 
@@ -672,7 +708,7 @@ async fn worker_before_delivery() {
         .await
         .unwrap());
     let final_message = terminal.verified_final_message(&source).unwrap();
-    assert_eq!(f.probe.source_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(f.probe.source_calls.load(Ordering::SeqCst), 4);
     assert_eq!(f.probe.parent_calls.load(Ordering::SeqCst), 0);
 
     let marker = std::path::PathBuf::from(std::env::var_os(MARKER_ENV).unwrap());
