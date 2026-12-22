@@ -325,6 +325,15 @@ pub(crate) fn envelope<T>(
 }
 
 impl TicketService {
+    /// Current decision input for the verified owner or Supervisor only.
+    /// The projection must not expose this private board to a scoped Worker.
+    pub fn supervisor_snapshot(&self, authority: &Authority) -> Result<(String, Snapshot)> {
+        authority.supervisor()?;
+        let (commit, snapshot) = self.published()?;
+        validate_authority(authority, &snapshot)?;
+        Ok((commit, snapshot))
+    }
+
     pub fn work_overview(&self, authority: &Authority) -> Result<ReadEnvelope<Overview>> {
         let (commit, snapshot) = self.published()?;
         let refs = visible(authority, &snapshot)?;

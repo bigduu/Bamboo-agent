@@ -68,7 +68,7 @@ impl TicketApplication {
         let mut status = json!({
             "available":false,"readable":false,"can_initialize":false,"initialization":null,
             "mutation_enabled":flags.ticket_mutation,"dispatch_enabled":flags.ticket_dispatch,
-            "capabilities":{"ticket_scope_v1":true,"multi_pending_v1":true,"precise_request_response_v1":true,"message_references_v1":true,"semantic_messages_v1":true,"scope_initialize_v1":true}
+            "capabilities":{"ticket_scope_v1":true,"objective_world_v1":true,"multi_pending_v1":true,"precise_request_response_v1":true,"message_references_v1":true,"semantic_messages_v1":true,"scope_initialize_v1":true}
         });
         let unavailable = |mut status: Value, kind: &str, code: &str, reason: String| {
             status["availability"] = json!({"kind":kind,"reason_code":code});
