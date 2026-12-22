@@ -8,7 +8,7 @@ fn policy(categories: &[Category]) -> Presets {
             .map(|c| (c, Action::Mask))
             .collect(),
         accounts: vec!["demo_user".into()],
-        private_folders: vec!["示例项目".into(), "Demo Space".into()],
+        folder_names: vec!["示例项目".into(), "Demo Space".into()],
         ..Default::default()
     }
 }

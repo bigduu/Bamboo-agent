@@ -148,7 +148,7 @@ async fn masking_presets_match_preview_and_block_across_protocols_and_retry() {
     let mut config = Config::default();
     config.http_proxy = "http://127.0.0.1:9".into();
     config.keyword_masking = serde_json::from_value(json!({"presets_v2":{
-        "actions":{"path":"mask","china_resident_id":"mask","credential":"block"},
+        "actions":{"path":"mask","china_resident_id":"mask","credential_mode":"block"},
         "strict":true
     }}))
     .unwrap();

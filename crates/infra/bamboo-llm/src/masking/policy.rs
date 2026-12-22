@@ -299,7 +299,7 @@ mod tests {
     use serde_json::json;
 
     fn policy() -> KeywordMaskingConfig {
-        serde_json::from_value(json!({"presets_v2":{"actions":{"email":"mask","credential":"block","path":"mask","person":"warn"},"strict":true}})).unwrap()
+        serde_json::from_value(json!({"presets_v2":{"actions":{"email":"mask","credential_mode":"block","path":"mask","person":"warn"},"strict":true}})).unwrap()
     }
 
     async fn masked(provider: &ProviderMasking, session: &Session, model: &str) -> String {

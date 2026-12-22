@@ -6,6 +6,8 @@ use std::ops::Range;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Category {
+    // This is a policy choice. The config store reserves credential keys for secrets.
+    #[serde(rename = "credential_mode")]
     Credential,
     ChinaResidentId,
     Email,
@@ -46,7 +48,7 @@ pub struct Presets {
     #[serde(default)]
     pub accounts: Vec<String>,
     #[serde(default)]
-    pub private_folders: Vec<String>,
+    pub folder_names: Vec<String>,
     #[serde(default)]
     pub strict: bool,
 }
@@ -83,7 +85,7 @@ pub struct Findings {
 
 impl Presets {
     pub fn validate(&self) -> Result<(), DetectionError> {
-        for terms in [&self.accounts, &self.private_folders] {
+        for terms in [&self.accounts, &self.folder_names] {
             if terms.len() > 32
                 || terms.iter().any(|s| {
                     s.trim() != s
@@ -232,7 +234,7 @@ impl Presets {
                     };
                     emit(m.start()..end)?;
                 }
-                for folder in &self.private_folders {
+                for folder in &self.folder_names {
                     for (at, _) in text.match_indices(folder) {
                         let end = at + folder.len();
                         if text[..at].ends_with(['/', '\\'])

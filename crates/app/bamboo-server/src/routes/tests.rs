@@ -161,8 +161,11 @@ async fn keyword_masking_model_policy_and_legacy_routes_require_owner() {
     let legacy = "/api/v1/bamboo/keyword-masking";
     let config = "/api/v1/bamboo/config";
     let marker = "private-folder-demo";
-    let policy =
-        json!({"entries": [],"presets_v2":{"actions":{"path":"mask"},"private_folders":[marker]}});
+    let policy = json!({"entries": [],"presets_v2":{
+        "actions":{"path":"mask","credential_mode":"block","person":"warn","phone":"mask",
+            "address":"mask","email":"mask","username":"mask","china_resident_id":"mask"},
+        "accounts":["fixture-user"],"folder_names":[marker],"strict":true
+    }});
     let local = |method, uri: &str| {
         test::TestRequest::default()
             .method(method)
@@ -183,12 +186,18 @@ async fn keyword_masking_model_policy_and_legacy_routes_require_owner() {
     assert_eq!(saved.status(), StatusCode::OK);
     let published: serde_json::Value = test::read_body_json(saved).await;
     assert_eq!(
-        published["data"]["keyword_masking"]["presets_v2"]["private_folders"][0],
+        published["data"]["keyword_masking"]["presets_v2"]["folder_names"][0],
         marker
     );
     let general: serde_json::Value =
         test::call_and_read_body_json(&app, local(Method::GET, config).to_request()).await;
     assert!(!general.to_string().contains(marker));
+    let committed = &published["data"]["keyword_masking"]["presets_v2"];
+    assert_eq!(committed, &policy["presets_v2"]);
+    let restored: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(dir.path().join("model-policy.json")).unwrap())
+            .unwrap();
+    assert_eq!(&restored["keyword_masking"]["presets_v2"], committed);
     let rev = &published["revision"];
     for (method, uri, payload) in [
         (Method::GET, path, json!(null)),
@@ -282,7 +291,7 @@ async fn keyword_masking_model_policy_and_legacy_routes_require_owner() {
             .presets_v2
             .as_ref()
             .unwrap()
-            .private_folders[0],
+            .folder_names[0],
         marker
     );
 }
