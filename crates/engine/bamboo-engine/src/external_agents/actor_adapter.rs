@@ -734,7 +734,7 @@ impl ActivePlacementLease {
                 })
                 .await
                 .map_err(|error| match error {
-                    ActorDirectoryError::RootChildAdmissionLimit => {
+                    ActorDirectoryError::RootChildAdmissionLimit | ActorDirectoryError::RootChildActivationBudget => {
                         AgentError::LLM(error.to_string())
                     }
                     _ => {
@@ -4837,8 +4837,13 @@ impl PlainActorActivation {
                     now,
                 })
                 .await;
-            if let (Err(ActorDirectoryError::RootChildAdmissionLimit), Some(recovered)) =
-                (&claimed, &recovered)
+            if let (
+                Err(
+                    refusal @ (ActorDirectoryError::RootChildAdmissionLimit
+                    | ActorDirectoryError::RootChildActivationBudget),
+                ),
+                Some(recovered),
+            ) = (&claimed, &recovered)
             {
                 // The rejected activation did not start. Keep the original
                 // input in place and let the next recovery reclaim it now.
@@ -4847,10 +4852,7 @@ impl PlainActorActivation {
                     .await
                     .map_err(|error| {
                         tracing::warn!(%error, "root child limit recovery release unconfirmed");
-                        AgentError::LLM(format!(
-                            "{}; Inbox lease release unconfirmed",
-                            ActorDirectoryError::RootChildAdmissionLimit
-                        ))
+                        AgentError::LLM(format!("{refusal}; Inbox lease release unconfirmed"))
                     })?;
             }
             let claimed = claimed.map_err(|error| AgentError::LLM(error.to_string()))?;
