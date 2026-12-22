@@ -2214,6 +2214,55 @@ impl ScheduleStore {
         .await
     }
 
+    pub(super) async fn running_shared_chats(&self) -> Vec<(String, SharedChat)> {
+        let index = self.index.read().await;
+        index
+            .shared_chats
+            .iter()
+            .filter(|(_, chat)| {
+                index
+                    .run_records
+                    .get(&chat.run_id)
+                    .is_some_and(|r| r.status == ScheduleRunStatus::Running)
+            })
+            .map(|(id, chat)| (id.clone(), chat.clone()))
+            .collect()
+    }
+
+    /// Fail only this interrupted occurrence. The native completion publisher
+    /// can race recovery and must win if it already settled the record.
+    pub(super) async fn abandon_interrupted_chat(
+        &self,
+        id: &str,
+        chat: &SharedChat,
+    ) -> io::Result<()> {
+        self.update_index_after_persistence(|index| {
+            if index
+                .shared_chats
+                .get(id)
+                .is_some_and(|current| current.run_id == chat.run_id)
+                && index.run_records.get(&chat.run_id).is_some_and(|r| {
+                    r.status == ScheduleRunStatus::Running
+                        && r.schedule_id == id
+                        && r.session_id.as_ref() == Some(&chat.session_id)
+                })
+            {
+                index.finish_chat(
+                    id,
+                    &chat.run_id,
+                    ScheduleRunStatus::Failed,
+                    Some("schedule_host_interrupted".into()),
+                    false,
+                )?;
+                // An incomplete transcript can contain unmatched tool calls.
+                // Preserve it in history and start clean on the next trigger.
+                index.shared_chats.remove(id);
+            }
+            Ok(())
+        })
+        .await
+    }
+
     /// The single dispatch worker serializes preparation through binding.
     /// The previous occurrence may still be executing in the background or
     /// suspended without a live runner, so check its durable status as well.

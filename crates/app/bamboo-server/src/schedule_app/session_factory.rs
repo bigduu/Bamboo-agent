@@ -40,7 +40,34 @@ pub fn create_schedule_session(
         chrono::Utc::now().to_rfc3339()
     );
 
-    let mut session = Session::new(session_id.clone(), model.to_string());
+    let mut session = Session::new(session_id, model.to_string());
+    session.title = title;
+    session.title_generated = true;
+    prepare_schedule_turn(
+        session,
+        job,
+        system_prompt,
+        base_system_prompt,
+        workspace,
+        reasoning_effort,
+        workspace_resolver,
+    )
+}
+
+/// Apply the current run's settings and append one task after choosing the
+/// actual Root. Workspace publication must always use that Root's id.
+pub(super) fn prepare_schedule_turn(
+    mut session: Session,
+    job: &ScheduleRunJob,
+    system_prompt: &str,
+    base_system_prompt: &str,
+    workspace: Option<ResolvedExecutionWorkspace<'_>>,
+    reasoning_effort: Option<ReasoningEffort>,
+    workspace_resolver: &bamboo_agent_core::workspace_state::WorkspaceResolver,
+) -> Session {
+    session
+        .metadata
+        .remove(bamboo_domain::session::SCHEDULE_NATIVE_POLICY_METADATA_KEY);
     if job.run_config.workflow_target.is_some() {
         // Readonly Workflow admission needs no Auto/bypass permission request.
         session
@@ -58,8 +85,6 @@ pub fn create_schedule_session(
         bamboo_engine::session_app::chat::SESSION_START_SOURCE_METADATA_KEY.to_string(),
         "startup".to_string(),
     );
-    session.title = title;
-    session.title_generated = true;
     session.metadata.insert(
         "created_by_schedule_id".to_string(),
         job.schedule_id.clone(),
@@ -106,50 +131,28 @@ pub fn create_schedule_session(
 pub(super) fn can_continue(
     binding: &super::store::SharedChat,
     prior: &Session,
-    fresh: &Session,
+    job: &ScheduleRunJob,
+    workspace: Option<&str>,
+    model: &str,
+    model_ref: Option<&bamboo_domain::ProviderModelRef>,
+    effort: Option<ReasoningEffort>,
 ) -> bool {
     prior.id == binding.session_id
         && prior.created_at == binding.created_at
         && prior.kind == bamboo_domain::SessionKind::Root
         && prior.authority_identity.is_ordinary()
         && prior.parent_session_id.is_none()
-        && prior.metadata.get("created_by_schedule_id")
-            == fresh.metadata.get("created_by_schedule_id")
+        && prior.metadata.get("created_by_schedule_id") == Some(&job.schedule_id)
         && prior.metadata.get("schedule_run_id") == Some(&binding.run_id)
-        && prior.project_id_meta() == fresh.project_id_meta()
-        && prior.workspace_path_meta() == fresh.workspace_path_meta()
-        && prior.workspace == fresh.workspace
-        && prior.model == fresh.model
-        && prior.model_ref == fresh.model_ref
-        && prior.reasoning_effort == fresh.reasoning_effort
-}
-
-/// Preserve the durable transcript, compression state, UI metadata and actor
-/// identity. Refresh only the schedule's own startup fields for the new turn.
-pub(super) fn continue_chat(prior: &Session, fresh: &Session, system_prompt: &str) -> Session {
-    use bamboo_domain::session::{
-        SCHEDULE_NATIVE_CHECKPOINT_METADATA_KEY, SCHEDULE_NATIVE_POLICY_METADATA_KEY,
-    };
-    let mut session = prior.clone();
-    session
-        .metadata
-        .remove(SCHEDULE_NATIVE_CHECKPOINT_METADATA_KEY);
-    session.metadata.remove(SCHEDULE_NATIVE_POLICY_METADATA_KEY);
-    for key in ["schedule_run_id", "base_system_prompt"] {
-        session
-            .metadata
-            .insert(key.into(), fresh.metadata[key].clone());
-    }
-    apply_unattended_permission_posture(&mut session);
-    prepare_session_for_execution(&mut session, Some(system_prompt), None);
-    session.add_message(
-        fresh
-            .messages
-            .last()
-            .expect("shared chat has a task")
-            .clone(),
-    );
-    session
+        && prior.project_id_meta() == job.run_config.project_id.as_ref().map(ToString::to_string)
+        && prior.workspace_path_meta().as_deref() == workspace
+        && prior
+            .workspace
+            .as_deref()
+            .is_none_or(|path| Some(path) == workspace)
+        && prior.model == model
+        && prior.model_ref.as_ref() == model_ref
+        && prior.reasoning_effort == effort
 }
 
 #[cfg(test)]
@@ -192,15 +195,27 @@ mod tests {
             run_id: job.run_id.clone(),
         };
         job.run_id = "next".into();
-        let mut fresh = make(&job);
-        assert!(can_continue(&binding, &prior, &fresh));
-        fresh.set_workspace_path_meta("/other");
-        assert!(!can_continue(&binding, &prior, &fresh));
+        let eligible = |prior: &Session, job: &ScheduleRunJob| {
+            can_continue(&binding, prior, job, None, "model", None, None)
+        };
+        assert!(eligible(&prior, &job));
+        let mut changed = prior.clone();
+        changed.set_workspace_path_meta("/other");
+        assert!(!eligible(&changed, &job));
         let mut recreated = prior.clone();
         recreated.created_at += chrono::Duration::seconds(1);
-        assert!(!can_continue(&binding, &recreated, &make(&job)));
+        assert!(!eligible(&recreated, &job));
+        assert!(!can_continue(
+            &binding,
+            &prior,
+            &job,
+            None,
+            "other-model",
+            None,
+            None
+        ));
         job.schedule_id = "unrelated".into();
-        assert!(!can_continue(&binding, &prior, &make(&job)));
+        assert!(!eligible(&prior, &job));
     }
 
     fn permission_evaluation(session: &Session, config: &PermissionConfig) -> PermissionEvaluation {

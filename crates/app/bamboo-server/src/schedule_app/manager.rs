@@ -402,6 +402,31 @@ fn guard_progress_for_received_job(
     })
 }
 
+/// Before this worker starts, a previously bound run has no local owner.
+/// Let native reconciliation handle durable results and suspended turns.
+/// An interrupted run without either must not block every future trigger.
+async fn recover_shared_chats(store: &ScheduleStore, persistence: &LockedSessionStore) {
+    for (id, chat) in store.running_shared_chats().await {
+        let result: io::Result<()> = async {
+            if let Some(session) = persistence.storage().load_session(&chat.session_id).await? {
+                if session.created_at == chat.created_at
+                    && session.metadata.get("created_by_schedule_id") == Some(&id)
+                    && session.metadata.get("schedule_run_id") == Some(&chat.run_id)
+                    && (session.has_runtime_wait()
+                        || native_execution::has_checkpoint(&session, &chat.run_id)?)
+                {
+                    return Ok(());
+                }
+            }
+            store.abandon_interrupted_chat(&id, &chat).await
+        }
+        .await;
+        if let Err(error) = result {
+            tracing::warn!(%error, schedule_id = %id, "could not reconcile shared schedule chat");
+        }
+    }
+}
+
 impl ScheduleManager {
     pub fn new(ctx: ScheduleContext) -> Self {
         Self::new_with_shutdown(ctx, CancellationToken::new(), None)
@@ -441,6 +466,7 @@ impl ScheduleManager {
             #[cfg(test)]
             let guard_progress = guard_progress.clone();
             async move {
+                recover_shared_chats(&ctx.schedule_store, &ctx.persistence).await;
                 while let Some(QueuedScheduleRun {
                     job,
                     mut workflow_work,
@@ -1173,31 +1199,27 @@ async fn run_schedule_job_with_owners(
         .map(|v| v.to_string());
     let requested_reasoning_effort = job.run_config.reasoning_effort;
 
-    let mut session = super::session_factory::create_schedule_session(
-        &job,
-        &resolved_model,
-        &resolved.system_prompt,
-        &resolved.base_system_prompt,
-        final_workspace.as_deref().map(|path| {
-            bamboo_engine::session_app::execution_prep::ResolvedExecutionWorkspace {
-                path,
-                source: workspace_source,
-                binding_status,
-            }
-        }),
-        resolved.reasoning_effort,
-        &ctx.workspace_resolver,
-    );
-    if resolved.model_provider.is_some() && !resolved.model_is_injected {
+    let model_ref = if resolved.model_provider.is_some() && !resolved.model_is_injected {
         let provider = resolved
             .model_roster
             .provider_name
             .as_deref()
             .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| "Configured schedule provider is unavailable".to_string())?;
-        let target = bamboo_domain::ProviderModelRef::new(provider, &resolved_model);
-        bamboo_engine::session_app::provider_model::persist_model_ref(&mut session, &target);
-    }
+        Some(bamboo_domain::ProviderModelRef::new(
+            provider,
+            &resolved_model,
+        ))
+    } else {
+        None
+    };
+    let workspace = final_workspace.as_deref().map(|path| {
+        bamboo_engine::session_app::execution_prep::ResolvedExecutionWorkspace {
+            path,
+            source: workspace_source,
+            binding_status,
+        }
+    });
     use super::store::ChatTarget;
     let target = ctx
         .schedule_store
@@ -1213,25 +1235,55 @@ async fn run_schedule_job_with_owners(
             .load_session(&binding.session_id)
             .await
             .map_err(|error| format!("load scheduled conversation: {error}"))?
-            .filter(|prior| super::session_factory::can_continue(&binding, prior, &session)),
+            .filter(|prior| {
+                super::session_factory::can_continue(
+                    &binding,
+                    prior,
+                    &job,
+                    resolved.workspace_path.as_deref(),
+                    &resolved_model,
+                    model_ref.as_ref(),
+                    resolved.reasoning_effort,
+                )
+            }),
         _ => None,
     };
     // On continuation, reserve before appending anything. A UI execution,
     // pending approval or suspended background command owns its own turn.
-    let reserved = if let Some(prior) = previous.as_ref() {
+    let (mut session, reserved) = if let Some(prior) = previous.as_ref() {
         if prior.has_runtime_wait() || prior.last_run_status().as_deref() == Some("running") {
             return Ok(skipped);
         }
         let Some(reservation) = reserve_chat_execution(&ctx, &prior.id).await else {
             return Ok(skipped);
         };
-        session = super::session_factory::continue_chat(prior, &session, &resolved.system_prompt);
-        Some(reservation)
+        let session = super::session_factory::prepare_schedule_turn(
+            prior.clone(),
+            &job,
+            &resolved.system_prompt,
+            &resolved.base_system_prompt,
+            workspace,
+            resolved.reasoning_effort,
+            &ctx.workspace_resolver,
+        );
+        (session, Some(reservation))
     } else {
+        let mut session = super::session_factory::create_schedule_session(
+            &job,
+            &resolved_model,
+            &resolved.system_prompt,
+            &resolved.base_system_prompt,
+            workspace,
+            resolved.reasoning_effort,
+            &ctx.workspace_resolver,
+        );
         if shared {
             session.title.clone_from(&job.schedule_name);
         }
-        None
+        if let Some(target) = model_ref.as_ref() {
+            bamboo_engine::session_app::provider_model::persist_model_ref(&mut session, target);
+        }
+        (session, None)
     };
     let session_id = session.id.clone();
     if let Some(config) = ctx.permission_config.as_ref() {

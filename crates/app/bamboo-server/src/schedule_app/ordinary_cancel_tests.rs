@@ -521,6 +521,93 @@ async fn settled(state: &crate::AppState, run_id: &str) -> bamboo_domain::Schedu
 }
 
 #[tokio::test]
+async fn restart_releases_an_interrupted_shared_turn_but_preserves_native_waits() {
+    use super::super::store::ChatTarget;
+    let home = tempfile::tempdir().unwrap();
+    let (state, _) = managed_schedule(&home).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ScheduleStore::new(dir.path().to_path_buf()).await.unwrap();
+    let config = ScheduleRunConfig {
+        task_message: Some("check".into()),
+        auto_execute: true,
+        ..Default::default()
+    };
+    let mut jobs = Vec::new();
+    for suspended in [false, true] {
+        let entry = store
+            .create_schedule(
+                "same title".into(),
+                ScheduleTrigger::legacy_interval(3600, None),
+                true,
+                config.clone(),
+            )
+            .await
+            .unwrap();
+        let job: ScheduleRunJob = store
+            .create_run_now_if_config(&entry.id, &config)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+        store
+            .mark_run_started(&entry.id, &job.run_id)
+            .await
+            .unwrap();
+        let mut session = super::super::session_factory::create_schedule_session(
+            &job,
+            "model",
+            "system",
+            "base",
+            None,
+            None,
+            &state.workspace_resolver,
+        );
+        if suspended {
+            session
+                .metadata
+                .insert("runtime.suspend_reason".into(), "background".into());
+        }
+        state.storage.save_session(&session).await.unwrap();
+        store
+            .bind_chat_run_session(&job, &session, true, true, None)
+            .await
+            .unwrap();
+        jobs.push(job);
+    }
+    let reopened = ScheduleStore::new(dir.path().to_path_buf()).await.unwrap();
+    recover_shared_chats(&reopened, &state.persistence).await;
+    let interrupted = reopened.get_run_record(&jobs[0].run_id).await.unwrap();
+    assert_eq!(interrupted.status, ScheduleRunStatus::Failed);
+    assert!(matches!(
+        reopened.chat_target(&jobs[0].schedule_id, &config).await,
+        ChatTarget::Shared(None)
+    ));
+    assert!(matches!(
+        reopened.chat_target(&jobs[1].schedule_id, &config).await,
+        ChatTarget::Busy
+    ));
+    let isolated = ScheduleRunConfig {
+        isolated_context: true,
+        ..config
+    };
+    reopened
+        .patch_schedule(
+            &jobs[1].schedule_id,
+            None,
+            None,
+            None,
+            Some(isolated.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        reopened.chat_target(&jobs[1].schedule_id, &isolated).await,
+        ChatTarget::Fresh
+    ));
+    state.shutdown().await;
+}
+
+#[tokio::test]
 async fn recurring_chat_preserves_turns_and_skips_overlap_even_with_allow() {
     let directory = tempfile::tempdir().unwrap();
     let (state, schedule, mut calls) = held_schedule(&directory, false).await;
@@ -565,6 +652,7 @@ async fn recurring_chat_preserves_turns_and_skips_overlap_even_with_allow() {
     let id = records[0].session_id.as_ref().unwrap();
     let durable = state.storage.load_session(id).await.unwrap().unwrap();
     assert_eq!(durable.metadata["schedule_run_id"], records[1].run_id);
+    assert_eq!(durable.last_run_status().as_deref(), Some("completed"));
     let task_ids: Vec<_> = durable
         .messages
         .iter()
