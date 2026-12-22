@@ -272,6 +272,15 @@ pub async fn parent_work_before_wait(
     // Worker without repeating its outcome or presenting it as newly done.
     let mut matches = Vec::new();
     let mut failed = Vec::new();
+    // Preserve results on an uncertain board, but never recommend a
+    // potentially retired member for another assignment.
+    let unavailable = tokio::time::timeout(
+        std::time::Duration::from_millis(500),
+        port.unavailable_team_members(parent),
+    )
+    .await
+    .ok()
+    .flatten();
     let observations = if plan_event {
         sibling_outcomes(parent, active, true)
     } else {
@@ -323,6 +332,12 @@ pub async fn parent_work_before_wait(
             Route::CheckTools
         } else if workspace(parent) != workspace(&child) {
             Route::WorkspaceChanged
+        } else if unavailable.as_ref().is_none_or(|members| {
+            members
+                .iter()
+                .any(|(id, birth)| id == &child.id && *birth == child.created_at)
+        }) {
+            Route::Blocked
         } else if child.has_runtime_wait()
             || port.is_child_running(&id).await
             || port.is_child_stop_unconfirmed(&child).await
