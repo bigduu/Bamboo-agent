@@ -6,7 +6,7 @@ use super::{
 };
 use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use bamboo_domain::{session::history::is_hidden_from_ui, SessionKind};
-use bamboo_tools::tools::exec_command::ExecCommandScope;
+use bamboo_tools::tools::exec_command::{ArgumentPreviewBudget, ExecCommandScope};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
@@ -38,10 +38,13 @@ pub(super) fn for_request(
         results,
         ..Default::default()
     };
-    if scope.has_argument_archive(&session.id) && history.needs_argument_preview(session, messages)
-    {
+    if scope.has_argument_archive(&session.id) {
+        let Some(under_pressure) = history.context_pressure(session, messages) else {
+            return history;
+        };
+        let mut budget = ArgumentPreviewBudget::new(under_pressure);
         history.project_arguments(&session.messages, messages, |id, output, call, text| {
-            scope.argument_preview(&session.id, id, output, call, text)
+            scope.argument_preview_with_budget(&session.id, id, output, call, text, &mut budget)
         });
     }
     history
@@ -169,16 +172,16 @@ impl TranscriptProjection {
     // An old command may be the only record of a state change. First account
     // for normal output previews, with arguments still intact. A previous
     // fit's token total can already include shortened arguments.
-    fn needs_argument_preview(&self, session: &Session, messages: &[Message]) -> bool {
+    fn context_pressure(&self, session: &Session, messages: &[Message]) -> Option<bool> {
         // A request plus one assistant/result pair per batch is the
         // smallest history in which any argument can be eligible.
         if messages.len() <= 2 * (RECENT_BATCHES + STEP) {
-            return false;
+            return None;
         }
-        session.effective_token_budget().is_some_and(|budget| {
-            let trigger = budget.compression_trigger_context_tokens();
-            trigger > 0 && self.message_tokens(messages) >= trigger
-        })
+        let trigger = session
+            .effective_token_budget()?
+            .compression_trigger_context_tokens();
+        (trigger > 0).then(|| self.message_tokens(messages) >= trigger)
     }
 
     fn project_arguments(

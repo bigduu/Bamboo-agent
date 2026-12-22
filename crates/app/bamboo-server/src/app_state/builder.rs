@@ -92,6 +92,61 @@ fn default_app_state_memory_store(
     }
 }
 
+async fn reconcile_startup_metrics(
+    store: &SessionStoreV2,
+    metrics: &MetricsService,
+) -> Result<(), AppError> {
+    let mut startup = bamboo_metrics::metrics_service::StartupSessions::default();
+    for entry in store.list_index_entries().await {
+        if let Some(session) = store
+            .load_session(&entry.id)
+            .await
+            .map_err(AppError::StorageError)?
+        {
+            startup.observe(session);
+        }
+    }
+    startup.reconcile(metrics, &[]).await.map_err(|error| {
+        AppError::InternalError(anyhow::anyhow!(
+            "Failed to reconcile stale metrics state on startup: {error}"
+        ))
+    })
+}
+
+async fn resume_children(child_adapter: &crate::tools::ChildSessionAdapter) {
+    if let Err(error) = child_adapter.reconcile_child_steering().await {
+        tracing::warn!(%error, "failed to reconcile Child steering on startup");
+    }
+
+    // Recover an accepted auto-run after a crash between its durable save,
+    // queue admission, and worker reservation. Draft children have no
+    // launch intent, and the scheduler fences any stale generation again.
+    if let Err(error) = child_adapter.reconcile_pending_child_launches().await {
+        tracing::warn!(%error, "failed to reconcile pending child launches on startup");
+    }
+}
+
+struct HostInputs {
+    bamboo_home_dir: PathBuf,
+    config: Config,
+    provider: Arc<dyn LLMProvider>,
+    boot_provider_handle_available: bool,
+    boot_provider_registry: Option<Arc<bamboo_llm::ProviderRegistry>>,
+    config_facade: Option<Arc<bamboo_config::ConfigFacade>>,
+    tool_event_publisher: Arc<dyn ToolEventPublisher>,
+    memory_store: bamboo_memory::memory_store::MemoryStore,
+    startup: HostStartup,
+}
+
+/// Only successful storage initialization permits service assembly.
+struct StorageReady {
+    inputs: Box<HostInputs>,
+    session_store: Arc<SessionStoreV2>,
+    storage: Arc<dyn Storage>,
+    boot_application_inputs: super::config_application::ApplicationInputs,
+    config_application: Arc<std::sync::RwLock<super::config_application::ConfigApplicationState>>,
+}
+
 impl AppState {
     /// Create unified app state with direct provider access
     ///
@@ -466,9 +521,8 @@ impl AppState {
         memory_store: bamboo_memory::memory_store::MemoryStore,
         startup: HostStartup,
     ) -> impl std::future::Future<Output = Result<Self, AppError>> {
-        // Keep the full Host bootstrap future out of every enclosing constructor.
-        // Poll it on the caller's task so cancellation and startup ordering stay intact.
-        Box::pin(Self::build_host(
+        // Only the current phase is polled. Dropping the caller still cancels startup.
+        let inputs = HostInputs {
             bamboo_home_dir,
             config,
             provider,
@@ -478,33 +532,61 @@ impl AppState {
             tool_event_publisher,
             memory_store,
             startup,
-        ))
+        };
+        Box::pin(Self::build_host(Box::new(inputs)))
     }
 
-    async fn build_host(
-        bamboo_home_dir: PathBuf,
-        config: Config,
-        provider: Arc<dyn LLMProvider>,
-        boot_provider_handle_available: bool,
-        boot_provider_registry: Option<Arc<bamboo_llm::ProviderRegistry>>,
-        config_facade: Option<Arc<bamboo_config::ConfigFacade>>,
-        tool_event_publisher: Arc<dyn ToolEventPublisher>,
-        memory_store: bamboo_memory::memory_store::MemoryStore,
-        startup: HostStartup,
-    ) -> Result<Self, AppError> {
-        let boot_application_inputs =
-            super::config_application::ApplicationInputs::boot(&config, config_facade.as_deref());
+    async fn build_host(inputs: Box<HostInputs>) -> Result<Self, AppError> {
+        let boot_application_inputs = super::config_application::ApplicationInputs::boot(
+            &inputs.config,
+            inputs.config_facade.as_deref(),
+        );
         let config_application = Arc::new(std::sync::RwLock::new(
             super::config_application::ConfigApplicationState::new(&boot_application_inputs),
         ));
-        // Wire the configured-default-workspace resolver into agent-core. This keeps
-        let data_dir = bamboo_home_dir.clone();
         let root_child_budget = bamboo_storage::RootChildBudget {
-            max_descendants: config.subagents().max_descendants_per_root,
-            max_active: config.subagents().max_admitted_per_root,
+            max_descendants: inputs.config.subagents().max_descendants_per_root,
+            max_active: inputs.config.subagents().max_admitted_per_root,
         };
         let (session_store, storage) =
-            init_storage_with_root_child_budget(&data_dir, root_child_budget).await?;
+            init_storage_with_root_child_budget(&inputs.bamboo_home_dir, root_child_budget).await?;
+        Self::start_assembly(StorageReady {
+            inputs,
+            session_store,
+            storage,
+            boot_application_inputs,
+            config_application,
+        })
+        .await
+    }
+
+    // Construct this future outside the storage phase's poll frame, in all profiles.
+    fn start_assembly(
+        ready: StorageReady,
+    ) -> impl std::future::Future<Output = Result<Self, AppError>> {
+        Box::pin(Self::assemble_host(ready))
+    }
+
+    async fn assemble_host(ready: StorageReady) -> Result<Self, AppError> {
+        let StorageReady {
+            inputs,
+            session_store,
+            storage,
+            boot_application_inputs,
+            config_application,
+        } = ready;
+        let HostInputs {
+            bamboo_home_dir,
+            config,
+            provider,
+            boot_provider_handle_available,
+            boot_provider_registry,
+            config_facade,
+            tool_event_publisher,
+            memory_store,
+            startup,
+        } = *inputs;
+        let data_dir = bamboo_home_dir.clone();
         let session_create_operations =
             Arc::new(super::session_create_operations::SessionCreateOperationStore::new(&data_dir));
         let mutation_idempotency =
@@ -671,28 +753,10 @@ impl AppState {
             CombinedToolEventPublisher::new(tool_event_router.clone(), tool_event_publisher),
         );
 
-        let startup_sessions = {
-            let entries = session_store.list_index_entries().await;
-            let mut sessions = Vec::new();
-            for entry in entries {
-                if let Some(session) = session_store
-                    .load_session(&entry.id)
-                    .await
-                    .map_err(AppError::StorageError)?
-                {
-                    sessions.push(session);
-                }
-            }
-            sessions
-        };
-        metrics_service
-            .reconcile_startup_sessions(startup_sessions, &[])
-            .await
-            .map_err(|error| {
-                AppError::InternalError(anyhow::anyhow!(
-                    "Failed to reconcile stale metrics state on startup: {error}"
-                ))
-            })?;
+        bamboo_domain::future::boxed_for_debug(|| {
+            reconcile_startup_metrics(&session_store, &metrics_service)
+        })
+        .await?;
 
         let agent_runners: Arc<RwLock<HashMap<String, AgentRunner>>> =
             Arc::new(RwLock::new(HashMap::new()));
@@ -1628,7 +1692,10 @@ impl AppState {
             tickets.spawn_project_scans(mcp_proxy_shutdown.clone());
             tickets.spawn_worker_observations(&account_sink, mcp_proxy_shutdown.clone());
             observer_subscriptions.spawn_material_notifications(mcp_proxy_shutdown.clone());
-            observer_subscriptions.tick(chrono::Utc::now()).await;
+            bamboo_domain::future::boxed_for_debug(|| {
+                observer_subscriptions.tick(chrono::Utc::now())
+            })
+            .await;
             // Reconcile exact Inbox wake readiness before serving, then pace
             // runtime recovery for due leases and missed activation handoffs.
             let wake_report = super::wake_reconciler::reconcile_startup_with_observers(
@@ -1733,16 +1800,7 @@ impl AppState {
             .set_guardian_spawner(guardian_spawner.clone())
             .await;
 
-        if let Err(error) = child_adapter.reconcile_child_steering().await {
-            tracing::warn!(%error, "failed to reconcile Child steering on startup");
-        }
-
-        // Recover an accepted auto-run after a crash between its durable save,
-        // queue admission, and worker reservation. Draft children have no
-        // launch intent, and the scheduler fences any stale generation again.
-        if let Err(error) = child_adapter.reconcile_pending_child_launches().await {
-            tracing::warn!(%error, "failed to reconcile pending child launches on startup");
-        }
+        bamboo_domain::future::boxed_for_debug(|| resume_children(&child_adapter)).await;
 
         // The completion coordinator doubles as the bash self-resume hook
         // (issue #84 Phase 2b): it polls the live shell registry and resumes a
