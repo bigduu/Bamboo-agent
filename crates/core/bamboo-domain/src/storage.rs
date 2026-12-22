@@ -1282,6 +1282,16 @@ pub trait Storage: Send + Sync {
         self.load_session(session_id).await
     }
 
+    /// Fresh permission and tool authority read. A bound execution may reuse
+    /// decoding work from a checkpoint or receipt, never a prior grant.
+    async fn load_tool_control_plane(
+        &self,
+        session_id: &str,
+        _owner: Option<&RootActorRuntimeWrite>,
+    ) -> std::io::Result<Option<Session>> {
+        self.load_runtime_control_plane(session_id).await
+    }
+
     /// Load the Task view without requiring a full runtime or history read.
     async fn load_task_control_plane(&self, session_id: &str) -> std::io::Result<Option<Session>> {
         self.load_runtime_control_plane(session_id).await

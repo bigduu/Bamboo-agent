@@ -610,8 +610,24 @@ fn framed_proof_rechecks_main_and_jsonl_before_reusing_small_projections() -> io
         assert!(bytes.len() < 64 * 1024);
         let (history, append) = checkpoint_log::prepare(&path, &bytes, None)?;
         append.unwrap().commit(history, |_| Ok(()))?;
+        let fresh = fs::read(&path)?;
+        // prepare_against replaces inline messages with a JSONL reference.
+        // Bound the physical manifest, independently of the input session.
+        let manifest = checkpoint_log::decode_log(&fresh, 4 * 1024 * 1024)?;
+        let bound = manifest.len();
+        // A control read cannot populate a proof or use a different generation.
+        assert!(cache.linked_fields(&path, &fresh, usize::MAX).is_none());
         assert_eq!(read()?.messages.len(), n);
         assert!(read()?.messages.is_empty());
+        assert!(cache.linked_fields(&path, &fresh, bound - 1).is_none());
+        let fields = cache
+            .linked_fields(&path, &fresh, bound)
+            .expect("the exact manifest limit admits this small history");
+        assert_eq!(fields.id, session.id);
+        assert!(fields.messages.is_empty());
+        assert!(cache
+            .linked_fields(&path, &fresh[..fresh.len() - 1], usize::MAX)
+            .is_none());
         let mut copy = snapshot()?;
         assert_eq!(copy.messages.len(), n);
         copy.messages.clear();
@@ -626,6 +642,9 @@ fn framed_proof_rechecks_main_and_jsonl_before_reusing_small_projections() -> io
     let mut changed = physical.clone();
     changed[0] ^= 1;
     fs::write(&log, &changed)?;
+    assert!(cache
+        .linked_fields(&path, &fs::read(&path)?, usize::MAX)
+        .is_none());
     assert!(snapshot().is_err());
     assert!(read().is_err());
     fs::write(&log, &physical)?;

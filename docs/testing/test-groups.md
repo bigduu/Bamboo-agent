@@ -448,6 +448,27 @@ hooks retain the session owner. Unknown read footprints conflict with file
 writes. Multiple sessions in one process serialize the final validation
 and replacement of the same path. External programs do not participate.
 
+### Checkpoint, receipt and tool admission
+
+In a registered ordinary Root, inspect the interval from the stream
+completion to the first tool start. The paired checkpoint must settle
+before response consumption. A successful read-only usage receipt still
+acquires its own writer and rechecks the live actor before replacement.
+Use `main_generation_reused` with `snapshot=false` to count exact-byte
+matches for the receipt. A busy cache, a different owner or a failed match
+cannot authorize a tool.
+
+Every dispatch window refreshes the current permission and tool proofs.
+Look for `tool_authority_refreshed` before `observation_intent_deferred`.
+When Runtime links to Main, `tool_control_generation_reused` records a
+bounded match. An independent Runtime write supersedes that link. Test
+both a tightened permission after a receipt and an invalid replacement.
+The writer releases its lock before tool admission. A mixed or effectful
+round still requires its own durable intent before execution.
+
+Run `cargo test --locked -p bamboo-storage --lib -- registered_root_shares framed_proof_rechecks observation_usage`
+and `cargo test --locked -p bamboo-engine --lib -- observation_admission observation_handoff usage_observer`.
+
 ### Active Root checkpoint timings
 
 An incremental commit retires the cached recent history before the first

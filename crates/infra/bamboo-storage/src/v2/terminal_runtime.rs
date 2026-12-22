@@ -858,6 +858,7 @@ impl SessionStoreV2 {
         let previous = Self::read_effective_runtime_sidecar_at(
             &path.join(super::super::RUNTIME_SIDECAR_FILE),
             &incoming.id,
+            None,
         )
         .await?;
         self.normalize_terminal_from_previous(Box::new(incoming.clone()), rel, guards, previous)

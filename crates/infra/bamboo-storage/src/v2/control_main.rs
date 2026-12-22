@@ -322,6 +322,7 @@ fn typed_projection(session: &bamboo_domain::Session) -> Option<Vec<u8>> {
 static PROOF_BYTES: Semaphore = Semaphore::const_new(64 * 1024 * 1024);
 
 struct CheckedMain {
+    manifest_len: usize,
     logs: Vec<super::history_log::CheckedLog>,
     bytes: Vec<u8>,
     fields: Vec<u8>,
@@ -343,7 +344,39 @@ pub(super) enum ProofView {
     Fields,
 }
 
+impl CheckedMain {
+    fn matches(&self, raw: &[u8]) -> bool {
+        self.bytes == raw && self.logs.iter().all(|log| log.current().unwrap_or(false))
+    }
+}
+
 impl ProofCache {
+    /// Reuse only an already checked framed Main, never fill a writer proof
+    /// from an unlocked control read. Contention and misses use the bounded
+    /// sidecar decoder. The marker and live tool proof are checked separately.
+    pub(super) fn linked_fields(
+        &self,
+        path: &Path,
+        raw: &[u8],
+        limit: usize,
+    ) -> Option<bamboo_domain::Session> {
+        if std::env::var_os("BAMBOO_DISABLE_ACTOR_PROOF_CACHE").is_some() {
+            return None;
+        }
+        let entries = self.0.try_lock().ok()?;
+        let entry = entries.get(path)?;
+        // Preserve the bounded runtime read even if the execution also
+        // retained a much larger transcript for its next full checkpoint.
+        if entry.hydrated.is_none()
+            || entry.manifest_len > limit
+            || entry.logs.iter().map(|log| log.weight()).sum::<usize>() > limit
+            || !entry.matches(raw)
+        {
+            return None;
+        }
+        serde_json::from_slice(&entry.fields).ok()
+    }
+
     /// Always materialize the whole transcript for reconciliation. Populate
     /// this writer's proof at the same time so a later unchanged fence only
     /// needs to compare the exact physical generation and stream prefixes.
@@ -389,7 +422,7 @@ impl ProofCache {
         // Re-read the entire frame sequence and referenced physical prefixes
         // at every fence. Only an exact byte match can skip decompression.
         if let Some(entry) = entries.get(path) {
-            if entry.bytes == raw && entry.logs.iter().all(|log| log.current().unwrap_or(false)) {
+            if entry.matches(&raw) {
                 let bytes = match view {
                     ProofView::Fields => Some(&entry.fields),
                     ProofView::Snapshot => entry.hydrated.as_ref(),
@@ -417,6 +450,7 @@ impl ProofCache {
         };
         let mut logs = Vec::new();
         let bytes = manifest.as_deref().unwrap_or(&raw);
+        let manifest_len = bytes.len();
         let hydrated = if memchr::memmem::find(bytes, b"_bamboo_jsonl_v1").is_some() {
             Some(super::history_log::checked(
                 path,
@@ -445,6 +479,7 @@ impl ProofCache {
             entries.insert(
                 path.to_owned(),
                 CheckedMain {
+                    manifest_len,
                     logs,
                     bytes: raw,
                     fields,

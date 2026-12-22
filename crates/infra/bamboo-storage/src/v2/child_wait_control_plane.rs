@@ -414,7 +414,7 @@ impl SessionStoreV2 {
             let Some(main) = read_main().await? else {
                 return Ok(None);
             };
-            let side = Self::read_runtime_sidecar_boxed_at(&runtime, id)
+            let side = Self::read_runtime_sidecar_boxed_at(&runtime, id, None)
                 .await?
                 .map(|side| *side);
             (Some(main), side)

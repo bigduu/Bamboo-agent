@@ -40,13 +40,13 @@ impl Observation {
     /// Scheduling hints are insufficient for durability. Only framework-owned
     /// local observations can run without a durable intent. One opaque sibling,
     /// hook or approval keeps the entire request on the ordinary write path.
-    pub(super) fn admit(
+    pub(super) fn eligible(
         config: &crate::runtime::config::AgentLoopConfig,
         tools: &Arc<dyn ToolExecutor>,
         session: &Session,
         output: &StreamHandlingOutput,
-    ) -> Option<Self> {
-        (Self::candidate(config, session, output)
+    ) -> bool {
+        Self::candidate(config, session, output)
             && config
                 .persistence
                 .as_ref()
@@ -64,8 +64,18 @@ impl Observation {
                 AgentHookPoint::AfterToolExecution,
             ]
             .into_iter()
-            .any(|point| config.hook_runner.has_hooks_for(point)))
-        .then_some(Self {
+            .any(|point| config.hook_runner.has_hooks_for(point))
+    }
+
+    /// Mint the in-memory suffix only at dispatch, after live authority
+    /// refresh. The statistics decision must never produce this token.
+    pub(super) fn admit(
+        config: &crate::runtime::config::AgentLoopConfig,
+        tools: &Arc<dyn ToolExecutor>,
+        session: &Session,
+        output: &StreamHandlingOutput,
+    ) -> Option<Self> {
+        Self::eligible(config, tools, session, output).then_some(Self {
             start: session.messages.len(),
             count: output.tool_calls.len(),
         })

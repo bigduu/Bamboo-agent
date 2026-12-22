@@ -97,6 +97,13 @@ impl RootExecutions {
             .then(|| project(&route))
     }
 
+    pub(super) fn main_for(
+        &self,
+        owner: &RootActorRuntimeWrite,
+    ) -> Option<control_main::ProofCache> {
+        self.registered(owner, |route| route.main.clone())
+    }
+
     pub(super) fn proof(
         &self,
         directory: PathBuf,
@@ -105,9 +112,7 @@ impl RootExecutions {
         RootActorWriteProof {
             directory,
             owner: owner.clone(),
-            cache: self
-                .registered(owner, |route| route.main.clone())
-                .unwrap_or_default(),
+            cache: self.main_for(owner).unwrap_or_default(),
         }
     }
 
@@ -297,7 +302,8 @@ impl RootActorWriteProof {
     }
 
     pub(super) fn check_owner(&self) -> io::Result<DateTime<Utc>> {
-        self.check_fields().map(|(_, expiry)| expiry)
+        self.validate_main(control_main::ProofView::Fields)
+            .map(|pair| pair.expiry)
     }
 
     // The same writer has already validated this Main during candidate
@@ -744,20 +750,11 @@ impl SessionStoreV2 {
         publish: bamboo_domain::storage::RootActorRuntimeEventPublisher,
     ) -> io::Result<()> {
         self.root_executions.before_write(owner).await?;
-        validate_session_id(&owner.fence.actor_id)?;
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let session = self
-            .acquire_session_write_lock(&owner.fence.actor_id, SaveKind::Runtime)
-            .await?;
-        let proof =
-            RootActorWriteProof::new(self.sessions_dir.join(&owner.fence.actor_id), owner.clone());
-        let guards = DefaultWriterGuards::shared_with_root_actor(
-            lifecycle,
-            task,
-            session,
-            Some(proof.clone()),
-        );
+        let guards = self.lock_running_root(owner, SaveKind::Runtime).await?;
+        let proof = guards
+            .root_actor
+            .clone()
+            .ok_or_else(|| conflict("missing Root event writer"))?;
         Self::default_writer_job(&guards, move || {
             proof.check_owner()?;
             publish(&|| proof.check_owner().map(drop))
@@ -1154,15 +1151,27 @@ impl SessionStoreV2 {
         owner: &RootActorRuntimeWrite,
         session: &Session,
     ) -> io::Result<Arc<DefaultWriterGuards>> {
-        validate_session_id(&session.id)?;
+        if session.id != owner.fence.actor_id {
+            return Err(conflict("Root snapshot writer identity changed"));
+        }
+        self.lock_running_root(owner, SaveKind::Full).await
+    }
+
+    // Checkpoints and usage events take independent, short-lived guards.
+    // Only the exact-byte decoder belongs to the execution across writes.
+    async fn lock_running_root(
+        &self,
+        owner: &RootActorRuntimeWrite,
+        kind: SaveKind,
+    ) -> io::Result<Arc<DefaultWriterGuards>> {
+        let id = &owner.fence.actor_id;
+        validate_session_id(id)?;
         let lifecycle = self.lock_default_writer_lifecycle().await?;
         let task = self.lock_runtime_task_sidecar_shared().await?;
-        let session_write = self
-            .acquire_session_write_lock(&session.id, SaveKind::Full)
-            .await?;
+        let session_write = self.acquire_session_write_lock(id, kind).await?;
         let proof = self
             .root_executions
-            .proof(self.sessions_dir.join(&session.id), owner);
+            .proof(self.sessions_dir.join(id), owner);
         Ok(DefaultWriterGuards::shared_with_root_actor(
             lifecycle,
             task,

@@ -689,12 +689,13 @@ pub async fn refresh_tool_boundary_authorities(
     session: &mut Session,
     runtime_state: &mut AgentRuntimeState,
     storage: Option<&Arc<dyn bamboo_agent_core::storage::Storage>>,
+    owner: Option<bamboo_domain::RootActorRuntimeWrite>,
 ) -> Result<(), AgentError> {
     let Some(storage) = storage else {
         return check_conversation_readback(session, None);
     };
     let latest = storage
-        .load_runtime_control_plane(&session.id)
+        .load_tool_control_plane(&session.id, owner.as_ref())
         .await
         .map_err(|error| {
             AgentError::Tool(format!(
@@ -2661,7 +2662,7 @@ mod tests {
         let mut running = persisted.clone();
         running.messages.clear();
         let mut runtime_state = AgentRuntimeState::new("run");
-        refresh_tool_boundary_authorities(&mut running, &mut runtime_state, Some(&storage))
+        refresh_tool_boundary_authorities(&mut running, &mut runtime_state, Some(&storage), None)
             .await
             .expect("same-mode legacy posture is not a transition to adopt");
 
@@ -2695,7 +2696,7 @@ mod tests {
             .is_some());
 
         let mut runtime_state = AgentRuntimeState::new("run");
-        refresh_tool_boundary_authorities(&mut fresh, &mut runtime_state, Some(&storage))
+        refresh_tool_boundary_authorities(&mut fresh, &mut runtime_state, Some(&storage), None)
             .await
             .expect("the saved control plane admits ordinary execution");
 
@@ -2781,10 +2782,14 @@ mod tests {
             "subsequent catalog refresh must reject the same stale lifetime"
         );
         let mut runtime_state = AgentRuntimeState::new("old-run");
-        let error =
-            refresh_tool_boundary_authorities(&mut running, &mut runtime_state, Some(&storage))
-                .await
-                .expect_err("pre-dispatch proof must reject the old SDK snapshot");
+        let error = refresh_tool_boundary_authorities(
+            &mut running,
+            &mut runtime_state,
+            Some(&storage),
+            None,
+        )
+        .await
+        .expect_err("pre-dispatch proof must reject the old SDK snapshot");
         assert!(error.to_string().contains("Root tool authority"));
         assert_eq!(running.created_at, old_birth);
         assert_eq!(runtime_state.run_id, "old-run");
@@ -3936,11 +3941,14 @@ mod tests {
         let before = serde_json::to_value(&original).unwrap();
         let mut runtime = AgentRuntimeState::new("original-operation");
         let before_runtime = serde_json::to_value(&runtime).unwrap();
-        assert!(
-            refresh_tool_boundary_authorities(&mut original, &mut runtime, Some(&storage))
-                .await
-                .is_err()
-        );
+        assert!(refresh_tool_boundary_authorities(
+            &mut original,
+            &mut runtime,
+            Some(&storage),
+            None
+        )
+        .await
+        .is_err());
         assert!(
             refresh_round_root_tool_authority(&mut original, Some(&storage))
                 .await

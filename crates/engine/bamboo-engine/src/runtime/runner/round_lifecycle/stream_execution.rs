@@ -123,7 +123,7 @@ impl ModelUsageGuard<'_> {
         status: bamboo_domain::ModelCallStatus,
         usage: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
         completion: &CompletionDiagnostics,
-        observation: Option<super::super::observation::Observation>,
+        observation_usage: bool,
     ) -> Result<Option<bamboo_domain::ModelCallUsage>, AgentError> {
         if let Some(writer) = &self.receipt {
             let receipt_usage = completion.observed_provider_usage().or(usage);
@@ -134,7 +134,7 @@ impl ModelUsageGuard<'_> {
                 status: status.clone(),
                 usage: provider_usage_evidence(receipt_usage),
             };
-            let result = if observation.is_some() {
+            let result = if observation_usage {
                 writer
                     .persistence
                     .publish_observation_usage(self.metrics_session_id, self.session_birth, call)
@@ -3489,7 +3489,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     _ => None,
                 });
             let _ = usage_guard
-                .finish(usage_status(&failure.error), usage, &completion, None)
+                .finish(usage_status(&failure.error), usage, &completion, false)
                 .await?;
             if let Some(reported) = reported_token_usage(usage) {
                 observation.model_usage(&reported);
@@ -3645,8 +3645,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     .hook_runner
                     .has_hooks_for(bamboo_domain::AgentHookPoint::AfterModelCallUsage)
         })
-        .and_then(|tools| {
-            super::super::observation::Observation::admit(config, tools, session, &stream_output)
+        .is_some_and(|tools| {
+            super::super::observation::Observation::eligible(config, tools, session, &stream_output)
         });
     let model_call = usage_guard
         .finish(

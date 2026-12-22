@@ -848,7 +848,7 @@ impl SessionStoreV2 {
                 match validated_main.as_deref() {
                     Some(main) => super::joint_runtime::project(main, &bytes)
                         .map_err(|e| conflict(e.to_string()))?,
-                    None => *super::joint_runtime::projected(&runtime, bytes)
+                    None => *super::joint_runtime::projected(&runtime, bytes, None)
                         .await
                         .map_err(|e| conflict(e.to_string()))?,
                 }

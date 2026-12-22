@@ -1930,6 +1930,7 @@ async fn registered_root_shares_only_validated_main_during_one_activation() -> i
     let mut live = f.base.clone();
     let mut run = bamboo_domain::AgentRuntimeState::new("run-a");
     run.status = bamboo_domain::AgentStatusState::Running;
+    run.set_permission_mode(bamboo_domain::SessionPermissionMode::Auto);
     live.agent_runtime_state = Some(run);
     live.add_message(Message::assistant("confirmed", None));
     bamboo_domain::RootCheckpointWriter::checkpoint_running_root(
@@ -1945,6 +1946,64 @@ async fn registered_root_shares_only_validated_main_during_one_activation() -> i
     let snapshot = proof(&f.owner).snapshot(&path)?;
     assert_eq!(snapshot.messages.last().unwrap().content, "confirmed");
     assert!(proof(&f.owner).fields(&path)?.messages.is_empty());
+    let runtime = f.directory().join(RUNTIME_SIDECAR_FILE);
+    let marker = joint_runtime::reference(&snapshot)?.unwrap();
+    std::fs::write(&runtime, &marker)?;
+    f.a.publish_root_observation_usage(
+        &f.owner,
+        bamboo_domain::ProviderModelCallUsage {
+            call_id: uuid::Uuid::new_v4(),
+            provider_id: None,
+            model_id: None,
+            status: bamboo_domain::ModelCallStatus::Success,
+            usage: bamboo_domain::ProviderUsageEvidence::Unavailable,
+        },
+    )
+    .await?;
+    let control =
+        f.a.load_tool_control_plane(ROOT, Some(&f.owner))
+            .await?
+            .unwrap();
+    let plain = f.b.load_runtime_control_plane(ROOT).await?.unwrap();
+    assert_eq!(
+        serde_json::to_value(&control)?,
+        serde_json::to_value(&plain)?
+    );
+
+    // A receipt can precede a control-only edit. The same active Main proof
+    // must never hide a changed Runtime or a damaged link.
+    assert_eq!(
+        plain
+            .agent_runtime_state
+            .as_ref()
+            .unwrap()
+            .effective_permission_mode(),
+        bamboo_domain::SessionPermissionMode::Auto
+    );
+    let mut updated = plain;
+    updated
+        .agent_runtime_state
+        .as_mut()
+        .unwrap()
+        .set_permission_mode(bamboo_domain::SessionPermissionMode::Default);
+    std::fs::write(&runtime, serde_json::to_vec(&updated)?)?;
+    let current =
+        f.a.load_tool_control_plane(ROOT, Some(&f.owner))
+            .await?
+            .unwrap();
+    assert_eq!(
+        current
+            .agent_runtime_state
+            .unwrap()
+            .effective_permission_mode(),
+        bamboo_domain::SessionPermissionMode::Default
+    );
+    std::fs::write(&runtime, b"\0invalid")?;
+    assert!(f
+        .a
+        .load_tool_control_plane(ROOT, Some(&f.owner))
+        .await
+        .is_err());
     let mut stale = f.owner.clone();
     stale.fence.run_id.push_str("-other");
     assert!(!proof(&stale).fields(&path)?.messages.is_empty());

@@ -2732,7 +2732,7 @@ async fn usage_observer_emits_once_per_retry_failure_success_and_cancel() {
                 ..Default::default()
             }),
             &completion,
-            None,
+            false,
         )
         .await
         .unwrap();
@@ -2744,7 +2744,7 @@ async fn usage_observer_emits_once_per_retry_failure_success_and_cancel() {
                 ..Default::default()
             }),
             &completion,
-            None,
+            false,
         )
         .await
         .unwrap();
@@ -2758,7 +2758,7 @@ async fn usage_observer_emits_once_per_retry_failure_success_and_cancel() {
                 ..Default::default()
             }),
             &completion,
-            None,
+            false,
         )
         .await
         .unwrap();

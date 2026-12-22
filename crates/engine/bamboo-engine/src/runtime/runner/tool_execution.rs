@@ -734,13 +734,33 @@ impl ToolBoundary {
         // Neither future can invoke a tool or escape this round.
         let (authority, schemas) = tokio::join!(
             biased;
-            super::state_bridge::refresh_tool_boundary_authorities(
-                session, runtime_state, frame.config.storage.as_ref(),
-            ),
+            Self::refresh(frame.config, session, runtime_state),
             async { frame.tools.list_tools() },
         );
         authority?;
         Ok(Self(schemas))
+    }
+
+    async fn refresh(
+        config: &crate::runtime::config::AgentLoopConfig,
+        session: &mut Session,
+        runtime_state: &mut AgentRuntimeState,
+    ) -> Result<(), AgentError> {
+        let started = std::time::Instant::now();
+        let owner = config
+            .persistence
+            .as_ref()
+            .and_then(|p| p.root_actor_writer());
+        super::state_bridge::refresh_tool_boundary_authorities(
+            session,
+            runtime_state,
+            config.storage.as_ref(),
+            owner,
+        )
+        .await?;
+        tracing::debug!(target:"bamboo.session_persistence",phase="tool_authority_refreshed",
+            elapsed_us=started.elapsed().as_micros() as u64, "Checked current tool permissions");
+        Ok(())
     }
 }
 
@@ -897,12 +917,7 @@ async fn execute_round_tool_calls_inner(
         // A session mutation can change permissions, suspend the run or narrow
         // the callable set. Never admit work across that boundary.
         if next_index != 0 {
-            super::state_bridge::refresh_tool_boundary_authorities(
-                session,
-                runtime_state,
-                config.storage.as_ref(),
-            )
-            .await?;
+            ToolBoundary::refresh(config, session, runtime_state).await?;
         }
         let tool_call = &tool_calls[next_index];
         if !before_hook

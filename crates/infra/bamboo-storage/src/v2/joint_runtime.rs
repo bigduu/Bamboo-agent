@@ -24,7 +24,7 @@ pub(super) fn linked(bytes: &[u8]) -> bool {
     bytes.first() == Some(&0)
 }
 
-fn reference(session: &Session) -> io::Result<Option<Vec<u8>>> {
+pub(super) fn reference(session: &Session) -> io::Result<Option<Vec<u8>>> {
     let Some(run) = session.agent_runtime_state.as_ref() else {
         return Ok(None);
     };
@@ -74,13 +74,19 @@ fn control(bytes: &[u8]) -> io::Result<Session> {
     Ok(serde_json::from_slice::<SessionControlPlane>(bytes)?.session)
 }
 
-fn read_main(side: &Path) -> io::Result<Session> {
+fn read_main(side: &Path, proof: Option<&super::control_main::ProofCache>) -> io::Result<Session> {
+    let path = side.with_file_name("session.json");
     let mut bytes = Vec::new();
-    history_log::open(&side.with_file_name("session.json"), false)?
+    history_log::open(&path, false)?
         .take((LIMIT + 1) as u64)
         .read_to_end(&mut bytes)?;
     if bytes.len() > LIMIT {
         return Err(invalid());
+    }
+    if let Some(fields) = proof.and_then(|p| p.linked_fields(&path, &bytes, LIMIT)) {
+        tracing::debug!(target:"bamboo.session_persistence",phase="tool_control_generation_reused",
+            "Validated current Main for the linked tool boundary");
+        return Ok(fields);
     }
     control(&super::cold_main::decode_bounded(bytes, LIMIT)?)
 }
@@ -102,15 +108,22 @@ pub(super) fn resolve(path: &Path, bytes: Vec<u8>) -> io::Result<Vec<u8>> {
     if !linked(&bytes) {
         return Ok(bytes);
     }
-    let main = read_main(path)?;
+    let main = read_main(path, None)?;
     canonical(&project(&main, &bytes)?)
 }
 
 /// The linked representation already decoded a typed Main. Keep failures
 /// resolving the reference distinct from recoverable legacy JSON errors.
-pub(super) async fn projected(path: &Path, marker: Vec<u8>) -> io::Result<Box<Session>> {
+pub(super) async fn projected(
+    path: &Path,
+    marker: Vec<u8>,
+    proof: Option<super::control_main::ProofCache>,
+) -> io::Result<Box<Session>> {
     let path = path.to_owned();
-    tokio::task::spawn_blocking(move || project(&read_main(&path)?, &marker).map(Box::new)).await?
+    tokio::task::spawn_blocking(move || {
+        project(&read_main(&path, proof.as_ref())?, &marker).map(Box::new)
+    })
+    .await?
 }
 
 pub(super) async fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {
@@ -159,7 +172,7 @@ pub(super) async fn plan(
     }
     let path = path.to_owned();
     tokio::task::spawn_blocking(move || {
-        let Ok(main) = read_main(&path) else {
+        let Ok(main) = read_main(&path, None) else {
             return Ok(Publication::Separate);
         };
         if reference(&main)?.as_deref() != Some(&marker)
