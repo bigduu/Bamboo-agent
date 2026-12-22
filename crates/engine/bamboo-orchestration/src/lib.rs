@@ -552,6 +552,7 @@ impl ReadyWorkScheduler {
         let mut retry_permits = BTreeMap::new();
         let mut blocked = None;
         let mut pending_wait = None;
+        let mut objectives = snapshot.objective_scope();
         for grant in &policy.grants {
             if let Some(report) = installed.stopped.get(&grant.work_id) {
                 blocked.get_or_insert(report.clone());
@@ -560,6 +561,9 @@ impl ReadyWorkScheduler {
             let Some(work) = snapshot.tickets.get(&grant.work_id) else {
                 continue;
             };
+            if !objectives.is_open(work) {
+                continue;
+            }
             let pending = work
                 .active_assignment
                 .as_ref()
@@ -648,8 +652,8 @@ impl ReadyWorkScheduler {
                     ));
                 }
                 if pending.is_none() {
-                    if !dispatch::eligible(
-                        &snapshot,
+                    if !dispatch::eligible_in(
+                        &mut objectives,
                         &policy.project_id,
                         work,
                         dispatch::Route::Ready,
