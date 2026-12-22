@@ -225,6 +225,46 @@ fn long_calls() -> Vec<Message> {
     rows
 }
 
+#[test]
+fn command_age_alone_does_not_trigger_argument_previews() {
+    use bamboo_compression::TokenBudget;
+
+    let rows = long_calls();
+    let mut session = Session::new("ordinary", "model");
+    session.token_budget = None;
+    let history = TranscriptProjection {
+        results: project(&rows, preview),
+        ..Default::default()
+    };
+    assert_eq!(history.results.len(), 4);
+    assert!(!history.needs_argument_preview(&session, &rows));
+    session.token_budget = Some(TokenBudget::for_model(0));
+    assert!(!history.needs_argument_preview(&session, &rows));
+
+    // Pick a window where the ordinary receipt previews alone relieve
+    // pressure. Long commands must still be available to the model.
+    let raw = TranscriptProjection::default();
+    let before = raw.message_tokens(&rows);
+    let after = history.message_tokens(&rows);
+    assert!(before > after);
+    let budget = TokenBudget::for_model((before + after) * 5 / 8);
+    let trigger = budget.compression_trigger_context_tokens();
+    assert!(after < trigger && trigger <= before);
+    session.token_budget = Some(budget);
+    assert!(raw.needs_argument_preview(&session, &rows));
+    assert!(!history.needs_argument_preview(&session, &rows));
+    let mut wire = rows.clone();
+    history.apply(&mut wire);
+    assert_eq!(wire[1].tool_calls, rows[1].tool_calls);
+    assert_ne!(wire[2].content, rows[2].content);
+
+    // Re-evaluate the current model's budget for each request.
+    session.token_budget = Some(TokenBudget::for_model(after));
+    assert!(history.needs_argument_preview(&session, &rows));
+    session.token_budget = Some(TokenBudget::for_model(1_000_000));
+    assert!(!history.needs_argument_preview(&session, &rows));
+}
+
 fn shortened(source: &[Message], messages: &[Message]) -> TranscriptProjection {
     let mut history = TranscriptProjection::default();
     history.project_arguments(source, messages, |id, _, call, _| {
