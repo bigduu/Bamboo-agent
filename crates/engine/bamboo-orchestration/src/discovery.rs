@@ -113,6 +113,12 @@ pub fn discover(board: &Snapshot) -> BTreeMap<String, Opportunity> {
         {
             continue;
         }
+        // A failed check detaches the submission and leaves the Work Ready.
+        // Its precise correction or reconciliation takes precedence over a
+        // generic suggestion to find an owner.
+        if board.failed_verification(&work.id).is_some() {
+            continue;
+        }
         if board.dependencies_ready(work) {
             let kind = if work.depends_on.is_empty() {
                 Kind::Unowned
