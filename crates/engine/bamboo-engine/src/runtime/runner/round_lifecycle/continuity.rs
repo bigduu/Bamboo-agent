@@ -10,53 +10,6 @@ use std::collections::BTreeMap;
 
 pub(crate) mod review;
 
-const VERIFICATION: &str = "Host verification state\n";
-
-/// This is a separate live advisory, never evidence of user intent and never
-/// part of the stable prefix. Call after native shell and wire checks.
-pub(super) fn verification_guidance(
-    session: &Session,
-    strategy: ContextManagementStrategy,
-    scope: &bamboo_tools::tools::exec_command::ExecCommandScope,
-) -> Option<String> {
-    if strategy != ContextManagementStrategy::StateFirst
-        || session.kind != bamboo_domain::SessionKind::Root
-        || !session.authority_identity.is_ordinary()
-        || session.is_project_manager_session()
-        || session.supervisor_management.is_some()
-        || session.root_orchestration_only
-        || !session.allows_model_tool_execution("exec_command")
-    {
-        return None;
-    }
-    let data = scope.verification_context(&session.id)?;
-    let mut text = format!("{VERIFICATION}{data}\nComplete means inventory only. Sources are declared. Structure and stale checks cannot prove behavior.");
-    if scope.review_pressure(&session.id) {
-        text.push_str(" Stable output review budget spent. Skip repeat scans. Finish if requirements are met. Otherwise address only outstanding work, failures or new evidence.");
-    } else {
-        text.push_str(" If material, use acceptance with candidate_id for Host JSON reads or test independently.");
-    }
-    text.push_str(" Disclose gaps. Never repeat side effects.");
-    Some(text)
-}
-
-/// Only call on the Host-constructed guidance, never scan model or tool text.
-pub(super) fn verification_usage(guidance: &str) -> Option<(usize, Option<u64>)> {
-    let (_, data) = guidance.rsplit_once(VERIFICATION)?;
-    // Bind accounting to the exact Host card carried by this request. A
-    // background command can finish while the provider opens the stream.
-    #[derive(Deserialize)]
-    struct Meta {
-        epoch: u64,
-        complete: bool,
-    }
-    let epoch = serde_json::from_str::<Meta>(data.lines().next()?)
-        .ok()
-        .filter(|m| m.complete)
-        .map(|m| m.epoch);
-    Some((VERIFICATION.len() + data.len(), epoch))
-}
-
 pub(super) fn admitted_user(session: &Session, row: &Message) -> bool {
     if row.role != Role::User || bamboo_domain::session::history::is_hidden_from_ui(row) {
         return false;
@@ -434,36 +387,6 @@ pub(super) fn exact_prose(
 mod tests {
     use super::*;
     use ContextManagementStrategy::{MessageSummary, RetrievalWindow, Summary};
-
-    #[test]
-    fn verification_requires_live_evidence_and_authority() {
-        let scope = bamboo_tools::tools::exec_command::ExecCommandScope::headless("source");
-        let mut session = Session::new("source", "chat");
-        for strategy in [
-            RetrievalWindow,
-            MessageSummary,
-            Summary,
-            ContextManagementStrategy::StateFirst,
-        ] {
-            assert!(verification_guidance(&session, strategy, &scope).is_none());
-        }
-        session.root_orchestration_only = true;
-        assert!(
-            verification_guidance(&session, ContextManagementStrategy::StateFirst, &scope,)
-                .is_none()
-        );
-        assert!(verification_usage("Existing Host guidance").is_none());
-        let segment = format!("{VERIFICATION}{{}}");
-        assert_eq!(
-            verification_usage(&format!("other\n{segment}")),
-            Some((segment.len(), None))
-        );
-        for (complete, expected) in [(true, Some(7)), (false, None)] {
-            let text =
-                format!("{VERIFICATION}{{\"epoch\":7,\"complete\":{complete}}}\nHost guidance");
-            assert_eq!(verification_usage(&text), Some((text.len(), expected)));
-        }
-    }
 
     fn human(text: &str) -> Message {
         SessionMessageEnvelope::user_input("source", text)
