@@ -1,5 +1,5 @@
 use super::*;
-use bamboo_domain::{ActorDirectoryPort, SessionMessageEnvelope, SupervisedRootOutcomeResult};
+use bamboo_domain::{SessionMessageEnvelope, SupervisedRootOutcomeResult};
 use bamboo_engine::BashResumeHook;
 
 pub(super) const INPUT: &str = "Verify the held background command and report its result.";
@@ -11,7 +11,6 @@ const EARLY_OUTPUT: &str = "building-artifact";
 const FAILED_OUTPUT: &str = "build-step-failed";
 const STOP_OUTPUT: &str = "waiting-for-artifact";
 const COMMAND: &str = "start-managed-background-exec";
-const HOLD_TASK: &str = "hold-legacy-checkpoint";
 const WRITE_SCRIPT: &str = "write-managed-background-script";
 const SCRIPT_NAME: &str = "check artifact.sh";
 const SCRIPT_COMMAND: &str = "bash './check artifact.sh'";
@@ -153,25 +152,7 @@ pub(super) async fn stream(probe: &Probe, messages: &[Message]) -> Result<LLMStr
                 started.as_ref(),
             ));
         }
-        // Obtain a real suspended supervised Run and original input receipt.
-        // The fixture restores the historical command wait only after retirement.
-        if messages
-            .iter()
-            .any(|message| message.tool_call_id.as_deref() == Some(HOLD_TASK))
-        {
-            LLMChunk::ToolCalls(vec![tool(
-                "hold-until-checkpoint".into(),
-                "SubAgent",
-                json!({"intent":"wait", "until":{"deadline_ms":120000,
-                    "conditions":[{"kind":"task_completed","target":"checkpoint"}]}}),
-            )])
-        } else {
-            LLMChunk::ToolCalls(vec![tool(
-                HOLD_TASK.into(),
-                "Task",
-                json!({"tasks":[{"id":"checkpoint","content":"Hold the fixture checkpoint","status":"pending"}]}),
-            )])
-        }
+        LLMChunk::Token("Command started.".into())
     } else {
         let home = probe.diagnostic_home.lock().unwrap();
         let home = home.as_ref().unwrap();
@@ -216,6 +197,16 @@ pub(super) async fn stream(probe: &Probe, messages: &[Message]) -> Result<LLMStr
     ])))
 }
 
+fn command_handle(session: &bamboo_domain::Session) -> String {
+    let command = session
+        .messages
+        .iter()
+        .find(|message| message.tool_call_id.as_deref() == Some(COMMAND))
+        .unwrap();
+    let result: Value = serde_json::from_str(&command.content).unwrap();
+    result["session_id"].as_str().unwrap().to_owned()
+}
+
 async fn park_background_command(
     f: &Fixture,
     source_id: &str,
@@ -227,6 +218,17 @@ async fn park_background_command(
         .get_or_insert_with(Default::default)
         .set_permission_mode(SessionPermissionMode::Bypass);
     f.state.storage.save_session(&source).await.unwrap();
+    let coordinator = f.state.child_completion_coordinator.clone();
+    bamboo_engine::test_utils::register_checkpoint_fixture(
+        &source,
+        Box::new(move |session, run| {
+            Box::pin(async move {
+                let handle = command_handle(session);
+                let job = crate::legacy_exec_tests::seed_wait(session, run, &handle).await;
+                coordinator.arrange_bound_exec_self_resume(job, session);
+            })
+        }),
+    );
     let target = managed_target(&f.state, &f.reference, source_id).await;
     let admitted = invoke_managed_control(
         &f.state,
@@ -242,7 +244,7 @@ async fn park_background_command(
         if let Some(failure) = f.probe.background_start_failure.lock().unwrap().take() {
             panic!("native background command startup failed: {failure}");
         }
-        let mut source = load(&f.state, source_id).await;
+        let source = load(&f.state, source_id).await;
         assert!(source.pending_question.is_none());
         if let Some(fact) = source
             .runtime_metadata
@@ -251,46 +253,14 @@ async fn park_background_command(
             .and_then(|outcomes| outcomes.facts.last())
             .filter(|fact| fact.result == Some(SupervisedRootOutcomeResult::Suspended))
         {
-            if !f
-                .state
-                .session_store
-                .inspect_actor(source_id)
-                .await
-                .unwrap()
-                .activation
-                .is_some_and(|activation| activation.status.is_live())
-            {
-                let run_id = fact.run_id.clone();
-                let command = source
-                    .messages
-                    .iter()
-                    .find(|message| message.tool_call_id.as_deref() == Some(COMMAND))
-                    .unwrap();
-                let result: Value = serde_json::from_str(&command.content).unwrap();
-                let handle = result["session_id"].as_str().unwrap().to_owned();
-                assert!(source
-                    .agent_runtime_state
-                    .as_ref()
-                    .unwrap()
-                    .waiting_for_conditions
-                    .is_some());
-                // Retire the placeholder task in a fresh generation before
-                // restoring the historical command-only checkpoint.
-                let version = source
-                    .task_list_version_meta()
-                    .unwrap()
-                    .parse::<u64>()
-                    .unwrap();
-                source.task_list = None;
-                source.set_task_list_version_meta((version + 1).to_string());
-                let job = crate::legacy_exec_tests::seed_wait(&mut source, &run_id, &handle).await;
-                f.state.storage.save_session(&source).await.unwrap();
-                let saved = load(&f.state, source_id).await;
-                f.state
-                    .child_completion_coordinator
-                    .arrange_bound_exec_self_resume(job, &saved);
-                return (admitted, run_id, handle);
-            }
+            let wait = source.messages.last().unwrap().metadata.as_ref().unwrap();
+            assert_eq!(wait["runtime_kind"], "background_exec_wait");
+            assert_eq!(wait["run_id"], fact.run_id);
+            return (
+                admitted,
+                fact.run_id.clone(),
+                wait["exec_session_id"].as_str().unwrap().to_owned(),
+            );
         }
         assert!(
             std::time::Instant::now() < deadline,
@@ -644,7 +614,7 @@ pub(in crate::app_state) async fn exercise_exact_background_stop() {
         .await
         .unwrap());
     assert_eq!(f.probe.parent_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(f.probe.source_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(f.probe.source_calls.load(Ordering::SeqCst), 2);
     f.state.shutdown().await;
 }
 
@@ -716,7 +686,7 @@ async fn worker_before_delivery() {
         .await
         .unwrap());
     let final_message = terminal.verified_final_message(&source).unwrap();
-    assert_eq!(f.probe.source_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(f.probe.source_calls.load(Ordering::SeqCst), 3);
     assert_eq!(f.probe.parent_calls.load(Ordering::SeqCst), 0);
 
     let marker = std::path::PathBuf::from(std::env::var_os(MARKER_ENV).unwrap());
