@@ -355,14 +355,7 @@ impl<'a> RequestRoutes<'a> {
                 let wait = self.route("SubAgent", Some("wait"));
                 facts["SubAgent.wait"] = json!(wait);
                 if wait == Callable {
-                    let targets = policy.wait_targets();
-                    facts["wait_targets"] = json!(targets);
-                    if facts.get("Task").is_some()
-                        && targets.contains(&"own_process")
-                        && self.route("exec_command", None) == Callable
-                    {
-                        facts["Task"]["observation"]=json!("delivery_v3 host + process_succeeded checks exit status only. Use background=true for independent work.");
-                    }
+                    facts["wait_targets"] = json!(policy.wait_targets());
                 }
                 let inspect = self.route("SubAgent", Some("inspect"));
                 if inspect != Unavailable {
