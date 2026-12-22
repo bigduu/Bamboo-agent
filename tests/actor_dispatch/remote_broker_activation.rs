@@ -1276,6 +1276,38 @@ enum Scenario {
     PeerSend,
 }
 
+// A freshly linked macOS CLI can spend the entire TLS deadline in
+// _dyld_start before main. Check that exact executable once, separately
+// from each concurrent Broker's bind and authenticated WSS handshake.
+#[cfg(target_os = "macos")]
+async fn check_cli_launch(data: &Path) {
+    static LAUNCHED: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    LAUNCHED
+        .get_or_init(|| async {
+            let mut cli = command(data);
+            cli.arg("--version");
+            let start = std::time::Instant::now();
+            let mut process = spawn(cli, None, &data.join("cli-version.log"));
+            let status = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    if let Some(status) = process.0.try_wait().unwrap() {
+                        break status;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("macOS CLI launch deadline: {}", process.diagnostic()));
+            assert!(
+                status.success(),
+                "macOS CLI launch: {}",
+                process.diagnostic()
+            );
+            eprintln!("macOS CLI launch completed in {:?}", start.elapsed());
+        })
+        .await;
+}
+
 async fn fixture(scenario: Scenario) {
     let forwarded_idle_draft = matches!(scenario, Scenario::ForwardedDraft);
     let peer_send = matches!(scenario, Scenario::PeerSend);
@@ -1331,6 +1363,8 @@ async fn fixture(scenario: Scenario) {
     assert_ne!(host_workspace, worker_workspace);
     assert_ne!(worker_workspace, replacement_workspace);
     std::fs::create_dir(data.join("home")).unwrap();
+    #[cfg(target_os = "macos")]
+    check_cli_launch(&data).await;
     let (cert, key) = (data.join("cert.pem"), data.join("key.pem"));
     assert!(Command::new("openssl")
         .args([
