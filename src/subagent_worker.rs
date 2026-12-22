@@ -1286,7 +1286,7 @@ impl BambooRuntimeExecutor {
         &self,
         session: &mut Session,
         initial_deliveries: &[bamboo_subagent::proto::SessionMessageDelivery],
-    ) -> Result<(), ChildOutcome> {
+    ) -> Result<(), String> {
         // A warm worker may already hold a permanent local receipt from an
         // earlier attempt whose confirmation never reached the host. Capture
         // that durable transcript proof before seeding the new host snapshot;
@@ -1310,10 +1310,10 @@ impl BambooRuntimeExecutor {
                     // absence of a warm receipt, not a failed activation.
                 }
                 Err(error) => {
-                    return Err(ChildOutcome::error(format!(
+                    return Err(format!(
                         "inspect warm worker SessionInbox receipt {}: {error}",
                         delivery.envelope.id
-                    )));
+                    ));
                 }
             }
         }
@@ -1328,14 +1328,13 @@ impl BambooRuntimeExecutor {
             {
                 Ok(Some(durable)) => Some(durable),
                 Ok(None) => {
-                    return Err(ChildOutcome::error(
-                        "warm worker SessionInbox receipt exists without a durable session",
-                    ));
+                    return Err(
+                        "warm worker SessionInbox receipt exists without a durable session"
+                            .to_owned(),
+                    );
                 }
                 Err(error) => {
-                    return Err(ChildOutcome::error(format!(
-                        "load warm worker SessionInbox transcript: {error}"
-                    )));
+                    return Err(format!("load warm worker SessionInbox transcript: {error}"));
                 }
             }
         };
@@ -1349,9 +1348,9 @@ impl BambooRuntimeExecutor {
             .seed_runtime_activation(session)
             .await
             .map_err(|error| {
-                ChildOutcome::error(format!(
+                format!(
                     "authoritatively seed worker activation before SessionInbox delivery: {error}"
-                ))
+                )
             })?;
 
         if let Some(durable) = durable_before_seed.as_ref() {
@@ -1367,10 +1366,10 @@ impl BambooRuntimeExecutor {
                     })
                     .cloned()
                 else {
-                    return Err(ChildOutcome::error(format!(
+                    return Err(format!(
                         "warm worker receipt lacks transcript proof for {}",
                         delivery.envelope.id
-                    )));
+                    ));
                 };
                 if let Some(existing) = session
                     .messages
@@ -1389,9 +1388,9 @@ impl BambooRuntimeExecutor {
                 .checkpoint_runtime_session(session)
                 .await
             {
-                return Err(ChildOutcome::error(format!(
+                return Err(format!(
                     "checkpoint reconciled warm worker SessionInbox transcript: {error}"
-                )));
+                ));
             }
             let reloaded = match self
                 .agent
@@ -1401,14 +1400,13 @@ impl BambooRuntimeExecutor {
             {
                 Ok(Some(reloaded)) => reloaded,
                 Ok(None) => {
-                    return Err(ChildOutcome::error(
-                        "reconciled warm worker transcript disappeared before confirmation",
-                    ));
+                    return Err(
+                        "reconciled warm worker transcript disappeared before confirmation"
+                            .to_owned(),
+                    );
                 }
                 Err(error) => {
-                    return Err(ChildOutcome::error(format!(
-                        "reload reconciled warm worker transcript: {error}"
-                    )));
+                    return Err(format!("reload reconciled warm worker transcript: {error}"));
                 }
             };
             for delivery in initial_deliveries {
@@ -1417,10 +1415,10 @@ impl BambooRuntimeExecutor {
                         bamboo_domain::is_matching_session_message(message, &delivery.envelope)
                     })
                 {
-                    return Err(ChildOutcome::error(format!(
+                    return Err(format!(
                         "reconciled warm worker transcript lost durable proof for {}",
                         delivery.envelope.id
-                    )));
+                    ));
                 }
             }
             *session = reloaded;
@@ -1805,12 +1803,12 @@ impl ChildExecutor for BambooRuntimeExecutor {
             self.model.as_deref(),
         );
 
-        if let Err(outcome) = bamboo_domain::future::boxed_for_debug(|| {
+        if let Err(error) = bamboo_domain::future::boxed_for_debug(|| {
             self.seed_worker_session(&mut session, initial_deliveries)
         })
         .await
         {
-            return outcome;
+            return ChildOutcome::error(error);
         }
 
         if self.initial_input_release_required {
