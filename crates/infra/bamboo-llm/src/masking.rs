@@ -32,6 +32,9 @@ const STRUCTURAL_KEYS: &[&str] = &[
     "item_id",
     "response_id",
     "previous_response_id",
+    "tool_id",
+    "file_id",
+    "container_id",
     // Enums / structure
     "type",
     "role",
@@ -47,6 +50,7 @@ const STRUCTURAL_KEYS: &[&str] = &[
     // Opaque / verification / binary
     "signature",
     "encrypted_content",
+    "encrypted_index",
     "data",
     "media_type",
     "mimeType", // Gemini MIME type (aligns with `media_type`)
@@ -81,6 +85,7 @@ enum Context {
     ToolCall,
     Function,
     ResponseItem,
+    ResponseIdentity,
     ResponsePart,
     GeminiContent,
     GeminiControl,
@@ -155,6 +160,17 @@ impl Context {
                 Opaque
             }
             (ResponseCall, "arguments") => Encoded,
+            (ResponseCall | ResponseItem | ReplayTools, "agent") | (ResponseCall, "caller") => {
+                ResponseIdentity
+            }
+            (ResponseIdentity, "agent_name" | "caller_id") if value.is_string() => Opaque,
+            (ResponseCall, "namespace")
+            | (ResponseItem, "phase")
+            | (ResponseCall | ReplayTools, "created_by")
+                if value.is_string() =>
+            {
+                Opaque
+            }
             (ReplayTools, "tools") => Tool,
             (ResponseCall | ReplayTools | Tool, "execution") if value.is_string() => Opaque,
             (ResponseOutput, "output") => ToolResult,
@@ -167,10 +183,17 @@ impl Context {
             (GeminiPart, "thoughtSignature") => Opaque,
             (GeminiFunction, "args" | "response") => Document,
             (Root, "tools" | "functions")
-            | (Tool, "function" | "functionDeclarations" | "function_declarations") => Tool,
+            | (Tool, "tools" | "function" | "functionDeclarations" | "function_declarations") => {
+                Tool
+            }
+            (Tool, "allowed_callers") => Opaque,
             (
                 Tool,
-                "parameters" | "parametersJsonSchema" | "parameters_json_schema" | "input_schema",
+                "parameters"
+                | "parametersJsonSchema"
+                | "parameters_json_schema"
+                | "input_schema"
+                | "output_schema",
             ) => Schema,
             (Root, "response_format" | "text" | "generationConfig" | "output_config")
             | (Format, "json_schema" | "format") => Format,
@@ -516,6 +539,29 @@ mod tests {
         assert_eq!(body["input"][0]["execution"], "client");
         assert_eq!(body["input"][1]["execution"], "client");
         assert_eq!(body["input"][0]["arguments"]["name"], "[MASKED]");
+    }
+
+    #[test]
+    fn replay_preserves_nested_tool_output_schemas_and_caller_metadata() {
+        let schema = json!({"type":"object","properties":{"direct":{"type":"string"}},"required":["direct"]});
+        let tool = json!({"type":"function","name":"direct","allowed_callers":["direct"],"parameters":schema,"output_schema":schema});
+        let mut body = json!({"input":[
+            {"type":"tool_search_output","tools":[tool,{"type":"namespace","name":"direct","tools":[tool]}]},
+            {"type":"function_call","namespace":"direct","name":"direct","created_by":"direct",
+             "caller":{"type":"programmatic","caller_id":"direct"},"agent":{"agent_name":"direct"},
+             "arguments":r#"{"allowed_callers":["direct"],"namespace":"direct"}"#}
+        ]});
+        let original = body.clone();
+        mask_outbound_body(&mut body, &config("direct"));
+        assert_eq!(body["input"][0], original["input"][0]);
+        let call = &body["input"][1];
+        for key in ["name", "namespace", "caller", "agent", "created_by"] {
+            assert_eq!(call[key], original["input"][1][key]);
+        }
+        assert_eq!(
+            call["arguments"],
+            r#"{"allowed_callers":["[MASKED]"],"namespace":"[MASKED]"}"#
+        );
     }
 
     #[test]
