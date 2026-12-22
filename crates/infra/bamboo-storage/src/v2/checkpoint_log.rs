@@ -246,33 +246,50 @@ fn read_generation(path: &Path) -> io::Result<Vec<u8>> {
     Ok(raw)
 }
 
-// The queued revision fences newer saves, including saves from other stores.
-// Stage outside the lock. A contended writer wins, leaving a valid log that
-// the next idle pass or normal full save can compact.
-pub(super) async fn compact(
-    lock: PathBuf,
-    revision: PathBuf,
-    expected: String,
-    manifest: [u8; 32],
-) -> io::Result<()> {
-    let main = revision.with_file_name("session.json");
-    let path = main.clone();
-    let Some((original, staged, runtime)) =
-        tokio::task::spawn_blocking(move || -> io::Result<_> {
-            let original = read_generation(&path)?;
-            if !original.contains(&0) || super::cold_main::is_archived(&original) {
-                return Ok(None);
-            }
-            let bytes = decode(original.clone(), MAX_MAIN)?;
-            if ring::digest::digest(&SHA256, &bytes).as_ref() != manifest {
-                return Ok(None);
-            }
+/// Only a framed generation needs compaction. Keep the exact physical fence
+/// and the decoded manifest together, local to the running projection worker.
+/// The queue never owns either buffer.
+pub(super) struct Compaction {
+    original: Vec<u8>,
+    manifest: Vec<u8>,
+}
+
+impl Compaction {
+    pub(super) fn decode_for_projection(raw: Vec<u8>) -> io::Result<(Vec<u8>, Option<Self>)> {
+        if !raw.contains(&0) || super::cold_main::is_archived(&raw) {
+            return super::cold_main::decode(raw).map(|bytes| (bytes, None));
+        }
+        if raw.len() > MAX_FILE {
+            return Err(invalid());
+        }
+        let manifest = decode_log(&raw, MAX_MAIN)?;
+        Ok((
+            manifest.clone(),
+            Some(Self {
+                original: raw,
+                manifest,
+            }),
+        ))
+    }
+
+    // Stage outside the lock. Recheck revision and physical bytes under
+    // the try-lock so a pending writer always takes priority.
+    pub(super) async fn publish(
+        self,
+        lock: PathBuf,
+        revision: PathBuf,
+        expected: String,
+    ) -> io::Result<()> {
+        let main = revision.with_file_name("session.json");
+        let path = main.clone();
+        let Self { original, manifest } = self;
+        let (staged, runtime) = tokio::task::spawn_blocking(move || -> io::Result<_> {
             // Materialize the sidecar outside the writer lock. A runtime-only
             // update can replace the link without changing the search revision.
             let side = path.with_file_name(super::RUNTIME_SIDECAR_FILE);
             let runtime = match read_generation(&side) {
                 Ok(marker) if super::joint_runtime::linked(&marker) => {
-                    let projection = super::joint_runtime::resolve(&side, marker.clone())?;
+                    let projection = super::joint_runtime::resolve_manifest(&manifest, &marker)?;
                     Some((
                         marker,
                         StagedReplacement::prepare(&side, &projection, None)?,
@@ -280,38 +297,33 @@ pub(super) async fn compact(
                 }
                 _ => None,
             };
-            Ok(Some((
-                original,
-                StagedReplacement::prepare(&path, &bytes, None)?,
-                runtime,
-            )))
+            Ok((StagedReplacement::prepare(&path, &manifest, None)?, runtime))
         })
-        .await??
-    else {
-        return Ok(());
-    };
-    let guard =
-        match SessionStoreV2::open_session_write_lock_file_at(lock, SessionLockWait::Try).await {
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
-            result => result?,
-        };
-    tokio::task::spawn_blocking(move || {
-        let _guard = guard;
-        let mut actual = Vec::new();
-        history_log::open(&revision, false)?
-            .take((expected.len() + 1) as u64)
-            .read_to_end(&mut actual)?;
-        if actual == expected.as_bytes() && read_generation(&main)? == original {
-            if let Some((marker, side)) = runtime {
-                if read_generation(&side.path)? == marker {
-                    side.publish(|_| Ok(()))?;
+        .await??;
+        let guard =
+            match SessionStoreV2::open_session_write_lock_file_at(lock, SessionLockWait::Try).await
+            {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                result => result?,
+            };
+        tokio::task::spawn_blocking(move || {
+            let _guard = guard;
+            let mut actual = Vec::new();
+            history_log::open(&revision, false)?
+                .take((expected.len() + 1) as u64)
+                .read_to_end(&mut actual)?;
+            if actual == expected.as_bytes() && read_generation(&main)? == original {
+                if let Some((marker, side)) = runtime {
+                    if read_generation(&side.path)? == marker {
+                        side.publish(|_| Ok(()))?;
+                    }
                 }
+                staged.publish(|_| Ok(()))?;
             }
-            staged.publish(|_| Ok(()))?;
-        }
-        Ok(())
-    })
-    .await?
+            Ok(())
+        })
+        .await?
+    }
 }
 
 #[cfg(test)]
@@ -336,17 +348,16 @@ mod tests {
         let (pending, append) = prepare(&main, &expected, None)?;
         append.unwrap().commit(pending, |_| Ok(()))?;
         let bytes = std::fs::read(&main)?;
-        let digest = ring::digest::digest(&SHA256, &decode(bytes.clone(), MAX_MAIN)?);
-        compact(lock.clone(), revision.clone(), "current".into(), [0; 32]).await?;
-        assert_eq!(std::fs::read(&main)?, bytes);
         let run = |key: &str| {
-            compact(
-                lock.clone(),
-                revision.clone(),
-                key.to_owned(),
-                digest.as_ref().try_into().unwrap(),
-            )
+            let (_, plan) = Compaction::decode_for_projection(bytes.clone()).unwrap();
+            plan.unwrap()
+                .publish(lock.clone(), revision.clone(), key.to_owned())
         };
+        // A newer Main can appear even if the writer has not advanced the marker yet.
+        std::fs::write(&main, &expected)?;
+        run("current").await?;
+        assert_eq!(std::fs::read(&main)?, expected);
+        std::fs::write(&main, &bytes)?;
         run("stale").await?;
         assert_eq!(std::fs::read(&main)?, bytes);
         let held =

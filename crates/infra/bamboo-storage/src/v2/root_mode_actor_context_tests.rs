@@ -1430,3 +1430,31 @@ async fn checkpoint_projection_indexes_the_committed_manifest_and_compacts_on_fl
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn running_checkpoint_reloads_a_viewed_tail_only_on_demand() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let store = Arc::new(SessionStoreV2::new(home.path().into()).await?);
+    let root = running_checkpoint("viewed-tail");
+    store.save_session(&root).await?;
+    let owner = activate(&store, &root).await;
+    let bound = crate::session_merge::LockedSessionStore::new(store.clone())
+        .bind_root_actor_writer(owner, Arc::new(|_| {}))?;
+    let mut session = store.load_session(&root.id).await?.unwrap();
+    let initial = store.load_recent_session_history(&root.id).await?.unwrap();
+    let reads = || store.recent_history_cold_reads.load(Ordering::Relaxed);
+    let before = reads();
+    for text in ["first append", "second append"] {
+        session.add_message(Message::user(text));
+        bound.checkpoint_runtime_session(&mut session).await?;
+    }
+    assert_eq!(reads(), before);
+    let window = store.load_recent_session_history(&root.id).await?.unwrap();
+    assert_eq!(window.total_message_count, initial.total_message_count + 2);
+    assert_eq!(window.messages.last().unwrap().content, "second append");
+    assert!(reads() > before);
+    store.flush_search_index().await;
+    let compacted = store.load_recent_session_history(&root.id).await?.unwrap();
+    assert_eq!(compacted.messages, window.messages);
+    Ok(())
+}

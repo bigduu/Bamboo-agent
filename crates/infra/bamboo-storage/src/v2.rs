@@ -10286,9 +10286,15 @@ impl SessionStoreV2 {
                 ));
             }
         }
-        let manifest = match &main {
+        // Choose projection ownership before publication. Advancing the
+        // revision and the local Session list remains part of the write.
+        let checkpoint = match &main {
             default_actor_context::MainWrite::Staged(staged) if incremental => {
-                Some(staged.manifest_digest()?)
+                // A late failure can leave a complete record on disk. Evict
+                // before the first possible append, including cancellation.
+                let manifest = staged.manifest_digest()?;
+                recent_history::invalidate(&path);
+                Some(manifest)
             }
             _ => None,
         };
@@ -10364,7 +10370,7 @@ impl SessionStoreV2 {
         stages.index_publication = index_started.elapsed();
 
         let enqueue_started = Instant::now();
-        let search_generation = if let Some(manifest) = manifest {
+        let search_generation = if let Some(manifest) = checkpoint {
             self.search_index_queue
                 .enqueue(SearchIndexMutation::Checkpoint(
                     checkpoint_projection::CheckpointProjection {
@@ -10376,11 +10382,13 @@ impl SessionStoreV2 {
                     },
                 ))
         } else {
-            self.search_index_queue
-                .enqueue_upsert(session, revision_path, revision)
+            let generation =
+                self.search_index_queue
+                    .enqueue_upsert(session, revision_path, revision);
+            self.publish_recent_history(&path, session).await;
+            generation
         };
         stages.search_enqueue = enqueue_started.elapsed();
-        self.publish_recent_history(&path, session).await;
         let index_entry_count = self.index.read().await.sessions.len();
         self.persistence_metrics
             .record_provider_transcript(&persisted.provider_transcript);

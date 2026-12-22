@@ -1069,6 +1069,21 @@ fn project_tool_history(messages: &mut [Message], results: &ToolHistoryProjectio
     }
 }
 
+fn projected_message_tokens(
+    prepared_context: &PreparedContext,
+    history: &headless_receipts::TranscriptProjection,
+) -> u32 {
+    let counter = TiktokenTokenCounter::default();
+    let message_counter = ProviderPreparedTokenCounter(&counter);
+    if history.is_empty() {
+        message_counter.count_messages(&prepared_context.messages)
+    } else {
+        let mut projected = prepared_context.messages.clone();
+        history.apply(&mut projected);
+        message_counter.count_messages(&projected)
+    }
+}
+
 /// Project the exact PromptIR message input after ledger reconciliation without
 /// mutating the live session. Context preparation uses this shadow pass to
 /// reserve space for snapshots that are created only after ordinary message
@@ -1128,15 +1143,7 @@ pub(super) async fn project_request_usage_with_context_hash(
     );
     // Use exactly the replacements applied to this IR. Re-querying a live
     // archive here could yield a different set of available output logs.
-    let counter = TiktokenTokenCounter::default();
-    let message_counter = ProviderPreparedTokenCounter(&counter);
-    let prepared_message_input_tokens = if history.is_empty() {
-        message_counter.count_messages(&prepared_context.messages)
-    } else {
-        let mut projected = prepared_context.messages.clone();
-        history.apply(&mut projected);
-        message_counter.count_messages(&projected)
-    };
+    let prepared_message_input_tokens = projected_message_tokens(prepared_context, &history);
     let tool_footprint = llm
         .provider_visible_tool_footprint(&envelope.ir, wire_schemas.as_ref(), model, required_tool)
         .await
@@ -1229,6 +1236,7 @@ fn hash_projection_context_blocks<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn build_request_envelope_reconciled_for_loading_mode<'a>(
     session: &mut Session,
     prepared_context: &PreparedContext,
@@ -2380,7 +2388,7 @@ pub(super) async fn execute_llm_stream(
         session,
         config,
         llm,
-        prepared_context,
+        prepared_context.clone(),
         None,
         tool_schemas,
         frame,
@@ -2450,7 +2458,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     session: &mut Session,
     config: &AgentLoopConfig,
     llm: &Arc<dyn LLMProvider>,
-    prepared_context: &PreparedContext,
+    mut prepared_context: PreparedContext,
     mut evidence: Option<super::context_preparation::EvidenceCandidate>,
     tool_schemas: &[ToolSchema],
     frame: &LlmStreamFrame<'_>,
@@ -2468,7 +2476,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
 
     let llm_started_at = std::time::Instant::now();
     let base_tool_schemas = tool_schemas;
-    let mut prepared_context = prepared_context.clone();
+    let mut refit_pass = 0;
     let disconnect = frame
         .output_limit_recovery
         .and_then(|policy| policy.disconnect);
@@ -2580,7 +2588,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         let mut draft = RequestDraft::begin(session);
         let session = &mut *draft.session;
         let mut observation_checkpoint = None;
-        let prepared_envelope = build_request_envelope_reconciled_for_loading_mode(
+        let (prepared_envelope, history) = build_request_envelope_with_context_hashes(
             session,
             request_context,
             config,
@@ -2595,6 +2603,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 .chain(convergence_hint)
                 .chain(resume_hint)
                 .chain(acceptance.advisory()),
+            None,
         );
         // `prepare_round_context` reserves the already-durable ledger history. The
         // reconciliation above can append a new host-state snapshot, so verify the
@@ -2620,7 +2629,42 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 )));
             }
         };
-        let final_usage = measure_request_usage(session, &prepared_envelope, &tool_footprint);
+        let mut final_usage = measure_request_usage(session, &prepared_envelope, &tool_footprint);
+        if round.fit_at_dispatch {
+            if final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES {
+                round
+                    .deadline
+                    .finish(crate::runtime::context_compaction::recovery::Dispatch::CannotFit);
+                return Err(AgentError::Budget(format!(
+                    "projected model-context ledger exceeds byte limit: ledger_bytes={}, ledger_byte_limit={MAX_MODEL_CONTEXT_RENDERED_BYTES}",
+                    final_usage.ledger_rendered_bytes
+                )));
+            }
+            if final_usage.input_tokens > budget.max_request_input_tokens() {
+                final_usage.prepared_message_input_tokens =
+                    projected_message_tokens(&prepared_context, &history);
+                draft.restore();
+                prepared_context = super::context_preparation::refit_provider_request(
+                    draft.session,
+                    config,
+                    prepared_context,
+                    &budget,
+                    &final_usage,
+                    &mut refit_pass,
+                    &round.deadline,
+                )?;
+                super::context_preparation::verify_fitted_history(
+                    draft.session,
+                    &prepared_context,
+                    &round.deadline,
+                    &mut None,
+                )?;
+                continue;
+            }
+            tracing::debug!(target:"bamboo.request_preparation",phase="dispatch_fit",
+                refit_pass, "Budget checked against the outgoing request");
+        }
+        drop(history);
         let output_plan = super::token_budget::RoundOutputPlan::resolve(
             &budget,
             final_usage.input_tokens,
@@ -2812,6 +2856,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                         )
                         .await?
                     };
+                    refit_pass = 0;
                     budget = reprepared.budget;
                     prepared_context = reprepared.prepared_context;
                     evidence = reprepared.evidence;

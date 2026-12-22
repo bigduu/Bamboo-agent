@@ -320,6 +320,17 @@ and `cargo test --locked -p bamboo-storage --lib -- model_call_usage`.
 
 ### Request preparation and publication
 
+An ordinary StateFirst round uses the archive trigger on active history
+and fits the outgoing request after tool selection. Look for
+`dispatch_fit` and check the provider footprint against the sent request.
+When it exceeds the input limit, restore the ledger before refitting the
+already transformed messages. Preserve the latest user message and intact
+history when required. A checkpoint rebase forces fresh wire preparation.
+Standalone estimates, retrieval evidence, summary fallback, special
+advisories and retries retain their separate projection.
+
+Run `cargo test --locked -p bamboo-engine --lib -- dispatch_fit_`.
+
 A request draft owns the previous context ledger, native transcript and
 update time until confirmation. Drop the future during preparation and
 during a blocked write. Check that an incomplete merge, rejected checkpoint
@@ -438,6 +449,16 @@ writes. Multiple sessions in one process serialize the final validation
 and replacement of the same path. External programs do not participate.
 
 ### Active Root checkpoint timings
+
+An incremental commit retires the cached recent history before the first
+possible Main append. The next history read loads a versioned tail. Local
+Session list publication and the search revision still complete under
+the writer. The coalesced worker decodes one generation for search and
+compaction. Before replacing files it tries the writer lock and checks the
+revision, original Main bytes and any linked runtime marker again. A
+busy writer or stale generation leaves the newer files alone.
+
+Run `cargo test --locked -p bamboo-storage --lib -- running_checkpoint_reloads incremental_compaction checkpoint_projection`.
 
 In a debug CLI trace, group the following events by tool round. For
 `observation_intent_deferred`, include events through `observation_confirmed`

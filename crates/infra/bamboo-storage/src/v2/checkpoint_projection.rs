@@ -11,6 +11,11 @@ pub(super) struct CheckpointProjection {
     pub(super) manifest: [u8; 32],
 }
 
+struct VerifiedCheckpoint {
+    session: Arc<Session>,
+    compaction: Option<checkpoint_log::Compaction>,
+}
+
 impl CheckpointProjection {
     pub(super) async fn apply(&self, index: &SessionSearchIndex) -> io::Result<()> {
         let path = self.revision_path.clone();
@@ -18,7 +23,11 @@ impl CheckpointProjection {
         let manifest = self.manifest;
         let snapshot =
             tokio::task::spawn_blocking(move || Self::read(&path, &revision, &manifest)).await??;
-        let Some(session) = snapshot else {
+        let Some(VerifiedCheckpoint {
+            session,
+            compaction,
+        }) = snapshot
+        else {
             return Ok(());
         };
         if session.id != self.session_id || session.kind != SessionKind::Root {
@@ -28,12 +37,19 @@ impl CheckpointProjection {
         // independently rechecks the exact generation under a try-lock.
         let (indexed, compacted) = tokio::join!(
             index.upsert_session_if_current(session, &self.revision_path, &self.revision),
-            checkpoint_log::compact(
-                self.lock.clone(),
-                self.revision_path.clone(),
-                self.revision.clone(),
-                self.manifest,
-            ),
+            async {
+                match compaction {
+                    Some(plan) => {
+                        plan.publish(
+                            self.lock.clone(),
+                            self.revision_path.clone(),
+                            self.revision.clone(),
+                        )
+                        .await
+                    }
+                    None => Ok(()),
+                }
+            },
         );
         if let Err(error) = compacted {
             tracing::debug!(%error,session_id=%self.session_id,"leaving valid checkpoint for later compaction");
@@ -41,7 +57,11 @@ impl CheckpointProjection {
         indexed
     }
 
-    fn read(path: &Path, revision: &str, manifest: &[u8; 32]) -> io::Result<Option<Arc<Session>>> {
+    fn read(
+        path: &Path,
+        revision: &str,
+        manifest: &[u8; 32],
+    ) -> io::Result<Option<VerifiedCheckpoint>> {
         use std::io::Read;
         let mut current = Vec::new();
         history_log::open(path, false)?
@@ -53,14 +73,17 @@ impl CheckpointProjection {
         let main = path.with_file_name("session.json");
         let mut raw = Vec::new();
         history_log::open(&main, false)?.read_to_end(&mut raw)?;
-        let bytes = cold_main::decode(raw)?;
+        let (bytes, compaction) = checkpoint_log::Compaction::decode_for_projection(raw)?;
         // A writer may have replaced Main and failed before advancing the
         // revision. Never index that later commit under the older marker.
         if <[u8; 32]>::from(Sha256::digest(&bytes)) != *manifest {
             return Ok(None);
         }
         let hydrated = history_log::hydrate(&main, bytes, usize::MAX)?;
-        Ok(Some(Arc::new(control_main::full_session(&hydrated)?)))
+        Ok(Some(VerifiedCheckpoint {
+            session: Arc::new(control_main::full_session(&hydrated)?),
+            compaction,
+        }))
     }
 }
 

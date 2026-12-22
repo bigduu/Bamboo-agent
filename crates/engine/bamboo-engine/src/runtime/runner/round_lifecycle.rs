@@ -614,7 +614,27 @@ pub(crate) async fn execute_llm_round(
     // Scope prepared image descriptions to this request. A configuration reused
     // across rounds must never serve a description produced for another request.
     config.vision_description_reuse.clear();
-    let preparation = context_preparation::RoundPreparation::default();
+    // The archive trigger still runs on active history. Only the ordinary
+    // StateFirst path has no evidence candidate or special wire to budget
+    // separately. Keep the final authority and provider checks in dispatch.
+    let preparation = context_preparation::RoundPreparation::for_request(
+        config.context_management.strategy == ContextManagementStrategy::StateFirst
+            && config.context_management.retrieval_window.fallback_strategy
+                == bamboo_config::ContextManagementFallbackStrategy::None
+            && config.model_name.as_deref() == Some(model_name)
+            && session.kind == SessionKind::Root
+            && session.authority_identity.is_ordinary()
+            && session.force_manual_compression.is_none()
+            && observation_progress_hint.is_none()
+            && output_limit_recovery.is_none_or(|p| {
+                p.retry.is_none()
+                    && p.task_split.is_none()
+                    && !p.standalone_discovery
+                    && !p.tools_disabled()
+                    && p.acceptance.advisory().is_none()
+                    && p.disconnect.is_none_or(|d| d.get().is_none())
+            }),
+    );
     let is_recovery = output_limit_recovery.is_some_and(|policy| policy.retry.is_some());
     let prepared = if is_recovery {
         boxed_for_debug(|| {
@@ -680,7 +700,7 @@ pub(crate) async fn execute_llm_round(
             session,
             config,
             llm,
-            &prepared.prepared_context,
+            prepared.prepared_context,
             prepared.evidence,
             tool_schemas,
             &frame,

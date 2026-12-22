@@ -43,6 +43,12 @@ impl RequestDraft<'_> {
 
 impl Drop for RequestDraft<'_> {
     fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+impl RequestDraft<'_> {
+    pub(super) fn restore(&mut self) {
         if let Some(prior) = self.prior.take() {
             self.session.model_context_state = prior.context;
             self.session.provider_transcript = prior.native;

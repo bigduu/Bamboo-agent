@@ -92,6 +92,12 @@ pub(super) fn canonical(runtime: &Session) -> io::Result<Vec<u8>> {
     Ok(serde_json::to_vec(&value)?)
 }
 
+/// The projection worker already owns the decoded manifest, and will
+/// recheck both physical files under the writer before replacing either.
+pub(super) fn resolve_manifest(manifest: &[u8], marker: &[u8]) -> io::Result<Vec<u8>> {
+    canonical(&project(&control(manifest)?, marker)?)
+}
+
 pub(super) fn resolve(path: &Path, bytes: Vec<u8>) -> io::Result<Vec<u8>> {
     if !linked(&bytes) {
         return Ok(bytes);

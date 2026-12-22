@@ -406,6 +406,18 @@ pub(super) use crate::runtime::context_compaction::recovery::RoundSummaryDeadlin
 pub(super) struct RoundPreparation {
     pub deadline: RoundSummaryDeadline,
     semantic: bamboo_compression::retrieval_window::SemanticRecovery,
+    // Standalone fits and evidence selection need a projection before returning.
+    // A normal dispatch can instead fit the very IR it will send.
+    pub(super) fit_at_dispatch: bool,
+}
+
+impl RoundPreparation {
+    pub(super) fn for_request(fit_at_dispatch: bool) -> Self {
+        Self {
+            fit_at_dispatch,
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -5005,6 +5017,122 @@ pub(super) async fn prepare_round_context(
     .await
 }
 
+pub(super) fn verify_fitted_history(
+    session: &Session,
+    prepared_context: &PreparedContext,
+    round_deadline: &RoundSummaryDeadline,
+    automatic_summary_failure: &mut Option<AgentError>,
+) -> Result<(), AgentError> {
+    if !prepared_context.truncation_occurred {
+        return Ok(());
+    }
+    if round_deadline.requires_intact_input() {
+        round_deadline.finish(Dispatch::CannotFit);
+        let message = if round_deadline.summary_timed_out() {
+            "Context summary interrupted because the time limit was reached. The original request is too large to send intact. Retry the turn or shorten the input."
+        } else {
+            "The original request does not fit after automatic compaction was declined"
+        };
+        return Err(AgentError::Budget(message.into()));
+    }
+    // Failed compaction never authorizes dropping messages from this
+    // request. Check both the initial fit and every exact provider refit.
+    if let Some(error) = automatic_summary_failure.take() {
+        return Err(error);
+    }
+    let latest_user_id = session
+        .messages
+        .iter()
+        .rev()
+        .find(|message| {
+            message.role == Role::User
+                && !message.compressed
+                && !bamboo_domain::is_system_resume_message(message)
+        })
+        .map(|message| message.id.as_str());
+
+    if latest_user_id.is_some_and(|id| {
+        !prepared_context
+            .messages
+            .iter()
+            .any(|message| message.id == id)
+    }) {
+        return Err(AgentError::Budget(
+            "the latest user message does not fit in the model input budget".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Use only the transformed messages that produced this projection. Never
+/// repeat an image transform or fit against an uncommitted request ledger.
+pub(super) fn refit_provider_request(
+    session: &Session,
+    config: &AgentLoopConfig,
+    prepared_context: PreparedContext,
+    budget: &TokenBudget,
+    projected: &super::stream_execution::ProjectedRequestUsage,
+    refit_pass: &mut usize,
+    round_deadline: &RoundSummaryDeadline,
+) -> Result<PreparedContext, AgentError> {
+    let request_input_limit = budget.max_request_input_tokens();
+    let cannot_fit = |_: &AgentError| round_deadline.finish(Dispatch::CannotFit);
+    let counter = TiktokenTokenCounter::default();
+    let refit_counter = ProviderPreparedTokenCounter(&counter);
+    if *refit_pass >= MAX_PROJECTED_REQUEST_REFIT_PASSES {
+        round_deadline.finish(Dispatch::CannotFit);
+        return Err(AgentError::Budget(format!(
+                "projected known provider-visible request remains over budget after {refit_pass} refit passes: message_input_tokens={}, tool_schema_input_tokens={}, input_tokens={}, input_limit={request_input_limit}, tool_schema_late_bound_segments={}",
+                projected.message_input_tokens,
+                projected.tool_schema_input_tokens,
+                projected.input_tokens,
+                projected.tool_schema_late_bound_segment_count,
+            )));
+    }
+
+    let deficit_tokens = projected.input_tokens.saturating_sub(request_input_limit);
+    let prepared_message_tokens = projected.prepared_message_input_tokens;
+    // The projection is the transformed messages plus provider-visible
+    // material outside that vector. Subtract the messages directly to get
+    // the exact fixed reservation. Deriving it via unused input-window space
+    // would over-reserve when Vision expansion makes the transformed
+    // candidate itself larger than the input limit.
+    let refit_fixed_tokens = projected
+        .input_tokens
+        .saturating_sub(prepared_message_tokens);
+    *refit_pass += 1;
+    tracing::info!(
+        session_id = %session.id,
+        refit_pass = *refit_pass,
+        projected_input_tokens = projected.input_tokens,
+        message_input_tokens = projected.message_input_tokens,
+        tool_schema_input_tokens = projected.tool_schema_input_tokens,
+        tool_schema_late_bound_segments = projected.tool_schema_late_bound_segment_count,
+        request_input_limit,
+        deficit_tokens,
+        prepared_message_tokens,
+        refit_fixed_tokens,
+        "projected model-context snapshots exceeded the exact PromptIR window; refitting transformed transcript"
+    );
+    refit_transformed_context(
+            session,
+            config,
+            prepared_context,
+            budget,
+            &refit_counter,
+            refit_fixed_tokens,
+        )
+        .inspect_err(cannot_fit).map_err(|error| {
+            AgentError::Budget(format!(
+                "known provider-visible request cannot be refitted: message_input_tokens={}, tool_schema_input_tokens={}, input_tokens={}, input_limit={request_input_limit}, tool_schema_late_bound_segments={}, cause={error}",
+                projected.message_input_tokens,
+                projected.tool_schema_input_tokens,
+                projected.input_tokens,
+                projected.tool_schema_late_bound_segment_count,
+            ))
+        })
+}
+
 pub(super) async fn prepare_round_context_with_summary_deadline(
     session: &mut Session,
     config: &AgentLoopConfig,
@@ -5383,45 +5511,15 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
         &mut prepared_context.messages,
     );
 
-    let latest_user_id = session
-        .messages
-        .iter()
-        .rev()
-        .find(|message| {
-            message.role == Role::User
-                && !message.compressed
-                && !bamboo_domain::is_system_resume_message(message)
-        })
-        .map(|message| message.id.as_str());
-    let refit_counter = ProviderPreparedTokenCounter(&counter);
     let evidence = loop {
-        if prepared_context.truncation_occurred && round_deadline.requires_intact_input() {
-            round_deadline.finish(Dispatch::CannotFit);
-            let message = if round_deadline.summary_timed_out() {
-                "Context summary interrupted because the time limit was reached. The original request is too large to send intact. Retry the turn or shorten the input."
-            } else {
-                "The original request does not fit after automatic compaction was declined"
-            };
-            return Err(AgentError::Budget(message.into()));
-        }
-        // Failed compaction never authorizes dropping messages from this
-        // request. Check both the initial fit and every exact provider refit.
-        if let Some(error) =
-            automatic_summary_failure.take_if(|_| prepared_context.truncation_occurred)
-        {
-            return Err(error);
-        }
-        if prepared_context.truncation_occurred
-            && latest_user_id.is_some_and(|id| {
-                !prepared_context
-                    .messages
-                    .iter()
-                    .any(|message| message.id == id)
-            })
-        {
-            return Err(AgentError::Budget(
-                "the latest user message does not fit in the model input budget".into(),
-            ));
+        verify_fitted_history(
+            session,
+            &prepared_context,
+            round_deadline,
+            &mut automatic_summary_failure,
+        )?;
+        if round.fit_at_dispatch && automatic_summary_failure.is_none() {
+            break None;
         }
         // Reconciliation may append snapshots that did not exist when the
         // durable ledger was measured above, especially after retention or
@@ -5473,58 +5571,15 @@ pub(super) async fn prepare_round_context_with_summary_deadline(
                 None
             };
         }
-        if refit_pass >= MAX_PROJECTED_REQUEST_REFIT_PASSES {
-            round_deadline.finish(Dispatch::CannotFit);
-            return Err(AgentError::Budget(format!(
-                "projected known provider-visible request remains over budget after {refit_pass} refit passes: message_input_tokens={}, tool_schema_input_tokens={}, input_tokens={}, input_limit={request_input_limit}, tool_schema_late_bound_segments={}",
-                projected.message_input_tokens,
-                projected.tool_schema_input_tokens,
-                projected.input_tokens,
-                projected.tool_schema_late_bound_segment_count,
-            )));
-        }
-
-        let deficit_tokens = projected.input_tokens.saturating_sub(request_input_limit);
-        let prepared_message_tokens = projected.prepared_message_input_tokens;
-        // The projection is the transformed messages plus provider-visible
-        // material outside that vector. Subtract the messages directly to get
-        // the exact fixed reservation. Deriving it via unused input-window space
-        // would over-reserve when Vision expansion makes the transformed
-        // candidate itself larger than the input limit.
-        let refit_fixed_tokens = projected
-            .input_tokens
-            .saturating_sub(prepared_message_tokens);
-        refit_pass += 1;
-        tracing::info!(
-            session_id = %session.id,
-            refit_pass,
-            projected_input_tokens = projected.input_tokens,
-            message_input_tokens = projected.message_input_tokens,
-            tool_schema_input_tokens = projected.tool_schema_input_tokens,
-            tool_schema_late_bound_segments = projected.tool_schema_late_bound_segment_count,
-            request_input_limit,
-            deficit_tokens,
-            prepared_message_tokens,
-            refit_fixed_tokens,
-            "projected model-context snapshots exceeded the exact PromptIR window; refitting transformed transcript"
-        );
-        prepared_context = refit_transformed_context(
+        prepared_context = refit_provider_request(
             session,
             config,
             prepared_context,
             &budget,
-            &refit_counter,
-            refit_fixed_tokens,
-        )
-        .inspect_err(cannot_fit).map_err(|error| {
-            AgentError::Budget(format!(
-                "known provider-visible request cannot be refitted: message_input_tokens={}, tool_schema_input_tokens={}, input_tokens={}, input_limit={request_input_limit}, tool_schema_late_bound_segments={}, cause={error}",
-                projected.message_input_tokens,
-                projected.tool_schema_input_tokens,
-                projected.input_tokens,
-                projected.tool_schema_late_bound_segment_count,
-            ))
-        })?;
+            &projected,
+            &mut refit_pass,
+            round_deadline,
+        )?;
     };
 
     if matches!(
