@@ -3598,7 +3598,15 @@ async fn create_with_wait_true_suspends_and_registers_wait() {
 #[tokio::test]
 async fn compact_and_legacy_child_waits_reject_a_live_exec_without_consuming_it() {
     let harness = build_test_harness().await;
-    let owner = &harness.parent_session_id;
+    // The shell workspace registry is process-wide. Other harnesses reuse
+    // "root-session" and can remove their temporary directories concurrently.
+    let session = Session::new(format!("exec-wait-{}", Uuid::new_v4()), "gpt-5");
+    harness.storage.save_session(&session).await.unwrap();
+    let owner = &session.id;
+    bamboo_agent_core::workspace_state::publish_resolved_workspace(
+        owner,
+        harness.workspace_path.clone(),
+    );
     let ToolOutcome::Completed(start) = bamboo_tools::tools::ExecCommandTool::new()
         .invoke(
             json!({"cmd":"cat","interactive":true,"yield_time_ms":250}),
