@@ -11,9 +11,13 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 #[cfg(target_os = "macos")]
+mod launch;
+#[cfg(target_os = "macos")]
 pub(super) mod macos;
 #[cfg(target_os = "macos")]
 pub(super) mod stage;
+#[cfg(target_os = "macos")]
+pub(super) mod verification;
 
 #[cfg(target_os = "macos")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

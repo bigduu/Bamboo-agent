@@ -1,17 +1,14 @@
 use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     time::Duration,
 };
 use tokio::time::Instant;
 
 use crate::host_readiness::{current_log_tail, HealthProbe, LOG_TAIL_BYTES};
+use crate::listener_discovery::ListenerDiscovery;
 pub(super) use crate::root_probe_evidence::{observe_http, HttpEvidence};
-
-#[path = "listener_discovery.rs"]
-mod listener_discovery;
-use listener_discovery::ListenerDiscovery;
 
 const STARTUP_BUDGET: Duration = Duration::from_secs(30);
 const PROBE_INTERVAL: Duration = Duration::from_millis(30);
@@ -65,20 +62,8 @@ fn start_on_port(data: &Path, generation: usize, port: u16) -> Host {
         log: path,
         log_start: log.metadata().unwrap().len(),
     };
-    let process = Command::new(env!("CARGO_BIN_EXE_bamboo"))
-        .args([
-            "serve",
-            "--bind",
-            "127.0.0.1",
-            "--port",
-            &port.to_string(),
-            "--workers",
-            "1",
-            "--data-dir",
-        ])
-        .arg(data)
-        .current_dir(data)
-        .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
+    let process = crate::actor_host::serve(data, port)
+        .args(["--workers", "1"])
         .env("RUST_LOG", "info")
         .stdout(Stdio::from(log.try_clone().unwrap()))
         .stderr(Stdio::from(log))
@@ -179,8 +164,8 @@ impl Drop for Host {
 
 #[cfg(test)]
 mod tests {
-    use super::listener_discovery::{announced_address, DISCOVERY_READ_BYTES};
     use super::*;
+    use crate::listener_discovery::{announced_address, DISCOVERY_READ_BYTES};
     use actix_web::{web, App, HttpResponse, HttpServer};
     use std::sync::{
         atomic::{AtomicUsize, Ordering},
@@ -346,6 +331,16 @@ mod tests {
         let restarted_base = restarted.ready(&client).await.unwrap();
         assert_ne!(restarted_base, second_base);
         assert_ne!(restarted_base, format!("http://{peer}/api/v1"));
+        let embedded = bamboo_server::services::frontend_package::has_embedded_frontend_package();
+        for data in [&first_data, &second_data] {
+            assert_eq!(data.join("fixture-static").is_dir(), embedded);
+            if embedded {
+                assert!(
+                    !data.join("frontend").try_exists().unwrap(),
+                    "an Actor fixture unpacked the embedded UI"
+                );
+            }
+        }
         assert_eq!(calls.load(Ordering::SeqCst), 0, "never probe a stale peer");
         drop(restarted);
         drop(second);

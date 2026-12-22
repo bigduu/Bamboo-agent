@@ -1,15 +1,17 @@
 <h1>
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/bamboo-logo-dark.svg">
-    <img src="./docs/assets/bamboo-logo-light.svg" width="320" alt="Bamboo 班布">
+    <img src="./docs/assets/bamboo-logo-light.svg" width="320" alt="班布 Bamboo">
   </picture>
 </h1>
 
-我们想把班布做成最先进的开源 Agent Harness，用 Rust 把运行开销做低。同一套引擎可以在终端跑，通过 HTTP 调用，也能用 SDK 嵌进自己的应用。模型和工具按需要配置，会话保存在本地。
+[快速开始](#开始使用) · [Supervisor](#supervisor) · [HTTP 和 SDK](#接入应用) · [评测](#评测) · [English](./README.md)
 
-一个任务拆到多个会话后，来回切换、追进度、收结果都费时间。把目标交给 [Supervisor](#supervisor)，它会分派任务、跟进进度、收集结果。你可以查看各会话的执行记录，按需审批和验收。
+**在终端运行智能体，也可以把它接入自己的应用。** 班布是用 Rust 编写的智能体运行时。选好模型后，它可以读写文件、执行命令、调用 MCP 工具。会话保存在本机，执行过程可以实时查看。
 
-[快速开始](#开始使用) · [接入应用](#接入应用) · [评测](#评测) · [本地记忆](#本地记忆) · [架构](#架构) · [参与贡献](#参与贡献) · [English](./README.md)
+![班布启动会话、读取 README.md，返回测试命令。](docs/demos/cli-zh.svg)
+
+*动画回放了班布 CLI 2026.12.21 的部分事件。本地测试接口请求读取示例文件，班布实际读取了文件，接口再按预设返回答案。*
 
 ## 开始使用
 
@@ -39,45 +41,38 @@ cargo install bamboo-agent --locked
 bamboo init
 ```
 
-进入一个在 `README.md` 中写明测试命令的项目，请班布读取这条命令。
+进入一个在 README 中写明测试命令的项目目录，运行下面的命令。
 
-```bash
-cd "/path/to/sample-project"
-bamboo -p "读取 $PWD/README.md，原样告诉我运行本项目测试的命令。请勿修改文件。"
+```sh
+bamboo -p "读 README.md，只返回测试命令。"
 ```
 
-```text
-Read README.md
-Run the tests using the following command: `python3 -m unittest discover -s tests`
-```
+示例项目返回了 `python3 -m unittest discover -s tests`。想在脚本里跟踪工具调用和最终结果，给命令加上 `--stream-json`。只需要一个结果对象时，用 `--json`。
 
-班布 CLI 输出摘录，模型回复保留原文。
-
-想在浏览器里对话，用带前端的版本运行 `bamboo serve`，再打开 [localhost:9562](http://127.0.0.1:9562)。[CLI 指南](./docs/guides/GETTING_STARTED.md#a-headless-one-shot-fastest-way-to-see-it-work) · [自定义模型配置](./docs/config-reference.md#choosing-a-provider-and-model)
-
-## 接入应用
-
-```mermaid
-flowchart TD
-    Client["终端 · HTTP · Rust SDK"] <-->|请求 / 回复和事件| Bamboo["班布 Agent 循环 · 本地会话"]
-    Bamboo <-->|上下文、文本和工具请求| Router["选择提供方和模型"]
-    Router <-->|请求和回复| Provider["大模型接口 · OpenAI 兼容（含本地） · Anthropic · Gemini"]
-    Bamboo <-->|检查权限 / 返回工具结果| Tools["项目工具和 MCP"]
-```
-
-[HTTP 示例](./docs/guides/GETTING_STARTED.md#b-http-server--curl) · [API 参考](./docs/guides/API.md) · [Rust SDK 示例](./examples/sdk_quickstart.rs) · [Python、JavaScript、TypeScript、Go 和 Java SDK](./sdk/) · [模型配置](./docs/config-reference.md#choosing-a-provider-and-model)
+在配置模型之前，也可以用 `bamboo -p "ping" --echo` 检查本地通信。这条命令不会调用模型。[CLI 指南](./docs/guides/GETTING_STARTED.md#a-headless-one-shot-fastest-way-to-see-it-work) · [自定义模型配置](./docs/config-reference.md#choosing-a-provider-and-model)
 
 ## Supervisor
 
-```mermaid
-flowchart TD
-    User["用户"] <-->|任务 / 结果| Supervisor["Supervisor"]
-    Supervisor <-->|派发 / 执行证据| Work["Work · 目标和验收"]
-    Work <-->|任务分配 / 提交结果| Session["执行会话 · 隔离工作树 · 独立权限"]
-    Supervisor <-->|规划和复核| Child["子代理"]
-```
+需要几个会话协作时，把目标交给 Supervisor。例如，发布前让一个会话检查构建，另一个核对安装指南。你可以分别查看它们提交的证据，再决定是否验收。
+
+![流程示意。Supervisor 分派两项检查，汇总构建日志和文档中遗漏的配置步骤，交给用户复核。](docs/demos/supervisor-zh.svg)
+
+*流程示例。每个执行会话有各自的权限，提交的结果仍需复核。*
+
+[动手试试](https://bigduu.github.io/Pavilion/tour/?lang=zh) · 分派两个子代理，补上缺失的封面，再决定是否允许执行 `npm test`。交互示例在浏览器本地运行。
 
 [Supervisor 的职责](./docs/supervisor-identity.md#model-role-and-thinking-mode) · [Work 操作](./docs/guides/TICKET_CONTROLS.md) · [子代理配置](./docs/config-reference.md#sub-agents--external-cli-executors)
+
+## 接入应用
+
+| 需求 | 从哪里开始 |
+| --- | --- |
+| 通过 HTTP 提供智能体服务 | 运行 `bamboo serve`，查看 [curl 示例](./docs/guides/GETTING_STARTED.md#b-http-server--curl)或 [API 参考](./docs/guides/API.md)。 |
+| 把变更实时推送给客户端 | 通过账号事件流订阅 [Ledger 变更通知](./docs/guides/API.md#ledger-change-notifications)。 |
+| 在 Rust 进程里运行智能体 | 参考 [Rust SDK 示例](./examples/sdk_quickstart.rs)。 |
+| 用其他语言编写客户端 | 查看 [Python、JavaScript、TypeScript、Go 和 Java SDK](./sdk/)。 |
+
+带前端的版本还可以在 [localhost:9562](http://127.0.0.1:9562) 打开网页对话。你使用的模型服务和远程工具可能收到任务上下文。
 
 ## 菩提桌面应用
 
@@ -93,18 +88,17 @@ curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://bigduu.g
 
 ## 评测
 
-```mermaid
-flowchart LR
-    Task["Terminal-Bench 2.1 · 本地子集"] --> Pass["通过 60 / 78 题 · 76.92%"]
-    Pass --> Detail["51 题正常退出 · 9 题超时后通过"]
-    Task --> Fail["18 题未通过"]
-    Grep["字面量 Grep P95 · 1,854 个 Rust 文件"] --> Before["优化前 · 2.07–2.35 秒"]
-    Before --> After["优化后 · 135–140 毫秒"]
-```
+| 评测场景 | 实测结果 |
+| --- | --- |
+| [Terminal-Bench 2.1 本地子集](./docs/benchmarks/terminal-bench-2.1-2026-11-15/README.md) | 使用 DS Flash high 和自动权限，78 题通过 60 题（76.92%）。其中 51 题正常退出，9 题超时后通过验证。 |
+| [在 1,854 个 Rust 文件里做字面量 Grep 搜索](https://github.com/bigduu/Bamboo-agent/pull/3014) | P95 延迟从 2.07–2.35 秒降至 135–140 毫秒。 |
+| [从 2 万条模拟消息中读取首页 100 条](https://github.com/bigduu/Bamboo-agent/pull/3663) | 进程内热查询 50 次，P95 从 14.832 ms 降至 **0.143 ms**。含回放的冷读取耗时 60.402 ms，不含模型响应时间。 |
 
-[Terminal-Bench 结果和方法](./docs/benchmarks/terminal-bench-2.1-2026-11-15/README.md) · [Grep 实测](https://github.com/bigduu/Bamboo-agent/pull/3014)
+[用 Harbor 评测班布](./docs/guides/GETTING_STARTED.md#evaluate-bamboo-with-harbor)
 
 ### 本地记忆
+
+需要中英文语义匹配时，Nova 和简牍可以[共用本地 MiniLM 服务](docs/guides/API.md#share-local-minilm-inference)。该服务默认关闭。
 
 换个会话，班布还能找到上次讨论的项目决定吗？班布通过[简牍](https://github.com/bigduu/Jiandu)在本地保存和检索记忆，再把获准使用的证据提供给模型。我们分别测了能否找到证据，以及证据不足时模型能否避免猜测。
 

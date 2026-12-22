@@ -1,26 +1,12 @@
 //! Private checkpoints for output files produced by a single headless invocation.
 //! Only explicitly authorized, dedicated roots are scanned. Never restore drafts automatically.
-mod acceptance;
-mod consumer;
-mod history;
 mod inventory;
-mod population;
-mod profile;
-pub(super) use history::Frame;
-pub(super) use profile::Profile;
-
-#[cfg(test)]
-pub(super) fn sample_frame() -> Frame {
-    let mut history = history::History::default();
-    history.admit(1, None, b"example");
-    history.frame()
-}
 mod redirects;
 #[cfg(test)]
 mod tests;
 
 use std::{
-    io::{self, Read, Write},
+    io::{self, Read, Seek, Write},
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -54,8 +40,6 @@ struct Journal {
     session: String,
     output: Dir,
     revisions: Vec<Revision>,
-    history: history::History,
-    examples: Option<consumer::Examples>,
     bytes: usize,
     skipped: usize,
     storage_failed: bool,
@@ -69,8 +53,6 @@ pub struct OutputRecovery {
     inputs: inventory::Inputs,
     ordinary_shell: AtomicBool,
     journal: Mutex<Option<Journal>>,
-    // This lock protects bounded metadata only. Never hold it across I/O.
-    retained: Mutex<history::Retained>,
 }
 
 impl OutputRecovery {
@@ -80,26 +62,6 @@ impl OutputRecovery {
         excluded: &[&Path],
         protected_workspace: Option<&Path>,
         session: &str,
-    ) -> io::Result<Arc<Self>> {
-        Self::begin_for_request(
-            destination,
-            roots,
-            excluded,
-            protected_workspace,
-            session,
-            "",
-        )
-    }
-
-    /// Select inert examples once from the original user request. Their
-    /// target is a filter on checkpoints, never permission to read a path.
-    pub fn begin_for_request(
-        destination: &Path,
-        roots: &[PathBuf],
-        excluded: &[&Path],
-        protected_workspace: Option<&Path>,
-        session: &str,
-        request: &str,
     ) -> io::Result<Arc<Self>> {
         if roots.is_empty() || roots.len() > 16 {
             return Err(io::Error::other("supply 1 to 16 recovery roots"));
@@ -153,8 +115,6 @@ impl OutputRecovery {
             session: session.to_owned(),
             output,
             revisions: Vec::new(),
-            history: history::History::default(),
-            examples: consumer::Examples::from_request(request),
             bytes: 0,
             skipped: 0,
             storage_failed: false,
@@ -169,7 +129,6 @@ impl OutputRecovery {
             inputs,
             ordinary_shell: AtomicBool::new(false),
             journal: Mutex::new(Some(journal)),
-            retained: Mutex::default(),
         }))
     }
 
@@ -191,46 +150,10 @@ impl OutputRecovery {
             journal.output.remove_open_dir()
         } else {
             if self.ordinary_shell.load(Ordering::Acquire) {
-                self.sweep(&mut journal, &[], None);
+                self.sweep(&mut journal, &[]);
             }
             journal.publish(status)
         }
-    }
-
-    // Interrupted recovery may still perform a final scan when sealing.
-    // Neither that scan nor a busy journal can establish a current binding.
-    pub(super) fn snapshot(&self, interrupted: bool) -> Option<(Frame, serde_json::Value)> {
-        if !interrupted {
-            if let Ok(guard) = self.journal.try_lock() {
-                let h = &guard.as_ref()?.history;
-                return Some((h.frame(), h.summary()));
-            }
-        }
-        Some(
-            self.retained
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .snapshot(),
-        )
-    }
-
-    fn retain(&self, journal: &Journal) {
-        self.retained
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .update(&journal.history);
-    }
-
-    pub(super) fn has_candidate(&self, id: usize) -> bool {
-        self.journal
-            .try_lock()
-            .ok()
-            .and_then(|g| g.as_ref()?.history.profile(id))
-            .is_some()
-    }
-
-    fn frame(&self) -> Option<Frame> {
-        Some(self.journal.try_lock().ok()?.as_ref()?.history.frame())
     }
 
     fn parent(&self, path: &Path) -> Option<Dir> {
@@ -290,12 +213,7 @@ impl OutputRecovery {
         let Some(journal) = guard.as_mut() else {
             return;
         };
-        let skipped = journal.skipped;
         self.capture_into(journal, path, origin, &mut (FILE_LIMIT + 1));
-        if journal.skipped != skipped {
-            journal.history.invalidate();
-        }
-        self.retain(journal);
     }
 
     fn capture_into(
@@ -305,10 +223,7 @@ impl OutputRecovery {
         origin: &'static str,
         remaining: &mut usize,
     ) {
-        if journal.storage_failed
-            || journal.revisions.len() >= RECORD_LIMIT
-            || journal.bytes >= BYTE_LIMIT
-        {
+        if journal.storage_failed {
             journal.skipped += 1;
             return;
         }
@@ -319,11 +234,26 @@ impl OutputRecovery {
             journal.skipped += 1;
             return;
         };
-        if bytes.len() > BYTE_LIMIT - journal.bytes || contains_credentials(&bytes) {
+        // Match only bytes read through the input, identity and size checks above.
+        // An unchanged checkpoint consumes no new journal capacity.
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        if journal
+            .revisions
+            .iter()
+            .rev()
+            .find(|r| r.source == path)
+            .is_some_and(|r| r.sha256 == sha256)
+        {
+            return;
+        }
+        if journal.revisions.len() >= RECORD_LIMIT
+            || bytes.len() > BYTE_LIMIT - journal.bytes
+            || contains_credentials(&bytes)
+        {
             journal.skipped += 1;
             return;
         }
-        if journal.checkpoint(path, &bytes, origin).is_err() {
+        if journal.checkpoint(path, &bytes, origin, sha256).is_err() {
             journal.skipped += 1;
             // Stop admitting writes even if cleanup failed on a broken volume.
             journal.storage_failed = true;
@@ -333,16 +263,7 @@ impl OutputRecovery {
 
     // Hold the journal lock across discovery and publication. Parallel command
     // completions cannot publish stale observations after a newer checkpoint.
-    fn sweep(&self, journal: &mut Journal, priority: &[PathBuf], command: Option<u64>) {
-        let skipped = journal.skipped;
-        journal.history.begin_scan(command);
-        self.scan(journal, priority);
-        journal
-            .history
-            .end_scan(journal.skipped != skipped || journal.storage_failed);
-    }
-
-    fn scan(&self, journal: &mut Journal, priority: &[PathBuf]) {
+    fn sweep(&self, journal: &mut Journal, priority: &[PathBuf]) {
         let expires = Instant::now() + Duration::from_secs(1);
         let mut remaining = BYTE_LIMIT * 2;
         for path in priority {
@@ -360,11 +281,7 @@ impl OutputRecovery {
                 if !eligible || self.inputs.existing_file(meta) {
                     return Ok(false);
                 }
-                if journal.storage_failed
-                    || journal.revisions.len() >= RECORD_LIMIT
-                    || journal.bytes >= BYTE_LIMIT
-                    || remaining == 0
-                {
+                if journal.storage_failed || remaining == 0 {
                     return Err(io::Error::other("checkpoint budget exhausted"));
                 }
                 if meta.is_file()
@@ -408,13 +325,7 @@ impl OutputRecovery {
 }
 
 /// The shell completion task runs outside the calling task-local scope.
-pub(super) struct CommandOutputs {
-    recovery: Arc<OutputRecovery>,
-    priority: Vec<PathBuf>,
-    command: Option<u64>,
-    start: Option<Frame>,
-    completed: OnceLock<Frame>,
-}
+pub(super) struct CommandOutputs(Arc<OutputRecovery>, Vec<PathBuf>);
 
 impl std::fmt::Debug for CommandOutputs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -423,83 +334,31 @@ impl std::fmt::Debug for CommandOutputs {
 }
 
 impl CommandOutputs {
-    pub(super) async fn prepare(command: &str, cwd: &Path, id: Option<u64>) -> Option<Self> {
+    pub(super) async fn prepare(command: &str, cwd: &Path) -> Option<Self> {
         let recovery = ExecCommandScope::recovery()?;
         recovery.ordinary_shell.store(true, Ordering::Release);
-        let mut prepared = Self {
-            start: recovery.frame(),
-            recovery: recovery.clone(),
-            priority: Vec::new(),
-            command: id,
-            completed: OnceLock::new(),
-        };
         if !command.contains('>') {
-            return Some(prepared);
+            return Some(Self(recovery, Vec::new()));
         }
         let (command, cwd) = (command.to_owned(), cwd.to_owned());
         tokio::task::spawn_blocking(move || {
             let mut paths = redirects::outputs(&command, &cwd);
             paths.retain(|path| recovery.may_create(path));
-            prepared.priority = paths;
-            prepared
+            Self(recovery, paths)
         })
         .await
         .ok()
     }
 
     pub(super) async fn checkpoint(&self) {
-        let (recovery, paths, command) =
-            (self.recovery.clone(), self.priority.clone(), self.command);
-        if let Ok(Some(done)) = tokio::task::spawn_blocking(move || {
+        let (recovery, paths) = (self.0.clone(), self.1.clone());
+        let _ = tokio::task::spawn_blocking(move || {
             let mut guard = recovery.journal.lock().unwrap_or_else(|e| e.into_inner());
-            let journal = guard.as_mut()?;
-            recovery.sweep(journal, &paths, command);
-            recovery.retain(journal);
-            Some(journal.history.frame())
+            if let Some(journal) = guard.as_mut() {
+                recovery.sweep(journal, &paths);
+            }
         })
-        .await
-        {
-            let _ = self.completed.set(done);
-        }
-    }
-
-    pub(super) fn current_frame(&self) -> Option<Frame> {
-        self.command?;
-        if !Arc::ptr_eq(&self.recovery, &ExecCommandScope::recovery()?) {
-            return None;
-        }
-        self.recovery.frame()
-    }
-
-    pub(super) fn binding(&self) -> Option<Frame> {
-        self.command?;
-        self.start.as_ref()?.bind(self.completed.get()?)
-    }
-
-    /// Read only a pinned, unchanged frame. Busy, superseded, deleted and
-    /// partially scanned candidates cannot substantiate a forecast.
-    pub(super) fn measure(&self, id: usize) -> Option<Profile> {
-        self.command?;
-        if !Arc::ptr_eq(&self.recovery, &ExecCommandScope::recovery()?) {
-            return None;
-        }
-        let before = self.binding()?;
-        let guard = self.recovery.journal.try_lock().ok()?;
-        let history = &guard.as_ref()?.history;
-        before.bind(&history.frame())?;
-        history.profile(id)
-    }
-
-    pub(super) fn take_notice(&self, result: &mut super::ExecSessionResult) -> Option<()> {
-        self.command?;
-        if !Arc::ptr_eq(&self.recovery, &ExecCommandScope::recovery()?) {
-            return None;
-        }
-        let mut guard = self.recovery.journal.try_lock().ok()?;
-        let history = &mut guard.as_mut()?.history;
-        result.host_measurements = history.take_measurements();
-        result.candidate_update = history.take_notice();
-        Some(())
+        .await;
     }
 }
 
@@ -623,19 +482,14 @@ impl Journal {
         self.revisions.iter().any(|r| r.source == path)
     }
 
-    fn checkpoint(&mut self, path: &Path, data: &[u8], origin: &'static str) -> io::Result<()> {
-        let sha256 = format!("{:x}", Sha256::digest(data));
-        let previous = self.revisions.iter().rposition(|r| r.source == path);
-        if let Some(index) = previous {
-            // Only coalesce continuous presence. A complete scan may have
-            // retired this version even if its exact bytes later returned.
-            if self.revisions[index].sha256 == sha256 && self.history.current(index + 1) {
-                self.history.touch(index + 1);
-                return Ok(());
-            }
-        }
+    fn checkpoint(
+        &mut self,
+        path: &Path,
+        data: &[u8],
+        origin: &'static str,
+        sha256: String,
+    ) -> io::Result<()> {
         let file = uuid::Uuid::new_v4().to_string();
-        let plan = acceptance::Plan::for_path(path);
         self.write_new(&file, data, true)?;
         self.bytes += data.len();
         self.revisions.push(Revision {
@@ -645,15 +499,7 @@ impl Journal {
             bytes: data.len(),
             origin,
         });
-        self.publish("running")?;
-        self.history.admit_checked(
-            self.revisions.len(),
-            previous.map(|i| i + 1),
-            data,
-            plan,
-            self.examples.as_ref().and_then(|e| e.for_path(path)),
-        );
-        Ok(())
+        self.publish("running")
     }
 
     fn write_new(&self, name: &str, bytes: &[u8], verify: bool) -> io::Result<()> {
@@ -674,7 +520,7 @@ impl Journal {
             .and_then(|()| file.sync_all())
             .and_then(|()| {
                 if verify {
-                    acceptance::verify_copy(&mut file, bytes)
+                    verify_copy(&mut file, bytes)
                 } else {
                     Ok(())
                 }
@@ -700,4 +546,23 @@ impl Journal {
         }
         result
     }
+}
+
+// Compare the private checkpoint to the authorized source through the same
+// create_new handle. No path re-open, retained copy, or model-supplied digest.
+fn verify_copy(mut saved: impl Read + Seek, source: &[u8]) -> io::Result<()> {
+    saved.rewind()?;
+    let mismatch = || io::Error::new(io::ErrorKind::InvalidData, "checkpoint readback mismatch");
+    let mut buffer = [0u8; 8192];
+    for expected in source.chunks(buffer.len()) {
+        let actual = &mut buffer[..expected.len()];
+        saved.read_exact(actual)?;
+        if actual != expected {
+            return Err(mismatch());
+        }
+    }
+    if saved.read(&mut buffer[..1])? != 0 {
+        return Err(mismatch());
+    }
+    Ok(())
 }

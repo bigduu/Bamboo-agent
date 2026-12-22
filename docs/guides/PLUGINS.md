@@ -405,7 +405,7 @@ refresh status before retrying.
 
 Nova's verified installer automatically signs the staged development build on
 the Mac running Bamboo. On update, Bamboo signs the staged Nova executable
-and then the outer bundle. After installation, open Nova.app and grant
+and then the outer bundle. After the launch check, grant Nova
 Accessibility and Screen Recording permissions. You may need to grant them
 again after an update.
 
@@ -434,6 +434,35 @@ Local signing uses no keychain identity. It does not grant permissions,
 change system trust, or provide Apple notarization. macOS may still block
 an app. If macOS reports damage, verify the source and obtain a fresh
 official package before trying again.
+
+## Checking desktop startup and recovering a failed launch
+
+An explicit Nova or Jiandu desktop install or update also opens the app on
+the Mac running Bamboo. This applies to older clients sending the same POST.
+Status reads and npm changes never start an app. Updated clients can check
+`launch_verification` on Nova's setup or Jiandu's `desktop` report before
+asking the user to proceed.
+
+Bamboo validates the installed bundle and requests its exact path through
+LaunchServices. Success requires the same main process at that path to remain
+alive for 1.5 seconds. A helper, a backup copy or a successful handoff alone
+cannot confirm startup. This does not check window contents, MCP or privacy
+permissions. Only a successful desktop POST carries `launch_result` at the
+same level as the capability flag.
+
+* `opened` confirms the first attempt. `repaired` confirms a fresh staging,
+  local signing and second launch from the same digest-checked archive.
+* A definite rejection or observed early exit with no remaining process
+  allows one repair. Bamboo checks the destination and trust again before
+  replacing anything. A second failure leaves the first install available
+  for inspection (`launch_failed`) or restores the original update target
+  (`launch_rolled_back`).
+* `launch_unconfirmed` indicates uncertainty, for example a timeout or a
+  different running copy. Bamboo does not kill processes or replay a pending
+  launch. If an update is already in flight it can retain the previous app
+  in a private `.bamboo-desktop-update-*` directory beside the live app.
+  Check the running copy and refresh status before taking further action.
+  A security block requires attention on the host Mac.
 
 ## Manifest compatibility
 

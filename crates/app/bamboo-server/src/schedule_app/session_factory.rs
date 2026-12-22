@@ -40,7 +40,34 @@ pub fn create_schedule_session(
         chrono::Utc::now().to_rfc3339()
     );
 
-    let mut session = Session::new(session_id.clone(), model.to_string());
+    let mut session = Session::new(session_id, model.to_string());
+    session.title = title;
+    session.title_generated = true;
+    prepare_schedule_turn(
+        session,
+        job,
+        system_prompt,
+        base_system_prompt,
+        workspace,
+        reasoning_effort,
+        workspace_resolver,
+    )
+}
+
+/// Apply the current run's settings and append one task after choosing the
+/// actual Root. Workspace publication must always use that Root's id.
+pub(super) fn prepare_schedule_turn(
+    mut session: Session,
+    job: &ScheduleRunJob,
+    system_prompt: &str,
+    base_system_prompt: &str,
+    workspace: Option<ResolvedExecutionWorkspace<'_>>,
+    reasoning_effort: Option<ReasoningEffort>,
+    workspace_resolver: &bamboo_agent_core::workspace_state::WorkspaceResolver,
+) -> Session {
+    session
+        .metadata
+        .remove(bamboo_domain::session::SCHEDULE_NATIVE_POLICY_METADATA_KEY);
     if job.run_config.workflow_target.is_some() {
         // Readonly Workflow admission needs no Auto/bypass permission request.
         session
@@ -58,8 +85,6 @@ pub fn create_schedule_session(
         bamboo_engine::session_app::chat::SESSION_START_SOURCE_METADATA_KEY.to_string(),
         "startup".to_string(),
     );
-    session.title = title;
-    session.title_generated = true;
     session.metadata.insert(
         "created_by_schedule_id".to_string(),
         job.schedule_id.clone(),
@@ -101,6 +126,35 @@ pub fn create_schedule_session(
     session
 }
 
+/// Reuse only the exact scheduled Root. A deleted, reassigned or recreated
+/// Session must never be adopted by looking at its title or Project alone.
+pub(super) fn can_continue(
+    binding: &super::store::SharedChat,
+    prior: &Session,
+    job: &ScheduleRunJob,
+    workspace: Option<&str>,
+    model: &str,
+    model_ref: Option<&bamboo_domain::ProviderModelRef>,
+    effort: Option<ReasoningEffort>,
+) -> bool {
+    prior.id == binding.session_id
+        && prior.created_at == binding.created_at
+        && prior.kind == bamboo_domain::SessionKind::Root
+        && prior.authority_identity.is_ordinary()
+        && prior.parent_session_id.is_none()
+        && prior.metadata.get("created_by_schedule_id") == Some(&job.schedule_id)
+        && prior.metadata.get("schedule_run_id") == Some(&binding.run_id)
+        && prior.project_id_meta() == job.run_config.project_id.as_ref().map(ToString::to_string)
+        && prior.workspace_path_meta().as_deref() == workspace
+        && prior
+            .workspace
+            .as_deref()
+            .is_none_or(|path| Some(path) == workspace)
+        && prior.model == model
+        && prior.model_ref.as_ref() == model_ref
+        && prior.reasoning_effort == effort
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +178,44 @@ mod tests {
             claimed_at: chrono::Utc::now(),
             was_catch_up: false,
         }
+    }
+
+    #[test]
+    fn shared_chat_requires_matching_lifetime_schedule_and_workspace() {
+        let resolver = WorkspaceResolver::from_process_globals();
+        let mut job = test_job();
+        job.run_config.task_message = Some("run".into());
+        let make = |job: &ScheduleRunJob| {
+            create_schedule_session(job, "model", "system", "base", None, None, &resolver)
+        };
+        let prior = make(&job);
+        let binding = super::super::store::SharedChat {
+            session_id: prior.id.clone(),
+            created_at: prior.created_at,
+            run_id: job.run_id.clone(),
+        };
+        job.run_id = "next".into();
+        let eligible = |prior: &Session, job: &ScheduleRunJob| {
+            can_continue(&binding, prior, job, None, "model", None, None)
+        };
+        assert!(eligible(&prior, &job));
+        let mut changed = prior.clone();
+        changed.set_workspace_path_meta("/other");
+        assert!(!eligible(&changed, &job));
+        let mut recreated = prior.clone();
+        recreated.created_at += chrono::Duration::seconds(1);
+        assert!(!eligible(&recreated, &job));
+        assert!(!can_continue(
+            &binding,
+            &prior,
+            &job,
+            None,
+            "other-model",
+            None,
+            None
+        ));
+        job.schedule_id = "unrelated".into();
+        assert!(!eligible(&prior, &job));
     }
 
     fn permission_evaluation(session: &Session, config: &PermissionConfig) -> PermissionEvaluation {

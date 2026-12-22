@@ -1015,10 +1015,12 @@ impl AgentRuntime {
                 .to_owned(),
         };
         let existing = self.persistence.inherited_child_wait();
-        if let Some(inherited) = existing.as_ref() {
+        let captured;
+        let runtime = if let Some(inherited) = existing.as_ref() {
             inherited
                 .validate_session(session)
                 .map_err(|error| bamboo_agent_core::AgentError::LLM(error.to_string()))?;
+            self
         } else if !self.inherited_child_wait_captured {
             let mut runtime = self.clone();
             if let Some(inherited) = bamboo_domain::InheritedChildWait::capture(session) {
@@ -1028,12 +1030,16 @@ impl AgentRuntime {
                     .map_err(|error| bamboo_agent_core::AgentError::LLM(error.to_string()))?;
             }
             runtime.inherited_child_wait_captured = true;
-            return runtime
-                .execute_bound(session, req, inputs, upstream_retry, run_deadline)
-                .await;
-        }
-        self.execute_bound(session, req, inputs, upstream_retry, run_deadline)
-            .await
+            captured = runtime;
+            &captured
+        } else {
+            self
+        };
+        // All entry points share one execution future after binding the runtime.
+        bamboo_domain::future::boxed_for_debug(|| {
+            runtime.execute_bound(session, req, inputs, upstream_retry, run_deadline)
+        })
+        .await
     }
 
     async fn execute_bound(

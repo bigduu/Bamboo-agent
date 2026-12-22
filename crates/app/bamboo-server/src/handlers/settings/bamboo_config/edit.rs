@@ -134,6 +134,7 @@ mod tests {
             )
             .await;
             for data in [&base, &disk, &readback] {
+                assert_eq!(data["context_management"]["strategy"], "retrieval_window");
                 let window = &data["context_management"]["retrieval_window"];
                 assert_eq!(window["adaptive_remaining_rounds"], json!(rounds));
                 assert_eq!(

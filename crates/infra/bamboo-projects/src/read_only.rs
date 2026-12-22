@@ -443,3 +443,45 @@ mod unix {
         }
     }
 }
+
+#[cfg(all(test, any(unix, windows)))]
+mod listing_tests {
+    use super::*;
+
+    #[test]
+    fn listing_current_projects_can_overlap_a_read_only_proof() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ProjectStore::open(root.path()).unwrap();
+        let project = store.create("Shared proof", None).unwrap();
+        std::thread::scope(|scope| {
+            let (send, receive) = std::sync::mpsc::channel();
+            let reader = &store;
+            let proof = read(&store, &project.id, || {
+                scope.spawn(move || {
+                    let _ = send.send(reader.list());
+                });
+                // On timeout, unwind the proof before joining the blocked reader.
+                let listed = receive
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("listing a current Project must not need the writer lock")
+                    .unwrap();
+                assert_eq!(listed, std::slice::from_ref(&project));
+            })
+            .unwrap();
+            assert_eq!(proof, project);
+        });
+    }
+
+    #[test]
+    fn listing_still_repairs_a_missing_revision_floor_but_a_proof_does_not() {
+        let root = tempfile::tempdir().unwrap();
+        let store = ProjectStore::open(root.path()).unwrap();
+        let project = store.create("Missing floor", None).unwrap();
+        let floor = store.paths().manifest_revision_path(&project.id);
+        std::fs::remove_file(&floor).unwrap();
+        assert!(store.get_read_only(&project.id).is_err());
+        assert!(!floor.exists());
+        assert_eq!(store.list().unwrap(), std::slice::from_ref(&project));
+        assert_eq!(store.get_read_only(&project.id).unwrap(), project);
+    }
+}

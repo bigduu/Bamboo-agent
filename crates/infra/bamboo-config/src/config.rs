@@ -1597,8 +1597,8 @@ pub fn is_host_trusted(url: &str, trusted_hosts: &[String]) -> bool {
 
 /// Host strategy used when the active model context approaches its input limit.
 ///
-/// `RetrievalWindow` is the default. It archives old exact messages
-/// only after the runtime has verified that the
+/// `RetrievalWindow` is the default. Both exact-history strategies archive
+/// old messages only after the runtime has verified that the
 /// current-session history capability is callable and the boundary can be
 /// durably checkpointed.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -6317,7 +6317,7 @@ mod tests {
     }
 
     #[test]
-    fn context_management_defaults_to_retrieval_and_reports_the_effective_strategy() {
+    fn context_management_defaults_to_retrieval_window_and_preserves_explicit_strategies() {
         let config: Config = serde_json::from_value(serde_json::json!({})).unwrap();
         assert!(!config.context_management.prune_old_tool_outputs);
         assert_eq!(
@@ -6349,13 +6349,40 @@ mod tests {
                 ContextManagementFallbackStrategy::None
             );
         }
-        for name in ["summary", "message_summary", "retrieval_window"] {
+        let legacy: ConfigRoot = serde_json::from_value(serde_json::json!({
+            "context_management": {"retrieval_window": {
+                "trigger_usage_ratio":0.50,"target_usage_ratio":0.15
+            }}
+        }))
+        .unwrap();
+        let migrated = ConfigValues::from(legacy).context_management;
+        assert_eq!(
+            migrated.strategy,
+            ContextManagementStrategy::RetrievalWindow
+        );
+        assert_eq!(migrated.trigger_usage_ratio, 0.50);
+        assert_eq!(migrated.target_usage_ratio, 0.15);
+        assert!(
+            serde_json::from_value::<ContextManagementConfig>(serde_json::json!({
+                "retrieval_window":{"history_tool_required":false}
+            }))
+            .is_err()
+        );
+        for name in [
+            "summary",
+            "message_summary",
+            "retrieval_window",
+            "state_first",
+        ] {
             let explicit: Config = serde_json::from_value(serde_json::json!({
                 "context_management": {"strategy": name}
             }))
             .unwrap();
             let saved = serde_json::to_value(explicit).unwrap();
             assert_eq!(saved["context_management"]["strategy"], name);
+            let reopened: ConfigRoot = serde_json::from_value(saved).unwrap();
+            let strategy = ConfigValues::from(reopened).context_management.strategy;
+            assert_eq!(serde_json::to_value(strategy).unwrap(), name);
         }
     }
 

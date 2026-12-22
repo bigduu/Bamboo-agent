@@ -329,34 +329,19 @@ struct Host {
 
 impl Host {
     fn start(data: &Path, name: &str) -> Self {
-        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = socket.local_addr().unwrap().port();
-        drop(socket);
         let path = data.join(format!("host-{name}.log"));
         let log = std::fs::File::create(&path).unwrap();
-        let child = Command::new(env!("CARGO_BIN_EXE_bamboo"))
-            .args([
-                "serve",
-                "--workers",
-                crate::HOST_HTTP_WORKERS,
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "--data-dir",
-            ])
-            .arg(data)
-            .current_dir(data)
+        let child = crate::actor_host::serve(data, 0)
+            .args(["--workers", crate::HOST_HTTP_WORKERS])
             .env("HOME", data.join("home"))
-            .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
-            .env("RUST_LOG", "warn")
+            .env("RUST_LOG", "warn,bamboo_server::server::entrypoints=info")
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log))
             .spawn()
             .unwrap();
         Self {
             child,
-            base: format!("http://127.0.0.1:{port}/api/v1"),
+            base: "unannounced".into(),
             log: path,
             stopped: false,
         }
@@ -525,24 +510,18 @@ impl Drop for EventTap {
 }
 
 async fn healthy(client: &reqwest::Client, host: &mut Host) {
-    tokio::time::timeout(WAIT, async {
-        loop {
-            host.alive();
-            if client
-                .get(format!("{}/health", host.base))
-                .timeout(Duration::from_secs(2))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-            {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| panic!("Host health timeout: {}", host.tail()));
+    crate::host_startup::ready(client, &mut host.child, &host.log, &mut host.base, None)
+        .await
+        .unwrap_or_else(|error| {
+            panic!(
+                "{error} pid={} endpoint={}\n{}",
+                host.child.id(),
+                host.base,
+                host.tail()
+            )
+        });
 }
+
 async fn wait_child_quiet(client: &reqwest::Client, host: &Host, id: &str) {
     tokio::time::timeout(WAIT, async {
         loop {
@@ -741,8 +720,26 @@ async fn replacement_fixture(delayed_release: bool) {
     if let Some((a_proxy, _)) = &proxies {
         a_proxy.configure_host(&data);
     }
+    // An earlier launch's log can point at a listener now owned by a peer.
+    let peer = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied = peer.local_addr().unwrap();
+    std::fs::write(
+        data.join("host-a.log"),
+        format!("Unified server running on http://{occupied}\n"),
+    )
+    .unwrap();
     let mut a = Host::start(&data, "a");
     healthy(&client, &mut a).await;
+    assert_ne!(a.base, format!("http://{occupied}/api/v1"));
+    peer.set_nonblocking(true).unwrap();
+    assert_eq!(
+        peer.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(peer);
+    assert!(std::fs::read_to_string(&a.log)
+        .unwrap()
+        .contains("Starting Bamboo server at 127.0.0.1:0\n"));
     chat(&client,&a,json!({"session_id":ROOT,"message":"Create and run one plain Child","model":"replacement-root","provider":"openai","model_ref":{"provider":"openai","model":"replacement-root"},"thinking_mode":"ultra","permission_mode":"bypass","workspace_path":workspace,"project_id":project.id})).await;
     root_settled(&client, &a, &probe, 0).await;
     tokio::time::timeout(WAIT, async {
@@ -861,6 +858,7 @@ async fn replacement_fixture(delayed_release: bool) {
     };
     let mut b = Host::start(&data, "b");
     healthy(&client, &mut b).await;
+    assert_ne!(a.base, b.base);
     // Child completion (including its error) is published to the Parent/account
     // feed, not the Child token stream. Keep that feed open across Root turns.
     let account = EventTap::open(&client, &a, "/stream").await;
@@ -1153,7 +1151,7 @@ async fn child_owner_pause_rejects_real_physical_claims() {
         let locks = pause_boundary_locks(temp.path(), "boundary-child");
         let rejected = host
             .stop_clear_of_file_locks(&locks, |blocked| {
-                assert_eq!(blocked, [lock_path.clone()]);
+                assert_eq!(blocked, std::slice::from_ref(&lock_path));
                 drop(held.take());
             })
             .await

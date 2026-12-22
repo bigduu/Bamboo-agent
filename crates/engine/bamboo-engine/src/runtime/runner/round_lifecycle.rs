@@ -444,7 +444,6 @@ pub(crate) enum AcceptanceStage {
     #[default]
     Off,
     Guide,
-    Verify,
     SharedPremise,
     Buffer,
     Review,
@@ -457,9 +456,7 @@ impl AcceptanceStage {
 
     fn advisory(self) -> Option<&'static str> {
         match self {
-            // The command scope supplies Verify guidance to the live request
-            // tail, including during retries that no longer carry this stage.
-            Self::Off | Self::Buffer | Self::Verify => None,
+            Self::Off | Self::Buffer => None,
             Self::SharedPremise => Some(
                 "Host evidence independence\nA check appears to repeat a numeric rule from earlier \
                  generated work. Agreement alone cannot establish that rule. If material and still \
@@ -472,10 +469,8 @@ impl AcceptanceStage {
                  Check the requested units, population and denominator. If sufficient, finish now. \
                  A hypothetical edge case or proxy alone does not justify a rewrite. Keep the current \
                  version while testing a proposal against the same independent criteria. Only replace \
-                 it on demonstrated improvement without regressions. If exec_command.acceptance is \
-                 available, predeclare independent cases for a separate read of the current output. \
-                 Emit BAMBOO_ACCEPTANCE followed by measured JSON. Reuse the same command on revisions. \
-                 Never replay side effects. Disclose remaining gaps.",
+                 it on demonstrated improvement without regressions. Check only material gaps, \
+                 never replay side effects, and disclose anything still unverified.",
             ),
             Self::Review => Some(
                 "Host acceptance review\nThe last foreground command batch returned nonzero. \
@@ -488,6 +483,8 @@ impl AcceptanceStage {
     }
 }
 
+pub(super) const LLM_RETRY_BASE_DELAY_MS: u64 = 400;
+
 pub(crate) struct DisconnectRetry {
     pub usage: MetricsTokenUsage,
     pub permit: Arc<bamboo_llm::retry::StreamRetryPermit>,
@@ -495,10 +492,10 @@ pub(crate) struct DisconnectRetry {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RoundRecoveryPolicy<'a> {
+    pub acceptance: AcceptanceStage,
     /// Invocation-local handoff. Only an accepted, still-private stream can
     /// issue this receipt, never an error string or a historical message.
     pub disconnect: Option<&'a std::sync::OnceLock<DisconnectRetry>>,
-    pub acceptance: AcceptanceStage,
     pub retry: Option<OutputLimitRecovery>,
     pub remaining_run_tokens: Option<u64>,
     pub previous_prompt_tokens: u64,

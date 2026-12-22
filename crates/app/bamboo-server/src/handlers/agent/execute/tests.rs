@@ -877,9 +877,16 @@ mod execution_input_http {
             ])))
         }
     }
+    #[derive(Debug, Default)]
+    struct AckFault {
+        armed: AtomicBool,
+        receipt_written: AtomicBool,
+        failure_issued: AtomicBool,
+    }
+
     struct FailOnceAck {
         inner: Arc<dyn SessionInboxPort>,
-        fail: Arc<AtomicBool>,
+        fault: Arc<AckFault>,
         after_receipt: bool,
     }
     #[async_trait]
@@ -942,10 +949,12 @@ mod execution_input_http {
             id: &str,
             claim: &bamboo_domain::SessionInboxClaim,
         ) -> Result<(), bamboo_domain::SessionInboxError> {
-            if self.fail.swap(false, Ordering::SeqCst) {
+            if self.fault.armed.swap(false, Ordering::SeqCst) {
                 if self.after_receipt {
                     self.inner.ack(id, claim).await?;
+                    self.fault.receipt_written.store(true, Ordering::SeqCst);
                 }
+                self.fault.failure_issued.store(true, Ordering::SeqCst);
                 return Err(bamboo_domain::SessionInboxError::Storage(
                     "I-E injected ACK return failure".into(),
                 ));
@@ -961,21 +970,13 @@ mod execution_input_http {
     }
     async fn state(
         ack_failure: Option<bool>,
-    ) -> (
-        tempfile::TempDir,
-        web::Data<crate::AppState>,
-        Arc<AtomicBool>,
-    ) {
+    ) -> (tempfile::TempDir, web::Data<crate::AppState>, Arc<AckFault>) {
         state_with_provider(ack_failure, Arc::new(LocalProvider)).await
     }
     async fn state_with_provider(
         ack_failure: Option<bool>,
         provider: Arc<dyn LLMProvider>,
-    ) -> (
-        tempfile::TempDir,
-        web::Data<crate::AppState>,
-        Arc<AtomicBool>,
-    ) {
+    ) -> (tempfile::TempDir, web::Data<crate::AppState>, Arc<AckFault>) {
         let home = tempfile::tempdir().unwrap();
         let mut config = bamboo_llm::Config::from_data_dir(Some(home.path().into()));
         config.provider = "openai".into();
@@ -999,11 +1000,14 @@ mod execution_input_http {
             "openai".into(),
         ));
         state.provider_router = Arc::new(ProviderModelRouter::new(state.provider_registry.clone()));
-        let fault = Arc::new(AtomicBool::new(ack_failure.is_some()));
+        let fault = Arc::new(AckFault {
+            armed: AtomicBool::new(ack_failure.is_some()),
+            ..Default::default()
+        });
         if let Some(after_receipt) = ack_failure {
             state.session_inbox = Arc::new(FailOnceAck {
                 inner: state.session_inbox.clone(),
-                fail: fault.clone(),
+                fault: fault.clone(),
                 after_receipt,
             });
         }
@@ -5483,53 +5487,85 @@ mod execution_input_http {
     async fn execution_input_http_ack_failure_preserves_prefix_events_but_recovery_cannot_regrant_data(
     ) {
         for after_receipt in [false, true] {
-            let (_home, state, fault) = state(Some(after_receipt)).await;
-            fault.store(false, Ordering::SeqCst);
-            let id = format!("execution-input-http-ack-{after_receipt}");
-            bootstrap(&state, &id).await;
-            fault.store(true, Ordering::SeqCst);
-            chat(&state, &id, Some("ack-current-a")).await;
-            let mut feed = state.account_sink.subscribe();
-            let error = crate::handlers::agent::chat::admit_for_execute(&state, &id)
-                .await
-                .unwrap_err();
-            assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
-            let stored = state.storage.load_session(&id).await.unwrap().unwrap();
-            assert_eq!(
-                stored
-                    .messages
-                    .iter()
-                    .filter(|m| m.id == "ack-current-a")
-                    .count(),
-                1,
-                "successful transcript prefix retained"
-            );
-            let change = tokio::time::timeout(std::time::Duration::from_secs(1), feed.recv())
-                .await
-                .unwrap()
-                .unwrap();
-            assert!(
-                matches!(&change.event,bamboo_agent_core::AgentEvent::MessageAppended{message_id,..} if message_id=="ack-current-a"),
-                "checkpointed event survives ACK failure"
-            );
-            assert!(
-                crate::handlers::agent::chat::admit_for_execute(&state, &id)
+            // One deadline for all async waits in this iteration. Report
+            // without another store read. Like the event guard below this
+            // cannot preempt synchronous work that never yields.
+            let waiting_for = std::cell::Cell::new("app_state");
+            let mut observed = None;
+            let case = async {
+                let (_home, state, fault) = state(Some(after_receipt)).await;
+                observed = Some(fault.clone());
+                fault.armed.store(false, Ordering::SeqCst);
+                let id = format!("execution-input-http-ack-{after_receipt}");
+                waiting_for.set("bootstrap");
+                bootstrap(&state, &id).await;
+                fault.armed.store(true, Ordering::SeqCst);
+                waiting_for.set("current_chat");
+                chat(&state, &id, Some("ack-current-a")).await;
+                let mut feed = state.account_sink.subscribe();
+                waiting_for.set("current_admission");
+                let error = crate::handlers::agent::chat::admit_for_execute(&state, &id)
                     .await
-                    .unwrap()
-                    .is_none(),
-                "checkpoint/receipt recovery is not fresh input data"
-            );
-            assert!(
-                feed.try_recv().is_err(),
-                "recovery does not duplicate prefix event"
-            );
-            chat(&state, &id, Some("ack-successor-b")).await;
-            only_id(
-                &crate::handlers::agent::chat::admit_for_execute(&state, &id)
+                    .unwrap_err();
+                assert_eq!(error.status(), StatusCode::SERVICE_UNAVAILABLE);
+                assert!(
+                    fault.failure_issued.load(Ordering::SeqCst),
+                    "503 must come after the injected ACK failure"
+                );
+                assert_eq!(fault.receipt_written.load(Ordering::SeqCst), after_receipt);
+                waiting_for.set("reload_prefix");
+                let stored = state.storage.load_session(&id).await.unwrap().unwrap();
+                assert_eq!(
+                    stored
+                        .messages
+                        .iter()
+                        .filter(|m| m.id == "ack-current-a")
+                        .count(),
+                    1,
+                    "successful transcript prefix retained"
+                );
+                waiting_for.set("prefix_event");
+                let change = tokio::time::timeout(std::time::Duration::from_secs(1), feed.recv())
                     .await
-                    .unwrap()
-                    .unwrap(),
-                "ack-successor-b",
+                    .unwrap_or_else(|_| {
+                        panic!("ACK prefix event deadline after_receipt={after_receipt} fault={fault:?}")
+                    })
+                    .unwrap();
+                assert!(
+                    matches!(&change.event,bamboo_agent_core::AgentEvent::MessageAppended{message_id,..} if message_id=="ack-current-a"),
+                    "checkpointed event survives ACK failure"
+                );
+                waiting_for.set("recovery_admission");
+                assert!(
+                    crate::handlers::agent::chat::admit_for_execute(&state, &id)
+                        .await
+                        .unwrap()
+                        .is_none(),
+                    "checkpoint/receipt recovery is not fresh input data"
+                );
+                assert!(
+                    feed.try_recv().is_err(),
+                    "recovery does not duplicate prefix event"
+                );
+                waiting_for.set("successor_chat");
+                chat(&state, &id, Some("ack-successor-b")).await;
+                waiting_for.set("successor_admission");
+                only_id(
+                    &crate::handlers::agent::chat::admit_for_execute(&state, &id)
+                        .await
+                        .unwrap()
+                        .unwrap(),
+                    "ack-successor-b",
+                );
+            };
+            let result = tokio::time::timeout(std::time::Duration::from_secs(60), case).await;
+            assert!(
+                result.is_ok(),
+                "HTTP ACK deadline after_receipt={after_receipt} waiting_for={} fault={observed:?}",
+                waiting_for.get(),
+            );
+            eprintln!(
+                "HTTP ACK recovery verified after_receipt={after_receipt} fault={observed:?}"
             );
         }
     }

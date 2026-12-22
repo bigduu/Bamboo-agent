@@ -12,6 +12,7 @@ use bamboo_agent_core::tools::{
     ToolExecutor, ToolOutcome, ToolResult, ToolSchema,
 };
 use bamboo_agent_core::{AgentError, AgentEvent, Role, Session};
+use bamboo_domain::future::boxed_for_debug;
 use bamboo_domain::{
     AgentHookPoint, AgentRuntimeState, EffectiveCallableSet, HookPayload, HookResult,
     HookToolOutcome, SessionCallerReference, SESSION_COORDINATION_TOOL_NAME,
@@ -663,8 +664,16 @@ async fn execute_tool_call_only_with_execution_name_inner(
             .is_some_and(|proof| Some(proof.kind()) == session_kind && proof.is_current());
     let work_unavailable =
         bamboo_domain::supervisor_work_tool(execution_name) && !executing_supervisor;
+    let evaluation_history = bamboo_tools::tools::exec_command::evaluation::enabled()
+        && execution_name == "session_history_current";
     let outside_evaluation = bamboo_tools::tools::exec_command::evaluation::enabled()
         && (reference != execution_name
+            || (evaluation_history
+                && (executing_supervisor
+                    || executing_child
+                    || !ctx.executing_caller.is_some_and(|caller| {
+                        caller.is_ordinary_root() && caller.session_id == ctx.session_id
+                    })))
             || !bamboo_tools::tools::exec_command::evaluation::permits(
                 ctx.tools.as_ref(),
                 execution_name,
@@ -693,7 +702,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
             managed_running_violation: false,
             rejected_before_dispatch: false,
             result: Err(if outside_evaluation {
-                "Evaluation permits only native exec_command and write_stdin".into()
+                "Tool is outside the isolated execution and current-history surface".into()
             } else if framework_unavailable {
                 let code = if execution_name == "spawn_session" {
                     "session_root_port_unavailable"
@@ -1044,6 +1053,26 @@ async fn execute_tool_call_only_with_execution_name_inner(
     })
     .flatten();
     let dispatch = async {
+        if evaluation_history {
+            // Recheck live Host configuration and bind invocation to this exact
+            // instance across the permission await. Never resolve aliases here.
+            let reader =
+                bamboo_tools::tools::exec_command::evaluation::current_reader(ctx.tools.as_ref())
+                    .ok_or_else(|| ToolError::Execution("Current history unavailable".into()))?;
+            if let Some(outcome) = reader
+                .check_permissions(ctx.tool_call, &args, &tool_ctx)
+                .await?
+            {
+                return Ok(outcome);
+            }
+            // A grant may have waited for user input. Revalidate live
+            // restrictions without prompting for permission a second time.
+            let checked = tool_ctx.to_tool_ctx();
+            reader
+                .check_restrictions(ctx.tool_call, &args, &checked)
+                .await?;
+            return reader.invoke_after_checks(args.clone(), checked).await;
+        }
         if let Some(command) = cli {
             let session = ctx.hook_session.as_deref().ok_or_else(|| {
                 ToolError::Execution("MCP Skill unavailable in this session".into())
@@ -1632,7 +1661,10 @@ pub(super) async fn apply_tool_execution_outcome(
     );
     let noninteractive = crate::runtime::loop_control::suspension::active(ctx.config);
     let control = ctx.config.loop_control.as_ref();
-    let apply = apply_tool_execution_outcome_inner(ctx, outcome, raw_fingerprint);
+    // Observation scopes must poll the same operation. Keep its state out of
+    // both the scoped and direct poll frames in unoptimized builds.
+    let apply =
+        boxed_for_debug(|| apply_tool_execution_outcome_inner(ctx, outcome, raw_fingerprint));
     if let Some(control) = control {
         let (result, observation) =
             bamboo_agent_core::tools::observe_tool_suspension(noninteractive, apply).await;
@@ -1760,13 +1792,15 @@ async fn apply_tool_execution_outcome_inner(
     // Start can install its generation during owner apply above. Re-enter
     // the restriction now, before even its own native AfterTool hook runs.
     let noninteractive = crate::runtime::loop_control::suspension::active(ctx.config);
-    let apply = apply_completed_tool_execution_outcome(
-        ctx,
-        outcome,
-        feedback_cap,
-        loop_result_checkpointed,
-        raw_fingerprint,
-    );
+    let apply = boxed_for_debug(|| {
+        apply_completed_tool_execution_outcome(
+            ctx,
+            outcome,
+            feedback_cap,
+            loop_result_checkpointed,
+            raw_fingerprint,
+        )
+    });
     if noninteractive {
         apply_without_suspension(apply).await
     } else {
@@ -2134,28 +2168,31 @@ async fn apply_completed_tool_execution_outcome(
                 } else {
                     None
                 };
-                let apply_success = execution_paths::handle_successful_tool_result(
-                    execution_paths::SuccessPathContext {
-                        empty_running_poll: ctx.empty_running_poll,
-                        tool_call: ctx.tool_call,
-                        permission_replay_origin: outcome.permission_replay_origin.as_ref(),
-                        result: &result,
-                        task_progress_result,
-                        result_checkpointed: loop_result_checkpointed || mcp_receipt_checkpointed,
-                        event_tx: ctx.event_tx,
-                        metrics_collector: ctx.metrics_collector,
-                        session_id: ctx.session_id,
-                        round_id: ctx.round_id,
-                        round: ctx.round,
-                        session: ctx.session,
-                        tools: ctx.tools,
-                        session_flags: ctx.session_flags,
-                        config: ctx.config,
-                        task_context: ctx.task_context,
-                        state: ctx.state,
-                        tool_duration: outcome.tool_duration,
-                    },
-                );
+                let apply_success = boxed_for_debug(|| {
+                    execution_paths::handle_successful_tool_result(
+                        execution_paths::SuccessPathContext {
+                            empty_running_poll: ctx.empty_running_poll,
+                            tool_call: ctx.tool_call,
+                            permission_replay_origin: outcome.permission_replay_origin.as_ref(),
+                            result: &result,
+                            task_progress_result,
+                            result_checkpointed: loop_result_checkpointed
+                                || mcp_receipt_checkpointed,
+                            event_tx: ctx.event_tx,
+                            metrics_collector: ctx.metrics_collector,
+                            session_id: ctx.session_id,
+                            round_id: ctx.round_id,
+                            round: ctx.round,
+                            session: ctx.session,
+                            tools: ctx.tools,
+                            session_flags: ctx.session_flags,
+                            config: ctx.config,
+                            task_context: ctx.task_context,
+                            state: ctx.state,
+                            tool_duration: outcome.tool_duration,
+                        },
+                    )
+                });
                 if let Some(cancel) = loop_cancel {
                     // A blocked ToolComplete publisher must not outlive this
                     // execution's cancellation. Ordinary tools keep their path.

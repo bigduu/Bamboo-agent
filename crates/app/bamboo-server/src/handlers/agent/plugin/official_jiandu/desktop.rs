@@ -1,7 +1,7 @@
 //! Jiandu's desktop application is independently installable. Its ZIP includes
 //! its own helper and never writes to the managed npm connector or memory store.
 #[cfg(target_os = "macos")]
-use super::super::desktop_app::{download_archive, macos, stage, Product};
+use super::super::desktop_app::{download_archive, macos, stage, verification, Product};
 use super::super::desktop_app::{run_owned_operation, AppArtifact};
 use super::*;
 use bamboo_plugin::release::stable;
@@ -24,6 +24,9 @@ enum App {
 
 #[derive(Serialize)]
 pub(super) struct Desktop {
+    launch_verification: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    launch_result: Option<&'static str>,
     local_signing: bool,
     app: Option<App>,
     artifact: Option<AppArtifact>,
@@ -64,6 +67,8 @@ fn report(result: Result<App, &'static str>, target: AppArtifact) -> Desktop {
         }
     };
     Desktop {
+        launch_verification: cfg!(target_os = "macos") && install != Some("unsupported_host"),
+        launch_result: None,
         local_signing: cfg!(target_os = "macos"),
         app: result.ok(),
         artifact: (install != Some("unsupported_host")).then_some(target),
@@ -128,6 +133,20 @@ enum Action {
 }
 
 impl Action {
+    #[cfg(target_os = "macos")]
+    fn check_destination(
+        &self,
+        destination: Option<&macos::Destination>,
+    ) -> Result<(), &'static str> {
+        // Never reinterpret a first install as permission to replace a copy
+        // published by another installer after the passive status check.
+        match (self, destination) {
+            (Self::Install(_), None) => Ok(()),
+            (Self::Update(_), Some(dest)) => dest.check_quit(),
+            _ => Err("app_changed"),
+        }
+    }
+
     fn check(&self, setup: &Desktop) -> Result<(), &'static str> {
         let (id, status) = match self {
             Self::Install(req) => (&req.artifact_id, &setup.install),
@@ -150,34 +169,16 @@ impl Action {
 }
 
 #[cfg(target_os = "macos")]
-async fn publish(
+async fn validate_original(
     locations: &macos::Locations,
     desktop: &Desktop,
-    original: Option<macos::Destination>,
-    prepared: tempfile::TempDir,
+    original: Option<&macos::Destination>,
 ) -> Result<(), &'static str> {
     let (current, destination) = inspect(locations, false).await?;
-    if destination != original || Some(&current) != desktop.app.as_ref() {
+    if destination.as_ref() != original || Some(&current) != desktop.app.as_ref() {
         return Err("app_changed");
     }
-    let target = desktop.artifact.as_ref().ok_or("artifact_changed")?;
-    let confirm = async {
-        let (app, _) = inspect(locations, false).await.ok()?;
-        matches!(app, App::Installed{version,..} if version == target.version).then_some(())
-    };
-    match (destination, current) {
-        (Some(dest), App::Installed { .. }) => dest.replace(prepared, confirm).await,
-        (None, App::Missing { path }) => {
-            macos::install(
-                Product::Jiandu,
-                path.parent().ok_or("app_changed")?,
-                prepared,
-                confirm,
-            )
-            .await
-        }
-        _ => Err("app_changed"),
-    }
+    Ok(())
 }
 
 async fn change(state: web::Data<AppState>, action: Action) -> Result<Setup, &'static str> {
@@ -190,9 +191,7 @@ async fn change(state: web::Data<AppState>, action: Action) -> Result<Setup, &'s
     {
         let locations = macos::Locations::current()?;
         let (path, original) = locations.locate(Product::Jiandu, true)?;
-        if let Some(dest) = &original {
-            dest.check_quit()?;
-        }
+        action.check_destination(original.as_ref())?;
         let target = desktop.artifact.as_ref().ok_or("artifact_unavailable")?;
         let (_temp, archive) = download_archive(target).await?;
         let prepared = stage::prepare(
@@ -203,10 +202,52 @@ async fn change(state: web::Data<AppState>, action: Action) -> Result<Setup, &'s
         )
         .await?;
         policy(&host, &state.config.read().await.plugin_trust, target)?;
-        publish(&locations, &desktop, original, prepared).await?;
-        setup_locked(&state, host, &accepted_catalog(), Some(target.clone()))
+        let (destination, update) = match original {
+            Some(dest) => (dest, Some(prepared)),
+            None => {
+                validate_original(&locations, &desktop, None).await?;
+                (
+                    macos::install(
+                        Product::Jiandu,
+                        path.parent().ok_or("app_changed")?,
+                        prepared,
+                    )?,
+                    None,
+                )
+            }
+        };
+        let check_policy = async || policy(&host, &state.config.read().await.plugin_trust, target);
+        let (_, outcome) = verification::finish(
+            &destination, update, &archive, target,
+            async || {
+                check_policy().await?;
+                if matches!(action, Action::Update(_)) {
+                    validate_original(&locations, &desktop, Some(&destination)).await
+                } else {
+                    let (current, dest) = inspect(&locations, false).await?;
+                    if dest.as_ref() != Some(&destination) ||
+                        !matches!(current, App::Installed{version,..} if version == target.version) {
+                        return Err("app_changed");
+                    }
+                    Ok(())
+                }
+            },
+            async || {
+                check_policy().await?;
+                locations.locate(Product::Jiandu, false)?;
+                Ok(())
+            },
+        ).await?;
+        let mut report = setup_locked(&state, host, &accepted_catalog(), Some(target.clone()))
             .await
-            .map_err(|_| "invalid_registry")
+            .map_err(|_| "invalid_registry")?;
+        let verified = report.desktop.as_mut().ok_or("launch_unconfirmed")?;
+        if !matches!(&verified.app, Some(App::Installed{version,..}) if version == &target.version)
+        {
+            return Err("launch_unconfirmed");
+        }
+        verified.launch_result = Some(outcome);
+        Ok(report)
     }
     #[cfg(not(target_os = "macos"))]
     Err("unsupported_host")

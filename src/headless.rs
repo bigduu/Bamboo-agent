@@ -687,20 +687,18 @@ async fn run_session(
             .or_else(|| args.artifacts_dir.clone());
         let workspace = args.protect_workspace_originals.clone();
         let owner = session_id.clone();
-        let request = args.prompt.clone();
         // Inventory the operator's roots before any tool runs, off the ACP event loop.
         let prepared = tokio::task::spawn_blocking(move || {
             let mut excluded = vec![data.as_path()];
             if let Some(root) = artifacts.as_deref() {
                 excluded.push(root);
             }
-            bamboo_tools::tools::exec_command::OutputRecovery::begin_for_request(
+            bamboo_tools::tools::exec_command::OutputRecovery::begin(
                 &directory,
                 &roots,
                 &excluded,
                 workspace.as_deref(),
                 &owner,
-                &request,
             )
         })
         .await
@@ -882,6 +880,11 @@ async fn run_session(
     let invocation = state
         .session_activation_router
         .bind_headless_run(session_id.clone());
+    if config_snapshot.context_management.strategy
+        == bamboo_config::ContextManagementStrategy::StateFirst
+    {
+        invocation.enable_argument_recovery();
+    }
     if let Some(recovery) = &terminal.recovery {
         invocation.enable_output_recovery(recovery.clone());
     }

@@ -83,17 +83,10 @@ mod tests {
         config.default_provider_instance = Some("work".into());
         config.save_to_dir(temp.path().to_owned()).unwrap();
         let loaded = crate::Config::from_data_dir_without_publish(Some(temp.path().to_owned()));
-        assert_eq!(
-            model_vision_overrides(&loaded.provider_instances["work"]).unwrap()["same-name"],
-            true
+        assert!(model_vision_overrides(&loaded.provider_instances["work"]).unwrap()["same-name"]);
+        assert!(
+            !model_vision_overrides(&loaded.provider_instances["personal"]).unwrap()["same-name"]
         );
-        assert_eq!(
-            model_vision_overrides(&loaded.provider_instances["personal"]).unwrap()["same-name"],
-            false
-        );
-        assert_eq!(
-            model_vision_overrides(&loaded.provider_instances["work"]).unwrap()["text"],
-            false
-        );
+        assert!(!model_vision_overrides(&loaded.provider_instances["work"]).unwrap()["text"]);
     }
 }

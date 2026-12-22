@@ -145,54 +145,6 @@ async fn structured_writes_respect_scope_and_purge_on_success() {
 }
 
 #[test]
-fn interrupted_export_preserves_completed_evidence_while_journal_is_busy_and_after_seal() {
-    let host = Host::new();
-    let file = host.scratch.join("confidential-report.json");
-    let before = br#"{"pear":1,"pear":2}"#;
-    fs::write(&file, before).unwrap();
-    host.recovery.capture(&file, "file_write");
-    let live = &host.scope.verification_summary()["candidates"];
-    assert_eq!(live["host_measurements"][0]["binding"], "current");
-
-    // Simulate a later scan still holding the filesystem lock. Export the
-    // completed observation without waiting for that scan or trusting it.
-    let lock = host.recovery.journal.lock().unwrap();
-    let busy = host.scope.verification_summary();
-    host.scope.cancel();
-    assert_eq!(host.scope.verification_summary(), busy);
-    drop(lock);
-    let saved = &busy["candidates"];
-    assert_eq!(saved["snapshot"]["complete"], false);
-    assert_eq!(saved["snapshot"]["current"], serde_json::json!([]));
-    assert_eq!(saved["versions"], live["versions"]);
-    let measurement = &saved["host_measurements"][0];
-    assert_eq!(measurement["binding"], "unavailable");
-    assert_eq!(measurement["acceptance"]["verdict"], "fail");
-    assert_eq!(measurement["acceptance"]["observed"], "duplicate_key");
-    assert!(measurement["acceptance"]["current_verdict"].is_null());
-    let text = saved.to_string();
-    assert!(!text.contains("pear"));
-    assert!(!text.contains("confidential-report"));
-    assert!(!text.contains(&format!("{:x}", Sha256::digest(before))));
-
-    // A seal-only write is recoverable in private storage but cannot
-    // retroactively change the exported observation.
-    let after = br#"{"pear":3}"#;
-    fs::write(&file, after).unwrap();
-    host.recovery.ordinary_shell.store(true, Ordering::Release);
-    host.recovery.finish("error").unwrap();
-    assert_eq!(host.files("error"), [before.to_vec(), after.to_vec()]);
-    assert_eq!(host.scope.verification_summary(), busy);
-}
-
-#[test]
-fn cancellation_without_recovery_never_invents_an_inventory() {
-    let scope = ExecCommandScope::headless("root");
-    scope.cancel();
-    assert!(scope.verification_summary()["candidates"].is_null());
-}
-
-#[test]
 fn skip_preexisting_sensitive_unrelated_host_and_oversized_data() {
     let host = Host::new();
     let unrelated = host.scratch.join("unrelated");
@@ -404,29 +356,35 @@ fn comparison_helper_directory_is_excluded_even_under_a_recovery_root() {
 }
 
 #[test]
-fn deleted_then_identical_bytes_get_a_fresh_revision_and_observer() {
+fn checkpoint_readback_checks_content_length_and_rewinds() {
+    use std::io::Cursor;
+    let src = vec![8; 9000];
+    let mut handle = Cursor::new(src.clone());
+    handle.set_position(9000);
+    verify_copy(&mut handle, &src).unwrap();
+    handle.get_mut()[8200] = 9;
+    assert!(verify_copy(handle, &src).is_err());
+    assert!(verify_copy(Cursor::new(b"one"), b"one!").is_err());
+    assert!(verify_copy(Cursor::new(b"one!"), b"one").is_err());
+}
+
+#[test]
+fn unchanged_checkpoint_at_capacity_is_not_a_skipped_write() {
     let host = Host::new();
-    let file = host.scratch.join("saved");
+    let path = host.scratch.join("report");
+    fs::write(&path, b"same").unwrap();
     let mut guard = host.recovery.journal.lock().unwrap();
     let journal = guard.as_mut().unwrap();
-    fs::write(&file, b"original").unwrap();
-    host.recovery.sweep(journal, &[], Some(1));
-    assert!(journal.history.take_notice().is_none());
-    let initial = journal.history.frame();
-    host.recovery.sweep(journal, &[], Some(2));
+    host.recovery.sweep(journal, &[]);
     assert_eq!(journal.revisions.len(), 1);
-    fs::remove_file(&file).unwrap();
-    host.recovery.sweep(journal, &[], Some(3));
-    assert!(journal.history.take_notice().is_some());
-    fs::write(&file, b"original").unwrap();
-    host.recovery.sweep(journal, &[], Some(4));
-    let notice = journal.history.take_notice().unwrap();
-    let restored = &notice["changes"][0];
-    assert_eq!(restored["id"], 2);
-    assert_eq!(restored["matches_version"], 1);
-    assert_eq!(restored["observed_after"], 4);
-    assert_eq!(journal.history.frame().status(&initial), "expired");
-    host.recovery.sweep(journal, &[], Some(5));
-    assert_eq!(journal.revisions.len(), 2);
-    assert!(journal.history.take_notice().is_none());
+    journal.bytes = BYTE_LIMIT;
+    host.recovery.sweep(journal, &[]);
+    assert_eq!(journal.skipped, 0);
+    fs::write(&path, b"edit").unwrap();
+    host.recovery.sweep(journal, &[]);
+    assert_eq!(journal.skipped, 1);
+    assert_eq!(journal.revisions.len(), 1);
+    drop(guard);
+    host.recovery.finish("cancelled").unwrap();
+    assert_eq!(host.files("cancelled"), [b"same".to_vec()]);
 }
