@@ -82,7 +82,8 @@ impl ChildCompletionCoordinator {
                 Ok(BoundWaitResume::Superseded) => break,
                 Err(error) => {
                     tracing::warn!(session_id = %job.session_id(), %error, "live exec review could not start");
-                    break;
+                    // A transient read failure can recover on the next sample.
+                    // An already released reservation falls back to completion.
                 }
             }
         }

@@ -871,7 +871,7 @@ pub(crate) fn adopt_durable_background_exec_wait(session: &mut Session, latest: 
     );
     let same_host_run = session.host_run_id() == latest.host_run_id();
     let (Some(runtime), Some(durable)) = (
-        session.agent_runtime_state.as_mut(),
+        session.agent_runtime_state.as_ref(),
         latest.agent_runtime_state.as_ref(),
     ) else {
         return;
@@ -883,15 +883,39 @@ pub(crate) fn adopt_durable_background_exec_wait(session: &mut Session, latest: 
     else {
         return;
     };
-    if runtime.waiting_for_bash == durable.waiting_for_bash
-        || !latest.messages.iter().rev().any(|message| {
-            message.role == bamboo_domain::Role::Assistant
-                && message.metadata.as_ref().is_some_and(|metadata| {
-                    metadata["runtime_kind"] == "background_exec_wait"
-                        && metadata["source"] == "runtime"
-                        && metadata["exec_session_id"] == handle.as_str()
-                })
-        })
+    if runtime.waiting_for_bash == durable.waiting_for_bash {
+        return;
+    }
+    let Some(previous) = latest.background_exec_wait_notice(handle) else {
+        return;
+    };
+    // A live command can be handed off again after a review. Only a newly
+    // appended notice descending from the durable handoff starts a fresh
+    // wait. Keep the durable state for a replay, replacement wait or Stop.
+    if durable.waiting_for_bash.is_none()
+        && durable.waiting_for_conditions.is_none()
+        && durable.waiting_for_children.is_none()
+        && session.metadata.get(EXEC_ID) == Some(handle)
+        && !latest
+            .metadata
+            .contains_key(&format!("{BACKGROUND_EXEC_STOP_RECEIPT_PREFIX}{handle}"))
+        && session
+            .background_exec_wait_notice(handle)
+            .is_some_and(|notice| {
+                session
+                    .messages
+                    .last()
+                    .is_some_and(|last| last.id == notice.id)
+                    && notice.id != previous.id
+                    && session
+                        .messages
+                        .iter()
+                        .any(|message| message.id == previous.id)
+                    && !latest
+                        .messages
+                        .iter()
+                        .any(|message| message.id == notice.id)
+            })
     {
         return;
     }
@@ -901,6 +925,7 @@ pub(crate) fn adopt_durable_background_exec_wait(session: &mut Session, latest: 
             .metadata
             .contains_key(&format!("{BACKGROUND_EXEC_STOP_RECEIPT_PREFIX}{handle}"));
 
+    let runtime = session.agent_runtime_state.as_mut().expect("checked above");
     runtime
         .waiting_for_bash
         .clone_from(&durable.waiting_for_bash);
@@ -7218,6 +7243,67 @@ mod tests {
                 .get("permission.reexecute_request_generation")
                 .map(String::as_str),
             Some("generation-1")
+        );
+    }
+
+    #[tokio::test]
+    async fn background_exec_rewait_requires_a_fresh_handoff_and_respects_stop() {
+        use bamboo_domain::{AgentRuntimeState, Message, WaitingForBashState};
+
+        let (_temp, storage) = make_storage().await;
+        let store = LockedSessionStore::new(storage.clone());
+        let mut reviewed = fresh("reviewed-live-exec");
+        reviewed.agent_runtime_state = Some(AgentRuntimeState::default());
+        let notice = || {
+            let mut message = Message::assistant("Monitoring the command.", None);
+            message.metadata = Some(serde_json::json!({
+                "runtime_kind": "background_exec_wait",
+                "source": "runtime",
+                "exec_session_id": "live-exec",
+            }));
+            message
+        };
+        reviewed.add_message(notice());
+        storage.save_session(&reviewed).await.unwrap();
+
+        let mut incoming = reviewed.clone();
+        let wait = WaitingForBashState::for_bash(vec!["live-exec".into()], chrono::Utc::now());
+        incoming
+            .agent_runtime_state
+            .as_mut()
+            .unwrap()
+            .waiting_for_bash = Some(wait.clone());
+        incoming
+            .metadata
+            .insert("runtime.background_exec_id".into(), "live-exec".into());
+
+        let mut replay = incoming.clone();
+        store.merge_save_runtime(&mut replay).await.unwrap();
+        assert!(replay
+            .agent_runtime_state
+            .unwrap()
+            .waiting_for_bash
+            .is_none());
+        incoming.add_message(notice());
+        let mut stopped = reviewed.clone();
+        stopped.metadata.insert(
+            format!("{BACKGROUND_EXEC_STOP_RECEIPT_PREFIX}live-exec"),
+            "{}".into(),
+        );
+        let mut blocked = incoming.clone();
+        adopt_durable_background_exec_wait(&mut blocked, &stopped);
+        assert!(blocked
+            .agent_runtime_state
+            .unwrap()
+            .waiting_for_bash
+            .is_none());
+
+        store.merge_save_runtime(&mut incoming).await.unwrap();
+        let saved = storage.load_session(&incoming.id).await.unwrap().unwrap();
+        assert_eq!(saved.metadata["runtime.background_exec_id"], "live-exec");
+        assert_eq!(
+            saved.agent_runtime_state.unwrap().waiting_for_bash,
+            Some(wait)
         );
     }
 
