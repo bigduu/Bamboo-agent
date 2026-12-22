@@ -916,3 +916,33 @@ async fn ticket_tools_hot_after_scope_initialization_preserve_ordinary_root_deni
         stored_before,
     );
 }
+
+#[tokio::test]
+async fn objective_world_is_read_only_and_bound_to_the_executing_supervisor() {
+    let f = Fixture::new().await;
+    let overview = f.tool("work_overview");
+    let args = json!({"world":{"view":"global"}});
+    let (ok, world) = invoke(&overview, args.clone(), f.ctx()).await;
+    assert!(ok, "{world}");
+    assert_eq!(world["data"]["view"], "global");
+    assert_eq!(world["data"]["total"], 0);
+    assert!(world.get("pending_message").is_none());
+    assert_eq!(
+        invoke(&overview, args.clone(), ToolCtx::none("worker"))
+            .await
+            .1["status_code"],
+        403
+    );
+    let mixed = json!({"world":args["world"],"message_id":"input"});
+    assert_eq!(
+        invoke(&overview, mixed, f.ctx()).await.1["status_code"],
+        422
+    );
+    let stale = json!({"world":{"view":"global","fixed_commit":"different"}});
+    assert_eq!(
+        invoke(&overview, stale, f.ctx()).await.1["status_code"],
+        410
+    );
+    let service = f.app.service().unwrap();
+    assert_eq!(world["snapshot"]["commit"], service.published().unwrap().0);
+}
