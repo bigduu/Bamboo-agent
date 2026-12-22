@@ -274,7 +274,15 @@ async fn park_background_command(
                     .unwrap()
                     .waiting_for_conditions
                     .is_some());
+                // Retire the placeholder task in a fresh generation before
+                // restoring the historical command-only checkpoint.
+                let version = source
+                    .task_list_version_meta()
+                    .unwrap()
+                    .parse::<u64>()
+                    .unwrap();
                 source.task_list = None;
+                source.set_task_list_version_meta((version + 1).to_string());
                 let job = crate::legacy_exec_tests::seed_wait(&mut source, &run_id, &handle).await;
                 f.state.storage.save_session(&source).await.unwrap();
                 let saved = load(&f.state, source_id).await;
