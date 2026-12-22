@@ -31,6 +31,14 @@ impl ListenerDiscovery {
     }
 
     pub(super) fn read(&mut self, path: &Path) -> std::io::Result<Option<SocketAddr>> {
+        self.read_with(path, announced_address)
+    }
+
+    pub(super) fn read_with(
+        &mut self,
+        path: &Path,
+        parse: fn(&[u8]) -> Option<SocketAddr>,
+    ) -> std::io::Result<Option<SocketAddr>> {
         if self.address.is_some() {
             return Ok(self.address);
         }
@@ -47,7 +55,7 @@ impl ListenerDiscovery {
         self.offset += bytes.len() as u64;
         self.pending.extend_from_slice(&bytes);
         if let Some(end) = self.pending.iter().rposition(|byte| *byte == b'\n') {
-            self.address = announced_address(&self.pending[..=end]);
+            self.address = parse(&self.pending[..=end]);
             self.pending = self.pending[end + 1..].to_vec();
         }
         // Retain a split announcement/address, without buffering an arbitrary
