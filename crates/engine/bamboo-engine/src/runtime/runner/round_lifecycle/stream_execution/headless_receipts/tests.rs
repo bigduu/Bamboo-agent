@@ -44,11 +44,107 @@ fn preview(id: u64, text: &str) -> Option<Value> {
     }))
 }
 
+fn grouped_outputs(
+    rows: &[Message],
+    preview: impl FnMut(u64, &str) -> Option<Value>,
+) -> ToolHistoryProjection {
+    project(rows, ContextManagementStrategy::RetrievalWindow, preview)
+}
+
+#[test]
+fn exact_receipt_budget_is_inclusive_and_never_touches_the_latest_pair_of_batches() {
+    let mut rows = history(3);
+    for extra in [0, 1] {
+        let mut value = receipt(1);
+        value["output"] = json!("");
+        let len = RECEIPT_BUDGET_BYTES + extra - value.to_string().len();
+        value["output"] = json!("a ".repeat(len.div_ceil(2))[..len]);
+        rows[2].content = value.to_string();
+        let changes = project(&rows, ContextManagementStrategy::StateFirst, |id, _| {
+            assert_eq!(id, 1);
+            preview(id, receipt(id)["output"].as_str().unwrap())
+        });
+        assert_eq!(changes.len(), extra);
+    }
+}
+
+fn adaptive(rows: &[Message]) -> ToolHistoryProjection {
+    project(rows, ContextManagementStrategy::StateFirst, preview)
+}
+
+#[test]
+fn pressure_advances_only_output_previews_and_stops_when_the_budget_fits() {
+    let rows = history(5);
+    let two = &rows[..9];
+    assert!(rows[2].content.len() * 2 < RECEIPT_BUDGET_BYTES);
+    assert!(rows[2].content.len() * 3 > RECEIPT_BUDGET_BYTES);
+    assert!(adaptive(two).is_empty());
+    assert!(older_batches(&rows).unwrap().is_empty());
+    let projection = adaptive(&rows);
+    assert_eq!(projection.len(), 1);
+    assert!(projection.contains_key(&rows[2].id));
+    assert_eq!(projection, adaptive(&rows));
+    assert!(grouped_outputs(&rows, preview).is_empty());
+    let mut wire = rows.clone();
+    project_tool_history(&mut wire, &projection);
+    let used = wire[2].content.len() + wire[4].content.len() + wire[6].content.len();
+    assert!(used <= RECEIPT_BUDGET_BYTES);
+    assert_eq!(
+        serde_json::to_value(&wire[3..]).unwrap(),
+        serde_json::to_value(&rows[3..]).unwrap()
+    );
+}
+
+#[test]
+fn charges_grouped_previews_instead_of_their_originals_and_preserves_recent_batches() {
+    let rows = history(8);
+    let changes = adaptive(&rows);
+    let grouped = grouped_outputs(&rows, preview);
+    assert_eq!(grouped.len(), 4);
+    let used = grouped.values().map(|(_, text)| text.len()).sum::<usize>()
+        + rows[10].content.len()
+        + rows[12].content.len();
+    assert!(used > RECEIPT_BUDGET_BYTES);
+    assert_eq!(changes.len(), 5);
+    assert!(changes.contains_key(&rows[10].id));
+    assert!(!changes.contains_key(&rows[12].id));
+    assert!(!changes.contains_key(&rows[14].id));
+    assert!(!changes.contains_key(&rows[16].id));
+}
+
+#[test]
+fn protected_unavailable_and_duplicate_receipts_do_not_displace_an_eligible_output() {
+    let mut rows = history(5);
+    rows[2].never_compress = true;
+    assert!(adaptive(&rows).is_empty());
+    rows[2].never_compress = false;
+    assert!(
+        project(&rows, ContextManagementStrategy::StateFirst, |id, text| {
+            if id == 1 {
+                None
+            } else {
+                preview(id, text)
+            }
+        })
+        .is_empty()
+    );
+    rows[2].content = rows[4].content.clone();
+    assert!(adaptive(&rows).is_empty());
+    for key in ["verification", "output_omitted_bytes", "session_id"] {
+        let mut first = receipt(1);
+        first[key] = json!(1);
+        rows[2].content = first.to_string();
+        assert!(adaptive(&rows).is_empty());
+    }
+    rows.push(Message::user("Another request"));
+    assert!(adaptive(&rows).is_empty());
+}
+
 #[test]
 fn changes_only_old_output_in_steps_and_preserves_the_durable_history() {
     let rows = history(10);
     let original = serde_json::to_value(&rows).unwrap();
-    let projected = |count: usize| project(&rows[..1 + 2 * count], preview);
+    let projected = |count: usize| grouped_outputs(&rows[..1 + 2 * count], preview);
     assert!(projected(5).is_empty());
     assert_eq!(projected(6), projected(9));
     assert_eq!(projected(6).len(), 4);
@@ -80,7 +176,7 @@ fn changes_only_old_output_in_steps_and_preserves_the_durable_history() {
 fn repeated_command_identity_cannot_multiply_preview_allocations_or_hide_recent_calls() {
     let mut rows = history(10);
     rows[4].content = rows[2].content.clone();
-    let changes = project(&rows, preview);
+    let changes = grouped_outputs(&rows, preview);
     assert_eq!(changes.len(), 7);
     assert!(changes.contains_key(&rows[2].id));
     assert!(!changes.contains_key(&rows[4].id));
@@ -104,7 +200,7 @@ fn counts_batches_and_respects_pins_even_on_parallel_siblings() {
         .unwrap()
         .push(call("other", "Read"));
     rows.insert(2, Message::tool_result("other", receipt(7).to_string()));
-    let map = project(&rows, preview);
+    let map = grouped_outputs(&rows, preview);
     assert_eq!(map.len(), 4);
     assert!(!map.contains_key(&rows[2].id));
     assert!(map.contains_key(&rows[3].id));
@@ -113,25 +209,25 @@ fn counts_batches_and_respects_pins_even_on_parallel_siblings() {
     rows[4].metadata = Some(json!({"hidden_from_ui":true}));
     rows[7].content_parts = Some(vec![]);
     rows[9].tool_success = Some(false);
-    assert!(project(&rows, preview).is_empty());
+    assert!(grouped_outputs(&rows, preview).is_empty());
 }
 
 #[test]
 fn declines_unpaired_or_ambiguous_history_and_earlier_requests() {
     let mut rows = history(6);
-    assert!(project(&rows[..rows.len() - 1], preview).is_empty());
+    assert!(grouped_outputs(&rows[..rows.len() - 1], preview).is_empty());
     let mut ambiguous = rows.clone();
     ambiguous[3].id = rows[2].id.clone();
-    assert!(project(&ambiguous, preview).is_empty());
+    assert!(grouped_outputs(&ambiguous, preview).is_empty());
     let mut duplicate = rows.clone();
     duplicate[3].tool_calls = rows[1].tool_calls.clone();
     duplicate[4].tool_call_id = rows[2].tool_call_id.clone();
-    assert!(project(&duplicate, preview).is_empty());
+    assert!(grouped_outputs(&duplicate, preview).is_empty());
     let mut orphan = rows.clone();
     orphan[2].tool_call_id = Some("other".into());
-    assert!(project(&orphan, preview).is_empty());
+    assert!(grouped_outputs(&orphan, preview).is_empty());
     rows.push(Message::user("Another request"));
-    assert!(project(&rows, preview).is_empty());
+    assert!(grouped_outputs(&rows, preview).is_empty());
 }
 
 #[test]
@@ -190,7 +286,15 @@ fn requires_declared_log_reader_in_an_ordinary_stateless_root() {
     };
     let wire = std::slice::from_ref(&reader);
     assert!(can_read_receipts(&session, wire, None, false));
-    assert!(for_request(&session, &history(6), wire, None, false).is_empty());
+    assert!(for_request(
+        &session,
+        &history(6),
+        wire,
+        None,
+        false,
+        ContextManagementStrategy::StateFirst
+    )
+    .is_empty());
     assert!(!can_read_receipts(&session, &[], None, false));
     for field in ["command_id", "output_offset", "session_id"] {
         let mut partial = reader.clone();
@@ -233,7 +337,7 @@ fn context_pressure_uses_current_budget_after_output_previews() {
     let mut session = Session::new("ordinary", "model");
     session.token_budget = None;
     let history = TranscriptProjection {
-        results: project(&rows, preview),
+        results: grouped_outputs(&rows, preview),
         ..Default::default()
     };
     assert_eq!(history.results.len(), 4);
