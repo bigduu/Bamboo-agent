@@ -165,7 +165,40 @@ impl SessionStoreV2 {
             )),
             None => None,
         };
-        self.save_runtime_task_control_plane_if_matches(original, updated, &guard, proof, publish)
-            .await
+        let mut task = None;
+        loop {
+            let Some((committed, sidecar)) = self
+                .prepare_task_control_plane_if_matches(original, updated, proof.as_ref())
+                .await?
+            else {
+                return Ok(None);
+            };
+            if !sidecar.availability_changed || task.is_some() {
+                let guards = (guard, task);
+                self.publish_task_sidecar(sidecar, &guards, proof, publish)
+                    .await?;
+                self.record_runtime_task_durability_event(
+                    RuntimeTaskDurabilityEvent::SingleUpdatedSidecarPublished,
+                );
+                return Ok(Some(committed));
+            }
+
+            // Keep ordinary Task writes independent of the profile gate.
+            // For a crossing, exclude snapshots between the marker and
+            // sidecar replacements. Re-enter in Task -> Session order and
+            // revalidate the CAS against any intervening writer.
+            drop(guard);
+            drop(sidecar);
+            drop(committed);
+            task = Some(Arc::new(self.lock_runtime_task_transaction_shared().await?));
+            guard = Arc::new(
+                self.acquire_session_write_lock(id, SaveKind::Runtime)
+                    .await?,
+            );
+            self.ensure_task_target_available(id).await?;
+            if self.pending_task_pair(id).await?.is_some() {
+                return Err(Self::runtime_task_recovery_error());
+            }
+        }
     }
 }

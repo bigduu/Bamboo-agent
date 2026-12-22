@@ -164,6 +164,66 @@ async fn runtime_save_runtime_source_limit_crossing_advances_only_availability_c
     check_runtime_source_limit_crossing(true).await;
 }
 
+#[tokio::test]
+async fn task_only_runtime_source_limit_crossing_wakes_tree_subscribers() {
+    let f = Fixture::new().await;
+    let cap = ActorSnapshotLimits::default().file_bytes;
+    let mut previous = f.root.clone();
+    let mut cursor = f
+        .store
+        .actor_tree_cursor(&previous.id)
+        .await
+        .unwrap()
+        .unwrap();
+    for (version, size, changed) in [(1, cap, true), (2, cap + 512, false), (3, 16, true)] {
+        let mut updated = previous.clone();
+        updated.task_list = Some(super::tests::transaction_task_list(
+            &previous.id,
+            &"x".repeat(size),
+        ));
+        updated.set_task_list_version_meta(version.to_string());
+        assert!(f
+            .store
+            .save_task_control_plane_if_matches(&previous, &updated)
+            .await
+            .unwrap());
+        let length = fs::metadata(f.directory(&previous.id).join(RUNTIME_SIDECAR_FILE))
+            .await
+            .unwrap()
+            .len();
+        assert_eq!(length > cap as u64, size >= cap);
+        let next = f
+            .store
+            .actor_tree_cursor(&previous.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.1 > cursor.1, changed, "Task version {version}");
+        cursor = next;
+        previous = updated;
+    }
+}
+
+#[tokio::test]
+async fn paired_task_runtime_source_limit_crossing_advances_root_cursor() {
+    let f = Fixture::new().await;
+    let (child, mut next_child, root, mut next_root) =
+        super::tests::seed_runtime_task_transaction_pair(&f.store)
+            .await
+            .unwrap();
+    let before = f.store.actor_tree_cursor(&root.id).await.unwrap().unwrap();
+    let cap = ActorSnapshotLimits::default().file_bytes;
+    next_root.task_list.as_mut().unwrap().title = "x".repeat(cap);
+    next_child.task_list.clone_from(&next_root.task_list);
+    assert!(f
+        .store
+        .save_task_control_planes_atomically(&child, &next_child, &root, &next_root)
+        .await
+        .unwrap());
+    let after = f.store.actor_tree_cursor(&root.id).await.unwrap().unwrap();
+    assert!(after.1 > before.1);
+}
+
 async fn oversized_runtime(f: &Fixture) {
     f.edit(&f.root.id, RUNTIME_SIDECAR_FILE, |value| {
         value["metadata"]["test-private-context"] =

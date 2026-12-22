@@ -71,8 +71,10 @@ Current provider registration and live reload are defined by the [registry imple
   logical state, activation, placement and local-task claims are null
   throughout that Root's subtree, including a selected Child-only response.
   This also supports owner-only tree refresh notifications, not runtime grants.
-  Root full/runtime writers advance the existing tree cursor when this default
-  runtime-source availability changes, including private-payload-only saves.
+  Root full and runtime saves, Task commits, history clears and model-context
+  checkpoints advance the tree cursor when the default runtime limit is crossed
+  in either direction. A single Task commit rechecks its preconditions under
+  the shared transaction lock only when the availability would change.
   Private size changes that stay on the same side of the ceiling are not events.
   Main/proof/revocation, known-source lineage and other budget/error checks remain
   mandatory. V1 and LiveActor views remain strict. No source is repaired or
