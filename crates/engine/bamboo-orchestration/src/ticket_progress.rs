@@ -69,12 +69,42 @@ fn proof(caller: &SessionCallerReference, board: &Snapshot, t: &Ticket, previous
     ]))
 }
 
+/// Include occupied slots only on the Supervisor's own capacity waits.
+/// Project Manager tokens must not expose other projects' activity.
+fn capacity_state(caller: &SessionCallerReference, board: &Snapshot, t: &Ticket) -> Option<String> {
+    if caller.session_id != board.binding.supervisor_session_id
+        || caller.authority_identity.is_ordinary()
+    {
+        return None;
+    }
+    Some(format!(
+        "slots-{}",
+        digest(json!([state(board, t), board.occupied_dispatch_slots()]))
+    ))
+}
+
+pub(crate) fn capacity_condition(
+    caller: &SessionCallerReference,
+    board: &Snapshot,
+    t: &Ticket,
+) -> Option<WaitCondition> {
+    with_state(caller, board, t, capacity_state(caller, board, t)?)
+}
+
 pub fn condition(
     caller: &SessionCallerReference,
     board: &Snapshot,
     t: &Ticket,
 ) -> Option<WaitCondition> {
-    let previous = state(board, t);
+    with_state(caller, board, t, state(board, t))
+}
+
+fn with_state(
+    caller: &SessionCallerReference,
+    board: &Snapshot,
+    t: &Ticket,
+    previous: String,
+) -> Option<WaitCondition> {
     let token = proof(caller, board, t, &previous);
     let target = format!("{}:{previous}:{token}", t.id);
     (target.len() <= 256).then_some(WaitCondition {
@@ -97,13 +127,24 @@ pub fn observe(
     let (Some(token), Some(previous), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
         return Observation::Unavailable;
     };
-    if id != t.id || previous.len() != 32 || token.len() != 32 {
+    if id != t.id
+        || (previous.len() != 32 && !(previous.len() == 38 && previous.starts_with("slots-")))
+        || token.len() != 32
+    {
         return Observation::Unavailable;
     }
     if token != proof(caller, board, t, previous) {
         return Observation::RevisionChanged;
     }
-    if previous == state(board, t) {
+    let current = if previous.starts_with("slots-") {
+        let Some(current) = capacity_state(caller, board, t) else {
+            return Observation::Unavailable;
+        };
+        current
+    } else {
+        state(board, t)
+    };
+    if previous == current {
         Observation::Pending
     } else {
         Observation::Satisfied
