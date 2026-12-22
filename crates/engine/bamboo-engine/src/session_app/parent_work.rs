@@ -277,7 +277,7 @@ pub async fn parent_work_before_wait(
     } else {
         candidates.clone()
     };
-    let items = parent
+    let items: &[bamboo_domain::TaskItem] = parent
         .task_list
         .as_ref()
         .filter(|list| list.session_id == parent.id && work["ready_task_ids"].is_array())
