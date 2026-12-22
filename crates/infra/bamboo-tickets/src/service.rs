@@ -889,6 +889,47 @@ fn invalidate_dependents(snapshot: &mut Snapshot, work_id: &str) {
 }
 
 impl Snapshot {
+    /// Deterministic failure detaches the submission before returning the Work
+    /// to Ready. Keep its identity available for a single bounded correction
+    /// only as long as the execution and all inputs still match.
+    pub fn failed_verification(&self, work_id: &str) -> Option<&Submission> {
+        let work = self.tickets.get(work_id)?;
+        if work.id != work_id
+            || work.kind != TicketKind::Work
+            || work.state != WorkState::Ready
+            || work.generation == 0
+            || !crate::submission_verification::has_policy(work)
+            || work.active_assignment.is_some()
+            || work.current_submission.is_some()
+            || work.accepted_submission.is_some()
+            || work.paused
+            || work.archived
+            || work.blocked.is_some()
+            || work.scope_id != self.binding.scope_id
+        {
+            return None;
+        }
+        let mut candidates = self.submissions.iter().filter(|(_, s)| {
+            s.work_id == work.id
+                && s.contract_revision == work.contract_revision
+                && s.generation == work.generation
+                && !s.stale
+        });
+        let (id, submission) = candidates.next()?;
+        let check = submission.artifact_verification.as_ref()?;
+        let attempt = crate::controls::matching_attempt(self, work, submission)?;
+        (submission.id == *id
+            && candidates.next().is_none()
+            && check.status == ArtifactVerificationStatus::Failed
+            && crate::submission_verification::matches_policy(check, work)
+            && attempt.authority_epoch == self.authority_epoch
+            && attempt.state == AssignmentState::Submitted
+            && attempt.process_stopped
+            && attempt.dependency_inputs == submission.dependency_inputs
+            && dependencies(self, work).ok()? == submission.dependency_inputs)
+            .then_some(submission)
+    }
+
     /// Reuse the ledger's exact dependency fence for read-only delivery checks.
     /// The caller must already have scoped visibility of this Ticket.
     pub fn delivery_submission(&self, work_id: &str, id: &str) -> Option<&Submission> {
@@ -1223,6 +1264,11 @@ fn apply(
             {
                 return Err(invalid(
                     "start requires ready Work without an active Assignment",
+                ));
+            }
+            if !snapshot.objective_open(&work) {
+                return Err(Error::ResourceBlocked(
+                    "Work or its enclosing Goal is inactive".into(),
                 ));
             }
             if let Some(check) = work_start_check {

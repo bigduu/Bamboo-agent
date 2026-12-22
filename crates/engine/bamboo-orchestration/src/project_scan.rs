@@ -48,6 +48,15 @@ pub(crate) fn prerequisite_blocker(snapshot: &Snapshot, ticket: &Ticket) -> Opti
 }
 
 pub fn blocker(snapshot: &Snapshot, ticket: &Ticket) -> Option<Blocker> {
+    if !snapshot.objective_open(ticket) {
+        return Some(Blocker::DispatchUnavailable {
+            reason: "inactive_objective".into(),
+        });
+    }
+    open_work_blocker(snapshot, ticket)
+}
+
+pub(crate) fn open_work_blocker(snapshot: &Snapshot, ticket: &Ticket) -> Option<Blocker> {
     if let Some(blocker) = prerequisite_blocker(snapshot, ticket) {
         return Some(blocker);
     }
@@ -78,17 +87,20 @@ impl ScanReadiness {
             occupied_slots: snapshot.occupied_dispatch_slots(),
             ..Self::default()
         };
-        let schedule = crate::scheduling::Schedule::new(snapshot);
+        let mut schedule = crate::scheduling::Schedule::new(snapshot);
         let mut best = BTreeMap::new();
         for (id, project) in &snapshot.project.links {
             if !projects.contains(project) {
                 continue;
             }
-            if let Some(work) = snapshot
-                .tickets
-                .get(id)
-                .filter(|work| eligible(snapshot, project, work))
-            {
+            if let Some(work) = snapshot.tickets.get(id).filter(|work| {
+                crate::dispatch::eligible_in(
+                    &mut schedule.objectives,
+                    project,
+                    work,
+                    crate::dispatch::Route::Scan,
+                )
+            }) {
                 let rank = schedule.rank(work);
                 let slot = best.entry(project).or_insert_with(|| schedule.rank(work));
                 if rank < *slot {

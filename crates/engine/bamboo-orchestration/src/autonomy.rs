@@ -1,5 +1,6 @@
 //! Reconcile a Supervisor's own admitted work before idle. This is an observation
 //! and a bounded opportunity to plan, never an execution grant.
+use crate::verification::{assess, Action};
 use bamboo_domain::{ConditionWait, Session, SessionCallerReference, SessionMessageId, WaitMode};
 use bamboo_tickets::{Command, Operation, Snapshot, WorkState};
 use serde::{Deserialize, Serialize};
@@ -140,6 +141,9 @@ fn selected(board: &Snapshot, journal: &Journal) -> BTreeMap<String, Option<Stri
             let Some(work) = board.tickets.get(resolved) else {
                 continue;
             };
+            if !board.objective_open(work) {
+                continue;
+            }
             if let Some(assignment_id) = attempt {
                 let Some(a) = board.assignments.get(assignment_id) else {
                     continue;
@@ -182,7 +186,7 @@ pub fn reconcile(session: &mut Session, board: &Snapshot, capacity: usize) -> De
     let mut ready = Vec::new();
     let mut reviews = Vec::new();
     let available = capacity.saturating_sub(board.occupied_dispatch_slots());
-    for (id, _attempt) in selected(board, &journal) {
+    for (id, attempt) in selected(board, &journal) {
         let Some(outcome) = board.outcome(&id) else {
             continue;
         };
@@ -202,8 +206,28 @@ pub fn reconcile(session: &mut Session, board: &Snapshot, capacity: usize) -> De
                         .as_ref()
                         .is_none_or(|b| b.open_questions.is_empty()) =>
             {
-                if available > 0 {
-                    ready.push(id);
+                // Only the exact failed check may return a submitted attempt
+                // to the correction queue. A stale receipt never becomes a
+                // generic dispatch invitation after its policy changes.
+                let check = assess(board, work);
+                if check.is_none()
+                    && attempt
+                        .as_ref()
+                        .and_then(|id| board.assignments.get(id))
+                        .is_some_and(|a| a.state == bamboo_tickets::AssignmentState::Submitted)
+                {
+                    continue;
+                }
+                if available > 0
+                    || check
+                        .as_ref()
+                        .is_some_and(|c| c.action == Action::Reconcile)
+                {
+                    if let Some(check) = check {
+                        reviews.push(check);
+                    } else {
+                        ready.push(id);
+                    }
                     actions.push(condition);
                     continue;
                 } else if let Some(slot) =
@@ -213,15 +237,17 @@ pub fn reconcile(session: &mut Session, board: &Snapshot, capacity: usize) -> De
                     continue;
                 }
             }
-            WorkState::Submitted
-                if outcome.evidence.is_some()
-                    && outcome.attempt.is_some_and(|a| a.process_stopped) =>
-            {
-                reviews.push(id);
-                actions.push(condition);
-                continue;
+            WorkState::Submitted => {
+                let Some(check) = assess(board, work) else {
+                    continue;
+                };
+                if check.action != Action::Await {
+                    reviews.push(check);
+                    actions.push(condition);
+                    continue;
+                }
             }
-            WorkState::Active | WorkState::Submitted | WorkState::Ready => {}
+            WorkState::Active | WorkState::Ready => {}
             _ => continue,
         }
         checks.push(condition);
@@ -230,7 +256,14 @@ pub fn reconcile(session: &mut Session, board: &Snapshot, capacity: usize) -> De
         SessionMessageId::stable("objective-plan", &json!([ready, reviews, actions])).to_string();
     let result = if !actions.is_empty() && !journal.decisions.contains(&key) {
         journal.decisions.push(key);
-        Decision::Reconsider(format!("Current objective has ready work {ready:?} and review candidates {reviews:?}. Recheck the exact current state and capabilities. Advance authorized independent work within the original request. Verify submissions against original criteria. Respect user holds and explicit acceptance. If an action is unavailable, report its blocker. Never repeat an uncertain action."))
+        let reviews = json!(reviews);
+        Decision::Reconsider(format!(
+            "Current objective has ready work {ready:?} and verification needs {reviews}. \
+             Recheck the exact current state and capabilities. Advance authorized independent work within the original request. \
+             For verify or review, check the exact submission against original criteria using independent evidence. Worker claims are unverified. \
+             For correct, use the ledger's bounded rework for the failed check if authorized. For reconcile, report unresolved evidence and never retry uncertain effects. \
+             For await_owner or user_acceptance_required, leave acceptance to the user. Respect holds. Report blockers."
+        ))
     } else if checks.is_empty() {
         Decision::Stop
     } else {
