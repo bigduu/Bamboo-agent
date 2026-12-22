@@ -5,6 +5,8 @@
 //! snapshot; callers only publish a new snapshot after the durable commit succeeds.
 
 pub(crate) mod editable;
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod reconcile;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
@@ -2060,6 +2062,8 @@ type SelfWriteMarkers = Arc<Mutex<HashMap<PathBuf, SelfWriteMarker>>>;
 
 impl ConfigDirectoryWatcher {
     pub fn watch(directory: impl AsRef<Path>, debounce: Duration) -> ConfigStoreResult<Self> {
+        #[cfg(target_os = "macos")]
+        let mut recovery = reconcile::Reconciler::new(directory.as_ref());
         let (raw_tx, raw_rx) = mpsc::channel::<notify::Result<Event>>();
         let mut watcher = notify::recommended_watcher(move |event| {
             let _ = raw_tx.send(event);
@@ -2068,23 +2072,31 @@ impl ConfigDirectoryWatcher {
 
         let (changes_tx, changes) = mpsc::channel();
         let self_writes: SelfWriteMarkers = Arc::new(Mutex::new(HashMap::new()));
-        std::thread::spawn(move || {
-            while let Ok(first) = raw_rx.recv() {
-                let mut paths = BTreeSet::new();
-                collect_event_paths(first, &mut paths);
-                let until = Instant::now() + debounce;
-                while let Some(remaining) = until.checked_duration_since(Instant::now()) {
-                    match raw_rx.recv_timeout(remaining) {
-                        Ok(event) => collect_event_paths(event, &mut paths),
-                        Err(mpsc::RecvTimeoutError::Timeout) => break,
-                        Err(mpsc::RecvTimeoutError::Disconnected) => return,
-                    }
+        std::thread::spawn(move || loop {
+            let mut paths = BTreeSet::new();
+            #[cfg(target_os = "macos")]
+            if !recovery.wait(&raw_rx, &mut paths) {
+                return;
+            }
+            #[cfg(not(target_os = "macos"))]
+            match raw_rx.recv() {
+                Ok(event) => collect_event_paths(event, &mut paths),
+                Err(_) => return,
+            }
+            let until = Instant::now() + debounce;
+            while let Some(remaining) = until.checked_duration_since(Instant::now()) {
+                match raw_rx.recv_timeout(remaining) {
+                    Ok(event) => collect_event_paths(event, &mut paths),
+                    Err(mpsc::RecvTimeoutError::Timeout) => break,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 }
-                paths.retain(|path| !is_internal_store_path(path));
-                paths = paths.into_iter().map(normalize_path).collect();
-                if !paths.is_empty() && changes_tx.send(paths.into_iter().collect()).is_err() {
-                    return;
-                }
+            }
+            paths.retain(|path| !is_internal_store_path(path));
+            #[cfg(target_os = "macos")]
+            recovery.finish(&mut paths);
+            paths = paths.into_iter().map(normalize_path).collect();
+            if !paths.is_empty() && changes_tx.send(paths.into_iter().collect()).is_err() {
+                return;
             }
         });
 
@@ -2172,15 +2184,19 @@ fn collect_event_paths(event: notify::Result<Event>, paths: &mut BTreeSet<PathBu
     }
 }
 
+const LEGACY_CONFIG_FILES: [&str; 4] = [
+    "config.json",
+    "config.json.bak",
+    "config.json.bak.1",
+    "config.json.bak.2",
+];
+
 fn is_internal_store_path(path: &Path) -> bool {
     let name = path
         .file_name()
         .and_then(|name| name.to_str())
         .unwrap_or("");
-    if matches!(
-        name,
-        "config.json" | "config.json.bak" | "config.json.bak.1" | "config.json.bak.2"
-    ) {
+    if LEGACY_CONFIG_FILES.contains(&name) {
         return false;
     }
     name.starts_with('.')
@@ -4820,6 +4836,39 @@ mod tests {
             collect(AccessKind::Close(AccessMode::Write)),
             BTreeSet::from([PathBuf::from("example.json")])
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn watcher_recovers_atomic_replace_without_native_notifications() {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("core.json");
+        std::fs::write(&path, b"old").unwrap();
+        let mut watcher = ConfigDirectoryWatcher::watch(&root, Duration::from_millis(20)).unwrap();
+        watcher._watcher.unwatch(&root).unwrap();
+
+        let temp = root.join(".editor-tmp");
+        std::fs::write(&temp, b"new").unwrap();
+        std::fs::rename(&temp, &path).unwrap();
+        assert_eq!(
+            watcher.recv_timeout(Duration::from_secs(2)),
+            Ok(vec![path.clone()])
+        );
+
+        std::fs::write(&path, b"self").unwrap();
+        watcher.mark_self_write(&path);
+        assert_eq!(
+            watcher.recv_timeout(Duration::from_millis(800)),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        );
+        std::fs::write(&path, b"external").unwrap();
+        assert_eq!(
+            watcher.recv_timeout(Duration::from_secs(2)),
+            Ok(vec![path.clone()])
+        );
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(watcher.recv_timeout(Duration::from_secs(2)), Ok(vec![path]));
     }
 
     #[test]
