@@ -1428,3 +1428,6 @@ fn objective_controller_reconciles_exact_receipts_before_idle_and_after_restart(
         ));
     assert!(!tracking(&restored));
 }
+
+#[path = "ready_work/replan.rs"]
+mod replan;
