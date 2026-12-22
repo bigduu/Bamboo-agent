@@ -1,4 +1,5 @@
 //! Explicit Work dispatch policy over the existing Ticket and Root facts.
+pub mod routing;
 use bamboo_domain::{
     ManagedRootAdmission, Message, Session, SessionAuthorityIdentity, SessionInboxReceipt,
     SessionKind, SupervisedRootOutcomeResult,
@@ -36,11 +37,8 @@ pub fn validate_start(spec: &DispatchSpec) -> Result<()> {
 }
 
 pub(crate) fn supports_contract(contract: &Contract) -> bool {
-    contract.allowed_tools.contains("Task")
-        && contract
-            .allowed_tools
-            .iter()
-            .all(|tool| matches!(tool.as_str(), "Read" | "Task" | "Write"))
+    bamboo_tickets::validate_native_tool_ceiling(contract.allowed_tools.iter().map(String::as_str))
+        .is_ok()
 }
 
 pub fn first_instruction(
