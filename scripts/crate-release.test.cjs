@@ -3049,3 +3049,32 @@ test('v2026.12.31 reuses the exact server archive and only builds the three unst
   assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
   assert.ok(workflow.includes('group: bamboo-crate-publication'))
 })
+
+test('v2026.12.32 reuses the exact server archive and only builds the three unstarted crates', () => {
+  const recovery = require('./crate-release-2026-12-32-recovery.cjs')
+  const { TARGET, TAIL, ATTEMPTS, ARTIFACTS, WORKFLOW } = recovery
+  assert.equal(TARGET.runId, 50988269390)
+  assert.equal(TARGET.source, 'a906590919c3507eab8cf8bf5f2b09c6808d3ef6')
+  assert.deepEqual(TAIL, ['bamboo-client-core', 'bamboo-tui', 'bamboo-agent'])
+  assert.equal(ARTIFACTS.length, 6)
+  assert.equal(ARTIFACTS[0][1], 'bamboo-prepared-frontend-attempt-1')
+  const now = Date.parse('2026-12-22T07:20:00Z')
+  const { routes, read } = frozenRecoveryEvidence(TARGET, ATTEMPTS, ARTIFACTS, '2026-12-23T10:00:00Z')
+  assert.equal(recovery.originalEvidence(read, now).id, TARGET.runId)
+  routes['actions/runs/' + TARGET.runId + '/artifacts?per_page=100'].artifacts[1].size_in_bytes++
+  assert.throws(() => recovery.originalEvidence(read, now))
+  const checksum = 'ba905d7a30167ac73772fd47d64bcdfd28bd1fd15e7a5e5a32c239f5415993e9'
+  const receipt = { crates: Array(27).fill('published').concat('bamboo-server', TAIL),
+    packageChecksums: { 'bamboo-server': checksum } }
+  const check = (name, entry) => recovery.verifyRegistryMetadata(receipt, name, TARGET.version, entry)
+  assert.throws(() => check('published', null))
+  assert.equal(check('bamboo-server', null), null)
+  assert.throws(() => check('bamboo-server', { yanked: false, checksum: 'a'.repeat(64) }))
+  assert.throws(() => check(TAIL[0], { yanked: false, checksum }))
+  assert.equal(check('bamboo-server', { yanked: false, checksum }).checksum, checksum)
+  const workflow = require('node:fs').readFileSync('.github/workflows/' + WORKFLOW, 'utf8')
+  assert.ok(workflow.includes('ref: ' + TARGET.source))
+  assert.ok(workflow.includes("TARGET_VERSION: '2026.12.32'"))
+  assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
+  assert.ok(workflow.includes('group: bamboo-crate-publication'))
+})
