@@ -111,15 +111,7 @@ impl TicketService {
                     && !work.paused
                     && !work.archived
                     && work.active_assignment.is_none()
-                    && work.depends_on.iter().all(|id| {
-                        snapshot.tickets.get(id).is_some_and(|dependency| {
-                            dependency.state == WorkState::Accepted
-                                && dependency
-                                    .accepted_submission
-                                    .as_ref()
-                                    .is_some_and(|id| snapshot.submissions.contains_key(id))
-                        })
-                    }))
+                    && snapshot.dependencies_ready(work))
                 .then_some((work, candidate))
             })
             .min_by(|(a, _), (b, _)| (a.updated_seq, &a.id).cmp(&(b.updated_seq, &b.id)));

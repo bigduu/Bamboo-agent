@@ -2546,6 +2546,17 @@ fn goal_requires_its_own_acceptance_evidence() {
             evidence: vec!["Parent reviewed independently".into()],
         }],
     );
+    let accepted = service.published().unwrap().1;
+    assert!(accepted.objective_complete(&parent.ids["parent"]));
+    assert!(accepted.outcome(&parent.ids["child"]).is_none());
+    let mut incomplete = accepted.clone();
+    incomplete
+        .tickets
+        .get_mut(&parent.ids["child"])
+        .unwrap()
+        .state = WorkState::Draft;
+    assert!(!incomplete.objective_complete(&parent.ids["parent"]));
+    assert!(incomplete.objective_complete(&goal));
     execute(
         &service,
         &user(),

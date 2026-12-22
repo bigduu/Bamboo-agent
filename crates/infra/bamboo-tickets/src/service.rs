@@ -844,10 +844,7 @@ impl Snapshot {
             && submission.generation == work.generation
             && submission.contract_revision == work.contract_revision
             && dependencies(self, work).ok()? == submission.dependency_inputs
-            && !submission
-                .effects
-                .values()
-                .any(|e| matches!(e.state, EffectState::Started | EffectState::OutcomeUnknown)))
+            && submission.effects_settled())
         .then_some(submission)
     }
 }
@@ -857,20 +854,12 @@ fn dependencies(snapshot: &Snapshot, work: &Ticket) -> Result<Vec<DependencyInpu
         .iter()
         .map(|id| {
             let prerequisite = ticket(snapshot, id)?;
-            let submission_id = prerequisite
-                .accepted_submission
-                .as_ref()
-                .filter(|_| prerequisite.state == WorkState::Accepted)
-                .ok_or_else(|| {
-                    Error::ResourceBlocked(format!("dependency {id} is not accepted"))
-                })?;
-            let submission = snapshot
-                .submissions
-                .get(submission_id)
-                .ok_or_else(|| invalid("missing dependency submission"))?;
+            let submission = snapshot.accepted_input(id).ok_or_else(|| {
+                Error::ResourceBlocked(format!("dependency {id} is not accepted"))
+            })?;
             Ok(DependencyInput {
                 work_id: id.clone(),
-                submission_id: submission_id.clone(),
+                submission_id: submission.id.clone(),
                 contract_revision: prerequisite.contract_revision,
                 artifact_hashes: submission
                     .artifacts
@@ -1812,13 +1801,14 @@ fn apply(
             if goal.contract.user_acceptance_required {
                 authority.user()?;
             }
+            let completed = snapshot.completed_objectives();
             if goal.kind != TicketKind::Goal
                 || evidence.is_empty()
                 || goal.state == WorkState::Cancelled
                 || snapshot
                     .tickets
                     .values()
-                    .any(|t| t.parent.as_deref() == Some(goal_id) && t.state != WorkState::Accepted)
+                    .any(|t| t.parent.as_deref() == Some(goal_id) && !completed.contains(&t.id))
             {
                 return Err(invalid(
                     "Goal requires its own evidence and accepted children",
