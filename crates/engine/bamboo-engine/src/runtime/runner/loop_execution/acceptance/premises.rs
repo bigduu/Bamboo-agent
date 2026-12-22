@@ -34,13 +34,6 @@ pub(super) struct Premises {
     pub(super) pending: bool,
 }
 
-#[derive(serde::Deserialize)]
-struct Command {
-    cmd: String,
-    #[serde(default)]
-    service: bool,
-}
-
 // Only treat executable script bodies as checks. A here document may also
 // contain quoted documentation, test fixtures or a search pattern.
 fn script(cmd: &str) -> Option<(bool, &str)> {
@@ -72,18 +65,11 @@ impl Premises {
     pub(super) fn observe(&mut self, completed: &[&str]) {
         self.pending = false;
         let mut added = HashMap::new();
-        for args in completed.iter().take(16) {
-            if args.len() > 64 * 1024 {
+        for cmd in completed.iter().take(16) {
+            if cmd.len() > 64 * 1024 {
                 continue;
             }
-            let Ok(Command {
-                cmd,
-                service: false,
-            }) = serde_json::from_str(args)
-            else {
-                continue;
-            };
-            let Some((writing, body)) = script(&cmd) else {
+            let Some((writing, body)) = script(cmd) else {
                 continue;
             };
             let lines = body
@@ -165,18 +151,14 @@ fn terms(line: &str) -> impl Iterator<Item = (u64, bool)> + '_ {
 mod tests {
     use super::*;
 
-    fn command(cmd: &str) -> String {
-        serde_json::json!({"cmd":cmd}).to_string()
-    }
-
     #[test]
     fn only_a_later_comparison_reusing_a_transform_raises_the_hint() {
-        let emit = command("cat <<'END' > rates\nconst rate = local ? 1 : 2_400;\nEND");
-        let check = command("python3 - <<'PY'\nassert total == count * 0x960\nPY");
+        let emit = "cat <<'END' > rates\nconst rate = local ? 1 : 2_400;\nEND";
+        let check = "python3 - <<'PY'\nassert total == count * 0x960\nPY";
         let mut observation = Premises::default();
-        observation.observe(&[&emit, &check]);
+        observation.observe(&[emit, check]);
         assert!(!observation.pending);
-        observation.observe(&[&emit]);
+        observation.observe(&[emit]);
         for cmd in [
             "cat rates",
             "cat <<'TXT'\nassert total == count * 2400\nTXT",
@@ -187,37 +169,37 @@ mod tests {
             "python3 - <<'PY'\nassert total == count * 2400.5\nPY",
             "python3 - <<'PY'\n# assert total == count * 2400\nPY",
         ] {
-            observation.observe(&[&command(cmd)]);
+            observation.observe(&[cmd]);
             assert!(!observation.pending, "{cmd}");
         }
-        observation.observe(&[&check]);
+        observation.observe(&[check]);
         assert!(observation.pending);
-        observation.observe(&[&command("python -c 'assert total == count * 2400'")]);
+        observation.observe(&["python -c 'assert total == count * 2400'"]);
         assert!(observation.pending);
     }
 
     #[test]
     fn positional_argument_requires_a_rule_on_the_other_side() {
-        let emit = command("cat > palette <<'END'\nhue = rotate(715)\nEND");
+        let emit = "cat > palette <<'END'\nhue = rotate(715)\nEND";
         let mut observation = Premises::default();
-        observation.observe(&[&emit]);
+        observation.observe(&[emit]);
         for line in [
             "assert hue == rotate(715)",
             "print(715); assert valid",
             "assert len(samples) == 715",
             "assert hue == original + 714",
         ] {
-            observation.observe(&[&command(&format!("python -c '{line}'"))]);
+            observation.observe(&[&format!("python -c '{line}'")]);
             assert!(!observation.pending, "{line}");
         }
-        observation.observe(&[&command("python -c 'assert hue == original + 0x2cb'")]);
+        observation.observe(&["python -c 'assert hue == original + 0x2cb'"]);
         assert!(observation.pending);
-        observation.observe(&[&command("python -c 'shift = 715; assert hue == shift'")]);
+        observation.observe(&["python -c 'shift = 715; assert hue == shift'"]);
         assert!(observation.pending);
 
-        let emit = command("cat > palette <<'END'\nhue = original + 715\nEND");
-        observation.observe(&[&emit]);
-        observation.observe(&[&command("node -e 'assert(hue == rotate(original, 715))'")]);
+        let emit = "cat > palette <<'END'\nhue = original + 715\nEND";
+        observation.observe(&[emit]);
+        observation.observe(&["node -e 'assert(hue == rotate(original, 715))'"]);
         assert!(observation.pending);
     }
 
@@ -239,13 +221,13 @@ mod tests {
     #[test]
     fn no_signal_from_output_or_small_numbers_and_state_is_bounded() {
         let mut observation = Premises::default();
-        let emit = command("tee scale <<'END'\ny = x * 2\nEND");
-        let check = command("python3 - <<'PY'\nassert y == x * 2\nPY");
-        observation.observe(&[&emit]);
-        observation.observe(&[&check]);
+        let emit = "tee scale <<'END'\ny = x * 2\nEND";
+        let check = "python3 - <<'PY'\nassert y == x * 2\nPY";
+        observation.observe(&[emit]);
+        observation.observe(&[check]);
         assert!(!observation.pending);
         for i in 10..160 {
-            observation.observe(&[&command(&format!("tee scale <<'END'\ny = x * {i}\nEND"))]);
+            observation.observe(&[&format!("tee scale <<'END'\ny = x * {i}\nEND")]);
         }
         assert_eq!(observation.inputs.len(), MAX_TERMS);
     }
