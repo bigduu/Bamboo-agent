@@ -142,16 +142,15 @@ impl fmt::Debug for ReloadingCertificate {
 }
 
 impl ReloadingCertificate {
-    pub(super) fn start(
-        paths: TlsConfig,
-        provider: Arc<CryptoProvider>,
-    ) -> Result<Arc<Self>, String> {
+    // Keep initialization separate from polling so tests that assert the
+    // result of a particular refresh are the sole writer to that resolver.
+    fn load(paths: TlsConfig, provider: Arc<CryptoProvider>) -> Result<Arc<Self>, String> {
         let pair = PemPair::read(&paths).map_err(|error| error.startup(&paths))?;
         let fingerprint = pair.fingerprint;
         let key = pair
             .certified_key(&provider)
             .map_err(|error| error.startup(&paths))?;
-        let resolver = Arc::new(Self {
+        Ok(Arc::new(Self {
             paths,
             provider,
             current: RwLock::new(Current {
@@ -161,7 +160,14 @@ impl ReloadingCertificate {
             }),
             refresh_lock: Mutex::new(()),
             stop: Arc::new((Mutex::new(false), Condvar::new())),
-        });
+        }))
+    }
+
+    pub(super) fn start(
+        paths: TlsConfig,
+        provider: Arc<CryptoProvider>,
+    ) -> Result<Arc<Self>, String> {
+        let resolver = Self::load(paths, provider)?;
         let weak = Arc::downgrade(&resolver);
         let stop = resolver.stop.clone();
         std::thread::Builder::new()
@@ -288,7 +294,7 @@ mod tests {
         let paths = paths(home.path());
         let cert = std::fs::read(&paths.cert_file).unwrap();
         let key = std::fs::read(&paths.key_file).unwrap();
-        let resolver = ReloadingCertificate::start(
+        let resolver = ReloadingCertificate::load(
             paths.clone(),
             Arc::new(rustls::crypto::ring::default_provider()),
         )
@@ -369,7 +375,7 @@ mod tests {
                 std::fs::metadata(old).unwrap().modified().unwrap(),
             ));
         }
-        let resolver = ReloadingCertificate::start(
+        let resolver = ReloadingCertificate::load(
             paths.clone(),
             Arc::new(rustls::crypto::ring::default_provider()),
         )
@@ -407,7 +413,7 @@ mod tests {
         };
         symlink(&old_paths.cert_file, &configured.cert_file).unwrap();
         symlink(&old_paths.key_file, &configured.key_file).unwrap();
-        let resolver = ReloadingCertificate::start(
+        let resolver = ReloadingCertificate::load(
             configured.clone(),
             Arc::new(rustls::crypto::ring::default_provider()),
         )
