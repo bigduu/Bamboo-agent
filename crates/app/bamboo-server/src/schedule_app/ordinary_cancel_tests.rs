@@ -627,10 +627,16 @@ async fn recurring_chat_preserves_turns_and_skips_overlap_even_with_allow() {
         let HeldCall {
             release,
             saw_prior_answer,
-        } = tokio::time::timeout(Duration::from_secs(30), calls.recv())
-            .await
-            .expect("scheduled chat must reach provider")
-            .unwrap();
+        } = tokio::select! {
+            call = calls.recv() => call.expect("scheduled provider must remain available"),
+            record = settled(&state, &run) => {
+                panic!("round {round} ended before provider call: {record:?}")
+            }
+            _ = tokio::time::sleep(Duration::from_secs(25)) => {
+                let record = state.schedule_store.get_run_record(&run).await;
+                panic!("round {round} did not reach provider: {record:?}")
+            }
+        };
         assert_eq!(
             saw_prior_answer,
             round == 1,
@@ -652,6 +658,19 @@ async fn recurring_chat_preserves_turns_and_skips_overlap_even_with_allow() {
             .unwrap();
         let record = settled(&state, &run).await;
         assert_eq!(record.status, ScheduleRunStatus::Success, "{record:?}");
+        // The execution finalizer and schedule completion are visible before
+        // the router releases the prior registration. Wait for both.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while state
+                .session_activation_router
+                .has_activation_owner_or_reservation(id)
+                .await
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("completed schedule must retire its activation");
         let reopened = ScheduleStore::new(directory.path().to_path_buf())
             .await
             .unwrap();
