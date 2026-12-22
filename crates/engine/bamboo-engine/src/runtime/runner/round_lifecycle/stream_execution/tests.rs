@@ -8866,11 +8866,20 @@ async fn dispatch_fit_measures_archive_and_outgoing_request_once_each() {
         }
     }
     let _env_lock = isolate_prompt_safe_env_cache().await;
-    for (hint, expected) in [(None, 2), (Some("extra guidance"), 3)] {
+    // Only StateFirst can skip the evidence projection on a plain turn.
+    // Keep this independent of the configured default strategy.
+    use bamboo_config::ContextManagementStrategy::{RetrievalWindow, StateFirst};
+    for (strategy, hint, expected) in [
+        (StateFirst, None, 2),
+        (StateFirst, Some("extra guidance"), 3),
+        (RetrievalWindow, None, 3),
+        (RetrievalWindow, Some("extra guidance"), 3),
+    ] {
         let id = "fit-at-dispatch";
         let mut session = Session::new(id, "test-model");
         session.add_message(Message::user("preserve the latest request"));
-        let config = test_config("system");
+        let mut config = test_config("system");
+        config.context_management.strategy = strategy;
         let probe = Arc::new(Probe(
             AtomicUsize::new(0),
             mock_llm(vec![LLMChunk::Token("ok".into()), LLMChunk::Done]),
@@ -8879,7 +8888,11 @@ async fn dispatch_fit_measures_archive_and_outgoing_request_once_each() {
         run_vision_round(&mut session, &config, &llm, id, hint)
             .await
             .unwrap();
-        assert_eq!(probe.0.load(Ordering::SeqCst), expected);
+        assert_eq!(
+            probe.0.load(Ordering::SeqCst),
+            expected,
+            "strategy={strategy:?}, hint={hint:?}"
+        );
         assert_eq!(probe.1.ir_call_count.load(Ordering::SeqCst), 1);
         assert!(probe
             .1
