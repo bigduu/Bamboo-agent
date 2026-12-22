@@ -458,7 +458,13 @@ impl ProjectStore {
         let index = self.index()?;
         let mut projects = Vec::with_capacity(index.projects.len());
         for project_id in index.projects.keys() {
-            match self.get(project_id) {
+            // Background enumeration must coexist with nonblocking patrol
+            // proofs. Only take the ordinary, repair-capable path when we
+            // cannot prove a current primary under a shared lock.
+            match self
+                .get_read_only(project_id)
+                .or_else(|_| self.get(project_id))
+            {
                 Ok(manifest) => projects.push(manifest),
                 Err(error) => {
                     tracing::warn!(project_id = %project_id, %error, "skipping unavailable project");
