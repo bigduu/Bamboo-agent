@@ -5,18 +5,20 @@ use actix_web::{web, HttpResponse, Result};
 use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use bamboo_config::ContextManagementStrategy as Strategy;
 use bamboo_domain::{
-    storage::SummarySegmentScope, CompressionEventKind as Kind, Role, Session, SessionKind,
-    SummaryOrigin, SummaryRevision, SummaryVersion,
+    storage::SummarySegmentScope, CompressionEvent, CompressionEventKind as Kind, Message, Role,
+    Session, SessionKind, SummaryOrigin, SummaryRevision, SummaryVersion,
 };
 use bamboo_engine::runtime::runner::{summary_pin_id, summary_pins, SUMMARY_PINS};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
 mod model;
+mod pages;
 pub(crate) use model::Reviews;
 pub use model::{cancel_summary_review, start_summary_review, summary_review_status};
+use pages::HistoryQuery;
 
 const MAX_BODY: usize = 64 * 1024;
 const MAX_PINS: usize = 8;
@@ -328,31 +330,28 @@ fn history_window<'a, T>(
         .collect()
 }
 
-/// Inspect bounded source excerpts and committed map receipts for an ordinary chat.
-pub async fn get_compaction_history(
-    state: web::Data<AppState>,
-    path: web::Path<String>,
-) -> Result<HttpResponse> {
-    let id = path.into_inner();
-    let Some(session) = state
-        .storage
-        .load_session(&id)
-        .await
-        .map_err(|_| json_internal_server_error("Unable to load history"))?
-    else {
-        return Ok(not_found());
-    };
-    if session.kind != SessionKind::Root || !session.authority_identity.is_ordinary() {
-        return Ok(conflict("History requires an ordinary chat"));
+struct Window<'a> {
+    events: Vec<&'a CompressionEvent>,
+    sources: Vec<Value>,
+    next_cursor: Option<String>,
+}
+
+fn select_window<'a>(
+    session: &'a Session,
+    query: &HistoryQuery,
+    revision: &str,
+    ready: bool,
+) -> Result<Window<'a>> {
+    let newest = session.compression_events.iter().rev();
+    if query.limit.is_some() && query.event.is_none() {
+        let (events, next_cursor) = query.page(newest, revision)?;
+        return Ok(Window {
+            events,
+            sources: Vec::new(),
+            next_cursor,
+        });
     }
-    let strategy = state.config.read().await.context_management.strategy;
-    let ready = verified(&session);
-    let editable = ready
-        && session
-            .conversation_summary
-            .as_ref()
-            .is_some_and(|s| s.content.len() <= MAX_BODY);
-    let pins = summary_pins(&session);
+    let pins = summary_pins(session);
     let rows = session.messages.iter().filter(|m| {
         m.compressed
             && m.compressed_by_event_id.is_some()
@@ -364,7 +363,7 @@ pub async fn get_compaction_history(
     let mut pinned_events = HashSet::new();
     if !pins.is_empty() {
         for row in rows.clone().rev() {
-            if summary_pin_id(&session, row).is_some_and(|key| pins.contains(&key)) {
+            if summary_pin_id(session, row).is_some_and(|key| pins.contains(&key)) {
                 pinned_rows.insert(row.id.as_str());
                 if let Some(owner) = row.compressed_by_event_id.as_deref() {
                     pinned_events.insert(owner);
@@ -375,20 +374,8 @@ pub async fn get_compaction_history(
             }
         }
     }
-    let events = history_window(
-        session.compression_events.iter().rev(),
-        32,
-        &pinned_events,
-        |e| &e.id,
-    );
-    let owners: HashSet<_> = events.iter().map(|event| event.id.as_str()).collect();
-    let visible = rows.rev().filter(|row| {
-        row.compressed_by_event_id
-            .as_deref()
-            .is_some_and(|id| owners.contains(id))
-    });
-    let sources = history_window(visible, 128, &pinned_rows, |row| &row.id).into_iter().map(|m| {
-        let key = summary_pin_id(&session, m);
+    let preview = |m: &Message| {
+        let key = summary_pin_id(session, m);
         let pinned = key.as_ref().is_some_and(|k| pins.contains(k));
         let limit = if key.is_some() { 4096 } else { 240 };
         let preview = m.content.chars().take(limit).collect::<String>();
@@ -397,20 +384,58 @@ pub async fn get_compaction_history(
             "truncated": preview.len() < m.content.len(), "preview": preview,
             "pinned": pinned, "can_pin": ready && key.is_some() && (pinned || pinned_rows.len() < MAX_PINS)
         })
-    }).collect::<Vec<_>>();
+    };
+    if let Some(event) = &query.event {
+        let visible = rows
+            .rev()
+            .filter(|row| row.compressed_by_event_id.as_ref() == Some(event));
+        let (page, next_cursor) = query.page(visible, revision)?;
+        let sources = page.into_iter().map(preview).collect::<Vec<_>>();
+        return Ok(Window {
+            events: Vec::new(),
+            sources,
+            next_cursor,
+        });
+    }
+
+    // Older clients need the original bounded snapshot with reserved pins.
+    let events = history_window(newest, 32, &pinned_events, |e| &e.id);
+    let owners: HashSet<_> = events.iter().map(|event| event.id.as_str()).collect();
+    let visible = rows.rev().filter(|row| {
+        row.compressed_by_event_id
+            .as_deref()
+            .is_some_and(|id| owners.contains(id))
+    });
+    let sources = history_window(visible, 128, &pinned_rows, |row| &row.id)
+        .into_iter()
+        .map(preview)
+        .collect();
+    Ok(Window {
+        events,
+        sources,
+        next_cursor: None,
+    })
+}
+
+fn event_receipts(session: &Session, events: Vec<&CompressionEvent>, ready: bool) -> Vec<Value> {
+    let owners: HashSet<_> = events.iter().map(|event| event.id.as_str()).collect();
     let mut ranges = std::collections::HashMap::new();
     for message in &session.messages {
-        if let Some(owner) = &message.compressed_by_event_id {
+        if let Some(owner) = message
+            .compressed_by_event_id
+            .as_ref()
+            .filter(|id| owners.contains(id.as_str()))
+        {
             let range = ranges.entry(owner).or_insert((&message.id, &message.id));
             range.1 = &message.id;
         }
     }
     let codes = if ready {
-        bamboo_engine::runtime::runner::summary_check_codes_for_events(&session, &owners)
+        bamboo_engine::runtime::runner::summary_check_codes_for_events(session, &owners)
     } else {
         Default::default()
     };
-    let events = events.into_iter().map(|event| {
+    events.into_iter().map(|event| {
         let projection = event.projection.or_else(|| {
             (event.kind == Kind::RetrievalWindow && event.retrieval_active_tokens_before > 0)
                 .then_some(bamboo_domain::CompressionProjection {
@@ -435,13 +460,74 @@ pub async fn get_compaction_history(
             "source_tokens": event.source_tokens, "summary_tokens": event.actual_summary_tokens,
             "latency_ms": event.latency_ms, "parts": event.summary_parts, "rebuilt": event.rebuilt_from_history
         })
-    }).collect::<Vec<_>>();
+    }).collect()
+}
+
+/// Inspect bounded source excerpts and committed map receipts for an ordinary chat.
+pub async fn get_compaction_history(
+    query: web::Query<HistoryQuery>,
+    state: web::Data<AppState>,
+    path: web::Path<String>,
+) -> Result<HttpResponse> {
+    query.validate()?;
+    let id = path.into_inner();
+    let Some(session) = state
+        .storage
+        .load_session(&id)
+        .await
+        .map_err(|_| json_internal_server_error("Unable to load history"))?
+    else {
+        return Ok(not_found());
+    };
+    if session.kind != SessionKind::Root || !session.authority_identity.is_ordinary() {
+        return Ok(conflict("History requires an ordinary chat"));
+    }
+    let revision = revision(&session)?;
+    if query.revision.as_ref().is_some_and(|r| r != &revision) {
+        return Ok(conflict(
+            "Summary history changed. Refresh before loading more.",
+        ));
+    }
+    if let Some(event) = &query.event {
+        if !session.compression_events.iter().any(|e| &e.id == event) {
+            return Err(
+                crate::error::AppError::BadRequest("Unknown compression event".into()).into(),
+            );
+        }
+    }
+    let ready = verified(&session);
+    let Window {
+        events,
+        sources,
+        next_cursor,
+    } = select_window(&session, &query, &revision, ready)?;
+    if let Some(event) = &query.event {
+        return Ok(HttpResponse::Ok()
+            .insert_header(("Cache-Control", "no-store"))
+            .json(json!({
+                "session_id":id, "revision":revision, "event":event,
+                "sources":sources, "next_cursor":next_cursor,
+            })));
+    }
+    let events = event_receipts(&session, events, ready);
+    if query.cursor.is_some() {
+        return Ok(HttpResponse::Ok()
+            .insert_header(("Cache-Control", "no-store"))
+            .json(json!({
+                "session_id":id, "revision":revision, "events":events, "next_cursor":next_cursor,
+            })));
+    }
+    let strategy = state.config.read().await.context_management.strategy;
+    let editable = ready
+        && session
+            .conversation_summary
+            .as_ref()
+            .is_some_and(|s| s.content.len() <= MAX_BODY);
     let fingerprint = session
         .conversation_summary
         .as_ref()
         .filter(|s| !s.previous_versions.is_empty())
         .and_then(|_| archive(&session));
-    let revision = revision(&session)?;
     let model_review = if editable {
         model::describe(&state, &session).await
     } else {
@@ -461,13 +547,19 @@ pub async fn get_compaction_history(
         .filter(|(_, v)| editable && Some(&v.archive) == fingerprint.as_ref())
         .map(|(index, v)| json!({"version":index,"updated_at":v.updated_at,"content":v.content,"info":v.version_info,"tokens":counter.count_text(&v.content)}))
         .collect::<Vec<_>>();
-    Ok(HttpResponse::Ok().insert_header(("Cache-Control","no-store")).json(json!({
+    let mut snapshot = json!({
         "review":review,"model_review":model_review,
         "session_id":id,"revision":revision,"events":events,"versions":versions,"sources":sources,
         "current":summary.map(|s|json!({"content":s.content,"tokens":counter.count_text(&s.content),"info":s.version_info,"updated_at":s.updated_at})),
         "capabilities":{"edit":editable,"restore":editable && !versions.is_empty(),"reopen":ready,"pin":ready,
             "rebuild":ready && same_mode(&session,strategy)}
-    })))
+    });
+    if query.limit.is_some() {
+        snapshot["next_cursor"] = json!(next_cursor);
+    }
+    Ok(HttpResponse::Ok()
+        .insert_header(("Cache-Control", "no-store"))
+        .json(snapshot))
 }
 
 /// Apply an explicit revision-bound action through the same idle-session writer.
