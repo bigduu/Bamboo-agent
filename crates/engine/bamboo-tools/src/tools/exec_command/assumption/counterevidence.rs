@@ -9,7 +9,6 @@ pub(super) struct Counterevidence {
     items: Vec<Gap>,
     overflow: usize,
     batch: u64,
-    advisory: Option<u64>,
 }
 
 struct Gap {
@@ -18,7 +17,6 @@ struct Gap {
     key: [u8; 32],
     reversed: bool,
     recheck: Option<Recheck>,
-    was_open: bool,
 }
 
 struct Recheck {
@@ -101,7 +99,6 @@ impl Ledger {
                 key,
                 reversed,
                 recheck: None,
-                was_open: false,
             });
         } else if check == Check::Expected {
             for gap in &mut log.items {
@@ -130,25 +127,9 @@ impl Ledger {
         }
     }
 
-    pub(in crate::tools::exec_command) fn finish_contrast_batch(
-        &mut self,
-        current: Option<&Frame>,
-    ) {
+    pub(in crate::tools::exec_command) fn finish_contrast_batch(&mut self) {
         let log = &mut self.counterevidence;
         log.batch = log.batch.saturating_add(1);
-        log.advisory = None;
-        for gap in &mut log.items {
-            let open = gap.status(&self.bindings, current) != "revalidated";
-            if open && !gap.was_open {
-                log.advisory = Some(gap.command_id);
-            }
-            gap.was_open = open;
-        }
-    }
-
-    pub(in crate::tools::exec_command) fn contrast_guidance(&self) -> Option<String> {
-        let id = self.counterevidence.advisory?;
-        Some(format!("Host counterevidence\nCommand {id} left a contradicted premise unresolved or its recheck expired. Revisit dependent work. If safe, check the stable output using the same claim, source and prediction pair. Swap expected and alternative if corrected. Never replay side effects. Otherwise disclose the gap and preserve useful results."))
     }
 
     pub(super) fn contrasts(&self, current: Option<&Frame>) -> Value {
@@ -200,7 +181,7 @@ mod tests {
             ..forecast()
         };
         record(&mut log, 1, &p, Check::Alternative);
-        log.finish_contrast_batch(None);
+        log.finish_contrast_batch();
         assert_eq!(log.contrasts(None)["assessment"], "needs_verification");
         record(&mut log, 2, &p, Check::Expected);
         assert_eq!(
@@ -216,7 +197,7 @@ mod tests {
         let original = forecast();
         record(&mut log, 1, &original, Check::Alternative);
         record(&mut log, 2, &original, Check::Expected);
-        log.finish_contrast_batch(Some(&frame));
+        log.finish_contrast_batch();
         record(
             &mut log,
             3,
@@ -246,13 +227,13 @@ mod tests {
         );
         record(&mut log, 6, &original, Check::Neither);
         record(&mut log, 7, &original, Check::SharedLiteral);
-        log.finish_contrast_batch(Some(&frame));
+        log.finish_contrast_batch();
         assert_eq!(log.contrasts(Some(&frame))["items"][0]["status"], "open");
         let mut swapped = forecast();
         std::mem::swap(&mut swapped.expected, &mut swapped.alternative);
         record(&mut log, 9, &swapped, Check::Expected);
         record(&mut log, 8, &original, Check::Expected);
-        log.finish_contrast_batch(Some(&frame));
+        log.finish_contrast_batch();
         let report = log.contrasts(Some(&frame));
         assert_eq!(report["items"][0]["status"], "conflict");
         assert!(report["items"][0]["correction"].is_null());
@@ -287,7 +268,7 @@ mod tests {
         for id in 3..=LIMIT as u64 + 1 {
             record(&mut log, id, &p, Check::Alternative);
         }
-        log.finish_contrast_batch(None);
+        log.finish_contrast_batch();
         record(&mut log, LIMIT as u64 + 2, &p, Check::Expected);
         let gaps = log.contrasts(Some(&sample_frame()));
         assert_eq!(gaps["items"].as_array().unwrap().len(), LIMIT - 2);

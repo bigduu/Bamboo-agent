@@ -2163,6 +2163,20 @@ pub trait SessionInboxPort: Send + Sync {
         ))
     }
 
+    /// Claim at most one input under the bound native Child writer. The
+    /// short lease starts once the writer and Inbox guards are held and
+    /// must end no later than the current Child activation.
+    async fn claim_child_input(
+        &self,
+        _target_session_id: &str,
+        _active_run_id: &str,
+        _consumer: &SessionInboxConsumerId,
+    ) -> Result<Option<SessionInboxOwnedClaim>, SessionInboxError> {
+        Err(SessionInboxError::InvalidClaim(
+            "native Child input claims unsupported".into(),
+        ))
+    }
+
     async fn renew_owned(
         &self,
         _target_session_id: &str,

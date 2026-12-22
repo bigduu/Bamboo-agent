@@ -1280,52 +1280,30 @@ fn execution_guidance(
         return None;
     }
     let scope = bamboo_tools::tools::exec_command::ExecCommandScope::current()?;
-    if wire.is_empty() && scope.acceptance_review_after_commands().is_some() {
-        return super::continuity::verification_guidance(
-            session,
-            config.context_management.strategy,
-            &scope,
-            None,
-        );
-    }
     let mut shells = wire
         .iter()
         .filter(|schema| schema.function.name == "exec_command");
     let shell = shells.next()?;
     let params = &shell.function.parameters;
     let props = &params["properties"];
-    let choices = &props["assumption"]["anyOf"];
+    let prediction = &props["assumption"]["properties"];
     if shells.next().is_some()
         || shell.schema_type != "function"
         || params["type"] != "object"
         || !matches!(params["required"].as_array()?.as_slice(), [name] if name == "cmd")
         || props["cmd"]["type"] != "string"
         || props["assumption"]["type"] != "object"
-        || choices[0]["properties"]["claim"]["type"] != "string"
-        || choices[0]["properties"]["source"]["type"] != "string"
-        || choices[0]["properties"]["expected"]["type"] != "string"
-        || choices[0]["properties"]["alternative"]["type"] != "string"
-        || choices[1]["properties"]["defer"]["type"] != "string"
+        || ["claim", "source", "expected", "alternative"]
+            .iter()
+            .any(|field| prediction[*field]["type"] != "string")
+        || prediction["candidate_id"]["type"] != "integer"
+        || props["acceptance"]["type"] != "object"
+        || !props["acceptance"]["properties"].is_object()
+        || !props["acceptance"]["required"].is_array()
     {
         return None;
     }
-    if scope.tracks_candidates(&session.id)
-        && (choices[0]["properties"]["candidate_id"]["type"] != "integer"
-            || props["adapt"]["properties"]["after"]["type"] != "integer"
-            || ["intent", "adapt", "acceptance"].iter().any(|key| {
-                props[*key]["type"] != "object"
-                    || !props[*key]["properties"].is_object()
-                    || !props[*key]["required"].is_array()
-            }))
-    {
-        return None;
-    }
-    super::continuity::verification_guidance(
-        session,
-        config.context_management.strategy,
-        &scope,
-        scope.execution_guidance(&session.id),
-    )
+    super::continuity::verification_guidance(session, config.context_management.strategy, &scope)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1845,14 +1823,9 @@ fn build_request_envelope_with_context_hashes<'a>(
              for scratch work, and deliver requested results in their actual destinations.",
         ));
     }
-    // A direct service result is evidence, not a hypothesis that needs an
-    // independent shell experiment. Keep real verification obligations intact.
-    let mcp_result = !standalone_discovery
-        && completed_mcp_batch(&real_transcript, tool_schemas)
-        && !bamboo_tools::tools::exec_command::ExecCommandScope::current()
-            .is_some_and(|scope| scope.verification_pending(&session.id));
-    if !mcp_result
-        && !standalone_discovery
+    let mcp_result = !standalone_discovery && completed_mcp_batch(&real_transcript, tool_schemas);
+    if !standalone_discovery
+        && !mcp_result
         && session.allows_model_tool_execution("exec_command")
         && wire_tool_schemas
             .iter()
@@ -1862,28 +1835,7 @@ fn build_request_envelope_with_context_hashes<'a>(
             .is_some()
     {
         model_transcript.push(Message::user(
-            "Host assumption check\nSeparate requirements from examples. Reuse evidence. Test the \
-             key uncertainty with exec_command.assumption and two predictions for one independent \
-             observation. Revisit contradictions. shared_literal and inconclusive leave it open. \
-             Preserve working outputs. Test revisions separately on identical inputs. Keep the \
-             original on ties, regressions or uncertainty. Verify delivery and disclose gaps.\n\
-             Optional Python 3.8+ helpers for material gaps\n\
-             import os, runpy\n\
-             h = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])\n\
-             h['compare_revision'](expected,current,proposed,source=label) uses fixed independent \
-             ID-to-scalar maps. Set proxy=True for partial or substitute controls. Only \
-             prefer_proposed supports replacement. For rule-to-ID lists use \
-             h['audit_assumptions'](before,after,rules,source=label,evidence={'A':proof}) with \
-             proof=h['check_assumption']('A',{'A':x,'B':y},probe,source=label) and an independent \
-             zero-argument probe. With logs use h['emit_observation']('field',probe) to print a \
-             measured integer or boolean without the predictions.",
-        ));
-        model_transcript.push(Message::user(
-            "Host performance comparison\nFor performance goals only, if time permits, use \
-             BAMBOO_COMPARE_PY as above. Pass repeat-safe zero-argument variants on the same inputs \
-             and check full results independently.\n\
-             print(h['compare']({'a':run_a,'b':run_b},lambda result: result==expected))\n\
-             It checks each run and reports interleaved medians after warmup. Report missing data.",
+            "Optional Python comparison helpers are available via runpy.run_path(os.environ['BAMBOO_COMPARE_PY']).",
         ));
     }
     if bamboo_tools::tools::exec_command::ExecCommandScope::current()
@@ -2489,14 +2441,6 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let standalone_discovery = frame
         .output_limit_recovery
         .is_some_and(|policy| policy.standalone_discovery);
-    let acceptance = frame
-        .output_limit_recovery
-        .map(|policy| policy.acceptance)
-        .unwrap_or_default();
-    let guard_delivery = frame
-        .output_limit_recovery
-        .is_some_and(|policy| policy.guard_delivery);
-    let buffer_acceptance = acceptance.buffers_reply() || guard_delivery;
     let tools_disabled = frame
         .output_limit_recovery
         .is_some_and(super::RoundRecoveryPolicy::tools_disabled);
@@ -2601,8 +2545,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             observation_progress_hint
                 .into_iter()
                 .chain(convergence_hint)
-                .chain(resume_hint)
-                .chain(acceptance.advisory()),
+                .chain(resume_hint),
             None,
         );
         // `prepare_round_context` reserves the already-durable ledger history. The
@@ -3490,7 +3433,6 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .output_limit_recovery
         .is_some_and(|policy| policy.private_delivery_reply);
     let visible = !activation_pending
-        && !buffer_acceptance
         && !config.features_final_evidence_check
         && !private_plan
         && !tools_disabled
@@ -3642,7 +3584,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     Err("not_disconnect" | "interrupted")
                 ) && (disconnect.is_some()
                     || bamboo_tools::tools::exec_command::ExecCommandScope::current()
-                        .is_some_and(|scope| scope.can_review(session_id)))
+                        .is_some_and(|scope| scope.owns_live_root(session_id)))
                 {
                     let (claims, remaining) = http_retry_observer.stream_retry_budget();
                     tracing::warn!(
@@ -3654,7 +3596,6 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 }
             }
             let appended = !private_plan
-                && !buffer_acceptance
                 && !tools_disabled
                 && !private_delivery_reply
                 && append_interrupted_assistant_output(
@@ -3733,7 +3674,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         observation.finish(outcome);
     }
 
-    if (config.features_final_evidence_check || buffer_acceptance)
+    if config.features_final_evidence_check
         && !activation_pending
         && !response_rejected
         && !tools_disabled
@@ -3863,10 +3804,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         && (!standalone_discovery || !stream_output.tool_calls.is_empty())
     {
         let response_id = stream_output.response_id.as_deref().map(str::trim);
-        // A discarded draft must not become the next provider request's prefix.
-        let provisional =
-            acceptance == super::AcceptanceStage::Buffer && stream_output.tool_calls.is_empty();
-        match response_id.filter(|id| !provisional && continuation_enabled && !id.is_empty()) {
+        match response_id.filter(|id| continuation_enabled && !id.is_empty()) {
             Some(id) => {
                 session.metadata.insert(
                     SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY.to_string(),

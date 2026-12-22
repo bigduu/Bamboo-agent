@@ -1,6 +1,8 @@
 //! Explicit legacy Root MVP: four real Worker processes, two assignments each, durable results.
 //! Extracted from the cumulative #791 acceptance fixture; provider responses are controlled.
 #![cfg(unix)]
+#[path = "support/actor_host.rs"]
+mod actor_host;
 #[path = "support/actor_readiness.rs"]
 mod actor_readiness;
 #[path = "support/listener_discovery.rs"]
@@ -34,22 +36,11 @@ impl Drop for Host {
         let _ = self.0.wait();
     }
 }
-fn start(data: &Path, port: u16) -> Host {
+fn start(data: &Path) -> Host {
     let log = std::fs::File::create(data.join("host.log")).unwrap();
     Host(
-        Command::new(env!("CARGO_BIN_EXE_bamboo"))
-            .args([
-                "serve",
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "--data-dir",
-            ])
-            .arg(data)
-            .current_dir(data)
+        actor_host::serve(data, 0)
             .env("HOME", data.join("home"))
-            .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
             .env("RUST_LOG", "info")
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log))
@@ -318,28 +309,23 @@ async fn actual_four_children_two_rounds_collect_parent_results() {
     std::fs::write(data.join("config.json"), serde_json::to_vec(&json!({"provider":"openai","features":{"provider_model_ref":true},
         "providers":{"openai":{"api_key":"fixture","base_url":provider_url,"model":"plain-root","runtime_models":["plain-root","plain-child"]}},
         "defaults":{"chat":{"provider":"openai","model":"plain-root"}},"subagents":{"runtime":"actor","executor":"bamboo_runtime","worker_bin":env!("CARGO_BIN_EXE_bamboo"),"worker_args":["subagent-worker"],"max_concurrent":4}})).unwrap()).unwrap();
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port();
-    let mut host = start(&data, port);
-    let base = format!("http://127.0.0.1:{port}/api/v1");
+    let mut host = start(&data);
     let client = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap();
-    actor_readiness::ready(
+    let address = actor_readiness::ready(
         &mut host.0,
         &client,
-        Some(([127, 0, 0, 1], port).into()),
+        None,
         &data,
         0,
         "scenario=four_children_two_rounds stage=initial",
     )
     .await
     .unwrap_or_else(|error| panic!("{error}"));
+    let base = format!("http://{address}/api/v1");
     let samples = std::sync::Arc::new(Mutex::new(Vec::new()));
     let sample_output = samples.clone();
     let pid = host.0.id();
