@@ -711,7 +711,6 @@ fn derive_system_remainder_message(
 }
 
 struct PreparedRequestEnvelope {
-    verification_usage: Option<(usize, Option<u64>)>,
     /// The single canonical request and SOLE source of truth: system field +
     /// immutable stable prefix + one chronological model transcript + the cache
     /// plan (`ir.cache`). `continuation` is filled in at dispatch time. Every
@@ -1242,67 +1241,33 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
     .0
 }
 
-// The bound executor establishes ownership once per round. The final wire
-// must still have one callable shell supporting the active Host protocol.
-fn execution_guidance(
-    session: &Session,
-    config: &AgentLoopConfig,
-    wire: &[ToolSchema],
-    discovery_only: bool,
-) -> Option<String> {
-    if discovery_only
-        || !config.native_exec_guidance
-        || !session.allows_model_tool_execution("exec_command")
-    {
-        return None;
-    }
-    let scope = bamboo_tools::tools::exec_command::ExecCommandScope::current()?;
-    if wire.is_empty() && scope.acceptance_review_after_commands().is_some() {
-        return super::continuity::verification_guidance(
-            session,
-            config.context_management.strategy,
-            &scope,
-            None,
-        );
+/// Only offer shell-specific checks when the bound executor owns the shell
+/// and the provider actually receives the prediction contract.
+fn comparison_available(session: &Session, config: &AgentLoopConfig, wire: &[ToolSchema]) -> bool {
+    if !config.native_exec_guidance || !session.allows_model_tool_execution("exec_command") {
+        return false;
     }
     let mut shells = wire
         .iter()
         .filter(|schema| schema.function.name == "exec_command");
-    let shell = shells.next()?;
+    let Some(shell) = shells.next() else {
+        return false;
+    };
     let params = &shell.function.parameters;
     let props = &params["properties"];
-    let choices = &props["assumption"]["anyOf"];
-    if shells.next().is_some()
-        || shell.schema_type != "function"
-        || params["type"] != "object"
-        || !matches!(params["required"].as_array()?.as_slice(), [name] if name == "cmd")
-        || props["cmd"]["type"] != "string"
-        || props["assumption"]["type"] != "object"
-        || choices[0]["properties"]["claim"]["type"] != "string"
-        || choices[0]["properties"]["source"]["type"] != "string"
-        || choices[0]["properties"]["expected"]["type"] != "string"
-        || choices[0]["properties"]["alternative"]["type"] != "string"
-        || choices[1]["properties"]["defer"]["type"] != "string"
-    {
-        return None;
-    }
-    if scope.tracks_candidates(&session.id)
-        && (choices[0]["properties"]["candidate_id"]["type"] != "integer"
-            || props["adapt"]["properties"]["after"]["type"] != "integer"
-            || ["intent", "adapt", "acceptance"].iter().any(|key| {
-                props[*key]["type"] != "object"
-                    || !props[*key]["properties"].is_object()
-                    || !props[*key]["required"].is_array()
-            }))
-    {
-        return None;
-    }
-    super::continuity::verification_guidance(
-        session,
-        config.context_management.strategy,
-        &scope,
-        scope.execution_guidance(&session.id),
-    )
+    let prediction = &props["assumption"];
+    shells.next().is_none()
+        && shell.schema_type == "function"
+        && params["type"] == "object"
+        && matches!(params["required"].as_array().map(Vec::as_slice), Some([name]) if name == "cmd")
+        && props["cmd"]["type"] == "string"
+        && prediction["type"] == "object"
+        && ["expected", "alternative"]
+            .iter()
+            .all(|key| prediction["properties"][*key]["type"] == "string")
+        && bamboo_tools::tools::exec_command::ExecCommandScope::current().is_some_and(|scope| {
+            scope.owns_live_root(&session.id) && scope.comparison(&session.id).is_some()
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1795,15 +1760,6 @@ fn build_request_envelope_with_context_hashes<'a>(
     // the durable transcript, where dropping it would reset the cache epoch.
     let live_tail_start = model_transcript.len();
     model_transcript.extend(request_advisories.into_iter().map(Message::user));
-    // Both estimation and dispatch see the current decision after wire
-    // filtering. Never put the command ID in a schema or the durable ledger.
-    let mut verification_usage = None;
-    if let Some(guidance) =
-        execution_guidance(session, config, wire_tool_schemas, standalone_discovery)
-    {
-        verification_usage = super::continuity::verification_usage(&guidance);
-        model_transcript.push(Message::user(guidance));
-    }
     if let Some(block) = build_child_tool_guidance(session, tool_schemas) {
         model_transcript.push(block.render_runtime_context_message());
     }
@@ -1822,45 +1778,34 @@ fn build_request_envelope_with_context_hashes<'a>(
              for scratch work, and deliver requested results in their actual destinations.",
         ));
     }
-    // A direct service result is evidence, not a hypothesis that needs an
-    // independent shell experiment. Keep real verification obligations intact.
-    let mcp_result = !standalone_discovery
-        && completed_mcp_batch(&real_transcript, tool_schemas)
-        && !bamboo_tools::tools::exec_command::ExecCommandScope::current()
-            .is_some_and(|scope| scope.verification_pending(&session.id));
-    if !mcp_result
-        && !standalone_discovery
-        && session.allows_model_tool_execution("exec_command")
-        && wire_tool_schemas
-            .iter()
-            .any(|schema| schema.function.name == "exec_command")
-        && bamboo_tools::tools::exec_command::ExecCommandScope::current()
-            .and_then(|scope| scope.comparison(&session.id))
-            .is_some()
+    let mcp_result = !standalone_discovery && completed_mcp_batch(&real_transcript, tool_schemas);
+    if !standalone_discovery
+        && !mcp_result
+        && comparison_available(session, config, wire_tool_schemas)
     {
         model_transcript.push(Message::user(
-            "Host assumption check\nSeparate requirements from examples. Reuse evidence. Test the \
-             key uncertainty with exec_command.assumption and two predictions for one independent \
-             observation. Revisit contradictions. shared_literal and inconclusive leave it open. \
-             Preserve working outputs. Test revisions separately on identical inputs. Keep the \
-             original on ties, regressions or uncertainty. Verify delivery and disclose gaps.\n\
-             Optional Python 3.8+ helpers for material gaps\n\
+            "Host assumption check\nSeparate requirements from examples. Reuse existing evidence. \
+             Test the most consequential uncertain premise first. Use exec_command.assumption \
+             with distinct predictions for one independent observation. Revisit contradictions. \
+             Neither shared_literal nor inconclusive confirms a prediction. \
+             Before changing a working result, preserve it and test the proposal separately on \
+             the same inputs. Keep the current version on uncertainty, ties or lost correct results. \
+             Optional Python 3.8+ checks in exec_command for material gaps only\n\
              import os, runpy\n\
              h = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])\n\
-             h['compare_revision'](expected,current,proposed,source=label) uses fixed independent \
-             ID-to-scalar maps. Set proxy=True for partial or substitute controls. Only \
-             prefer_proposed supports replacement. For rule-to-ID lists use \
-             h['audit_assumptions'](before,after,rules,source=label,evidence={'A':proof}) with \
-             proof=h['check_assumption']('A',{'A':x,'B':y},probe,source=label) and an independent \
-             zero-argument probe. With logs use h['emit_observation']('field',probe) to print a \
-             measured integer or boolean without the predictions.",
-        ));
-        model_transcript.push(Message::user(
-            "Host performance comparison\nFor performance goals only, if time permits, use \
-             BAMBOO_COMPARE_PY as above. Pass repeat-safe zero-argument variants on the same inputs \
-             and check full results independently.\n\
-             print(h['compare']({'a':run_a,'b':run_b},lambda result: result==expected))\n\
-             It checks each run and reports interleaved medians after warmup. Report missing data.",
+             print(h['compare_revision'](expected, current, proposed, source='describe control'))\n\
+             Use ID-to-scalar dicts with fixed independent expectations. Set proxy=True for \
+             partial or substitute references. Only prefer_proposed supports replacement on these checks. \
+             For omissions or transformations, map rule names to affected ID lists\n\
+             print(h['audit_assumptions'](before, after, rules, source='describe baseline'))\n\
+             Test high-impact assumptions first with distinct same-type predictions and a zero-argument \
+             independent probe\n\
+             proof = h['check_assumption']('A', {'A': x, 'B': y}, probe, source='describe control')\n\
+             Pass evidence={'A': proof} to the audit when relevant.\n\
+             For performance objectives, compare repeat-safe functions on the same inputs. \
+             Check each full result against an independent expectation before comparing medians.\n\
+             print(h['compare']({'a': run_a, 'b': run_b}, lambda result: result == expected))\n\
+             Verify the selected delivery and disclose remaining gaps.",
         ));
     }
     if bamboo_tools::tools::exec_command::ExecCommandScope::current()
@@ -2022,7 +1967,6 @@ fn build_request_envelope_with_context_hashes<'a>(
 
     (
         PreparedRequestEnvelope {
-            verification_usage,
             ir,
             stable_prefix_sections,
             ledger_changed: ledger.changed || provider_changed,
@@ -2470,10 +2414,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .output_limit_recovery
         .map(|policy| policy.acceptance)
         .unwrap_or_default();
-    let guard_delivery = frame
-        .output_limit_recovery
-        .is_some_and(|policy| policy.guard_delivery);
-    let buffer_acceptance = acceptance.buffers_reply() || guard_delivery;
+    let buffer_acceptance = acceptance.buffers_reply();
     let tools_disabled = frame
         .output_limit_recovery
         .is_some_and(super::RoundRecoveryPolicy::tools_disabled);
@@ -3262,12 +3203,6 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     if let Some(scope) = measurement_scope {
         if let Some(input) = completion.chat_input() {
             scope.record_chat_input(session_id, input);
-            if let Some((bytes, epoch)) = prepared_envelope.verification_usage {
-                if let Some(epoch) = epoch {
-                    scope.record_review_stream(session_id, epoch, input.decoded_bytes());
-                }
-                scope.record_verification_context(session_id, bytes);
-            }
         }
     }
     // Authorize receipt reads from this accepted view only, excluding
@@ -3502,15 +3437,21 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             });
             if let Ok((receipt, permit)) = retry {
                 let partial = &failure.partial_output;
+                // A dropped stream may never send its usage trailer. Include
+                // discarded arguments in the estimate without finalizing calls.
+                let counter = TiktokenTokenCounter::default();
+                let mut estimate = counter.count_text(&partial.reasoning_content);
+                for call in &partial.partial_tool_calls {
+                    estimate = estimate
+                        .saturating_add(counter.count_text(&call.name))
+                        .saturating_add(counter.count_text(&call.arguments));
+                }
                 let usage = super::canonical_token_usage(
                     completion.observed_provider_usage().or(usage),
                     partial.input_tokens,
                     partial.output_tokens,
                     u64::from(final_usage.input_tokens),
-                    super::token_estimation::estimate_completion_tokens(
-                        &partial.reasoning_content,
-                        &[],
-                    ),
+                    u64::from(estimate),
                 );
                 // The provider error receipt has already committed. Keep the
                 // unissued reasoning out of history and every future request.
@@ -3526,7 +3467,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     Err("not_disconnect" | "interrupted")
                 ) && (disconnect.is_some()
                     || bamboo_tools::tools::exec_command::ExecCommandScope::current()
-                        .is_some_and(|scope| scope.can_review(session_id)))
+                        .is_some_and(|scope| scope.owns_live_root(session_id)))
                 {
                     let (claims, remaining) = http_retry_observer.stream_retry_budget();
                     tracing::warn!(

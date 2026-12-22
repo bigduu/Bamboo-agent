@@ -2,7 +2,8 @@
 //! old provider stream. Only the provider and fixture-owned process scheduling
 //! are controlled. The fixture never creates an Actor claim for either Host.
 
-use crate::host_readiness::{current_log_tail, HealthProbe, LOG_TAIL_BYTES};
+use crate::host_readiness::{current_log_tail, LOG_TAIL_BYTES};
+use crate::host_startup::wait_for_startup;
 use crate::root_probe_evidence::{observe_http, HttpEvidence};
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::{storage::Storage, AgentEvent};
@@ -180,26 +181,11 @@ impl Host {
     }
 
     fn start_with_control(data: &Path, name: &str, control: Option<&Path>) -> Self {
-        let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = socket.local_addr().unwrap().port();
-        drop(socket);
         let path = data.join(format!("host-{name}.log"));
         let log = std::fs::File::create(&path).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_bamboo"));
+        let mut command = crate::actor_host::serve(data, 0);
         command
-            .args([
-                "serve",
-                "--workers",
-                crate::HOST_HTTP_WORKERS,
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                &port.to_string(),
-                "--data-dir",
-            ])
-            .arg(data)
-            .current_dir(data)
-            .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
+            .args(["--workers", crate::HOST_HTTP_WORKERS])
             .env("RUST_LOG", "info")
             .stdout(Stdio::from(log.try_clone().unwrap()))
             .stderr(Stdio::from(log));
@@ -211,7 +197,7 @@ impl Host {
         let child = command.spawn().unwrap();
         Self {
             child,
-            base: format!("http://127.0.0.1:{port}/api/v1"),
+            base: "unannounced".into(),
             log: path,
             stopped: false,
         }
@@ -585,23 +571,6 @@ async fn initial_chat_failure_records_bounded_503_evidence_without_retry() {
     assert!(!failure.contains("beyond-evidence-limit"));
     assert!(!failure.contains("fixture-private-header"));
     server.verify().await;
-}
-
-// HTTP health can succeed while the managed update task is still starting.
-async fn wait_for_startup(
-    mut healthy: impl AsyncFnMut() -> Result<bool, String>,
-    marker: Option<&Path>,
-) -> Result<(), String> {
-    tokio::time::timeout(WAIT, async {
-        loop {
-            if healthy().await? && marker.is_none_or(Path::is_file) {
-                return Ok(());
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-    })
-    .await
-    .map_err(|_| "Host startup timed out".to_string())?
 }
 
 #[tokio::test(start_paused = true)]
@@ -1330,6 +1299,7 @@ impl Fixture {
         let root = created["session"]["id"].as_str().unwrap().to_string();
         let mut b = Host::start(&data, "b");
         Self::healthy(&client, &mut b, scenario, "B", None).await;
+        assert_ne!(a.base, b.base);
         let store = SessionStoreV2::new(data.clone()).await.unwrap();
         assert_eq!(
             probe.calls.load(Ordering::SeqCst),
@@ -1396,34 +1366,14 @@ impl Fixture {
         generation: &str,
         marker: Option<&Path>,
     ) {
-        let mut probe = HealthProbe::default();
-        let result = wait_for_startup(
-            async || {
-                match host.child.try_wait() {
-                    Ok(None) => {}
-                    Ok(Some(status)) => {
-                        host.stopped = false;
-                        return Err(format!("Host exited before readiness ({status})"));
-                    }
-                    Err(error) => return Err(format!("Host status failed: {error}")),
-                }
-                let request = client
-                    .get(format!("{}/health", host.base))
-                    .timeout(Duration::from_secs(2));
-                Ok(probe
-                    .send(request)
-                    .await
-                    .is_ok_and(|r| r.status().is_success()))
-            },
-            marker,
-        )
-        .await;
-        if let Err(reason) = result {
+        if let Err(reason) =
+            crate::host_startup::ready(client, &mut host.child, &host.log, &mut host.base, marker)
+                .await
+        {
             let marker_present = marker.map(Path::is_file);
             let receipt = host.request_failure_evidence(generation);
             panic!(
-                "scenario=root_writer case={scenario} {reason} marker_present={marker_present:?} {}\n{receipt}",
-                probe.summary(None)
+                "scenario=root_writer case={scenario} {reason} marker_present={marker_present:?}\n{receipt}"
             );
         }
     }

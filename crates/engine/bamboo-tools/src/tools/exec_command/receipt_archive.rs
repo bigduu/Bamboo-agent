@@ -52,10 +52,8 @@ impl Archive {
             || result.error.is_some()
             || result.session_id.is_some()
             || result.output_log.is_some()
-            || result.behavior.is_some()
-            || result.verification.is_some()
+            || result.assumption_request.is_some()
             || result.assumption_check.is_some()
-            || result.host_observation.is_some()
         {
             return;
         }
@@ -173,13 +171,8 @@ impl Archive {
         let next = offset + output.len() as u64;
         self.pages = self.pages.saturating_add(1);
         Ok(ExecSessionResult {
-            behavior: None,
             assumption_check: None,
             assumption_request: None,
-            verification: None,
-            host_measurements: None,
-            candidate_update: None,
-            host_observation: None,
             session_id: None,
             command_id: command,
             status: "completed",

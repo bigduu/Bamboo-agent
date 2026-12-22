@@ -662,6 +662,11 @@ async fn child_finished_generation_cannot_write_publish_or_claim_after_successor
         .await
         .unwrap();
     assert!(bound_writer.load_runtime_session(CHILD).await.is_err());
+    assert!(f
+        .bound
+        .claim_child_input(CHILD, "local-run-a", &SessionInboxConsumerId::new())
+        .await
+        .is_err());
     let mut candidate = f.base.clone();
     candidate.add_message(Message::assistant("obsolete", None));
     assert!(f.save(&mut candidate, false).await.is_err());
@@ -823,6 +828,118 @@ async fn bound_locked_child_persistence_consumes_owned_inbox_through_runtime_hoo
         .unwrap()
         .unwrap();
     assert_eq!(next.merged, 0);
+}
+
+#[tokio::test]
+async fn native_child_claim_requires_its_bound_run_and_respects_activation_expiry() {
+    let f = Fixture::with_duration(LeaseDuration::seconds(4)).await;
+    let expiry =
+        f.a.inspect_actor(CHILD)
+            .await
+            .unwrap()
+            .activation
+            .unwrap()
+            .lease_expires_at;
+    let input = SessionMessageEnvelope::user_input(CHILD, "bounded claim");
+    f.raw
+        .deliver_with_activation_intent(
+            &input,
+            SessionActivationPolicy::InterruptSpecificWait,
+            None,
+        )
+        .await
+        .unwrap();
+    let consumer = SessionInboxConsumerId::new();
+    assert!(f
+        .raw
+        .claim_child_input(CHILD, "local-run-a", &consumer)
+        .await
+        .is_err());
+    assert!(f
+        .bound
+        .claim_child_input(ROOT, "local-run-a", &consumer)
+        .await
+        .is_err());
+    assert!(f
+        .bound
+        .claim_child_input(CHILD, "wrong-run", &consumer)
+        .await
+        .is_err());
+    assert!(f
+        .bound
+        .claim_root_input(CHILD, "local-run-a", None, &consumer)
+        .await
+        .is_err());
+    let claim = f
+        .bound
+        .claim_child_input(CHILD, "local-run-a", &consumer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.claim.envelope, input);
+    assert_eq!(claim.lease.consumer, consumer);
+    assert_eq!(claim.lease.expires_at, expiry);
+    assert!(!f.raw.was_admitted(CHILD, &input.id).await.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn child_input_lease_starts_after_waiting_for_inbox_guards() {
+    async fn check(queued: bool) {
+        let f = Fixture::new().await;
+        let bound = crate::LockedSessionStore::new(f.a.clone())
+            .bind_child_actor_writer(f.owner.clone(), f.a.clone(), f.publisher())
+            .unwrap();
+        let input = SessionMessageEnvelope::user_input(CHILD, "follow-up");
+        if queued {
+            f.raw
+                .deliver_with_activation_intent(
+                    &input,
+                    SessionActivationPolicy::InterruptSpecificWait,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let delayed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let once = delayed.clone();
+        let inbox = f
+            .raw
+            .with_owned_filesystem_hook_for_test(Arc::new(move |event, _| {
+                // Stall only the first acquisition past the ordinary five-second
+                // lease. The live Child still owns its full activation.
+                if event == "acquire" && !once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5100));
+                }
+                Ok(())
+            }));
+        let mut session = f.base.clone();
+        let admission = bound
+            .admit_root_inbox(&mut session, Arc::new(inbox), Some("local-run-a"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(delayed.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(admission.admission_error, None, "queued={queued}");
+        assert_eq!(admission.merged, usize::from(queued));
+        assert_eq!(f.raw.was_admitted(CHILD, &input.id).await.unwrap(), queued);
+        let durable = f.b.load_session(CHILD).await.unwrap().unwrap();
+        assert_eq!(
+            durable
+                .messages
+                .iter()
+                .filter(|m| bamboo_domain::is_matching_session_message(m, &input))
+                .count(),
+            usize::from(queued)
+        );
+        let next = bound
+            .admit_root_inbox(&mut session, f.raw.clone(), Some("local-run-a"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.admission_error, None);
+        assert_eq!(next.merged, 0);
+    }
+    tokio::join!(check(false), check(true));
 }
 
 fn nested_outcome(child_id: &str, text: String) -> SessionMessageEnvelope {

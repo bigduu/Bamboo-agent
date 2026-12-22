@@ -325,6 +325,7 @@ fn eligible_receipt(original: &str) -> Option<Value> {
             "verification",
             "behavior",
             "host_observation",
+            "assumption_request",
             "assumption_check",
         ]
         .iter()

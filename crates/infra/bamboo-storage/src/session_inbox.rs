@@ -5010,9 +5010,9 @@ impl SessionInboxPort for FileSessionInbox {
                         &target,
                         1,
                         Some(&run),
-                        owned::LeaseTiming::RootInput {
+                        owned::LeaseTiming::ActorInput {
                             consumer: &consumer,
-                            selected: &mut selected,
+                            selected: receipt.is_none().then_some(&mut selected),
                         },
                         receipt,
                         false,
@@ -5032,6 +5032,44 @@ impl SessionInboxPort for FileSessionInbox {
                 }
                 (result, _) => result,
             }
+        })
+        .await
+    }
+
+    async fn claim_child_input(
+        &self,
+        target: &str,
+        run: &str,
+        consumer: &bamboo_domain::SessionInboxConsumerId,
+    ) -> Result<Option<bamboo_domain::SessionInboxOwnedClaim>, SessionInboxError> {
+        let Some(owner) = &self.child_owner else {
+            return Err(SessionInboxError::InvalidClaim(
+                "Child input requires a bound Child Inbox".into(),
+            ));
+        };
+        if owner.fence.actor_id != target || owner.fence.run_id != run {
+            return Err(SessionInboxError::InvalidClaim(
+                "Child Inbox target or run differs from its execution capability".into(),
+            ));
+        }
+        let inbox = self.clone();
+        let fence = owner.fence.clone();
+        let consumer = consumer.clone();
+        owned::complete_owned(async move {
+            inbox
+                .claim_owned_impl(
+                    &fence.actor_id,
+                    1,
+                    Some(&fence.run_id),
+                    owned::LeaseTiming::ActorInput {
+                        consumer: &consumer,
+                        selected: None,
+                    },
+                    None,
+                    false,
+                )
+                .await
+                .map(|mut claims| claims.pop())
         })
         .await
     }

@@ -2126,12 +2126,13 @@ async fn projected_explicit_activation_uses_the_live_restricted_tool_schema_slic
 }
 
 #[tokio::test]
-async fn headless_intent_budget_matches_the_selected_request_without_consuming_it() {
+async fn headless_state_first_budget_matches_the_selected_request_without_consuming_it() {
     use crate::runtime::runner::session_setup::tool_schemas::resolve_available_tool_schemas_for_session;
-    use bamboo_tools::tools::exec_command::{ExecCommandScope, OutputRecovery};
+    use bamboo_tools::tools::exec_command::ExecCommandScope;
     let _env_lock = isolate_prompt_safe_env_cache().await;
     let session = Session::new("route-root", "test-model");
     let mut config = test_config("system");
+    config.context_management.strategy = bamboo_config::ContextManagementStrategy::StateFirst;
     let prepared = PreparedContext {
         messages: vec![Message::system("system"), Message::user("continue")],
         token_usage: usage(0, 24),
@@ -2157,69 +2158,53 @@ async fn headless_intent_budget_matches_the_selected_request_without_consuming_i
     let untracked = scope.scope(catalog(&session)).await;
     let props = &untracked[0].function.parameters["properties"];
     assert!(props.get("intent").is_none());
-    assert!(props["assumption"]["anyOf"][0]["properties"]
+    assert!(props["assumption"]["properties"]
         .get("candidate_id")
         .is_none());
-    assert!(props["assumption"]["anyOf"][1]["properties"]["defer"].is_object());
-    let workspace = tempfile::tempdir().unwrap();
-    let vault = tempfile::tempdir().unwrap();
-    let recovery = OutputRecovery::begin(
-        &vault.path().canonicalize().unwrap(),
-        &[workspace.path().canonicalize().unwrap()],
-        &[],
-        None,
-        &session.id,
-    )
-    .unwrap();
-    scope.enable_output_recovery(recovery);
+    assert!(props["assumption"]["properties"].get("defer").is_none());
+    scope.prepare_comparison(&session.id).unwrap();
     let other = scope
         .scope(catalog(&Session::new("other", "test-model")))
         .await;
     let props = &other[0].function.parameters["properties"];
     assert!(props.get("adapt").is_none());
-    assert!(props["assumption"].get("anyOf").is_none());
+    assert!(props.get("acceptance").is_none());
     let tools = scope.scope(catalog(&session)).await;
     assert_eq!(tools.len(), 1);
     scope
         .scope(async {
             // A foreign owner copying an exact schema does not grant guidance.
-            assert!(super::execution_guidance(&session, &config, &tools, false).is_none());
+            assert!(!super::comparison_available(&session, &config, &tools));
             crate::runtime::runner::session_setup::capabilities::round_schemas(
                 &mut session.clone(),
                 &mut config,
                 &executor,
             )
             .await;
-            let guidance = |wire: &[ToolSchema], discovery| {
-                super::execution_guidance(&session, &config, wire, discovery)
-            };
-            assert!(guidance(&tools, false).is_some());
-            assert!(guidance(&tools, true).is_none());
-            assert!(guidance(&[], false).is_none());
-            assert!(guidance(&[tools[0].clone(), tools[0].clone()], false).is_none());
+            let available =
+                |wire: &[ToolSchema]| super::comparison_available(&session, &config, wire);
+            assert!(available(&tools));
+            assert!(!available(&[]));
+            assert!(!available(&[tools[0].clone(), tools[0].clone()]));
             for path in [
                 "/type",
                 "/required",
                 "/properties/cmd/type",
-                "/properties/assumption/anyOf",
-                "/properties/assumption/anyOf/0/properties/candidate_id",
-                "/properties/intent",
-                "/properties/adapt",
-                "/properties/acceptance",
+                "/properties/assumption/properties/alternative",
+                "/properties/assumption/properties/expected",
             ] {
                 let mut broken = tools.clone();
                 *broken[0].function.parameters.pointer_mut(path).unwrap() = serde_json::Value::Null;
-                assert!(guidance(&broken, false).is_none(), "{path}");
+                assert!(!available(&broken), "{path}");
             }
         })
         .await;
     let params = &tools[0].function.parameters;
     assert_eq!(params["required"], serde_json::json!(["cmd"]));
     let props = &params["properties"];
-    assert!(props["intent"].is_object() && props["adapt"].is_object());
-    assert!(props["adapt"]["properties"]["after"].get("enum").is_none());
-    let forecast = &props["assumption"]["anyOf"][0];
-    assert_eq!(forecast["properties"]["candidate_id"]["minimum"], 1);
+    assert!(props.get("intent").is_none() && props.get("adapt").is_none());
+    let forecast = &props["assumption"];
+    assert!(props.get("acceptance").is_none());
     assert_eq!(
         forecast["required"],
         serde_json::json!(["expected", "alternative"])
@@ -2230,8 +2215,7 @@ async fn headless_intent_budget_matches_the_selected_request_without_consuming_i
             .unwrap()
     };
     let estimate = scope.scope(measure(&tools)).await;
-    let guidance = scope.execution_guidance(&session.id).unwrap();
-    assert!(guidance.contains("intent"));
+    let guidance = "Host assumption check\n";
     let mut shadow = session.clone();
     let request = scope
         .scope(async {
@@ -2246,10 +2230,16 @@ async fn headless_intent_budget_matches_the_selected_request_without_consuming_i
         .await;
     let transcript = request.ir.run(bamboo_llm::SegmentRole::ModelTranscript);
     assert_eq!(
-        transcript.iter().filter(|m| m.content == guidance).count(),
+        transcript
+            .iter()
+            .filter(|m| m.content.starts_with(guidance))
+            .count(),
         1
     );
-    assert!(shadow.messages.iter().all(|m| m.content != guidance));
+    assert!(shadow
+        .messages
+        .iter()
+        .all(|m| !m.content.starts_with(guidance)));
     let footprint = llm
         .provider_visible_tool_footprint(&request.ir, &tools, "test-model", None)
         .await
@@ -2270,7 +2260,12 @@ async fn headless_intent_budget_matches_the_selected_request_without_consuming_i
         scope.scope(measure(&[])).await.input_tokens,
         measure(&[]).await.input_tokens
     );
-    assert_eq!(scope.execution_guidance(&session.id), Some(guidance));
+    scope.cancel();
+    assert!(
+        !scope
+            .scope(async { super::comparison_available(&session, &config, &tools) })
+            .await
+    );
 }
 
 #[tokio::test]

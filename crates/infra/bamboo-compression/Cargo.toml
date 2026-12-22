@@ -25,7 +25,7 @@ chrono = { version = "0.4", features = ["serde"] }
 tracing = "0.1"
 thiserror = "2"
 tiktoken-rs = "0.12"
-quick_cache = "0.7"
+quick_cache = "0.8"
 
 [dev-dependencies]
 # Exercise local ranking in the ordinary unit suite without requiring a pack.

@@ -430,7 +430,7 @@ struct CompletionDiagnosticState {
 impl CompletionDiagnosticState {
     // These fields accompany several gateway envelopes. They never authorize
     // a retry on their own. The stream consumer must independently identify
-    // an exact disconnect while only private reasoning was staged.
+    // an exact disconnect before any answer or tool dispatch.
     fn transport_cause(field: &serde_json::Value) -> bool {
         field.is_null()
             || matches!(field.as_u64(), Some(500 | 502 | 503 | 504))
@@ -452,6 +452,24 @@ impl CompletionDiagnosticState {
                         | "504"
                 )
             )
+    }
+
+    // The request already restricts tools to client functions. Only accept
+    // their indexed Chat deltas, including argument fragments without a type.
+    fn client_function_delta(call: &serde_json::Value) -> bool {
+        call["index"].as_u64().is_some()
+            && (call["type"].is_null() || call["type"] == "function")
+            && call["function"].as_object().is_some_and(|function| {
+                function.iter().all(|(key, value)| {
+                    matches!(key.as_str(), "name" | "arguments")
+                        && (value.is_null() || value.is_string())
+                })
+            })
+            && call.as_object().is_some_and(|fields| {
+                fields
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "index" | "id" | "type" | "function"))
+            })
     }
 
     // Inspect the raw frame before normalization can discard a second
@@ -503,7 +521,10 @@ impl CompletionDiagnosticState {
                 "role" if data == "assistant" || data == "" => {}
                 "reasoning_content" | "reasoning" if data.is_string() => {}
                 "content" if data == "" => {}
-                "tool_calls" if data.as_array().is_some_and(Vec::is_empty) => {}
+                "tool_calls"
+                    if data
+                        .as_array()
+                        .is_some_and(|calls| calls.iter().all(Self::client_function_delta)) => {}
                 "content" => return Some("answer"),
                 "tool_calls" | "function_call" => return Some("tool_delta"),
                 _ => return Some("unknown_delta"),
@@ -817,8 +838,8 @@ impl CompletionDiagnostics {
             .provider_tool_seen
     }
 
-    /// Only an unfinished Chat response with no raw or normalized action
-    /// is eligible. This does not grant a physical resend.
+    /// Only unfinished Chat with no answer or provider-side action is
+    /// eligible. This does not grant a physical resend.
     pub fn allows_private_stream_retry(&self) -> bool {
         self.private_stream_retry_block().is_none()
     }
@@ -1940,6 +1961,14 @@ mod tests {
                 "error_status",
             ),
             (json!({"error":{"status_code":"429"}}), "error_status"),
+            (
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"type":"web_search","function":{}}]}}]}),
+                "tool_delta",
+            ),
+            (
+                json!({"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"execution":"server"}}]}}]}),
+                "tool_delta",
+            ),
             (
                 json!({"error":{"param":"private-parameter"}}),
                 "error_param",
