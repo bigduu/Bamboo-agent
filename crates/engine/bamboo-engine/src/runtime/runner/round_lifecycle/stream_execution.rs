@@ -214,19 +214,17 @@ fn usage_error(id: uuid::Uuid, error: std::io::Error) -> AgentError {
 async fn append_usage_log(
     persistence: &dyn RuntimeSessionPersistence,
     session_id: &str,
-    line: Option<String>,
+    line: String,
 ) {
-    if let Some(line) = line {
-        if let Err(error) = persistence
-            .append_token_usage_record(session_id, &line)
-            .await
-        {
-            tracing::warn!(
-                "[{}] Failed to append token-usage record: {}",
-                session_id,
-                error
-            );
-        }
+    if let Err(error) = persistence
+        .append_token_usage_record(session_id, &line)
+        .await
+    {
+        tracing::warn!(
+            "[{}] Failed to append token-usage record: {}",
+            session_id,
+            error
+        );
     }
 }
 
@@ -1961,17 +1959,18 @@ fn build_request_envelope_with_context_hashes<'a>(
         .expect("provider request shape is serializable");
         hash_projection_part(hash, &wire_shape);
     }
+    // Project history against precisely the definitions used for this request.
+    // A discovery-only correction exposes no historical tools. A split may omit
+    // the synthetic gateway, which is not an eligible catalog definition.
     let history_catalog = if standalone_discovery {
         &[]
     } else {
         tool_schemas
     };
-    let wire_schemas =
-        request_tool_schemas_for_loading_mode(session, history_catalog, loading_mode, true);
     let mut results = crate::runtime::runner::loop_execution::projected_sticky_fallback_results(
         session,
         history_catalog,
-        wire_schemas.as_ref(),
+        wire_tool_schemas,
         loading_mode,
     );
     results.extend(history.results);
@@ -2483,6 +2482,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         output_plan,
         required_tool,
         mut tool_dispatch,
+        projected_schemas,
         mut draft,
         observation_checkpoint,
     ) = loop {
@@ -2501,17 +2501,24 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         let effective_schemas =
             select_request_tool_schemas(session, base_tool_schemas, &selection, loading_mode)?;
         let tool_schemas = effective_schemas.as_ref();
-        let wire_schemas = request_tool_schemas_for_loading_mode(
+        // Keep only the winning projection across refits. A borrowed view
+        // means the dispatch catalog itself is the exact wire representation.
+        let projected = match request_tool_schemas_for_loading_mode(
             session,
             tool_schemas,
             loading_mode,
             task_split.is_none(),
-        );
-        let wire_schemas = if standalone_discovery {
-            discovery_correction_schemas(&wire_schemas)?
-        } else {
-            wire_schemas.as_ref()
+        ) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(schemas) => Some(schemas),
         };
+        let wire_schemas = projected.as_deref().unwrap_or(tool_schemas);
+        let projected = if standalone_discovery {
+            Some(discovery_correction_schemas(wire_schemas)?.to_vec())
+        } else {
+            projected
+        };
+        let wire_schemas = projected.as_deref().unwrap_or(tool_schemas);
         // Owned (not borrowed) so the immutable borrow of `session` ends here and
         // the drift diagnostic below can take `&mut session`.
         let previous_response_id = if continuation_enabled {
@@ -2831,6 +2838,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 fallback_discovery,
                 selection,
             },
+            projected,
             draft,
             observation_checkpoint,
         );
@@ -2841,17 +2849,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             "recovered an archived evidence turn for this request");
         prepared_context = recovered.context;
     }
-    let wire_schemas = request_tool_schemas_for_loading_mode(
-        session,
-        &tool_dispatch.catalog,
-        tool_dispatch.mode,
-        task_split.is_none(),
-    );
-    let tool_schemas = if standalone_discovery {
-        discovery_correction_schemas(&wire_schemas)?
-    } else {
-        wire_schemas.as_ref()
-    };
+    let tool_schemas = projected_schemas
+        .as_deref()
+        .unwrap_or(&tool_dispatch.catalog);
     // Freeze the already-reconciled request's Session before the following
     // diagnostic-only mutations. The final IR, schemas and options below are
     // then retained by the very same pinned provider future; no retry may
@@ -3807,16 +3807,22 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             let persistence = Arc::clone(persistence);
             let session_id = session_id.to_owned();
             let birth = usage_guard.session_birth;
-            receipt.start(async move {
-                let id = call.call_id;
-                persistence
-                    .publish_observation_usage(&session_id, birth, call)
-                    .await
-                    .map_err(|error| usage_error(id, error))?;
-                append_usage_log(persistence.as_ref(), &session_id, line).await;
-                Ok(())
-            })?;
-        } else {
+            let diagnostic = line.map(|line| {
+                let persistence = Arc::clone(&persistence);
+                let session_id = session_id.clone();
+                async move { append_usage_log(persistence.as_ref(), &session_id, line).await }
+            });
+            receipt.start(
+                async move {
+                    let id = call.call_id;
+                    persistence
+                        .publish_observation_usage(&session_id, birth, call)
+                        .await
+                        .map_err(|error| usage_error(id, error))
+                },
+                diagnostic,
+            )?;
+        } else if let Some(line) = line {
             append_usage_log(persistence.as_ref(), session_id, line).await;
         }
     }

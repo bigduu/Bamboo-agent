@@ -4006,6 +4006,7 @@ pub(super) async fn run_pipeline(
     state.terminal_usage_after_task = None;
     state.final_reply_id = None;
     let mut delivery = DeliveryReplies::default();
+    let mut receipt = ObservationReceipt::default();
     let result = boxed_pipeline_inner(
         session,
         event_tx,
@@ -4015,8 +4016,10 @@ pub(super) async fn run_pipeline(
         config,
         state,
         &mut delivery,
+        &mut receipt,
     )
     .await;
+    receipt.drain_diagnostic().await;
     // Stop/budget checkpoint awaits can race Session cancellation. Until a
     // Complete was actually published, cancellation retains its error path.
     let result = if config.effective_counted_loop().is_some()
@@ -4102,6 +4105,7 @@ fn boxed_pipeline_inner<'a>(
     config: &'a mut AgentLoopConfig,
     state: &'a mut LoopRunState,
     delivery: &'a mut DeliveryReplies,
+    receipt: &'a mut ObservationReceipt,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = super::super::Result<bool>> + Send + 'a>> {
     Box::pin(run_pipeline_inner(
         session,
@@ -4112,6 +4116,7 @@ fn boxed_pipeline_inner<'a>(
         config,
         state,
         delivery,
+        receipt,
     ))
 }
 
@@ -4124,6 +4129,7 @@ async fn run_pipeline_inner(
     config: &mut AgentLoopConfig,
     state: &mut LoopRunState,
     delivery: &mut DeliveryReplies,
+    receipt: &mut ObservationReceipt,
 ) -> super::super::Result<bool> {
     if config.run_budget.max_rounds == Some(0) {
         return Err(AgentError::Budget(
@@ -4545,7 +4551,6 @@ async fn run_pipeline_inner(
             )?;
         }
         let current_inputs = state.current_inputs.take();
-        let mut receipt = ObservationReceipt::default();
         let (round_result, current_inputs) =
             crate::runtime::managers::lifecycle::scope_input_request_data(current_inputs, boxed_for_debug(|| async {
         if let Some(host) = config.sdk_skill_execution_host.as_ref() {
@@ -4596,6 +4601,8 @@ async fn run_pipeline_inner(
                     break;
                 }
             }
+            // Keep analytics ordered across attempts without blocking tool completion.
+            receipt.drain_diagnostic().await;
             if config.goal_loop_active() && extra_attempts > 0 {
                 if let Some(delay_ms) = crate::runtime::goal_recovery::pending_delay(
                     session,
@@ -4626,7 +4633,7 @@ async fn run_pipeline_inner(
                     && output_limit_recovery.is_none() && !standalone_discovery
                     && !max_rounds_summary_used && !delivery.private_reply && !reporting_only)
                     .then_some(super::super::round_lifecycle::ObservationPlan {
-                        tools: &tools, policy: &tool_policy_guard, receipt: &receipt,
+                        tools: &tools, policy: &tool_policy_guard, receipt,
                     }),
                 pending_observation,
                 acceptance: acceptance_stage,
@@ -5581,7 +5588,7 @@ async fn run_pipeline_inner(
                         cancel_token,
                         output_limit_recovery.is_some(),
                         &llm_output.tool_dispatch,
-                        (output_limit_recovery.is_none() && split_request.is_none()).then_some(&mut receipt),
+                        (output_limit_recovery.is_none() && split_request.is_none()).then_some(&mut *receipt),
                     ))
                     .await
                 }
@@ -6426,6 +6433,7 @@ mod tests {
                 &mut config,
                 &mut state,
                 &mut super::DeliveryReplies::default(),
+                &mut super::ObservationReceipt::default(),
             )
             .await
             .unwrap());

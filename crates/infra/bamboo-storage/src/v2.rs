@@ -11747,7 +11747,7 @@ impl Storage for SessionStoreV2 {
     }
 
     async fn append_token_usage_record(&self, session_id: &str, json_line: &str) -> io::Result<()> {
-        use tokio::io::AsyncWriteExt;
+        use std::io::Write;
 
         validate_session_id(session_id)?;
         // Resolve the session's own directory. If it isn't indexed yet (no
@@ -11762,27 +11762,18 @@ impl Storage for SessionStoreV2 {
         let mut line = json_line.trim_end_matches('\n').to_string();
         line.push('\n');
 
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .await?;
-        file.write_all(line.as_bytes()).await?;
-        // `flush` is LOAD-BEARING, not cosmetic (issues #378/#486):
-        // `tokio::fs::File::write_all` only copies the bytes into the File's
-        // internal buffer and schedules the actual OS write on the blocking
-        // thread pool — it does NOT wait for it. Dropping the File does not
-        // wait either (the write still happens "eventually" on the pool, and
-        // any error is silently discarded). So without this flush a caller
-        // that appends and then promptly reads the file back — exactly what
-        // `append_token_usage_record_writes_jsonl_in_session_dir` does — can
-        // observe the file BEFORE a still-in-flight append lands, which on a
-        // loaded CI runner (saturated blocking pool) manifested as the
-        // one-off "1 line instead of 2 / lost second append" failure.
-        // `flush().await` drives the pending background write to completion
-        // (and surfaces its error) before we return.
-        file.flush().await?;
-        Ok(())
+        // One blocking operation owns the whole append. std::fs::File is
+        // unbuffered, so completion still guarantees immediate readback and
+        // propagates write errors (#378/#486). This sidecar needs no fsync.
+        tokio::task::spawn_blocking(move || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?
+                .write_all(line.as_bytes())
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 }
 

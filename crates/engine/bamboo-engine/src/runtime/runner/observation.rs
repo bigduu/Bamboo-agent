@@ -8,33 +8,40 @@ use bamboo_llm::LLMStream;
 use futures::StreamExt;
 use std::sync::Arc;
 
-/// One writer per ordinary turn. Only the first attempt can start it.
-/// Normal exits join it, including validation failure and cancellation.
-/// Dropping the entire runner aborts the task instead of detaching it.
+use tokio_util::task::AbortOnDropHandle;
+
+type UsageWrite = Result<Option<AbortOnDropHandle<()>>, AgentError>;
+
+/// One authoritative receipt at a time. After it succeeds, only the optional
+/// diagnostic append can overlap round finalization and the next prelude.
+/// All exits join that append. Dropping the runner aborts both tasks.
 #[derive(Default)]
-pub(crate) struct ObservationReceipt(
-    std::sync::OnceLock<tokio_util::task::AbortOnDropHandle<Result<(), AgentError>>>,
-);
+pub(crate) struct ObservationReceipt {
+    writer: std::sync::OnceLock<AbortOnDropHandle<UsageWrite>>,
+    diagnostic: Option<AbortOnDropHandle<()>>,
+}
 
 impl ObservationReceipt {
     pub(super) fn start(
         &self,
         write: impl std::future::Future<Output = Result<(), AgentError>> + Send + 'static,
+        diagnostic: Option<impl std::future::Future<Output = ()> + Send + 'static>,
     ) -> Result<(), AgentError> {
-        if self.0.get().is_some() {
+        if self.writer.get().is_some() || self.diagnostic.is_some() {
             return Err(AgentError::LLMNonRetryable(
                 "duplicate observation receipt".into(),
             ));
         }
-        self.0
-            .set(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
-                write,
-            )))
+        self.writer
+            .set(AbortOnDropHandle::new(tokio::spawn(async move {
+                write.await?;
+                Ok(diagnostic.map(|log| AbortOnDropHandle::new(tokio::spawn(log))))
+            })))
             .map_err(|_| AgentError::LLMNonRetryable("duplicate observation receipt".into()))
     }
 
     pub(super) async fn settle(&mut self) -> Result<(), AgentError> {
-        let Some(task) = self.0.take() else {
+        let Some(task) = self.writer.take() else {
             return Ok(());
         };
         let started = std::time::Instant::now();
@@ -44,7 +51,20 @@ impl ObservationReceipt {
         tracing::debug!(target:"bamboo.session_persistence", phase="observation_usage_join",
             wait_us=started.elapsed().as_micros() as u64, success=result.is_ok(),
             "Settled read-only model usage");
-        result
+        self.diagnostic = result?;
+        Ok(())
+    }
+
+    pub(super) async fn drain_diagnostic(&mut self) {
+        let Some(task) = self.diagnostic.take() else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        if let Err(error) = task.await {
+            tracing::warn!(%error, "Read-only token log writer failed");
+        }
+        tracing::debug!(target:"bamboo.session_persistence", phase="observation_log_join",
+            wait_us=started.elapsed().as_micros() as u64, "Drained read-only token log");
     }
 }
 
@@ -241,6 +261,49 @@ mod tests {
     use bamboo_agent_core::{tools::FunctionCall, Message};
     use bamboo_llm::LLMChunk;
     use tokio_util::sync::CancellationToken;
+
+    #[tokio::test]
+    async fn observation_receipt_separates_commit_from_ordered_diagnostic() {
+        let mut receipt = ObservationReceipt::default();
+        let (release, blocked) = tokio::sync::oneshot::channel();
+        let (done, finished) = tokio::sync::oneshot::channel();
+        receipt
+            .start(
+                async { Ok(()) },
+                Some(async move {
+                    blocked.await.unwrap();
+                    done.send(()).unwrap();
+                }),
+            )
+            .unwrap();
+        receipt.settle().await.unwrap();
+        receipt.settle().await.unwrap();
+        assert!(receipt.start(async { Ok(()) }, Some(async {})).is_err());
+        let drain = receipt.drain_diagnostic();
+        tokio::pin!(drain);
+        assert!(futures::poll!(&mut drain).is_pending());
+        release.send(()).unwrap();
+        drain.await;
+        finished.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn observation_receipt_failure_never_starts_diagnostic() {
+        let mut receipt = ObservationReceipt::default();
+        let (ran, check) = tokio::sync::oneshot::channel();
+        receipt
+            .start(
+                async { Err(AgentError::Cancelled) },
+                Some(async move {
+                    ran.send(()).unwrap();
+                }),
+            )
+            .unwrap();
+        assert!(matches!(receipt.settle().await, Err(AgentError::Cancelled)));
+        receipt.drain_diagnostic().await;
+        assert!(check.await.is_err());
+    }
+
     struct Unowned;
     #[async_trait::async_trait]
     impl ToolExecutor for Unowned {

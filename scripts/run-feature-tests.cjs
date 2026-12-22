@@ -611,7 +611,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // publication gates and additive test selections are unchanged.
 // #4609 shares listener parsing with the Ticket fixtures. The new Broker
 // and Host tests run in default actor_dispatch. Additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "041db006f853b7e63ebb297c8631219e163a14aaa87094fdbfed5ef2a47c8488";
+const FEATURE_SOURCE_SHA256 = "23ecdaf37366a5c6d55fbef90f5fb6d6e6dbd3666673ff2980f2cd3e249733f8";
 // Storage startup now separates recovery and index loading. The test-utils
 // attributes and their test ownership in v2.rs are unchanged.
 // Child Host admission and startup failure tests retain the existing default
