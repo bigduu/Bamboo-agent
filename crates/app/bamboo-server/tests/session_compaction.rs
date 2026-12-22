@@ -1375,6 +1375,25 @@ async fn history_edits_undo_and_reopen_are_fenced_and_preserve_new_turns() {
         .unwrap()
         .iter()
         .all(|v| v["can_pin"] == false));
+    let paged: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::get()
+            .uri(&format!("{HISTORY}?limit=5"))
+            .to_request(),
+    )
+    .await;
+    for key in [
+        "revision",
+        "current",
+        "review",
+        "events",
+        "versions",
+        "capabilities",
+    ] {
+        assert_eq!(initial[key], paged[key], "{key}");
+    }
+    assert_eq!(paged["sources"], json!([]));
+    assert_eq!(paged.get("next_cursor"), Some(&Value::Null));
     let before = probe.summaries.load(Ordering::SeqCst);
     let edit =
         || post(json!({"action":"edit","revision":initial["revision"],"content":"Checked."}));
@@ -1569,8 +1588,7 @@ async fn history_pins_only_authentic_user_rows_and_retrieval_omits_the_body() {
     assert_eq!(probe.summaries.load(Ordering::SeqCst), 0);
 }
 
-#[actix_web::test]
-async fn history_keeps_an_old_pin_and_its_owner_reachable_for_unpinning() {
+async fn long_archive() -> (tempfile::TempDir, web::Data<AppState>, Session) {
     use bamboo_engine::runtime::runner::{summary_pin_id, SUMMARY_PINS};
     use sha2::{Digest, Sha256};
 
@@ -1609,6 +1627,8 @@ async fn history_keeps_an_old_pin_and_its_owner_reachable_for_unpinning() {
         }
         session.compression_events.push(event);
     }
+    // A hidden response in the second event cannot consume a visible slot.
+    session.messages[11].metadata = Some(json!({"hidden_from_ui":true}));
     let original = &session.messages[0];
     let source = &original.id;
     let key = summary_pin_id(&session, original).unwrap();
@@ -1630,14 +1650,23 @@ async fn history_keeps_an_old_pin_and_its_owner_reachable_for_unpinning() {
         }],
         ..Default::default()
     });
-    let first = &session.compression_events[0];
     session
         .metadata
         .insert(SUMMARY_PINS.into(), json!([key]).to_string());
     session.reopened_compaction_history().unwrap();
     state.storage.save_session(&session).await.unwrap();
+    (_home, state, session)
+}
+
+const LONG_HISTORY: &str = "/api/v1/sessions/long-archive/compact/history";
+
+#[actix_web::test]
+async fn history_keeps_an_old_pin_and_its_owner_reachable_for_unpinning() {
+    let (_home, state, session) = long_archive().await;
+    let first = &session.compression_events[0];
+    let source = &session.messages[0].id;
     let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
-    let uri = "/api/v1/sessions/long-archive/compact/history";
+    let uri = LONG_HISTORY;
     let get = || test::TestRequest::get().uri(uri).to_request();
     let expanded: Value = test::call_and_read_body_json(&app, get()).await;
     let events = expanded["events"].as_array().unwrap();
@@ -1670,6 +1699,130 @@ async fn history_keeps_an_old_pin_and_its_owner_reachable_for_unpinning() {
         .unwrap()
         .iter()
         .any(|row| row["pinned"] == true));
+}
+
+#[actix_web::test]
+async fn history_pages_reach_every_event_and_load_only_requested_sources() {
+    let (_home, state, session) = long_archive().await;
+    let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
+    let get = |params: &str| {
+        test::TestRequest::get()
+            .uri(&format!("{LONG_HISTORY}?{params}"))
+            .to_request()
+    };
+    let response = test::call_service(&app, get("limit=5")).await;
+    assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+    let initial: Value = test::read_body_json(response).await;
+    let revision = initial["revision"].as_str().unwrap();
+    assert_eq!(initial["sources"], json!([]));
+    assert_eq!(initial["capabilities"]["pin"], true);
+    let mut page = initial.clone();
+    for (index, expected) in session.compression_events.rchunks(5).enumerate() {
+        if index > 0 {
+            let cursor = page["next_cursor"].as_str().unwrap();
+            page = test::call_and_read_body_json(
+                &app,
+                get(&format!("limit=5&revision={revision}&cursor={cursor}")),
+            )
+            .await;
+            assert_eq!(page.as_object().unwrap().len(), 4);
+        }
+        assert_eq!(page["session_id"], session.id);
+        assert_eq!(page["revision"], revision);
+        let events = page["events"].as_array().unwrap();
+        assert_eq!(events.len(), expected.len());
+        for (event, original) in events.iter().zip(expected.iter().rev()) {
+            assert_eq!(event["id"], original.id);
+        }
+    }
+    assert_eq!(page.get("next_cursor"), Some(&Value::Null));
+    let owner = page["events"].as_array().unwrap().last().unwrap();
+    assert_eq!(owner["quality"]["examples"][0]["code"], "PIN-013");
+
+    let event = &session.compression_events[0].id;
+    let params = format!("limit=3&revision={revision}&event={event}");
+    let sources: Value = test::call_and_read_body_json(&app, get(&params)).await;
+    let cursor = sources["next_cursor"].as_str().unwrap();
+    let more: Value =
+        test::call_and_read_body_json(&app, get(&format!("{params}&cursor={cursor}"))).await;
+    assert_eq!(more.get("next_cursor"), Some(&Value::Null));
+    for (page, expected) in [
+        (&sources, &session.messages[3..6]),
+        (&more, &session.messages[..3]),
+    ] {
+        assert_eq!(page.as_object().unwrap().len(), 5);
+        assert_eq!(page["session_id"], session.id);
+        assert_eq!(page["revision"], revision);
+        assert_eq!(page["event"], *event);
+        let rows = page["sources"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        for (row, original) in rows.iter().zip(expected.iter().rev()) {
+            assert_eq!(row["id"], original.id);
+            assert_eq!(row["event"], *event);
+        }
+    }
+    assert_eq!(more["sources"][2]["pinned"], true);
+    assert_eq!(more["sources"][2]["can_pin"], true);
+
+    let second = &session.compression_events[1].id;
+    let visible: Value = test::call_and_read_body_json(
+        &app,
+        get(&format!("limit=5&revision={revision}&event={second}")),
+    )
+    .await;
+    assert_eq!(visible["sources"].as_array().unwrap().len(), 5);
+    assert_eq!(visible["sources"][0]["id"], session.messages[10].id);
+    assert_eq!(visible.get("next_cursor"), Some(&Value::Null));
+}
+
+#[actix_web::test]
+async fn history_pages_reject_cross_stream_cursors_and_changed_archives() {
+    let (_home, state, session) = long_archive().await;
+    let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
+    let get = |params: &str| {
+        test::TestRequest::get()
+            .uri(&format!("{LONG_HISTORY}?{params}"))
+            .to_request()
+    };
+    let initial: Value = test::call_and_read_body_json(&app, get("limit=5")).await;
+    let revision = initial["revision"].as_str().unwrap();
+    let cursor = initial["next_cursor"].as_str().unwrap();
+    let event = &session.compression_events[0].id;
+    let params = format!("limit=2&revision={revision}&event={event}");
+    let sources: Value = test::call_and_read_body_json(&app, get(&params)).await;
+    let source_cursor = sources["next_cursor"].as_str().unwrap();
+    for invalid in [
+        "limit=0".to_string(),
+        "limit=33".to_string(),
+        format!("limit=129&revision={revision}&event={event}"),
+        format!("limit=5&cursor={cursor}"),
+        format!("limit=5&event={event}"),
+        format!("limit=5&revision={revision}&event=missing"),
+        format!("limit=5&revision={revision}&cursor=broken"),
+        format!("{params}&cursor={cursor}"),
+        format!(
+            "limit=2&revision={revision}&event={}&cursor={source_cursor}",
+            session.compression_events[1].id
+        ),
+    ] {
+        assert_eq!(
+            test::call_service(&app, get(&invalid)).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{invalid}"
+        );
+    }
+    let unpin = test::TestRequest::post().uri(LONG_HISTORY)
+        .set_json(json!({"revision":revision, "action":"pin", "source":session.messages[0].id, "pinned":false})).to_request();
+    assert_eq!(test::call_service(&app, unpin).await.status(), 200);
+    for stale in [
+        format!("limit=5&revision={revision}&cursor={cursor}"),
+        params,
+    ] {
+        assert_eq!(
+            test::call_service(&app, get(&stale)).await.status(),
+            StatusCode::CONFLICT
+        );
+    }
 }
 
 #[actix_web::test]

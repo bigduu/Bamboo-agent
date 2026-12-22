@@ -5926,7 +5926,25 @@ async fn validate_local_tool_checkpoint(
     Ok(())
 }
 
-async fn commit_local_tool_history(
+fn commit_local_tool_history<'a>(
+    collector: LocalToolCollector,
+    session: &'a mut Session,
+    binding: &'a SessionInboxRuntimeBinding,
+    run_id: &'a str,
+    selection: (&'a [String], bool),
+    terminal: LocalToolTerminal<'a>,
+    cancel: &'a CancellationToken,
+) -> impl std::future::Future<Output = Result<(), AgentError>> + 'a {
+    // Only the selected terminal owns a checkpoint. Keep its snapshots out
+    // of the event pump while preserving same-task cancellation.
+    bamboo_domain::future::boxed_for_debug(move || {
+        persist_local_tool_history(
+            collector, session, binding, run_id, selection, terminal, cancel,
+        )
+    })
+}
+
+async fn persist_local_tool_history(
     collector: LocalToolCollector,
     session: &mut Session,
     binding: &SessionInboxRuntimeBinding,
@@ -5965,7 +5983,8 @@ async fn commit_local_tool_history(
             collector.suffix_for_terminal(&latest, selection.0, selection.1, terminal)?
         }
     };
-    let before = session.clone();
+    // The live session is borrowed read-only until the final swap. Only the
+    // staged copy is mutated, so a second rollback snapshot is unnecessary.
     let mut staged = session.clone();
     staged.messages = latest.messages.clone();
     staged.messages.extend(suffix.iter().cloned());
@@ -6026,16 +6045,15 @@ async fn commit_local_tool_history(
     // rewrite the validated Host prefix or any worker row being committed.
     let expected = latest.messages.iter().chain(&suffix);
     for message in expected {
-        let matches: Vec<_> = saved
+        let mut matches = saved
             .messages
             .iter()
-            .filter(|current| current.id == message.id)
-            .collect();
-        if matches.len() != 1
-            || serde_json::to_value(matches[0]).map_err(|_| local_tool_history_unsupported())?
+            .filter(|current| current.id == message.id);
+        let first = matches.next().ok_or_else(local_tool_history_unsupported)?;
+        if matches.next().is_some()
+            || serde_json::to_value(first).map_err(|_| local_tool_history_unsupported())?
                 != serde_json::to_value(message).map_err(|_| local_tool_history_unsupported())?
         {
-            *session = before;
             return Err(local_tool_history_unsupported());
         }
     }

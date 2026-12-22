@@ -158,7 +158,9 @@ pub(crate) async fn refresh_external_memory_context(
         (Some(store), Some((input_id, query))) if session.allows_model_tool_execution("memory") => {
             super::lesson_recall::recall(
                 (&session.id, input_id, query, &project_id, &section),
-                applicable_lessons(store, project_id.as_ref(), section.as_ref(), query),
+                bamboo_domain::future::boxed_for_debug(|| {
+                    applicable_lessons(store, project_id.as_ref(), section.as_ref(), query)
+                }),
             )
             .await
         }
@@ -224,23 +226,30 @@ async fn applicable_lessons(
 ) -> Option<String> {
     let query = LessonQuery::new(query);
     let mut items = Vec::new();
-    if let (Some(project), Some(section)) = (project, section) {
-        items = query
-            .recall(&store.for_section(project, section), MemoryScope::Section)
-            .await
-            .ok()?;
-    }
-    if let Some(id) = project.filter(|_| items.is_empty()) {
-        items = query
-            .recall(&store.for_project(id), MemoryScope::Project)
-            .await
-            .ok()?;
-    }
-    if items.is_empty() {
-        items = query
-            .recall(store, MemoryScope::Global)
-            .await
-            .unwrap_or_default();
+    // Resolve one scope at a time. Never retain other scopes' clients or
+    // construct a second recall future while the first one is in flight.
+    let scopes = [
+        project.zip(section).map(|_| MemoryScope::Section),
+        project.map(|_| MemoryScope::Project),
+        Some(MemoryScope::Global),
+    ];
+    for scope in scopes.into_iter().flatten() {
+        let scoped;
+        let source = match scope {
+            MemoryScope::Section => {
+                scoped = store.for_section(project?, section?);
+                &scoped
+            }
+            MemoryScope::Project => {
+                scoped = store.for_project(project?);
+                &scoped
+            }
+            _ => store,
+        };
+        items = query.recall(source, scope).await.ok()?;
+        if !items.is_empty() {
+            break;
+        }
     }
     // Bound the prompt without truncating an individual rule or its exceptions.
     let mut context = String::new();
