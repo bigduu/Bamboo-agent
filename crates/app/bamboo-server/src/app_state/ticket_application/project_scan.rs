@@ -1034,9 +1034,9 @@ impl TicketApplication {
         } else {
             None
         };
-        let project = preferred.as_ref().unwrap_or(oldest);
-        let entry = file.saved.projects.get_mut(project).expect("due Project");
-        let selected = (project.clone(), entry.epoch);
+        let project = preferred.unwrap_or_else(|| oldest.clone());
+        let entry = file.saved.projects.get_mut(&project).expect("due Project");
+        let selected = (project, entry.epoch);
         if entry
             .call
             .as_ref()

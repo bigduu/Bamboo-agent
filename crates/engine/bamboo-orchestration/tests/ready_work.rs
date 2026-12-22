@@ -1663,7 +1663,14 @@ async fn cancelled_ancestor_prevents_nested_start_and_preserves_manual_control()
         )
         .unwrap();
     assert!(matches!(
-        service.preview_start(&authority, &start, None),
+        service.preview_start(
+            &authority,
+            &start,
+            Some((
+                &|_| panic!("inactive Goal cannot select a root"),
+                &|_| panic!("inactive Goal cannot prepare inputs")
+            ))
+        ),
         Err(Error::ResourceBlocked(_))
     ));
     assert!(matches!(
