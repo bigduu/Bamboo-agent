@@ -197,8 +197,15 @@ async fn background_exec_completion_at_the_quiet_boundary_reaches_the_model() {
     session
         .metadata
         .insert("runtime.background_exec_id".into(), handle.clone());
+    let mut handoff = Message::assistant("Monitoring the command.", None);
+    handoff.metadata = Some(json!({
+        "runtime_kind": "background_exec_wait",
+        "source": "runtime",
+        "exec_session_id": handle,
+        "run_id": state.runtime_state.run_id,
+    }));
+    session.add_message(handoff);
     tokio::time::advance(Duration::from_secs(90)).await;
-    session.metadata.remove("runtime.suspend_reason");
     session.add_message(Message::user("Keep waiting for the existing command."));
     state.runtime_state.status = bamboo_domain::AgentStatusState::Running;
     state.runtime_state.suspension = None;
