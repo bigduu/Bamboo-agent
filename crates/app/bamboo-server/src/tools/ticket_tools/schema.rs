@@ -17,7 +17,12 @@ pub fn parameters(name: &str) -> Value {
     let limit = json!({"type":"integer", "minimum":1, "maximum":100});
     match name {
         "work_overview" => object(
-            json!({"message_id":{"type":"string","minLength":1,"maxLength":128,
+            json!({"world":object(json!({
+                "view":{"type":"string","enum":["global","objective","focus"]},
+                "id":{"type":"string","minLength":1,"description":"Required for objective or focus. Omit for global."},
+                "limit":{"type":"integer","minimum":1,"maximum":32},
+                "cursor":cursor,"fixed_commit":nullable_id}), &["view"]),
+                "message_id":{"type":"string","minLength":1,"maxLength":128,
                 "description":"Select an exact earlier canonical Human input. Omit to inspect the latest admitted Human turn."}}),
             &[],
         ),
