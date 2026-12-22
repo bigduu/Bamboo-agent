@@ -4,6 +4,8 @@
 // Bound each real Host so concurrent fixture cases can share a CI runner.
 const HOST_HTTP_WORKERS: &str = "2";
 
+#[path = "../support/actor_host.rs"]
+mod actor_host;
 mod compact_subagent_facade;
 #[path = "../support/listener_discovery.rs"]
 mod listener_discovery;
