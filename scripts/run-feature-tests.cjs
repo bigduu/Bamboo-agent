@@ -615,7 +615,8 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // No feature gate or additive case selection changes.
 // #4647 registers a V2 module, with board tests under the default Storage,
 // Permission and Server owners. Feature gates and additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "2dc0429d0565be8163229381c07c02d519610073f7a6917d0a9c098b394ac4b3";
+// #4655 runs in default Ticket service_contract and accept_stop_guard. Publication test-utils cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "c5fe1594d4a5bfd04518df467ff8bb9966d19d6d2df461f2f55ecacee59caa0a";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
