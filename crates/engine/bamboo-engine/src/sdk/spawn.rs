@@ -29,7 +29,8 @@ use crate::runtime::execution::spawn::{
     notify_child_startup_blocked, publish_child_completion, publish_child_completion_parts,
     watch_child_liveness, watchdog_policy_for_session, ChildLaunch, ChildLaunchGuard,
     ChildPreparationError, ChildStartup, SpawnContext, SpawnJob,
-    ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
+    ROOT_CHILD_ACTIVATION_BUDGET_MESSAGE, ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
+    ROOT_WAIT_CANCELLED_MESSAGE,
 };
 use crate::runtime::execution::SessionExecutionReservation;
 
@@ -597,20 +598,22 @@ async fn run_child_spawn_inner(
     };
     let prepared_persistence = match preparation {
         Ok(prepared) => prepared,
-        Err(error @ ChildPreparationError::RootAdmissionLimit) => {
+        Err(
+            error @ (ChildPreparationError::RootAdmissionLimit
+            | ChildPreparationError::RootActivationBudget
+            | ChildPreparationError::RootWaitCancelled),
+        ) => {
+            let reason = match error {
+                ChildPreparationError::RootActivationBudget => ROOT_CHILD_ACTIVATION_BUDGET_MESSAGE,
+                ChildPreparationError::RootWaitCancelled => ROOT_WAIT_CANCELLED_MESSAGE,
+                _ => ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
+            };
             execution_reservation.abandon().await;
             if let Some(startup) = startup.as_ref() {
-                startup
-                    .notify(&ctx, &job, ROOT_CHILD_ADMISSION_LIMIT_MESSAGE)
-                    .await;
+                startup.notify(&ctx, &job, reason).await;
             } else {
                 // Reserved and direct starts use the same nonterminal parent notice.
-                notify_child_startup_blocked(
-                    &ctx,
-                    &job,
-                    parent_tx.clone(),
-                    ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
-                );
+                notify_child_startup_blocked(&ctx, &job, parent_tx.clone(), reason);
             }
             return Err(format!("Child {} could not start. {error}", session.id));
         }

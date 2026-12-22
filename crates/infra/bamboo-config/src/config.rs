@@ -838,6 +838,15 @@ pub struct SubagentsConfig {
     /// Optional cap on the retained Child sessions in one Root tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_descendants_per_root: Option<std::num::NonZeroU32>,
+    /// Cumulative durable Child births per Root, including deleted sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_child_births_per_root: Option<std::num::NonZeroU32>,
+    /// Cumulative Child activation attempts per Root, including retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_child_activations_per_root: Option<std::num::NonZeroU32>,
+    /// Optional bounded queue for the native Host's per-Root permits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_admission_wait_ms: Option<std::num::NonZeroU16>,
     /// Total time limit in seconds for a local Child run. Defaults to 3600.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_total_secs: Option<std::num::NonZeroU32>,
