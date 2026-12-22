@@ -1056,7 +1056,11 @@ fn verified_chat_fallback(ctx: &ScheduleContext, prior: &Session) -> Option<Stri
     let saved = prior.workspace_path_meta()?;
     let fallback = ctx.workspace_resolver.preview_session_fallback(&prior.id)?;
     let expected = fallback.canonicalize().ok()?;
-    if bamboo_config::paths::path_to_display_string(&expected) != saved {
+    // The first prompt may record the preview before its directory exists
+    // (e.g. /var on macOS). Later prompts record its canonical display path.
+    if bamboo_config::paths::path_to_display_string(&fallback) != saved
+        && bamboo_config::paths::path_to_display_string(&expected) != saved
+    {
         return None;
     }
     let validated = crate::project_context::validate_workspace_assignment_with_resolver(

@@ -666,12 +666,10 @@ async fn recurring_chat_preserves_turns_and_skips_overlap_even_with_allow() {
             .workspace_resolver
             .preview_session_fallback(id)
             .unwrap();
+        let saved_path = std::path::PathBuf::from(saved.workspace_path_meta().unwrap());
         assert_eq!(
-            saved
-                .workspace_path_meta()
-                .as_deref()
-                .map(std::path::Path::new),
-            Some(fallback.canonicalize().unwrap().as_path())
+            bamboo_config::paths::path_to_display_string(&saved_path.canonicalize().unwrap()),
+            bamboo_config::paths::path_to_display_string(&fallback.canonicalize().unwrap())
         );
         assert_eq!(&binding.session_id, id);
         assert_eq!(binding.run_id, run);
