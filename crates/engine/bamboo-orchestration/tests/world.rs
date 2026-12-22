@@ -247,3 +247,27 @@ fn opportunities_are_stable_across_bookkeeping_and_roll_up_only_eligible_work() 
     board.tickets.get_mut("b").unwrap().archived = true;
     assert!(discover(&board).is_empty());
 }
+
+#[test]
+fn discovery_respects_the_entire_objective_and_authority_epoch() {
+    use bamboo_orchestration::discovery::discover;
+    use bamboo_tickets::WorkState;
+    let mut board = board();
+    let work = board.tickets.get_mut("b").unwrap();
+    work.state = WorkState::Ready;
+    work.depends_on.clear();
+    let original = discover(&board)["b"].id.clone();
+    board.authority_epoch += 1;
+    assert_ne!(discover(&board)["b"].id, original);
+    for status in ["cancel", "pause", "archive", "cycle"] {
+        let mut hidden = board.clone();
+        let goal = hidden.tickets.get_mut("goal").unwrap();
+        match status {
+            "cancel" => goal.state = WorkState::Cancelled,
+            "pause" => goal.paused = true,
+            "archive" => goal.archived = true,
+            _ => goal.parent = Some("part".into()),
+        }
+        assert!(discover(&hidden).is_empty());
+    }
+}

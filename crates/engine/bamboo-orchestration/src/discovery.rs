@@ -60,7 +60,25 @@ impl Opportunity {
     }
 }
 
-fn candidate(work: &Ticket) -> bool {
+fn candidate(board: &Snapshot, work: &Ticket) -> bool {
+    // Fail closed on orphaned or cyclic ancestry, even for a selected subtree.
+    let mut parent = work.parent.as_deref();
+    let mut remaining = board.tickets.len();
+    while let Some(id) = parent {
+        let Some(goal) = board.tickets.get(id) else {
+            return false;
+        };
+        if remaining == 0
+            || goal.kind != TicketKind::Goal
+            || goal.archived
+            || goal.paused
+            || goal.state == WorkState::Cancelled
+        {
+            return false;
+        }
+        remaining -= 1;
+        parent = goal.parent.as_deref();
+    }
     work.kind == TicketKind::Work
         && !work.archived
         && !work.paused
@@ -90,7 +108,7 @@ pub fn discover(board: &Snapshot) -> BTreeMap<String, Opportunity> {
     for work in board
         .tickets
         .values()
-        .filter(|w| candidate(w) && !open.contains(w.id.as_str()))
+        .filter(|w| candidate(board, w) && !open.contains(w.id.as_str()))
     {
         if work.current_submission.is_some() {
             if board
@@ -137,7 +155,7 @@ pub fn discover(board: &Snapshot) -> BTreeMap<String, Opportunity> {
         if let Some(work) = board
             .tickets
             .get(id)
-            .filter(|w| candidate(w) && !open.contains(id))
+            .filter(|w| candidate(board, w) && !open.contains(id))
         {
             if !items
                 .get(id)
@@ -158,41 +176,4 @@ pub(crate) fn roll_up(items: &mut BTreeMap<String, Opportunity>, parent: &str, c
     if items.get(parent).is_none_or(|p| next.rank() < p.rank()) {
         items.insert(parent.into(), next.clone());
     }
-}
-
-/// Limit unsolicited advice to siblings or direct dependencies of work this
-/// human turn opted into following. Visibility alone never enrolls a target.
-pub(crate) fn related(
-    board: &Snapshot,
-    tracked: &BTreeMap<String, Option<String>>,
-) -> Option<Opportunity> {
-    let mut parents = BTreeSet::new();
-    let mut dependencies = BTreeSet::new();
-    for work in tracked.keys().filter_map(|id| board.tickets.get(id)) {
-        if work.archived || work.paused || work.state == WorkState::Cancelled {
-            continue;
-        }
-        if let Some(parent) = work.parent.as_deref() {
-            if board.tickets.get(parent).is_some_and(|goal| {
-                !goal.archived && !goal.paused && goal.state != WorkState::Cancelled
-            }) {
-                parents.insert(parent);
-            }
-        }
-        dependencies.extend(work.depends_on.iter().map(String::as_str));
-    }
-    if parents.is_empty() && dependencies.is_empty() {
-        return None;
-    }
-    discover(board)
-        .into_values()
-        .filter(|item| {
-            !tracked.contains_key(&item.work_id)
-                && (dependencies.contains(item.work_id.as_str())
-                    || board.tickets[&item.work_id]
-                        .parent
-                        .as_deref()
-                        .is_some_and(|id| parents.contains(id)))
-        })
-        .min_by(|a, b| a.rank().cmp(&b.rank()))
 }
