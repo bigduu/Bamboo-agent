@@ -1,24 +1,16 @@
-//! Last-moment outbound-request masking.
+//! Last-moment outbound masking of the serialized provider request.
 //!
-//! Keyword masking is applied as a single, field-agnostic SCAN of the fully
-//! serialized request body ([`serde_json::Value`]) right before it leaves the
-//! process — the last moment "on the way out". Masking text field-by-field on the
-//! structured request is whack-a-mole (it has historically missed tool-call
-//! arguments, reasoning, etc.); scanning the final body instead catches EVERY text
-//! value — `content`, tool-call `arguments`, `instructions`, `input`, tool
-//! results — regardless of which field or wire format (Chat Completions, Responses,
-//! Anthropic, Gemini) carries it, and automatically covers any future field.
-//!
-//! To never corrupt the wire, string values under [`STRUCTURAL_KEYS`] (identifiers,
-//! enums, names, signatures, opaque blobs the protocol matches on) are skipped — so
-//! tool-call correlation (`call_id`), routing (`model`), dispatch (`name`, `type`,
-//! `role`), thinking verification (`signature`), and encrypted/binary payloads stay
-//! intact. The scan is idempotent and a no-op when masking is disabled.
+//! Scan text at its wire position. Preserve protocol identifiers, signatures,
+//! schema constraints and opaque media. Inside supported tool documents, scan
+//! string values irrespective of key names. Keys and protocol tokens can carry
+//! private data and remain outside this text-only policy.
+
+mod encoded;
 
 use bamboo_config::KeywordMaskingConfig;
 use serde_json::Value;
 
-/// JSON object keys whose direct string VALUES are structural — identifiers,
+/// Wire keys outside tool documents whose direct string values are identifiers,
 /// enums, names, signatures, opaque/binary blobs the wire protocol matches on.
 /// Masking these would break tool-call correlation, routing, role/type dispatch,
 /// thinking-signature verification, or corrupt base64/encrypted payloads, so their
@@ -60,78 +52,164 @@ const STRUCTURAL_KEYS: &[&str] = &[
     "mimeType", // Gemini MIME type (aligns with `media_type`)
 ];
 
-/// Mask keyword matches in every non-structural string value of an outbound request
-/// `body`, in place. No-op when `config` has no enabled entries. See the module doc.
+/// Mask the final request copy. The caller's transcript and executable tool
+/// arguments are never rewritten by this pass.
 pub fn mask_outbound_body(body: &mut Value, config: &KeywordMaskingConfig) {
-    if config.entries.is_empty() {
-        return;
+    if config.entries.iter().any(|entry| entry.enabled) {
+        mask_value(body, config, Context::Root);
     }
-    mask_value(body, config, false, MaskContext::Root);
 }
 
+/// Context belongs to the wire position, never to a key inside a user document.
+/// Array elements inherit the position of their containing field.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum MaskContext {
+enum Context {
     Root,
+    Message,
+    ToolMessage,
+    ContentBlock,
+    SignedThinking,
+    ToolUse,
+    ResultBlock,
+    ResponseCall,
+    ResponseOutput,
+    ToolResult,
+    ToolCall,
+    Function,
+    ResponseItem,
+    ResponsePart,
+    GeminiContent,
+    GeminiControl,
+    GeminiPart,
+    GeminiFunction,
+    Tool,
+    Format,
+    Schema,
+    SchemaMap,
+    Document,
+    Encoded,
+    Opaque,
     Other,
-    AnthropicMessages,
-    AnthropicMessage,
-    AnthropicContent,
-    AnthropicContentBlock,
 }
 
-fn mask_value(
-    value: &mut Value,
-    config: &KeywordMaskingConfig,
-    under_structural_key: bool,
-    context: MaskContext,
-) {
+impl Context {
+    fn object(self, parent: &serde_json::Map<String, Value>) -> Self {
+        use Context::*;
+        let kind = parent.get("type").and_then(Value::as_str);
+        match (self, kind) {
+            (Message, _)
+                if matches!(
+                    parent.get("role").and_then(Value::as_str),
+                    Some("tool" | "function")
+                ) =>
+            {
+                ToolMessage
+            }
+            (ContentBlock, Some("thinking"))
+                if parent
+                    .get("signature")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()) =>
+            {
+                SignedThinking
+            }
+            (ContentBlock, Some("tool_use" | "server_tool_use")) => ToolUse,
+            (ContentBlock, Some("tool_result")) => ResultBlock,
+            (ResponseItem, Some("function_call")) => ResponseCall,
+            (ResponseItem, Some("function_call_output")) => ResponseOutput,
+            _ => self,
+        }
+    }
+
+    fn child(self, key: &str, value: &Value) -> Self {
+        use Context::*;
+        match (self, key) {
+            // Native tool arguments and results are data, even when their keys
+            // happen to be called name, signature, type, data or id.
+            (Document | Encoded, _) => Document,
+            (Root, "messages") => Message,
+            (Message, "tool_calls") => ToolCall,
+            (ToolCall, "function") | (Message, "function_call") => Function,
+            (Function, "arguments") => Encoded,
+            (ToolMessage, "content") => ToolResult,
+            (Message, "content") => ContentBlock,
+            (SignedThinking, "thinking") => Opaque,
+            (ToolUse, "input") => Document,
+            (ResultBlock, "content") => ToolResult,
+            (ToolResult, "text") => ToolResult,
+            (Root, "input") => ResponseItem,
+            (ResponseItem, "content") => ResponsePart,
+            (ToolResult | ResponsePart, "image_url" | "file_data" | "file_id" | "file_url")
+                if value.is_string() =>
+            {
+                Opaque
+            }
+            (ResponseCall, "arguments") => Encoded,
+            (ResponseOutput, "output") => ToolResult,
+            (Root, "toolConfig") | (GeminiControl, "functionCallingConfig") => GeminiControl,
+            (GeminiControl, "mode" | "allowedFunctionNames") => Opaque,
+            (Root, "contents") => GeminiContent,
+            (GeminiContent, "parts") => GeminiPart,
+            (GeminiPart, "functionCall" | "functionResponse") => GeminiFunction,
+            (GeminiPart, "thoughtSignature") => Opaque,
+            (GeminiFunction, "args" | "response") => Document,
+            (Root, "tools" | "functions") | (Tool, "function" | "functionDeclarations") => Tool,
+            (Tool, "parameters" | "parametersJsonSchema" | "input_schema") => Schema,
+            (Root, "response_format" | "text" | "generationConfig" | "output_config")
+            | (Format, "json_schema" | "format") => Format,
+            (Format, "schema" | "responseSchema" | "responseJsonSchema") => Schema,
+            (SchemaMap, _) => Schema,
+            (
+                Schema,
+                "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas",
+            ) => SchemaMap,
+            (Schema, "title" | "description" | "examples" | "default" | "$comment") => Document,
+            (
+                Schema,
+                "type" | "enum" | "const" | "required" | "dependentRequired" | "propertyOrdering",
+            ) => Opaque,
+            (
+                Schema,
+                "pattern" | "format" | "$ref" | "$id" | "$schema" | "$anchor" | "$dynamicRef"
+                | "$dynamicAnchor" | "contentEncoding" | "contentMediaType",
+            ) => Opaque,
+            (Schema, _) => Schema,
+            (_, key) if value.is_string() && STRUCTURAL_KEYS.contains(&key) => Opaque,
+            _ => Other,
+        }
+    }
+}
+
+fn mask_value(value: &mut Value, config: &KeywordMaskingConfig, context: Context) {
     match value {
-        // A string directly under a structural key is exempt (falls through to `_`).
-        Value::String(text) if !under_structural_key => {
+        // Bare numeric tool output is plain text and may itself match a rule.
+        Value::String(text)
+            if context == Context::Encoded
+                || (context == Context::ToolResult
+                    && text.trim_start().starts_with(['{', '[', '"'])) =>
+        {
+            encoded::mask(text, config);
+        }
+        Value::String(text) => {
             let masked = config.apply_masking(text);
             if masked != *text {
                 *text = masked;
             }
         }
         Value::Array(items) => {
-            let item_context = match context {
-                MaskContext::AnthropicMessages => MaskContext::AnthropicMessage,
-                MaskContext::AnthropicContent => MaskContext::AnthropicContentBlock,
-                _ => MaskContext::Other,
-            };
             for item in items {
-                mask_value(item, config, false, item_context);
+                mask_value(item, config, context);
             }
         }
         Value::Object(map) => {
-            // Anthropic signs the exact thinking text. Exempt it only at the
-            // protocol-defined `messages[].content[]` position and only when a
-            // non-empty sibling signature proves this is a signed thinking
-            // block. A same-named user/tool input field remains maskable.
-            let signed_anthropic_thinking = context == MaskContext::AnthropicContentBlock
-                && map.get("type").and_then(Value::as_str) == Some("thinking")
-                && map
-                    .get("signature")
-                    .and_then(Value::as_str)
-                    .is_some_and(|signature| !signature.is_empty());
-            for (key, val) in map.iter_mut() {
-                // A structural key exempts only its DIRECT string value; nested
-                // structures under it are still scanned (with their own key context).
-                let structural = STRUCTURAL_KEYS.contains(&key.as_str())
-                    || (signed_anthropic_thinking && key == "thinking");
-                let child_context = match (context, key.as_str(), &*val) {
-                    (MaskContext::Root, "messages", Value::Array(_)) => {
-                        MaskContext::AnthropicMessages
-                    }
-                    (MaskContext::AnthropicMessage, "content", Value::Array(_)) => {
-                        MaskContext::AnthropicContent
-                    }
-                    _ => MaskContext::Other,
-                };
-                mask_value(val, config, structural, child_context);
+            let object = context.object(map);
+            for (key, value) in map.iter_mut() {
+                let child = object.child(key, value);
+                if child != Context::Opaque {
+                    mask_value(value, config, child);
+                }
             }
         }
-        // Numbers / bools / null carry no text.
         _ => {}
     }
 }
@@ -310,25 +388,122 @@ mod tests {
     }
 
     #[test]
-    fn documented_residual_keyword_equal_to_a_json_key_inside_arguments_rewrites_the_key() {
-        // LOCKS the one documented residual (flagged by review): `arguments` is a
-        // JSON-encoded STRING masked as opaque text, so a keyword that collides with a
-        // JSON key inside it rewrites that key — corrupting the args. This pins the
-        // CURRENT behavior so any future change (e.g. JSON-aware masking) is deliberate.
+    fn masks_decoded_values_without_rewriting_json_syntax_or_keys() {
+        let args = r#" { "secret" : ["se\u0063ret",{"name":"secret\"!"}], "secret":1234567890123456789012345, "a":1.200e+2 } "#;
+        let expected = r#" { "secret" : ["[MASKED]",{"name":"[MASKED]\"!"}], "secret":1234567890123456789012345, "a":1.200e+2 } "#;
         let mut body = json!({
-            "input": [{
-                "type": "function_call",
-                "call_id": "c1",
-                "name": "search",
-                "arguments": "{\"q\":\"hello\"}"
-            }]
+            "input":[{"type":"function_call","arguments":args},{"type":"function_call_output","output":args}],
+            "messages":[
+                {"role":"assistant","tool_calls":[{"function":{"arguments":args}}]},
+                {"role":"assistant","function_call":{"arguments":args}},
+                {"role":"tool","content":args}
+            ]
         });
-        // A pathological keyword equal to the JSON key `q`.
-        mask_outbound_body(&mut body, &config("q"));
+        mask_outbound_body(&mut body, &config("secret"));
+        assert_eq!(body["input"][0]["arguments"], expected);
+        assert_eq!(body["input"][1]["output"], expected);
         assert_eq!(
-            body["input"][0]["arguments"], "{\"[MASKED]\":\"hello\"}",
-            "documented residual: keyword==JSON key corrupts tool-arg JSON (accepted trade-off)"
+            body["messages"][0]["tool_calls"][0]["function"]["arguments"],
+            expected
         );
+        assert_eq!(body["messages"][1]["function_call"]["arguments"], expected);
+        assert_eq!(body["messages"][2]["content"], expected);
+    }
+
+    #[test]
+    fn preserves_unmodified_escapes_and_masks_non_json_tool_text() {
+        let original = r#"{"a":"\u4e2d","b":"c:\/path"}"#;
+        let mut body = json!({"input":[
+            {"type":"function_call","arguments":original},
+            {"type":"function_call","arguments":r#"{"x":"secret""#},
+            {"type":"function_call_output","output":"raw secret"},
+            {"type":"message","content":"secret"}
+        ]});
+        mask_outbound_body(&mut body, &config("secret"));
+        assert_eq!(body["input"][0]["arguments"], original);
+        assert_eq!(body["input"][1]["arguments"], r#"{"x":"[MASKED]""#);
+        assert_eq!(body["input"][2]["output"], "raw [MASKED]");
+        assert_eq!(body["input"][3]["content"], "[MASKED]");
+    }
+
+    #[test]
+    fn distinguishes_tool_result_text_from_opaque_media_and_control_fields() {
+        let mut body = json!({
+            "input":[
+                {"type":"function_call_output","output":[
+                    {"type":"input_text","text":r#"{"123":"123"}"#},
+                    {"type":"input_image","image_url":"data:image/png;base64,1234"}
+                ]},
+                {"type":"message","content":[{"type":"input_image","image_url":"https://example.invalid/123"}]}
+            ],
+            "messages":[{"role":"tool","content":"123"}],
+            "toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["fn_123"]}}
+        });
+        mask_outbound_body(&mut body, &config("123"));
+        assert_eq!(
+            body["input"][0]["output"][0]["text"],
+            r#"{"123":"[MASKED]"}"#
+        );
+        assert_eq!(
+            body["input"][0]["output"][1]["image_url"],
+            "data:image/png;base64,1234"
+        );
+        assert_eq!(
+            body["input"][1]["content"][0]["image_url"],
+            "https://example.invalid/123"
+        );
+        assert_eq!(body["messages"][0]["content"], "[MASKED]");
+        assert_eq!(
+            body["toolConfig"]["functionCallingConfig"]["allowedFunctionNames"][0],
+            "fn_123"
+        );
+    }
+
+    #[test]
+    fn tool_documents_cannot_claim_wire_exemptions() {
+        let doc = json!({"name":"secret","nested":[{"type":"thinking","signature":"secret","thinking":"secret","data":"secret"}]});
+        let mut body = json!({
+            "messages":[{"content":[{"type":"tool_use","name":"secret","input":doc}]}],
+            "contents":[{"parts":[
+                {"functionCall":{"name":"secret","args":doc},"thoughtSignature":"secret"},
+                {"functionResponse":{"name":"secret","response":doc}}
+            ]}]
+        });
+        mask_outbound_body(&mut body, &config("secret"));
+        let block = &body["messages"][0]["content"][0];
+        let parts = &body["contents"][0]["parts"];
+        for value in [
+            &block["input"],
+            &parts[0]["functionCall"]["args"],
+            &parts[1]["functionResponse"]["response"],
+        ] {
+            assert_eq!(value["name"], "[MASKED]");
+            assert!(!value.to_string().contains("secret"));
+        }
+        assert_eq!(block["name"], "secret");
+        assert_eq!(parts[0]["functionCall"]["name"], "secret");
+        assert_eq!(parts[0]["thoughtSignature"], "secret");
+    }
+
+    #[test]
+    fn schema_tokens_survive_while_descriptions_are_scanned() {
+        let schema = json!({"type":"object","properties":{"secret":{
+            "type":"string","description":"secret","enum":["secret"],"pattern":"secret"
+        }},"required":["secret"]});
+        let mut body = json!({"tools":[
+            {"type":"function","function":{"name":"secret","parameters":schema}},
+            {"type":"function","name":"secret","parameters":schema},
+            {"name":"secret","input_schema":schema},
+            {"functionDeclarations":[{"name":"secret","parameters":schema}]}
+        ]});
+        mask_outbound_body(&mut body, &config("secret"));
+        let mut expected = schema;
+        expected["properties"]["secret"]["description"] = json!("[MASKED]");
+        let tools = &body["tools"];
+        assert_eq!(tools[0]["function"]["parameters"], expected);
+        assert_eq!(tools[1]["parameters"], expected);
+        assert_eq!(tools[2]["input_schema"], expected);
+        assert_eq!(tools[3]["functionDeclarations"][0]["parameters"], expected);
     }
 
     #[test]
