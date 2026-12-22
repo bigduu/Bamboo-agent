@@ -22,7 +22,7 @@ impl Outcome<'_> {
 impl Snapshot {
     /// Local identity and settlement only. Never follow dependency edges here:
     /// delivery_submission compares the recorded inputs against these bindings.
-    pub(crate) fn accepted_input(&self, id: &str) -> Option<&Submission> {
+    pub fn accepted_input(&self, id: &str) -> Option<&Submission> {
         let work = self.tickets.get(id)?;
         let submission = self.submissions.get(work.accepted_submission.as_ref()?)?;
         let attempt = crate::controls::matching_submission_assignment(self, work, submission)?;

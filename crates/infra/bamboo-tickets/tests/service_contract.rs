@@ -2833,3 +2833,115 @@ fn restart_quarantines_unstopped_question_and_keeps_request_for_reconciliation()
         )
         .is_err());
 }
+
+#[test]
+fn scope_expansion_and_cross_tree_revocation_require_fresh_goal_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = TicketService::open(dir.path(), binding()).unwrap();
+    let a = create(&service, "A", BTreeSet::new());
+    let (id, worker) = start(&service, &a, "start-A");
+    let submission = submit(&service, &id, &worker, "submit-A");
+    confirm_submission_stopped(&service, &submission);
+    execute(
+        &service,
+        &user(),
+        "accept-A",
+        vec![Operation::Accept {
+            work_id: a.clone(),
+            submission_id: submission,
+            evidence: vec!["verified".into()],
+        }],
+    );
+    let goal = execute(
+        &service,
+        &user(),
+        "goal",
+        vec![Operation::Create {
+            temp_id: "g".into(),
+            kind: TicketKind::Goal,
+            parent: None,
+            contract: contract("parent"),
+            depends_on: BTreeSet::new(),
+        }],
+    )
+    .ids["g"]
+        .clone();
+    let review = || Operation::AcceptGoal {
+        goal_id: goal.clone(),
+        evidence: vec!["checked".into()],
+    };
+    execute(&service, &user(), "first-review", vec![review()]);
+    let b = execute(
+        &service,
+        &user(),
+        "add-child",
+        vec![
+            Operation::Create {
+                temp_id: "b".into(),
+                kind: TicketKind::Work,
+                parent: Some(goal.clone()),
+                contract: contract("B"),
+                depends_on: BTreeSet::from([a.clone()]),
+            },
+            Operation::Ready {
+                work_id: "b".into(),
+            },
+        ],
+    )
+    .ids["b"]
+        .clone();
+    assert_eq!(
+        service.published().unwrap().1.tickets[&goal].state,
+        WorkState::Blocked
+    );
+    let (id, worker) = start(&service, &b, "start-B");
+    let submission = submit(&service, &id, &worker, "submit-B");
+    confirm_submission_stopped(&service, &submission);
+    execute(
+        &service,
+        &user(),
+        "accept-B",
+        vec![Operation::Accept {
+            work_id: b,
+            submission_id: submission,
+            evidence: vec!["verified".into()],
+        }],
+    );
+    assert!(!service.published().unwrap().1.objective_complete(&goal));
+    execute(&service, &user(), "second-review", vec![review()]);
+    assert!(service.published().unwrap().1.objective_complete(&goal));
+    execute(
+        &service,
+        &user(),
+        "revoke",
+        vec![Operation::Reopen { work_id: a }],
+    );
+    assert_eq!(
+        service.published().unwrap().1.tickets[&goal].state,
+        WorkState::Blocked
+    );
+    assert!(service
+        .execute(&user(), &command(&service, "too-early", vec![review()]))
+        .is_err());
+}
+
+#[test]
+fn invalid_parent_during_scope_expansion_cannot_hang_the_writer() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = TicketService::open(dir.path(), binding()).unwrap();
+    for parent in ["missing", "self"] {
+        let cmd = command(
+            &service,
+            parent,
+            vec![Operation::Create {
+                temp_id: "self".into(),
+                kind: TicketKind::Goal,
+                parent: Some(parent.into()),
+                contract: contract("invalid"),
+                depends_on: BTreeSet::new(),
+            }],
+        );
+        assert!(service.execute(&user(), &cmd).is_err());
+    }
+    assert!(service.published().unwrap().1.tickets.is_empty());
+}

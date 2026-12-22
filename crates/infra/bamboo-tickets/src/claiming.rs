@@ -120,7 +120,7 @@ impl TicketService {
         };
         Ok(ClaimDecision::Prepared(Command {
             operation_id: operation_id.into(),
-            binding: snapshot.binding,
+            binding: snapshot.binding.clone(),
             expected_seq: snapshot.seq,
             expected_epoch: snapshot.authority_epoch,
             source: None,
