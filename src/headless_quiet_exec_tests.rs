@@ -8,8 +8,7 @@ use serde_json::{json, Value};
 
 use super::*;
 
-const LAST_POLL: &str = "poll-4";
-const EXPLICIT_WAIT: &str = "wait-for-command";
+const COLLECT: &str = "collect-command";
 const OUTPUT: &str = "command completed";
 const CLI_TIMEOUT_SECS: u64 = 8;
 
@@ -38,8 +37,8 @@ enum WaitMode {
 impl WaitMode {
     fn wait_call(self) -> (&'static str, &'static str, usize) {
         match self {
-            Self::QuietPolls => (LAST_POLL, "session_id", 5),
-            Self::Explicit => (EXPLICIT_WAIT, "target", 2),
+            Self::QuietPolls => (COLLECT, "session_id", 6),
+            Self::Explicit => (COLLECT, "session_id", 2),
             Self::Initial => ("start", "", 1),
             Self::Inference | Self::ProviderError | Self::FinishWithLiveCommand => ("start", "", 2),
             Self::Stdin => ("write", "session_id", 2),
@@ -198,41 +197,32 @@ impl LLMProvider for ExecWaitProvider {
                 .expect("the verification process must actually start");
                 LLMChunk::Token("Finished without waiting.".into())
             }
-            1 if matches!(self.mode, WaitMode::Explicit) => {
-                assert!(tools.iter().any(|tool| tool.function.name == "SubAgent"));
+            round if round == terminal_round => {
+                assert!(matches!(
+                    self.mode,
+                    WaitMode::QuietPolls | WaitMode::Explicit
+                ));
+                let result = tool_result(messages, wait_call_id);
+                assert_eq!(result["exit_code"], self.exit_code);
+                assert_eq!(result["output"], OUTPUT);
+                assert!(!messages.iter().any(|message| message
+                    .content
+                    .starts_with("Runtime notification: background exec command")));
+                LLMChunk::Token("Received the terminal result.".into())
+            }
+            round if round + 1 == terminal_round => {
                 let start = tool_result(messages, "start");
                 assert_eq!(start["status"], "running");
-                call(
-                    EXPLICIT_WAIT,
-                    "SubAgent",
-                    json!({"intent": "wait", "target": start["session_id"]}),
-                )
-            }
-            round if round == terminal_round => {
-                let result = tool_result(messages, wait_call_id);
-                match self.mode {
-                    WaitMode::QuietPolls => assert_eq!(result["status"], "running"),
-                    WaitMode::Explicit => {
-                        assert_eq!(result["status"], "wait_requested");
-                        assert_eq!(
-                            result["session_id"],
-                            tool_result(messages, "start")["session_id"]
-                        );
-                    }
-                    _ => panic!("model called again after cancellation"),
+                if matches!(self.mode, WaitMode::QuietPolls) {
+                    let previous = tool_result(messages, "poll-4");
+                    assert_eq!(previous["status"], "running");
+                    assert_eq!(previous["output"], "");
                 }
-                let notification = messages
-                    .iter()
-                    .find(|m| {
-                        m.content
-                            .starts_with("Runtime notification: background exec command")
-                    })
-                    .expect("runner must deliver terminal evidence before calling the model");
-                assert!(notification
-                    .content
-                    .contains(&format!(r#""exit_code":{}"#, self.exit_code)));
-                assert!(notification.content.contains(OUTPUT));
-                LLMChunk::Token("Received the terminal result.".into())
+                call(
+                    COLLECT,
+                    "write_stdin",
+                    json!({"session_id":start["session_id"],"chars":"","yield_time_ms":30_000}),
+                )
             }
             1..=4 => {
                 let start = tool_result(messages, "start");
@@ -365,7 +355,13 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
                     ..
                 } if tool_call_id == wait_call_id => {
                     handle = arguments[target_key].as_str().map(str::to_owned);
-                    if matches!(mode, WaitMode::Initial | WaitMode::Stdin) {
+                    if matches!(
+                        mode,
+                        WaitMode::Initial
+                            | WaitMode::Stdin
+                            | WaitMode::QuietPolls
+                            | WaitMode::Explicit
+                    ) {
                         break;
                     }
                 }
@@ -509,7 +505,7 @@ async fn run_exec_wait(mode: WaitMode, should_time_out: bool, exit_code: u8) {
 }
 
 #[tokio::test]
-async fn headless_quiet_exec_waits_for_the_real_exit_after_the_poll_returns() {
+async fn headless_quiet_exec_allows_model_to_collect_after_four_empty_polls() {
     run_exec_wait(WaitMode::QuietPolls, false, 7).await;
 }
 
@@ -519,14 +515,14 @@ async fn headless_quiet_exec_wait_respects_cli_timeout() {
 }
 
 #[tokio::test]
-async fn headless_explicit_wait_reports_success_and_failure_without_model_polling() {
+async fn headless_write_stdin_reports_success_and_failure_to_model() {
     for exit_code in [0, 7] {
         run_exec_wait(WaitMode::Explicit, false, exit_code).await;
     }
 }
 
 #[tokio::test]
-async fn headless_explicit_wait_obeys_the_run_deadline() {
+async fn headless_write_stdin_obeys_the_run_deadline() {
     run_exec_wait(WaitMode::Explicit, true, 7).await;
 }
 

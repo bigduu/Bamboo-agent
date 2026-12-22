@@ -9,7 +9,7 @@ use super::progress_feedback::QuietCommandEvidence;
 
 const MAX_HANDLES: usize = 64;
 const SILENCE_MS: u64 = 90_000;
-// Keep the background recovery threshold independent of the tool advisory.
+// Keep the batch suppression threshold independent of the tool advisory.
 const READOUTS_AFTER_REMINDER: usize = 4;
 
 #[derive(Debug, Clone, Default)]
@@ -188,10 +188,6 @@ impl QuietPollGuard {
 
     pub(super) fn pending(&self) -> bool {
         self.pending.is_some()
-    }
-
-    pub(super) fn pending_handle(&self) -> Option<&str> {
-        self.pending.as_deref()
     }
 
     /// Once the complete batch is paired, feedback releases its suppression.

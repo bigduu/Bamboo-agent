@@ -613,6 +613,8 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4659 shares Start projection with preflight in bamboo-tickets. Default
 // admission_validation covers preview. Publication feature gates and
 // additive test ownership are unchanged.
+// #4665 retires exec waits in SubAgent. Engine test-utils seeds legacy checkpoints.
+// Default Tools, Engine, Server Tools and Server suites cover command polling.
 // #4647 registers a V2 module, with board tests under the default Storage,
 // Permission and Server owners. Feature gates and additive cases are unchanged.
 // #4655 runs in default Ticket service_contract and accept_stop_guard. Publication test-utils cases are unchanged.
@@ -622,7 +624,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // owners. Existing feature gates and additive case ownership remain unchanged.
 // #3817 changes provider masking on ordinary request paths. Existing
 // litellm-wire-types gates and additive test ownership are unchanged.
-const FEATURE_SOURCE_SHA256 = "f6bfb6fd49389c57ae59c551b4d922aefc2c66af435100ab4a3ac1bfadfb1201";
+const FEATURE_SOURCE_SHA256 = "d2f4c2c254759dc89f3a73f80a1441e44759e84f01c953b1cbacb882b14426c4";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
