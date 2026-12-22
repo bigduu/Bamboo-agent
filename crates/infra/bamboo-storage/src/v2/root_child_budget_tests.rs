@@ -325,3 +325,170 @@ async fn a_queued_renewal_rechecks_capacity_when_its_lease_has_expired() -> io::
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn cumulative_births_race_across_draft_and_ordinary_and_survive_deletion() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let budget = RootChildBudget {
+        max_births: NonZeroU32::new(2),
+        ..Default::default()
+    };
+    let first = SessionStoreV2::new_with_root_child_budget(home.path().into(), budget).await?;
+    let second = SessionStoreV2::new_with_root_child_budget(home.path().into(), budget).await?;
+    let root = Session::new("tree", MODEL);
+    let parent = Session::new_child_of("parent", &root, MODEL, "parent");
+    first.save_session(&root).await?;
+    first.save_session(&parent).await?;
+    let call = IdleChildDraftCall::new(&parent, "assistant", "draft", &serde_json::json!({}))?;
+    let nested = Session::new_child_of(call.child_id(), &parent, MODEL, "nested");
+    let sibling = Session::new_child_of("sibling", &root, MODEL, "sibling");
+    let gate = AdmissionGate::default();
+    let (one, two) = tokio::join!(
+        first.save_session(&sibling),
+        second.commit_or_read_idle_child_draft(&call, Some(&nested), &gate),
+    );
+    let (winner, loser, error) = match (one, two) {
+        (Ok(()), Err(error)) => (&sibling, &nested, error),
+        (Err(error), Ok(Some(_))) => (&nested, &sibling, error),
+        other => panic!("only one birth fits: {other:?}"),
+    };
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+    assert!(error.to_string().contains("birth budget"));
+    drop((first, second));
+    let store = SessionStoreV2::new_with_root_child_budget(home.path().into(), budget).await?;
+    store.save_session(winner).await?;
+    assert!(store.delete_session(&winner.id).await?);
+    drop(store);
+    let store = SessionStoreV2::new_with_root_child_budget(home.path().into(), budget).await?;
+    for refused in [winner, loser] {
+        assert_eq!(
+            store.save_session(refused).await.unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+    }
+    assert!(store.delete_session(&parent.id).await?);
+    assert_eq!(
+        store.save_session(&sibling).await.unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn cumulative_attempts_charge_only_new_claims_across_placements_and_restart() -> io::Result<()>
+{
+    let home = tempfile::tempdir()?;
+    let budget = RootChildBudget {
+        max_activations: NonZeroU32::new(2),
+        max_active: NonZeroU32::new(1),
+        ..Default::default()
+    };
+    let first = SessionStoreV2::new_with_root_child_budget(home.path().into(), budget).await?;
+    let second = SessionStoreV2::new_with_root_child_budget(home.path().into(), budget).await?;
+    let root = Session::new("tree", MODEL);
+    let parent = Session::new_child_of("parent", &root, MODEL, "parent");
+    let child = Session::new_child_of("child", &parent, MODEL, "child");
+    for row in [&root, &parent, &child] {
+        first.save_session(row).await?;
+    }
+    let now = Utc::now();
+    let remote = activation(&child, now, true);
+    let local = activation(&parent, now, false);
+    let initial = first.claim_activation(&remote).await.unwrap();
+    assert_eq!(
+        second.claim_activation(&local).await,
+        Err(ActorDirectoryError::RootChildAdmissionLimit)
+    );
+    first
+        .finish_activation_observed(&initial.fence(), now, ActorActivationFinish::Cancelled)
+        .await
+        .unwrap();
+    let (one, two) = tokio::join!(
+        first.claim_activation(&local),
+        second.claim_activation(&remote)
+    );
+    let (claim, lease) = match (one, two) {
+        (
+            Ok(lease),
+            Err(
+                ActorDirectoryError::RootChildActivationBudget
+                | ActorDirectoryError::RootChildAdmissionLimit,
+            ),
+        ) => (&local, lease),
+        (
+            Err(
+                ActorDirectoryError::RootChildActivationBudget
+                | ActorDirectoryError::RootChildAdmissionLimit,
+            ),
+            Ok(lease),
+        ) => (&remote, lease),
+        other => panic!("only one new attempt fits: {other:?}"),
+    };
+    assert_eq!(first.claim_activation(claim).await.unwrap(), lease);
+    first.start_activation(&lease.fence(), now).await.unwrap();
+    let expired = lease.lease_expires_at;
+    let renewed = first
+        .renew_activation(&lease.fence(), expired, expired + Duration::seconds(90))
+        .await
+        .unwrap();
+    first
+        .finish_activation_observed(&renewed.fence(), expired, ActorActivationFinish::Succeeded)
+        .await
+        .unwrap();
+    assert_eq!(
+        second.claim_activation(&remote).await,
+        Err(ActorDirectoryError::RootChildActivationBudget)
+    );
+    drop((first, second));
+    let store = SessionStoreV2::new_with_root_child_budget(home.path().into(), budget).await?;
+    assert!(store.delete_session(&child.id).await?);
+    drop(store);
+    let store = SessionStoreV2::new_with_root_child_budget(home.path().into(), budget).await?;
+    let replacement = Session::new_child_of(&child.id, &parent, MODEL, "replacement");
+    store.save_session(&replacement).await?;
+    assert_eq!(
+        store
+            .claim_activation(&activation(&replacement, Utc::now(), false))
+            .await,
+        Err(ActorDirectoryError::RootChildActivationBudget)
+    );
+    let other = Session::new("other", MODEL);
+    let independent = Session::new_child_of("independent", &other, MODEL, "independent");
+    store.save_session(&other).await?;
+    store.save_session(&independent).await?;
+    store
+        .claim_activation(&activation(&independent, Utc::now(), false))
+        .await
+        .unwrap();
+    Ok(())
+}
+
+#[tokio::test]
+async fn cumulative_credit_alone_serializes_nested_competing_claims() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let budget = RootChildBudget {
+        max_activations: NonZeroU32::new(1),
+        ..Default::default()
+    };
+    let first = SessionStoreV2::new_with_root_child_budget(home.path().into(), budget).await?;
+    let second = SessionStoreV2::new_with_root_child_budget(home.path().into(), budget).await?;
+    let root = Session::new("tree", MODEL);
+    let parent = Session::new_child_of("parent", &root, MODEL, "parent");
+    let child = Session::new_child_of("child", &parent, MODEL, "child");
+    for row in [&root, &parent, &child] {
+        first.save_session(row).await?;
+    }
+    let now = Utc::now();
+    let local = activation(&parent, now, false);
+    let remote = activation(&child, now, true);
+    let (one, two) = tokio::join!(
+        first.claim_activation(&local),
+        second.claim_activation(&remote)
+    );
+    match (one, two) {
+        (Ok(_), Err(ActorDirectoryError::RootChildActivationBudget))
+        | (Err(ActorDirectoryError::RootChildActivationBudget), Ok(_)) => {}
+        other => panic!("one shared credit admits exactly one reservation: {other:?}"),
+    }
+    Ok(())
+}
