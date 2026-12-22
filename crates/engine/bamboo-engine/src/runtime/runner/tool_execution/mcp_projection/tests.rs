@@ -177,7 +177,7 @@ impl Fixture {
             ))
         };
         let tools = CompositeToolExecutor::new(Arc::new(NoBuiltins), secondary);
-        let schemas = tools.list_tools();
+        let schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
         // The dispatch context sees the full catalog, including deferred
         // schemas. Select the exact owner using the runner's admission gate.
         let catalog = schemas
@@ -762,7 +762,7 @@ async fn evidence_is_readable_through_normal_read_only_when_eligible() {
             continue;
         }
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
-        let schemas = reader.list_tools();
+        let schemas = std::sync::Arc::<[_]>::from(reader.list_tools());
         let ctx = ToolExecutionContext::for_dispatch(
             &fixture.session.id,
             &fixture.session.root_session_id,

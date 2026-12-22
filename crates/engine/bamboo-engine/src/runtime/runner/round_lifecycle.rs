@@ -615,11 +615,12 @@ pub(crate) async fn execute_llm_round(
     // Scope prepared image descriptions to this request. A configuration reused
     // across rounds must never serve a description produced for another request.
     config.vision_description_reuse.clear();
-    // The archive trigger still runs on active history. Only the ordinary
-    // StateFirst path has no evidence candidate or special wire to budget
-    // separately. Keep the final authority and provider checks in dispatch.
+    // Archive triggering still measures the entire active history. When no
+    // evidence selector needs a preview, fit the transformed text against the
+    // final provider envelope directly, including any refit after a rebase.
     let preparation = context_preparation::RoundPreparation::for_request(
-        config.context_management.strategy == ContextManagementStrategy::StateFirst
+        config.context_management.strategy.archives_exact_history()
+            && !context_preparation::selects_archived_evidence(config)
             && config.context_management.retrieval_window.fallback_strategy
                 == bamboo_config::ContextManagementFallbackStrategy::None
             && config.model_name.as_deref() == Some(model_name)

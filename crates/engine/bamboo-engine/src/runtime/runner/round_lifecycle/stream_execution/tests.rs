@@ -8866,20 +8866,24 @@ async fn dispatch_fit_measures_archive_and_outgoing_request_once_each() {
         }
     }
     let _env_lock = isolate_prompt_safe_env_cache().await;
-    // Only StateFirst can skip the evidence projection on a plain turn.
-    // Keep this independent of the configured default strategy.
     use bamboo_config::ContextManagementStrategy::{RetrievalWindow, StateFirst};
-    for (strategy, hint, expected) in [
-        (StateFirst, None, 2),
-        (StateFirst, Some("extra guidance"), 3),
-        (RetrievalWindow, None, 3),
-        (RetrievalWindow, Some("extra guidance"), 3),
+    for (strategy, adaptive, hint, expected) in [
+        (StateFirst, false, None, 2),
+        (StateFirst, true, None, 2),
+        (StateFirst, false, Some("extra guidance"), 3),
+        (RetrievalWindow, false, None, 2),
+        (RetrievalWindow, true, None, 3),
+        (RetrievalWindow, false, Some("extra guidance"), 3),
     ] {
         let id = "fit-at-dispatch";
         let mut session = Session::new(id, "test-model");
         session.add_message(Message::user("preserve the latest request"));
         let mut config = test_config("system");
         config.context_management.strategy = strategy;
+        config
+            .context_management
+            .retrieval_window
+            .adaptive_remaining_rounds = adaptive.then(|| std::num::NonZeroU16::new(2).unwrap());
         let probe = Arc::new(Probe(
             AtomicUsize::new(0),
             mock_llm(vec![LLMChunk::Token("ok".into()), LLMChunk::Done]),

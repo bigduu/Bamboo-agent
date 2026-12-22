@@ -1674,6 +1674,15 @@ async fn build_retrieval_window_accounting_frame(
     })
 }
 
+pub(super) fn selects_archived_evidence(config: &AgentLoopConfig) -> bool {
+    config.context_management.strategy == ContextManagementStrategy::RetrievalWindow
+        && config
+            .context_management
+            .retrieval_window
+            .adaptive_remaining_rounds
+            .is_some()
+}
+
 async fn archived_evidence_candidate(
     round: &RoundPreparation,
     session: &Session,
@@ -1683,11 +1692,7 @@ async fn archived_evidence_candidate(
     budget: &TokenBudget,
     counter: &dyn TokenCounter,
 ) -> Option<EvidenceCandidate> {
-    config
-        .context_management
-        .retrieval_window
-        .adaptive_remaining_rounds?;
-    if config.context_management.strategy == ContextManagementStrategy::StateFirst
+    if !selects_archived_evidence(config)
         || !projected.history_slice_callable
         || config.interrupted_resume_context
         || session

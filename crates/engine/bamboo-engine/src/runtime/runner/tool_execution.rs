@@ -16,8 +16,7 @@ use bamboo_agent_core::tools::{
 use bamboo_agent_core::{AgentError, AgentEvent, Role, Session};
 use bamboo_domain::future::boxed_for_debug;
 use bamboo_domain::{
-    AgentHookPoint, AgentRuntimeState, CapabilityLoadingMode, ClassifiedToolSchema,
-    EffectiveCallableSet,
+    AgentHookPoint, AgentRuntimeState, CapabilityLoadingMode, EffectiveCallableSet,
 };
 use bamboo_llm::LLMProvider;
 use bamboo_metrics::{MetricsCollector, RoundStatus as MetricsRoundStatus};
@@ -191,10 +190,11 @@ pub(crate) fn legacy_effective_callable_set(
 ) -> EffectiveCallableSet {
     let catalog = eligible_tool_schemas
         .iter()
-        .cloned()
-        .filter_map(ClassifiedToolSchema::new)
+        .filter_map(|schema| {
+            bamboo_domain::ClassifiedToolIdentity::from_schema_name(&schema.function.name)
+        })
         .collect::<Vec<_>>();
-    EffectiveCallableSet::from_catalog(
+    EffectiveCallableSet::from_identities(
         &catalog,
         CapabilityLoadingMode::LegacyFullCatalog,
         std::iter::empty::<&str>(),
@@ -245,7 +245,7 @@ async fn execute_and_apply_single_tool_call(
     effective_callable_set: &EffectiveCallableSet,
     // Pre-built per-round snapshot of the executor's full tool-schema list —
     // avoids re-cloning every schema on each tool call.
-    available_tool_schemas: &[ToolSchema],
+    available_tool_schemas: &Arc<[ToolSchema]>,
     runtime_state: &mut AgentRuntimeState,
     task_context: &mut Option<TaskLoopContext>,
     state: &mut RoundExecutionState,
@@ -710,7 +710,7 @@ async fn execute_checkpointed_tool_calls(
 /// A single-use snapshot for the first dispatch window. The executor catalog
 /// is metadata, distinct from the live, model-authorized subset. Never carry
 /// this snapshot through an intent write or into the next model response.
-pub(super) struct ToolBoundary(Vec<ToolSchema>);
+pub(super) struct ToolBoundary(Arc<[ToolSchema]>);
 
 impl ToolBoundary {
     pub(super) async fn before_dispatch(
@@ -736,7 +736,7 @@ impl ToolBoundary {
         let (authority, schemas) = tokio::join!(
             biased;
             Self::refresh(frame.config, session, runtime_state),
-            async { frame.tools.list_tools() },
+            async { frame.tools.list_tools().into() },
         );
         authority?;
         Ok(Self(schemas))
@@ -860,6 +860,21 @@ pub(super) async fn execute_admitted_tool_calls(
     }
 }
 
+// Resolve the same exact registration or legacy alias as dispatch. A text-only
+// batch has no dependency on the provider's vision capability service.
+async fn batch_vision_support(
+    calls: &[ToolCall],
+    version: Option<u32>,
+    callable: &EffectiveCallableSet,
+    llm: &dyn LLMProvider,
+    model: &str,
+) -> bool {
+    calls.iter().any(|call| {
+        per_call::resolve_callable_for_session(version, callable, &call.function.name).as_deref()
+            == Some("ViewImage")
+    }) && llm.supports_vision(model).await
+}
+
 async fn execute_round_tool_calls_inner(
     boundary: ToolBoundary,
     execution: RoundToolExecution<'_, '_>,
@@ -886,9 +901,16 @@ async fn execute_round_tool_calls_inner(
     let tools = frame.tools;
     let config = frame.config;
     let llm = frame.llm;
-    let vision_support = frame.vision_support;
+    let vision_support = batch_vision_support(
+        tool_calls,
+        session.session_version,
+        effective_callable_set,
+        llm.as_ref(),
+        frame.model_name,
+    )
+    .await;
 
-    let available_tool_schemas = boundary.0.as_slice();
+    let available_tool_schemas = &boundary.0;
 
     let mut state = RoundExecutionState {
         single_tool_call: tool_calls.len() == 1,
@@ -1318,7 +1340,7 @@ mod tests {
         session.add_message(Message::assistant("", Some(calls.to_vec())));
 
         let tools = builtin_tools();
-        let schemas = tools.list_tools();
+        let schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
         let callable = legacy_effective_callable_set(&schemas);
         let (event_tx, mut event_rx) = mpsc::channel(64);
         let llm: Arc<dyn LLMProvider> = Arc::new(BoundaryNoopProvider);
@@ -1327,7 +1349,7 @@ mod tests {
             ..Default::default()
         };
         let frame = crate::runtime::runner::round_frame::RoundFrame {
-            vision_support: true,
+            model_name: "test-model",
             session_id: &session_id,
             round_id: "read-history",
             turn: 0,
@@ -1442,7 +1464,7 @@ mod tests {
         let mut session = Session::new("shell-policy", "model");
         let executor = Arc::new(ShellPolicyExecutor::default());
         let tools: Arc<dyn ToolExecutor> = executor.clone();
-        let schemas = tools.list_tools();
+        let schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
         let callable = legacy_effective_callable_set(&schemas);
         let config = crate::runtime::config::AgentLoopConfig::default();
         let (event_tx, _event_rx) = mpsc::channel(256);
@@ -1812,6 +1834,40 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn vision_capability_is_queried_once_only_for_admitted_images() {
+        struct Probe(AtomicUsize);
+        #[async_trait::async_trait]
+        impl LLMProvider for Probe {
+            async fn chat_stream(
+                &self,
+                _: &[Message],
+                _: &[ToolSchema],
+                _: Option<u32>,
+                _: &str,
+            ) -> Result<LLMStream, LLMError> {
+                unreachable!()
+            }
+            async fn supports_vision(&self, model: &str) -> bool {
+                assert_eq!(model, "active");
+                self.0.fetch_add(1, Ordering::SeqCst);
+                true
+            }
+        }
+        let probe = Probe(AtomicUsize::new(0));
+        let all = legacy_effective_callable_set(&builtin_tools().list_tools());
+        let disabled = legacy_effective_callable_set(&[]);
+        let images = [tool_call("view_image"), tool_call("ViewImage")];
+        assert!(
+            !super::batch_vision_support(&[tool_call("Read")], None, &all, &probe, "active").await
+        );
+        assert!(!super::batch_vision_support(&images, None, &disabled, &probe, "active").await);
+        assert_eq!(probe.0.load(Ordering::SeqCst), 0);
+        assert!(super::batch_vision_support(&images, None, &all, &probe, "active").await);
+        assert_eq!(probe.0.load(Ordering::SeqCst), 1);
+        assert!(super::batch_vision_support(&images[..1], None, &all, &probe, "active").await);
+    }
+
     struct BoundaryNoopProvider;
 
     #[async_trait::async_trait]
@@ -1910,7 +1966,7 @@ mod tests {
         let llm: Arc<dyn LLMProvider> = Arc::new(BoundaryNoopProvider);
         let session_id = session.id.clone();
         let frame = crate::runtime::runner::round_frame::RoundFrame {
-            vision_support: true,
+            model_name: "test-model",
             session_id: &session_id,
             round_id: "permission-boundary-round",
             turn: 0,
@@ -2794,7 +2850,7 @@ mod tests {
                 &tools,
                 &config,
                 &callable,
-                &[],
+                &Arc::default(),
                 &mut runtime,
                 &mut None,
                 &mut state,
@@ -2843,7 +2899,7 @@ mod tests {
             permission_mode: Some(PermissionMode::Plan),
             ..Default::default()
         };
-        let available_tool_schemas = tools.list_tools();
+        let available_tool_schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
         let effective_callable_set = legacy_effective_callable_set(&available_tool_schemas);
 
         let mut state = RoundExecutionState::default();
@@ -2904,7 +2960,7 @@ mod tests {
             permission_mode: Some(PermissionMode::Plan),
             ..Default::default()
         };
-        let available_tool_schemas = tools.list_tools();
+        let available_tool_schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
         let effective_callable_set = legacy_effective_callable_set(&available_tool_schemas);
 
         let mut state = RoundExecutionState::default();
@@ -2967,7 +3023,7 @@ mod tests {
             permission_mode: Some(PermissionMode::Auto),
             ..Default::default()
         };
-        let available_tool_schemas = tools.list_tools();
+        let available_tool_schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
         let effective_callable_set = legacy_effective_callable_set(&available_tool_schemas);
         let mut state = RoundExecutionState::default();
         let mut runtime_state = AgentRuntimeState::new("auto-no-prompt");
@@ -3019,7 +3075,7 @@ mod tests {
         let mut session = Session::new("typed-no-legacy-pause", "test-model");
         let tools = builtin_tools();
         let config = crate::runtime::config::AgentLoopConfig::default();
-        let available_tool_schemas = tools.list_tools();
+        let available_tool_schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
         let effective_callable_set = legacy_effective_callable_set(&available_tool_schemas);
         let mut state = RoundExecutionState::default();
         let mut runtime_state = AgentRuntimeState::new("typed-no-legacy-pause");
@@ -3083,7 +3139,7 @@ mod tests {
             permission_mode: Some(PermissionMode::Plan),
             ..Default::default()
         };
-        let available_tool_schemas = tools.list_tools();
+        let available_tool_schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
         let effective_callable_set = legacy_effective_callable_set(&available_tool_schemas);
 
         let mut state = RoundExecutionState::default();
@@ -3134,7 +3190,7 @@ mod tests {
         let mut session = Session::new("test-session", "test-model");
         let tools = builtin_tools();
         let config = crate::runtime::config::AgentLoopConfig::default();
-        let available_tool_schemas = tools.list_tools();
+        let available_tool_schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
         let effective_callable_set = legacy_effective_callable_set(&available_tool_schemas);
 
         let mut state = RoundExecutionState::default();
@@ -3521,13 +3577,13 @@ mod tests {
         failed_arguments: std::collections::HashSet<String>,
     ) -> Vec<AgentEvent> {
         let tools: Arc<dyn ToolExecutor> = concrete;
-        let schemas = tools.list_tools();
+        let schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
         let callable = legacy_effective_callable_set(&schemas);
         let llm: Arc<dyn LLMProvider> = Arc::new(BoundaryNoopProvider);
         let (event_tx, mut event_rx) = mpsc::channel(128);
         let sid = session.id.clone();
         let frame = crate::runtime::runner::round_frame::RoundFrame {
-            vision_support: true,
+            model_name: "test-model",
             session_id: &sid,
             round_id: "cap-round",
             turn: 0,
@@ -3626,7 +3682,7 @@ mod tests {
         let (event_tx, mut event_rx) = mpsc::channel(64);
         let session_id = session.id.clone();
         let frame = crate::runtime::runner::round_frame::RoundFrame {
-            vision_support: true,
+            model_name: "test-model",
             session_id: &session_id,
             round_id: "standalone-spawn",
             turn: 0,
@@ -3716,7 +3772,7 @@ mod tests {
         let sid = session.id.clone();
         let executor = cap_executor(false, false);
         let tools: Arc<dyn ToolExecutor> = executor.clone();
-        let schemas = tools.list_tools();
+        let schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
         let callable = legacy_effective_callable_set(&schemas);
         let config = crate::runtime::config::AgentLoopConfig::default();
         let (event_tx, _event_rx) = mpsc::channel(128);

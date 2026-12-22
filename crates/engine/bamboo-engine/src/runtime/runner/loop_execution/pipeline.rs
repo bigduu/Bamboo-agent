@@ -102,12 +102,13 @@ pub(in crate::runtime::runner) fn effective_callable_set_for_round(
 ) -> EffectiveCallableSet {
     let catalog = tool_schemas
         .iter()
-        .cloned()
-        .filter_map(ClassifiedToolSchema::new)
+        .filter_map(|schema| {
+            bamboo_domain::ClassifiedToolIdentity::from_schema_name(&schema.function.name)
+        })
         .filter(|entry| session.allows_model_tool_execution(entry.execution_name()))
         .collect::<Vec<_>>();
     if capability_loading_mode == CapabilityLoadingMode::LegacyFullCatalog {
-        return EffectiveCallableSet::from_catalog(
+        return EffectiveCallableSet::from_identities(
             &catalog,
             capability_loading_mode,
             std::iter::empty::<&str>(),
@@ -151,7 +152,7 @@ pub(in crate::runtime::runner) fn effective_callable_set_for_round(
         loaded_names.extend(
             catalog
                 .iter()
-                .map(ClassifiedToolSchema::execution_name)
+                .map(bamboo_domain::ClassifiedToolIdentity::execution_name)
                 .filter(|name| fallback_tool_is_resident(session, name))
                 .map(str::to_owned),
         );
@@ -159,7 +160,7 @@ pub(in crate::runtime::runner) fn effective_callable_set_for_round(
     } else {
         capability_loading_mode
     };
-    EffectiveCallableSet::from_catalog(&catalog, mode, loaded_names.iter().map(String::as_str))
+    EffectiveCallableSet::from_identities(&catalog, mode, loaded_names.iter().map(String::as_str))
 }
 
 fn openai_client_tool_search_requests(
@@ -5551,7 +5552,7 @@ async fn run_pipeline_inner(
             }
 
             let frame = crate::runtime::runner::round_frame::RoundFrame {
-                vision_support: llm.supports_vision(&state.model_name).await,
+                model_name: &state.model_name,
                 session_id: &state.session_id,
                 round_id: &round_id,
                 turn: turn_counter as usize,
@@ -16422,7 +16423,7 @@ mod tests {
         let (event_tx, mut rx) = mpsc::channel(8);
         let llm: Arc<dyn LLMProvider> = Arc::new(StubProvider);
         let frame = RoundFrame {
-            vision_support: true,
+            model_name: "test-model",
             session_id: "tighten",
             round_id: "round",
             turn: 0,
@@ -16575,7 +16576,7 @@ mod tests {
             ..Default::default()
         };
         let frame = RoundFrame {
-            vision_support: true,
+            model_name: "test-model",
             session_id: "cancel-rejected",
             round_id: "round",
             turn: 0,
@@ -16655,7 +16656,7 @@ mod tests {
         let config = AgentLoopConfig::default();
         let mut session = Session::new("s-cancel", "model");
         let frame = RoundFrame {
-            vision_support: true,
+            model_name: "test-model",
             session_id: "s-cancel",
             round_id: "r1",
             turn: 0,
@@ -16758,7 +16759,7 @@ mod tests {
         let config = AgentLoopConfig::default();
         let mut session = Session::new("s-normal", "model");
         let frame = RoundFrame {
-            vision_support: true,
+            model_name: "test-model",
             session_id: "s-normal",
             round_id: "r1",
             turn: 0,
@@ -16969,7 +16970,7 @@ mod tests {
         session.add_message(Message::user("keep going"));
 
         let frame = RoundFrame {
-            vision_support: true,
+            model_name: "test-model",
             session_id: "s-compress-fail",
             round_id: "r1",
             turn: 0,

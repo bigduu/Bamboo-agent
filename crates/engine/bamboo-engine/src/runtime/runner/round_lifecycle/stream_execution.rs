@@ -213,9 +213,22 @@ fn usage_error(id: uuid::Uuid, error: std::io::Error) -> AgentError {
 
 async fn append_usage_log(
     persistence: &dyn RuntimeSessionPersistence,
-    session_id: &str,
-    line: String,
+    record: crate::token_usage_log::TokenUsageRecord,
+    model_call: Option<bamboo_domain::ModelCallUsage>,
+    frame: Option<Arc<bamboo_domain::prompt_frame::PromptFrame>>,
 ) {
+    let session_id = &record.session_id;
+    let line = match record.to_json_line_with_model_call(model_call.as_ref(), frame.as_deref()) {
+        Ok(line) => line,
+        Err(error) => {
+            tracing::warn!(
+                "[{}] Failed to serialize token-usage record: {}",
+                session_id,
+                error
+            );
+            return;
+        }
+    };
     if let Err(error) = persistence
         .append_token_usage_record(session_id, &line)
         .await
@@ -3779,8 +3792,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
 
     // The optional analytics log shares the same turn-owned writer.
     if let Some(persistence) = config.persistence.as_ref() {
-        let line = if crate::token_usage_log::COLLECTION_ENABLED {
-            let record = crate::token_usage_log::TokenUsageRecord::new(
+        // Capture values at completion, serialize only on the log writer. Native
+        // observations can now start their receipt and admission before JSON work.
+        let record = journal_enabled.then(|| {
+            crate::token_usage_log::TokenUsageRecord::new(
                 chrono::Utc::now().to_rfc3339(),
                 session_id,
                 model,
@@ -3794,28 +3809,17 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 stream_output.output_tokens,
                 stream_output.thinking_tokens,
                 context_management_telemetry(session, config),
-            );
-            record
-                .to_json_line_with_model_call(model_call.as_ref(), frame_snapshot.as_deref())
-                .map_err(|error| {
-                    tracing::warn!(
-                        "[{}] Failed to serialize token-usage record: {}",
-                        session_id,
-                        error
-                    )
-                })
-                .ok()
-        } else {
-            None
-        };
+            )
+        });
         if let Some((receipt, call)) = pending {
             let persistence = Arc::clone(persistence);
             let session_id = session_id.to_owned();
             let birth = usage_guard.session_birth;
-            let diagnostic = line.map(|line| {
+            let diagnostic = record.map(|record| {
                 let persistence = Arc::clone(&persistence);
-                let session_id = session_id.clone();
-                async move { append_usage_log(persistence.as_ref(), &session_id, line).await }
+                async move {
+                    append_usage_log(persistence.as_ref(), record, model_call, frame_snapshot).await
+                }
             });
             receipt.start(
                 async move {
@@ -3827,8 +3831,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 },
                 diagnostic,
             )?;
-        } else if let Some(line) = line {
-            append_usage_log(persistence.as_ref(), session_id, line).await;
+        } else if let Some(record) = record {
+            append_usage_log(persistence.as_ref(), record, model_call, frame_snapshot).await;
         }
     }
 
