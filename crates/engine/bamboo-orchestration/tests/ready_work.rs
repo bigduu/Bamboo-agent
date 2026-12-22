@@ -1365,12 +1365,34 @@ fn objective_controller_reconciles_exact_receipts_before_idle_and_after_restart(
     let command = service.prepare_command(&who, "initial", ops).unwrap();
     let receipt = service.execute(&who, &command).unwrap();
     let reply = serde_json::json!({"status":"committed","receipt":receipt}).to_string();
+    let mut semantic = caller.clone();
+    let resolved = serde_json::json!({"status":"resolved","resolution":{"groups":[
+        {"status":"needs_clarification","receipt":null},
+        {"status":"committed","receipt":receipt}
+    ]}});
+    enroll(&mut semantic, &resolved.to_string());
+    assert!(tracking(&semantic));
     enroll(&mut caller, &reply);
     assert!(tracking(&caller));
     let mut board = service.published().unwrap().1;
     let a = &receipt.ids["a"];
     let b = &receipt.ids["b"];
     board.tickets.get_mut(a).unwrap().state = WorkState::Blocked;
+    let mut saturated = caller.clone();
+    let Decision::Await(capacity) = reconcile(&mut saturated, &board, 0) else {
+        panic!("need a capacity wake")
+    };
+    assert!(capacity.conditions[0].target.contains(":slots-"));
+    assert!(matches!(
+        reconcile(&mut saturated, &board, 1),
+        Decision::Reconsider(_)
+    ));
+    let mut changed = board.clone();
+    changed.tickets.get_mut(b).unwrap().updated_seq += 1;
+    assert!(matches!(
+        reconcile(&mut caller.clone(), &changed, 1),
+        Decision::Stop
+    ));
     assert!(
         matches!(reconcile(&mut caller,&board,1),Decision::Reconsider(reason) if reason.contains(b) && !reason.contains(a))
     );

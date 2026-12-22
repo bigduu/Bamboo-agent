@@ -4,7 +4,7 @@ use bamboo_domain::{ConditionWait, Session, SessionCallerReference, SessionMessa
 use bamboo_tickets::{Command, Operation, Snapshot, WorkState};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 
 pub const JOURNAL: &str = "runtime.supervisor_objectives_v1";
 const LIMIT: usize = 8;
@@ -53,26 +53,32 @@ pub fn enroll(session: &mut Session, result: &str) {
     let Ok(value) = serde_json::from_str::<Value>(result) else {
         return;
     };
-    if !matches!(
-        value["status"].as_str(),
-        Some("committed" | "accepted_for_dispatch")
-    ) {
-        return;
-    }
-    let Some(id) = value["receipt"]["operation_id"]
-        .as_str()
-        .filter(|s| !s.is_empty() && s.len() <= 256)
-    else {
-        return;
+    let receipts: Vec<&Value> = match value["status"].as_str() {
+        Some("committed" | "accepted_for_dispatch") => vec![&value["receipt"]],
+        Some("resolved") => value["resolution"]["groups"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|group| group["status"] == "committed")
+            .map(|group| &group["receipt"])
+            .collect(),
+        _ => return,
     };
     let mut journal = load(session).unwrap_or_else(|| Journal {
         owner,
         ..Default::default()
     });
-    if journal.operations.iter().any(|op| op == id) || journal.operations.len() >= LIMIT {
-        return;
+    for receipt in receipts {
+        let Some(id) = receipt["operation_id"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+        else {
+            continue;
+        };
+        if !journal.operations.iter().any(|op| op == id) && journal.operations.len() < LIMIT {
+            journal.operations.push(id.into());
+        }
     }
-    journal.operations.push(id.into());
     session
         .metadata
         .insert(JOURNAL.into(), json!(journal).to_string());
@@ -85,13 +91,27 @@ pub enum Decision {
     Stop,
 }
 
-fn selected(board: &Snapshot, journal: &Journal) -> BTreeSet<String> {
-    let mut ids = BTreeSet::new();
+fn selected(board: &Snapshot, journal: &Journal) -> BTreeMap<String, Option<String>> {
+    let mut ids = BTreeMap::new();
     for op in &journal.operations {
         let Some(receipt) = board.receipts.get(op) else {
             continue;
         };
-        if receipt.principal != format!("supervisor:{}", board.binding.supervisor_session_id) {
+        let direct =
+            receipt.principal == format!("supervisor:{}", board.binding.supervisor_session_id);
+        if !direct
+            && !board.resolutions.values().any(|resolution| {
+                resolution
+                    .ingress
+                    .as_ref()
+                    .is_some_and(|input| receipt.principal == format!("user:{}", input.user_id))
+                    && resolution.groups.iter().any(|g| {
+                        g.status == bamboo_tickets::ResolutionStatus::Committed
+                            && g.operation_id == *op
+                            && g.receipt.as_ref() == Some(receipt)
+                    })
+            })
+        {
             continue;
         }
         let Ok(command) = serde_json::from_str::<Command>(&receipt.canonical_request) else {
@@ -104,11 +124,38 @@ fn selected(board: &Snapshot, journal: &Journal) -> BTreeSet<String> {
             continue;
         }
         for operation in command.operations {
-            if let Operation::Ready { work_id } | Operation::Start { work_id, .. } = operation {
-                let resolved = receipt.ids.get(&work_id).unwrap_or(&work_id);
-                if ids.len() < LIMIT {
-                    ids.insert(resolved.clone());
+            let (work_id, attempt) = match operation {
+                Operation::Ready { work_id } => (work_id, None),
+                Operation::Start {
+                    work_id, temp_id, ..
+                } => {
+                    let Some(id) = receipt.ids.get(&temp_id) else {
+                        continue;
+                    };
+                    (work_id, Some(id))
                 }
+                _ => continue,
+            };
+            let resolved = receipt.ids.get(&work_id).unwrap_or(&work_id);
+            let Some(work) = board.tickets.get(resolved) else {
+                continue;
+            };
+            if let Some(assignment_id) = attempt {
+                let Some(a) = board.assignments.get(assignment_id) else {
+                    continue;
+                };
+                if a.work_id != work.id
+                    || a.contract_revision != work.contract_revision
+                    || a.generation != work.generation
+                    || a.authority_epoch != board.authority_epoch
+                {
+                    continue;
+                }
+            } else if work.updated_seq != receipt.committed_seq {
+                continue;
+            }
+            if ids.len() < LIMIT || ids.contains_key(resolved) {
+                ids.insert(resolved.clone(), attempt.cloned());
             }
         }
     }
@@ -135,7 +182,7 @@ pub fn reconcile(session: &mut Session, board: &Snapshot, capacity: usize) -> De
     let mut ready = Vec::new();
     let mut reviews = Vec::new();
     let available = capacity.saturating_sub(board.occupied_dispatch_slots());
-    for id in selected(board, &journal) {
+    for (id, _attempt) in selected(board, &journal) {
         let Some(outcome) = board.outcome(&id) else {
             continue;
         };
@@ -159,7 +206,10 @@ pub fn reconcile(session: &mut Session, board: &Snapshot, capacity: usize) -> De
                     ready.push(id);
                     actions.push(condition);
                     continue;
-                } else {
+                } else if let Some(slot) =
+                    crate::ticket_progress::capacity_condition(&caller, board, work)
+                {
+                    checks.push(slot);
                     continue;
                 }
             }

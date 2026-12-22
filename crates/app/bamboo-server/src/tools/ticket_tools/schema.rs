@@ -140,14 +140,15 @@ pub fn parameters(name: &str) -> Value {
                     "operations",
                 ],
             );
+            result["properties"]["follow_progress"] = json!({"type":"boolean","description":"Set true on Ready or Start to continue toward an authorized end result and observe progress. Omit for dispatch-only, draft or no-wait requests."});
             if name == "work_update" {
                 result["properties"]["message_id"] =
                     json!({"type":"string","minLength":1,"maxLength":128});
                 result["properties"]["proposal"] = super::semantic_schema::proposal();
                 result["required"] = json!([]);
                 result["oneOf"] = json!([
-                    {"required":["message_id","proposal"],"maxProperties":2},
-                    {"required":["operation_id","expected_seq","expected_epoch","operations"],"maxProperties":4}
+                    {"required":["message_id","proposal"],"not":{"anyOf":[{"required":["operations"]},{"required":["operation_id"]},{"required":["expected_seq"]},{"required":["expected_epoch"]}]}},
+                    {"required":["operation_id","expected_seq","expected_epoch","operations"],"not":{"anyOf":[{"required":["message_id"]},{"required":["proposal"]}]}}
                 ]);
             }
             result

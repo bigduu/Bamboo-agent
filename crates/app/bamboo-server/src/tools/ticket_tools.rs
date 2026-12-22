@@ -177,6 +177,18 @@ impl TicketTool {
                 .await
             }
             "work_update" | "work_dispatch" => {
+                let mut args = args;
+                // Runtime-only observation preference, outside the canonical mutation.
+                if let Some(value) = args
+                    .as_object_mut()
+                    .and_then(|args| args.remove("follow_progress"))
+                {
+                    if !value.is_boolean() {
+                        return Err(Error::InvalidTransition(
+                            "follow_progress must be boolean".into(),
+                        ));
+                    }
+                }
                 if self.name == "work_update" && args.get("message_id").is_some() {
                     let request: SemanticMutation = decode(args)?;
                     return app
