@@ -207,22 +207,37 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(ProjectStore::open(dir.path()).unwrap());
         let project = store.create("Project", None).unwrap();
-        let sink = AccountEventSink::new(dir.path().join("events")).unwrap();
-        let _watcher =
-            ProjectResourceWatcher::start(store.clone(), sink, Duration::from_millis(30)).unwrap();
         let commands = store.paths().project_home(&project.id).join("commands");
         std::fs::create_dir_all(&commands).unwrap();
-        std::fs::write(commands.join("one.md"), "one").unwrap();
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        std::fs::write(commands.join("two.md"), "two").unwrap();
+        let sink = AccountEventSink::new(dir.path().join("events")).unwrap();
+        let mut updates = sink.subscribe();
+        let _watcher =
+            ProjectResourceWatcher::start(store.clone(), sink, Duration::from_millis(30)).unwrap();
 
-        for _ in 0..50 {
+        // The debounce starts on receipt. Wait for publication before writing
+        // again so a delayed watcher cannot coalesce both files into one batch.
+        for (step, name) in [(1, "one.md"), (2, "two.md")] {
+            // A direct create/write/close can span several OS notifications.
+            // Stage outside the watched tree and publish with one rename.
+            let staged = dir.path().join(name);
+            std::fs::write(&staged, name).unwrap();
+            std::fs::rename(staged, commands.join(name)).unwrap();
+            let update = tokio::time::timeout(Duration::from_secs(1), updates.recv())
+                .await
+                .unwrap_or_else(|_| panic!("no revision published for {name}"))
+                .expect("project update stream closed or lagged");
+            let AgentEvent::ProjectUpdated {
+                project_id,
+                revision,
+            } = &update.event
+            else {
+                panic!("expected a Project update for {name}");
+            };
+            assert_eq!(project_id, project.id.as_str());
+            assert_eq!(*revision, project.revision + step);
             let current = store.get(&project.id).unwrap();
-            if current.resource_revision >= project.resource_revision + 2 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert_eq!(current.revision, *revision);
+            assert_eq!(current.resource_revision, project.resource_revision + step);
         }
-        panic!("two external change batches should produce two revision bumps");
     }
 }
