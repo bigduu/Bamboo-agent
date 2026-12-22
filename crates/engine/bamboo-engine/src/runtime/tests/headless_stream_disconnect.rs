@@ -426,7 +426,7 @@ async fn keepalive_only_chat_uses_one_reserved_send_without_replaying_the_turn()
 }
 
 #[tokio::test]
-async fn headless_contradicted_check_preserves_exact_streamed_and_stored_answer() {
+async fn headless_alternative_observation_preserves_exact_streamed_and_stored_answer() {
     use bamboo_agent_core::{workspace_state, Tool, ToolCtx};
     use bamboo_tools::tools::{exec_command::OutputRecovery, ExecCommandTool};
     use serde_json::json;
@@ -446,28 +446,24 @@ async fn headless_contradicted_check_preserves_exact_streamed_and_stored_answer(
     let vault = tempfile::tempdir().unwrap();
     let root = workspace.path().canonicalize().unwrap();
     workspace_state::publish_resolved_workspace(&session.id, root.clone());
-    let controls = json!({
-        "target":root.join("export.txt"),"plan":"line_lookup",
-        "cases":[{"input":"0","expected":"title"}]
-    });
-    let request = format!("BAMBOO_CHECKS {controls}");
-    session.add_message(Message::user(&request));
+    std::fs::write(root.join("source.txt"), "partial").unwrap();
+    session.add_message(Message::user("Check whether the source is complete."));
     storage.save_session(&session).await.unwrap();
     let scope = Arc::new(ExecCommandScope::headless(&session.id));
     scope.enable_output_recovery(
-        OutputRecovery::begin_for_request(
+        OutputRecovery::begin(
             &vault.path().canonicalize().unwrap(),
             std::slice::from_ref(&root),
             &[],
             None,
             &session.id,
-            &request,
         )
         .unwrap(),
     );
     let mut ctx = ToolCtx::none("capture");
     ctx.session_id = Some(Arc::from(session.id.as_str()));
-    let command = json!({"cmd":"printf partial > export.txt", "workdir":root});
+    let command = json!({"cmd":"cat source.txt", "workdir":root,
+        "assumption":{"expected":"complete","alternative":"partial"}});
     scope
         .scope(ExecCommandTool::new().invoke(command, ctx))
         .await
@@ -482,10 +478,7 @@ async fn headless_contradicted_check_preserves_exact_streamed_and_stored_answer(
     .unwrap();
     assert_eq!(generation_requests(&server).await.len(), 1);
     let saved = storage.load_session(&session.id).await.unwrap().unwrap();
-    assert_eq!(
-        scope.verification_summary()["delivery"]["user"],
-        "contradicted"
-    );
+    assert_eq!(scope.assumption_summary()["alternative"], 1);
     let answer = saved.messages.last().unwrap();
     assert_eq!(answer.content, ANSWER);
     let mut streamed = String::new();

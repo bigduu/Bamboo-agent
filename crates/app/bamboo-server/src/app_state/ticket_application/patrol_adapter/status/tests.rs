@@ -27,7 +27,7 @@ fn stored() -> StoredCheckpoint {
             incident: Some(Incident {
                 id: id.clone(),
                 reason: Reason::EvidenceUnknown,
-                opened_at_ms: 100,
+                opened_at_ms: 98,
                 opened_cursor: 4,
                 source_revision: 4,
                 attempts: 1,
@@ -55,6 +55,76 @@ fn stored() -> StoredCheckpoint {
             }),
         },
     }
+}
+
+#[test]
+fn saved_decision_keeps_the_original_observation_boundaries_after_later_checks() {
+    use bamboo_orchestration::patrol::SupervisorReason;
+
+    for (facts, state) in [(8, "available"), (9, "stale")] {
+        let mut sample = stored();
+        let cp = &mut sample.checkpoint;
+        cp.last_check_ms = 150;
+        cp.cursor = 12;
+        cp.source_revision = 8;
+        let incident = cp.incident.as_mut().unwrap();
+        incident.opened_at_ms = 60;
+        incident.opened_cursor = 2;
+        incident.source_revision = 1;
+        incident.phase = Phase::Resolved {
+            at_ms: 110,
+            cursor: 6,
+        };
+        let diagnostic = incident.last_diagnosis.as_mut().unwrap();
+        diagnostic.diagnosis.advice = Advice::Escalate(SupervisorReason::Replan);
+        diagnostic.diagnosis.uncertain = false;
+        let (actual, value) = summary(sample, 12, facts).unwrap();
+        assert_eq!(actual, state);
+        let saved = &value["incident"];
+        assert_eq!(
+            saved["opened"],
+            json!({"at_ms":60,"cursor":2,"source_revision":1})
+        );
+        assert_eq!(saved["last_diagnosis_at_ms"], 99);
+        assert_eq!(
+            saved["last_diagnosis"],
+            json!({
+                "source_revision":4,"through_cursor":4,
+                "advice":{"escalate":"replan"},"uncertain":false
+            })
+        );
+        assert_eq!(saved["resolution"], json!({"at_ms":110,"cursor":6}));
+        assert!(!value.to_string().contains("PRIVATE_"));
+    }
+}
+
+#[test]
+fn queued_escalation_retains_uncertainty_without_claiming_resolution() {
+    use bamboo_orchestration::patrol::{Escalation, SupervisorReason};
+
+    let mut sample = stored();
+    let incident = sample.checkpoint.incident.as_mut().unwrap();
+    incident.escalation = Some(Escalation {
+        operation: OperationId {
+            incident: incident.id.clone(),
+            kind: OperationKind::Escalation,
+        },
+        reason: SupervisorReason::Uncertain,
+        source_revision: 4,
+        cursor: 4,
+        deliveries: 1,
+        queued: true,
+        next_delivery_ms: 170,
+    });
+    let (_, value) = summary(sample, 4, 4).unwrap();
+    let saved = &value["incident"];
+    assert_eq!(saved["opened"]["at_ms"], 98);
+    assert_eq!(saved["last_diagnosis_at_ms"], 99);
+    assert_eq!(saved["last_diagnosis"]["advice"], "observe");
+    assert_eq!(saved["last_diagnosis"]["uncertain"], true);
+    assert_eq!(saved["escalation"]["queued"], true);
+    assert!(saved.get("resolution").is_none());
+    assert!(!value.to_string().contains("PRIVATE_"));
 }
 
 #[test]
@@ -126,8 +196,7 @@ fn saved_summary_uses_execution_facts_and_never_serializes_diagnosis_bodies() {
     );
 }
 
-#[test]
-fn diagnosing_phase_is_a_label_without_request_or_reservation_serialization() {
+fn diagnosing() -> StoredCheckpoint {
     use bamboo_orchestration::patrol::{DiagnosticInput, DiagnosticRequest, Model, Reservation};
     let mut stored = stored();
     let incident = stored.checkpoint.incident.as_mut().unwrap();
@@ -167,9 +236,66 @@ fn diagnosing_phase_is_a_label_without_request_or_reservation_serialization() {
         request: Box::new(request),
         reservation,
     };
-    let (_, value) = summary(stored, 4, 4).unwrap();
+    stored
+}
+
+#[test]
+fn diagnosing_phase_is_a_label_without_request_or_reservation_serialization() {
+    let (_, value) = summary(diagnosing(), 4, 4).unwrap();
+    assert_eq!(value["incident"]["pending_diagnostic_usage"], "diagnosing");
     assert_eq!(value["incident"]["phase"], "diagnosing");
     assert!(value["incident"].get("cooldown_until_ms").is_none());
     assert_eq!(value["incident"]["accounting_pending"], true);
     assert!(!value.to_string().contains("PRIVATE_"));
+}
+
+#[test]
+fn saved_incident_distinguishes_pending_diagnostic_usage_until_cleared() {
+    use bamboo_orchestration::patrol::Usage;
+
+    let (_, baseline) = summary(stored(), 4, 4).unwrap();
+    assert!(baseline["incident"]
+        .get("pending_diagnostic_usage")
+        .is_none());
+    let mut pending = baseline["incident"].clone();
+    pending["accounting_pending"] = json!(true);
+    for (usage, expected) in [
+        (None, "unknown"),
+        (Some(Usage::Unknown), "unknown"),
+        (Some(Usage::AwaitingProvider), "awaiting_provider"),
+        (
+            Some(Usage::Known {
+                input_tokens: 0,
+                output_tokens: 0,
+            }),
+            "known",
+        ),
+        (
+            Some(Usage::OverCap {
+                input_tokens: Some(11),
+                output_tokens: None,
+                total_tokens: None,
+            }),
+            "over_cap",
+        ),
+    ] {
+        let mut sample = diagnosing();
+        let incident = sample.checkpoint.incident.as_mut().unwrap();
+        incident.phase = Phase::Open;
+        incident.pending_settlement_usage = usage;
+        for (facts, state) in [(4, "available"), (5, "stale")] {
+            let (actual, mut value) = summary(sample.clone(), 5, facts).unwrap();
+            assert_eq!(actual, state);
+            let saved = value["incident"].as_object_mut().unwrap();
+            assert_eq!(
+                saved.remove("pending_diagnostic_usage"),
+                Some(json!(expected))
+            );
+            assert_eq!(value["incident"], pending);
+        }
+        let incident = sample.checkpoint.incident.as_mut().unwrap();
+        incident.pending_settlement = None;
+        incident.pending_settlement_usage = None;
+        assert_eq!(summary(sample, 4, 4).unwrap().1, baseline);
+    }
 }

@@ -11,6 +11,7 @@ use bamboo_agent_core::{AgentEvent, Session};
 use bamboo_domain::{AgentHookPoint, HookPayload, SessionStartSource};
 use bamboo_llm::LLMProvider;
 
+mod acceptance;
 mod delivery_reply;
 mod final_answer;
 mod gold;
@@ -20,7 +21,7 @@ mod session_model;
 mod startup;
 
 #[cfg(test)]
-mod headless_delivery_tests;
+mod acceptance_tests;
 
 #[cfg(test)]
 mod counted_tests;

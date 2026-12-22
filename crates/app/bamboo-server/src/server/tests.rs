@@ -1132,6 +1132,125 @@ async fn renewed_pem_pair_reloads_on_the_same_listener_and_failed_reloads_keep_i
 }
 
 #[actix_web::test]
+async fn password_cookie_transport_uses_native_tls_not_forwarded_scheme_labels() {
+    let fixture = tempfile::tempdir().unwrap();
+    let (cert_file, key_file) = gen_self_signed(fixture.path())
+        .unwrap()
+        .expect("openssl is required for the native transport reproduction");
+    let tls = build_rustls_config(&TlsConfig {
+        cert_file,
+        key_file,
+    })
+    .unwrap();
+    for native_tls in [false, true] {
+        let data = tempfile::tempdir().unwrap();
+        let state = web::Data::new(AppState::new(data.path().to_owned()).await.unwrap());
+        state.config.write().await.access_control = Some(bamboo_config::AccessControlConfig {
+            password_enabled: true,
+            password_hash: Some(
+                "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".into(),
+            ),
+            password_salt: Some("01010101010101010101010101010101".into()),
+            ..Default::default()
+        });
+        let app_state = state.clone();
+        let (listener, port) = test_listener();
+        let server = build_h1_server(
+            move || {
+                App::new()
+                    .app_data(app_state.clone())
+                    .configure(configure_routes)
+            },
+            vec![listener],
+            1,
+            native_tls.then(|| tls.clone()),
+        )
+        .unwrap();
+        let handle = server.handle();
+        let join = tokio::spawn(server);
+        let client = reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap();
+        let url = format!(
+            "{}://127.0.0.1:{port}/api/v1/bamboo/access/verify",
+            if native_tls { "https" } else { "http" }
+        );
+        for (header_name, header_value) in [
+            ("", ""),
+            ("forwarded", "proto=http"),
+            ("x-forwarded-proto", "http"),
+            ("forwarded", "proto=https"),
+            ("x-forwarded-proto", "https"),
+        ] {
+            let mut request = client
+                .post(&url)
+                .header("host", "localhost")
+                .json(&json!({"password":"secret"}));
+            if !header_name.is_empty() {
+                request = request.header(header_name, header_value);
+            }
+            let response = request.send().await.unwrap();
+            let status = response.status();
+            let cookie = cookie::Cookie::parse(
+                response
+                    .headers()
+                    .get("set-cookie")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            eprintln!("1800 native_tls={native_tls} header={header_name}:{header_value} status={status} secure={} http_only={:?} same_site={:?} max_age={:?}",
+                cookie.secure().unwrap_or(false), cookie.http_only(), cookie.same_site(), cookie.max_age());
+            assert_eq!(status, reqwest::StatusCode::OK);
+            assert_eq!(cookie.secure().unwrap_or(false), native_tls);
+            assert_eq!(cookie.http_only(), Some(true));
+            assert_eq!(cookie.same_site(), Some(cookie::SameSite::Lax));
+            assert_eq!(cookie.max_age(), Some(cookie::time::Duration::hours(12)));
+        }
+        // A non-local Host on plaintext is not desktop local bypass. This is
+        // an otherwise real request over the isolated loopback test listener.
+        if !native_tls {
+            let remote = client
+                .post(&url)
+                .header("host", "bamboo.example.com")
+                .header("x-forwarded-proto", "https")
+                .json(&json!({"password":"secret"}))
+                .send()
+                .await
+                .unwrap();
+            eprintln!("1800 native plaintext/non-local Host with spoofed https: status={} cookie_issued={}",
+                remote.status(), remote.headers().contains_key("set-cookie"));
+            assert_eq!(remote.status(), reqwest::StatusCode::FORBIDDEN);
+            assert!(!remote.headers().contains_key("set-cookie"));
+        } else {
+            let remote = client
+                .post(&url)
+                .header("host", "bamboo.example.com")
+                .header("forwarded", "proto=http")
+                .json(&json!({"password":"secret"}))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(remote.status(), reqwest::StatusCode::OK);
+            let cookie = cookie::Cookie::parse(
+                remote
+                    .headers()
+                    .get("set-cookie")
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(cookie.secure(), Some(true));
+        }
+        stop_server(handle, join).await;
+        state.shutdown().await;
+    }
+}
+
+#[actix_web::test]
 async fn rustls_server_is_http11_secure_wss_and_never_negotiates_h2() {
     async fn transport(req: HttpRequest) -> HttpResponse {
         HttpResponse::Ok().json(json!({

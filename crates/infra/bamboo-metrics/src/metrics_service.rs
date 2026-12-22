@@ -17,6 +17,38 @@ pub struct MetricsService {
     collector: MetricsCollector,
 }
 
+/// Startup only needs the IDs of sessions waiting for a response. Consume
+/// each snapshot before the caller loads the next transcript.
+#[derive(Default)]
+pub struct StartupSessions {
+    awaiting_response: Vec<String>,
+}
+
+impl StartupSessions {
+    pub fn observe(&mut self, session: Session) {
+        if session.has_pending_question()
+            || session.agent_runtime_state.as_ref().is_some_and(|state| {
+                matches!(state.status, bamboo_domain::AgentStatusState::Suspended)
+            })
+        {
+            self.awaiting_response.push(session.id);
+        }
+    }
+
+    /// Publish once, after a successful scan. The collector also initializes
+    /// storage and schedules retention, so use its FIFO and await the receipt.
+    pub async fn reconcile(
+        self,
+        service: &MetricsService,
+        active_session_ids: &[String],
+    ) -> Result<(), MetricsError> {
+        service
+            .collector
+            .reconcile_startup(active_session_ids, self.awaiting_response)
+            .await
+    }
+}
+
 impl MetricsService {
     pub async fn new(db_path: impl AsRef<Path>) -> Result<Self, MetricsError> {
         let storage = Arc::new(SqliteMetricsStorage::new(db_path));
@@ -33,23 +65,11 @@ impl MetricsService {
         sessions: impl IntoIterator<Item = Session>,
         active_session_ids: &[String],
     ) -> Result<(), MetricsError> {
-        let awaiting_response_session_ids = sessions
-            .into_iter()
-            .filter(|session| {
-                session.has_pending_question()
-                    || session.agent_runtime_state.as_ref().is_some_and(|state| {
-                        matches!(state.status, bamboo_domain::AgentStatusState::Suspended)
-                    })
-            })
-            .map(|session| session.id)
-            .collect::<Vec<_>>();
-
-        // The collector also initializes storage and immediately schedules
-        // retention. Reconciliation must share that FIFO and await its result,
-        // rather than opening a competing startup connection to the same DB.
-        self.collector
-            .reconcile_startup(active_session_ids, &awaiting_response_session_ids)
-            .await
+        let mut startup = StartupSessions::default();
+        for session in sessions {
+            startup.observe(session);
+        }
+        startup.reconcile(self, active_session_ids).await
     }
 
     pub fn collector(&self) -> MetricsCollector {
@@ -209,6 +229,22 @@ mod tests {
 
     use super::*;
     use crate::{ForwardStatus, RoundStatus, SessionStatus, TokenUsage};
+
+    #[test]
+    fn startup_scan_keeps_only_pending_and_suspended_ids() {
+        let mut startup = StartupSessions::default();
+        startup.observe(Session::new("idle", ""));
+        let mut question = Session::new("question", "");
+        question.set_pending_question("id".into(), "ask".into(), "?".into(), vec![], true);
+        startup.observe(question);
+        let mut paused = Session::new("paused", "");
+        paused.agent_runtime_state = Some(bamboo_domain::AgentRuntimeState {
+            status: bamboo_domain::AgentStatusState::Suspended,
+            ..Default::default()
+        });
+        startup.observe(paused);
+        assert_eq!(startup.awaiting_response, ["question", "paused"]);
+    }
 
     async fn wait_for_storage_release(storage: &std::sync::Weak<SqliteMetricsStorage>) {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {

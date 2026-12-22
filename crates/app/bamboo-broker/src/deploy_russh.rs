@@ -640,17 +640,18 @@ async fn sftp_write_bytes(
 }
 
 /// Parse an inline OpenSSH private key, decrypting with the passphrase if needed.
+///
+/// russh 0.66 removed `PrivateKey::decrypt`; `russh::keys::decode_secret_key`
+/// now owns the "encrypted key without a password" refusal, so pass the
+/// password straight through and report that case explicitly.
 fn parse_private_key(pem: &str, passphrase: Option<&str>) -> BrokerResult<PrivateKey> {
-    let key = PrivateKey::from_openssh(pem)
-        .map_err(|e| transport(format!("invalid private key: {e}")))?;
-    if key.is_encrypted() {
-        let pass = passphrase
-            .ok_or_else(|| transport("private key is encrypted but no passphrase was provided"))?;
-        key.decrypt(pass)
-            .map_err(|e| transport(format!("private key decrypt failed: {e}")))
-    } else {
-        Ok(key)
-    }
+    russh::keys::decode_secret_key(pem, passphrase).map_err(|e| {
+        if matches!(e, russh::keys::Error::KeyIsEncrypted) {
+            transport("private key is encrypted but no passphrase was provided")
+        } else {
+            transport(format!("invalid or undecryptable private key: {e}"))
+        }
+    })
 }
 
 /// SFTP-upload the binary if the remote copy is absent or differs (hash-skip),
