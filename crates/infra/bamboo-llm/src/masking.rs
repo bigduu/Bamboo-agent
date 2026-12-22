@@ -203,7 +203,7 @@ impl Context {
                 "cache_control",
             )
             | (Root, "prompt_cache_options")
-            | (ResponsePart, "prompt_cache_breakpoint") => CacheControl,
+            | (ResponsePart | ToolResult, "prompt_cache_breakpoint") => CacheControl,
             (CacheControl, "ttl" | "mode") if value.is_string() => Opaque,
             (ContentBlock | ToolResult, "image_url") if value.is_object() => ImageReference,
             (ImageReference | ResponsePart | ToolResult, "detail") if value.is_string() => Opaque,
