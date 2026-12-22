@@ -230,27 +230,45 @@ struct ChildAdmission {
 
 struct RootChildAdmissions {
     limit: usize,
+    wait: Option<Duration>,
     gates: Mutex<HashMap<String, Weak<Semaphore>>>,
 }
 
 impl RootChildAdmissions {
-    fn try_acquire(
-        &self,
-        root_session_id: &str,
-    ) -> Result<OwnedSemaphorePermit, ChildPreparationError> {
+    fn gate(&self, root_session_id: &str) -> Arc<Semaphore> {
         let mut gates = lock(&self.gates);
         // A permit keeps its gate alive. Discard idle Root identities on reuse.
         gates.retain(|_, gate| gate.strong_count() > 0);
-        let gate = match gates.get(root_session_id).and_then(Weak::upgrade) {
+        match gates.get(root_session_id).and_then(Weak::upgrade) {
             Some(gate) => gate,
             None => {
                 let gate = Arc::new(Semaphore::new(self.limit));
                 gates.insert(root_session_id.to_owned(), Arc::downgrade(&gate));
                 gate
             }
+        }
+    }
+
+    async fn acquire(
+        &self,
+        root_session_id: &str,
+        cancel: &CancellationToken,
+    ) -> Result<OwnedSemaphorePermit, ChildPreparationError> {
+        let gate = self.gate(root_session_id);
+        // A parent can hold the last permit while it delegates. Never park a
+        // launch indefinitely. Tokio orders pending acquisitions FIFO.
+        let Some(wait) = self.wait else {
+            return gate
+                .try_acquire_owned()
+                .map_err(|_| ChildPreparationError::RootAdmissionLimit);
         };
-        gate.try_acquire_owned()
-            .map_err(|_| ChildPreparationError::RootAdmissionLimit)
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(ChildPreparationError::RootWaitCancelled),
+            result = tokio::time::timeout(wait, gate.acquire_owned()) => {
+                result.ok().and_then(Result::ok).ok_or(ChildPreparationError::RootAdmissionLimit)
+            }
+        }
     }
 }
 
@@ -494,6 +512,11 @@ impl LocalTaskChildRunner {
             root_admissions: config.subagents().max_admitted_per_root.map(|limit| {
                 RootChildAdmissions {
                     limit: (limit.get() as usize).min(Semaphore::MAX_PERMITS),
+                    wait: config
+                        .subagents()
+                        .root_admission_wait_ms
+                        // Stay below the Host's delayed-start notification.
+                        .map(|ms| Duration::from_millis(u64::from(ms.get()).min(30_000))),
                     gates: Mutex::new(HashMap::new()),
                 }
             }),
@@ -853,6 +876,12 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         if self.closed.load(Ordering::Acquire) {
             return Err("local task backend is shutting down".into());
         }
+        // Do not hold a Host slot while queued for a Root. The durable
+        // lineage and Actor budget are still checked after both permits.
+        let root_admission = match &self.root_admissions {
+            Some(gates) => Some(gates.acquire(&session.root_session_id, &cancel).await?),
+            None => None,
+        };
         // Keep scheduler backpressure: an accepted setup waits for bounded
         // capacity instead of detaching an unbounded pending coordinator.
         let host_admission = tokio::select! {
@@ -900,11 +929,6 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         {
             return Err("previous local task has no confirmed stop; recovery is blocked".into());
         }
-        let root_admission = self
-            .root_admissions
-            .as_ref()
-            .map(|admissions| admissions.try_acquire(&durable.root_session_id))
-            .transpose()?;
         let admission = ChildAdmission {
             _root: root_admission,
             _host: host_admission,
@@ -944,6 +968,9 @@ impl ExternalChildRunner for LocalTaskChildRunner {
             .map_err(|error| match error {
                 ActorDirectoryError::RootChildAdmissionLimit => {
                     ChildPreparationError::RootAdmissionLimit
+                }
+                ActorDirectoryError::RootChildActivationBudget => {
+                    ChildPreparationError::RootActivationBudget
                 }
                 other => other.to_string().into(),
             })?;

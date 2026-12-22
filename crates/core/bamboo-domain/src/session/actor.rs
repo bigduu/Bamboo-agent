@@ -506,6 +506,8 @@ pub enum ActorDirectoryError {
     Busy,
     #[error("root child admission limit reached")]
     RootChildAdmissionLimit,
+    #[error("root cumulative child activation budget exhausted")]
+    RootChildActivationBudget,
     #[error("actor activation fence is stale or expired")]
     StaleFence,
     #[error("actor lifecycle transition is invalid")]

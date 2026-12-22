@@ -220,6 +220,33 @@ async fn exercise_parent(queued_and_batched: bool) {
     assert!(armed.child_session_ids.contains(&three));
     wait_for_idle_child(&state, &one).await;
     wait_for_idle_child(&state, &two).await;
+    // An exact contribution outranks work on a prerequisite, unless the
+    // author has a queued assignment. A claim alone carries no weight.
+    use bamboo_storage::v2::team_board::{Action, Kind};
+    let (direct, prior) = if queued_and_batched {
+        (&two, &one)
+    } else {
+        (&one, &two)
+    };
+    for (id, key, kind) in [
+        (prior, "apply/claim", Kind::Claim),
+        (prior, "one", Kind::Contract),
+        (direct, "apply/tests", Kind::Evidence),
+    ] {
+        let child = state.storage.load_session(id).await.unwrap().unwrap();
+        state
+            .session_store
+            .team_board(
+                &(&child).into(),
+                Action::Post {
+                    key: key.into(),
+                    kind,
+                    text: "private-team-text".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
     if queued_and_batched {
         // Stage an assignment without activating it. The previous run still
         // says completed, but its Child is already spoken for.
@@ -245,6 +272,9 @@ async fn exercise_parent(queued_and_batched: bool) {
     assert_eq!(work["ready_task_ids"], json!(["apply"]));
     assert_eq!(work["blocked_task_ids"], json!(["combine"]));
     assert_eq!(work["assignments"][0]["task_id"], "apply");
+    assert_eq!(work["assignments"][0]["target"], one, "{work}");
+    assert_eq!(work["reusable_targets"][0], one, "{work}");
+    assert!(!work.to_string().contains("private-team-text"));
     assert!(work["reusable_targets"]
         .as_array()
         .unwrap()
@@ -266,6 +296,15 @@ async fn exercise_parent(queued_and_batched: bool) {
     assert_eq!(matches.len(), 2);
     let selected = matches.iter().find(|row| row["target"] == one).unwrap();
     assert_eq!(selected["match"]["route"], "continue_assignment");
+    assert_eq!(
+        selected["match"]["contribution"],
+        if queued_and_batched {
+            "dependency"
+        } else {
+            "task"
+        },
+        "{work}"
+    );
     let target = targets.iter().find(|id| *id == &one).unwrap();
     let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
     assert_eq!(

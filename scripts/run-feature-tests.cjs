@@ -618,7 +618,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4655 runs in default Ticket service_contract and accept_stop_guard. Publication test-utils cases are unchanged.
 // #4657 shares workspace overlap checks with default ready_work and native_work_acceptance. No additive feature change.
 // #4660 reuses the Ticket service dependency fence. Default patrol_restart covers verification. The test-utils gates are unchanged.
-const FEATURE_SOURCE_SHA256 = "9e4deb409100f0a6ff6ad63d6d83ec12cea585d6cb8c756b273f75c9ae5b4161";
+// #4649 adds Root admission cases under the default Config, Storage and Engine
+// owners. Existing feature gates and additive case ownership remain unchanged.
+const FEATURE_SOURCE_SHA256 = "0dede4cf3dfc87afe0099c40a83d200b9cee01b608365d669310ba5554e4a50e";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
