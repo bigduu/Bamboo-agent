@@ -7,7 +7,7 @@ use bamboo_agent_core::tools::{
 };
 use bamboo_domain::{AgentHookPoint, Session, SessionCallerReference};
 use bamboo_tools::tools::read::PreparedRead;
-use futures::{future::BoxFuture, stream::FuturesUnordered, StreamExt};
+use futures::{future::BoxFuture, stream::FuturesUnordered, FutureExt, StreamExt};
 use std::sync::Arc;
 
 // Bound discarded work as well as retained file data (four 256 KiB inputs).
@@ -106,6 +106,9 @@ impl<'a> StreamReads<'a> {
         if parts.len() > cap || parts.iter().any(|p| p.name != "Read") {
             return;
         }
+        // One offer is a single observation. Siblings share only this read,
+        // never executor permits, another frame or formal tool admission.
+        let mut permission = None;
         for (i, part) in parts.iter().enumerate() {
             if self.offered[i] || part.index.is_some_and(|n| n as usize != i) {
                 continue;
@@ -122,33 +125,14 @@ impl<'a> StreamReads<'a> {
             }
             let caller = self.caller.clone();
             let workspace = self.workspace.clone();
-            let config = self.config;
+            let permission = permission
+                .get_or_insert_with(|| {
+                    Self::permission(self.config, caller.clone(), workspace.clone()).shared()
+                })
+                .clone();
             let tools = self.tools;
             self.pending.push(Box::pin(async move {
-                let owner = config.persistence.as_ref()?.root_actor_writer()?;
-                let latest = config
-                    .storage
-                    .as_ref()?
-                    .load_tool_control_plane(&caller.session_id, Some(&owner))
-                    .await
-                    .ok()??;
-                if !caller.matches_session(&latest)
-                    || latest
-                        .workspace_path_meta()
-                        .or_else(|| latest.workspace.clone())
-                        .as_ref()
-                        != Some(&workspace)
-                    || latest.agent_runtime_state.is_none()
-                    || !latest.allows_model_tool_execution("Read")
-                    || !Observation::ordinary_read(config, &latest)
-                    || !Observation::private_access(config, &latest)
-                {
-                    return None;
-                }
-                let flags = ToolExecutionSessionFlags::from_session_and_configured_mode(
-                    &latest,
-                    config.permission_mode.unwrap_or_default(),
-                );
+                let flags = permission.await?;
                 let ctx = ToolExecutionContext {
                     session_id: Some(&caller.session_id),
                     root_session_id: Some(&caller.root_session_id),
@@ -167,6 +151,40 @@ impl<'a> StreamReads<'a> {
                 PreparedRead::prepare(caller, workspace, call, args).await
             }));
         }
+    }
+
+    async fn permission(
+        config: &AgentLoopConfig,
+        caller: SessionCallerReference,
+        workspace: String,
+    ) -> Option<ToolExecutionSessionFlags> {
+        let owner = config.persistence.as_ref()?.root_actor_writer()?;
+        let started = std::time::Instant::now();
+        let latest = config
+            .storage
+            .as_ref()?
+            .load_tool_control_plane(&caller.session_id, Some(&owner))
+            .await
+            .ok()??;
+        tracing::debug!(target: "bamboo.session_persistence", phase="private_read_authority",
+            elapsed_us=started.elapsed().as_micros() as u64, "Read candidate authority observed");
+        if !caller.matches_session(&latest)
+            || latest
+                .workspace_path_meta()
+                .or_else(|| latest.workspace.clone())
+                .as_ref()
+                != Some(&workspace)
+            || latest.agent_runtime_state.is_none()
+            || !latest.allows_model_tool_execution("Read")
+            || !Observation::ordinary_read(config, &latest)
+            || !Observation::private_access(config, &latest)
+        {
+            return None;
+        }
+        Some(ToolExecutionSessionFlags::from_session_and_configured_mode(
+            &latest,
+            config.permission_mode.unwrap_or_default(),
+        ))
     }
 
     pub(crate) async fn drive(&mut self) {

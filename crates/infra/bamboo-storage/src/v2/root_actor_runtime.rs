@@ -273,6 +273,34 @@ pub(super) struct RootActorWriteProof {
     cache: control_main::ProofCache,
 }
 
+pub(super) fn read_pair(
+    directory: &Path,
+    cache: &control_main::ProofCache,
+    view: control_main::ProofView,
+) -> io::Result<(Session, Session)> {
+    if !std::fs::symlink_metadata(directory)?.is_dir() {
+        return Err(conflict("expected regular Root directory"));
+    }
+    let side_path = directory.join(RUNTIME_SIDECAR_FILE);
+    if !std::fs::symlink_metadata(&side_path)?.is_file() {
+        return Err(conflict("expected regular Runtime"));
+    }
+    let side_bytes = std::fs::read(side_path)?;
+    let main = cache
+        .load(&directory.join("session.json"), view)
+        .map_err(conflict)?;
+    let mut side: Session = if joint_runtime::linked(&side_bytes) {
+        joint_runtime::project(&main, &side_bytes).map_err(conflict)?
+    } else {
+        actor_transcript::decode(&side_bytes).map_err(conflict)?
+    };
+    supervisor::validate_overlay(&main, Some(&side)).map_err(conflict)?;
+    if let Some(metadata) = session_metadata::read(directory).map_err(conflict)? {
+        metadata.apply(&mut side).map_err(conflict)?;
+    }
+    Ok((main, side))
+}
+
 impl RootActorWriteProof {
     pub(super) fn new(directory: PathBuf, owner: RootActorRuntimeWrite) -> Self {
         Self {
@@ -297,6 +325,7 @@ impl RootActorWriteProof {
             .map(RunningRoot::into_session)
     }
 
+    #[cfg(test)]
     pub(super) fn main_proof(&self) -> control_main::ProofCache {
         self.cache.clone()
     }
@@ -320,29 +349,19 @@ impl RootActorWriteProof {
             .map(RunningRoot::into_session)
     }
 
+    /// Use the writer's own directory for both identity and permission proofs.
+    pub(super) fn checkpoint_source(&self) -> io::Result<RunningRoot> {
+        let root = self.validate_main(control_main::ProofView::Snapshot)?;
+        SessionStoreV2::validate_running_root_authority(&self.directory, &root.main, &root.side)?;
+        Ok(root)
+    }
+
     pub(super) fn validate_main(&self, view: control_main::ProofView) -> io::Result<RunningRoot> {
         let id = &self.owner.fence.actor_id;
         let regular = |name: &str| {
             actor_transcript::regular_bytes(&self.directory.join(name)).map_err(conflict)
         };
-        let side_path = self.directory.join(RUNTIME_SIDECAR_FILE);
-        if !std::fs::symlink_metadata(&side_path)?.is_file() {
-            return Err(conflict("expected regular Runtime"));
-        }
-        let side_bytes = std::fs::read(side_path)?;
-        let mut main = self
-            .cache
-            .load(&self.directory.join("session.json"), view)
-            .map_err(conflict)?;
-        let mut side: Session = if joint_runtime::linked(&side_bytes) {
-            joint_runtime::project(&main, &side_bytes).map_err(conflict)?
-        } else {
-            actor_transcript::decode(&side_bytes).map_err(conflict)?
-        };
-        supervisor::validate_overlay(&main, Some(&side)).map_err(conflict)?;
-        if let Some(metadata) = session_metadata::read(&self.directory).map_err(conflict)? {
-            metadata.apply(&mut side).map_err(conflict)?;
-        }
+        let (mut main, mut side) = read_pair(&self.directory, &self.cache, view)?;
         main.check_conversation_generation(&side)
             .map_err(conflict)?;
         self.owner
@@ -1166,9 +1185,17 @@ impl SessionStoreV2 {
     ) -> io::Result<Arc<DefaultWriterGuards>> {
         let id = &owner.fence.actor_id;
         validate_session_id(id)?;
+        let start = Instant::now();
         let lifecycle = self.lock_default_writer_lifecycle().await?;
+        let task_start = Instant::now();
         let task = self.lock_runtime_task_sidecar_shared().await?;
+        let session_start = Instant::now();
         let session_write = self.acquire_session_write_lock(id, kind).await?;
+        tracing::debug!(target: "bamboo.session_persistence", phase="root_writer_admission",
+            lifecycle_us=task_start.duration_since(start).as_micros() as u64,
+            task_us=session_start.duration_since(task_start).as_micros() as u64,
+            session_us=session_start.elapsed().as_micros() as u64,
+            "Root writer guards acquired");
         let proof = self
             .root_executions
             .proof(self.sessions_dir.join(id), owner);

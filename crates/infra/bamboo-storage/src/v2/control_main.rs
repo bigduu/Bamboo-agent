@@ -380,6 +380,7 @@ impl ProofCache {
     /// Always materialize the whole transcript for reconciliation. Populate
     /// this writer's proof at the same time so a later unchanged fence only
     /// needs to compare the exact physical generation and stream prefixes.
+    #[cfg(test)]
     pub(super) fn snapshot(&self, path: &Path) -> io::Result<bamboo_domain::Session> {
         self.load(path, ProofView::Snapshot)
     }

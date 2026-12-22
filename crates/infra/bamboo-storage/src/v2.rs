@@ -9615,11 +9615,14 @@ impl SessionStoreV2 {
             ));
         }
 
-        self.check_root_birth_guards(session, guards, true).await?;
         let intended_rel = Self::default_writer_rel_path(session)?;
-        let (previous, pair) = match checkpoint {
-            Some(base) => (Some(base.effective), Some(base.pair)),
+        let (previous, checkpoint_main) = match checkpoint {
+            Some(base) => {
+                let (main, runtime) = base.into_parts();
+                (Some(runtime), Some(main))
+            }
             None => {
+                self.check_root_birth_guards(session, guards, true).await?;
                 let path = self
                     .abs_path_from_rel(&intended_rel)
                     .join(RUNTIME_SIDECAR_FILE);
@@ -9639,17 +9642,24 @@ impl SessionStoreV2 {
             );
         }
         let session = &normalized;
-        self.check_default_or_root_actor_context(
-            session,
-            &self.abs_path_from_rel(&intended_rel),
-            true,
-            guards,
-        )
-        .await?;
+        if checkpoint_main.is_none() {
+            self.check_default_or_root_actor_context(
+                session,
+                &self.abs_path_from_rel(&intended_rel),
+                true,
+                guards,
+            )
+            .await?;
+        }
         self.validate_authority_for_save(session).await?;
-        let validated_root = match pair {
-            Some(pair) => self.validate_root_checkpoint_context(session, pair).await?,
-            None => self.validate_root_context_for_full_save(session).await?,
+        let validated_root = if let Some(main) = checkpoint_main {
+            let current = previous_runtime.as_deref().ok_or_else(|| {
+                root_actor_runtime::conflict("checkpoint lost its canonical runtime")
+            })?;
+            Self::validate_root_checkpoint_context(session, current)?;
+            Some(main)
+        } else {
+            self.validate_root_context_for_full_save(session).await?
         };
         self.validate_child_project_for_write(session, true, None)
             .await?;

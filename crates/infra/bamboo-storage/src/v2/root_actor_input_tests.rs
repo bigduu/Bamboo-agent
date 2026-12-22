@@ -1915,6 +1915,57 @@ async fn empty_root_turn_checks_the_current_pair_and_never_consumes_input() -> i
 }
 
 #[tokio::test]
+async fn running_checkpoint_rechecks_owner_proof_and_revocation_before_publication(
+) -> io::Result<()> {
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let mut live = f.base.clone();
+    let mut run = bamboo_domain::AgentRuntimeState::new("run-a");
+    run.status = bamboo_domain::AgentStatusState::Running;
+    live.agent_runtime_state = Some(run);
+    live.add_message(Message::assistant("private until confirmed", None));
+    let main = f.directory().join("session.json");
+    let bytes = std::fs::read(&main)?;
+    let proof = f
+        .directory()
+        .join(root_context::ROOT_TOOL_AUTHORITY_PROOF_FILE);
+    let original = std::fs::read(&proof)?;
+    let mut stale = f.owner.clone();
+    stale.fence.lease_epoch += 1;
+    for case in 0..3 {
+        let owner = match case {
+            0 => &stale,
+            1 => {
+                std::fs::write(&proof, b"{}")?;
+                &f.owner
+            }
+            _ => {
+                std::fs::write(&proof, &original)?;
+                assert!(f.b.revoke_root_lifetime(ROOT).await?);
+                &f.owner
+            }
+        };
+        let mut candidate = live.clone();
+        assert!(
+            bamboo_domain::RootCheckpointWriter::checkpoint_running_root(
+                f.a.as_ref(),
+                owner,
+                &mut candidate,
+                f.publisher()
+            )
+            .await
+            .is_err()
+        );
+        assert_eq!(
+            serde_json::to_value(&candidate)?,
+            serde_json::to_value(&live)?
+        );
+        assert_eq!(std::fs::read(&main)?, bytes);
+        assert!(f.publications.lock().unwrap().is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn registered_root_shares_only_validated_main_during_one_activation() -> io::Result<()> {
     struct Heartbeat;
     #[async_trait::async_trait]

@@ -14254,6 +14254,7 @@ mod tests {
 
     #[derive(Default)]
     struct TestStorage {
+        loads: std::sync::atomic::AtomicUsize,
         sessions: RwLock<HashMap<String, Session>>,
     }
 
@@ -14268,6 +14269,8 @@ mod tests {
         }
 
         async fn load_session(&self, session_id: &str) -> std::io::Result<Option<Session>> {
+            self.loads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(self.sessions.read().await.get(session_id).cloned())
         }
 
@@ -16492,7 +16495,25 @@ mod tests {
         assert!(
             !bamboo_tools::tools::read_tracker::has_read(&session.id, path.to_str().unwrap()).await
         );
+        let loads = || storage.loads.load(std::sync::atomic::Ordering::Relaxed);
+        let before = loads();
+        let mut batch = StreamReads::new(&config, &session, &tools, &guard).unwrap();
+        let mut second = call.clone();
+        second.id = "second".into();
+        parts.update(second);
+        batch.offer(parts.parts());
+        batch.drive().await;
+        assert_eq!(batch.completed.len(), 2);
+        assert_eq!(loads(), before + 1);
+        // A later frame must see the revocation, even in the same stream.
         storage.save_session(&latest).await.unwrap();
+        let mut third = call.clone();
+        third.id = "third".into();
+        parts.update(third);
+        batch.offer(parts.parts());
+        batch.drive().await;
+        assert_eq!(loads(), before + 2);
+        assert_eq!(batch.completed.len(), 2);
         let mut tightened = StreamReads::new(&config, &session, &tools, &guard).unwrap();
         tightened.offer(parts.parts());
         tightened.drive().await;
