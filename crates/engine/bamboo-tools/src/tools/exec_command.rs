@@ -289,6 +289,7 @@ pub(crate) struct PolledShellState {
     // This observation does not publish a terminal capture result.
     process_exited: AtomicBool,
     background_monitor: AtomicBool,
+    review_requested: AtomicBool,
     #[cfg(test)]
     fail_cleanup_after_reap: AtomicBool,
     capture_stop: watch::Sender<bool>,
@@ -337,6 +338,7 @@ impl PolledShellState {
             terminal_delivery: OnceLock::new(),
             process_exited: AtomicBool::new(false),
             background_monitor: AtomicBool::new(false),
+            review_requested: AtomicBool::new(false),
             #[cfg(test)]
             fail_cleanup_after_reap: AtomicBool::new(false),
             capture_stop: watch::channel(false).0,
@@ -590,6 +592,7 @@ fn encoded_output_budget(max_output_tokens: Option<usize>) -> usize {
 /// not own the process or advance its output cursor. At most one live monitor
 /// can hold a command; dropping an unstarted or cancelled monitor releases it.
 pub struct BackgroundExecJob {
+    holds_monitor: bool,
     shell: Arc<bash_runtime::ShellSession>,
 }
 
@@ -781,6 +784,37 @@ pub async fn observe_background_exec(
 }
 
 impl BackgroundExecJob {
+    /// A bounded, non-consuming view for the monitor. Never use unread bytes
+    /// or the retained log as a cursor for progress checks.
+    pub async fn running_preview(&self) -> Option<BackgroundExecOutputPreview> {
+        let state = self.shell.polled.as_ref()?;
+        let output = state.output.lock().await;
+        (!state.process_exited()
+            && output.completion.is_none()
+            && !state.review_requested.load(Ordering::Acquire))
+        .then(|| output.background_preview())
+    }
+
+    /// Let the successor wait again before it starts. Keep observing terminal
+    /// completion if starting the successor fails, without releasing a newer
+    /// monitor's reservation on drop.
+    pub fn release_for_review(&mut self, observed_at: DateTime<Utc>) -> bool {
+        let state = self.shell.polled.as_ref().expect("validated exec capture");
+        let Ok(output) = state.output.try_lock() else {
+            return false;
+        };
+        if state.process_exited()
+            || output.completion.is_some()
+            || output.last_output_time != Some(observed_at)
+            || state.review_requested.swap(true, Ordering::AcqRel)
+        {
+            return false;
+        }
+        self.holds_monitor = false;
+        state.background_monitor.store(false, Ordering::Release);
+        true
+    }
+
     pub fn invocation(&self) -> Option<&BackgroundCommandInvocation> {
         self.shell.polled.as_ref()?.invocation.get()
     }
@@ -842,6 +876,9 @@ impl BackgroundExecJob {
 
 impl Drop for BackgroundExecJob {
     fn drop(&mut self) {
+        if !self.holds_monitor {
+            return;
+        }
         self.shell
             .polled
             .as_ref()
@@ -861,7 +898,10 @@ pub fn reserve_background_job(owner: &str, handle: &str) -> Option<BackgroundExe
         .background_monitor
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .ok()?;
-    Some(BackgroundExecJob { shell })
+    Some(BackgroundExecJob {
+        shell,
+        holds_monitor: true,
+    })
 }
 
 /// Reserve a same-run wait only after the model has received the quiet

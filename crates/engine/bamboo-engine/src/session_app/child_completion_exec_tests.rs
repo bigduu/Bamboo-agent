@@ -7,6 +7,138 @@ impl Drop for ExecReleaseGate {
 }
 
 #[tokio::test]
+async fn background_exec_live_diagnostics_resume_owned_root_once_and_leave_command_pullable() {
+    use bamboo_domain::ActorActivationFinish;
+    use bamboo_tools::tools::exec_command::reserve_background_job;
+
+    let (temp, store, inbox, coordinator, provider) = actor_exec_fixture().await;
+    let gate = temp.path().join("finish-poller");
+    let _release = ExecReleaseGate(gate.clone());
+    let id = "background-live-diagnostics";
+    let tools = bamboo_tools::BuiltinToolExecutor::new();
+    let mut ctx = bamboo_agent_core::ToolCtx::none("live-poller");
+    ctx.session_id = Some(Arc::from(id));
+    let command = format!(
+        "while [ ! -f '{}' ]; do echo '00:27:35 json.decoder.JSONDecodeError: untrusted-text'; sleep 0.15; done; exit 7",
+        gate.to_string_lossy().replace('\'', "'\\''")
+    );
+    let bamboo_agent_core::ToolOutcome::Completed(started) = tools
+        .registry()
+        .get("exec_command")
+        .unwrap()
+        .invoke(
+            serde_json::json!({"cmd": command, "yield_time_ms": 250}),
+            ctx.clone(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("ordinary exec");
+    };
+    let started: serde_json::Value = serde_json::from_str(&started.result).unwrap();
+    let handle = started["session_id"].as_str().unwrap();
+    let (mut session, runtime) = noticed_exec_wait(id, handle);
+    session.set_host_run_id(&runtime.run_id);
+    session.title_generated = true;
+    store.save_session(&session).await.unwrap();
+    let mut prior = coordinator
+        .agent
+        .persistence()
+        .bind_root_actor_execution(&session, &runtime.run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    prior
+        .directory
+        .finish_activation(
+            &prior.owner.fence,
+            Utc::now(),
+            ActorActivationFinish::Succeeded,
+        )
+        .await
+        .unwrap();
+    prior.disarm_abandonment();
+    let saved = store.load_session(id).await.unwrap().unwrap();
+    let owner = BackgroundExecWaitOwner::capture(&saved, handle).unwrap();
+    let mut job = reserve_background_job(id, handle).unwrap();
+    // An obsolete monitor cannot disturb the retained stream of a newer run.
+    let (obsolete, _) = saved_exec_wait(id, handle);
+    let stale = BackgroundExecWaitOwner::capture(&obsolete, handle).unwrap();
+    let mut runner = AgentRunner::new();
+    runner.status = AgentStatus::Completed;
+    let publication = runner.event_publication.clone();
+    coordinator
+        .agent_runners
+        .write()
+        .await
+        .insert(id.into(), runner);
+    assert!(matches!(
+        coordinator
+            .try_review_exec(&mut job, &stale, Utc::now())
+            .await
+            .unwrap(),
+        BoundWaitResume::Superseded
+    ));
+    assert!(Arc::ptr_eq(
+        &coordinator.agent_runners.read().await[id].event_publication,
+        &publication
+    ));
+    coordinator.agent_runners.write().await.remove(id);
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        coordinator.monitor_exec(&mut job, Some(&owner), Duration::from_millis(50)),
+    )
+    .await
+    .expect("the provider must resume before the wrapper exits");
+    assert!(result.is_none());
+    let next = reserve_background_job(id, handle).expect("the same command can be monitored again");
+    drop(job);
+    assert!(reserve_background_job(id, handle).is_none());
+    assert!(
+        next.running_preview().await.is_none(),
+        "one review per command"
+    );
+    wait_for_actor_startup_to_settle(&coordinator, id).await;
+    let saved = store.load_session(id).await.unwrap().unwrap();
+    assert!(read_runtime_state(&saved).waiting_for_bash.is_none());
+    assert!(!saved.metadata.contains_key("runtime.background_exec_id"));
+    let notices = bash_resume_notices(&saved).collect::<Vec<_>>();
+    assert_eq!(notices.len(), 1);
+    let notice = notices[0];
+    assert!(notice.content.contains(handle));
+    assert!(notice.content.contains("Completion is not confirmed"));
+    assert!(!notice.content.contains("untrusted-text"));
+    {
+        let calls = provider.0.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains(&notice.id));
+    }
+    assert_eq!(inbox.inspect(id).await.unwrap().pending, 0);
+    tokio::fs::write(&gate, b"release").await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(5), next.completion())
+        .await
+        .unwrap();
+    assert_eq!(result.exit_code, Some(7));
+    let bamboo_agent_core::ToolOutcome::Completed(pulled) = tools
+        .registry()
+        .get("write_stdin")
+        .unwrap()
+        .invoke(serde_json::json!({"session_id": handle}), ctx)
+        .await
+        .unwrap()
+    else {
+        panic!("ordinary pull");
+    };
+    let pulled: serde_json::Value = serde_json::from_str(&pulled.result).unwrap();
+    assert!(pulled["output"]
+        .as_str()
+        .unwrap()
+        .contains("untrusted-text"));
+    assert_eq!(pulled["exit_code"], 7);
+}
+
+#[tokio::test]
 async fn background_exec_terminal_result_is_durable_wakes_once_and_remains_pullable() {
     assert_background_exec_terminal_delivery(false).await;
 }

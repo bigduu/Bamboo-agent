@@ -82,6 +82,8 @@ const RUNTIME_RESUME_MESSAGE_KIND_KEY: &str = "runtime_kind";
 const CHILD_COMPLETION_INLINE_FIELD_BYTES: usize = 48 * 1024;
 const CHILD_COMPLETION_OVERSIZE_TAIL_BYTES: usize = 8 * 1024;
 
+#[path = "background_exec_review.rs"]
+mod background_exec_review;
 #[path = "background_exec_stop.rs"]
 mod background_exec_stop;
 use background_exec_stop::has_background_exec_stop;
@@ -4839,7 +4841,17 @@ impl ChildCompletionCoordinator {
         let ids = vec![job.id().to_owned()];
         let coordinator = self.clone();
         tokio::spawn(async move {
-            let info = job.completion().await;
+            let mut job = job;
+            let Some(info) = coordinator
+                .monitor_exec(
+                    &mut job,
+                    expected_wait_owner.as_ref(),
+                    Duration::from_secs(30),
+                )
+                .await
+            else {
+                return;
+            };
             let terminal_output = job.terminal_output().await;
             let stop_confirmed = job.stop_confirmed().await;
             drop(job);

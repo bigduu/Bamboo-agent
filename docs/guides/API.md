@@ -1026,6 +1026,13 @@ stdin, or stop the process with a lone Ctrl-C. Direct HTTP calls to either
 tool require the owning Bamboo `session_id` in the request. The `session_id`
 parameter of `write_stdin` is the handle returned by `exec_command`.
 
+While an ordinary Root waits in the background, Bamboo samples the latest
+output every 30 seconds. Three fresh samples ending in the same diagnostic
+(for example, a timestamp followed by a Python exception) can wake the model
+once per command to investigate. This ends the current wait and leaves the
+process running. The model can read the original handle or wait again.
+Only a terminal result establishes the exit status.
+
 To stop an exact monitored command in a suspended chat, the Host owner can
 send `POST /api/v1/sessions/{session_id}/background-command-wait/cancel` with
 `{"exec_session_id":"<command UUID>"}`. A confirmed stop returns `200` with
