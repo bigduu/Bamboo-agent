@@ -124,7 +124,7 @@ impl ChildActorWriteProof {
     }
 
     pub(super) fn validate(&self) -> io::Result<Session> {
-        let (main, side) = self.validate_pair(ProofRead::Full, ProofRead::Check)?;
+        let (main, side, _) = self.validate_pair(ProofRead::Full, ProofRead::Check)?;
         Ok(overlay_runtime_sidecar(main, Some(side)))
     }
 
@@ -136,11 +136,16 @@ impl ChildActorWriteProof {
         self.check(ProofRead::Check)
     }
 
+    fn checked_lease_deadline(&self) -> io::Result<DateTime<Utc>> {
+        let (_, _, deadline) = self.validate_pair(ProofRead::Check, ProofRead::Check)?;
+        Ok(deadline)
+    }
+
     fn validate_pair(
         &self,
         read: ProofRead,
         ancestry: ProofRead,
-    ) -> io::Result<(Session, Session)> {
+    ) -> io::Result<(Session, Session, DateTime<Utc>)> {
         tracing::trace!(target: "bamboo.child_proof", checks = 1_u64);
         let directory = self.directory();
         let (main, side) = self.pair(&directory, read)?;
@@ -215,12 +220,12 @@ impl ChildActorWriteProof {
         if activation.lease_expires_at <= Utc::now() {
             return Err(conflict("Child lease expired during ancestor validation"));
         }
-        Ok((main, side))
+        Ok((main, side, activation.lease_expires_at))
     }
 
     pub(super) fn validate_candidate(&self, incoming: &Session) -> io::Result<()> {
         self.identity(incoming)?;
-        let (durable, _) = self.validate_pair(ProofRead::Check, ProofRead::Check)?;
+        let (durable, _, _) = self.validate_pair(ProofRead::Check, ProofRead::Check)?;
         incoming
             .check_conversation_generation(&durable)
             .map_err(conflict)
@@ -544,7 +549,7 @@ impl SessionStoreV2 {
             .map_err(conflict)?;
         Ok((
             directory,
-            filesystem.with_check(Arc::new(move || proof.check_owner())),
+            filesystem.with_actor_lease_proof(move || proof.checked_lease_deadline()),
         ))
     }
 

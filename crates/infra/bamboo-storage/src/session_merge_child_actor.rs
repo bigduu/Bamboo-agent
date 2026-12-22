@@ -187,11 +187,10 @@ impl LockedSessionStore {
             .await
     }
 
-    async fn child_input_lease(
+    async fn observe_child_owner(
         directory: &dyn ActorDirectoryPort,
         owner: &ChildActorRuntimeWrite,
-        consumer: &SessionInboxConsumerId,
-    ) -> std::io::Result<SessionInboxLeaseRequest> {
+    ) -> std::io::Result<chrono::DateTime<chrono::Utc>> {
         let activation = directory
             .inspect_actor(&owner.fence.actor_id)
             .await
@@ -207,11 +206,7 @@ impl LockedSessionStore {
                 "Child Inbox owner is stale or expired",
             ));
         }
-        Ok(SessionInboxLeaseRequest {
-            consumer: consumer.clone(),
-            now,
-            duration: (activation.lease_expires_at - now).min(chrono::Duration::seconds(5)),
-        })
+        Ok(activation.lease_expires_at)
     }
 
     pub(super) async fn admit_owned_child_inbox(
@@ -270,13 +265,13 @@ impl LockedSessionStore {
         consumer: &SessionInboxConsumerId,
         outcome_budget: &mut ChildOutcomeBudget,
     ) -> std::io::Result<Option<Option<bamboo_domain::Message>>> {
-        let request = Self::child_input_lease(directory, owner, consumer).await?;
+        // Observe the directory even for an empty queue. Only the physical
+        // writer can start a lease after waiting for the shared tree and Inbox.
+        Self::observe_child_owner(directory, owner).await?;
         let Some(claim) = inbox
-            .claim_owned(&session.id, 1, Some(&owner.fence.run_id), &request)
+            .claim_child_input(&session.id, &owner.fence.run_id, consumer)
             .await
             .map_err(std::io::Error::other)?
-            .into_iter()
-            .next()
         else {
             return Ok(None);
         };
@@ -285,7 +280,13 @@ impl LockedSessionStore {
             target: session.id.clone(),
             claim: Some(claim),
         };
-        let request = Self::child_input_lease(directory, owner, consumer).await?;
+        let deadline = Self::observe_child_owner(directory, owner).await?;
+        let now = chrono::Utc::now();
+        let request = SessionInboxLeaseRequest {
+            consumer: consumer.clone(),
+            now,
+            duration: (deadline - now).min(chrono::Duration::seconds(5)),
+        };
         let claim = inbox
             .renew_owned(
                 &session.id,
