@@ -1801,19 +1801,11 @@ fn build_request_envelope_with_context_hashes<'a>(
              Test high-impact assumptions first with distinct same-type predictions and a zero-argument \
              independent probe\n\
              proof = h['check_assumption']('A', {'A': x, 'B': y}, probe, source='describe control')\n\
-             Pass evidence={'A': proof} to the audit when relevant. Verify the actual delivery \
-             and disclose remaining gaps.",
-        ));
-        model_transcript.push(Message::user(
-            "Host performance comparison\nOnly for performance objectives, preserve a correct result and \
-             compare distinct viable variants on the same inputs when time permits. In ordinary \
-             exec_command with Python 3.8+, use repeat-safe functions returning full results \
-             and an independent check. Example with zero-argument functions run_a and run_b\n\
-             import os, runpy\n\
-             compare = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])['compare']\n\
-             print(compare({'a': run_a, 'b': run_b}, lambda result: result == expected))\n\
-             It warms up, checks each run and compares three interleaved timings by median. \
-             Resolve missing measurements or report uncertainty. Verify the selected delivery.",
+             Pass evidence={'A': proof} to the audit when relevant.\n\
+             For performance objectives, compare repeat-safe functions on the same inputs. \
+             Check each full result against an independent expectation before comparing medians.\n\
+             print(h['compare']({'a': run_a, 'b': run_b}, lambda result: result == expected))\n\
+             Verify the selected delivery and disclose remaining gaps.",
         ));
     }
     if bamboo_tools::tools::exec_command::ExecCommandScope::current()
