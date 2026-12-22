@@ -1,8 +1,8 @@
 //! Request-only previews of completed command output. The original tool rows
 //! remain the source of truth for persistence, the context ledger and replay.
 use super::{
-    session_previous_response_id, Message, ProviderProtocol, Role, Session, ToolHistoryProjection,
-    ToolSchema,
+    session_previous_response_id, ContextManagementStrategy, Message, ProviderProtocol, Role,
+    Session, ToolHistoryProjection, ToolSchema,
 };
 use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use bamboo_domain::{session::history::is_hidden_from_ui, SessionKind};
@@ -15,6 +15,9 @@ mod tests;
 
 const RECENT_BATCHES: usize = 2;
 const STEP: usize = 4;
+// Soft limit on the serialized, recoverable receipt history before the
+// protected tail. Preview metadata and the remaining excerpts also cost bytes.
+const RECEIPT_BUDGET_BYTES: usize = 8 * 1024;
 
 pub(super) fn for_request(
     session: &Session,
@@ -22,6 +25,7 @@ pub(super) fn for_request(
     wire: &[ToolSchema],
     native_protocol: Option<ProviderProtocol>,
     discovery_only: bool,
+    strategy: ContextManagementStrategy,
 ) -> TranscriptProjection {
     let Some(scope) = ExecCommandScope::current() else {
         return TranscriptProjection::default();
@@ -31,7 +35,7 @@ pub(super) fn for_request(
     {
         return TranscriptProjection::default();
     }
-    let results = project(messages, |id, output| {
+    let results = project(messages, strategy, |id, output| {
         scope.receipt_preview(&session.id, id, output)
     });
     let mut history = TranscriptProjection {
@@ -85,7 +89,7 @@ fn can_read_receipts(
 
 // Validate the conversation before selecting any receipts. In particular, a
 // missing, duplicate or orphaned result cannot age other batches out of the tail.
-fn older_batches(messages: &[Message]) -> Option<Vec<&[Message]>> {
+fn batches_before_tail(messages: &[Message]) -> Option<Vec<&[Message]>> {
     let mut ids = HashSet::new();
     if messages
         .iter()
@@ -129,9 +133,19 @@ fn older_batches(messages: &[Message]) -> Option<Vec<&[Message]>> {
         batches.push(&rows[..=calls.len()]);
         rows = &rest[calls.len()..];
     }
-    // Advance in groups to avoid changing the cacheable history every round.
-    let eligible = batches.len().saturating_sub(RECENT_BATCHES) / STEP * STEP;
-    batches.truncate(eligible);
+    batches.truncate(batches.len().saturating_sub(RECENT_BATCHES));
+    Some(batches)
+}
+
+// Advance in groups to avoid changing the cacheable history every round.
+// Arguments always follow this boundary, independent of output pressure.
+fn grouped_len(count: usize) -> usize {
+    count / STEP * STEP
+}
+
+fn older_batches(messages: &[Message]) -> Option<Vec<&[Message]>> {
+    let mut batches = batches_before_tail(messages)?;
+    batches.truncate(grouped_len(batches.len()));
     Some(batches)
 }
 
@@ -302,13 +316,24 @@ impl TranscriptProjection {
 
 fn project(
     messages: &[Message],
+    strategy: ContextManagementStrategy,
     mut preview: impl FnMut(u64, &str) -> Option<Value>,
 ) -> ToolHistoryProjection {
     let mut replacements = ToolHistoryProjection::new();
     // One allowance per retained command. A duplicated historical row with
     // another tool call ID must not multiply the same archive allocation.
     let mut claimed = HashSet::new();
-    for batch in older_batches(messages).unwrap_or_default() {
+    let mut batches = batches_before_tail(messages).unwrap_or_default();
+    let grouped = grouped_len(batches.len());
+    if strategy != ContextManagementStrategy::StateFirst {
+        batches.truncate(grouped);
+    }
+
+    // Recompute from this request, never from the number of planning passes.
+    // Only a confirmed, cheaper replacement can compete for the budget.
+    let mut used = 0usize;
+    let mut pending = Vec::new();
+    for (index, batch) in batches.into_iter().enumerate() {
         if batch.iter().any(protected) {
             continue;
         }
@@ -330,9 +355,24 @@ fn project(
                 claimed.insert(id);
                 Some(fields)
             }) {
-                replacements.insert(row.id.clone(), (row.content.clone(), text));
+                if index < grouped {
+                    used = used.saturating_add(text.len());
+                    replacements.insert(row.id.clone(), (row.content.clone(), text));
+                } else {
+                    used = used.saturating_add(row.content.len());
+                    pending.push((row, text));
+                }
             }
         }
+    }
+    // Only advance the output boundary as far as needed, oldest first.
+    // If even all previews exceed the allowance, keep every recovery handle.
+    for (row, text) in pending {
+        if used <= RECEIPT_BUDGET_BYTES {
+            break;
+        }
+        used = used.saturating_sub(row.content.len() - text.len());
+        replacements.insert(row.id.clone(), (row.content.clone(), text));
     }
     replacements
 }
