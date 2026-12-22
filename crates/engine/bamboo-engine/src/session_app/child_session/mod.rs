@@ -421,6 +421,13 @@ pub trait ChildSessionPort: Send + Sync {
     ) -> Result<Session, ChildSessionError> {
         self.load_child_for_parent(caller_id, child_id).await
     }
+    /// Optional ranking hints scoped to this Parent's team. No note bodies.
+    async fn worker_contributions(
+        &self,
+        _parent: &Session,
+    ) -> Vec<bamboo_orchestration::worker_matching::Contribution> {
+        Vec::new()
+    }
     /// Prove the Child has no outstanding inbox work or activation owner.
     /// This is a snapshot only. Sending a follow-up still requires Host admission.
     async fn is_child_idle_for_followup(&self, _child_id: &str) -> bool {

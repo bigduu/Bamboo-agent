@@ -1640,6 +1640,49 @@ impl ChildSessionPort for ChildSessionAdapter {
         })
     }
 
+    async fn worker_contributions(
+        &self,
+        parent: &Session,
+    ) -> Vec<bamboo_orchestration::worker_matching::Contribution> {
+        use bamboo_orchestration::worker_matching::Contribution;
+        use bamboo_storage::v2::team_board::Kind;
+
+        let disabled = |name: &String| {
+            bamboo_domain::resolve_disabled_tool_reference_name(name, |n| n == "team_board")
+                .as_deref()
+                == Some("team_board")
+        };
+        if self
+            .config
+            .read()
+            .await
+            .disabled_tool_references()
+            .iter()
+            .any(disabled)
+            || parent.metadata.get("disabled_tools").is_some_and(|raw| {
+                serde_json::from_str::<Vec<String>>(raw)
+                    .map_or(true, |names| names.iter().any(disabled))
+            })
+        {
+            return Vec::new();
+        }
+        self.session_store
+            .team_notes(&parent.into())
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|note| {
+                !note.withdrawn
+                    && matches!(note.kind, Kind::Evidence | Kind::Contract | Kind::Finding)
+            })
+            .map(|note| Contribution {
+                author: note.author,
+                author_created_at: note.author_created_at,
+                key: note.key,
+            })
+            .collect()
+    }
+
     async fn is_child_idle_for_followup(&self, child_id: &str) -> bool {
         let Some(messenger) = &self.session_messenger else {
             return false;

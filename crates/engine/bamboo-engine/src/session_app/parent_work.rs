@@ -268,13 +268,6 @@ pub async fn parent_work_before_wait(
             scheduling_decision(parent, plan_event || !candidates.is_empty())?
         };
     let mut completed = Vec::new();
-    let mut batch = bamboo_orchestration::batch::Batch::new(
-        parent
-            .task_list
-            .as_ref()
-            .filter(|list| list.session_id == parent.id && work["ready_task_ids"].is_array())
-            .map_or(&[], |list| list.items.as_slice()),
-    );
     // A new Task may match a previously considered Worker. Recheck that
     // Worker without repeating its outcome or presenting it as newly done.
     let mut matches = Vec::new();
@@ -284,6 +277,25 @@ pub async fn parent_work_before_wait(
     } else {
         candidates.clone()
     };
+    let items = parent
+        .task_list
+        .as_ref()
+        .filter(|list| list.session_id == parent.id && work["ready_task_ids"].is_array())
+        .map_or(&[], |list| list.items.as_slice());
+    // Read once, only after the Parent has work and a possible route.
+    // A busy board has a short read budget and never wakes the Parent.
+    let contributions =
+        if !items.is_empty() && observations.iter().any(|(_, _, s)| s == "completed") {
+            tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                port.worker_contributions(parent),
+            )
+            .await
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+    let mut batch = bamboo_orchestration::batch::Batch::with_contributions(items, contributions);
     for (id, completed_at, status) in observations {
         let fresh = candidates.iter().any(|(target, _, _)| target == &id);
         if !fresh && status != "completed" {
