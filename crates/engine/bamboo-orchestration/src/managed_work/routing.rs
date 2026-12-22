@@ -71,8 +71,7 @@ pub fn select(
         .ok_or_else(|| Error::InvalidTransition("expected an existing Work".into()))?;
     if work.state != WorkState::Ready
         || work.active_assignment.is_some()
-        || work.paused
-        || work.archived
+        || !snapshot.objective_open(work)
         || work.blocked.is_some()
         || work.current_submission.is_some()
     {

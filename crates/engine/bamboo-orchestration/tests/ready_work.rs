@@ -306,6 +306,10 @@ impl Fixture {
     }
 
     fn add_work(&mut self, index: usize, ready: bool) {
+        self.add_under(index, ready, None);
+    }
+
+    fn add_under(&mut self, index: usize, ready: bool, parent: Option<String>) {
         let repo = self.root.0.join(format!("repo-{index}"));
         let tree = self.root.0.join(format!("tree-{index}"));
         std::fs::create_dir(&repo).unwrap();
@@ -330,7 +334,7 @@ impl Fixture {
                     Operation::Create {
                         temp_id: "work".into(),
                         kind: TicketKind::Work,
-                        parent: None,
+                        parent,
                         contract: contract(&format!("Work {index}")),
                         depends_on: BTreeSet::new(),
                     },
@@ -1588,3 +1592,97 @@ fn objective_controller_reconciles_exact_receipts_before_idle_and_after_restart(
 
 #[path = "ready_work/replan.rs"]
 mod replan;
+
+#[tokio::test]
+async fn cancelled_ancestor_prevents_nested_start_and_preserves_manual_control() {
+    let mut fixture = Fixture::new(0, true);
+    let service = fixture.host.service();
+    let authority = fixture.host.verified_authority();
+    let apply = |key: &str, ops| {
+        let command = service.prepare_command(&authority, key, ops).unwrap();
+        service.execute(&authority, &command).unwrap()
+    };
+    let goal = |id: &str, parent| Operation::Create {
+        temp_id: id.into(),
+        kind: TicketKind::Goal,
+        parent,
+        contract: contract(id),
+        depends_on: BTreeSet::new(),
+    };
+    let parents = apply(
+        "goals",
+        vec![
+            goal("root", None),
+            Operation::AssociateProject {
+                ticket_id: "root".into(),
+                project_id: fixture.project.clone(),
+            },
+            goal("mid", Some("root".into())),
+        ],
+    );
+    fixture.add_under(0, true, Some(parents.ids["mid"].clone()));
+    fixture.add_work(1, true);
+    let scheduler = ReadyWorkScheduler::default();
+    scheduler
+        .install(fixture.host.as_ref(), fixture.policy(1))
+        .await
+        .unwrap();
+    let grant = &fixture.grants[0];
+    let id = &grant.work_id;
+    let board = service.published().unwrap().1;
+    assert!(board.objective_open(&board.tickets[id]));
+    apply(
+        "withdraw",
+        vec![Operation::Cancel {
+            work_id: parents.ids["root"].clone(),
+        }],
+    );
+    let (head, board) = service.published().unwrap();
+    assert_eq!(board.tickets[id].state, WorkState::Ready);
+    assert!(!board.objective_open(&board.tickets[id]));
+    assert!(!bamboo_orchestration::project_scan::eligible(
+        &board,
+        &fixture.project,
+        &board.tickets[id]
+    ));
+    assert!(
+        bamboo_orchestration::managed_work::routing::select(&board, id, true, None, 0).is_err()
+    );
+    let preview = bamboo_orchestration::batch::project_candidates(&board, &fixture.project);
+    assert_eq!(preview.len(), 1);
+    assert_eq!(preview[0].id, fixture.grants[1].work_id);
+    let start = service
+        .prepare_command(
+            &authority,
+            "withdrawn-start",
+            vec![Operation::Start {
+                work_id: id.clone(),
+                temp_id: "assignment".into(),
+                workspace: Some(grant.workspace.clone()),
+            }],
+        )
+        .unwrap();
+    assert!(matches!(
+        service.preview_start(&authority, &start, None),
+        Err(Error::ResourceBlocked(_))
+    ));
+    assert!(matches!(
+        service.work_dispatch(&authority, &start),
+        Err(Error::ResourceBlocked(_))
+    ));
+    assert_eq!(head, service.published().unwrap().0);
+    let picked = scheduler.reconcile(fixture.host.as_ref()).await.unwrap();
+    assert!(
+        matches!(picked,ReadyReconcile::Dispatched{work_id,..} if work_id==fixture.grants[1].work_id)
+    );
+    apply(
+        "manual-stop",
+        vec![Operation::Cancel {
+            work_id: id.clone(),
+        }],
+    );
+    assert_eq!(
+        service.published().unwrap().1.tickets[id].state,
+        WorkState::Cancelled
+    );
+}

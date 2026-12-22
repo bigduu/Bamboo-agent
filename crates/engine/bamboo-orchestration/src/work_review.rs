@@ -152,6 +152,9 @@ impl WorkReviewEvidence {
             .tickets
             .get(work_id)
             .ok_or(Error::RevisionConflict)?;
+        if matches!(mode, WorkReviewMode::Auto) && !snapshot.objective_open(work) {
+            return Err(Error::RevisionConflict);
+        }
         let assignment = snapshot
             .assignments
             .get(assignment_id)

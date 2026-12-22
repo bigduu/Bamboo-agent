@@ -41,6 +41,7 @@ pub enum Rank<'a> {
 /// outstanding dependency. Project-local edges keep a preview from leaking
 /// changes to a different project's backlog.
 pub struct Schedule<'a> {
+    pub(crate) objectives: bamboo_tickets::ObjectiveScope<'a>,
     waiting_before: Option<u64>,
     unlocks: BTreeMap<&'a str, usize>,
 }
@@ -48,12 +49,14 @@ pub struct Schedule<'a> {
 impl<'a> Schedule<'a> {
     pub fn new(board: &'a Snapshot) -> Self {
         let mut unlocks = BTreeMap::new();
+        let mut objectives = board.objective_scope();
         for (id, project) in &board.project.links {
             let Some(card) = board.tickets.get(id) else {
                 continue;
             };
             if card.depends_on.is_empty()
                 || !ready_card(board, project, card)
+                || !objectives.is_open(card)
                 || card.current_submission.is_some()
                 || card
                     .draft_brief
@@ -73,6 +76,7 @@ impl<'a> Schedule<'a> {
             }
         }
         Self {
+            objectives,
             waiting_before: waiting_before(board),
             unlocks,
         }

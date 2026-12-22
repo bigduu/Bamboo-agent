@@ -1266,6 +1266,11 @@ fn apply(
                     "start requires ready Work without an active Assignment",
                 ));
             }
+            if !snapshot.objective_open(&work) {
+                return Err(Error::ResourceBlocked(
+                    "Work or its enclosing Goal is inactive".into(),
+                ));
+            }
             if let Some(check) = work_start_check {
                 check(snapshot)?;
             }

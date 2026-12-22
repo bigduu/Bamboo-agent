@@ -152,6 +152,9 @@ fn selected(board: &Snapshot, journal: &Journal) -> BTreeMap<String, Option<Stri
             let Some(work) = board.tickets.get(resolved) else {
                 continue;
             };
+            if !board.objective_open(work) {
+                continue;
+            }
             if let Some(assignment_id) = attempt {
                 let Some(a) = board.assignments.get(assignment_id) else {
                     continue;
