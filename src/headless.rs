@@ -276,8 +276,6 @@ struct StreamResult {
     artifact_session: Option<Session>,
     termination: Option<RunStatus>,
     cleanup_unconfirmed: bool,
-    counterevidence: Option<serde_json::Value>,
-    delivery: Option<serde_json::Value>,
 }
 
 impl Default for StreamResult {
@@ -290,8 +288,6 @@ impl Default for StreamResult {
             artifact_session: None,
             termination: None,
             cleanup_unconfirmed: false,
-            counterevidence: None,
-            delivery: None,
             recovery: None,
         }
     }
@@ -304,7 +300,7 @@ impl StreamResult {
         }
     }
 
-    fn result(self, error: Option<&str>) -> serde_json::Value {
+    fn print(self, error: Option<&str>) {
         let usage = self.usage.map(|usage| {
             serde_json::json!({
                 "input_tokens": usage.prompt_tokens,
@@ -312,25 +308,17 @@ impl StreamResult {
                 "total_tokens": usage.total_tokens,
             })
         });
-        let mut result = serde_json::json!({
-            "type": "result",
-            "session_id": self.session_id,
-            "status": if error.is_some() { "error" } else { "finished" },
-            "result": self.reply,
-            "error": error,
-            "usage": usage,
-        });
-        if let Some(delivery) = self.delivery {
-            result["delivery"] = delivery;
-        }
-        if let Some(gaps) = self.counterevidence {
-            result["counterevidence"] = gaps;
-        }
-        result
-    }
-
-    fn print(self, error: Option<&str>) {
-        println!("{}", self.result(error));
+        println!(
+            "{}",
+            serde_json::json!({
+                "type": "result",
+                "session_id": self.session_id,
+                "status": if error.is_some() { "error" } else { "finished" },
+                "result": self.reply,
+                "error": error,
+                "usage": usage,
+            })
+        );
     }
 }
 
@@ -699,20 +687,18 @@ async fn run_session(
             .or_else(|| args.artifacts_dir.clone());
         let workspace = args.protect_workspace_originals.clone();
         let owner = session_id.clone();
-        let request = args.prompt.clone();
         // Inventory the operator's roots before any tool runs, off the ACP event loop.
         let prepared = tokio::task::spawn_blocking(move || {
             let mut excluded = vec![data.as_path()];
             if let Some(root) = artifacts.as_deref() {
                 excluded.push(root);
             }
-            bamboo_tools::tools::exec_command::OutputRecovery::begin_for_request(
+            bamboo_tools::tools::exec_command::OutputRecovery::begin(
                 &directory,
                 &roots,
                 &excluded,
                 workspace.as_deref(),
                 &owner,
-                &request,
             )
         })
         .await
@@ -1240,26 +1226,12 @@ async fn run_session(
             ));
         }
     }
-    if terminal.artifacts.is_some() || terminal.recovery.is_some() {
-        let summary = invocation.assumption_summary();
-        // Completion of a turn and verification of its premises are separate.
-        // Preserve the delivered answer, including an interrupted partial result.
-        // Use the same bounded checkpoint in each transport. A Host report
-        // must never rewrite streamed text or corrupt a strict output format.
-        if let Some(delivery) = summary["verification"].get("delivery") {
-            if delivery["status"] == "blocked" {
-                eprintln!("Bamboo verification: unresolved checks. {delivery}");
-            }
-            terminal.delivery = Some(delivery.clone());
-        }
-        let gaps = &summary["verification"]["counterevidence"];
-        if gaps["assessment"] == "needs_verification" {
-            eprintln!("Host counterevidence: needs_verification ({} unresolved). Check contradicted premises before relying on the result.", gaps["unresolved"]);
-            terminal.counterevidence = Some(gaps.clone());
-        }
-        if let Some(artifacts) = terminal.artifacts.as_mut() {
-            artifacts.record_assumption_checks(summary);
-        }
+    if let Some(artifacts) = terminal.artifacts.as_mut() {
+        artifacts.record_acceptance_review(
+            invocation.acceptance_guidance_after_commands(),
+            invocation.acceptance_review_after_commands(),
+            invocation.assumption_summary(),
+        );
     }
     // ---- final output ----
     let final_reply = final_session.as_ref().and_then(|session| {
@@ -1301,12 +1273,6 @@ async fn run_session(
             }
         }
         match &exit {
-            Ok(())
-                if terminal.counterevidence.is_some()
-                    || terminal
-                        .delivery
-                        .as_ref()
-                        .is_some_and(|d| d["status"] == "blocked") => {}
             Ok(()) => eprintln!("✔ finished"),
             Err(e) => eprintln!("✘ {e}"),
         }
@@ -1569,31 +1535,6 @@ fn print_server_event(
 mod tests {
     use super::*;
     use bamboo_agent_core::PendingQuestion;
-
-    #[test]
-    fn terminal_counterevidence_is_optional_and_preserves_text_and_transport_status() {
-        let plain = StreamResult::default().result(None);
-        assert!(plain.get("counterevidence").is_none());
-        assert!(plain.get("delivery").is_none());
-        for error in [None, Some("cancelled")] {
-            let result = StreamResult {
-                reply: Some("draft".into()),
-                delivery: Some(serde_json::json!({"status":"blocked","user":"contradicted"})),
-                counterevidence: Some(
-                    serde_json::json!({"assessment":"needs_verification","unresolved":2}),
-                ),
-                ..Default::default()
-            }
-            .result(error);
-            assert_eq!(result["result"], "draft");
-            assert_eq!(
-                result["status"],
-                if error.is_some() { "error" } else { "finished" }
-            );
-            assert_eq!(result["counterevidence"]["unresolved"], 2);
-            assert_eq!(result["delivery"]["user"], "contradicted");
-        }
-    }
 
     #[test]
     fn auto_permission_mode_is_accepted_explicitly() {

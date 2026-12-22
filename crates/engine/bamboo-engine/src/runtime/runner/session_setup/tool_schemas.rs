@@ -337,7 +337,7 @@ pub(crate) fn authorized_catalog(
     let has_owned_shell = shell_pair.into_iter().any(owned_shell);
     // Headless lifetimes and receipt pairs belong to the live invocation.
     // Leave the shared registry and ordinary context projections untouched.
-    if let Some(scope) = ExecCommandScope::current().filter(|_| has_owned_shell) {
+    if has_owned_shell && ExecCommandScope::current().is_some() {
         for schema in &mut tool_schemas {
             let name = schema.function.name.as_str();
             if !shell_pair.contains(&name) || !owned_shell(name) {
@@ -353,37 +353,12 @@ pub(crate) fn authorized_catalog(
             };
             if name == "exec_command" {
                 schema.function.description.push_str(" Keep the command_id and session_id from each result together for write_stdin.");
-                let mut prediction = serde_json::json!({
+                properties.insert("assumption".into(), serde_json::json!({
                     "type":"object",
-                    "description":"Predict two distinct values of one field before observing it (count=12 vs count=18). In mixed logs emit exactly one line BAMBOO_OBSERVATION count=<actual> or BAMBOO_OBSERVATION followed by flat JSON. Use measured integers or booleans. Plain single lines also work. Use only for an explicit prediction.",
-                    "properties":{
-                        "claim":{"type":"string","description":"Material premise under test, one line up to 256 bytes. No secrets."},
-                        "source":{"type":"string","enum":["original","specification","independent_control","candidate","unknown"]},
-                        "expected":{"type":"string"},"alternative":{"type":"string"}
-                    },
+                    "description":"For a material assumption, predict two possible outputs before an independent foreground observation. Host compares the actual single line on success. No extra command is run. Use distinct nonblank lines up to 128 bytes each, without surrounding spaces.",
+                    "properties":{"expected":{"type":"string"},"alternative":{"type":"string"}},
                     "required":["expected","alternative"],"additionalProperties":false
-                });
-                let tracked = scope.tracks_candidates(&session.id);
-                if tracked {
-                    prediction["properties"]["candidate_id"] = serde_json::json!({
-                        "type":"integer","minimum":1,
-                        "description":"For a read-only independent Host check on an existing candidate ID, predict host_bytes, host_lines, host_json_items (integers) or host_nonblank (boolean). Use an independent source and claim. The Host measures the unchanged snapshot, ignores stdout and never runs extra code."
-                    });
-                }
-                properties.insert("assumption".into(), prediction);
-                if tracked {
-                    properties.insert("acceptance".into(),serde_json::json!({
-                        "type":"object",
-                        "description":"Predeclare cases for an existing output. Prefer candidate_id for Host reads of JSON. Otherwise run a separate read-only command printing one BAMBOO_ACCEPTANCE line with the actual flat JSON object. Keep suite, command and cases stable. No prediction together.",
-                        "properties":{
-                            "suite":{"type":"string","description":"Stable test identifier, 1..64 ASCII letters, digits, dot, dash or underscore."},
-                            "source":{"type":"string","enum":["original","specification","independent_control"]},
-                            "candidate_id":{"type":"integer","minimum":1,"description":"Current JSON candidate ID. Use cmd ':' and expected as JSON text mapping JSON Pointers to integer or boolean predictions, e.g. {\"/rows/0/size\":4}. Host reads checkpoint bytes independently of stdout. Expected values are declared."},
-                            "expected":{"type":"string","description":"Without candidate_id use flat JSON text or key=value lines. Up to 32 named integer or boolean cases. Keep expected values out of the command. For comparison only, original allows @observation:<command_id> from a declared_input reference. With candidate_id use @observation:<command_id>#/field to compare a frozen observation to a JSON Pointer. Source labels never prove independence."}
-                        },
-                        "required":["suite","source","expected"],"additionalProperties":false
-                    }));
-                }
+                }));
                 properties.insert("service".into(), serde_json::json!({
                     "type": "boolean",
                     "description": "Only for a requested service that should outlive success. Unfinished checks stop at prompt completion. Cancellation and host limits still apply."
