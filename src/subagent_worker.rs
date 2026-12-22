@@ -1279,6 +1279,154 @@ impl bamboo_engine::external_agents::ChildApprovalReviewer for ModelApprovalRevi
     }
 }
 
+impl BambooRuntimeExecutor {
+    // Finish warm-history reconciliation and release its snapshots before
+    // steering starts or the provider is polled.
+    async fn seed_worker_session(
+        &self,
+        session: &mut Session,
+        initial_deliveries: &[bamboo_subagent::proto::SessionMessageDelivery],
+    ) -> Result<(), String> {
+        // A warm worker may already hold a permanent local receipt from an
+        // earlier attempt whose confirmation never reached the host. Capture
+        // that durable transcript proof before seeding the new host snapshot;
+        // receipt-only dedupe is never sufficient to confirm context.
+        let mut locally_admitted_before_run = BTreeSet::new();
+        for delivery in initial_deliveries {
+            match self
+                .session_inbox
+                .was_admitted(&session.id, &delivery.envelope.id)
+                .await
+            {
+                Ok(true) => {
+                    locally_admitted_before_run.insert(delivery.envelope.id.to_string());
+                }
+                Ok(false) => {}
+                Err(bamboo_domain::SessionInboxError::TargetNotFound(target))
+                    if target == session.id =>
+                {
+                    // A fresh worker store has no logical-session directory
+                    // until the host snapshot is seeded below. That is the
+                    // absence of a warm receipt, not a failed activation.
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "inspect warm worker SessionInbox receipt {}: {error}",
+                        delivery.envelope.id
+                    ));
+                }
+            }
+        }
+        let durable_before_seed = if locally_admitted_before_run.is_empty() {
+            None
+        } else {
+            match self
+                .agent
+                .persistence()
+                .load_runtime_session(&session.id)
+                .await
+            {
+                Ok(Some(durable)) => Some(durable),
+                Ok(None) => {
+                    return Err(
+                        "warm worker SessionInbox receipt exists without a durable session"
+                            .to_owned(),
+                    );
+                }
+                Err(error) => {
+                    return Err(format!("load warm worker SessionInbox transcript: {error}"));
+                }
+            }
+        };
+
+        // Seed the worker's local store before typed steering can enqueue. This
+        // is an exact activation authority boundary: an ordinary adopting save
+        // would make a warm worker retain the previous RunSpec posture.
+        // The session is private to this run and discarded on any error.
+        self.agent
+            .persistence()
+            .seed_runtime_activation(session)
+            .await
+            .map_err(|error| {
+                format!(
+                    "authoritatively seed worker activation before SessionInbox delivery: {error}"
+                )
+            })?;
+
+        if let Some(durable) = durable_before_seed.as_ref() {
+            for delivery in initial_deliveries {
+                if !locally_admitted_before_run.contains(delivery.envelope.id.as_str()) {
+                    continue;
+                }
+                let Some(message) = durable
+                    .messages
+                    .iter()
+                    .find(|message| {
+                        bamboo_domain::is_matching_session_message(message, &delivery.envelope)
+                    })
+                    .cloned()
+                else {
+                    return Err(format!(
+                        "warm worker receipt lacks transcript proof for {}",
+                        delivery.envelope.id
+                    ));
+                };
+                if let Some(existing) = session
+                    .messages
+                    .iter_mut()
+                    .find(|existing| existing.id == message.id)
+                {
+                    *existing = message;
+                } else {
+                    session.add_message(message);
+                }
+            }
+            bamboo_domain::merge_session_inbox_admission(session, durable);
+            if let Err(error) = self
+                .agent
+                .persistence()
+                .checkpoint_runtime_session(session)
+                .await
+            {
+                return Err(format!(
+                    "checkpoint reconciled warm worker SessionInbox transcript: {error}"
+                ));
+            }
+            let reloaded = match self
+                .agent
+                .persistence()
+                .load_runtime_session(&session.id)
+                .await
+            {
+                Ok(Some(reloaded)) => reloaded,
+                Ok(None) => {
+                    return Err(
+                        "reconciled warm worker transcript disappeared before confirmation"
+                            .to_owned(),
+                    );
+                }
+                Err(error) => {
+                    return Err(format!("reload reconciled warm worker transcript: {error}"));
+                }
+            };
+            for delivery in initial_deliveries {
+                if locally_admitted_before_run.contains(delivery.envelope.id.as_str())
+                    && !reloaded.messages.iter().any(|message| {
+                        bamboo_domain::is_matching_session_message(message, &delivery.envelope)
+                    })
+                {
+                    return Err(format!(
+                        "reconciled warm worker transcript lost durable proof for {}",
+                        delivery.envelope.id
+                    ));
+                }
+            }
+            *session = reloaded;
+        }
+        Ok(())
+    }
+}
+
 #[async_trait]
 impl ChildExecutor for BambooRuntimeExecutor {
     fn requires_contiguous_events(&self) -> bool {
@@ -1420,7 +1568,7 @@ impl ChildExecutor for BambooRuntimeExecutor {
                 return ChildOutcome::error("canonical worker Child creation identity unavailable")
             }
         }
-        let initial_deliveries = run.initial_session_messages.clone();
+        let initial_deliveries = run.initial_session_messages.as_slice();
         if self.initial_input_release_required
             && initial_deliveries.len()
                 > bamboo_domain::SessionInboxLimits::default().max_claim_batch
@@ -1439,7 +1587,7 @@ impl ChildExecutor for BambooRuntimeExecutor {
             );
         }
         let mut prior_generation = 0;
-        for delivery in &initial_deliveries {
+        for delivery in initial_deliveries {
             let exact_run = expected_activation_run_id
                 .as_deref()
                 .is_some_and(|run_id| delivery.activation_run_id == run_id);
@@ -1655,147 +1803,12 @@ impl ChildExecutor for BambooRuntimeExecutor {
             self.model.as_deref(),
         );
 
-        // A warm worker may already hold a permanent local receipt from an
-        // earlier attempt whose confirmation never reached the host. Capture
-        // that durable transcript proof before seeding the new host snapshot;
-        // receipt-only dedupe is never sufficient to confirm context.
-        let mut locally_admitted_before_run = BTreeSet::new();
-        for delivery in &initial_deliveries {
-            match self
-                .session_inbox
-                .was_admitted(&session.id, &delivery.envelope.id)
-                .await
-            {
-                Ok(true) => {
-                    locally_admitted_before_run.insert(delivery.envelope.id.to_string());
-                }
-                Ok(false) => {}
-                Err(bamboo_domain::SessionInboxError::TargetNotFound(target))
-                    if target == session.id =>
-                {
-                    // A fresh worker store has no logical-session directory
-                    // until the host snapshot is seeded below. That is the
-                    // absence of a warm receipt, not a failed activation.
-                }
-                Err(error) => {
-                    return ChildOutcome::error(format!(
-                        "inspect warm worker SessionInbox receipt {}: {error}",
-                        delivery.envelope.id
-                    ));
-                }
-            }
-        }
-        let durable_before_seed = if locally_admitted_before_run.is_empty() {
-            None
-        } else {
-            match self
-                .agent
-                .persistence()
-                .load_runtime_session(&session.id)
-                .await
-            {
-                Ok(Some(durable)) => Some(durable),
-                Ok(None) => {
-                    return ChildOutcome::error(
-                        "warm worker SessionInbox receipt exists without a durable session",
-                    );
-                }
-                Err(error) => {
-                    return ChildOutcome::error(format!(
-                        "load warm worker SessionInbox transcript: {error}"
-                    ));
-                }
-            }
-        };
-
-        // Seed the worker's local store before typed steering can enqueue. This
-        // is an exact activation authority boundary: an ordinary adopting save
-        // would make a warm worker retain the previous RunSpec posture.
+        if let Err(error) = bamboo_domain::future::boxed_for_debug(|| {
+            self.seed_worker_session(&mut session, initial_deliveries)
+        })
+        .await
         {
-            let mut seed = session.clone();
-            if let Err(error) = self
-                .agent
-                .persistence()
-                .seed_runtime_activation(&mut seed)
-                .await
-            {
-                return ChildOutcome::error(format!(
-                    "authoritatively seed worker activation before SessionInbox delivery: {error}"
-                ));
-            }
-            session = seed;
-        }
-
-        if let Some(durable) = durable_before_seed.as_ref() {
-            for delivery in &initial_deliveries {
-                if !locally_admitted_before_run.contains(delivery.envelope.id.as_str()) {
-                    continue;
-                }
-                let Some(message) = durable
-                    .messages
-                    .iter()
-                    .find(|message| {
-                        bamboo_domain::is_matching_session_message(message, &delivery.envelope)
-                    })
-                    .cloned()
-                else {
-                    return ChildOutcome::error(format!(
-                        "warm worker receipt lacks transcript proof for {}",
-                        delivery.envelope.id
-                    ));
-                };
-                if let Some(existing) = session
-                    .messages
-                    .iter_mut()
-                    .find(|existing| existing.id == message.id)
-                {
-                    *existing = message;
-                } else {
-                    session.add_message(message);
-                }
-            }
-            bamboo_domain::merge_session_inbox_admission(&mut session, durable);
-            if let Err(error) = self
-                .agent
-                .persistence()
-                .checkpoint_runtime_session(&mut session)
-                .await
-            {
-                return ChildOutcome::error(format!(
-                    "checkpoint reconciled warm worker SessionInbox transcript: {error}"
-                ));
-            }
-            let reloaded = match self
-                .agent
-                .persistence()
-                .load_runtime_session(&session.id)
-                .await
-            {
-                Ok(Some(reloaded)) => reloaded,
-                Ok(None) => {
-                    return ChildOutcome::error(
-                        "reconciled warm worker transcript disappeared before confirmation",
-                    );
-                }
-                Err(error) => {
-                    return ChildOutcome::error(format!(
-                        "reload reconciled warm worker transcript: {error}"
-                    ));
-                }
-            };
-            for delivery in &initial_deliveries {
-                if locally_admitted_before_run.contains(delivery.envelope.id.as_str())
-                    && !reloaded.messages.iter().any(|message| {
-                        bamboo_domain::is_matching_session_message(message, &delivery.envelope)
-                    })
-                {
-                    return ChildOutcome::error(format!(
-                        "reconciled warm worker transcript lost durable proof for {}",
-                        delivery.envelope.id
-                    ));
-                }
-            }
-            session = reloaded;
+            return ChildOutcome::error(error);
         }
 
         if self.initial_input_release_required {
@@ -1820,7 +1833,7 @@ impl ChildExecutor for BambooRuntimeExecutor {
         // ordered authorized prefix and mirror its durable policy locally,
         // then execute the real safe-turn checkpoint before starting provider
         // reasoning.
-        for delivery in &initial_deliveries {
+        for delivery in initial_deliveries {
             let receipt = match self.session_inbox.deliver(&delivery.envelope).await {
                 Ok(receipt) => receipt,
                 Err(error) => {
@@ -1855,7 +1868,7 @@ impl ChildExecutor for BambooRuntimeExecutor {
                     "initial worker SessionInbox admission failed: {error}"
                 ));
             }
-            for delivery in &initial_deliveries {
+            for delivery in initial_deliveries {
                 let transcript_proof = session.messages.iter().any(|message| {
                     bamboo_domain::is_matching_session_message(message, &delivery.envelope)
                 });
@@ -1887,7 +1900,7 @@ impl ChildExecutor for BambooRuntimeExecutor {
             // Keep the existing exact-input v1 control and nonce for each item.
             // No SDK/provider entry until every ordered Host ACK is released;
             // later replies cannot extend the earliest physical lease deadline.
-            for delivery in &initial_deliveries {
+            for delivery in initial_deliveries {
                 let request = match bamboo_subagent::proto::InitialInputReleaseRequest::from_run(
                     &run,
                     delivery,
@@ -2341,7 +2354,9 @@ impl ChildExecutor for BambooRuntimeExecutor {
         }
         let result = bamboo_tools::with_approval_proxy(
             approval_proxy,
-            self.agent.execute(&mut session, builder.build()),
+            bamboo_domain::future::boxed_for_debug(|| {
+                self.agent.execute(&mut session, builder.build())
+            }),
         )
         .await;
         steer_done.cancel();

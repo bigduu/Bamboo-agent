@@ -1090,21 +1090,6 @@ fn project_tool_history(messages: &mut [Message], results: &ToolHistoryProjectio
     }
 }
 
-fn projected_message_tokens(
-    prepared_context: &PreparedContext,
-    history: &headless_receipts::TranscriptProjection,
-) -> u32 {
-    let counter = TiktokenTokenCounter::default();
-    let message_counter = ProviderPreparedTokenCounter(&counter);
-    if history.is_empty() {
-        message_counter.count_messages(&prepared_context.messages)
-    } else {
-        let mut projected = prepared_context.messages.clone();
-        history.apply(&mut projected);
-        message_counter.count_messages(&projected)
-    }
-}
-
 /// Project the exact PromptIR message input after ledger reconciliation without
 /// mutating the live session. Context preparation uses this shadow pass to
 /// reserve space for snapshots that are created only after ordinary message
@@ -1164,7 +1149,7 @@ pub(super) async fn project_request_usage_with_context_hash(
     );
     // Use exactly the replacements applied to this IR. Re-querying a live
     // archive here could yield a different set of available output logs.
-    let prepared_message_input_tokens = projected_message_tokens(prepared_context, &history);
+    let prepared_message_input_tokens = history.message_tokens(&prepared_context.messages);
     let tool_footprint = llm
         .provider_visible_tool_footprint(&envelope.ir, wire_schemas.as_ref(), model, required_tool)
         .await
@@ -2605,7 +2590,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             }
             if final_usage.input_tokens > budget.max_request_input_tokens() {
                 final_usage.prepared_message_input_tokens =
-                    projected_message_tokens(&prepared_context, &history);
+                    history.message_tokens(&prepared_context.messages);
                 draft.restore();
                 prepared_context = super::context_preparation::refit_provider_request(
                     draft.session,

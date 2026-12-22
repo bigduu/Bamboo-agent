@@ -131,15 +131,17 @@ pub(crate) async fn refresh_round_boundary_with_observation(
     ),
     AgentError,
 > {
-    refresh_round_boundary_inner(
-        session,
-        runtime_state,
-        config,
-        event_tx,
-        cancel_token,
-        metrics_collector,
-        Some((execution_id, continuing_run)),
-    )
+    bamboo_domain::future::boxed_for_debug(|| {
+        refresh_round_boundary_inner(
+            session,
+            runtime_state,
+            config,
+            event_tx,
+            cancel_token,
+            metrics_collector,
+            Some((execution_id, continuing_run)),
+        )
+    })
     .await
 }
 

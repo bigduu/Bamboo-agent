@@ -225,6 +225,46 @@ fn long_calls() -> Vec<Message> {
     rows
 }
 
+#[test]
+fn context_pressure_uses_current_budget_after_output_previews() {
+    use bamboo_compression::TokenBudget;
+
+    let rows = long_calls();
+    let mut session = Session::new("ordinary", "model");
+    session.token_budget = None;
+    let history = TranscriptProjection {
+        results: project(&rows, preview),
+        ..Default::default()
+    };
+    assert_eq!(history.results.len(), 4);
+    assert_eq!(history.context_pressure(&session, &rows), None);
+    session.token_budget = Some(TokenBudget::for_model(0));
+    assert_eq!(history.context_pressure(&session, &rows), None);
+
+    // Pick a window where the ordinary receipt previews alone relieve
+    // pressure. Only the cumulative argument budget applies in that case.
+    let raw = TranscriptProjection::default();
+    let before = raw.message_tokens(&rows);
+    let after = history.message_tokens(&rows);
+    assert!(before > after);
+    let budget = TokenBudget::for_model((before + after) * 5 / 8);
+    let trigger = budget.compression_trigger_context_tokens();
+    assert!(after < trigger && trigger <= before);
+    session.token_budget = Some(budget);
+    assert_eq!(raw.context_pressure(&session, &rows), Some(true));
+    assert_eq!(history.context_pressure(&session, &rows), Some(false));
+    let mut wire = rows.clone();
+    history.apply(&mut wire);
+    assert_eq!(wire[1].tool_calls, rows[1].tool_calls);
+    assert_ne!(wire[2].content, rows[2].content);
+
+    // Re-evaluate the current model's budget for each request.
+    session.token_budget = Some(TokenBudget::for_model(after));
+    assert_eq!(history.context_pressure(&session, &rows), Some(true));
+    session.token_budget = Some(TokenBudget::for_model(1_000_000));
+    assert_eq!(history.context_pressure(&session, &rows), Some(false));
+}
+
 fn shortened(source: &[Message], messages: &[Message]) -> TranscriptProjection {
     let mut history = TranscriptProjection::default();
     history.project_arguments(source, messages, |id, _, call, _| {

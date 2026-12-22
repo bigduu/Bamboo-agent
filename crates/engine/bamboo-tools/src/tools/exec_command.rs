@@ -28,6 +28,7 @@ mod scope;
 pub use invocation::{
     BackgroundCommandInvocation, BACKGROUND_COMMAND_INVOCATION_KEY, BACKGROUND_COMMAND_SUMMARY_KEY,
 };
+pub use receipt_archive::arguments::ArgumentPreviewBudget;
 pub use recovery::OutputRecovery;
 pub use scope::ExecCommandScope;
 

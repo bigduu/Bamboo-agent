@@ -38,6 +38,7 @@ mod child_actor;
 
 use std::sync::Arc;
 
+use bamboo_domain::future::boxed_for_debug;
 use bamboo_domain::session::types::Session;
 use bamboo_domain::storage::{Storage, SupervisorApprovalCommit};
 use bamboo_domain::{
@@ -2519,8 +2520,11 @@ impl LockedSessionStore {
     where
         F: FnOnce(&Session, bool) + Send,
     {
-        self.merge_save_runtime_inner_and_publish(session, true, false, None, None, publish)
-            .await
+        // Keep the read/merge/save state out of each forwarding persistence frame.
+        boxed_for_debug(|| {
+            self.merge_save_runtime_inner_and_publish(session, true, false, None, None, publish)
+        })
+        .await
     }
 
     /// Persist a bound startup only while its original profile remains
@@ -2656,7 +2660,7 @@ impl LockedSessionStore {
     /// latest transcript cannot be read would reintroduce the SHRINK hazard
     /// this checkpoint exists to prevent.
     pub async fn checkpoint_runtime_session(&self, session: &mut Session) -> std::io::Result<()> {
-        self.checkpoint_runtime_session_and_publish(session, |_, _| {})
+        boxed_for_debug(|| self.checkpoint_runtime_session_with_input(session, None, |_, _| {}))
             .await
     }
 
@@ -2752,39 +2756,11 @@ impl LockedSessionStore {
             merge_checkpoint_base(session, latest)?;
         }
 
-        if let Some(prompt) = input_prompt.as_deref() {
-            session
-                .messages
-                .retain(|message| message.role != bamboo_domain::Role::System);
-            session
-                .messages
-                .insert(0, bamboo_domain::Message::system(prompt));
-        }
-        let mut result = self
-            .save_session_rebasing_task_conflicts_with_input(
-                session,
-                input.as_ref(),
-                None,
-                None,
-                false,
-            )
-            .await;
-        for _ in 0..MAX_TASK_CONTROL_PLANE_REBASE_RETRIES {
-            if !result
-                .as_ref()
-                .err()
-                .is_some_and(is_direct_parent_terminal_conflict)
-            {
-                break;
-            }
-            // A second Store can commit the terminal after the first load but
-            // before V2 acquires its cross-process file lock. Rebase this
-            // checkpoint against that durable suffix, then let V2 validate the
-            // retry under the lock again.
-            let Some(durable) = self.storage.load_session(&session.id).await? else {
-                break;
-            };
-            reconcile_runtime_checkpoint(session, &durable)?;
+        // The merged session owns everything needed for publication. Release
+        // the durable transcript before the writer loads its own snapshots.
+        drop(latest);
+        let mut retries = 0;
+        let result = loop {
             if let Some(prompt) = input_prompt.as_deref() {
                 session
                     .messages
@@ -2793,16 +2769,34 @@ impl LockedSessionStore {
                     .messages
                     .insert(0, bamboo_domain::Message::system(prompt));
             }
-            result = self
-                .save_session_rebasing_task_conflicts_with_input(
+            let result = boxed_for_debug(|| {
+                self.save_session_rebasing_task_conflicts_with_input(
                     session,
                     input.as_ref(),
                     None,
                     None,
                     false,
                 )
-                .await;
-        }
+            })
+            .await;
+            if retries == MAX_TASK_CONTROL_PLANE_REBASE_RETRIES
+                || !result
+                    .as_ref()
+                    .err()
+                    .is_some_and(is_direct_parent_terminal_conflict)
+            {
+                break result;
+            }
+            // A second Store can commit the terminal after the first load but
+            // before V2 acquires its cross-process file lock. Rebase this
+            // checkpoint against that durable suffix, then let V2 validate the
+            // retry under the lock again.
+            let Some(durable) = self.storage.load_session(&session.id).await? else {
+                break result;
+            };
+            reconcile_runtime_checkpoint(session, &durable)?;
+            retries += 1;
+        };
         if may_publish_runtime_result(&result) {
             publish(session, result.is_ok());
         }

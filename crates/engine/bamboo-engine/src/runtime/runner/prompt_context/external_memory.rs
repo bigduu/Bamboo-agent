@@ -162,7 +162,7 @@ pub(crate) async fn refresh_external_memory_context(
             let mut outcome = "backoff";
             let context = super::lesson_recall::recall(
                 (&session.id, input_id, query, &project_id, &section),
-                async {
+                bamboo_domain::future::boxed_for_debug(|| async {
                     outcome = "timeout";
                     let result =
                         applicable_lessons(store, project_id.as_ref(), section.as_ref(), query)
@@ -174,7 +174,7 @@ pub(crate) async fn refresh_external_memory_context(
                         Ok(Some(_)) => "hit",
                     };
                     result.ok().flatten()
-                },
+                }),
             )
             .await;
             tracing::debug!(target: "bamboo.memory", phase="prompt_lessons", outcome,
@@ -243,18 +243,30 @@ async fn applicable_lessons(
 ) -> std::io::Result<Option<String>> {
     let query = LessonQuery::new(query);
     let mut items = Vec::new();
-    if let (Some(project), Some(section)) = (project, section) {
-        items = query
-            .recall(&store.for_section(project, section), MemoryScope::Section)
-            .await?;
-    }
-    if let Some(id) = project.filter(|_| items.is_empty()) {
-        items = query
-            .recall(&store.for_project(id), MemoryScope::Project)
-            .await?;
-    }
-    if items.is_empty() {
-        items = query.recall(store, MemoryScope::Global).await?;
+    // Resolve one scope at a time. Never retain other scopes' clients or
+    // construct a second recall future while the first one is in flight.
+    for scope in [
+        MemoryScope::Section,
+        MemoryScope::Project,
+        MemoryScope::Global,
+    ] {
+        let scoped;
+        let source = match (scope, project, section) {
+            (MemoryScope::Section, Some(project), Some(section)) => {
+                scoped = store.for_section(project, section);
+                &scoped
+            }
+            (MemoryScope::Project, Some(project), _) => {
+                scoped = store.for_project(project);
+                &scoped
+            }
+            (MemoryScope::Global, _, _) => store,
+            _ => continue,
+        };
+        items = query.recall(source, scope).await?;
+        if !items.is_empty() {
+            break;
+        }
     }
     // Bound the prompt without truncating an individual rule or its exceptions.
     let mut context = String::new();

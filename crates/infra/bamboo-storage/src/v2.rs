@@ -2713,71 +2713,75 @@ impl SessionStoreV2 {
             census_read_hook: std::sync::Mutex::new(None),
         };
 
+        // Neither recovery's guards nor its futures belong to index hydration.
+        // Both phases borrow this store and complete on the opening task.
+        boxed_for_debug(|| storage.recover_before_index()).await?;
+        boxed_for_debug(|| storage.initialize_session_index(needs_rebuild)).await?;
+        Ok(storage)
+    }
+
+    async fn recover_before_index(&self) -> io::Result<()> {
         // Create and permission the private journal directory once at store
         // initialization. Clean hot-path reads only probe it and never repeat
         // mkdir/chmod work; journal creation also revalidates it before write.
-        storage.ensure_runtime_task_transaction_dir().await?;
-        storage.ensure_session_copy_transaction_dir().await?;
-        storage.ensure_session_write_lock_dir().await?;
-        storage.ensure_session_version_migration_dir().await?;
-        storage.recover_session_version_migrations().await?;
+        self.ensure_runtime_task_transaction_dir().await?;
+        self.ensure_session_copy_transaction_dir().await?;
+        self.ensure_session_write_lock_dir().await?;
+        self.ensure_session_version_migration_dir().await?;
+        self.recover_session_version_migrations().await?;
 
         // Constructor recovery takes the same cross-process exclusive gate as
         // a live commit. A second store can therefore recover an orphan, but
         // can never mistake another process's in-flight journal for one.
         {
-            let _lifecycle = storage.lock_session_lifecycle_exclusive().await?;
-            let _runtime_task = storage.lock_runtime_task_transaction_exclusive().await?;
+            let _lifecycle = self.lock_session_lifecycle_exclusive().await?;
+            let _runtime_task = self.lock_runtime_task_transaction_exclusive().await?;
             // Upgrade old valid Root pairs before journal recovery invokes the
             // strict sidecar writer. Scan again afterward for any Root a copy
             // recovery completed, then publish the one-shot migration marker.
-            storage.migrate_root_tool_authority_proofs(false).await?;
-            storage.migrate_supervisor_proof(false).await?;
-            storage
-                .recover_all_runtime_task_transactions_locked(&_runtime_task)
+            self.migrate_root_tool_authority_proofs(false).await?;
+            self.migrate_supervisor_proof(false).await?;
+            self.recover_all_runtime_task_transactions_locked(&_runtime_task)
                 .await?;
-            storage
-                .recover_all_session_copy_transactions_locked()
-                .await?;
-            storage.migrate_root_tool_authority_proofs(true).await?;
-            storage.migrate_supervisor_proof(true).await?;
-            storage.reconcile_root_revocations().await?;
+            self.recover_all_session_copy_transactions_locked().await?;
+            self.migrate_root_tool_authority_proofs(true).await?;
+            self.migrate_supervisor_proof(true).await?;
+            self.reconcile_root_revocations().await?;
         }
+        Ok(())
+    }
 
+    async fn initialize_session_index(&self, needs_rebuild: bool) -> io::Result<()> {
         if needs_rebuild {
-            storage.rebuild_index_from_disk().await?;
+            self.rebuild_index_from_disk().await?;
             // Compatibility rebuild reads can recover children or a main-file
             // fallback from an unavailable recreated Root. Reconcile the same
             // canonical revocation evidence after the scan as well, without
             // introducing another durable quarantine or recovery state.
-            let _lifecycle = storage.lock_session_lifecycle_exclusive().await?;
-            let _runtime_task = storage.lock_runtime_task_transaction_exclusive().await?;
-            storage
-                .recover_all_runtime_task_transactions_locked(&_runtime_task)
+            let _lifecycle = self.lock_session_lifecycle_exclusive().await?;
+            let _runtime_task = self.lock_runtime_task_transaction_exclusive().await?;
+            self.recover_all_runtime_task_transactions_locked(&_runtime_task)
                 .await?;
-            storage
-                .recover_all_session_copy_transactions_locked()
-                .await?;
-            storage.reconcile_root_revocations().await?;
+            self.recover_all_session_copy_transactions_locked().await?;
+            self.reconcile_root_revocations().await?;
         } else {
             let (first, second) = {
-                let index = storage.index.read().await;
+                let index = self.index.read().await;
                 let mut locations = index.sessions.values().cloned();
                 let first = locations.by_ref().take(index.sessions.len() / 2).collect();
                 (first, locations.collect())
             };
             // Limit the number of in-flight full Main reads before returning the Store.
             tokio::join!(
-                storage.hydrate_index_projections(first),
-                storage.hydrate_index_projections(second),
+                boxed_for_debug(|| self.hydrate_index_projections(first)),
+                boxed_for_debug(|| self.hydrate_index_projections(second)),
             );
         }
 
-        if needs_rebuild || !fs::try_exists(&storage.index_path).await? {
-            storage.export_session_index().await?;
+        if needs_rebuild || !fs::try_exists(&self.index_path).await? {
+            self.export_session_index().await?;
         }
-
-        Ok(storage)
+        Ok(())
     }
 
     /// Rebuild the global index by scanning the on-disk session tree.

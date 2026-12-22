@@ -14,6 +14,7 @@ use bamboo_agent_core::tools::{
     ExecutingSupervisorObservation, ToolCall, ToolExecutor, ToolSchema,
 };
 use bamboo_agent_core::{AgentError, AgentEvent, Role, Session};
+use bamboo_domain::future::boxed_for_debug;
 use bamboo_domain::{
     AgentHookPoint, AgentRuntimeState, CapabilityLoadingMode, ClassifiedToolSchema,
     EffectiveCallableSet,
@@ -820,15 +821,18 @@ pub(super) async fn execute_admitted_tool_calls(
     let dispatch = bamboo_agent_core::tools::context::AssistantToolCallBatch::scope(
         call_batch,
         Box::pin(async move {
+            let round = boxed_for_debug(|| {
+                execute_round_tool_calls_inner(boundary, execution, failed_arguments)
+            });
             if let Some(reader) = reader {
                 bamboo_tools::tools::view_image::with_image_reference_reader(
                     &session_id,
                     reader,
-                    execute_round_tool_calls_inner(boundary, execution, failed_arguments),
+                    round,
                 )
                 .await
             } else {
-                execute_round_tool_calls_inner(boundary, execution, failed_arguments).await
+                round.await
             }
         }),
     );
@@ -1118,40 +1122,44 @@ async fn execute_round_tool_calls_inner(
                         prepared,
                     )
                     .await;
-                    let should_break = per_call::apply_tool_execution_outcome(
-                        per_call::ToolExecutionApplyContext {
-                            policy_guard,
-                            admitted_execution_name: admitted_execution_name.as_deref(),
-                            empty_running_poll,
-                            tool_call: completed_call,
-                            event_tx,
-                            metrics_collector: metrics_collector.filter(|_| started),
-                            session_id,
-                            round_id,
-                            round,
-                            session,
-                            tools,
-                            session_flags,
-                            config,
-                            runtime_state,
-                            task_context,
-                            state: &mut state,
-                        },
-                        outcome,
-                        fingerprint,
-                    )
+                    let should_break = boxed_for_debug(|| {
+                        per_call::apply_tool_execution_outcome(
+                            per_call::ToolExecutionApplyContext {
+                                policy_guard,
+                                admitted_execution_name: admitted_execution_name.as_deref(),
+                                empty_running_poll,
+                                tool_call: completed_call,
+                                event_tx,
+                                metrics_collector: metrics_collector.filter(|_| started),
+                                session_id,
+                                round_id,
+                                round,
+                                session,
+                                tools,
+                                session_flags,
+                                config,
+                                runtime_state,
+                                task_context,
+                                state: &mut state,
+                            },
+                            outcome,
+                            fingerprint,
+                        )
+                    })
                     .await?;
 
-                    maybe_apply_mid_turn_context_compression_after_tool(
-                        session,
-                        config,
-                        llm,
-                        event_tx,
-                        session_id,
-                        compression_model_name,
-                        &completed_call.id,
-                        tool_schemas,
-                    )
+                    boxed_for_debug(|| {
+                        maybe_apply_mid_turn_context_compression_after_tool(
+                            session,
+                            config,
+                            llm,
+                            event_tx,
+                            session_id,
+                            compression_model_name,
+                            &completed_call.id,
+                            tool_schemas,
+                        )
+                    })
                     .await;
 
                     stop |= should_break;
@@ -1162,38 +1170,42 @@ async fn execute_round_tool_calls_inner(
                 continue;
             }
         }
-        let control = execute_and_apply_single_tool_call(
-            vision_support,
-            tool_call,
-            event_tx,
-            metrics_collector,
-            session_id,
-            round_id,
-            round,
-            session,
-            tools,
-            config,
-            effective_callable_set,
-            available_tool_schemas,
-            runtime_state,
-            task_context,
-            &mut state,
-            policy_guard,
-        )
+        let control = boxed_for_debug(|| {
+            execute_and_apply_single_tool_call(
+                vision_support,
+                tool_call,
+                event_tx,
+                metrics_collector,
+                session_id,
+                round_id,
+                round,
+                session,
+                tools,
+                config,
+                effective_callable_set,
+                available_tool_schemas,
+                runtime_state,
+                task_context,
+                &mut state,
+                policy_guard,
+            )
+        })
         .await?;
 
         next_index += 1;
 
-        maybe_apply_mid_turn_context_compression_after_tool(
-            session,
-            config,
-            llm,
-            event_tx,
-            session_id,
-            compression_model_name,
-            &tool_call.id,
-            tool_schemas,
-        )
+        boxed_for_debug(|| {
+            maybe_apply_mid_turn_context_compression_after_tool(
+                session,
+                config,
+                llm,
+                event_tx,
+                session_id,
+                compression_model_name,
+                &tool_call.id,
+                tool_schemas,
+            )
+        })
         .await;
 
         if control.should_break || control.stop_round {
