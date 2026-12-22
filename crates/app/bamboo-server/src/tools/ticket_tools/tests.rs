@@ -1018,3 +1018,55 @@ async fn objective_world_is_read_only_and_bound_to_the_executing_supervisor() {
     let service = f.app.service().unwrap();
     assert_eq!(world["snapshot"]["commit"], service.published().unwrap().0);
 }
+
+#[tokio::test]
+async fn objective_host_excludes_late_turns_and_replays_the_current_receipt_once() {
+    use bamboo_domain::{AgentRuntimeState, HumanInputMark};
+    use bamboo_engine::session_app::child_completion_coordinator::HostConditions;
+    use bamboo_orchestration::autonomy::{enroll, Decision};
+
+    let f = Fixture::new().await;
+    let mut args = f.mutation("goal",json!([
+        {"op":"create","temp_id":"work","kind":"work","parent":null,"depends_on":[],"contract":{
+            "title":"Review","objective":"Verify the result","constraints":[],
+            "acceptance":["Exact output"],"user_acceptance_required":true,"allowed_tools":["Task"]}},
+        {"op":"ready","work_id":"work"}
+    ]));
+    args["follow_progress"] = json!(true);
+    let (ok, reply) = invoke(&f.tool("work_update"), args, f.ctx()).await;
+    assert!(ok, "{reply}");
+    let work = reply["receipt"]["ids"]["work"].as_str().unwrap();
+    let service = f.app.service().unwrap();
+    let before = service.published().unwrap().0;
+    let now = chrono::Utc::now();
+    let turn = |time| {
+        let mut session = f.session.clone();
+        let mut runtime = AgentRuntimeState::new("objective");
+        runtime.set_last_human_input(HumanInputMark::user(time));
+        session.agent_runtime_state = Some(runtime);
+        enroll(&mut session, &reply.to_string());
+        session
+    };
+    let mut current = turn(now);
+    f.storage.save_session(&current).await.unwrap();
+    let mut stale = turn(now - chrono::Duration::seconds(1));
+    assert!(matches!(
+        f.app.objective_decision(&mut stale).await,
+        Decision::Stop
+    ));
+    let mut revoked = current.clone();
+    revoked.root_tool_authority_revision += 1;
+    enroll(&mut revoked, &reply.to_string());
+    assert!(matches!(
+        f.app.objective_decision(&mut revoked).await,
+        Decision::Stop
+    ));
+    assert!(
+        matches!(f.app.objective_decision(&mut current).await,Decision::Reconsider(text) if text.contains(work))
+    );
+    assert!(matches!(
+        f.app.objective_decision(&mut current).await,
+        Decision::Stop
+    ));
+    assert_eq!(service.published().unwrap().0, before);
+}
