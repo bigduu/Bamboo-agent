@@ -84,7 +84,7 @@ pub fn orchestration_only_allows_execution_name(execution_name: &str) -> bool {
 /// These are delegation or bounded business views, never raw workspace/file,
 /// process, Skill, Workflow or external-provider execution. Concrete Session
 /// ports still require their live Host instance proof; names grant nothing.
-pub const SUPERVISOR_ORCHESTRATION_TOOLS: [&str; 17] = [
+pub const SUPERVISOR_ORCHESTRATION_TOOLS: [&str; 18] = [
     "SubAgent",
     "spawn_session",
     "Task",
@@ -92,6 +92,7 @@ pub const SUPERVISOR_ORCHESTRATION_TOOLS: [&str; 17] = [
     "session_history",
     "session_message",
     SESSION_COORDINATION_TOOL_NAME,
+    "team_board",
     "session_control",
     "supervisor_log_monitor",
     "work_overview",
