@@ -43,30 +43,32 @@ const ACTOR_INITIALIZED_FILE: &str = "actor-authority.initialized.json";
 impl SessionStoreV2 {
     /// Observe an existing Child while the caller holds its Root's tree lock.
     /// A draft without Actor authority has no activation to count.
-    pub(super) async fn child_has_live_activation(
+    pub(super) async fn child_activation_usage(
         &self,
         child_id: &str,
         root_id: &str,
         directory: &Path,
         now: DateTime<Utc>,
-    ) -> Result<bool, ActorDirectoryError> {
+        include_history: bool,
+    ) -> Result<(bool, u64), ActorDirectoryError> {
         let path = directory.join(ACTOR_AUTHORITY_FILE);
         let marker = directory.join(ACTOR_INITIALIZED_FILE);
         if !Self::regular_actor_file(&path).await? {
             return if Self::regular_actor_file(&marker).await? {
                 Err(ActorDirectoryError::Corrupt)
             } else {
-                Ok(false)
+                Ok((false, 0))
             };
         }
         let raw = fs::read(&path).await.map_err(storage)?;
         let record: ActorDirectoryEntry =
             serde_json::from_slice(&raw).map_err(|_| ActorDirectoryError::Corrupt)?;
         record.validate()?;
-        if !record.activation.as_ref().is_some_and(|activation| {
+        let live = record.activation.as_ref().is_some_and(|activation| {
             activation.status.is_live() && activation.lease_expires_at > now
-        }) {
-            return Ok(false);
+        });
+        if !live && !include_history {
+            return Ok((false, 0));
         }
         let Some(child) = self
             .load_session_from_dir_strict_view(
@@ -79,7 +81,11 @@ impl SessionStoreV2 {
             .await
             .map_err(storage)?
         else {
-            return Ok(false);
+            return if include_history {
+                Err(ActorDirectoryError::Corrupt)
+            } else {
+                Ok((false, 0))
+            };
         };
         if !Self::regular_actor_file(&marker).await? {
             return Err(ActorDirectoryError::Corrupt);
@@ -92,7 +98,7 @@ impl SessionStoreV2 {
             .map_err(|_| ActorDirectoryError::InvalidIdentity)?;
         validate_census_witnesses(&raw, &marker, &child, project.as_ref())
             .map_err(|_| ActorDirectoryError::Corrupt)?;
-        Ok(true)
+        Ok((live, record.actor.current_attempt))
     }
 
     /// The caller retains lifecycle and the exact Child physical writer.
@@ -859,6 +865,7 @@ impl SessionStoreV2 {
         let mut entry = self
             .read_or_create_actor_entry(actor_id, &rel, &path, &guards)
             .await?;
+        let previous_attempt = entry.actor.current_attempt;
         let Mutation {
             value,
             changed,
@@ -871,6 +878,7 @@ impl SessionStoreV2 {
                     &entry.actor.root_actor_id,
                     actor_id,
                     now.max(Utc::now()),
+                    entry.actor.current_attempt != previous_attempt,
                 )
                 .await?;
             }
