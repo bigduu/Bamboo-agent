@@ -1890,6 +1890,19 @@ async fn apply_completed_tool_execution_outcome(
             )?;
         }
     }
+    if matches!(
+        ctx.admitted_execution_name,
+        Some("work_update" | "work_dispatch")
+    ) && ctx.session.supervisor_incarnation_id().is_some()
+        && serde_json::from_str::<serde_json::Value>(&ctx.tool_call.function.arguments)
+            .is_ok_and(|args| args["follow_progress"] == true)
+    {
+        if let Ok(receipt) = &outcome.result {
+            if receipt.success {
+                bamboo_orchestration::autonomy::enroll(ctx.session, &receipt.result);
+            }
+        }
+    }
     if ctx.admitted_execution_name == Some("project_manager_work")
         && ctx.session.is_project_manager_session()
     {

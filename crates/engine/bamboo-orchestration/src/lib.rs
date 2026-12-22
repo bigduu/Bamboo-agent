@@ -4,6 +4,7 @@
 //! owns selection and wake/retry state only; the Host checks current eligibility
 //! and dispatches through its existing worker runtime. Durable retry metadata
 //! uses a narrow Host storage port, never a second Task/lease or recovered grant.
+pub mod autonomy;
 pub mod batch;
 pub mod conditions;
 pub mod delivery;
@@ -27,6 +28,7 @@ pub mod ticket_progress;
 pub mod work_lifetime;
 pub mod work_review;
 pub mod worker_matching;
+pub mod world;
 pub mod write_scope;
 
 use std::{
