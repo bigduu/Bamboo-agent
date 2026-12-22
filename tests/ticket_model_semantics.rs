@@ -4,6 +4,8 @@ use bamboo_llm::{provider::LLMProvider, OpenAIProvider};
 use serde_json::Value;
 #[path = "support/ticket_live_provider.rs"]
 mod live_provider;
+#[path = "support/objective_live.rs"]
+mod objective_live;
 #[path = "support/ticket_semantics.rs"]
 mod semantics;
 
