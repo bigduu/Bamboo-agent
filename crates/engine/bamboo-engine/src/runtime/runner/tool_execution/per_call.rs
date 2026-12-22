@@ -12,6 +12,7 @@ use bamboo_agent_core::tools::{
     ToolExecutor, ToolOutcome, ToolResult, ToolSchema,
 };
 use bamboo_agent_core::{AgentError, AgentEvent, Role, Session};
+use bamboo_domain::future::boxed_for_debug;
 use bamboo_domain::{
     AgentHookPoint, AgentRuntimeState, EffectiveCallableSet, HookPayload, HookResult,
     HookToolOutcome, SessionCallerReference, SESSION_COORDINATION_TOOL_NAME,
@@ -1660,7 +1661,10 @@ pub(super) async fn apply_tool_execution_outcome(
     );
     let noninteractive = crate::runtime::loop_control::suspension::active(ctx.config);
     let control = ctx.config.loop_control.as_ref();
-    let apply = apply_tool_execution_outcome_inner(ctx, outcome, raw_fingerprint);
+    // Observation scopes must poll the same operation. Keep its state out of
+    // both the scoped and direct poll frames in unoptimized builds.
+    let apply =
+        boxed_for_debug(|| apply_tool_execution_outcome_inner(ctx, outcome, raw_fingerprint));
     if let Some(control) = control {
         let (result, observation) =
             bamboo_agent_core::tools::observe_tool_suspension(noninteractive, apply).await;
@@ -1788,13 +1792,15 @@ async fn apply_tool_execution_outcome_inner(
     // Start can install its generation during owner apply above. Re-enter
     // the restriction now, before even its own native AfterTool hook runs.
     let noninteractive = crate::runtime::loop_control::suspension::active(ctx.config);
-    let apply = apply_completed_tool_execution_outcome(
-        ctx,
-        outcome,
-        feedback_cap,
-        loop_result_checkpointed,
-        raw_fingerprint,
-    );
+    let apply = boxed_for_debug(|| {
+        apply_completed_tool_execution_outcome(
+            ctx,
+            outcome,
+            feedback_cap,
+            loop_result_checkpointed,
+            raw_fingerprint,
+        )
+    });
     if noninteractive {
         apply_without_suspension(apply).await
     } else {
@@ -2162,28 +2168,31 @@ async fn apply_completed_tool_execution_outcome(
                 } else {
                     None
                 };
-                let apply_success = execution_paths::handle_successful_tool_result(
-                    execution_paths::SuccessPathContext {
-                        empty_running_poll: ctx.empty_running_poll,
-                        tool_call: ctx.tool_call,
-                        permission_replay_origin: outcome.permission_replay_origin.as_ref(),
-                        result: &result,
-                        task_progress_result,
-                        result_checkpointed: loop_result_checkpointed || mcp_receipt_checkpointed,
-                        event_tx: ctx.event_tx,
-                        metrics_collector: ctx.metrics_collector,
-                        session_id: ctx.session_id,
-                        round_id: ctx.round_id,
-                        round: ctx.round,
-                        session: ctx.session,
-                        tools: ctx.tools,
-                        session_flags: ctx.session_flags,
-                        config: ctx.config,
-                        task_context: ctx.task_context,
-                        state: ctx.state,
-                        tool_duration: outcome.tool_duration,
-                    },
-                );
+                let apply_success = boxed_for_debug(|| {
+                    execution_paths::handle_successful_tool_result(
+                        execution_paths::SuccessPathContext {
+                            empty_running_poll: ctx.empty_running_poll,
+                            tool_call: ctx.tool_call,
+                            permission_replay_origin: outcome.permission_replay_origin.as_ref(),
+                            result: &result,
+                            task_progress_result,
+                            result_checkpointed: loop_result_checkpointed
+                                || mcp_receipt_checkpointed,
+                            event_tx: ctx.event_tx,
+                            metrics_collector: ctx.metrics_collector,
+                            session_id: ctx.session_id,
+                            round_id: ctx.round_id,
+                            round: ctx.round,
+                            session: ctx.session,
+                            tools: ctx.tools,
+                            session_flags: ctx.session_flags,
+                            config: ctx.config,
+                            task_context: ctx.task_context,
+                            state: ctx.state,
+                            tool_duration: outcome.tool_duration,
+                        },
+                    )
+                });
                 if let Some(cancel) = loop_cancel {
                     // A blocked ToolComplete publisher must not outlive this
                     // execution's cancellation. Ordinary tools keep their path.

@@ -196,13 +196,13 @@ impl MetricsCollector {
     pub(crate) async fn reconcile_startup(
         &self,
         active_session_ids: &[String],
-        awaiting_response_session_ids: &[String],
+        awaiting_response_session_ids: Vec<String>,
     ) -> Result<(), MetricsError> {
         let (completion, receipt) = oneshot::channel();
         self.tx
             .send(CollectorCommand::ReconcileStartup {
                 active_session_ids: active_session_ids.to_vec(),
-                awaiting_response_session_ids: awaiting_response_session_ids.to_vec(),
+                awaiting_response_session_ids,
                 completion,
             })
             .map_err(|_| {

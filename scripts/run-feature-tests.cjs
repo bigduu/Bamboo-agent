@@ -604,7 +604,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // publication gates and additive test selections are unchanged.
 // #4609 shares listener parsing with the Ticket fixtures. The new Broker
 // and Host tests run in default actor_dispatch. Additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "a6d8573b72f2f3babc17773c6af350a2c20f8d824c525a550d17123fae9e4400";
+const FEATURE_SOURCE_SHA256 = "648545a2baadb0de6cc1182f5de3b6fbdb9513037223752430b8e55207c261b1";
+// Storage startup now separates recovery and index loading. The test-utils
+// attributes and their test ownership in v2.rs are unchanged.
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
@@ -860,6 +862,43 @@ function listCases(binary, options, execute) {
 function successfulCases(log) {
   return [...log.matchAll(/^test (.+) \.\.\. ok\r?$/gm)].map((match) => match[1]).sort();
 }
+// Reuse default harnesses. A stack overflow aborts the process, so give each
+// regression its own libtest thread and process, without changing normal runs.
+const STACK_CASES = {
+  "bamboo-engine": { shard: packageShard("bamboo-engine"), kind: "lib", target: "bamboo_engine", names: [
+    "external_agents::actor_adapter::tests::selected_cancelled_read_history_requires_checkpointed_complete_prefix",
+    "runtime::tests::connector_retry::connector_exhaustion_preserves_context_and_never_replays_successful_tools_or_user_input",
+  ] },
+  "bamboo-agent": { shard: "agent-core", kind: "lib", target: "bamboo_agent", names: [
+    "subagent_worker::tests::real_worker_tool_checkpoints_question_before_suspending",
+    "subagent_worker::tests::initial_actor_batch_is_ordered_and_admitted_before_first_provider_context",
+  ] },
+  "bamboo-server": { shard: "server-tests-0", kind: "test", target: "session_compaction", names: [
+    "compact_session_dispatches_every_strategy_and_commits_without_a_chat_turn",
+    "compact_switch_on_the_same_persisted_chat",
+    "dropping_compaction_preserves_the_run_and_releases_its_writer",
+    "history_edits_undo_and_reopen_are_fenced_and_preserve_new_turns",
+  ] },
+};
+
+function runStackCases(binary, names, options, execute = spawnSync) {
+  const stackBytes = 2 * 1024 * 1024;
+  return names.map(name => {
+    const result = execute(binary, ["--exact", name, "--test-threads=1", "--color=never"], {
+      cwd: options.cwd, env: { ...options.env, RUST_MIN_STACK: String(stackBytes) },
+      encoding: "utf8", timeout: 300_000, killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024,
+    });
+    const log = (result.stdout || "") + (result.stderr || "");
+    const passed = successfulCases(log);
+    const ok = !result.error && result.status === 0 && passed.length === 1 && passed[0] === name;
+    if (options.echoLog) {
+      process.stdout.write("2 MiB " + name + " " + (ok ? "passed" : "failed") + "\n");
+      if (!ok) process.stderr.write((result.error?.message || result.signal || "") + "\n" + log);
+    }
+    return { name, stackBytes, ok, status: result.status, signal: result.signal, error: result.error?.message };
+  });
+}
+
 function runSerialStorage(binary, options, execute = spawnSync) {
   const names = listCases(binary, options, execute);
   const selected = names.filter((name) => SERIAL_STORAGE_SELECTORS.some((filter) => name.includes(filter)));
@@ -1009,6 +1048,14 @@ function runFeatureTests({ root = process.cwd(), environment = process.env, exec
       run = cargo("default-" + owner.name, defaultShardArguments(owner, environment.BAMBOO_FEATURE_SHARD));
       run.receipt.catalog = catalog(run, owner);
       defaults.set(owner.name, run.receipt.catalog);
+      const stack = STACK_CASES[owner.name];
+      if (stack && env.BAMBOO_STACK_REGRESSIONS === "1" &&
+          (!env.BAMBOO_FEATURE_SHARD || stack.shard === env.BAMBOO_FEATURE_SHARD)) {
+        const binary = compiledExecutable(run.log, owner, env.CARGO_TARGET_DIR, stack.target, stack.kind);
+        checkpoint("stack-regressions", run.receipt.label);
+        run.receipt.stackCases = runStackCases(binary, stack.names, { ...packageOptions(owner, root, env), echoLog }, execute);
+        if (run.receipt.stackCases.some(item => !item.ok)) run.receipt.status ||= 1;
+      }
       if (owner.name === "bamboo-infrastructure") {
         assert.ok(run.receipt.catalog["lib/bamboo_infrastructure"]?.includes(DEFAULT_TELEMETRY_CASE),
           "Default-only production telemetry witness must remain compiled");
@@ -1136,7 +1183,7 @@ function runFeatureTests({ root = process.cwd(), environment = process.env, exec
   return { status, contexts, directory, packages: packages.map((item) => item.name) };
 }
 
-module.exports = { selectedPackages, sourceFeatureHash, cargoArguments, compiledExecutable, sshExecutable, runSerialStorage,
+module.exports = { STACK_CASES, runStackCases, selectedPackages, sourceFeatureHash, cargoArguments, compiledExecutable, sshExecutable, runSerialStorage,
   FEATURE_SHARDS, SERVER_FILTERS, SERVER_LIB_SHARDS, packageShard, integrationTargets, defaultShardArguments, selectShard,
   SERIAL_STORAGE_FAMILIES, SERIAL_STORAGE_FILTERS, SERIAL_STORAGE_SELECTORS, ROOT_BIRTH_CASES, PLANNER_SERIAL, runPlannerSerial,
   DEFAULT_TELEMETRY_CASE, FEATURE_SOURCE_SHA256, FEATURE_CONTEXTS, validateFeatureCatalog, runFeatureTests };
