@@ -60,28 +60,9 @@ impl Opportunity {
     }
 }
 
-fn candidate(board: &Snapshot, work: &Ticket) -> bool {
-    // Fail closed on orphaned or cyclic ancestry, even for a selected subtree.
-    let mut parent = work.parent.as_deref();
-    let mut remaining = board.tickets.len();
-    while let Some(id) = parent {
-        let Some(goal) = board.tickets.get(id) else {
-            return false;
-        };
-        if remaining == 0
-            || goal.kind != TicketKind::Goal
-            || goal.archived
-            || goal.paused
-            || goal.state == WorkState::Cancelled
-        {
-            return false;
-        }
-        remaining -= 1;
-        parent = goal.parent.as_deref();
-    }
+fn candidate(scope: &mut bamboo_tickets::ObjectiveScope<'_>, work: &Ticket) -> bool {
     work.kind == TicketKind::Work
-        && !work.archived
-        && !work.paused
+        && scope.is_open(work)
         && work.active_assignment.is_none()
         && !matches!(
             work.state,
@@ -103,12 +84,13 @@ pub fn discover(board: &Snapshot) -> BTreeMap<String, Opportunity> {
         })
         .map(|r| r.work_id.as_str())
         .collect();
+    let mut scope = board.objective_scope();
     let mut demand: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     let mut items = BTreeMap::new();
     for work in board
         .tickets
         .values()
-        .filter(|w| candidate(board, w) && !open.contains(w.id.as_str()))
+        .filter(|w| candidate(&mut scope, w) && !open.contains(w.id.as_str()))
     {
         if work.current_submission.is_some() {
             if board
@@ -155,7 +137,7 @@ pub fn discover(board: &Snapshot) -> BTreeMap<String, Opportunity> {
         if let Some(work) = board
             .tickets
             .get(id)
-            .filter(|w| candidate(board, w) && !open.contains(id))
+            .filter(|w| candidate(&mut scope, w) && !open.contains(id))
         {
             if !items
                 .get(id)
