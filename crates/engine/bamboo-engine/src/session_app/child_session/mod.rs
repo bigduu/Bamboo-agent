@@ -426,6 +426,13 @@ pub trait ChildSessionPort: Send + Sync {
     async fn is_child_idle_for_followup(&self, _child_id: &str) -> bool {
         false
     }
+    /// Members that opted out of automatic team reuse. No execution authority.
+    async fn unavailable_team_members(
+        &self,
+        _parent: &Session,
+    ) -> Option<Vec<(String, chrono::DateTime<chrono::Utc>)>> {
+        Some(Vec::new())
+    }
     /// Inspect the current physical stop observation for an authorized Child.
     async fn is_child_stop_unconfirmed(&self, _child: &Session) -> bool {
         false

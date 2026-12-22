@@ -11,6 +11,8 @@ use bamboo_tickets::{
     TicketService, WorkState,
 };
 
+#[path = "patrol/benchmark.rs"]
+mod benchmark;
 #[path = "patrol/evidence.rs"]
 mod evidence;
 #[path = "patrol/verification.rs"]
