@@ -1597,12 +1597,14 @@ pub fn check_permissions(
             )]))
         }
         "team_board" => match required_string_arg(args, "action")? {
-            "search" | "history" => Ok(None),
-            action @ ("post" | "edit" | "withdraw") => Ok(Some(vec![PermissionContext::new(
-                PermissionType::ExecuteCommand,
-                format!("team_board {action}"),
-                "Update shared state in this task tree",
-            )])),
+            "search" | "history" | "recruit" => Ok(None),
+            action @ ("post" | "edit" | "withdraw" | "claim" | "split" | "release") => {
+                Ok(Some(vec![PermissionContext::new(
+                    PermissionType::ExecuteCommand,
+                    format!("team_board {action}"),
+                    "Update shared state in this task tree",
+                )]))
+            }
             _ => Err(PermissionError::InvalidArguments(
                 "unsupported team_board action".into(),
             )),
@@ -3705,7 +3707,7 @@ mod tests {
 
     #[test]
     fn team_board_writes_have_private_contexts() {
-        for action in ["post", "edit", "withdraw"] {
+        for action in ["post", "edit", "withdraw", "claim", "split", "release"] {
             let contexts = check_permissions(
                 "team_board",
                 &json!({"action":action,"text":"hidden","key":"secret"}),
