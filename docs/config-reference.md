@@ -83,7 +83,7 @@ default. The full field list of `Config`:
 | `access_control` | `Option<AccessControlConfig>` | Password gate for the HTTP API/UI (`password_enabled`, hashed+salted). |
 | `features` | `FeatureFlags` | Runtime feature settings. New profiles enable manual Work recording and dispatch with one concurrent Work. `final_evidence_check` enables the single final-answer check described below. |
 | `stream_timeout` | `StreamTimeoutConfig` | Independent transport, first-semantic, and midstream-semantic watchdog deadlines. See below. |
-| `context_management` | `ContextManagementConfig` | Defaults to State First with exact history. Conversation summaries and prose-only message summaries are also available. |
+| `context_management` | `ContextManagementConfig` | Defaults to the exact-history retrieval window. Conversation summaries and prose-only message summaries are also available. |
 | `memory` | `Option<MemoryConfig>` | Memory/auto-dream/gardener settings. See below. |
 | `subagents` | `SubagentsConfig` | Sub-agent execution + the `claude_code` executor. See below. |
 | `cluster_fabric` | `ClusterFabricConfig` | Operator-managed remote nodes for deploying `broker-agent` workers over SSH; empty by default. SSH secrets encrypted at rest. |
@@ -719,7 +719,7 @@ not recommended.
 
 ## Context management
 
-`context_management` defaults to the `state_first` strategy with shared trigger/target
+`context_management` defaults to the `retrieval_window` strategy with shared trigger/target
 ratios of `0.80` and `0.25`. All four strategies calculate their effective token
 boundaries from the current model window, output allowance and safety margin;
 changing the history representation does not change that maintenance range.
@@ -736,7 +736,7 @@ Headless acceptance reminders do not request early archival.
 ```json
 {
   "context_management": {
-    "strategy": "state_first",
+    "strategy": "retrieval_window",
     "trigger_usage_ratio": 0.8,
     "target_usage_ratio": 0.25,
     "retrieval_window": {
@@ -749,7 +749,7 @@ Headless acceptance reminders do not request early archival.
 
 | Field | Default | What it does |
 |---|---|---|
-| `strategy` | `state_first` | `summary` preserves the current summarizer path. `message_summary` summarizes historical user and assistant prose and removes unpinned completed tool exchanges from the active model view. `retrieval_window` enables exact-history archival at the ordinary pre-turn pressure boundary. `state_first` uses the same archive and keeps current intent and recorded task state in the model context. |
+| `strategy` | `retrieval_window` | `summary` preserves the current summarizer path. `message_summary` summarizes historical user and assistant prose and removes unpinned completed tool exchanges from the active model view. `retrieval_window` enables exact-history archival at the ordinary pre-turn pressure boundary. `state_first` uses the same archive and keeps current intent and recorded task state in the model context. |
 | `prune_old_tool_outputs` | `false` | Experimental. For a persistent ordinary Root using `summary`, try shortening older build, test and search results before auto-summarizing. |
 | `trigger_usage_ratio` | `0.80` | Shared proactive compression upper bound relative to the smaller of the joint model window and any independent input ceiling. Output and safety headroom can move the effective trigger earlier. |
 | `target_usage_ratio` | `0.25` | Shared post-compression target on the same window. The effective target is rounded down to whole percentages and remains below the trigger. Required content must fit; the target is not silently raised. |
@@ -879,10 +879,10 @@ When switching a Session with an existing mixed-message summary, Bamboo rebuilds
 from the durable user/assistant prose rather than merging the old summary's tool
 details. Choose `summary` or `message_summary` through the Bamboo configuration
 API, file, or Lotus context-management settings to opt into summarization.
-A new configuration or an omitted strategy selects `state_first`. This also
-applies to older files that omitted their default. An explicit strategy is
-preserved, including `retrieval_window` saved by an earlier version. To use
-the exact archive without the state card, choose `retrieval_window`.
+New configurations and older files that omit the strategy use
+`retrieval_window`. Bamboo preserves any explicitly saved strategy,
+including `state_first`. Choose `state_first` to add a current-state card
+alongside the exact archive.
 Read `effective_context_strategy` from the configuration endpoint with
 `?effective_context_strategy=true` to confirm the active choice.
 
