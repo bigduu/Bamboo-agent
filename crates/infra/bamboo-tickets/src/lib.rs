@@ -24,7 +24,7 @@ pub use execution_budget::*;
 pub use file_reconciliation::*;
 pub use migration::*;
 pub use model::*;
-pub use objective::Outcome;
+pub use objective::{ObjectiveScope, Outcome};
 pub use project::*;
 pub use query::*;
 pub use resolution::*;

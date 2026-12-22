@@ -7,6 +7,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
+mod replan;
+
 pub const JOURNAL: &str = "runtime.supervisor_objectives_v1";
 const LIMIT: usize = 8;
 const MAX_DECISIONS: usize = 12;
@@ -17,6 +19,8 @@ struct Journal {
     operations: Vec<String>,
     decisions: Vec<String>,
     reason: String,
+    #[serde(default)]
+    recovery: replan::History,
 }
 
 fn owner(session: &Session) -> Option<String> {
@@ -35,9 +39,16 @@ fn owner(session: &Session) -> Option<String> {
     )
 }
 
+/// A late turn can still have the same Root identity after the user changes
+/// their request. Compare the human input in the durable control-plane read.
+pub fn same_objective(executing: &Session, current: &Session) -> bool {
+    owner(executing).is_some_and(|key| owner(current).as_ref() == Some(&key))
+}
+
 fn load(session: &Session) -> Option<Journal> {
     let journal: Journal = serde_json::from_str(session.metadata.get(JOURNAL)?).ok()?;
     (journal.owner == owner(session)?
+        && journal.recovery.valid()
         && journal.operations.len() <= LIMIT
         && journal.decisions.len() <= MAX_DECISIONS)
         .then_some(journal)
@@ -141,6 +152,9 @@ fn selected(board: &Snapshot, journal: &Journal) -> BTreeMap<String, Option<Stri
             let Some(work) = board.tickets.get(resolved) else {
                 continue;
             };
+            if !board.objective_open(work) {
+                continue;
+            }
             if let Some(assignment_id) = attempt {
                 let Some(a) = board.assignments.get(assignment_id) else {
                     continue;
@@ -178,6 +192,7 @@ pub fn reconcile(session: &mut Session, board: &Snapshot, capacity: usize) -> De
         return Decision::Stop;
     }
     let caller = SessionCallerReference::from(&*session);
+    let mut recovery = Vec::new();
     let mut checks = Vec::new();
     let mut actions = Vec::new();
     let mut ready = Vec::new();
@@ -188,7 +203,13 @@ pub fn reconcile(session: &mut Session, board: &Snapshot, capacity: usize) -> De
             continue;
         };
         let work = outcome.work;
-        if work.paused || work.archived || work.blocked.is_some() || outcome.accepted {
+        if work.paused || work.archived || outcome.accepted {
+            continue;
+        }
+        if work.blocked.is_some() {
+            if let Some(advice) = journal.recovery.observe(board, work, attempt.as_deref()) {
+                recovery.push(format!("Work {id:?}. {}", advice.instruction()));
+            }
             continue;
         }
         let Some(condition) = crate::ticket_progress::condition(&caller, board, work) else {
@@ -251,16 +272,36 @@ pub fn reconcile(session: &mut Session, board: &Snapshot, capacity: usize) -> De
     }
     let key =
         SessionMessageId::stable("objective-plan", &json!([ready, reviews, actions])).to_string();
-    let result = if !actions.is_empty() && !journal.decisions.contains(&key) {
+    // A new failure must not reissue an unchanged sibling's ready/review offer.
+    // Charge a combined offer once against the same objective-wide decision cap.
+    let fresh = !actions.is_empty() && !journal.decisions.contains(&key);
+    let result = if fresh || !recovery.is_empty() {
+        let key = if fresh {
+            key
+        } else {
+            SessionMessageId::stable("objective-replan", &json!(journal.recovery)).to_string()
+        };
         journal.decisions.push(key);
-        let reviews = json!(reviews);
-        Decision::Reconsider(format!(
-            "Current objective has ready work {ready:?} and verification needs {reviews}. \
-             Recheck the exact current state and capabilities. Advance authorized independent work within the original request. \
-             For verify or review, check the exact submission against original criteria using independent evidence. Worker claims are unverified. \
-             For correct, use the ledger's bounded rework for the failed check if authorized. For reconcile, report unresolved evidence and never retry uncertain effects. \
-             For await_owner or user_acceptance_required, leave acceptance to the user. Respect holds. Report blockers."
-        ))
+        let mut advice = if fresh {
+            let reviews = json!(reviews);
+            format!(
+                "Current objective has ready work {ready:?} and verification needs {reviews}. \
+                 Recheck the exact current state and capabilities. Advance authorized independent work within the original request. \
+                 For verify or review, check the exact submission against original criteria using independent evidence. Worker claims are unverified. \
+                 For correct, use the ledger's bounded rework for the failed check if authorized. For reconcile, report unresolved evidence and never retry uncertain effects. \
+                 For await_owner or user_acceptance_required, leave acceptance to the user. Respect holds. Report blockers."
+            )
+        } else {
+            String::new()
+        };
+        if !recovery.is_empty() {
+            if fresh {
+                advice.push(' ');
+            }
+            advice.push_str(&recovery.join(" "));
+            advice.push_str(" Preserve successful independent work. Check current state, remaining budget and user authority. Preflight the revised execution and verification requirements before a new dispatch. This observation does not authorize retries or override holds.");
+        }
+        Decision::Reconsider(advice)
     } else if checks.is_empty() {
         Decision::Stop
     } else {
@@ -287,6 +328,7 @@ pub fn reconcile(session: &mut Session, board: &Snapshot, capacity: usize) -> De
     journal.reason = match &result {
         Decision::Stop => "no_new_action",
         Decision::Await(_) => "waiting_for_ticket_change",
+        Decision::Reconsider(_) if !recovery.is_empty() => "replan",
         Decision::Reconsider(_) => "ready_or_review",
     }
     .into();

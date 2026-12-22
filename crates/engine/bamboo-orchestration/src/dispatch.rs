@@ -17,10 +17,21 @@ pub enum Route {
 /// No permissions here. Callers validate their own Manager binding, user
 /// selection, scan permit or scheduler grant on both sides of async I/O.
 pub fn eligible(snapshot: &Snapshot, project: &ProjectId, work: &Ticket, route: Route) -> bool {
+    eligible_in(&mut snapshot.objective_scope(), project, work, route)
+}
+
+pub(crate) fn eligible_in(
+    scope: &mut bamboo_tickets::ObjectiveScope<'_>,
+    project: &ProjectId,
+    work: &Ticket,
+    route: Route,
+) -> bool {
+    let snapshot = scope.board();
     snapshot.project.links.get(&work.id) == Some(project)
         && work.kind == TicketKind::Work
         && (work.state == WorkState::Ready
             || route == Route::Project && work.state == WorkState::Draft)
+        && scope.is_open(work)
         && !work.archived
         && !work.paused
         && work.blocked.is_none()
@@ -30,7 +41,7 @@ pub fn eligible(snapshot: &Snapshot, project: &ProjectId, work: &Ticket, route: 
             // Managed runs derive their file scope from the brief. Ready
             // dispatch has a separate, explicitly granted workspace and
             // write roots. Its Host preflight and Ticket Start validate them.
-            Route::Project | Route::Scan => crate::project_scan::blocker(snapshot, work),
+            Route::Project | Route::Scan => crate::project_scan::open_work_blocker(snapshot, work),
             Route::Ready => crate::project_scan::prerequisite_blocker(snapshot, work),
         }
         .is_none()

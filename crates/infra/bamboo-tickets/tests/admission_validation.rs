@@ -227,3 +227,47 @@ fn file_capable_start_requires_canonical_nonempty_directory_roots() {
         "no workspace / empty / symlink / file / canonical directory"
     );
 }
+
+#[test]
+fn preview_exercises_the_real_start_checks_without_claiming_the_ticket() {
+    let (_dir, service, authority) = fixture();
+    let work = execute(&service, &authority, "create", create(contract()))
+        .unwrap()
+        .ids["w"]
+        .clone();
+    let start = service
+        .prepare_command(
+            &authority,
+            "single",
+            vec![Operation::Start {
+                work_id: work,
+                temp_id: "assignment".into(),
+                workspace: None,
+            }],
+        )
+        .unwrap();
+    let before = service.published().unwrap();
+    let blocked = service
+        .clone()
+        .with_work_start_check(|_| Err(Error::ResourceBlocked("busy".into())));
+    assert!(matches!(
+        blocked.preview_start(&authority, &start, None),
+        Err(Error::ResourceBlocked(_))
+    ));
+    service.preview_start(&authority, &start, None).unwrap();
+    assert_eq!(
+        canonical_bytes(&before).unwrap(),
+        canonical_bytes(&service.published().unwrap()).unwrap()
+    );
+    service.work_dispatch(&authority, &start).unwrap();
+    assert!(matches!(
+        service.preview_start(&authority, &start, None),
+        Err(Error::IdempotencyConflict)
+    ));
+    let mut stale = start;
+    stale.operation_id = "stale".into();
+    assert!(matches!(
+        service.preview_start(&authority, &stale, None),
+        Err(Error::RevisionConflict)
+    ));
+}

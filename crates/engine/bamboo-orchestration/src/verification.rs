@@ -57,8 +57,7 @@ pub(crate) fn assess_with_completion(
     let work = board.tickets.get(&selected.id)?;
     if work.kind != TicketKind::Work
         || work.scope_id != board.binding.scope_id
-        || work.archived
-        || work.paused
+        || !board.objective_open(work)
         || work.blocked.is_some()
         || work.record_revision != selected.record_revision
         || work.generation != selected.generation

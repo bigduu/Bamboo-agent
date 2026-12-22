@@ -9,7 +9,7 @@ use bamboo_domain::{
     SessionMessageKind, SessionMessageSource, SessionRuntimeInstruction, TokenUsage,
 };
 use bamboo_llm::work_text::{self, WorkTextClient, WorkTextReply};
-use bamboo_orchestration::project_scan as policy;
+use bamboo_orchestration::{project_scan as policy, scheduling};
 use chrono::{DateTime, Duration, Utc};
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
@@ -484,7 +484,8 @@ async fn select_work<'a>(
         .values()
         .filter(|work| policy::ready_card(snapshot, &project.id, work))
         .collect::<Vec<_>>();
-    ready.sort_unstable_by(|a, b| policy::order(a).cmp(&policy::order(b)));
+    let schedule = scheduling::Schedule::new(snapshot);
+    ready.sort_unstable_by_key(|work| schedule.rank(work));
     let mut first_blocked = None;
     let mut workspaces = None;
     for work in ready {
@@ -616,9 +617,10 @@ async fn scan_workspace(
     let available = candidates
         .iter()
         .filter(|workspace| {
-            snapshot
-                .verify_handoff_checkout_released(None, Path::new(&workspace.worktree))
-                .is_ok()
+            scheduling::workspace_available(snapshot, workspace, None)
+                && snapshot
+                    .verify_handoff_checkout_released(None, Path::new(&workspace.worktree))
+                    .is_ok()
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -926,7 +928,7 @@ impl TicketApplication {
                             .await?;
                         refresh = false;
                     }
-                    committed |= tickets.project_scan_pass(&shutdown).await?;
+                    committed |= tickets.project_scan_pass(&shutdown, &observed).await?;
                     Ok(committed)
                 };
                 tokio::select! {
@@ -1000,22 +1002,40 @@ impl TicketApplication {
         Ok(changed)
     }
 
-    async fn take_scan_project(&self, now: DateTime<Utc>) -> Result<Option<(ProjectId, Uuid)>> {
+    async fn take_scan_project(
+        &self,
+        now: DateTime<Utc>,
+        observed: &policy::ScanReadiness,
+    ) -> Result<Option<(ProjectId, Uuid)>> {
         if !ScanFile::path(&self.root).try_exists()? {
             return Ok(None);
         }
         let (_guard, mut file) = self.open_scheduled_scan_file().await?;
-        let next = file
+        let due = file
             .saved
             .projects
-            .iter_mut()
-            .filter(|(_, entry)| {
-                entry.mode == Mode::Enabled && entry.next_due().is_some_and(|next| next <= now)
+            .iter()
+            .filter(|(_, entry)| entry.mode == Mode::Enabled)
+            .filter_map(|(project, entry)| {
+                let at = entry.next_due()?;
+                (at <= now).then_some((at, project, entry.handoff.is_some()))
             })
-            .min_by_key(|(_, entry)| entry.next_due());
-        let Some((project, entry)) = next else {
+            .collect::<Vec<_>>();
+        // Reconcile committed handoffs before new scans. Preserve FIFO when
+        // scans fall a full interval behind or the ledger is unavailable.
+        let Some(&(at, oldest, restoring)) =
+            due.iter().min_by_key(|(at, _, pending)| (!pending, *at))
+        else {
             return Ok(None);
         };
+        let preferred = if due.len() > 1 && !restoring && now - at < INTERVAL {
+            let permitted = due.iter().map(|(_, id, _)| (*id).clone()).collect();
+            observed.preferred_project(&permitted)
+        } else {
+            None
+        };
+        let project = preferred.as_ref().unwrap_or(oldest);
+        let entry = file.saved.projects.get_mut(project).expect("due Project");
         let selected = (project.clone(), entry.epoch);
         if entry
             .call
@@ -1036,10 +1056,15 @@ impl TicketApplication {
         Ok(Some(selected))
     }
 
-    async fn project_scan_pass(self: &Arc<Self>, shutdown: &CancellationToken) -> Result<bool> {
+    async fn project_scan_pass(
+        self: &Arc<Self>,
+        shutdown: &CancellationToken,
+        observed: &policy::ScanReadiness,
+    ) -> Result<bool> {
         let mut committed = false;
         for _ in 0..MAX_SCANS_PER_PASS {
-            let Some((project_id, epoch)) = self.take_scan_project(Utc::now()).await? else {
+            let Some((project_id, epoch)) = self.take_scan_project(Utc::now(), observed).await?
+            else {
                 break;
             };
             self.scan_project(project_id, epoch, shutdown).await?;
@@ -1807,7 +1832,8 @@ mod tests {
     async fn scheduled_writers_wait_without_blocking_controls_and_reload_after_a_pause() {
         let (root, app, project) = scheduled_project().await;
         let mut writer = ScanFile::open(root.path()).unwrap();
-        let scan = app.take_scan_project(Utc::now());
+        let observed = policy::ScanReadiness::default();
+        let scan = app.take_scan_project(Utc::now(), &observed);
         let report = app.deliver_dispatch_report();
         tokio::pin!(scan, report);
         let scan_waiting = futures::poll!(&mut scan).is_pending();
@@ -1835,8 +1861,11 @@ mod tests {
         let epoch = writer.saved.projects[&project].epoch;
         let now = Utc::now();
         let start = tokio::time::Instant::now();
-        let (scan, report) =
-            tokio::join!(app.take_scan_project(now), app.deliver_dispatch_report());
+        let observed = policy::ScanReadiness::default();
+        let (scan, report) = tokio::join!(
+            app.take_scan_project(now, &observed),
+            app.deliver_dispatch_report()
+        );
         assert!(matches!(scan, Err(Error::RevisionConflict)));
         assert!(matches!(report, Err(Error::RevisionConflict)));
         assert_eq!(start.elapsed(), SCHEDULED_SCAN_LOCK_WAIT);
@@ -1851,7 +1880,7 @@ mod tests {
         // Waiting for a local writer also shares the same bounded budget.
         let local = app.project_scan_lock.lock().await;
         let start = tokio::time::Instant::now();
-        let blocked = app.take_scan_project(now).await;
+        let blocked = app.take_scan_project(now, &observed).await;
         drop(local);
         assert!(matches!(blocked, Err(Error::RevisionConflict)));
         assert_eq!(start.elapsed(), SCHEDULED_SCAN_LOCK_WAIT);
@@ -1860,11 +1889,11 @@ mod tests {
             .unwrap();
         assert!(writes.deferred);
 
-        let recovered = app.take_scan_project(now).await.unwrap();
+        let recovered = app.take_scan_project(now, &observed).await.unwrap();
         assert_eq!(recovered, Some((project, epoch)));
         writes.record("scan", Ok(recovered.is_some())).unwrap();
         assert!(!writes.deferred);
-        assert_eq!(app.take_scan_project(now).await.unwrap(), None);
+        assert_eq!(app.take_scan_project(now, &observed).await.unwrap(), None);
     }
 
     #[tokio::test]
@@ -1873,7 +1902,9 @@ mod tests {
         let epoch = ScanFile::open(root.path()).unwrap().saved.projects[&project].epoch;
         let now = Utc::now();
         assert_eq!(
-            app.take_scan_project(now).await.unwrap(),
+            app.take_scan_project(now, &policy::ScanReadiness::default())
+                .await
+                .unwrap(),
             Some((project.clone(), epoch))
         );
 

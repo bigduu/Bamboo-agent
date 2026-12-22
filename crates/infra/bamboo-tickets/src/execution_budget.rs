@@ -148,6 +148,58 @@ pub struct WorkTokenBudget {
     pub configurations: BTreeMap<u64, WorkTokenConfiguration>,
 }
 
+impl WorkTokenBudget {
+    fn daily_usage(&self, day: u64) -> u64 {
+        if Some(day) == self.current_utc_day {
+            self.daily_charged
+        } else {
+            0
+        }
+    }
+
+    /// Observe capacity only. The authoritative reservation rechecks the full
+    /// request under the Ticket lock before a provider call.
+    pub fn check_capacity(
+        &self,
+        work_id: &str,
+        tokens: u64,
+        now_ms: u64,
+    ) -> Result<Option<WorkTokenBlock>> {
+        if self.last_reservation_ms.is_some_and(|last| now_ms < last) {
+            return Err(Error::ResourceBlocked("Work token clock regressed".into()));
+        }
+        if self
+            .reservations
+            .values()
+            .any(|record| record.over_cap_usage.is_some())
+        {
+            return Ok(Some(WorkTokenBlock::Accounting));
+        }
+        if self.reservations.len() >= MAX_RECORDS {
+            return Ok(Some(WorkTokenBlock::Capacity));
+        }
+        let used = self.work_charged.get(work_id).copied().unwrap_or(0);
+        let day = now_ms / DAY_MS;
+        let daily = self.daily_usage(day);
+        if let Some(limits) = &self.limits {
+            if limits
+                .work_tokens
+                .get(work_id)
+                .is_none_or(|limit| tokens > limit.saturating_sub(used))
+            {
+                return Ok(Some(WorkTokenBlock::Work));
+            }
+            if tokens > limits.utc_day_tokens.saturating_sub(daily) {
+                return Ok(Some(WorkTokenBlock::Daily));
+            }
+            if tokens > limits.total_tokens.saturating_sub(self.total_charged) {
+                return Ok(Some(WorkTokenBlock::Total));
+            }
+        }
+        Ok(None)
+    }
+}
+
 fn invalid(message: &str) -> Error {
     Error::InvalidTransition(message.into())
 }
@@ -664,46 +716,12 @@ impl TicketService {
             return Err(Error::RevisionConflict);
         }
         current_attempt(snapshot, request)?;
-        if budget.last_reservation_ms.is_some_and(|last| now_ms < last) {
-            return Err(Error::ResourceBlocked("Work token clock regressed".into()));
-        }
-        if budget
-            .reservations
-            .values()
-            .any(|record| record.over_cap_usage.is_some())
-        {
-            return Ok(WorkTokenSubmission::Blocked(WorkTokenBlock::Accounting));
-        }
-        if budget.reservations.len() >= MAX_RECORDS {
-            return Ok(WorkTokenSubmission::Blocked(WorkTokenBlock::Capacity));
-        }
         let tokens = u64::from(request.input_cap) + u64::from(request.output_cap);
-        let used = budget
-            .work_charged
-            .get(&request.work_id)
-            .copied()
-            .unwrap_or(0);
-        let day = now_ms / DAY_MS;
-        let daily = if Some(day) == budget.current_utc_day {
-            budget.daily_charged
-        } else {
-            0
-        };
-        if let Some(limits) = &budget.limits {
-            if limits
-                .work_tokens
-                .get(&request.work_id)
-                .is_none_or(|limit| tokens > limit.saturating_sub(used))
-            {
-                return Ok(WorkTokenSubmission::Blocked(WorkTokenBlock::Work));
-            }
-            if tokens > limits.utc_day_tokens.saturating_sub(daily) {
-                return Ok(WorkTokenSubmission::Blocked(WorkTokenBlock::Daily));
-            }
-            if tokens > limits.total_tokens.saturating_sub(budget.total_charged) {
-                return Ok(WorkTokenSubmission::Blocked(WorkTokenBlock::Total));
-            }
+        if let Some(block) = budget.check_capacity(&request.work_id, tokens, now_ms)? {
+            return Ok(WorkTokenSubmission::Blocked(block));
         }
+        let day = now_ms / DAY_MS;
+        let daily = budget.daily_usage(day);
         let record = WorkTokenReservation {
             request: request.clone(),
             receipt: content_hash(&canonical_bytes(&(&snapshot.binding, request))?),

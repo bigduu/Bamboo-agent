@@ -29,6 +29,7 @@ pub mod skill_runtime;
 pub mod sub_agent;
 mod sub_agent_facade;
 pub mod surface;
+mod team_board;
 
 pub use archive::ArchiveContextTool;
 pub use ask_agent::AskAgentTool;
