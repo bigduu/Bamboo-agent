@@ -1861,7 +1861,7 @@ dependencies = [
  "clap",
  "crossterm",
  "futures",
- "nsh-core",
+ "nsh-core 0.9.0",
  "nsh-platform-tui",
  "objc2",
  "objc2-app-kit",
@@ -5707,9 +5707,9 @@ dependencies = [
 
 [[package]]
 name = "nsh-base"
-version = "0.9.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f3ae811d476a63b86f9f72e9faeb79fb5142905aa56fc1a1226dc3cacb9225f"
+checksum = "265ec0e2f37cf71719f59a79d64e295cdf4e4adfbb34c2911d938d3713ee2059"
 dependencies = [
  "chrono",
  "html5ever",
@@ -5717,7 +5717,7 @@ dependencies = [
  "log",
  "markdown",
  "markup5ever_rcdom",
- "nsh-core",
+ "nsh-core 0.10.1",
  "regex",
  "regex-cursor",
  "regex-syntax",
@@ -5745,7 +5745,37 @@ dependencies = [
  "imagesize",
  "libc",
  "log",
- "nsh-macros",
+ "nsh-macros 0.9.0",
+ "ordered-float 5.5.1",
+ "percent-encoding",
+ "rust-i18n",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "skrifa",
+ "taffy",
+ "tokio",
+ "unicode-linebreak",
+ "unicode-properties",
+ "url",
+ "windows-sys 0.61.2",
+ "wuff",
+]
+
+[[package]]
+name = "nsh-core"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1899531bfae6353441adb749ea2a1bb1029ee33cb54e84652b4591d70692af3"
+dependencies = [
+ "cap-std",
+ "crc32fast",
+ "httpdate",
+ "imagesize",
+ "libc",
+ "log",
+ "nsh-macros 0.10.1",
  "ordered-float 5.5.1",
  "percent-encoding",
  "rust-i18n",
@@ -5765,15 +5795,15 @@ dependencies = [
 
 [[package]]
 name = "nsh-engine"
-version = "0.9.0"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "519774552341f7d9a400e0d23448dd8af9f888209a1e91c884a80f0550979aa7"
+checksum = "4cbde9ae777187460fcbab1f6562d1c9dc7fd10074b1605fed47845f857152ad"
 dependencies = [
  "crossbeam-channel",
  "env_filter",
  "libc",
  "log",
- "nsh-core",
+ "nsh-core 0.10.1",
  "objc2",
  "objc2-io-surface",
  "rustc-hash",
@@ -5797,17 +5827,31 @@ dependencies = [
 ]
 
 [[package]]
-name = "nsh-platform-tui"
-version = "0.9.0"
+name = "nsh-macros"
+version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "702fe35cbe8d20e1febd4b0c87ffe87e6a2c6fab6fcef15854e6034f5b4fe700"
+checksum = "0ce2ae5d1cade993724f7a48b0e2c81dc9eae1a2942f172513948ce19a7d2e81"
+dependencies = [
+ "imagesize",
+ "proc-macro2",
+ "quote",
+ "skrifa",
+ "syn 2.0.118",
+ "wuff",
+]
+
+[[package]]
+name = "nsh-platform-tui"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6b715dfff47192360bc96121f6779e0cba25b02c0b59de23a00cf1bf4e6ddfa2"
 dependencies = [
  "base64 0.22.1",
  "crossbeam-channel",
  "image",
  "log",
  "nsh-base",
- "nsh-core",
+ "nsh-core 0.10.1",
  "nsh-engine",
  "ratatui-core",
  "ratatui-widgets",
