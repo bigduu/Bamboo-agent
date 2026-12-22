@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="442" viewBox="0 0 960 442" role="img" aria-labelledby="title">
+<title id="title">班布读取 README.md 并返回测试命令</title>
+<style>
+text {font-family:system-ui,"PingFang SC","Microsoft YaHei",sans-serif;font-size:22px;fill:#eaf6f0}
+.mono {font-family:ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+.muted {fill:#a7bebc;font-size:19px}
+.green {fill:#8aebbc}
+.bold {font-weight:650}
+@media (prefers-reduced-motion:no-preference) {
+ .one {animation:first 9s infinite} .two {animation:second 9s infinite}
+ .three {animation:third 9s infinite} .four {animation:fourth 9s infinite}
+ .progress {animation:fill 9s linear infinite}
+}
+@keyframes first {0%,9%{opacity:.2} 14%,95%{opacity:1} 100%{opacity:.2}}
+@keyframes second {0%,23%{opacity:.14} 28%,95%{opacity:1} 100%{opacity:.14}}
+@keyframes third {0%,39%{opacity:.14} 44%,95%{opacity:1} 100%{opacity:.14}}
+@keyframes fourth {0%,54%{opacity:.05} 61%,95%{opacity:1} 100%{opacity:.05}}
+@keyframes fill {from{transform:scaleX(0)} 96%,100%{transform:scaleX(1)}}
+</style>
+<rect width="960" height="442" rx="18" fill="#101c23"/>
+<circle cx="42" cy="35" r="7" fill="#8aebbc"/>
+<text x="62" y="42" class="bold">Bamboo CLI</text>
+<text x="925" y="42" class="mono muted" text-anchor="end">~/slug-lab</text>
+<path d="M0 67H960 M0 162H960" stroke="#34474e"/>
+<text x="32" y="107" class="mono"><tspan class="green">$</tspan> bamboo --stream-json -p \</text>
+<text x="60" y="138" fill="#fff">"读 README.md，只返回测试命令。"</text>
+<path d="M53 210V384" fill="none" stroke="#395452" stroke-width="3"/>
+<g class="one" transform="translate(0 210)">
+  <circle cx="53" r="9" fill="#8aebbc"/>
+  <text x="83" y="7" class="mono green">session_started</text>
+  <text x="367" y="7" class="">新建会话</text>
+</g>
+<g class="two" transform="translate(0 268)">
+  <circle cx="53" r="9" fill="#8aebbc"/>
+  <text x="83" y="7" class="mono green">tool_start</text>
+  <text x="367" y="7" class="">读取  ·  README.md</text>
+</g>
+<g class="three" transform="translate(0 326)">
+  <circle cx="53" r="9" fill="#8aebbc"/>
+  <text x="83" y="7" class="mono green">tool_complete</text>
+  <text x="367" y="7" class="">返回文件内容</text>
+</g>
+<g class="four" transform="translate(0 384)">
+  <circle cx="53" r="9" fill="#8aebbc"/>
+  <text x="83" y="7" class="mono green">result</text>
+  <text x="367" y="7" class="mono bold">python3 -m unittest discover -s tests</text>
+</g>
+
+<g transform="translate(30 425)">
+ <rect width="900" height="3" fill="#314650"/>
+ <rect class="progress" width="900" height="3" fill="#76dfb0"/>
+</g>
+</svg>

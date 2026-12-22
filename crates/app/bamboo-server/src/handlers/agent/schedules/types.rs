@@ -173,6 +173,8 @@ pub struct ScheduleRunRecordView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_message_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workflow_run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_lag_ms: Option<u64>,
@@ -193,6 +195,7 @@ impl From<ScheduleRunRecord> for ScheduleRunRecordView {
             status: value.status,
             outcome_reason: value.outcome_reason,
             session_id: value.session_id,
+            task_message_id: value.task_message_id,
             workflow_run_id: value.workflow_run_id,
             dispatch_lag_ms: value.dispatch_lag_ms,
             execution_duration_ms: value.execution_duration_ms,
@@ -440,6 +443,7 @@ mod tests {
             terminal_marker: None,
             session_id: None,
             session_created_at: None,
+            task_message_id: None,
             workflow_run_id: None,
             dispatch_lag_ms: Some(15),
             execution_duration_ms: None,
@@ -447,6 +451,7 @@ mod tests {
         };
         let view = ScheduleRunRecordView::from(record);
         let json = serde_json::to_string(&view).unwrap();
+        assert!(!json.contains("task_message_id"));
         assert!(json.contains("\"run_id\":\"run-1\""));
         assert!(json.contains("\"status\":\"queued\""));
         assert!(json.contains("\"dispatch_lag_ms\":15"));
