@@ -9,6 +9,139 @@ use serde_json::{json, Value};
 use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 
 #[tokio::test]
+async fn tool_history_masks_values_and_preserves_tool_contracts_on_the_wire() {
+    use bamboo_domain::{FunctionCall, FunctionSchema, ToolCall, ToolSchema};
+    let mut config = Config::default();
+    config.http_proxy = "http://127.0.0.1:9".into();
+    config
+        .keyword_masking
+        .entries
+        .push(KeywordEntry::exact("fixture"));
+    let args = r#"{"fixture":"f\u0069xture","name":"fixture"}"#;
+    let messages = [
+        Message::user("check"),
+        Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: "call_fixture".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "fixture_fn".into(),
+                    arguments: args.into(),
+                },
+            }]),
+        ),
+        Message::tool_result("call_fixture", args),
+    ];
+    let tools = [ToolSchema {
+        schema_type: "function".into(),
+        function: FunctionSchema {
+            name: "fixture_fn".into(),
+            description: "check fixture".into(),
+            parameters: json!({"type":"object","properties":{"fixture":{"type":"string"},"name":{"type":"string"}},"required":["fixture","name"]}),
+        },
+    }];
+    for (kind, responses, function, declaration, schema, argument) in [
+        (
+            "openai",
+            false,
+            "/messages/1/tool_calls/0/function",
+            "/tools/0/function",
+            "parameters",
+            "arguments",
+        ),
+        (
+            "openai",
+            true,
+            "/input/1",
+            "/tools/0",
+            "parameters",
+            "arguments",
+        ),
+        (
+            "anthropic",
+            false,
+            "/messages/1/content/0",
+            "/tools/0",
+            "input_schema",
+            "input",
+        ),
+        (
+            "gemini",
+            false,
+            "/contents/1/parts/0/functionCall",
+            "/tools/0/functionDeclarations/0",
+            "parametersJsonSchema",
+            "args",
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("fixture response"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let instance = serde_json::from_value(json!({
+            "provider_type": kind, "enabled": true, "api_key": "fixture-key",
+            "base_url": server.uri(),
+            "responses_only_models": if responses { vec!["fixture-model"] } else { vec![] },
+        }))
+        .unwrap();
+        let provider = create_provider_from_instance(&config, &instance, std::env::temp_dir())
+            .await
+            .unwrap();
+        assert!(provider
+            .chat_stream_with_options(&messages, &tools, Some(64), "fixture-model", None)
+            .await
+            .is_err());
+        let requests = server.received_requests().await.unwrap();
+        let body: Value = requests[0].body_json().unwrap();
+        let call = body
+            .pointer(function)
+            .unwrap_or_else(|| panic!("{function} in {body}"));
+        let tool = body
+            .pointer(declaration)
+            .unwrap_or_else(|| panic!("{declaration} in {body}"));
+        assert_eq!(call["name"], "fixture_fn");
+        assert_eq!(tool["name"], "fixture_fn");
+        assert_eq!(tool["description"], "check [MASKED]");
+        assert_eq!(
+            tool[schema]["required"],
+            json!(["fixture", "name"]),
+            "{body}"
+        );
+        let result = match kind {
+            "gemini" => "/contents/2/parts/0/functionResponse/response",
+            "anthropic" => "/messages/2/content/0/content",
+            _ if responses => "/input/2/output",
+            _ => "/messages/2/content",
+        };
+        for doc in [
+            &call[argument],
+            body.pointer(result)
+                .unwrap_or_else(|| panic!("{result} in {body}")),
+        ] {
+            let value: Value = match doc.as_str() {
+                Some(encoded) => serde_json::from_str(encoded).unwrap(),
+                None => doc.clone(),
+            };
+            assert_eq!(
+                value,
+                json!({"fixture":"[MASKED]","name":"[MASKED]"}),
+                "{body}"
+            );
+        }
+        assert_eq!(
+            messages[1].tool_calls.as_ref().unwrap()[0]
+                .function
+                .arguments,
+            args
+        );
+        assert_eq!(messages[2].content, args);
+    }
+}
+
+#[tokio::test]
 async fn manual_preview_matches_final_provider_text_without_touching_identifiers() {
     let sample = "demo 青熊示例!";
     let mut config = Config::default();
