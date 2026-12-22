@@ -606,9 +606,11 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // and Host tests run in default actor_dispatch. Additive cases are unchanged.
 // #4632 changes the default strategy in Config and its existing coverage.
 // Feature gates and additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "2fe30d1b72c88ddecd5ff328f45f3093dc37220117cf673dadcae7d0ea2425d9";
 // Storage startup now separates recovery and index loading. The test-utils
 // attributes and their test ownership in v2.rs are unchanged.
+
+// The notify 9 stale unwatch regression runs in default bamboo-storage (packages-0).
+const FEATURE_SOURCE_SHA256 = "57e7b74e2db2776e81e5893d46b79354abc78d416400a6b3379922ba76f719dd";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
