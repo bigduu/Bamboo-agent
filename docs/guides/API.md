@@ -1026,7 +1026,12 @@ stdin, or stop the process with a lone Ctrl-C. Direct HTTP calls to either
 tool require the owning Bamboo `session_id` in the request. The `session_id`
 parameter of `write_stdin` is the handle returned by `exec_command`.
 
-To stop an exact monitored command in a suspended chat, the Host owner can
+New command handles stay under model control. An empty `write_stdin` call
+waits up to its requested yield interval. Use the returned output and status
+to decide when to check again. The Host does not suspend the chat or wake it
+when the command exits.
+
+For a chat suspended on a command by an earlier version, the Host owner can
 send `POST /api/v1/sessions/{session_id}/background-command-wait/cancel` with
 `{"exec_session_id":"<command UUID>"}`. A confirmed stop returns `200` with
 `{"status":"cancelled","exec_session_id":"<command UUID>"}`. `409` means

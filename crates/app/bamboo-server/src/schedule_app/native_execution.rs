@@ -186,9 +186,14 @@ impl NativeScheduleExecution {
         let run_id = registration.execution_run_id.clone();
         let schedule_run_id = registration.run_id.clone();
         let store = self.context.schedule_store.clone();
+        #[cfg(all(test, unix))]
+        let legacy_hook = handoff.clone();
         let before: SessionCompletionHook = Box::new(
             move |outcome: SessionExecutionOutcome, session: &mut Session| {
                 Box::pin(async move {
+                    #[cfg(all(test, unix))]
+                    tests::restore_legacy_fixture(&schedule_run_id, &run_id, session, &legacy_hook)
+                        .await;
                     let status = if outcome.success && background_wait_handle(session).is_some() {
                         #[cfg(all(test, unix))]
                         tests::pause_before_handoff(&schedule_run_id).await;

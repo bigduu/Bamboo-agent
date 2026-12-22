@@ -19,6 +19,59 @@ fn compact_wait_routes_to_the_existing_native_wait_without_launching() {
 }
 
 #[test]
+fn compact_wait_excludes_processes_without_disabling_child_or_delivery_conditions() {
+    let schema = parameters_schema();
+    let until = &schema["properties"]["until"]["properties"];
+    let kinds = &until["conditions"]["items"]["properties"]["kind"]["enum"];
+    assert!(kinds
+        .as_array()
+        .unwrap()
+        .contains(&json!("child_completed")));
+    assert_eq!(
+        until["delivery_v3"]["properties"]["source"]["properties"]["provider"]["enum"],
+        json!(["github", "gitlab", "ticket"])
+    );
+    for kind in ["process_exited", "process_succeeded"] {
+        assert!(!schema.to_string().contains(kind));
+        let process = json!({"kind":kind,"target":"owned-process"});
+        for wait in [
+            json!({"deadline_ms":5000, "conditions":[process]}),
+            json!({"deadline_ms":5000, "mode":"any", "conditions":[
+                {"kind":"child_completed","target":"child"}, process
+            ]}),
+            json!({"deadline_ms":5000, "delivery":true, "delivery_task":"build",
+                "delivery_v3":{"id":"check","revision":1,"source":{"provider":"host"}},
+                "conditions":[process]}),
+        ] {
+            assert!(matches!(
+                normalize(json!({"intent":"wait","until":wait})),
+                Err(ToolError::InvalidArguments(reason)) if reason.contains("write_stdin")
+            ));
+        }
+    }
+}
+
+#[test]
+fn compact_wait_rejects_non_child_targets_with_bounded_command_guidance() {
+    use child_session::ChildSessionError;
+    for error in [
+        ChildSessionError::NotFound("private-command".into()),
+        ChildSessionError::NotChildSession("private-root".into()),
+        ChildSessionError::NotChildOfParent {
+            child_id: "private-child".into(),
+            parent_id: "private-parent".into(),
+        },
+    ] {
+        assert!(matches!(
+            finish(Some(Projection::Wait), Err(wait_target_rejection(error))),
+            Err(ToolError::InvalidArguments(reason))
+                if reason.contains("direct Child") && reason.contains("write_stdin")
+                    && !reason.contains("private")
+        ));
+    }
+}
+
+#[test]
 fn compact_wait_rejects_launch_reply_and_policy_arguments() {
     for extra in [
         json!({"message":"retry"}),

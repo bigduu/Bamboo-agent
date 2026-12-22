@@ -1786,99 +1786,6 @@ async fn maybe_suspend_for_outstanding_bash(
     Some(outcome)
 }
 
-/// Commit the command wait before starting the Host monitor.
-async fn maybe_suspend_for_background_exec(
-    session: &mut Session,
-    config: &AgentLoopConfig,
-    runtime: &mut AgentRuntimeState,
-    event_tx: &mpsc::Sender<AgentEvent>,
-    handle: &str,
-) -> std::io::Result<bool> {
-    if !crate::runtime::runner::tool_execution::background_exec_handoff_active(
-        session, runtime, config,
-    ) {
-        return Ok(false);
-    }
-    if let Some(wait) = runtime.waiting_for_bash.as_ref() {
-        // A Human follow-up may poll an exec already handed off in a previous
-        // turn. Let terminal wait reconciliation restore this suspension if
-        // the durable monitor still owns it.
-        return Ok(matches!(wait.bash_ids.as_slice(), [id] if id == handle)
-            && session
-                .metadata
-                .get("runtime.background_exec_id")
-                .is_some_and(|id| id == handle));
-    }
-    let (Some(persistence), Some(hook)) = (
-        config.persistence.as_ref(),
-        config.bash_resume_hook.as_ref(),
-    ) else {
-        return Ok(false);
-    };
-    if !hook.supports_background_exec() {
-        return Ok(false);
-    }
-    let Some(job) = bamboo_tools::tools::exec_command::reserve_background_job(&session.id, handle)
-    else {
-        return Ok(false);
-    };
-    let mut candidate = session.clone();
-    let mut waiting_runtime = runtime.clone();
-    let now = Utc::now();
-    waiting_runtime.status = AgentStatusState::Suspended;
-    waiting_runtime.suspension = Some(SuspensionState {
-        reason: "waiting_for_bash".into(),
-        suspended_at: now,
-        resumable: true,
-        hook_point: Some("AfterToolExecution".into()),
-    });
-    waiting_runtime.waiting_for_bash =
-        Some(WaitingForBashState::for_bash(vec![handle.to_owned()], now));
-    state_bridge::write_runtime_state(&mut candidate, &waiting_runtime);
-    candidate
-        .metadata
-        .insert("runtime.suspend_reason".into(), "waiting_for_bash".into());
-    candidate
-        .metadata
-        .insert("runtime.background_exec_id".into(), handle.to_owned());
-    candidate.updated_at = now;
-    let mut notice = Message::assistant(
-        format!("Moved command `{handle}` to background monitoring. Its result will return automatically unless you send a new message. You can still check the command afterward."),
-        None,
-    );
-    let mut notice_metadata = serde_json::json!({
-        "runtime_kind": "background_exec_wait",
-        "source": "runtime",
-        "exec_session_id": handle,
-    });
-    let run_id = persistence
-        .root_actor_writer()
-        .map(|owner| owner.fence.run_id.clone())
-        .or_else(|| candidate.host_run_id().map(str::to_owned))
-        .unwrap_or_else(|| waiting_runtime.run_id.clone());
-    if !run_id.is_empty() {
-        notice_metadata["run_id"] = serde_json::json!(run_id);
-    }
-    if let Some(invocation) = job.invocation() {
-        use bamboo_tools::tools::exec_command::{
-            BACKGROUND_COMMAND_INVOCATION_KEY, BACKGROUND_COMMAND_SUMMARY_KEY,
-        };
-        notice_metadata[BACKGROUND_COMMAND_SUMMARY_KEY] = serde_json::json!(invocation.summary);
-        notice_metadata[BACKGROUND_COMMAND_INVOCATION_KEY] = serde_json::json!(invocation);
-    }
-    notice.metadata = Some(notice_metadata);
-    candidate.add_message(notice.clone());
-    persistence.save_runtime_session(&mut candidate).await?;
-    *session = candidate;
-    *runtime = waiting_runtime;
-    job.bind_observation(session.created_at, &run_id).await;
-    hook.arrange_bound_exec_self_resume(job, session);
-    let _ = event_tx
-        .send(AgentEvent::message_appended(&session.id, &notice))
-        .await;
-    Ok(true)
-}
-
 /// Build the guardian reviewer's task brief: the static rubric plus the active
 /// task's completion criteria, the session goal, and (issue #400) the agent's
 /// own final assistant message, when present.
@@ -3369,33 +3276,6 @@ async fn handle_no_tool_calls(
 
 // ---- Tool-calls path (from round_flow/tool_calls.rs) ----
 
-const QUIET_EXEC_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
-
-async fn wait_for_exec(
-    job: bamboo_tools::tools::exec_command::BackgroundExecJob,
-    cancel_token: &CancellationToken,
-    ceiling: Option<Duration>,
-) -> Result<Message, AgentError> {
-    use crate::session_app::child_completion_coordinator::{
-        exec_completion_message, exec_wait_resume_message,
-    };
-
-    let result = tokio::select! {
-        biased;
-        _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
-        result = async {
-            match ceiling {
-                Some(ceiling) => tokio::time::timeout(ceiling, job.completion()).await.ok(),
-                None => Some(job.completion().await),
-            }
-        } => result,
-    };
-    Ok(match result {
-        Some(info) => exec_completion_message(&info),
-        None => exec_wait_resume_message(&[job.id().to_owned()], true),
-    })
-}
-
 async fn suspend_for_conditions(
     session: &mut Session,
     config: &AgentLoopConfig,
@@ -3451,60 +3331,6 @@ async fn suspend_for_conditions(
     *runtime = state;
     hook.arrange_condition_wait(session, wait);
     Ok(())
-}
-
-async fn observe_explicit_exec_waits(
-    session: &mut Session,
-    config: &AgentLoopConfig,
-    runtime: &mut AgentRuntimeState,
-    event_tx: &mpsc::Sender<AgentEvent>,
-    handles: &[String],
-    cancel_token: &CancellationToken,
-) -> Result<bool, AgentError> {
-    use crate::session_app::child_completion_coordinator::exec_wait_resume_message;
-    use bamboo_tools::tools::exec_command::reserve_background_job;
-
-    if let [handle] = handles {
-        match maybe_suspend_for_background_exec(session, config, runtime, event_tx, handle).await {
-            Ok(true) => return Ok(true),
-            Ok(false) => {}
-            Err(error)
-                if error
-                    .get_ref()
-                    .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>()) =>
-            {
-                return Err(AgentError::Tool(format!(
-                    "Background command wait could not be saved: {error}"
-                )));
-            }
-            Err(error) => {
-                tracing::warn!(
-                    session_id = %session.id,
-                    exec_session_id = %handle,
-                    %error,
-                    "Could not checkpoint exec wait; observing completion in the current run"
-                );
-            }
-        }
-    }
-
-    // Reserve every requested capture before awaiting any of them. A shorter
-    // command can finish and age out of the pull registry while another runs.
-    let jobs: Vec<_> = handles
-        .iter()
-        .map(|handle| reserve_background_job(&session.id, handle))
-        .collect();
-    for (handle, job) in handles.iter().zip(jobs) {
-        let message = match job {
-            Some(job) => wait_for_exec(job, cancel_token, None).await?,
-            None => exec_wait_resume_message(std::slice::from_ref(handle), false),
-        };
-        session.add_message(message.clone());
-        let _ = event_tx
-            .send(AgentEvent::message_appended(&session.id, &message))
-            .await;
-    }
-    Ok(false)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3679,21 +3505,6 @@ async fn handle_tool_calls_path(
         || waiting_for_children
         || tool_execution.yield_supervisor_wait
     {
-        if !tool_execution.explicit_exec_waits.is_empty() {
-            let handles = tool_execution.explicit_exec_waits.join(", ");
-            let mut notice = Message::user(format!(
-                "Runtime notification: waiting for commands [{handles}] was deferred by another wait in this batch. If a later step needs a command's result, request a wait again with its original session_id."
-            ));
-            notice.metadata = Some(serde_json::json!({
-                "hidden_from_ui": true,
-                "runtime_kind": "exec_wait_deferred",
-            }));
-            session.add_message(notice.clone());
-            let _ = frame
-                .event_tx
-                .send(AgentEvent::message_appended(&session.id, &notice))
-                .await;
-        }
         crate::runtime::runner::metrics_lifecycle::record_round_completed(
             frame.metrics_collector,
             frame.round_id,
@@ -3748,42 +3559,9 @@ async fn handle_tool_calls_path(
         );
     }
 
-    let waiting_for_exec = if let Some(plan) = tool_execution.condition_wait {
+    let waiting_for_conditions = tool_execution.condition_wait.is_some();
+    if let Some(plan) = tool_execution.condition_wait {
         suspend_for_conditions(session, frame.config, runtime_state, plan).await?;
-        true
-    } else {
-        observe_explicit_exec_waits(
-            session,
-            frame.config,
-            runtime_state,
-            frame.event_tx,
-            &tool_execution.explicit_exec_waits,
-            cancel_token,
-        )
-        .await?
-    };
-
-    // The poll has already returned and its tool result is paired. A sole
-    // follow-up quiet read can now wait within this run, outside tool deadlines
-    // and without spending another provider turn.
-    if tool_execution.explicit_exec_waits.is_empty()
-        && !output_limit_recovery
-        && round_status == MetricsRoundStatus::Success
-    {
-        if let Some(handle) = tool_execution.quiet_exec_handle {
-            if let Some(job) =
-                bamboo_tools::tools::exec_command::reserve_quiet_exec_job(&session.id, &handle)
-                    .await
-            {
-                let message =
-                    wait_for_exec(job, cancel_token, Some(QUIET_EXEC_WAIT_TIMEOUT)).await?;
-                session.add_message(message.clone());
-                let _ = frame
-                    .event_tx
-                    .send(AgentEvent::message_appended(&session.id, &message))
-                    .await;
-            }
-        }
     }
 
     // ---- Dynamic model routing: classify task complexity ----
@@ -3849,7 +3627,7 @@ async fn handle_tool_calls_path(
     );
 
     Ok(TurnOutcome {
-        should_break: waiting_for_exec,
+        should_break: waiting_for_conditions,
         sent_complete: false,
     })
 }
@@ -4414,7 +4192,7 @@ async fn run_pipeline_inner(
             }
         }
         // Evaluate feedback after the real tool batch and any newly admitted
-        // Human input. A capped summary cannot start another background wait.
+        // Human input. Keep quiet-command feedback advisory.
         // Existing waits are reconciled when the run exits.
         let quiet_poll_active = !max_rounds_summary_used
             && crate::runtime::runner::tool_execution::quiet_poll_guard_active(
@@ -4422,31 +4200,6 @@ async fn run_pipeline_inner(
                 &state.runtime_state,
                 config,
             );
-        if !max_rounds_summary_used
-            && crate::runtime::runner::tool_execution::background_exec_handoff_active(
-                session,
-                &state.runtime_state,
-                config,
-            )
-        {
-            if let Some(handle) = tool_policy_guard.quiet_command_for_background() {
-                if maybe_suspend_for_background_exec(
-                    session,
-                    config,
-                    &mut state.runtime_state,
-                    event_tx,
-                    handle,
-                )
-                .await
-                .map_err(|error| {
-                    AgentError::Tool(format!(
-                        "Background command wait could not be saved: {error}"
-                    ))
-                })? {
-                    break;
-                }
-            }
-        }
         let delivery_eligible = ordinary_root
             && split_request.is_none()
             && !max_rounds_summary_used
