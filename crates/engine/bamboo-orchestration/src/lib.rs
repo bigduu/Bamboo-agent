@@ -27,6 +27,7 @@ pub mod ticket_progress;
 pub mod work_lifetime;
 pub mod work_review;
 pub mod worker_matching;
+pub mod world;
 pub mod write_scope;
 
 use std::{
