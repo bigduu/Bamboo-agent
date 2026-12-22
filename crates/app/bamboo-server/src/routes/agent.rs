@@ -305,6 +305,10 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             web::get().to(agent::sessions::running_sessions_snapshot),
         )
         .route(
+            "/subagents/team/{session_id}",
+            web::get().to(agent::subagent_snapshot::team),
+        )
+        .route(
             "/subagents/snapshot",
             web::get().to(agent::subagent_snapshot::handler),
         )
