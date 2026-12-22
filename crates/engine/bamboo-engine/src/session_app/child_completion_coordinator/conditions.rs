@@ -18,6 +18,13 @@ pub trait HostConditions: Send + Sync {
     fn subscribe_tickets(&self) -> Option<tokio::sync::watch::Receiver<()>> {
         None
     }
+    /// Only a trusted Host can supply an observation for pre-idle reconciliation.
+    async fn objective_decision(
+        &self,
+        _session: &mut Session,
+    ) -> bamboo_orchestration::autonomy::Decision {
+        bamboo_orchestration::autonomy::Decision::Stop
+    }
     async fn observe(
         &self,
         session: &Session,

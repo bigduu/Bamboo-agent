@@ -1217,7 +1217,10 @@ async fn compact_oversize_final_result_is_not_no_work() {
         fixture(ContextManagementStrategy::MessageSummary).await;
     configure_summary_route(&state).await;
     let n = session.messages.len();
-    session.messages[n - 2].content = " retain".repeat(48_000);
+    // The full Root tool catalog shares the 64k target. Leave room to
+    // actually run the reducer, between the small result and the 3,500-token
+    // response. Both the no-publication and successful retry paths matter.
+    session.messages[n - 2].content = " retain".repeat(46_000);
     state.storage.save_session(&session).await.unwrap();
     let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
     for large in [true, false] {
