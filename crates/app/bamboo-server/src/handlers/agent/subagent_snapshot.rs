@@ -262,7 +262,7 @@ pub async fn team(
     if root.id != *id || root.kind != bamboo_domain::SessionKind::Root {
         return HttpResponse::NotFound().finish();
     }
-    let Ok(notes) = state.session_store.team_notes(&(&root).into()).await else {
+    let Ok((notes, members)) = state.session_store.team_snapshot(&(&root).into()).await else {
         return HttpResponse::ServiceUnavailable().finish();
     };
     let mut counts = std::collections::BTreeMap::<_, std::collections::BTreeMap<_, usize>>::new();
@@ -273,6 +273,9 @@ pub async fn team(
             .entry(n.kind)
             .or_default() += 1;
     }
+    for (id, m) in &members {
+        counts.entry((id.clone(), m.birth)).or_default();
+    }
     let mut contributions = Vec::new();
     for ((session_id, birth), counts) in counts {
         if state
@@ -282,7 +285,7 @@ pub async fn team(
             .is_some_and(|s| s.created_at == birth && s.root_session_id == root.id)
         {
             contributions.push(
-                serde_json::json!({"session_id":session_id,"counts":counts,"created_at":birth}),
+                serde_json::json!({"session_id":session_id,"counts":counts,"created_at":birth,"state":members.get(&session_id).filter(|m|m.birth==birth).map(|m|m.state())}),
             );
         }
     }
@@ -366,6 +369,18 @@ mod tests {
             )
             .await
             .unwrap();
+        let child = Session::new_child_of("worker", &root, "m", "member");
+        state.storage.save_session(&child).await.unwrap();
+        state
+            .session_store
+            .team_board(
+                &(&child).into(),
+                Action::Retire {
+                    reason: "confidential".into(),
+                },
+            )
+            .await
+            .unwrap();
         let app = test::init_service(
             App::new()
                 .app_data(state)
@@ -389,6 +404,8 @@ mod tests {
         assert!(response.status().is_success());
         let body: serde_json::Value = test::read_body_json(response).await;
         assert_eq!(body["contributions"][0]["counts"]["finding"], 1);
+        assert_eq!(body["contributions"][1]["state"], "retired");
+        assert!(!body.to_string().contains("confidential"));
         assert!(!body.to_string().contains("secret") && !body.to_string().contains("private"));
     }
 

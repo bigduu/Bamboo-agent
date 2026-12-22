@@ -1,8 +1,10 @@
 //! Small current-state board for one durable task tree. It never grants work,
 //! tools or approval. Writes serialize with ancestry changes and preserve a
 //! bounded audit trail without copying board text into Session snapshots.
+mod lifecycle;
 use super::*;
 use bamboo_domain::{ActorSession, SessionCallerReference};
+pub use lifecycle::Member;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
@@ -30,6 +32,20 @@ pub struct Note {
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Action {
+    Members {
+        after: Option<u64>,
+    },
+    Wait {
+        seconds: u32,
+        reason: String,
+    },
+    Wake {
+        target: String,
+        revision: u64,
+    },
+    Retire {
+        reason: String,
+    },
     Claim {
         key: String,
         revision: u64,
@@ -86,6 +102,8 @@ struct Board {
     revision: u64,
     current: BTreeMap<String, Note>,
     recent: VecDeque<Note>,
+    #[serde(default)]
+    members: BTreeMap<String, Member>,
 }
 
 fn denied() -> io::Error {
@@ -149,6 +167,10 @@ impl Board {
     ) -> io::Result<serde_json::Value> {
         let claiming = matches!(action, Action::Claim { .. });
         let (key, expected, kind, text) = match action {
+            Action::Members { after } => return Ok(self.members(after)),
+            Action::Wait { seconds, reason } => return self.park(actor, reason, Some(seconds)),
+            Action::Wake { target, revision } => return self.wake(actor, target, revision),
+            Action::Retire { reason } => return self.park(actor, reason, None),
             Action::Split {
                 key,
                 revision,
@@ -338,6 +360,7 @@ impl SessionStoreV2 {
                     revision: 0,
                     current: BTreeMap::new(),
                     recent: VecDeque::new(),
+                    members: BTreeMap::new(),
                 });
             let result = apply(&mut board)?;
             if write {
@@ -363,11 +386,37 @@ impl SessionStoreV2 {
     ) -> io::Result<serde_json::Value> {
         let write = !matches!(
             action,
-            Action::Search { .. } | Action::History { .. } | Action::Recruit { .. }
+            Action::Search { .. }
+                | Action::History { .. }
+                | Action::Recruit { .. }
+                | Action::Members { .. }
         );
         let actor = caller.clone();
-        self.with_board(caller, write, move |b| b.apply(&actor, action))
-            .await
+        let wait = if let Action::Wait { seconds, .. } = &action {
+            Some(*seconds)
+        } else {
+            None
+        };
+        let result = self
+            .with_board(caller, write, move |b| {
+                if (write || matches!(action, Action::Recruit { .. })) && b.unavailable(&actor) {
+                    return Err(other_io_error(
+                        "Waiting or retired members cannot organize work",
+                    ));
+                }
+                b.apply(&actor, action)
+            })
+            .await?;
+        if let Some(seconds) = wait {
+            return self
+                .wait_for_team(
+                    caller,
+                    result["revision"].as_u64().ok_or_else(denied)?,
+                    seconds,
+                )
+                .await;
+        }
+        Ok(result)
     }
 }
 
@@ -383,6 +432,97 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn team_board_wait_wake_retire_preserves_evidence() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = SessionStoreV2::new(home.path().to_owned()).await?;
+        let root = Session::new("root", "m");
+        let child = Session::new_child_of("child", &root, "m", "task");
+        for s in [&root, &child] {
+            store.save_session(s).await?;
+        }
+        let a = SessionCallerReference::from(&child);
+        let b = SessionCallerReference::from(&root);
+        store.team_board(&a, post(Kind::Claim)).await?;
+        store
+            .team_board(
+                &a,
+                Action::Post {
+                    key: "result".into(),
+                    kind: Kind::Evidence,
+                    text: "passed".into(),
+                },
+            )
+            .await?;
+        let wait = store.team_board(
+            &a,
+            Action::Wait {
+                seconds: 30,
+                reason: "waiting for tests".into(),
+            },
+        );
+        let signal = async {
+            let revision = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    let page = store
+                        .team_board(&b, Action::Members { after: None })
+                        .await
+                        .unwrap();
+                    if let Some(rev) = page["members"][0]["revision"].as_u64() {
+                        break rev;
+                    }
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let wake = |revision| Action::Wake {
+                revision,
+                target: child.id.clone(),
+            };
+            assert!(store.team_board(&b, wake(revision - 1)).await.is_err());
+            store.team_board(&b, wake(revision)).await.unwrap();
+            store.team_board(&b, wake(revision)).await.unwrap();
+        };
+        let (result, ()) = tokio::join!(wait, signal);
+        assert_eq!(result?["woken_by"], "root");
+        let retire = || Action::Retire {
+            reason: "handoff to available member".into(),
+        };
+        assert!(store.team_board(&b, retire()).await.is_err());
+        assert_eq!(store.team_board(&a, retire()).await?["released"], 1);
+        assert!(store.team_board(&a, post(Kind::Finding)).await.is_err());
+        assert_eq!(
+            store.team_unavailable(&b).await?,
+            vec![(child.id, child.created_at)]
+        );
+        let notes = store.team_notes(&b).await?;
+        assert!(notes
+            .iter()
+            .any(|n| n.kind == Kind::Evidence && n.text == "passed"));
+        let offer = notes.iter().find(|n| n.kind == Kind::Offer).unwrap();
+        store
+            .team_board(
+                &b,
+                Action::Claim {
+                    key: offer.key.clone(),
+                    revision: offer.revision,
+                },
+            )
+            .await?;
+        let ended = store
+            .team_board(
+                &b,
+                Action::Wait {
+                    seconds: 1,
+                    reason: "timer".into(),
+                },
+            )
+            .await?;
+        assert_eq!(ended["timed_out"], true);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn team_board_split_and_recruit_require_current_ownership() -> io::Result<()> {
         let home = tempfile::tempdir()?;
         let store = SessionStoreV2::new(home.path().to_owned()).await?;
@@ -392,7 +532,9 @@ mod tests {
             store.save_session(s).await?;
         }
         let owner = SessionCallerReference::from(&child);
-        let peer = SessionCallerReference::from(&root);
+        let sibling = Session::new_child_of("second", &root, "m", "peer");
+        store.save_session(&sibling).await?;
+        let peer = SessionCallerReference::from(&sibling);
         store.team_board(&owner, post(Kind::Claim)).await?;
         let split = |last: &str| Action::Split {
             key: "task/api".into(),
