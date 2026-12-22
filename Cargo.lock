@@ -1861,7 +1861,7 @@ dependencies = [
  "clap",
  "crossterm",
  "futures",
- "nsh-core",
+ "nsh-core 0.10.1",
  "nsh-platform-tui",
  "objc2",
  "objc2-app-kit",
@@ -5717,7 +5717,7 @@ dependencies = [
  "log",
  "markdown",
  "markup5ever_rcdom",
- "nsh-core",
+ "nsh-core 0.9.0",
  "regex",
  "regex-cursor",
  "regex-syntax",
@@ -5745,7 +5745,37 @@ dependencies = [
  "imagesize",
  "libc",
  "log",
- "nsh-macros",
+ "nsh-macros 0.9.0",
+ "ordered-float 5.5.1",
+ "percent-encoding",
+ "rust-i18n",
+ "rustc-hash",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "skrifa",
+ "taffy",
+ "tokio",
+ "unicode-linebreak",
+ "unicode-properties",
+ "url",
+ "windows-sys 0.61.2",
+ "wuff",
+]
+
+[[package]]
+name = "nsh-core"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d1899531bfae6353441adb749ea2a1bb1029ee33cb54e84652b4591d70692af3"
+dependencies = [
+ "cap-std",
+ "crc32fast",
+ "httpdate",
+ "imagesize",
+ "libc",
+ "log",
+ "nsh-macros 0.10.1",
  "ordered-float 5.5.1",
  "percent-encoding",
  "rust-i18n",
@@ -5773,7 +5803,7 @@ dependencies = [
  "env_filter",
  "libc",
  "log",
- "nsh-core",
+ "nsh-core 0.9.0",
  "objc2",
  "objc2-io-surface",
  "rustc-hash",
@@ -5797,6 +5827,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsh-macros"
+version = "0.10.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0ce2ae5d1cade993724f7a48b0e2c81dc9eae1a2942f172513948ce19a7d2e81"
+dependencies = [
+ "imagesize",
+ "proc-macro2",
+ "quote",
+ "skrifa",
+ "syn 2.0.118",
+ "wuff",
+]
+
+[[package]]
 name = "nsh-platform-tui"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5807,7 +5851,7 @@ dependencies = [
  "image",
  "log",
  "nsh-base",
- "nsh-core",
+ "nsh-core 0.9.0",
  "nsh-engine",
  "ratatui-core",
  "ratatui-widgets",
