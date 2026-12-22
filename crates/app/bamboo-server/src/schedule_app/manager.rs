@@ -1048,6 +1048,27 @@ async fn run_schedule_job(
     .await
 }
 
+/// An unassigned chat without an explicit or configured default Workspace
+/// acquires its own fallback only when the runner enters the first turn.
+/// Re-derive it from the exact bound id and check current Project ownership.
+/// Never adopt an arbitrary Workspace from the prior transcript.
+fn verified_chat_fallback(ctx: &ScheduleContext, prior: &Session) -> Option<String> {
+    let saved = prior.workspace_path_meta()?;
+    let fallback = ctx.workspace_resolver.preview_session_fallback(&prior.id)?;
+    let expected = fallback.canonicalize().ok()?;
+    if bamboo_config::paths::path_to_display_string(&expected) != saved {
+        return None;
+    }
+    let validated = crate::project_context::validate_workspace_assignment_with_resolver(
+        &ctx.project_store,
+        None,
+        Some(&saved),
+        &ctx.workspace_resolver,
+    )
+    .ok()??;
+    (validated == expected).then_some(saved)
+}
+
 async fn reserve_chat_execution(
     ctx: &ScheduleContext,
     session_id: &str,
@@ -1236,11 +1257,15 @@ async fn run_schedule_job_with_owners(
             .await
             .map_err(|error| format!("load scheduled conversation: {error}"))?
             .filter(|prior| {
+                let expected_workspace = resolved
+                    .workspace_path
+                    .clone()
+                    .or_else(|| verified_chat_fallback(&ctx, prior));
                 super::session_factory::can_continue(
                     &binding,
                     prior,
                     &job,
-                    resolved.workspace_path.as_deref(),
+                    expected_workspace.as_deref(),
                     &resolved_model,
                     model_ref.as_ref(),
                     resolved.reasoning_effort,

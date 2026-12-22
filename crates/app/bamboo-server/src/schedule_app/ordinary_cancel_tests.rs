@@ -11,20 +11,30 @@ use tokio::sync::oneshot;
 use crate::app_state::planned_update::{HostUpdatePreparation, HostUpdateReadiness};
 use crate::schedule_app::{ScheduleEntry, ScheduleTasksTool};
 
-struct HeldProvider(mpsc::UnboundedSender<oneshot::Sender<()>>);
+struct HeldCall {
+    release: oneshot::Sender<()>,
+    saw_prior_answer: bool,
+}
+
+struct HeldProvider(mpsc::UnboundedSender<HeldCall>);
 
 #[async_trait::async_trait]
 impl LLMProvider for HeldProvider {
     async fn chat_stream(
         &self,
-        _messages: &[Message],
+        messages: &[Message],
         _tools: &[ToolSchema],
         _max_output_tokens: Option<u32>,
         _model: &str,
     ) -> Result<LLMStream, LLMError> {
         let (release, wait) = oneshot::channel();
         self.0
-            .send(release)
+            .send(HeldCall {
+                release,
+                saw_prior_answer: messages
+                    .iter()
+                    .any(|m| m.role == Role::Assistant && m.content.contains("Scheduled response")),
+            })
             .map_err(|_| LLMError::Api("fixture stopped listening for provider calls".into()))?;
         let first = futures::stream::once(async {
             wait.await
@@ -455,7 +465,7 @@ async fn held_schedule(
 ) -> (
     web::Data<crate::AppState>,
     ScheduleEntry,
-    mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+    mpsc::UnboundedReceiver<HeldCall>,
 ) {
     let (provider_calls, provider_entered) = mpsc::unbounded_channel();
     let mut config = bamboo_llm::Config::default();
@@ -614,10 +624,18 @@ async fn recurring_chat_preserves_turns_and_skips_overlap_even_with_allow() {
     let mut records = Vec::new();
     for round in 0..2 {
         let run = submit(&state, &schedule).await;
-        let release = tokio::time::timeout(Duration::from_secs(30), calls.recv())
+        let HeldCall {
+            release,
+            saw_prior_answer,
+        } = tokio::time::timeout(Duration::from_secs(30), calls.recv())
             .await
             .expect("scheduled chat must reach provider")
             .unwrap();
+        assert_eq!(
+            saw_prior_answer,
+            round == 1,
+            "only the second request includes the first response"
+        );
         let live = state.schedule_store.get_run_record(&run).await.unwrap();
         let id = live.session_id.as_ref().unwrap();
         let finalized = state.agent_runners.read().await[id].wait_for_exact_finalization();
@@ -643,6 +661,18 @@ async fn recurring_chat_preserves_turns_and_skips_overlap_even_with_allow() {
         else {
             panic!("shared chat must survive reopening the schedule index")
         };
+        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        let fallback = state
+            .workspace_resolver
+            .preview_session_fallback(id)
+            .unwrap();
+        assert_eq!(
+            saved
+                .workspace_path_meta()
+                .as_deref()
+                .map(std::path::Path::new),
+            Some(fallback.canonicalize().unwrap().as_path())
+        );
         assert_eq!(&binding.session_id, id);
         assert_eq!(binding.run_id, run);
         records.push(record);
@@ -698,10 +728,14 @@ async fn cancelling_a_live_occurrence_preserves_other_runs_and_the_schedule() {
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value = test::read_body_json(response).await;
         let run_id = body["run_id"].as_str().unwrap().to_owned();
-        let release = tokio::time::timeout(Duration::from_secs(30), provider_entered.recv())
+        let HeldCall {
+            release,
+            saw_prior_answer,
+        } = tokio::time::timeout(Duration::from_secs(30), provider_entered.recv())
             .await
             .expect("scheduled execution must reach its synthetic provider")
             .unwrap();
+        assert!(!saw_prior_answer);
         let record = state.schedule_store.get_run_record(&run_id).await.unwrap();
         assert_eq!(record.status, ScheduleRunStatus::Running);
         let session_id = record.session_id.unwrap();
