@@ -16,6 +16,24 @@ use crate::runtime::{config::AgentLoopConfig, runner::round_lifecycle::Acceptanc
 // Activity can justify an inline reminder, never another generation on its own.
 const SUBSTANTIVE_COMMANDS: usize = 4;
 
+// The execution result can arrive immediately even when the request was
+// interactive or intended to start a service. Classify the request first.
+#[derive(serde::Deserialize)]
+struct Command<'a> {
+    #[serde(borrow)]
+    cmd: std::borrow::Cow<'a, str>,
+    #[serde(default)]
+    service: bool,
+    #[serde(default)]
+    interactive: bool,
+}
+
+fn foreground_command(args: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let command: Command<'_> = serde_json::from_str(args).ok()?;
+    (!command.service && !command.interactive && !command.cmd.trim().is_empty())
+        .then_some(command.cmd)
+}
+
 #[derive(serde::Deserialize)]
 struct Receipt {
     command_id: u64,
@@ -61,7 +79,10 @@ impl AcceptanceReview {
         let total = batch.clone().count();
         let calls = batch
             .filter(|call| call.function.name == "exec_command")
-            .map(|call| (call.id.as_str(), call.function.arguments.as_str()))
+            .filter_map(|call| {
+                let cmd = foreground_command(&call.function.arguments)?;
+                Some((call.id.as_str(), cmd))
+            })
             .collect::<HashMap<_, _>>();
         // Replace, rather than accumulate, the reason to reconsider a final
         // claim. A poll, mixed result or later work cannot replay a stale failure.
@@ -71,7 +92,7 @@ impl AcceptanceReview {
             .iter()
             .filter(|m| m.role == Role::Tool && m.tool_success == Some(true))
         {
-            let Some((id, args)) = message
+            let Some((id, cmd)) = message
                 .tool_call_id
                 .as_deref()
                 .and_then(|id| calls.get_key_value(id))
@@ -81,7 +102,7 @@ impl AcceptanceReview {
             if let Some(receipt) = terminal_receipt(&message.content) {
                 if receipt.exit_code == 0 {
                     if self.completed.insert(receipt.command_id) {
-                        fresh.push(*args);
+                        fresh.push(cmd.as_ref());
                     }
                 } else {
                     failures.insert(*id);
@@ -118,16 +139,7 @@ impl AcceptanceReview {
         let Some(scope) = &self.scope else {
             return AcceptanceStage::Off;
         };
-        let shared = shared_premise && scope.note_shared_premise(session);
-        if !shared && !self.last_batch_failed && scope.request_verification(session) {
-            return AcceptanceStage::Verify;
-        }
-        // Reuse a budgeted round. A pending verification keeps its own
-        // decision even when this round cannot show the Verify advisory.
-        if !scope.verification_pending(session) {
-            scope.arm_adjustment(session);
-        }
-        if shared {
+        if shared_premise && scope.note_shared_premise(session) {
             AcceptanceStage::SharedPremise
         } else if self.completed.len() < SUBSTANTIVE_COMMANDS {
             AcceptanceStage::Off
@@ -237,6 +249,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_foreground_commands_count_even_when_other_modes_complete_immediately() {
+        let session = Session::new("root", "model");
+        let config = AgentLoopConfig::default();
+        for args in [
+            serde_json::json!({"cmd":"service", "service":true}),
+            serde_json::json!({"cmd":"shell", "interactive":true}),
+            serde_json::json!({"cmd":"   "}),
+            serde_json::json!({}),
+        ] {
+            let scope = Arc::new(ExecCommandScope::headless(&session.id));
+            let mut review = scope.scope(async { AcceptanceReview::new(&session) }).await;
+            let excluded = |id, code| command_batch("exec_command", id, true, args.clone(), code);
+            let foreground = |id, code| {
+                command_batch(
+                    "exec_command",
+                    id,
+                    true,
+                    serde_json::json!({"cmd":"check"}),
+                    code,
+                )
+            };
+            for id in 1..=4 {
+                review.observe_tool_batch(&excluded(id, 0));
+            }
+            assert!(review.stage(&session.id, &config, true) == AcceptanceStage::Off);
+            assert!(review.completed.is_empty());
+            for id in 5..=8 {
+                review.observe_tool_batch(&foreground(id, 0));
+            }
+            assert!(review.stage(&session.id, &config, true) == AcceptanceStage::Guide);
+            review.observe_tool_batch(&excluded(9, 1));
+            assert!(review.stage(&session.id, &config, true) == AcceptanceStage::Off);
+            assert!(!review.request(&session, &config));
+
+            let failure = foreground(10, 1);
+            for code in [0, 1] {
+                let mut sibling = excluded(11, code);
+                sibling[0].tool_calls.as_mut().unwrap()[0].id = "sibling".into();
+                sibling[1].tool_call_id = Some("sibling".into());
+                review.observe_tool_batch(&[failure.clone(), sibling].concat());
+                assert!(review.stage(&session.id, &config, true) == AcceptanceStage::Off);
+                assert!(!review.request(&session, &config));
+            }
+            review.observe_tool_batch(&failure);
+            assert!(review.stage(&session.id, &config, true) == AcceptanceStage::Buffer);
+        }
+    }
+
+    #[tokio::test]
     async fn only_current_bound_root_can_claim_after_distinct_successes_with_time_left() {
         use crate::runtime::config::RunDeadline;
         let session = Session::new("root", "model");
@@ -244,8 +305,9 @@ mod tests {
         assert!(!scope.note_shared_premise("child"));
         assert_eq!(scope.shared_premise_warnings(), 0);
         let mut review = scope.scope(async { AcceptanceReview::new(&session) }).await;
-        let batch =
-            |name: &str, id, success| command_batch(name, id, success, serde_json::json!({}), 0);
+        let batch = |name: &str, id, success| {
+            command_batch(name, id, success, serde_json::json!({"cmd":"check"}), 0)
+        };
         let mut config = AgentLoopConfig::default();
         for id in [1, 2, 3, 3] {
             review.observe_tool_batch(&batch("exec_command", id, true));

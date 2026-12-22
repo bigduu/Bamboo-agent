@@ -108,9 +108,9 @@ impl HeadlessRun {
     /// Counts of actual initial observations in this invocation.
     pub fn assumption_summary(&self) -> serde_json::Value {
         let mut summary = self.commands.assumption_summary();
-        summary["verification"] = self.commands.verification_summary();
         summary["shared_premise_warnings"] =
             serde_json::json!(self.commands.shared_premise_warnings());
+        summary["context"] = self.commands.context_summary();
         summary
     }
 
@@ -122,6 +122,10 @@ impl HeadlessRun {
     /// Successful foreground commands when a separate reporting round was requested.
     pub fn acceptance_review_after_commands(&self) -> Option<usize> {
         self.commands.acceptance_review_after_commands()
+    }
+
+    pub fn enable_argument_recovery(&self) {
+        self.commands.enable_argument_recovery(&self.root);
     }
 
     pub fn enable_output_recovery(

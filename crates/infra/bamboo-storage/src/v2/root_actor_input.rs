@@ -565,7 +565,7 @@ impl SessionStoreV2 {
             .map_err(conflict)?;
         Ok((
             directory,
-            filesystem.with_root_lease_proof(move || {
+            filesystem.with_actor_lease_proof(move || {
                 proof.validate_with_lease_expiry().map(|(_, expiry)| expiry)
             }),
         ))
@@ -863,12 +863,12 @@ impl SessionStoreV2 {
                     let directory = directory.clone();
                     let claim = claim.clone();
                     filesystem
-                        .with_root_lease_proof(move || {
+                        .with_actor_lease_proof(move || {
                             root_proof
                                 .validate_with_lease_expiry()
                                 .map(|(_, expiry)| expiry)
                         })
-                        .with_verified_root_lease(move |expiry| {
+                        .with_verified_actor_lease(move |expiry| {
                             Self::validate_root_inbox_deadline(expiry, claim.lease.expires_at)?;
                             inbox
                                 .locked_owned_claim(
@@ -894,10 +894,10 @@ impl SessionStoreV2 {
         let cleanup_input = ack_input.clone();
         // The committed receipt fixes the exact claim under these same guards.
         // Its cleanup still requires the live Root and the canonical checkpoint.
-        let cleanup = filesystem.with_root_lease_proof(move || {
+        let cleanup = filesystem.with_actor_lease_proof(move || {
             root_proof.validate_inbox_cleanup(|durable| cleanup_input.validate_transcript(durable))
         });
-        let filesystem = cleanup.clone().with_verified_root_lease(move |deadline| {
+        let filesystem = cleanup.clone().with_verified_actor_lease(move |deadline| {
             ack_input.validate_locked_claim(deadline, true)
         });
         let mutable = Arc::get_mut(&mut guards).expect("new Root writer has no borrowers");

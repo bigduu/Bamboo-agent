@@ -65,6 +65,74 @@ fn login_urls_must_belong_to_the_official_tailscale_login_flow() {
 }
 
 #[actix_web::test]
+async fn password_cookie_managed_ingress_stays_secure_with_contradictory_scheme_label() {
+    use actix_web::{middleware::from_fn, App};
+    let home = tempdir().unwrap();
+    let (listener, access) = TailscaleAccess::bind(home.path()).await.unwrap();
+    access.publish(Some(share()));
+    let port = listener.local_addr().unwrap().port();
+    let state = web::Data::new(AppState::new(home.path().to_owned()).await.unwrap());
+    state.config.write().await.access_control = Some(bamboo_config::AccessControlConfig {
+        password_enabled: true,
+        password_hash: Some(
+            "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".into(),
+        ),
+        password_salt: Some("01010101010101010101010101010101".into()),
+        ..Default::default()
+    });
+    let app_state = state.clone();
+    let app_access = access.clone();
+    let server = super::super::h1::build_h1_server(
+        move || {
+            App::new()
+                .app_data(app_state.clone())
+                .app_data(app_access.clone())
+                .wrap(from_fn(restrict_ingress))
+                .configure(crate::configure_routes)
+        },
+        vec![listener],
+        1,
+        None,
+    )
+    .unwrap();
+    let handle = server.handle();
+    let join = tokio::spawn(server);
+    let response = reqwest::Client::new()
+        .post(format!(
+            "http://127.0.0.1:{port}/api/v1/bamboo/access/verify"
+        ))
+        .header("host", "bamboo.example.ts.net:8443")
+        .header("x-forwarded-host", "bamboo.example.ts.net:8443")
+        .header("x-forwarded-proto", "https")
+        .header("tailscale-user-login", "owner@example.net")
+        .header("forwarded", "proto=http")
+        .json(&json!({"password":"secret"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let cookie = cookie::Cookie::parse(
+        response
+            .headers()
+            .get("set-cookie")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
+    eprintln!(
+        "1800 admitted managed ingress with Forwarded:proto=http: secure={:?}",
+        cookie.secure()
+    );
+    assert_eq!(cookie.secure(), Some(true));
+    drop(response);
+    access.publish(None);
+    handle.stop(true).await;
+    join.await.unwrap().unwrap();
+    state.shutdown().await;
+}
+
+#[actix_web::test]
 async fn ingress_requires_private_serve_identity_and_the_pinned_https_origin() {
     let home = tempdir().unwrap();
     let (_, access) = TailscaleAccess::bind(home.path()).await.unwrap();

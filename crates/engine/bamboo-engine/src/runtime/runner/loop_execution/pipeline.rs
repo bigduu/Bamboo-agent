@@ -25,7 +25,7 @@ use crate::runtime::runner::loop_execution::startup::{
 };
 use crate::runtime::runner::round_lifecycle::{
     fallback_tool_is_resident, uses_sticky_fallback, AcceptanceStage, RoundRecoveryPolicy,
-    RoundToolDispatch, TaskSplitPrompt,
+    RoundToolDispatch, TaskSplitPrompt, LLM_RETRY_BASE_DELAY_MS,
 };
 use crate::runtime::runner::session_setup::tool_schemas::resolve_available_tool_schemas_for_session;
 #[cfg(test)]
@@ -65,7 +65,6 @@ use crate::runtime::runner::state_bridge;
 use crate::runtime::runner::tool_execution::discovery_tool_fingerprint;
 
 const MAX_LLM_TURN_ATTEMPTS: usize = 3;
-const LLM_RETRY_BASE_DELAY_MS: u64 = 400;
 const STICKY_DISCOVERY_RESULT_START: &str = "<loaded_tools>";
 const STICKY_DISCOVERY_RESULT_END: &str = "</loaded_tools>";
 
@@ -3574,11 +3573,6 @@ async fn handle_tool_calls_path(
             .collect(),
     );
     let tool_execution = dispatch_tool_round(mcp_round, cancel_token, dispatch).await?;
-    // Only a settled dispatch spends the correction opportunity. All siblings
-    // have finished, even when invalid arguments produced no tool receipts.
-    if let Some(scope) = bamboo_tools::tools::exec_command::ExecCommandScope::current() {
-        scope.finish_adjustment_batch(&session.id);
-    }
 
     // Track round state for metrics
     let mut awaiting_clarification = false;
@@ -4089,8 +4083,8 @@ async fn run_pipeline_inner(
     let mut turn_counter: u32 = 0;
     config.capability_observations.project_worker = false;
     let mut worker_text_timeout_retried = false;
-    let mut disconnect_retried = false;
     let mut acceptance = super::acceptance::AcceptanceReview::new(session);
+    let mut disconnect_retried = false;
     let mut discovery_correction_used = false;
     let mut discovery_correction_pending = false;
     // One-shot sentinel for the max_rounds summary turn (see the guard at the
@@ -4523,14 +4517,14 @@ async fn run_pipeline_inner(
         } else {
             MAX_LLM_TURN_ATTEMPTS + extra_attempts
         };
-        // Only a fresh, ordinary headless request can use one existing attempt.
-        // The provider and transcript must independently confirm it is safe.
+        // Ordinary chat has no command scope. A headless invocation must
+        // still own the session.
         let disconnect = std::sync::OnceLock::new();
         let may_resume = ordinary_root && !disconnect_retried && attempt_limit > 1
             && !budget_summary_used && !config.goal_loop_active()
             && config.loop_control.is_none() && config.effective_counted_loop().is_none()
             && bamboo_tools::tools::exec_command::ExecCommandScope::current()
-                .is_some_and(|scope| scope.can_review(&session.id));
+                .is_none_or(|scope| scope.owns_live_root(&session.id));
         for attempt in 1..=attempt_limit {
             if config.goal_loop_active() && extra_attempts > 0 {
                 if let Some(delay_ms) = crate::runtime::goal_recovery::pending_delay(
@@ -4558,9 +4552,9 @@ async fn run_pipeline_inner(
                 limit.saturating_sub(run_tokens_used(&spent))
             });
             let recovery_policy = RoundRecoveryPolicy {
+                acceptance: acceptance_stage,
                 disconnect: (may_resume && output_limit_recovery.is_none()
                     && (attempt == 1 || disconnect.get().is_some())).then_some(&disconnect),
-                acceptance: acceptance_stage,
                 retry: output_limit_recovery,
                 remaining_run_tokens,
                 previous_prompt_tokens,
@@ -4633,6 +4627,7 @@ async fn run_pipeline_inner(
                         disconnect_retried = true;
                         previous_prompt_tokens = usage.prompt_tokens;
                         tracing::warn!(turn = turn_counter + 1, attempt, retry_delay_ms = LLM_RETRY_BASE_DELAY_MS,
+                            trigger = if matches!(error, AgentError::StreamTimeout(_)) { "no_semantic_output" } else { "private_disconnect" },
                             "headless_stream_disconnect: retrying interrupted private inference managed_requests=1 connector_remaining_ms={}", remaining.as_millis());
                         tokio::select! {
                             biased;
@@ -4925,6 +4920,10 @@ async fn run_pipeline_inner(
                 // A provider may disregard the empty catalog. Don't persist
                 // its tool calls or native items as unpaired transcript actions.
                 if !delivery.private_reply {
+                    if cancel_token.is_cancelled() {
+                        terminal_error = Some(AgentError::Cancelled);
+                        break;
+                    }
                     let content = if llm_output.terminal_validation_error.is_some()
                         || stream_output.content.trim().is_empty()
                     {
@@ -5291,7 +5290,7 @@ async fn run_pipeline_inner(
                     turn_outcome = Some(suspend);
                     break;
                 }
-                if buffer_acceptance && cancel_token.is_cancelled() {
+                if ordinary_root && !delivery.private_reply && cancel_token.is_cancelled() {
                     terminal_error = Some(AgentError::Cancelled);
                     break;
                 }
@@ -5510,7 +5509,9 @@ async fn run_pipeline_inner(
 
             let batch = session.messages.get(before_tool..).unwrap_or_default();
             delivery.observe_tool_batch(batch);
-            acceptance.observe_tool_batch(batch);
+            // A same-named foreign tool can return arbitrary JSON. Only native
+            // shell receipts can drive host guidance or a reporting-only turn.
+            acceptance.observe_tool_batch(if config.native_exec_guidance { batch } else { &[] });
             match handler_result {
                 Ok(outcome) => {
                     if let Some(attempt) = activation_attempt.as_ref() {

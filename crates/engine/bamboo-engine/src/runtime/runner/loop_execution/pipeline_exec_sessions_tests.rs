@@ -691,7 +691,7 @@ fn fixture(session_id: &str) -> (Session, AgentLoopConfig, LoopRunState) {
 }
 
 #[tokio::test]
-async fn adjustment_survives_provider_retry_then_expires_after_a_malformed_batch() {
+async fn explicit_prediction_does_not_force_a_correction_on_a_provider_retry() {
     use bamboo_agent_core::{workspace_state, Tool};
     use bamboo_tools::tools::{
         exec_command::{ExecCommandScope, OutputRecovery},
@@ -701,7 +701,6 @@ async fn adjustment_survives_provider_retry_then_expires_after_a_malformed_batch
     struct Provider {
         calls: AtomicUsize,
         parameters: std::sync::OnceLock<Value>,
-        correction: String,
     }
     #[async_trait::async_trait]
     impl LLMProvider for Provider {
@@ -723,15 +722,13 @@ async fn adjustment_survives_provider_retry_then_expires_after_a_malformed_batch
                 self.parameters.get_or_init(|| parameters.clone())
             );
             assert_eq!(parameters["required"], json!(["cmd"]));
-            assert!(parameters["properties"]["adapt"].is_object());
-            assert!(parameters["properties"]["intent"].is_object());
-            assert_eq!(
-                messages
-                    .iter()
-                    .filter(|m| m.content.contains(&self.correction))
-                    .count(),
-                usize::from(round < 2)
-            );
+            assert!(parameters["properties"].get("adapt").is_none());
+            assert!(parameters["properties"].get("intent").is_none());
+            assert!(parameters["properties"]["assumption"].is_object());
+            assert!(parameters["properties"].get("acceptance").is_none());
+            assert!(messages
+                .iter()
+                .all(|m| !m.content.contains("Host course adjustment")));
             let chunk = match round {
                 0 | 1 => {
                     let mut call = tool_call("broken", "exec_command", json!({}));
@@ -768,20 +765,15 @@ async fn adjustment_survives_provider_retry_then_expires_after_a_malformed_batch
     context.session_id = Some(Arc::from(session.id.as_str()));
     let args = json!({
         "cmd":"printf 'rows=716'",
-        "intent":{"goal":"inventory","constraint":"preserve labels","criterion":"count matches original","strategy":"inspect","proof":"measurement"},
-        "assumption":{"claim":"count from input","source":"original","expected":"rows=715","alternative":"rows=716"}
+        "assumption":{"expected":"rows=715","alternative":"rows=716"}
     });
     let _ = scope
         .scope(ExecCommandTool::new().invoke(args, context))
         .await
         .unwrap();
-    scope.arm_adjustment(&session.id);
-    let correction = scope.execution_guidance(&session.id).unwrap();
-    assert!(correction.contains("adapt.after="));
     let provider = Arc::new(Provider {
         calls: AtomicUsize::new(0),
         parameters: Default::default(),
-        correction,
     });
     let (tx, _rx) = mpsc::channel(256);
     scope
@@ -797,14 +789,14 @@ async fn adjustment_survives_provider_retry_then_expires_after_a_malformed_batch
         .await
         .unwrap();
     assert_eq!(provider.calls.load(Ordering::SeqCst), 3);
-    assert!(!session
+    assert!(session
         .messages
-        .iter()
-        .any(|m| m.content.contains(&provider.correction)));
-    let course = &scope.verification_summary()["course"];
-    assert_eq!(course["unanswered"], true);
-    assert_eq!(course["blocked"], 0);
-    assert!(course["response"].is_null());
+        .last()
+        .unwrap()
+        .content
+        .contains("Measurement remains unresolved."));
+    assert_eq!(scope.assumption_summary()["submitted"], 1);
+    assert!(scope.acceptance_review_after_commands().is_none());
 }
 
 struct PullResultsProvider {

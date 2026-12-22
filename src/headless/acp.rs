@@ -602,44 +602,14 @@ impl Endpoint {
             }
             StopReason::EndTurn
         };
-        Ok(prompt_response(stop, usage, terminal.counterevidence))
+        Ok(PromptResponse::new(stop).usage(usage.map(|usage| {
+            Usage::new(
+                usage.total_tokens,
+                usage.prompt_tokens,
+                usage.completion_tokens,
+            )
+        })))
     }
-}
-
-fn prompt_response(
-    stop: StopReason,
-    usage: Option<TokenUsage>,
-    counterevidence: Option<Value>,
-) -> PromptResponse {
-    let mut response = PromptResponse::new(stop).usage(usage.map(|usage| {
-        Usage::new(
-            usage.total_tokens,
-            usage.prompt_tokens,
-            usage.completion_tokens,
-        )
-    }));
-    if let Some(gaps) = counterevidence {
-        response = response.meta(serde_json::Map::from_iter([(
-            "bamboo/counterevidence".to_owned(),
-            gaps,
-        )]));
-    }
-    response
-}
-
-#[test]
-fn acp_counterevidence_uses_optional_prompt_metadata_without_changing_stop_reason() {
-    let original = PromptResponse::new(StopReason::EndTurn);
-    assert_eq!(prompt_response(StopReason::EndTurn, None, None), original);
-    let gaps = json!({"assessment":"needs_verification","unresolved":1});
-    let with_gaps = prompt_response(StopReason::EndTurn, None, Some(gaps.clone()));
-    assert_eq!(with_gaps.stop_reason, StopReason::EndTurn);
-    let encoded = serde_json::to_value(&with_gaps).unwrap();
-    assert_eq!(encoded["_meta"]["bamboo/counterevidence"], gaps);
-    assert_eq!(
-        serde_json::from_value::<PromptResponse>(encoded).unwrap(),
-        with_gaps
-    );
 }
 
 fn invalid(message: &str) -> Error {

@@ -28,6 +28,12 @@ pub struct ThresholdSweepOptions {
     pub assumed_compaction_seconds: Option<f64>,
 }
 
+/// Both exact-history strategies bypass the summary engine. Keep the
+/// historical retrieval_window counter on the wire for report compatibility.
+pub fn excludes_summary_sweep(strategy: &str) -> bool {
+    matches!(strategy, "retrieval_window" | "state_first")
+}
+
 impl Default for ThresholdSweepOptions {
     fn default() -> Self {
         Self {

@@ -2,6 +2,7 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
+use super::receipt_archive::arguments::{ArgumentPreviewBudget, Arguments};
 use super::{bash_runtime::ShellSession, timeout_at, Instant, BACKGROUND_EXEC_STOP_TIMEOUT};
 
 tokio::task_local! {
@@ -12,30 +13,23 @@ tokio::task_local! {
 struct State {
     recovery: Option<Arc<super::OutputRecovery>>,
     stopped: bool,
-    cancelled: bool,
     headless_root: Option<String>,
-    acceptance_guidance_after_commands: Option<usize>,
-    shared_premise_warned: bool,
-    acceptance_review_after_commands: Option<usize>,
     stop_rejected: bool,
     input_copy: Option<(String, std::path::PathBuf)>,
     comparison: Option<(String, tempfile::TempDir)>,
     receipts: super::receipt_archive::Archive,
+    arguments: Option<Arguments>,
     chat_input: Option<bamboo_llm::provider::ChatInput>,
+    acceptance_guidance_after_commands: Option<usize>,
+    shared_premise_warned: bool,
+    acceptance_review_after_commands: Option<usize>,
     observations: super::assumption::Stats,
-    verification: super::assumption::ledger::Ledger,
-    behavior: super::behavior::Ledger,
-    course: super::course::Course,
     commands: Vec<Arc<ShellSession>>,
 }
 
 impl State {
     fn recording(&self, session: &str) -> bool {
         !self.stopped && self.headless_root.as_deref() == Some(session) && self.recovery.is_some()
-    }
-
-    fn tracked(&self, session: &str) -> bool {
-        self.recording(session) && self.acceptance_review_after_commands.is_none()
     }
 }
 
@@ -45,7 +39,7 @@ impl State {
 pub struct ExecCommandScope(Mutex<State>);
 
 impl ExecCommandScope {
-    /// Bind review eligibility to an invocation, independent of optional
+    /// Bind root authority to an invocation, independent of optional
     /// filesystem helpers, shell sandbox and persisted session history.
     pub fn headless(root: &str) -> Self {
         Self(Mutex::new(State {
@@ -59,11 +53,6 @@ impl ExecCommandScope {
         !state.stopped
             && state.headless_root.as_deref() == Some(session)
             && state.acceptance_review_after_commands.is_none()
-    }
-
-    pub fn tracks_candidates(&self, session: &str) -> bool {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        state.tracked(session)
     }
 
     /// Reserve one inline reminder across resumed loops in the same invocation.
@@ -129,104 +118,6 @@ impl ExecCommandScope {
             .acceptance_review_after_commands
     }
 
-    /// Select one live verification decision. Never schedules an extra turn.
-    pub fn request_verification(&self, session: &str) -> bool {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        !state.stopped
-            && state.headless_root.as_deref() == Some(session)
-            && state.acceptance_review_after_commands.is_none()
-            && !state.course.awaiting_change()
-            && state.observations.needs_decision()
-            && (state.verification.pending() || state.verification.request())
-    }
-
-    /// Request retries can lose their advisory stage. The actual root
-    /// decision, including the option to defer, is invocation-local.
-    pub fn verification_pending(&self, session: &str) -> bool {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        !state.stopped
-            && state.headless_root.as_deref() == Some(session)
-            && state.verification.pending()
-    }
-
-    /// Stable for the entire tracked invocation, including retries.
-    pub fn execution_fields() -> [(&'static str, serde_json::Value); 2] {
-        super::course::Course::fields()
-    }
-
-    /// Reading this for request estimation or dispatch never consumes it.
-    pub fn execution_guidance(&self, session: &str) -> Option<String> {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopped || state.headless_root.as_deref() != Some(session) {
-            return None;
-        }
-        if state.verification.pending() {
-            let mut text = "Host verification decision\nThe next foreground exec_command requires assumption. Supply claim, independent source, expected and alternative for one field with distinct values of the same type. For logs print one BAMBOO_OBSERVATION line with the measured value. Never echo predictions. If settled, immaterial or unsafe, supply only defer (settled, not_applicable or no_safe_probe) once. You may finish without a command.".to_owned();
-            if state.tracked(session) {
-                text.push_str(" For a known candidate_id predict host_bytes, host_lines, host_json_items or host_nonblank. The Host measures unchanged bytes directly. Omit intent and adapt.");
-            }
-            return Some(text);
-        }
-        if state.tracked(session) {
-            match (
-                state.course.guidance(),
-                state.verification.contrast_guidance(),
-            ) {
-                (Some(course), Some(advice)) => Some(format!("{course}\n{advice}")),
-                (course, advice) => course.or(advice),
-            }
-        } else {
-            None
-        }
-    }
-
-    /// Only an existing, budget-eligible root turn can require a correction.
-    pub fn arm_adjustment(&self, session: &str) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.tracked(session) && !state.verification.pending() {
-            state.course.arm();
-        }
-    }
-
-    /// Called by the owning root after all siblings of a tool batch settle.
-    /// An unanswered correction remains an evidence gap even if the next
-    /// ordinary foreground command succeeds.
-    pub fn finish_adjustment_batch(&self, session: &str) {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.headless_root.as_deref() == Some(session) {
-            state.course.finish_batch();
-            if state.tracked(session) {
-                let frame = state.recovery.as_ref().and_then(|r| r.frame());
-                state.verification.finish_contrast_batch(frame.as_ref());
-            }
-        }
-    }
-
-    pub(super) fn admit_decision(
-        &self,
-        session: &str,
-        args: &super::ExecCommandArgs,
-        tracked: bool,
-    ) -> Result<(), super::ToolError> {
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.stopped && state.headless_root.as_deref() == Some(session) {
-            state.verification.admit(args.assumption.as_ref())?;
-            if let Some(super::assumption::Decision::Predict(p)) = &args.assumption {
-                p.validate_contract()?;
-                if let Some(id) = p.candidate_id {
-                    if !tracked || !state.recovery.as_ref().is_some_and(|r| r.has_candidate(id)) {
-                        return Err(super::ToolError::InvalidArguments("Host check requires a current measured candidate in a complete tracked root. Command did not start.".into()));
-                    }
-                }
-            }
-            if tracked {
-                state.course.admit(args)?;
-            }
-        }
-        Ok(())
-    }
-
-    /// Final reviews still consume context after candidate decisions stop.
     pub fn measures_chat_input(&self, session: &str) -> bool {
         self.0
             .lock()
@@ -244,118 +135,43 @@ impl ExecCommandScope {
         }
     }
 
-    pub fn verification_summary(&self) -> serde_json::Value {
+    pub fn context_summary(&self) -> serde_json::Value {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let snapshot = state
-            .recovery
-            .as_ref()
-            .and_then(|r| r.snapshot(state.cancelled));
-        let behavior = state.behavior.summary(snapshot.as_ref().map(|s| &s.0));
-        let mut report = state.verification.summary(snapshot);
-        report["behavior"] = behavior;
-        if state.recovery.is_some() && state.headless_root.is_some() {
-            report["course"] = serde_json::json!(state.course);
-        }
+        let mut report = serde_json::json!({});
         report["receipt_context"] = state.receipts.stats();
+        if let Some(archive) = state.arguments.as_ref() {
+            report["argument_context"] = archive.stats();
+        }
         if let Some(input) = state.chat_input {
             report["prompt_footprint"] = serde_json::json!(input);
         }
         report
     }
 
-    pub(super) fn record_behavior(
-        &self,
-        result: &mut super::ExecSessionResult,
-        measurement: Option<super::behavior::Measurement>,
-        outputs: Option<&super::recovery::CommandOutputs>,
-    ) {
-        let Some(id) = result.command_id else { return };
-        let current = outputs.and_then(|o| o.current_frame());
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopped {
-            return;
-        }
-        result.behavior = if let Some(measurement) = measurement {
-            let binding = outputs.and_then(|o| o.binding());
-            Some(
-                state
-                    .behavior
-                    .record(id, measurement, binding, current.as_ref()),
-            )
-        } else {
-            current
-                .as_ref()
-                .and_then(|frame| state.behavior.recheck(frame))
-        };
-        if let Some(frame) = current {
-            state
-                .course
-                .terminal(id, frame.has_output(), result.behavior.as_ref());
-            if result
-                .behavior
-                .as_ref()
-                .is_some_and(|r| r["outcome"] == "passed")
-                && state.behavior.all_current(&frame)
-            {
-                state.course.refreshed_all();
-            }
-        }
-    }
-
     pub(super) fn record_observation(
         &self,
         session: &str,
         result: &mut super::ExecSessionResult,
-        probe: Option<&super::assumption::ledger::Probe>,
-        args: &super::ExecCommandArgs,
-        outputs: Option<&super::recovery::CommandOutputs>,
+        cmd: &str,
     ) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if !state.stopped && state.headless_root.as_deref() == Some(session) {
-            // Commit only after initial delivery. Launch errors and cancelled
-            // tool futures cannot leave a phantom check or deferral.
-            if let Some(probe) = probe {
-                result.verification = Some(probe.initial(result));
-                state.verification.register(probe);
-            }
-            if let Some(id) = result.command_id {
-                let native = matches!(&args.assumption, Some(super::assumption::Decision::Predict(p)) if p.candidate_id.is_some());
-                if let Some(fields) = (!native)
-                    .then(|| super::assumption::report(result))
-                    .flatten()
-                {
-                    result.host_observation = Some(state.verification.observe(id, fields));
-                }
-                if probe.is_some() || result.host_observation.is_some() {
-                    state.verification.bind(
-                        id,
-                        outputs
-                            .filter(|_| result.session_id.is_none())
-                            .and_then(|o| o.binding()),
-                    );
-                }
-            }
-            if let Some(id) = result.command_id {
-                if state.tracked(session) {
-                    if let (Some(super::assumption::Decision::Predict(p)), Some(check)) =
-                        (&args.assumption, result.assumption_check)
-                    {
-                        state.verification.record_contrast(id, p, check);
-                    }
-                    state.course.delivered(id, args, result);
-                }
-            }
-            if let (Some(id), Some(choice)) = (result.command_id, args.assumption.as_ref()) {
-                state.verification.delivered(id, choice);
-                if let super::assumption::Decision::Defer(d) = choice {
-                    state.verification.defer(id, d.defer);
-                }
-            }
             let allow_prompt = state.acceptance_review_after_commands.is_none();
             state.observations.record(result, allow_prompt);
-            let tracked = state.tracked(session);
-            state.receipts.remember(result, tracked);
+            let tracked = state.recording(session);
+            let State {
+                receipts,
+                arguments,
+                ..
+            } = &mut *state;
+            receipts.remember(result, tracked, arguments.as_mut().map(|a| (a, cmd)));
         }
+    }
+
+    /// Gate live Host-only capabilities on the invocation that owns this root.
+    pub fn owns_live_root(&self, session: &str) -> bool {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        !state.stopped && state.headless_root.as_deref() == Some(session)
     }
 
     /// Only older successful receipts from this invocation can be abbreviated.
@@ -363,7 +179,69 @@ impl ExecCommandScope {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         !state.stopped
             && state.headless_root.as_deref() == Some(session)
-            && state.receipts.available()
+            && (state.receipts.available()
+                || state.arguments.as_ref().is_some_and(Arguments::available))
+    }
+
+    /// Bind retention to this invocation at admission, never to process environment.
+    pub fn enable_argument_recovery(&self, session: &str) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.stopped && state.headless_root.as_deref() == Some(session) {
+            state.arguments.get_or_insert_with(Arguments::default);
+        }
+    }
+
+    pub fn has_argument_archive(&self, session: &str) -> bool {
+        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        !state.stopped
+            && state.headless_root.as_deref() == Some(session)
+            && state.arguments.as_ref().is_some_and(Arguments::available)
+    }
+
+    pub fn argument_preview(
+        &self,
+        session: &str,
+        command: u64,
+        output: &str,
+        call: &str,
+        original: &str,
+    ) -> Option<String> {
+        self.argument_preview_with_budget(
+            session,
+            command,
+            output,
+            call,
+            original,
+            &mut ArgumentPreviewBudget::new(true),
+        )
+    }
+
+    pub fn argument_preview_with_budget(
+        &self,
+        session: &str,
+        command: u64,
+        output: &str,
+        call: &str,
+        original: &str,
+        budget: &mut ArgumentPreviewBudget,
+    ) -> Option<String> {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped || state.headless_root.as_deref() != Some(session) {
+            return None;
+        }
+        state
+            .arguments
+            .as_mut()?
+            .preview(command, output, call, original, budget)
+    }
+
+    pub fn record_argument_preview(&self, session: &str, call: &str, text: &str) {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !state.stopped && state.headless_root.as_deref() == Some(session) {
+            if let Some(archive) = state.arguments.as_mut() {
+                archive.presented(call, text);
+            }
+        }
     }
 
     pub fn receipt_preview(
@@ -378,7 +256,7 @@ impl ExecCommandScope {
         }
         state
             .receipts
-            .preview(command_id, output, state.tracked(session))
+            .preview(command_id, output, state.recording(session))
     }
 
     pub fn record_receipt_preview(&self, session: &str, receipt: &serde_json::Value) {
@@ -399,6 +277,13 @@ impl ExecCommandScope {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if state.stopped || state.headless_root.as_deref() != Some(session) {
             return Err(super::receipt_archive::missing());
+        }
+        if Arguments::is_handle(handle) {
+            return state
+                .arguments
+                .as_mut()
+                .ok_or_else(super::receipt_archive::missing)?
+                .page(handle, id, offset, limit);
         }
         state.receipts.page(handle, id, offset, limit)
     }
@@ -521,7 +406,6 @@ impl ExecCommandScope {
     fn stop_commands(&self, include_services: bool) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.stopped = true;
-        state.cancelled |= include_services;
         let mut rejected = false;
         for shell in selected(&state, include_services) {
             rejected |= !stop(shell);
@@ -581,7 +465,7 @@ mod tests {
     use super::ExecCommandScope;
 
     #[test]
-    fn chat_input_includes_review_but_never_another_session() {
+    fn chat_input_only_tracks_the_bound_root() {
         let scope = ExecCommandScope::headless("main");
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -593,17 +477,12 @@ mod tests {
         let recovery =
             super::super::OutputRecovery::begin(&private, &[work], &[], None, "main").unwrap();
         scope.enable_output_recovery(recovery.clone());
-        assert!(scope.request_acceptance_review("main", 1));
-        assert!(!scope.tracks_candidates("main"));
         assert!(scope.measures_chat_input("main"));
         assert!(!scope.measures_chat_input("child"));
         scope.record_chat_input("child", Default::default());
-        assert!(scope
-            .verification_summary()
-            .get("prompt_footprint")
-            .is_none());
+        assert!(scope.context_summary().get("prompt_footprint").is_none());
         scope.record_chat_input("main", Default::default());
-        assert!(scope.verification_summary()["prompt_footprint"].is_object());
+        assert!(scope.context_summary()["prompt_footprint"].is_object());
         recovery.finish("finished").unwrap();
     }
 

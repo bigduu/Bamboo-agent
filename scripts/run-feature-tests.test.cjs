@@ -665,3 +665,31 @@ test("Planner serial catalog rejects missing or duplicate cases, failed summarie
     { status: 23 }, { log: success.replace("0 ignored", "1 ignored") }, { log: success + "test " + names[0] + " ... ok\n" },
     { bytes: true }, { catalog: { "test/other": [names[0]] } }]) assert.throws(() => run(change))
 })
+
+test("stack regressions keep normal runs intact and report every aborted or missing case", () => {
+  const { runStackCases, STACK_CASES, integrationTargets, packageShard } = require("./run-feature-tests.cjs");
+  const env = { RUST_MIN_STACK: "8388608", CARGO_MANIFEST_DIR: "/crate" };
+  const calls = [];
+  const names = ["first", "aborted", "absent", "ignored", "last"];
+  const rows = runStackCases("/bin/harness", names, { cwd: "/crate", env }, (binary, args, opts) => {
+    const name = args[1];
+    calls.push(name);
+    assert.equal(binary, "/bin/harness");
+    assert.deepEqual(args, ["--exact", name, "--test-threads=1", "--color=never"]);
+    assert.equal(opts.cwd, env.CARGO_MANIFEST_DIR);
+    assert.equal(opts.env.RUST_MIN_STACK, "2097152");
+    if (name === "aborted") return { status: null, signal: "SIGABRT" };
+    if (name === "absent") return { status: 0, stdout: "running 0 tests\n" };
+    return { status: 0, stdout: "test " + name + " ... " + (name === "ignored" ? "ignored" : "ok") + "\n" };
+  });
+  assert.deepEqual(calls, names);
+  assert.deepEqual(rows.map(row => row.ok), [true, false, false, false, true]);
+  assert.equal(rows[1].signal, "SIGABRT");
+  assert.equal(env.RUST_MIN_STACK, "8388608");
+  const server = STACK_CASES["bamboo-server"];
+  const metadata = JSON.parse(spawnSync("cargo", ["metadata", "--locked", "--format-version", "1", "--no-deps"], { encoding: "utf8" }).stdout);
+  const owner = metadata.packages.find(pkg => pkg.name === "bamboo-server");
+  assert.ok(integrationTargets(owner, server.shard).includes(server.target));
+  assert.equal(STACK_CASES["bamboo-engine"].shard, packageShard("bamboo-engine"));
+  assert.equal(STACK_CASES["bamboo-agent"].shard, "agent-core");
+});

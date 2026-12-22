@@ -14,13 +14,13 @@ pub(super) const LEASE_KEY: &str = "session_inbox_lease";
 const OWNED_KIND: &str = "session_envelope_owned_v3";
 const DEAD_LETTER_DIR: &str = "dead";
 const MAX_EXPLICIT_FAILURES: u32 = 3;
-const ROOT_INPUT_LEASE: chrono::Duration = chrono::Duration::seconds(5);
+const ACTOR_INPUT_LEASE: chrono::Duration = chrono::Duration::seconds(5);
 
 pub(super) enum LeaseTiming<'a> {
     Absolute(&'a SessionInboxLeaseRequest),
-    RootInput {
+    ActorInput {
         consumer: &'a SessionInboxConsumerId,
-        selected: &'a mut Option<SessionInboxReceipt>,
+        selected: Option<&'a mut Option<SessionInboxReceipt>>,
     },
 }
 
@@ -254,13 +254,13 @@ pub(super) type FilesystemHook = Arc<dyn Fn(&str, &Path) -> std::io::Result<()> 
 type RuntimeRetainer =
     Arc<dyn Fn() -> std::io::Result<Arc<dyn bamboo_domain::SessionRunDeliveryGuard>> + Send + Sync>;
 
-// Each invocation starts without a lease. Only the guarded Root proof fills
+// Each invocation starts without a lease. Only the guarded Actor proof fills
 // it, so checks of the same effect can share the observation. A later job or
 // final rename always starts a fresh validation.
 type FilesystemCheck = Arc<dyn Fn(&mut Option<DateTime<Utc>>) -> std::io::Result<()> + Send + Sync>;
 
-fn require_root_deadline(deadline: Option<DateTime<Utc>>) -> std::io::Result<DateTime<Utc>> {
-    deadline.ok_or_else(|| std::io::Error::other("Root Inbox operation lacks its guarded lease"))
+fn require_actor_deadline(deadline: Option<DateTime<Utc>>) -> std::io::Result<DateTime<Utc>> {
+    deadline.ok_or_else(|| std::io::Error::other("Actor Inbox operation lacks its guarded lease"))
 }
 
 /// Private mutation capability: constructed only from the actual acquired guards.
@@ -280,13 +280,13 @@ impl OwnedFilesystem {
         path: &Path,
         job: impl FnOnce(&Self, &Path) -> std::io::Result<T> + Send + 'static,
     ) -> std::io::Result<T> {
-        self.job_with_root_deadline(event, path, move |filesystem, path, _| {
+        self.job_with_actor_deadline(event, path, move |filesystem, path, _| {
             job(filesystem, path)
         })
         .await
     }
 
-    async fn job_with_root_deadline<T: Send + 'static>(
+    async fn job_with_actor_deadline<T: Send + 'static>(
         &self,
         event: &'static str,
         path: &Path,
@@ -336,7 +336,7 @@ impl OwnedFilesystem {
         self.with_validation(move |_| check())
     }
 
-    pub(crate) fn with_root_lease_proof(
+    pub(crate) fn with_actor_lease_proof(
         self,
         read: impl Fn() -> std::io::Result<DateTime<Utc>> + Send + Sync + 'static,
     ) -> Self {
@@ -346,11 +346,11 @@ impl OwnedFilesystem {
         })
     }
 
-    pub(crate) fn with_verified_root_lease(
+    pub(crate) fn with_verified_actor_lease(
         self,
         check: impl Fn(DateTime<Utc>) -> std::io::Result<()> + Send + Sync + 'static,
     ) -> Self {
-        self.with_validation(move |deadline| check(require_root_deadline(*deadline)?))
+        self.with_validation(move |deadline| check(require_actor_deadline(*deadline)?))
     }
 
     fn with_validation(
@@ -1424,24 +1424,24 @@ impl FileSessionInbox {
         })
     }
 
-    async fn root_input_lease_request(
+    async fn actor_input_lease_request(
         &self,
         dir: &Path,
         filesystem: &OwnedFilesystem,
         consumer: &SessionInboxConsumerId,
     ) -> Result<SessionInboxLeaseRequest, SessionInboxError> {
-        if self.root_owner.is_none() {
-            return Err(invalid("Root Inbox owner missing"));
+        if self.root_owner.is_none() && self.child_owner.is_none() {
+            return Err(invalid("Actor Inbox owner missing"));
         }
         let consumer = consumer.clone();
         filesystem
-            .job_with_root_deadline("begin-root-input-lease", dir, move |_, _, deadline| {
-                let root_deadline = require_root_deadline(deadline)?;
+            .job_with_actor_deadline("begin-actor-input-lease", dir, move |_, _, deadline| {
+                let actor_deadline = require_actor_deadline(deadline)?;
                 let now = Utc::now();
                 Ok(SessionInboxLeaseRequest {
                     consumer,
                     now,
-                    duration: (root_deadline - now).min(ROOT_INPUT_LEASE),
+                    duration: (actor_deadline - now).min(ACTOR_INPUT_LEASE),
                 })
             })
             .await
@@ -1481,7 +1481,7 @@ impl FileSessionInbox {
         }
         let absolute = match &timing {
             LeaseTiming::Absolute(request) => Some((*request, request.expires_at()?)),
-            LeaseTiming::RootInput { .. } => None,
+            LeaseTiming::ActorInput { .. } => None,
         };
         #[cfg(test)]
         let _scope_drop = ScopeDrop(self.owned_scope_drop.clone());
@@ -1520,13 +1520,13 @@ impl FileSessionInbox {
         }
         let (request, mut selected) = match timing {
             LeaseTiming::Absolute(_) => (absolute_request.expect("validated absolute lease"), None),
-            LeaseTiming::RootInput { consumer, selected } => {
+            LeaseTiming::ActorInput { consumer, selected } => {
                 // All canonical writer and Inbox guards, including the
                 // cross-process lock, are held before the lease clock starts.
                 (
-                    self.root_input_lease_request(&dir, &filesystem, consumer)
+                    self.actor_input_lease_request(&dir, &filesystem, consumer)
                         .await?,
-                    receipt.is_none().then_some(selected),
+                    selected,
                 )
             }
         };
@@ -2071,7 +2071,7 @@ impl FileSessionInbox {
         deadline: DateTime<Utc>,
     ) -> Result<OwnedFilesystem, SessionInboxError> {
         Ok(if self.root_owner.is_some() {
-            filesystem.with_verified_root_lease(move |current| {
+            filesystem.with_verified_actor_lease(move |current| {
                 SessionStoreV2::validate_root_inbox_deadline(current, deadline)
             })
         } else if let Some(owner) = &self.child_owner {

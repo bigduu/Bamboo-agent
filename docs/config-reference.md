@@ -83,7 +83,7 @@ default. The full field list of `Config`:
 | `access_control` | `Option<AccessControlConfig>` | Password gate for the HTTP API/UI (`password_enabled`, hashed+salted). |
 | `features` | `FeatureFlags` | Runtime feature settings. New profiles enable manual Work recording and dispatch with one concurrent Work. `final_evidence_check` enables the single final-answer check described below. |
 | `stream_timeout` | `StreamTimeoutConfig` | Independent transport, first-semantic, and midstream-semantic watchdog deadlines. See below. |
-| `context_management` | `ContextManagementConfig` | Defaults to the exact-history retrieval window. Conversation summaries and prose-only message summaries are also available. |
+| `context_management` | `ContextManagementConfig` | Defaults to State First with exact history. Conversation summaries and prose-only message summaries are also available. |
 | `memory` | `Option<MemoryConfig>` | Memory/auto-dream/gardener settings. See below. |
 | `subagents` | `SubagentsConfig` | Sub-agent execution + the `claude_code` executor. See below. |
 | `cluster_fabric` | `ClusterFabricConfig` | Operator-managed remote nodes for deploying `broker-agent` workers over SSH; empty by default. SSH secrets encrypted at rest. |
@@ -666,6 +666,16 @@ on the primary response stream is marked retry-safe and may use the agent
 loop's existing bounded turn retry policy. Auxiliary model calls are bounded by
 the same watchdogs but never replay the containing agent turn.
 
+With an explicit headless run deadline, an eligible ordinary root Chat
+request reserves time for one replacement before semantic output. The
+Host starts from the smaller of the remaining connector budget and the
+remaining run time after the delivery reserve. It subtracts the backoff and
+splits the rest between the initial wait and a possible replacement. Each
+wait remains bounded by the configured first-semantic limit. The split
+requires at least one second per wait. Transport-only heartbeats cannot
+extend this clock. A replacement consumes the same single-use allowance as
+a private inference disconnect. It never replays prior tool actions.
+
 Anthropic request establishment shares the HTTP retry schedule, with at most
 four requests and 60 seconds across a call and its compatibility fallbacks.
 `BAMBOO_LLM_MAX_RETRIES=0` permits only the initial request. Numeric and HTTP-date
@@ -676,9 +686,12 @@ An Anthropic stream error or timeout cannot restart this bounded request policy.
 Only the specifically recognized structured 401 connector database recovery
 diagnostic is transient. Other 401s and every 403 remain terminal and report
 credentials, permissions or gateway configuration as possible causes. Bamboo
-never rotates identities to work around authentication. Any provider stream
-failure after text, reasoning or tool-call output preserves the interrupted
-output and stops rather than replaying the turn.
+never rotates identities to work around authentication.
+
+On a recognized disconnect, ordinary interactive and headless Chat Completions
+runs may retry once before answer text starts. Bamboo discards unpublished
+reasoning and indexed client function fragments. Only a successfully
+completed stream can dispatch those tools. See [upstream retries](guides/upstream-retries.md).
 
 ### OpenAI-compatible proxy heartbeats
 
@@ -706,21 +719,24 @@ not recommended.
 
 ## Context management
 
-`context_management` defaults to the `retrieval_window` strategy with shared trigger/target
-ratios of `0.80` and `0.25`. All three strategies calculate their effective token
+`context_management` defaults to the `state_first` strategy with shared trigger/target
+ratios of `0.80` and `0.25`. All four strategies calculate their effective token
 boundaries from the current model window, output allowance and safety margin;
 changing the history representation does not change that maintenance range.
 The `message_summary` strategy summarizes historical user and
 assistant prose while removing unpinned completed tool exchanges from the next model
-context. The `retrieval_window` strategy keeps exact raw
-messages in the Session store, removes eligible older complete turns only from
-the active provider window, and directs the model to
+context. Both `state_first` and `retrieval_window` keep exact raw
+messages in the Session store, remove eligible older complete turns only from
+the active provider window, and direct the model to
 `session_history_current` when it needs earlier evidence.
+
+Both strategies use the same pressure boundary for exact archival.
+Headless acceptance reminders do not request early archival.
 
 ```json
 {
   "context_management": {
-    "strategy": "retrieval_window",
+    "strategy": "state_first",
     "trigger_usage_ratio": 0.8,
     "target_usage_ratio": 0.25,
     "retrieval_window": {
@@ -733,7 +749,7 @@ the active provider window, and directs the model to
 
 | Field | Default | What it does |
 |---|---|---|
-| `strategy` | `retrieval_window` | `summary` preserves the current summarizer path. `message_summary` summarizes historical user and assistant prose and removes unpinned completed tool exchanges from the active model view. `retrieval_window` enables exact-history archival at the ordinary pre-turn pressure boundary. `state_first` uses the same archive and keeps current intent and recorded task state in the model context. |
+| `strategy` | `state_first` | `summary` preserves the current summarizer path. `message_summary` summarizes historical user and assistant prose and removes unpinned completed tool exchanges from the active model view. `retrieval_window` enables exact-history archival at the ordinary pre-turn pressure boundary. `state_first` uses the same archive and keeps current intent and recorded task state in the model context. |
 | `prune_old_tool_outputs` | `false` | Experimental. For a persistent ordinary Root using `summary`, try shortening older build, test and search results before auto-summarizing. |
 | `trigger_usage_ratio` | `0.80` | Shared proactive compression upper bound relative to the smaller of the joint model window and any independent input ceiling. Output and safety headroom can move the effective trigger earlier. |
 | `target_usage_ratio` | `0.25` | Shared post-compression target on the same window. The effective target is rounded down to whole percentages and remains below the trigger. Required content must fit; the target is not silently raised. |
@@ -745,8 +761,7 @@ the active provider window, and directs the model to
 | `retrieval_window.history_tool_required` | `true` | Must remain `true` in this release. Bamboo fails before archival unless the effective callable catalog contains `session_history_current`. |
 | `retrieval_window.fallback_strategy` | `none` | `none` fails closed when retrieval archival is unavailable. `summary` explicitly opts into the legacy summarizer fallback. |
 
-Set `context_management.strategy` to `state_first` to use a current-state card
-with the current Session's exact history. In Lotus, select **System Settings → System → Context management → Goal and state first** and save. The card includes verified opening and
+State First pairs a current-state card with the current Session's exact history. In Lotus, select **System Settings → System → Context management → Goal and state first** and save. The card includes verified opening and
 latest user requests, current keyed constraints, recorded task counts and whether
 a user question is pending. An explicit session goal remains available through
 the existing goal block. For a standing chat purpose, send `约束[目的] 比较两个版本`;
@@ -755,6 +770,25 @@ An ordinary follow-up can coexist with this purpose. A tool result cannot revise
 it. Long requests have a message ID for bounded lookup. Use
 `session_history_current` with `search_current` or `read_around` for source
 details. Reading an old quote does not reactivate its instruction.
+
+The model selects the evidence to check. The host records optional forecasts
+and aggregate command counts under `settings.assumption_checks` in the
+headless artifact. The user-source card excludes verification judgments.
+
+With native shell receipts, State First can substitute short recoverable
+previews for large older command arguments on the wire. The newest two
+batches stay intact. Follow the supplied read handle for exact arguments
+or output. This never edits the original transcript. A verified ordinary root
+can also search its own paired shell arguments with an unranked
+`search_current`, then supply the returned `kind=arguments` entry's ID and
+offset to `read_slice`. Follow `next_offset` for larger calls. Once a batch leaves
+the active window, use `session_history_current` for archived evidence.
+In isolated shell mode the ordinary user-source card is omitted. The live
+request remains in context. The read-only history port accepts only
+`read_current`, `search_current` and `read_slice` within the current request.
+It indexes visible assistant text and paired shell calls and results, excludes
+history reads themselves, and accepts no peer session selector. Recovery
+requires the original session storage. Receipt handles expire with the invocation.
 
 If an approved write is still waiting to run, revising or withdrawing a
 standing constraint that was active when the operation was proposed
@@ -845,9 +879,12 @@ When switching a Session with an existing mixed-message summary, Bamboo rebuilds
 from the durable user/assistant prose rather than merging the old summary's tool
 details. Choose `summary` or `message_summary` through the Bamboo configuration
 API, file, or Lotus context-management settings to opt into summarization.
-An explicit strategy is preserved. An omitted strategy, including one omitted
-by an older version when saving its default, selects `retrieval_window`. Older Lotus builds with a
-two-option switch do not expose this third strategy.
+A new configuration or an omitted strategy selects `state_first`. This also
+applies to older files that omitted their default. An explicit strategy is
+preserved, including `retrieval_window` saved by an earlier version. To use
+the exact archive without the state card, choose `retrieval_window`.
+Read `effective_context_strategy` from the configuration endpoint with
+`?effective_context_strategy=true` to confirm the active choice.
 
 The exact-history window archives old turns first. Within the current turn,
 each assistant response and its tool results can leave the active window as
@@ -869,7 +906,7 @@ concurrent durable transcript change performs no archive write and causes the
 engine to rebase, re-account, replan, and rebuild the provider request before a
 bounded retry.
 
-Switching to `retrieval_window` normally rebuilds the window from the original
+Switching to an exact-history strategy normally rebuilds the window from the original
 Session messages. If an older summary event has a different number of linked
 messages than it recorded, Bamboo keeps the existing summary in the prompt
 and archives only active messages. The summary counts toward the input budget
@@ -880,7 +917,7 @@ unknown archive links and incomplete retrieval events still block the switch.
 The window supports automatic pre-turn archival, explicit model-requested archival
 through the argument-free `archive_context` tool, and critical overflow
 recovery without generating a new summary. `compact_context` uses the
-selected `summary` or `message_summary` mode: under `retrieval_window`, it fails
+selected `summary` or `message_summary` mode. Under `state_first` or `retrieval_window`, it fails
 closed unless `fallback_strategy: "summary"` explicitly opts into the legacy
 summarizer.
 Manual requests that are already at or below the target are durably consumed as

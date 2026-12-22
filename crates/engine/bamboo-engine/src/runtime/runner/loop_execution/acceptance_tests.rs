@@ -25,10 +25,17 @@ const FINAL: &str = "All records now checked";
 #[derive(Clone, Copy, PartialEq)]
 enum Scenario {
     Chat,
+    ForeignShell,
     Healthy,
     Disobey,
     Accept,
     Fail,
+}
+
+impl Scenario {
+    fn receives_guidance(self) -> bool {
+        !matches!(self, Self::Chat | Self::ForeignShell)
+    }
 }
 
 struct Provider(AtomicUsize, Scenario);
@@ -49,7 +56,7 @@ impl LLMProvider for Provider {
             .collect::<Vec<_>>();
         assert_eq!(
             shared.len(),
-            usize::from(round == 2 && self.1 != Scenario::Chat)
+            usize::from(round == 2 && self.1.receives_guidance())
         );
         if let Some(warning) = shared.first() {
             assert!(!warning.content.contains("1729"));
@@ -64,7 +71,7 @@ impl LLMProvider for Provider {
             .iter()
             .filter(|m| m.content.starts_with("Host acceptance check\n"))
             .count();
-        assert_eq!(guide, usize::from(round == 4 && self.1 != Scenario::Chat));
+        assert_eq!(guide, usize::from(round == 4 && self.1.receives_guidance()));
         assert_eq!(reviews.len(), usize::from(round == 6));
         if round == 6 {
             assert!(schemas.is_empty());
@@ -72,7 +79,7 @@ impl LLMProvider for Provider {
             assert!(messages.iter().all(|m| !m.content.contains(DRAFT)));
         }
         let chunk = match round {
-            4 if matches!(self.1, Scenario::Chat | Scenario::Healthy) => {
+            4 if matches!(self.1, Scenario::Chat | Scenario::ForeignShell | Scenario::Healthy) => {
                 LLMChunk::Token(FINAL.into())
             }
             5 => LLMChunk::Token(DRAFT.into()),
@@ -96,8 +103,7 @@ impl LLMProvider for Provider {
     }
 }
 
-#[derive(Default)]
-struct Shell(AtomicUsize);
+struct Shell(AtomicUsize, bool);
 
 #[async_trait]
 impl ToolExecutor for Shell {
@@ -114,15 +120,24 @@ impl ToolExecutor for Shell {
         });
         Ok(ToolResult::text(true, receipt.to_string()))
     }
+    fn exact_tool_owner(&self, name: &str) -> Option<&dyn ToolExecutor> {
+        matches!(name, "exec_command" | "write_stdin").then_some(self)
+    }
+    fn local_tool_is_native_builtin(&self, name: &str) -> bool {
+        self.1 && matches!(name, "exec_command" | "write_stdin")
+    }
     fn list_tools(&self) -> Vec<ToolSchema> {
-        vec![ToolSchema {
-            schema_type: "function".into(),
-            function: FunctionSchema {
-                name: "exec_command".into(),
-                description: "Check records".into(),
-                parameters: json!({"type":"object"}),
-            },
-        }]
+        ["exec_command", "write_stdin"]
+            .into_iter()
+            .map(|name| ToolSchema {
+                schema_type: "function".into(),
+                function: FunctionSchema {
+                    name: name.into(),
+                    description: "Check records".into(),
+                    parameters: json!({"type":"object","properties":{"cmd":{"type":"string"}}}),
+                },
+            })
+            .collect()
     }
 }
 
@@ -132,7 +147,10 @@ async fn run(scenario: Scenario) {
 
 async fn run_with_limit(scenario: Scenario, max_rounds: Option<u32>) {
     let headless = scenario != Scenario::Chat;
-    let escalated = !matches!(scenario, Scenario::Chat | Scenario::Healthy);
+    let escalated = !matches!(
+        scenario,
+        Scenario::Chat | Scenario::ForeignShell | Scenario::Healthy
+    );
     let mut session = Session::new("review", "model");
     session
         .agent_runtime_state
@@ -144,7 +162,10 @@ async fn run_with_limit(scenario: Scenario, max_rounds: Option<u32>) {
         ExecCommandScope::default()
     });
     let provider = Arc::new(Provider(AtomicUsize::default(), scenario));
-    let shell = Arc::new(Shell::default());
+    let shell = Arc::new(Shell(
+        AtomicUsize::default(),
+        scenario != Scenario::ForeignShell,
+    ));
     let mut config = AgentLoopConfig {
         system_prompt: Some("Inspect the evidence.".into()),
         model_name: Some("model".into()),
@@ -181,9 +202,12 @@ async fn run_with_limit(scenario: Scenario, max_rounds: Option<u32>) {
     );
     assert_eq!(
         scope.acceptance_guidance_after_commands(),
-        headless.then_some(4)
+        scenario.receives_guidance().then_some(4)
     );
-    assert_eq!(scope.shared_premise_warnings(), usize::from(headless));
+    assert_eq!(
+        scope.shared_premise_warnings(),
+        usize::from(scenario.receives_guidance())
+    );
     let mut events = String::new();
     while let Ok(event) = rx.try_recv() {
         events.push_str(&format!("{event:?}"))
@@ -199,7 +223,7 @@ async fn run_with_limit(scenario: Scenario, max_rounds: Option<u32>) {
             visible.contains(FINAL),
             matches!(
                 scenario,
-                Scenario::Accept | Scenario::Healthy | Scenario::Chat
+                Scenario::Accept | Scenario::Healthy | Scenario::Chat | Scenario::ForeignShell
             )
         );
         assert!(!visible.contains(REVIEW.trim()));
@@ -228,6 +252,11 @@ async fn review_cannot_dispatch_tools_even_if_the_provider_ignores_the_catalog()
 #[tokio::test]
 async fn report_only_review_uses_the_final_reserved_round() {
     run_with_limit(Scenario::Accept, Some(7)).await;
+}
+
+#[tokio::test]
+async fn foreign_shell_receipts_cannot_trigger_native_guidance() {
+    run(Scenario::ForeignShell).await;
 }
 
 #[tokio::test]
