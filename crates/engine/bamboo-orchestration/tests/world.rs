@@ -207,3 +207,43 @@ fn current_requests_roll_up_nested_goals_even_when_the_child_is_off_page() {
     assert_eq!(nested.data.rows[0].open_questions, 1);
     assert_eq!(nested.data.rows[0].open_approvals, 1);
 }
+
+#[test]
+fn opportunities_are_stable_across_bookkeeping_and_roll_up_only_eligible_work() {
+    use bamboo_orchestration::discovery::{discover, Kind};
+    use bamboo_tickets::WorkState;
+    let mut board = board();
+    assert!(discover(&board).is_empty());
+    for work in ["a", "b"] {
+        board.tickets.get_mut(work).unwrap().state = WorkState::Ready;
+    }
+    let first = discover(&board);
+    assert_eq!(first["a"].kind, Kind::Unowned);
+    assert!(!first.contains_key("b"));
+    board.seq += 1;
+    assert_eq!(first["a"].id, discover(&board)["a"].id);
+    let mut another = board.tickets["b"].clone();
+    another.id = "c".into();
+    board.tickets.insert("c".into(), another);
+    let shared = discover(&board);
+    assert_eq!(shared["a"].kind, Kind::SharedBlocker);
+    assert_eq!(shared["a"].affected, 2);
+    assert_ne!(first["a"].id, shared["a"].id);
+    assert!(shared["a"].suggestion_only);
+    board.tickets.get_mut("a").unwrap().paused = true;
+    assert!(discover(&board).is_empty());
+    board.tickets.get_mut("b").unwrap().depends_on.clear();
+    let global = project("head", &board, &WorldRequest::default()).unwrap();
+    let child = global.data.rows[1].opportunity.as_ref().unwrap();
+    assert_eq!(child.work_id, "b");
+    let b = board.tickets.get_mut("b").unwrap();
+    b.active_assignment = Some("existing".into());
+    assert!(discover(&board).is_empty());
+    let b = board.tickets.get_mut("b").unwrap();
+    b.active_assignment = None;
+    b.state = WorkState::Blocked;
+    b.current_submission = Some("obsolete".into());
+    assert_eq!(discover(&board)["b"].kind, Kind::Reverify);
+    board.tickets.get_mut("b").unwrap().archived = true;
+    assert!(discover(&board).is_empty());
+}

@@ -182,7 +182,9 @@ pub fn reconcile(session: &mut Session, board: &Snapshot, capacity: usize) -> De
     let mut ready = Vec::new();
     let mut reviews = Vec::new();
     let available = capacity.saturating_sub(board.occupied_dispatch_slots());
-    for (id, _attempt) in selected(board, &journal) {
+    let tracked = selected(board, &journal);
+    let related = crate::discovery::related(board, &tracked);
+    for (id, _attempt) in tracked {
         let Some(outcome) = board.outcome(&id) else {
             continue;
         };
@@ -231,6 +233,9 @@ pub fn reconcile(session: &mut Session, board: &Snapshot, capacity: usize) -> De
     let result = if !actions.is_empty() && !journal.decisions.contains(&key) {
         journal.decisions.push(key);
         Decision::Reconsider(format!("Current objective has ready work {ready:?} and review candidates {reviews:?}. Recheck the exact current state and capabilities. Advance authorized independent work within the original request. Verify submissions against original criteria. Respect user holds and explicit acceptance. If an action is unavailable, report its blocker. Never repeat an uncertain action."))
+    } else if let Some(hint) = related.filter(|hint| !journal.decisions.contains(&hint.id)) {
+        journal.decisions.push(hint.id.clone());
+        Decision::Reconsider(format!("Related work {} has an advisory signal {:?} ({} dependents). Verify against the original objective. Suggest only if useful. Do not dispatch, expand the scope or change the related Ticket from this suggestion.",hint.work_id,hint.kind,hint.affected))
     } else if checks.is_empty() {
         Decision::Stop
     } else {
