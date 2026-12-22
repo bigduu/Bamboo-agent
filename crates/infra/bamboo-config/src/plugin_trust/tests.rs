@@ -256,7 +256,10 @@ fn aliyun_and_npmmirror_share_one_registry_and_one_automatic_probe() {
             "npm_source": {"source": name}
         }))
         .unwrap();
-        assert_eq!(policy.npm_routes("jiandu", "0.9.0"), [expected.clone()]);
+        assert_eq!(
+            policy.npm_routes("jiandu", "0.9.0").as_slice(),
+            std::slice::from_ref(&expected)
+        );
         assert_eq!(
             serde_json::to_value(&policy.npm_source).unwrap(),
             json!({"source":"npmmirror"})
