@@ -120,9 +120,19 @@ impl RunArtifacts {
         self.report.input_capture = Some(report);
     }
 
-    pub(super) fn record_assumption_checks(&mut self, checks: serde_json::Value) {
+    pub(super) fn record_acceptance_review(
+        &mut self,
+        guidance: Option<usize>,
+        after_commands: Option<usize>,
+        checks: serde_json::Value,
+    ) {
         if let Some(settings) = self.report.settings.as_mut() {
             settings["assumption_checks"] = checks;
+            settings["acceptance_guidance_after_commands"] = json!(guidance);
+            settings["acceptance_review_reason"] =
+                json!(after_commands.map(|_| "last_batch_nonzero_exit"));
+            settings["acceptance_review_requested"] = json!(after_commands.is_some());
+            settings["acceptance_review_after_commands"] = json!(after_commands);
         }
     }
 
@@ -490,6 +500,32 @@ fn trajectory_steps(messages: &[Message]) -> Vec<Value> {
 mod tests {
     use super::*;
     use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+
+    #[test]
+    fn acceptance_guidance_and_reporting_are_distinct_from_completion() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut run = RunArtifacts::begin(folder.path()).unwrap();
+        let counts = json!({"submitted": 0, "prompted": true});
+        run.record_acceptance_review(None, None, counts.clone());
+        assert!(run.report.settings.is_none());
+        run.report.settings = Some(json!({"model":"test"}));
+        run.record_acceptance_review(Some(4), None, counts.clone());
+        let settings = run.report.settings.as_ref().unwrap();
+        assert_eq!(settings["model"], "test");
+        assert_eq!(settings["acceptance_guidance_after_commands"], 4);
+        assert_eq!(settings["acceptance_review_requested"], false);
+        assert!(settings["acceptance_review_reason"].is_null());
+        assert!(settings["acceptance_review_after_commands"].is_null());
+        run.record_acceptance_review(Some(4), Some(6), counts.clone());
+        let settings = run.report.settings.as_ref().unwrap();
+        assert_eq!(settings["assumption_checks"], counts);
+        assert_eq!(settings["acceptance_review_after_commands"], 6);
+        assert_eq!(settings["acceptance_review_requested"], true);
+        assert_eq!(
+            settings["acceptance_review_reason"],
+            "last_batch_nonzero_exit"
+        );
+    }
 
     #[test]
     fn failure_receipt_requires_the_current_session_run_and_exact_error() {

@@ -711,7 +711,6 @@ fn derive_system_remainder_message(
 }
 
 struct PreparedRequestEnvelope {
-    verification_usage: Option<(usize, Option<u64>)>,
     /// The single canonical request and SOLE source of truth: system field +
     /// immutable stable prefix + one chronological model transcript + the cache
     /// plan (`ir.cache`). `continuation` is filled in at dispatch time. Every
@@ -1242,45 +1241,33 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
     .0
 }
 
-// The bound executor establishes ownership once per round. The final wire
-// must still have one callable shell supporting the active Host protocol.
-fn execution_guidance(
-    session: &Session,
-    config: &AgentLoopConfig,
-    wire: &[ToolSchema],
-    discovery_only: bool,
-) -> Option<String> {
-    if discovery_only
-        || !config.native_exec_guidance
-        || !session.allows_model_tool_execution("exec_command")
-    {
-        return None;
+/// Only offer shell-specific checks when the bound executor owns the shell
+/// and the provider actually receives the prediction contract.
+fn comparison_available(session: &Session, config: &AgentLoopConfig, wire: &[ToolSchema]) -> bool {
+    if !config.native_exec_guidance || !session.allows_model_tool_execution("exec_command") {
+        return false;
     }
-    let scope = bamboo_tools::tools::exec_command::ExecCommandScope::current()?;
     let mut shells = wire
         .iter()
         .filter(|schema| schema.function.name == "exec_command");
-    let shell = shells.next()?;
+    let Some(shell) = shells.next() else {
+        return false;
+    };
     let params = &shell.function.parameters;
     let props = &params["properties"];
-    let prediction = &props["assumption"]["properties"];
-    if shells.next().is_some()
-        || shell.schema_type != "function"
-        || params["type"] != "object"
-        || !matches!(params["required"].as_array()?.as_slice(), [name] if name == "cmd")
-        || props["cmd"]["type"] != "string"
-        || props["assumption"]["type"] != "object"
-        || ["claim", "source", "expected", "alternative"]
+    let prediction = &props["assumption"];
+    shells.next().is_none()
+        && shell.schema_type == "function"
+        && params["type"] == "object"
+        && matches!(params["required"].as_array().map(Vec::as_slice), Some([name]) if name == "cmd")
+        && props["cmd"]["type"] == "string"
+        && prediction["type"] == "object"
+        && ["expected", "alternative"]
             .iter()
-            .any(|field| prediction[*field]["type"] != "string")
-        || prediction["candidate_id"]["type"] != "integer"
-        || props["acceptance"]["type"] != "object"
-        || !props["acceptance"]["properties"].is_object()
-        || !props["acceptance"]["required"].is_array()
-    {
-        return None;
-    }
-    super::continuity::verification_guidance(session, config.context_management.strategy, &scope)
+            .all(|key| prediction["properties"][*key]["type"] == "string")
+        && bamboo_tools::tools::exec_command::ExecCommandScope::current().is_some_and(|scope| {
+            scope.owns_live_root(&session.id) && scope.comparison(&session.id).is_some()
+        })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1773,15 +1760,6 @@ fn build_request_envelope_with_context_hashes<'a>(
     // the durable transcript, where dropping it would reset the cache epoch.
     let live_tail_start = model_transcript.len();
     model_transcript.extend(request_advisories.into_iter().map(Message::user));
-    // Both estimation and dispatch see the current decision after wire
-    // filtering. Never put the command ID in a schema or the durable ledger.
-    let mut verification_usage = None;
-    if let Some(guidance) =
-        execution_guidance(session, config, wire_tool_schemas, standalone_discovery)
-    {
-        verification_usage = super::continuity::verification_usage(&guidance);
-        model_transcript.push(Message::user(guidance));
-    }
     if let Some(block) = build_child_tool_guidance(session, tool_schemas) {
         model_transcript.push(block.render_runtime_context_message());
     }
@@ -1803,16 +1781,39 @@ fn build_request_envelope_with_context_hashes<'a>(
     let mcp_result = !standalone_discovery && completed_mcp_batch(&real_transcript, tool_schemas);
     if !standalone_discovery
         && !mcp_result
-        && session.allows_model_tool_execution("exec_command")
-        && wire_tool_schemas
-            .iter()
-            .any(|schema| schema.function.name == "exec_command")
-        && bamboo_tools::tools::exec_command::ExecCommandScope::current()
-            .and_then(|scope| scope.comparison(&session.id))
-            .is_some()
+        && comparison_available(session, config, wire_tool_schemas)
     {
         model_transcript.push(Message::user(
-            "Optional Python comparison helpers are available via runpy.run_path(os.environ['BAMBOO_COMPARE_PY']).",
+            "Host assumption check\nSeparate requirements from examples. Reuse existing evidence. \
+             Test the most consequential uncertain premise first. Use exec_command.assumption \
+             with distinct predictions for one independent observation. Revisit contradictions. \
+             Neither shared_literal nor inconclusive confirms a prediction. \
+             Before changing a working result, preserve it and test the proposal separately on \
+             the same inputs. Keep the current version on uncertainty, ties or lost correct results. \
+             Optional Python 3.8+ checks in exec_command for material gaps only\n\
+             import os, runpy\n\
+             h = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])\n\
+             print(h['compare_revision'](expected, current, proposed, source='describe control'))\n\
+             Use ID-to-scalar dicts with fixed independent expectations. Set proxy=True for \
+             partial or substitute references. Only prefer_proposed supports replacement on these checks. \
+             For omissions or transformations, map rule names to affected ID lists\n\
+             print(h['audit_assumptions'](before, after, rules, source='describe baseline'))\n\
+             Test high-impact assumptions first with distinct same-type predictions and a zero-argument \
+             independent probe\n\
+             proof = h['check_assumption']('A', {'A': x, 'B': y}, probe, source='describe control')\n\
+             Pass evidence={'A': proof} to the audit when relevant. Verify the actual delivery \
+             and disclose remaining gaps.",
+        ));
+        model_transcript.push(Message::user(
+            "Host performance comparison\nOnly for performance objectives, preserve a correct result and \
+             compare distinct viable variants on the same inputs when time permits. In ordinary \
+             exec_command with Python 3.8+, use repeat-safe functions returning full results \
+             and an independent check. Example with zero-argument functions run_a and run_b\n\
+             import os, runpy\n\
+             compare = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])['compare']\n\
+             print(compare({'a': run_a, 'b': run_b}, lambda result: result == expected))\n\
+             It warms up, checks each run and compares three interleaved timings by median. \
+             Resolve missing measurements or report uncertainty. Verify the selected delivery.",
         ));
     }
     if bamboo_tools::tools::exec_command::ExecCommandScope::current()
@@ -1974,7 +1975,6 @@ fn build_request_envelope_with_context_hashes<'a>(
 
     (
         PreparedRequestEnvelope {
-            verification_usage,
             ir,
             stable_prefix_sections,
             ledger_changed: ledger.changed || provider_changed,
@@ -2418,6 +2418,11 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let standalone_discovery = frame
         .output_limit_recovery
         .is_some_and(|policy| policy.standalone_discovery);
+    let acceptance = frame
+        .output_limit_recovery
+        .map(|policy| policy.acceptance)
+        .unwrap_or_default();
+    let buffer_acceptance = acceptance.buffers_reply();
     let tools_disabled = frame
         .output_limit_recovery
         .is_some_and(super::RoundRecoveryPolicy::tools_disabled);
@@ -2516,7 +2521,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             observation_progress_hint
                 .into_iter()
                 .chain(convergence_hint)
-                .chain(resume_hint),
+                .chain(resume_hint)
+                .chain(acceptance.advisory()),
         );
         // `prepare_round_context` reserves the already-durable ledger history. The
         // reconciliation above can append a new host-state snapshot, so verify the
@@ -3205,12 +3211,6 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     if let Some(scope) = measurement_scope {
         if let Some(input) = completion.chat_input() {
             scope.record_chat_input(session_id, input);
-            if let Some((bytes, epoch)) = prepared_envelope.verification_usage {
-                if let Some(epoch) = epoch {
-                    scope.record_review_stream(session_id, epoch, input.decoded_bytes());
-                }
-                scope.record_verification_context(session_id, bytes);
-            }
         }
     }
     // Authorize receipt reads from this accepted view only, excluding
@@ -3323,6 +3323,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .output_limit_recovery
         .is_some_and(|policy| policy.private_delivery_reply);
     let visible = !activation_pending
+        && !buffer_acceptance
         && !config.features_final_evidence_check
         && !private_plan
         && !tools_disabled
@@ -3486,6 +3487,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 }
             }
             let appended = !private_plan
+                && !buffer_acceptance
                 && !tools_disabled
                 && !private_delivery_reply
                 && append_interrupted_assistant_output(
@@ -3544,7 +3546,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             finish_reason,
             task_split.is_some() || tools_disabled,
         );
-    if config.features_final_evidence_check
+    if (config.features_final_evidence_check || buffer_acceptance)
         && !activation_pending
         && !response_rejected
         && !tools_disabled
@@ -3684,7 +3686,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         && (!standalone_discovery || !stream_output.tool_calls.is_empty())
     {
         let response_id = stream_output.response_id.as_deref().map(str::trim);
-        match response_id.filter(|id| continuation_enabled && !id.is_empty()) {
+        // A discarded draft must not become the next provider request's prefix.
+        let provisional =
+            acceptance == super::AcceptanceStage::Buffer && stream_output.tool_calls.is_empty();
+        match response_id.filter(|id| !provisional && continuation_enabled && !id.is_empty()) {
             Some(id) => {
                 session.metadata.insert(
                     SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY.to_string(),
