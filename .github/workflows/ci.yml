@@ -496,6 +496,8 @@ jobs:
       - name: Prepare verified Jiandu test plugin
         run: python3 scripts/install-jiandu-test-plugin.py
       - name: Run default and additive Unit/E2E with shared outputs
+        env:
+          BAMBOO_STACK_REGRESSIONS: "1"
         run: node scripts/run-feature-tests.cjs
       - name: Verify the Linux configuration key on GNOME Keyring and KDE Wallet
         if: matrix.shard == 'packages-4'

@@ -19,7 +19,6 @@ pub use super::project_shell::ShellWorkspace;
 use super::{bash_runtime, project_shell::ProjectShell, workspace_state};
 
 mod assumption;
-mod behavior;
 pub mod evaluation;
 #[path = "exec_command_invocation.rs"]
 mod invocation;
@@ -29,6 +28,7 @@ mod scope;
 pub use invocation::{
     BackgroundCommandInvocation, BACKGROUND_COMMAND_INVOCATION_KEY, BACKGROUND_COMMAND_SUMMARY_KEY,
 };
+pub use receipt_archive::arguments::ArgumentPreviewBudget;
 pub use recovery::OutputRecovery;
 pub use scope::ExecCommandScope;
 
@@ -281,8 +281,6 @@ pub(crate) struct PolledShellState {
     command_id: Option<u64>,
     pub(crate) service: bool,
     output: Mutex<CapturedOutput>,
-    verification: OnceLock<assumption::ledger::Probe>,
-    behavior: OnceLock<behavior::Probe>,
     invocation: OnceLock<BackgroundCommandInvocation>,
     outputs: OnceLock<recovery::CommandOutputs>,
     completed: Arc<ProcessObservation>,
@@ -333,8 +331,6 @@ impl PolledShellState {
                 retained_log: retain_output.then(RetainedOutputLog::default),
                 ..CapturedOutput::default()
             }),
-            verification: OnceLock::new(),
-            behavior: OnceLock::new(),
             invocation: OnceLock::new(),
             outputs: OnceLock::new(),
             completed: Arc::default(),
@@ -401,21 +397,6 @@ impl PolledShellState {
         Ok(())
     }
 
-    fn record_behavior(&self, result: &mut ExecSessionResult) {
-        let Some(scope) = ExecCommandScope::current() else {
-            // A poll outside the invocation has already consumed bytes. No
-            // later delivery can reconstruct a complete observation.
-            if let Some(probe) = self.behavior.get() {
-                probe.discard();
-            }
-            return;
-        };
-        let measurement = self.behavior.get().and_then(|p| p.receive(&scope, result));
-        if result.session_id.is_none() {
-            scope.record_behavior(result, measurement, self.outputs.get());
-        }
-    }
-
     fn finish_delivery(&self, result: &ExecSessionResult, id: &str) {
         if result.session_id.is_some() {
             return;
@@ -466,9 +447,6 @@ impl PolledShellState {
         } else {
             status
         };
-        if let Some(probe) = self.verification.get() {
-            probe.terminal(status, exit_code);
-        }
         output.completion = Some((status, exit_code));
         let _ = self.completed.exit.set(if status == "completed" {
             exit_code
@@ -582,12 +560,8 @@ impl PolledShellState {
             .saturating_add(decoded.len().saturating_sub(end));
         let (status, exit_code) = output.completion.unwrap_or(("running", None));
         ExecSessionResult {
-            behavior: None,
-            host_observation: None,
-            host_measurements: None,
-            candidate_update: None,
-            verification: None,
             assumption_check: None,
+            assumption_request: None,
             command_id: self.command_id,
             session_id: output.completion.is_none().then(|| shell_id.to_owned()),
             status,
@@ -710,12 +684,8 @@ pub(super) async fn read_retained_output(
         .or_else(|| state.terminal_delivery.get().copied())
         .unwrap_or(("running", None));
     Ok(result_outcome(&ExecSessionResult {
-        behavior: None,
-        host_observation: None,
-        host_measurements: None,
-        candidate_update: None,
-        verification: None,
         assumption_check: None,
+        assumption_request: None,
         command_id: state.command_id,
         session_id: None,
         status,
@@ -1012,17 +982,9 @@ pub(crate) async fn pump_polled_stream(
 #[derive(Debug, Serialize)]
 struct ExecSessionResult {
     #[serde(skip_serializing_if = "Option::is_none")]
-    behavior: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    host_observation: Option<assumption::ledger::Observation>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    candidate_update: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    host_measurements: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    verification: Option<assumption::ledger::Evidence>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     assumption_check: Option<assumption::Check>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    assumption_request: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     command_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1090,15 +1052,9 @@ pub(super) async fn poll_result(
 ) -> ToolOutcome {
     let state = shell.polled.as_ref().expect("validated exec session");
     shell.wait_for_polled_output(yield_time_ms).await;
-    let mut result = state
+    let result = state
         .take_poll(&shell.id, max_output_tokens, empty_poll)
         .await;
-    if result.session_id.is_none() {
-        if let Some(outputs) = state.outputs.get() {
-            outputs.take_notice(&mut result);
-        }
-    }
-    state.record_behavior(&mut result);
     state.finish_delivery(&result, &shell.id);
     result_outcome(&result)
 }
@@ -1201,8 +1157,7 @@ async fn take_initial_result(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ExecCommandArgs {
-    acceptance: Option<behavior::Declaration>,
-    assumption: Option<assumption::Decision>,
+    assumption: Option<assumption::Prediction>,
     cmd: String,
     #[serde(default)]
     service: bool,
@@ -1312,16 +1267,12 @@ impl Tool for ExecCommandTool {
     ) -> Result<ToolOutcome, ToolError> {
         let policy = ProjectShell::from_host(ctx.session_id())?;
         // Serde can decode structs from positional arrays. This API requires named fields.
-        if !args.is_object()
-            || ["assumption", "acceptance"]
-                .iter()
-                .any(|k| args.get(*k).is_some_and(|v| !v.is_object()))
-        {
+        if !args.is_object() || args.get("assumption").is_some_and(|v| !v.is_object()) {
             return Err(ToolError::InvalidArguments(
-                "exec_command arguments, assumption and acceptance must be objects.".into(),
+                "exec_command arguments and any supplied assumption must be objects".into(),
             ));
         }
-        let mut parsed: ExecCommandArgs = serde_json::from_value(args).map_err(|error| {
+        let parsed: ExecCommandArgs = serde_json::from_value(args).map_err(|error| {
             ToolError::InvalidArguments(format!("Invalid exec_command args: {error}"))
         })?;
         let owner = owner_session(&ctx)?;
@@ -1330,25 +1281,8 @@ impl Tool for ExecCommandTool {
                 "cmd must be nonempty and at most 65536 bytes".into(),
             ));
         }
-        if let Some(assumption::Decision::Predict(prediction)) = &parsed.assumption {
+        if let Some(prediction) = &parsed.assumption {
             prediction.validate(parsed.interactive || parsed.service)?;
-        }
-        let scope = ExecCommandScope::current();
-        // The same wire schema describes services and interactive calls.
-        // Candidate checks require the tracked root and an unsandboxed policy.
-        let tracked =
-            policy.is_none() && scope.as_ref().is_some_and(|s| s.tracks_candidates(owner));
-        if !tracked
-            && matches!(&parsed.assumption, Some(assumption::Decision::Predict(p)) if p.candidate_id.is_some())
-        {
-            return Err(ToolError::InvalidArguments(
-                "candidate_id requires a tracked headless root".into(),
-            ));
-        }
-        if !parsed.interactive && !parsed.service {
-            if let Some(scope) = &scope {
-                scope.validate_prediction(owner, &parsed, tracked)?;
-            }
         }
         let cwd = match &policy {
             Some(policy) => resolve_workspace_cwd(&policy.root, parsed.workdir.as_deref())?,
@@ -1356,49 +1290,16 @@ impl Tool for ExecCommandTool {
                 .map_err(|_| ToolError::InvalidArguments("Invalid evaluation workdir".into()))?,
             None => resolve_cwd(owner, parsed.workdir.as_deref())?,
         };
-        let behavior = if let Some(plan) = parsed.acceptance.take() {
-            let scope=ExecCommandScope::current().filter(|s| s.tracks_candidates(owner) && policy.is_none()
-                && !parsed.interactive && !parsed.service
-                && !matches!(parsed.assumption,Some(assumption::Decision::Predict(_))))
-                .ok_or_else(||ToolError::InvalidArguments("acceptance requires candidate tracking and a separate headless root foreground command without a prediction".into()))?;
-            Some(plan.prepare(&scope, &cwd, &parsed.cmd)?)
-        } else {
-            None
-        };
         let state = PolledShellState::create(parsed.retain_output, parsed.service)?;
-        if let Some(probe) = behavior {
-            let _ = state.behavior.set(probe);
-        }
         let workspace = policy
             .as_ref()
             .map(|policy| policy.root.clone())
             .or_else(|| workspace_state::peek_workspace(owner));
         let invocation = BackgroundCommandInvocation::capture(&parsed.cmd, &cwd, workspace).await;
         let _ = state.invocation.set(invocation);
-        let observing = !parsed.interactive
-            && !parsed.service
-            && ExecCommandScope::current().is_some_and(|s| s.owns_live_root(owner));
         if policy.is_none() {
-            let observer = state.command_id.filter(|_| observing);
-            let selection = state.behavior.get().and_then(behavior::Probe::selection);
-            if let Some(outputs) =
-                recovery::CommandOutputs::prepare(&parsed.cmd, &cwd, observer, selection).await
-            {
+            if let Some(outputs) = recovery::CommandOutputs::prepare(&parsed.cmd, &cwd).await {
                 let _ = state.outputs.set(outputs);
-            }
-        }
-        // Bind a prospective observation to this launch. The scope commits
-        // only delivered commands, even if the process finishes synchronously.
-        if observing {
-            let forecast = match &parsed.assumption {
-                Some(assumption::Decision::Predict(p)) => Some(p),
-                _ => None,
-            };
-            if let Some(probe) = state
-                .command_id
-                .and_then(|id| assumption::ledger::Probe::new(id, &parsed.cmd, forecast))
-            {
-                let _ = state.verification.set(probe);
             }
         }
         let shell = bash_runtime::spawn_polled(
@@ -1419,30 +1320,12 @@ impl Tool for ExecCommandTool {
         )
         .await?;
         if !parsed.interactive && !parsed.service {
-            if let Some(assumption::Decision::Predict(p)) = &parsed.assumption {
-                result.assumption_check = Some(match p.candidate_id {
-                    Some(id) => p.observe_candidate(
-                        &result,
-                        shell
-                            .polled
-                            .as_ref()
-                            .and_then(|s| s.outputs.get()?.measure(id)),
-                    ),
-                    None => p.observe(&parsed.cmd, &result),
-                });
-            }
+            result.assumption_check = parsed
+                .assumption
+                .as_ref()
+                .map(|p| p.observe(&parsed.cmd, &result));
             if let Some(scope) = ExecCommandScope::current() {
-                let probe = shell.polled.as_ref().and_then(|s| s.verification.get());
-                let outputs = shell.polled.as_ref().and_then(|s| s.outputs.get());
-                if result.session_id.is_none() {
-                    if let Some(outputs) = outputs {
-                        outputs.take_notice(&mut result);
-                    }
-                }
-                if let Some(state) = &shell.polled {
-                    state.record_behavior(&mut result);
-                }
-                scope.record_observation(owner, &mut result, probe, &parsed, outputs);
+                scope.record_observation(owner, &mut result, &parsed.cmd);
             }
         }
         Ok(result_outcome(&result))

@@ -1,12 +1,12 @@
 //! Request-only previews of completed command output. The original tool rows
 //! remain the source of truth for persistence, the context ledger and replay.
 use super::{
-    session_previous_response_id, Message, ProviderProtocol, Role, Session, ToolHistoryProjection,
-    ToolSchema,
+    session_previous_response_id, ContextManagementStrategy, Message, ProviderProtocol, Role,
+    Session, ToolHistoryProjection, ToolSchema,
 };
 use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use bamboo_domain::{session::history::is_hidden_from_ui, SessionKind};
-use bamboo_tools::tools::exec_command::ExecCommandScope;
+use bamboo_tools::tools::exec_command::{ArgumentPreviewBudget, ExecCommandScope};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
 
@@ -15,6 +15,9 @@ mod tests;
 
 const RECENT_BATCHES: usize = 2;
 const STEP: usize = 4;
+// Soft limit on the serialized, recoverable receipt history before the
+// protected tail. Preview metadata and the remaining excerpts also cost bytes.
+const RECEIPT_BUDGET_BYTES: usize = 8 * 1024;
 
 pub(super) fn for_request(
     session: &Session,
@@ -22,6 +25,7 @@ pub(super) fn for_request(
     wire: &[ToolSchema],
     native_protocol: Option<ProviderProtocol>,
     discovery_only: bool,
+    strategy: ContextManagementStrategy,
 ) -> TranscriptProjection {
     let Some(scope) = ExecCommandScope::current() else {
         return TranscriptProjection::default();
@@ -31,7 +35,7 @@ pub(super) fn for_request(
     {
         return TranscriptProjection::default();
     }
-    let results = project(messages, |id, output| {
+    let results = project(messages, strategy, |id, output| {
         scope.receipt_preview(&session.id, id, output)
     });
     let mut history = TranscriptProjection {
@@ -39,8 +43,12 @@ pub(super) fn for_request(
         ..Default::default()
     };
     if scope.has_argument_archive(&session.id) {
+        let Some(under_pressure) = history.context_pressure(session, messages) else {
+            return history;
+        };
+        let mut budget = ArgumentPreviewBudget::new(under_pressure);
         history.project_arguments(&session.messages, messages, |id, output, call, text| {
-            scope.argument_preview(&session.id, id, output, call, text)
+            scope.argument_preview_with_budget(&session.id, id, output, call, text, &mut budget)
         });
     }
     history
@@ -81,7 +89,7 @@ fn can_read_receipts(
 
 // Validate the conversation before selecting any receipts. In particular, a
 // missing, duplicate or orphaned result cannot age other batches out of the tail.
-fn older_batches(messages: &[Message]) -> Option<Vec<&[Message]>> {
+fn batches_before_tail(messages: &[Message]) -> Option<Vec<&[Message]>> {
     let mut ids = HashSet::new();
     if messages
         .iter()
@@ -125,9 +133,19 @@ fn older_batches(messages: &[Message]) -> Option<Vec<&[Message]>> {
         batches.push(&rows[..=calls.len()]);
         rows = &rest[calls.len()..];
     }
-    // Advance in groups to avoid changing the cacheable history every round.
-    let eligible = batches.len().saturating_sub(RECENT_BATCHES) / STEP * STEP;
-    batches.truncate(eligible);
+    batches.truncate(batches.len().saturating_sub(RECENT_BATCHES));
+    Some(batches)
+}
+
+// Advance in groups to avoid changing the cacheable history every round.
+// Arguments always follow this boundary, independent of output pressure.
+fn grouped_len(count: usize) -> usize {
+    count / STEP * STEP
+}
+
+fn older_batches(messages: &[Message]) -> Option<Vec<&[Message]>> {
+    let mut batches = batches_before_tail(messages)?;
+    batches.truncate(grouped_len(batches.len()));
     Some(batches)
 }
 
@@ -152,6 +170,32 @@ pub(super) struct ArgumentPreview {
 impl TranscriptProjection {
     pub(super) fn is_empty(&self) -> bool {
         self.results.is_empty() && self.arguments.is_empty()
+    }
+
+    pub(super) fn message_tokens(&self, messages: &[Message]) -> u32 {
+        let counter = TiktokenTokenCounter::default();
+        let counter = super::ProviderPreparedTokenCounter(&counter);
+        if self.is_empty() {
+            return counter.count_messages(messages);
+        }
+        let mut projected = messages.to_vec();
+        self.apply(&mut projected);
+        counter.count_messages(&projected)
+    }
+
+    // An old command may be the only record of a state change. First account
+    // for normal output previews, with arguments still intact. A previous
+    // fit's token total can already include shortened arguments.
+    fn context_pressure(&self, session: &Session, messages: &[Message]) -> Option<bool> {
+        // A request plus one assistant/result pair per batch is the
+        // smallest history in which any argument can be eligible.
+        if messages.len() <= 2 * (RECENT_BATCHES + STEP) {
+            return None;
+        }
+        let trigger = session
+            .effective_token_budget()?
+            .compression_trigger_context_tokens();
+        (trigger > 0).then(|| self.message_tokens(messages) >= trigger)
     }
 
     fn project_arguments(
@@ -272,13 +316,24 @@ impl TranscriptProjection {
 
 fn project(
     messages: &[Message],
+    strategy: ContextManagementStrategy,
     mut preview: impl FnMut(u64, &str) -> Option<Value>,
 ) -> ToolHistoryProjection {
     let mut replacements = ToolHistoryProjection::new();
     // One allowance per retained command. A duplicated historical row with
     // another tool call ID must not multiply the same archive allocation.
     let mut claimed = HashSet::new();
-    for batch in older_batches(messages).unwrap_or_default() {
+    let mut batches = batches_before_tail(messages).unwrap_or_default();
+    let grouped = grouped_len(batches.len());
+    if strategy != ContextManagementStrategy::StateFirst {
+        batches.truncate(grouped);
+    }
+
+    // Recompute from this request, never from the number of planning passes.
+    // Only a confirmed, cheaper replacement can compete for the budget.
+    let mut used = 0usize;
+    let mut pending = Vec::new();
+    for (index, batch) in batches.into_iter().enumerate() {
         if batch.iter().any(protected) {
             continue;
         }
@@ -300,9 +355,24 @@ fn project(
                 claimed.insert(id);
                 Some(fields)
             }) {
-                replacements.insert(row.id.clone(), (row.content.clone(), text));
+                if index < grouped {
+                    used = used.saturating_add(text.len());
+                    replacements.insert(row.id.clone(), (row.content.clone(), text));
+                } else {
+                    used = used.saturating_add(row.content.len());
+                    pending.push((row, text));
+                }
             }
         }
+    }
+    // Only advance the output boundary as far as needed, oldest first.
+    // If even all previews exceed the allowance, keep every recovery handle.
+    for (row, text) in pending {
+        if used <= RECEIPT_BUDGET_BYTES {
+            break;
+        }
+        used = used.saturating_sub(row.content.len() - text.len());
+        replacements.insert(row.id.clone(), (row.content.clone(), text));
     }
     replacements
 }
@@ -325,6 +395,7 @@ fn eligible_receipt(original: &str) -> Option<Value> {
             "verification",
             "behavior",
             "host_observation",
+            "assumption_request",
             "assumption_check",
         ]
         .iter()

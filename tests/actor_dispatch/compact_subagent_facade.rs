@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use std::{
     net::{SocketAddr, TcpListener},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Mutex, OnceLock,
@@ -706,21 +706,9 @@ impl Drop for Host {
 fn start(data: &Path) -> Host {
     let log = std::fs::File::create(data.join("host.log")).unwrap();
     Host(
-        Command::new(env!("CARGO_BIN_EXE_bamboo"))
-            .args([
-                "serve",
-                "--workers",
-                crate::HOST_HTTP_WORKERS,
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                "0",
-                "--data-dir",
-            ])
-            .arg(data)
-            .current_dir(data)
+        crate::actor_host::serve(data, 0)
+            .args(["--workers", crate::HOST_HTTP_WORKERS])
             .env("HOME", data.join("home"))
-            .env("BAMBOO_JIANDU_DATA_DIR", data.join("jiandu"))
             .env_remove("RUST_MIN_STACK")
             .env("RUST_LOG", "warn,bamboo_server::server::entrypoints=info")
             .stdout(Stdio::from(log.try_clone().unwrap()))
