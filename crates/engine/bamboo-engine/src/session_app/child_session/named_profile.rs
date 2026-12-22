@@ -176,6 +176,11 @@ impl ResolvedChildProfile {
         self.identity.name == TICKET_CREATOR_ROLE
     }
 
+    /// Upper bound for route selection. Binding and invocation may narrow it.
+    pub fn supports_tool(&self, name: &str) -> bool {
+        self.tools.iter().any(|tool| tool == name)
+    }
+
     /// Whether this role can be selected for an explicitly read-only Workflow.
     pub fn is_inspection_role(&self) -> bool {
         self.inspection_role

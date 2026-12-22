@@ -998,6 +998,7 @@ impl TicketApplication {
             &command,
             Some(&SessionCallerReference::from(&default_root)),
             Some((&project, section_id, &initiator)),
+            None,
         )
         .await
     }

@@ -460,24 +460,8 @@ impl TicketService {
                 "operation batch must contain 1..=64 operations".into(),
             ));
         }
-        let mut next = snapshot.clone();
-        next.seq += 1;
-        let ids = apply_operations(
-            &mut next,
-            authority,
-            &command.operations,
-            store.root(),
-            managed_start.as_ref().map(|start| start.select_root),
-            self.work_start_check.as_deref(),
-        )?;
-        validate_snapshot(&next)?;
-        validate_new_assignment_contexts(
-            snapshot,
-            &next,
-            &store,
-            managed_start.map(|start| start.validate_input),
-        )?;
-        validate_answer_contexts(snapshot, &next, &store)?;
+        let (mut next, ids) =
+            self.project_operations(&store, snapshot, authority, command, managed_start)?;
         let receipt = OperationReceipt {
             operation_id: command.operation_id.clone(),
             principal: authority.identity(),
@@ -494,6 +478,75 @@ impl TicketService {
         #[cfg(not(feature = "test-utils"))]
         store.publish(next)?;
         Ok(receipt)
+    }
+
+    /// Validate a single new Start using the same projection as publication.
+    /// No ID, claim, authority, receipt or capacity escapes the projection.
+    /// Host selection runs under the Ticket lock and must have no side effects.
+    pub fn preview_start(
+        &self,
+        authority: &Authority,
+        command: &Command,
+        managed: Option<(&ManagedRootSelection<'_>, &ManagedInputValidation<'_>)>,
+    ) -> Result<()> {
+        let [Operation::Start { workspace, .. }] = command.operations.as_slice() else {
+            return Err(invalid("preview requires one Start"));
+        };
+        if workspace.is_some() != managed.is_some() {
+            return Err(invalid("preview needs the matching Supervisor route"));
+        }
+        let store = self.inner.lock().expect("store mutex");
+        let snapshot = &store
+            .published
+            .as_ref()
+            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?
+            .1;
+        if command_receipt(snapshot, authority, command)?.1.is_some() {
+            return Err(Error::IdempotencyConflict);
+        }
+        if store.health != Health::Writable {
+            return Err(Error::AuthorityUnavailable(format!("{:?}", store.health)));
+        }
+        if command.expected_seq != snapshot.seq
+            || command.expected_epoch != snapshot.authority_epoch
+        {
+            return Err(Error::RevisionConflict);
+        }
+        let managed = managed.map(|(select_root, validate_input)| ManagedStart {
+            select_root,
+            validate_input,
+        });
+        self.project_operations(&store, snapshot, authority, command, managed)?;
+        Ok(())
+    }
+
+    fn project_operations(
+        &self,
+        store: &FileStore,
+        snapshot: &Snapshot,
+        authority: &Authority,
+        command: &Command,
+        managed_start: Option<ManagedStart<'_>>,
+    ) -> Result<(Snapshot, BTreeMap<String, String>)> {
+        let mut next = snapshot.clone();
+        next.seq += 1;
+        let ids = apply_operations(
+            &mut next,
+            authority,
+            &command.operations,
+            store.root(),
+            managed_start.as_ref().map(|start| start.select_root),
+            self.work_start_check.as_deref(),
+        )?;
+        validate_snapshot(&next)?;
+        validate_new_assignment_contexts(
+            snapshot,
+            &next,
+            store,
+            managed_start.map(|start| start.validate_input),
+        )?;
+        validate_answer_contexts(snapshot, &next, store)?;
+        Ok((next, ids))
     }
 
     /// Builds repeatable commands for a trusted host ingress/tool adapter.
@@ -836,6 +889,47 @@ fn invalidate_dependents(snapshot: &mut Snapshot, work_id: &str) {
 }
 
 impl Snapshot {
+    /// Deterministic failure detaches the submission before returning the Work
+    /// to Ready. Keep its identity available for a single bounded correction
+    /// only as long as the execution and all inputs still match.
+    pub fn failed_verification(&self, work_id: &str) -> Option<&Submission> {
+        let work = self.tickets.get(work_id)?;
+        if work.id != work_id
+            || work.kind != TicketKind::Work
+            || work.state != WorkState::Ready
+            || work.generation == 0
+            || !crate::submission_verification::has_policy(work)
+            || work.active_assignment.is_some()
+            || work.current_submission.is_some()
+            || work.accepted_submission.is_some()
+            || work.paused
+            || work.archived
+            || work.blocked.is_some()
+            || work.scope_id != self.binding.scope_id
+        {
+            return None;
+        }
+        let mut candidates = self.submissions.iter().filter(|(_, s)| {
+            s.work_id == work.id
+                && s.contract_revision == work.contract_revision
+                && s.generation == work.generation
+                && !s.stale
+        });
+        let (id, submission) = candidates.next()?;
+        let check = submission.artifact_verification.as_ref()?;
+        let attempt = crate::controls::matching_attempt(self, work, submission)?;
+        (submission.id == *id
+            && candidates.next().is_none()
+            && check.status == ArtifactVerificationStatus::Failed
+            && crate::submission_verification::matches_policy(check, work)
+            && attempt.authority_epoch == self.authority_epoch
+            && attempt.state == AssignmentState::Submitted
+            && attempt.process_stopped
+            && attempt.dependency_inputs == submission.dependency_inputs
+            && dependencies(self, work).ok()? == submission.dependency_inputs)
+            .then_some(submission)
+    }
+
     /// Reuse the ledger's exact dependency fence for read-only delivery checks.
     /// The caller must already have scoped visibility of this Ticket.
     pub fn delivery_submission(&self, work_id: &str, id: &str) -> Option<&Submission> {
@@ -1204,17 +1298,8 @@ fn apply(
                     .assignments
                     .values()
                     .filter(|a| holds_resources(a))
-                    .any(|a| {
-                        a.workspace.as_ref().is_some_and(|w| {
-                            !candidate.claims.is_disjoint(&w.claims)
-                                || candidate.write_roots.iter().any(|c| {
-                                    w.write_roots.iter().any(|old| {
-                                        Path::new(c).starts_with(old)
-                                            || Path::new(old).starts_with(c)
-                                    })
-                                })
-                        })
-                    })
+                    .filter_map(|a| a.workspace.as_ref())
+                    .any(|other| candidate.overlaps(other))
                 {
                     return Err(Error::ResourceBlocked(
                         "workspace has an unconfirmed or active owner".into(),
@@ -2223,8 +2308,27 @@ fn has_unresolved_effects(assignment: &Assignment) -> bool {
     })
 }
 
+impl ExecutionWorkspace {
+    /// Claims are canonical keys. Directory overlap is by path component.
+    pub fn overlaps(&self, other: &Self) -> bool {
+        !self.claims.is_disjoint(&other.claims)
+            || self.write_roots.iter().any(|root| {
+                other
+                    .write_roots
+                    .iter()
+                    .any(|old| Path::new(root).starts_with(old) || Path::new(old).starts_with(root))
+            })
+    }
+}
+
+impl Assignment {
+    pub fn resources_settled(&self) -> bool {
+        self.process_stopped && !has_unresolved_effects(self)
+    }
+}
+
 pub(crate) fn holds_resources(a: &Assignment) -> bool {
-    (!a.process_stopped || has_unresolved_effects(a))
+    !a.resources_settled()
         && matches!(
             a.state,
             AssignmentState::DispatchPending

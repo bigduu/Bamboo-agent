@@ -17,7 +17,12 @@ pub fn parameters(name: &str) -> Value {
     let limit = json!({"type":"integer", "minimum":1, "maximum":100});
     match name {
         "work_overview" => object(
-            json!({"message_id":{"type":"string","minLength":1,"maxLength":128,
+            json!({"world":object(json!({
+                "view":{"type":"string","enum":["global","objective","focus"]},
+                "id":{"type":"string","minLength":1,"description":"Required for objective or focus. Omit for global."},
+                "limit":{"type":"integer","minimum":1,"maximum":32},
+                "cursor":cursor,"fixed_commit":nullable_id}), &["view"]),
+                "message_id":{"type":"string","minLength":1,"maxLength":128,
                 "description":"Select an exact earlier canonical Human input. Omit to inspect the latest admitted Human turn."}}),
             &[],
         ),
@@ -140,6 +145,16 @@ pub fn parameters(name: &str) -> Value {
                     "operations",
                 ],
             );
+            if name == "work_dispatch" {
+                result["properties"]["preflight"] = object(
+                    json!({
+                        "execute":{"type":"array","uniqueItems":true,"minItems":1,"maxItems":5,"items":{"type":"string","enum":["task","read_files","create_files","edit_existing","run_command"]}},
+                        "verify":{"type":"array","uniqueItems":true,"minItems":1,"maxItems":4,"items":{"type":"string","enum":["handoff","read_sources","artifact","run_tests"]}},
+                        "minimum_tokens":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Estimated lower bound for this Work. No reservation."}
+                    }),
+                    &["execute", "verify", "minimum_tokens"],
+                );
+            }
             result["properties"]["follow_progress"] = json!({"type":"boolean","description":"Set true on Ready or Start to continue toward an authorized end result and observe progress. Omit for dispatch-only, draft or no-wait requests."});
             if name == "work_update" {
                 result["properties"]["message_id"] =

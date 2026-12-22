@@ -610,8 +610,15 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // attributes and their test ownership in v2.rs are unchanged.
 
 // The notify 9 stale unwatch regression runs in default bamboo-storage (packages-0).
+// #4659 shares Start projection with preflight in bamboo-tickets. Default
+// admission_validation covers preview. Publication feature gates and
+// additive test ownership are unchanged.
+// #4647 registers a V2 module, with board tests under the default Storage,
+// Permission and Server owners. Feature gates and additive cases are unchanged.
 // #4655 runs in default Ticket service_contract and accept_stop_guard. Publication test-utils cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "dc2d39d4d76b3535239dc03217e5fc41e4ec0eb7e9a5b631da1554ed6acf4641";
+// #4657 shares workspace overlap checks with default ready_work and native_work_acceptance. No additive feature change.
+// #4660 reuses the Ticket service dependency fence. Default patrol_restart covers verification. The test-utils gates are unchanged.
+const FEATURE_SOURCE_SHA256 = "a0bd24f1f32433b7cf1496c9958f5ae0623cdc763f2a6d3e65f23d60d7dcf790";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

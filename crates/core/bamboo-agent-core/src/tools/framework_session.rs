@@ -19,20 +19,23 @@ pub enum FrameworkSessionToolKind {
     SpawnRoot,
     Message,
     Coordination,
+    TeamBoard,
 }
 impl FrameworkSessionToolKind {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::History,
         Self::CurrentHistory,
         Self::SpawnRoot,
         Self::Message,
         Self::Coordination,
+        Self::TeamBoard,
     ];
     pub const fn execution_name(self) -> &'static str {
         match self {
             Self::History => "session_history",
             Self::CurrentHistory => "session_history_current",
             Self::SpawnRoot => "spawn_session",
+            Self::TeamBoard => "team_board",
             Self::Message => "session_message",
             Self::Coordination => bamboo_domain::SESSION_COORDINATION_TOOL_NAME,
         }

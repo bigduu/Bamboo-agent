@@ -28,12 +28,25 @@ use bamboo_tickets::{AssignmentState, Authority, Command, ExecutionWorkspace, Ti
 use std::path::Path;
 
 async fn dispatch(state: &AppState, caller: &Session, command: &Command, success: bool) -> Value {
-    let args = json!({
+    invoke_dispatch(state, caller, command, None, success).await
+}
+
+async fn invoke_dispatch(
+    state: &AppState,
+    caller: &Session,
+    command: &Command,
+    preflight: Option<Value>,
+    success: bool,
+) -> Value {
+    let mut args = json!({
         "operation_id": command.operation_id,
         "expected_seq": command.expected_seq,
         "expected_epoch": command.expected_epoch,
         "operations": command.operations,
     });
+    if let Some(requirements) = &preflight {
+        args["preflight"] = requirements.clone();
+    }
     let call = ToolCall {
         id: "managed-work-dispatch".into(),
         tool_type: "function".into(),
@@ -70,7 +83,7 @@ async fn dispatch(state: &AppState, caller: &Session, command: &Command, success
     };
     assert_eq!(result.success, success, "{}", result.result);
     let response: Value = serde_json::from_str(&result.result).unwrap();
-    if success {
+    if success && preflight.is_none() {
         assert_eq!(response["errors"], json!([]));
     }
     response
@@ -286,6 +299,10 @@ async fn managed_work_root_submits_owned_result(ultra: bool) {
     std::fs::create_dir(&other_root).unwrap();
     state.config.write().await.worktrees.default_root =
         Some(other_root.to_string_lossy().into_owned());
+    let needs =
+        json!({"execute":["read_files"],"verify":["handoff","read_sources"],"minimum_tokens":100});
+    let preview = invoke_dispatch(&state, &supervisor, &start, Some(needs.clone()), false).await;
+    assert!(preview.to_string().contains(other_root.to_str().unwrap()));
     let denied = dispatch(&state, &supervisor, &start, false).await;
     assert!(
         denied.to_string().contains(other_root.to_str().unwrap()),
@@ -298,7 +315,22 @@ async fn managed_work_root_submits_owned_result(ultra: bool) {
         .receipts
         .contains_key(&start.operation_id));
     state.config.write().await.worktrees.default_root = None;
+    let before = service.published().unwrap().0;
+    let mut stale = supervisor.clone();
+    stale.created_at -= chrono::Duration::seconds(1);
+    let denied = invoke_dispatch(&state, &stale, &start, Some(needs.clone()), false).await;
+    assert_eq!(denied["status_code"], 403);
+    let preview = invoke_dispatch(&state, &supervisor, &start, Some(needs.clone()), true).await;
+    assert_eq!(preview["status"], "preflight_only");
+    assert_eq!(preview["route"]["executor"], "managed_worktree");
+    assert_eq!(preview["route"]["inspect_recorded_reads"], true);
+    assert_eq!(preview["reserved"], false);
+    assert_eq!(preview["dispatched"], false);
+    assert_eq!(service.published().unwrap().0, before);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
     let first_dispatch = dispatch(&state, &supervisor, &start, true).await;
+    let replay = invoke_dispatch(&state, &supervisor, &start, Some(needs.clone()), false).await;
+    assert_eq!(replay["status_code"], 409);
     assert!(
         matches!(
             first_dispatch["runtime"][0]["observation"]["status"].as_str(),
@@ -396,6 +428,19 @@ async fn managed_work_root_submits_owned_result(ultra: bool) {
         first_dispatch["receipt"]
     );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+
+    let (_, competing) = prepare_start(
+        &service,
+        &owner,
+        &authority,
+        "competing",
+        workspace.clone(),
+        Vec::new(),
+    );
+    let held = service.published().unwrap().0;
+    let busy = invoke_dispatch(&state, &supervisor, &competing, Some(needs), false).await;
+    assert_eq!(busy["status_code"], 423, "{busy}");
+    assert_eq!(service.published().unwrap().0, held);
 
     let call = |id: &str, name: &str, arguments: Value| ToolCall {
         id: id.into(),
