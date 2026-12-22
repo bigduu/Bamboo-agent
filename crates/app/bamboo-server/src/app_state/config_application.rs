@@ -275,6 +275,41 @@ pub(crate) struct ConfigApplicationState {
 }
 
 impl ConfigApplicationState {
+    /// Compare only the live generation with the provider publication receipt.
+    /// Draft rules never participate. Do not hydrate credentials or expose
+    /// private input digests, literal rules, or provider identities.
+    pub(crate) fn masking_runtime(&self, live: &Config) -> Value {
+        let consumer = ConfigConsumer::ProviderRuntime;
+        let receipt = self.receipts.get(&consumer);
+        let applied = receipt.and_then(|receipt| receipt.applied.as_ref());
+        let published_revision = self.published_revisions.get(&SectionId::ModelPolicy);
+        let applied_revision =
+            applied.and_then(|input| input.revisions.get(&SectionId::ModelPolicy));
+        let state = match applied {
+            _ if receipt.is_some_and(|r| r.last_error.is_some()) => "failed",
+            None => "unknown",
+            Some(input)
+                if matches!(input.credentials, CredentialBinding::Unknown)
+                    || published_revision.is_none()
+                    || applied_revision.is_none() =>
+            {
+                "unknown"
+            }
+            Some(input)
+                if input_digest(consumer, live) == Some(input.digest)
+                    && applied_revision == published_revision =>
+            {
+                "applied"
+            }
+            Some(_) => "pending",
+        };
+        json!({
+            "state": state,
+            "published_revision": published_revision,
+            "applied_revision": applied_revision,
+        })
+    }
+
     /// Read only already recorded metadata. Does not inspect Config, hydrate
     /// credentials, recompute digests, or claim desired/applied equivalence.
     pub(crate) fn safe_observed_receipts(&self) -> Value {

@@ -3260,7 +3260,12 @@ mod tests {
             .mount(&server)
             .await;
 
-        let provider = responses_provider(&server);
+        let masking = KeywordMaskingConfig {
+            entries: vec![bamboo_config::KeywordEntry::regex(r"\p{Han}+")],
+        };
+        let sample = "hello 青熊示例";
+        let preview = masking.preview_masking(sample).unwrap();
+        let provider = responses_provider(&server).with_masking(masking);
         let mut options = options_with_previous_response_id(Some("resp_stale"));
         options.session_id = Some("resumed-session".to_string());
         options.request_purpose = Some("agent_loop".to_string());
@@ -3271,7 +3276,7 @@ mod tests {
             .prompt_cache_key = Some(SESSION_CACHE_KEY.to_string());
         let stream = provider
             .chat_stream_with_options(
-                &[Message::user("hello")],
+                &[Message::user(sample)],
                 &[],
                 None,
                 "gpt-5.6",
@@ -3292,6 +3297,9 @@ mod tests {
         assert_eq!(first["previous_response_id"], "resp_stale");
         assert!(second.get("previous_response_id").is_none());
         assert_eq!(first["input"], second["input"]);
+        assert!(first["input"].to_string().contains(&preview.text));
+        assert!(!first.to_string().contains("青熊示例"));
+        assert!(!second.to_string().contains("青熊示例"));
         assert_eq!(first["prompt_cache_key"], SESSION_CACHE_KEY);
         assert_eq!(second["prompt_cache_key"], SESSION_CACHE_KEY);
         assert!(!first.to_string().contains("resumed-session"));
