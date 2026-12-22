@@ -1908,7 +1908,7 @@ async fn apply_completed_tool_execution_outcome(
             .unwrap_or_default();
         let until = serde_json::from_value::<bamboo_domain::ConditionWait>(args["until"].clone())
             .ok()
-            .filter(|w| bamboo_orchestration::conditions::validate(w).is_ok());
+            .filter(|w| bamboo_orchestration::conditions::validate_model_wait(w).is_ok());
         if let Some(w) = until
             .as_ref()
             .filter(|w| w.delivery_v3.as_ref().is_some_and(|s| s.background))

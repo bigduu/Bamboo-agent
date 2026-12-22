@@ -294,20 +294,7 @@ pub(super) fn normalize(mut args: Value) -> Result<NormalizedCall, ToolError> {
         if parsed.intent != Intent::Wait || has_target {
             return Err(invalid("until requires wait without a separate target"));
         }
-        // Keep persisted process waits readable, but never admit a new one from the model.
-        use bamboo_domain::{ConditionKind, DeliverySource};
-        if wait.conditions.iter().any(|condition| {
-            matches!(
-                condition.kind,
-                ConditionKind::ProcessExited | ConditionKind::ProcessSucceeded
-            )
-        }) || matches!(wait.source(), Some(DeliverySource::Host {}))
-        {
-            return Err(invalid(
-                "For commands, use write_stdin with the session_id from exec_command to check output, wait or stop.",
-            ));
-        }
-        bamboo_orchestration::conditions::validate(wait).map_err(invalid)?;
+        bamboo_orchestration::conditions::validate_model_wait(wait).map_err(invalid)?;
     }
     if parsed.max_total_secs.is_some()
         && (parsed.intent != Intent::Chat || has_target || has_reply_to)
