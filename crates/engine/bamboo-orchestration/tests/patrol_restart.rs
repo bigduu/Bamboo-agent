@@ -13,6 +13,8 @@ use bamboo_tickets::{
 
 #[path = "patrol/evidence.rs"]
 mod evidence;
+#[path = "patrol/verification.rs"]
+mod verification;
 
 struct Root(PathBuf);
 impl Root {
@@ -166,8 +168,14 @@ impl Fixture {
         Self::with_digest(None)
     }
     fn with_digest(expected: Option<&[u8]>) -> Self {
+        Self::with_binding(expected, binding())
+    }
+    fn with_binding(expected: Option<&[u8]>, binding: ScopeBinding) -> Self {
         let root = Root::new();
-        let service = TicketService::open(root.0.join("tickets"), binding()).unwrap();
+        let supervisor = Principal::Supervisor {
+            session_id: binding.supervisor_session_id.clone(),
+        };
+        let service = TicketService::open(root.0.join("tickets"), binding).unwrap();
         let contract = Contract {
             title: "Patrol fixture".into(),
             objective: "Read canonical facts".into(),
@@ -177,9 +185,6 @@ impl Fixture {
             allowed_tools: BTreeSet::from(["Task".into()]),
         };
         let project = ProjectId::parse("patrol-project").unwrap();
-        let supervisor = Principal::Supervisor {
-            session_id: "supervisor".into(),
-        };
         let mut fixture = Self {
             root,
             service: Some(service),
@@ -1728,6 +1733,21 @@ fn auto_work_review_uses_the_full_current_submission_and_never_overrides_verific
                 receipt: fixture.receipt.clone(),
                 completed: true,
             }],
+        );
+        let board = fixture.service().published().unwrap().1;
+        let check = bamboo_orchestration::verification::assess(
+            &board,
+            &board.tickets[&fixture.scope.work_id],
+        )
+        .unwrap();
+        use bamboo_orchestration::verification::Action;
+        assert_eq!(
+            check.action,
+            match case {
+                "failed" => Action::Correct,
+                "pinned" => Action::AwaitOwner,
+                _ => Action::Verify,
+            }
         );
         if case == "failed" {
             assert!(

@@ -1596,6 +1596,17 @@ pub fn check_permissions(
                 description,
             )]))
         }
+        "team_board" => match required_string_arg(args, "action")? {
+            "search" | "history" => Ok(None),
+            action @ ("post" | "edit" | "withdraw") => Ok(Some(vec![PermissionContext::new(
+                PermissionType::ExecuteCommand,
+                format!("team_board {action}"),
+                "Update shared state in this task tree",
+            )])),
+            _ => Err(PermissionError::InvalidArguments(
+                "unsupported team_board action".into(),
+            )),
+        },
         "session_coordination" => match required_string_arg(args, "action")? {
             "list_running" => Ok(None),
             "send" => Ok(Some(vec![PermissionContext::new(
@@ -3690,6 +3701,23 @@ mod tests {
                 context.operation_description
             );
         }
+    }
+
+    #[test]
+    fn team_board_writes_have_private_contexts() {
+        for action in ["post", "edit", "withdraw"] {
+            let contexts = check_permissions(
+                "team_board",
+                &json!({"action":action,"text":"hidden","key":"secret"}),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(contexts[0].resource, format!("team_board {action}"));
+        }
+        assert!(check_permissions("team_board", &json!({"action":"search"}))
+            .unwrap()
+            .is_none());
+        assert!(check_permissions("team_board", &json!({"action":"unknown"})).is_err());
     }
 
     #[test]

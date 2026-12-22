@@ -306,6 +306,10 @@ impl Fixture {
     }
 
     fn add_work(&mut self, index: usize, ready: bool) {
+        self.add_under(index, ready, None);
+    }
+
+    fn add_under(&mut self, index: usize, ready: bool, parent: Option<String>) {
         let repo = self.root.0.join(format!("repo-{index}"));
         let tree = self.root.0.join(format!("tree-{index}"));
         std::fs::create_dir(&repo).unwrap();
@@ -330,7 +334,7 @@ impl Fixture {
                     Operation::Create {
                         temp_id: "work".into(),
                         kind: TicketKind::Work,
-                        parent: None,
+                        parent,
                         contract: contract(&format!("Work {index}")),
                         depends_on: BTreeSet::new(),
                     },
@@ -1324,6 +1328,163 @@ fn concurrent_scoped_attempts_publish_once_and_reconcile_the_original_after_rest
     assert!(dispatch::published(&recovered, &winner.operation_id, "foreign").is_err());
 }
 
+#[tokio::test]
+async fn ready_claim_and_manager_preview_share_priority_and_unlock_order() {
+    use bamboo_domain::TaskPriority;
+    for explicit in [false, true] {
+        let fixture = Fixture::new(3, true);
+        let service = fixture.host.service();
+        let owner = Authority::from_verified_host(
+            binding(),
+            Principal::User {
+                user_id: "owner".into(),
+            },
+        );
+        let [older, newer, downstream] = [0, 1, 2].map(|i| fixture.grants[i].work_id.clone());
+        let mut operations = vec![Operation::SetDependencies {
+            work_id: downstream,
+            depends_on: BTreeSet::from([if explicit {
+                older.clone()
+            } else {
+                newer.clone()
+            }]),
+        }];
+        if explicit {
+            let board = service.published().unwrap().1;
+            for (id, priority) in [
+                (&older, TaskPriority::Low),
+                (&newer, TaskPriority::Critical),
+            ] {
+                operations.push(Operation::SetPlanningMetadata {
+                    ticket_id: id.clone(),
+                    expected_record_revision: board.tickets[id].record_revision,
+                    priority,
+                    expected_completion_at: None,
+                });
+            }
+        }
+        let command = service
+            .prepare_command(&owner, "plan-queue", operations)
+            .unwrap();
+        service.execute(&owner, &command).unwrap();
+        let board = service.published().unwrap().1;
+        let preview = bamboo_orchestration::batch::project_candidates(&board, &fixture.project);
+        assert_eq!(preview.len(), 2);
+        assert_eq!(preview[0].id, newer);
+        let scheduler = ReadyWorkScheduler::default();
+        let mut policy = fixture.policy(1);
+        policy.grants.truncate(2);
+        scheduler
+            .install(fixture.host.as_ref(), policy)
+            .await
+            .unwrap();
+        let picked = scheduler.reconcile(fixture.host.as_ref()).await.unwrap();
+        assert!(matches!(picked, ReadyReconcile::Dispatched {work_id,..} if work_id == newer));
+        let after = service.published().unwrap().1;
+        assert_eq!(after.occupied_dispatch_slots(), 1);
+        assert_eq!(after.tickets[&older].state, WorkState::Ready);
+    }
+}
+
+#[test]
+fn competing_projects_only_rank_due_permits_and_accounting_cannot_age_cards() {
+    use bamboo_domain::TaskPriority;
+    use bamboo_orchestration::project_scan::ScanReadiness;
+    let fixture = Fixture::new(2, true);
+    let mut board = fixture.host.service().published().unwrap().1;
+    let other = ProjectId::parse("other-project").unwrap();
+    let old = &fixture.grants[0].work_id;
+    let new = &fixture.grants[1].work_id;
+    board.project.links.insert(new.clone(), other.clone());
+    board.tickets.get_mut(old).unwrap().priority = TaskPriority::Low;
+    board.tickets.get_mut(new).unwrap().priority = TaskPriority::Critical;
+    let mut due = BTreeSet::from([fixture.project.clone()]);
+    let allowed = BTreeSet::from([fixture.project.clone(), other.clone()]);
+    board.execution_facts_seq = Some(board.seq);
+    board.seq += 200;
+    let observed = ScanReadiness::observe(&board, &allowed);
+    assert_eq!(
+        observed.preferred_project(&due),
+        Some(fixture.project.clone())
+    );
+    due.insert(other.clone());
+    assert_eq!(observed.preferred_project(&due), Some(other));
+    board.tickets.get_mut(new).unwrap().paused = true;
+    assert_eq!(
+        ScanReadiness::observe(&board, &allowed).preferred_project(&due),
+        Some(fixture.project)
+    );
+}
+
+#[test]
+fn fifo_uses_unique_committed_starts_across_replay_and_restart() {
+    use bamboo_domain::TaskPriority;
+    use bamboo_orchestration::scheduling::Schedule;
+    let mut fixture = Fixture::new(9, true);
+    let authority = fixture.host.verified_authority();
+    let service = fixture.host.service();
+    for grant in &fixture.grants[1..] {
+        let board = service.published().unwrap().1;
+        let command = bamboo_orchestration::dispatch::project_command(
+            &board,
+            &board.tickets[&grant.work_id],
+            board.project.contexts[&grant.context_hash].clone(),
+            grant.workspace.clone(),
+            format!("dispatch-{}", grant.work_id),
+        );
+        service.work_dispatch(&authority, &command).unwrap();
+        service.work_dispatch(&authority, &command).unwrap();
+    }
+    drop(service);
+    fixture.host.restart_writer(&fixture.root.0.join("ledger"));
+    fixture.add_work(9, true);
+    let mut board = fixture.host.service().published().unwrap().1;
+    let old = &fixture.grants[0].work_id;
+    let new = &fixture.grants[9].work_id;
+    board.tickets.get_mut(old).unwrap().priority = TaskPriority::Low;
+    board.tickets.get_mut(new).unwrap().priority = TaskPriority::Critical;
+    assert_eq!(board.assignments.len(), 8);
+    let schedule = Schedule::new(&board);
+    assert!(schedule.rank(&board.tickets[old]) < schedule.rank(&board.tickets[new]));
+}
+
+#[tokio::test]
+async fn both_routes_exclude_overlapping_write_roots_until_effects_settle() {
+    use bamboo_orchestration::scheduling::workspace_available;
+    let fixture = Fixture::new(2, true);
+    let scheduler = ReadyWorkScheduler::default();
+    scheduler
+        .install(fixture.host.as_ref(), fixture.policy(1))
+        .await
+        .unwrap();
+    scheduler.reconcile(fixture.host.as_ref()).await.unwrap();
+    let mut board = fixture.host.service().published().unwrap().1;
+    let own = board.assignments.keys().next().unwrap().clone();
+    let primary = &fixture.grants[0].workspace;
+    let mut other = fixture.grants[1].workspace.clone();
+    assert!(workspace_available(&board, &other, None));
+    assert!(!workspace_available(&board, primary, None));
+    assert!(workspace_available(&board, primary, Some(&own)));
+    other.write_roots = vec![format!("{}/nested", primary.worktree)];
+    assert!(!workspace_available(&board, &other, None));
+    assert!(primary.overlaps(&other) && other.overlaps(primary));
+    let active = board.assignments.get_mut(&own).unwrap();
+    active.process_stopped = true;
+    active.effects.insert(
+        "pending".into(),
+        Effect {
+            action_fingerprint: "edit".into(),
+            state: EffectState::OutcomeUnknown,
+            provider_receipt: None,
+            artifact: None,
+            file_intent: None,
+        },
+    );
+    assert!(!workspace_available(&board, &other, None));
+    board.assignments.get_mut(&own).unwrap().effects.clear();
+    assert!(workspace_available(&board, &other, None));
+}
+
 #[test]
 fn objective_controller_reconciles_exact_receipts_before_idle_and_after_restart() {
     use bamboo_domain::{
@@ -1427,4 +1588,98 @@ fn objective_controller_reconciles_exact_receipts_before_idle_and_after_restart(
             chrono::Utc::now() + chrono::Duration::seconds(1),
         ));
     assert!(!tracking(&restored));
+}
+
+#[tokio::test]
+async fn cancelled_ancestor_prevents_nested_start_and_preserves_manual_control() {
+    let mut fixture = Fixture::new(0, true);
+    let service = fixture.host.service();
+    let authority = fixture.host.verified_authority();
+    let apply = |key: &str, ops| {
+        let command = service.prepare_command(&authority, key, ops).unwrap();
+        service.execute(&authority, &command).unwrap()
+    };
+    let goal = |id: &str, parent| Operation::Create {
+        temp_id: id.into(),
+        kind: TicketKind::Goal,
+        parent,
+        contract: contract(id),
+        depends_on: BTreeSet::new(),
+    };
+    let parents = apply(
+        "goals",
+        vec![
+            goal("root", None),
+            Operation::AssociateProject {
+                ticket_id: "root".into(),
+                project_id: fixture.project.clone(),
+            },
+            goal("mid", Some("root".into())),
+        ],
+    );
+    fixture.add_under(0, true, Some(parents.ids["mid"].clone()));
+    fixture.add_work(1, true);
+    let scheduler = ReadyWorkScheduler::default();
+    scheduler
+        .install(fixture.host.as_ref(), fixture.policy(1))
+        .await
+        .unwrap();
+    let grant = &fixture.grants[0];
+    let id = &grant.work_id;
+    let board = service.published().unwrap().1;
+    assert!(board.objective_open(&board.tickets[id]));
+    apply(
+        "withdraw",
+        vec![Operation::Cancel {
+            work_id: parents.ids["root"].clone(),
+        }],
+    );
+    let (head, board) = service.published().unwrap();
+    assert_eq!(board.tickets[id].state, WorkState::Ready);
+    assert!(!board.objective_open(&board.tickets[id]));
+    assert!(!bamboo_orchestration::project_scan::eligible(
+        &board,
+        &fixture.project,
+        &board.tickets[id]
+    ));
+    assert!(
+        bamboo_orchestration::managed_work::routing::select(&board, id, true, None, 0).is_err()
+    );
+    let preview = bamboo_orchestration::batch::project_candidates(&board, &fixture.project);
+    assert_eq!(preview.len(), 1);
+    assert_eq!(preview[0].id, fixture.grants[1].work_id);
+    let start = service
+        .prepare_command(
+            &authority,
+            "withdrawn-start",
+            vec![Operation::Start {
+                work_id: id.clone(),
+                temp_id: "assignment".into(),
+                workspace: Some(grant.workspace.clone()),
+            }],
+        )
+        .unwrap();
+    assert!(matches!(
+        service.preview_start(&authority, &start, None),
+        Err(Error::ResourceBlocked(_))
+    ));
+    assert!(matches!(
+        service.work_dispatch(&authority, &start),
+        Err(Error::ResourceBlocked(_))
+    ));
+    assert_eq!(head, service.published().unwrap().0);
+    let picked = scheduler.reconcile(fixture.host.as_ref()).await.unwrap();
+    assert!(
+        matches!(picked,ReadyReconcile::Dispatched{work_id,..} if work_id==fixture.grants[1].work_id)
+    );
+    apply(
+        "manual-stop",
+        vec![Operation::Cancel {
+            work_id: id.clone(),
+        }],
+    );
+    assert_eq!(
+        service.published().unwrap().1.tickets[id].state,
+        WorkState::Cancelled
+    );
 }

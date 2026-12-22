@@ -83,6 +83,7 @@ pub struct WorldRow {
     pub attempt: Option<Attempt>,
     pub evidence: Option<Evidence>,
     pub opportunity: Option<crate::discovery::Opportunity>,
+    pub verification: Option<crate::verification::Assessment>,
 }
 
 #[derive(Debug, Serialize)]
@@ -359,6 +360,9 @@ impl<'a> Index<'a> {
             attempt,
             evidence,
             opportunity: self.opportunities.get(&ticket.id).cloned(),
+            verification: crate::verification::assess_with_completion(snapshot, ticket, || {
+                self.complete.contains(&ticket.id)
+            }),
         }
     }
 }

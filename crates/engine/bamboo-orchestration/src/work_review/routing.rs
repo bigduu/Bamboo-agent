@@ -2,8 +2,8 @@
 //! treat a deterministic artifact check as authority to accept a delivery.
 use super::{preview, WorkReviewEvidence};
 use bamboo_tickets::{
-    canonical_bytes, content_hash, ArtifactVerificationStatus, Assignment, AssignmentState,
-    EffectState, Error, Result, Submission, Ticket, WorkState,
+    canonical_bytes, content_hash, ArtifactVerificationStatus, Assignment, Error, Result,
+    Submission, Ticket,
 };
 use serde::{Deserialize, Serialize};
 
@@ -51,7 +51,7 @@ impl AutomaticEvidence {
         let (acceptance, shortened) = excerpts(&work.contract.acceptance);
         let (worker_claims, clipped) = excerpts(submission.map_or(&[], |s| s.evidence.as_slice()));
         Self {
-            routing: route(work, assignment, submission),
+            routing: crate::verification::route(work, assignment, submission),
             verification: submission
                 .and_then(|s| s.artifact_verification.as_ref())
                 .map(|v| v.status),
@@ -60,56 +60,6 @@ impl AutomaticEvidence {
             text_truncated: shortened || clipped,
         }
     }
-}
-
-fn route(work: &Ticket, assignment: &Assignment, submission: Option<&Submission>) -> ReviewRouting {
-    use ReviewRouting::*;
-    if work.archived || matches!(work.state, WorkState::Cancelled | WorkState::Accepted) {
-        return Skip("inactive_work");
-    }
-    let Some(submission) = submission.filter(|_| {
-        work.state == WorkState::Submitted && assignment.state == AssignmentState::Submitted
-    }) else {
-        return Defer("awaiting_submission");
-    };
-    if !assignment.process_stopped {
-        return Defer("awaiting_stop");
-    }
-    // The ledger normally removes failed submissions from the current slot
-    // and handles rework. Never substitute a model opinion for its verdict.
-    if let Some(check) = &submission.artifact_verification {
-        if check.expected_sha256 != work.expected_artifact_sha256
-            || check.required_new_files != work.required_new_files
-        {
-            return Defer("verification_mismatch");
-        }
-        match check.status {
-            ArtifactVerificationStatus::Pending => return Defer("verification_pending"),
-            ArtifactVerificationStatus::Failed => return Skip("verification_failed"),
-            ArtifactVerificationStatus::Passed => {}
-        }
-    } else if work.expected_artifact_sha256.is_some() || !work.required_new_files.is_empty() {
-        return Defer("verification_missing");
-    }
-    // Inspect the full plan and effect set, including rows outside the model preview.
-    if assignment
-        .effects
-        .values()
-        .any(|effect| effect.state != EffectState::Succeeded)
-    {
-        return Review("unconfirmed_effect");
-    }
-    if assignment.plan.steps.iter().any(|step| !step.completed) {
-        return Review("unfinished_plan");
-    }
-    // A required path proves creation, and a digest proves only one artifact.
-    if work.expected_artifact_sha256.is_none() {
-        return Review("no_content_check");
-    }
-    if submission.artifacts.len() != 1 {
-        return Review("partial_content_check");
-    }
-    Skip("verified_single_artifact")
 }
 
 impl WorkReviewEvidence {
