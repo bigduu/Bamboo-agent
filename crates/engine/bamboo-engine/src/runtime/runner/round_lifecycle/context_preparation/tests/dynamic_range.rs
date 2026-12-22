@@ -563,7 +563,7 @@ async fn masking_holds_before_vision_and_chat_on_the_engine_request_path() {
         };
         let with_role = |provider, model| {
             let reference = bamboo_domain::ProviderModelRef::new("fixture", model)
-                .with_reasoning_effort(Some(bamboo_domain::ReasoningEffort::Low));
+                .with_reasoning_effort(bamboo_domain::ReasoningEffort::Low);
             bamboo_llm::ResolvedModel::from_ref(provider, &reference).provider
         };
         let main = with_role(
