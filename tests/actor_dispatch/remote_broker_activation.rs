@@ -1,4 +1,5 @@
 //! Actual Host/SubAgent → pinned strict WSS → same-source resident BambooRuntime.
+use crate::listener_discovery::ListenerDiscovery;
 use actix_web::{web, App, HttpResponse, HttpServer};
 use bamboo_agent_core::storage::Storage;
 use bamboo_broker::{client_config_trusting_cert, BrokerClient};
@@ -88,7 +89,9 @@ impl Drop for Process {
     }
 }
 fn command(data: &Path) -> Command {
-    let mut c = Command::new(env!("CARGO_BIN_EXE_bamboo"));
+    fixture_environment(Command::new(env!("CARGO_BIN_EXE_bamboo")), data)
+}
+fn fixture_environment(mut c: Command, data: &Path) -> Command {
     c.env_remove("RUST_MIN_STACK")
         .env_remove("BAMBOO_BROKER_TOKEN")
         .env("HOME", data.join("home"))
@@ -118,13 +121,34 @@ fn spawn(mut c: Command, input: Option<String>, log: &Path) -> Process {
     }
     Process(child, log.to_path_buf())
 }
-fn address() -> String {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .to_string()
+// The CLI announces the bound socket before accepting. Only the real
+// authenticated WSS handshake below establishes Broker readiness.
+fn broker_address(log: &[u8]) -> Option<std::net::SocketAddr> {
+    String::from_utf8_lossy(log).lines().find_map(|line| {
+        let (_, fields) = line.split_once("bamboo: bamboo broker serving addr=")?;
+        let addr: std::net::SocketAddr = fields.split_whitespace().next()?.parse().ok()?;
+        (addr.ip() == std::net::Ipv4Addr::LOCALHOST && addr.port() != 0).then_some(addr)
+    })
 }
+
+#[test]
+fn broker_discovery_waits_for_a_complete_local_announcement() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("broker.stderr");
+    let mut log = std::fs::File::create(&path).unwrap();
+    let mut listener = ListenerDiscovery::new(0);
+    writeln!(log, "bamboo: bamboo broker serving addr=192.0.2.1:123").unwrap();
+    writeln!(log, "bamboo: bamboo broker serving addr=127.0.0.1:0").unwrap();
+    writeln!(log, "Unified server running on http://127.0.0.1:777").unwrap();
+    write!(log, "INFO bamboo: bamboo broker serving addr=127.0.0.1:12").unwrap();
+    assert_eq!(listener.read_with(&path, broker_address).unwrap(), None);
+    writeln!(log, "34 root=fixture tls=true").unwrap();
+    assert_eq!(
+        listener.read_with(&path, broker_address).unwrap(),
+        Some("127.0.0.1:1234".parse().unwrap())
+    );
+}
+
 struct Probe {
     data: PathBuf,
     ids: Mutex<Vec<String>>,
@@ -654,20 +678,41 @@ async fn wait_calls(p: &Probe, count: usize) {
     .await
     .expect("actual resident provider admission");
 }
+#[actix_web::test]
+async fn remote_api_host_discovers_this_launch_without_unpacking_the_desktop() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().canonicalize().unwrap();
+    std::fs::create_dir(data.join("home")).unwrap();
+    let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let stale = other.local_addr().unwrap();
+    std::fs::write(
+        data.join("host-missing.log"),
+        format!("Unified server running on http://{stale}\n"),
+    )
+    .unwrap();
+    let (mut process, base) = host(&data, &json!({}), "missing").await;
+    assert_ne!(base, format!("http://{stale}/api/v1"));
+    other.set_nonblocking(true).unwrap();
+    assert_eq!(
+        other.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    if bamboo_server::services::frontend_package::has_embedded_frontend_package() {
+        assert!(!data.join("frontend").exists());
+    }
+    let log = std::fs::read_to_string(&process.1).unwrap();
+    assert!(log.contains("Starting Bamboo server at 127.0.0.1:0\n"));
+    process.stop();
+}
+
 async fn host(data: &Path, config: &Value, mode: &str) -> (Process, String) {
     let configured = serde_json::from_value::<bamboo_config::Config>(config.clone()).unwrap();
     let mut candidate = bamboo_config::Config::from_data_dir_without_env(Some(data.to_path_buf()));
     *candidate.subagents_mut() = configured.subagents().clone();
     candidate.save_to_dir(data.to_path_buf()).unwrap();
-    let bind: std::net::SocketAddr = address().parse().unwrap();
-    let base = format!("http://{bind}/api/v1");
-    let mut c = command(data);
-    c.args(["serve", "--workers", crate::HOST_HTTP_WORKERS, "--bind"])
-        .arg(bind.ip().to_string())
-        .arg("--port")
-        .arg(bind.port().to_string())
-        .arg("--data-dir")
-        .arg(data);
+    let mut c = fixture_environment(crate::actor_host::serve(data, 0), data);
+    c.args(["--workers", crate::HOST_HTTP_WORKERS])
+        .env("RUST_LOG", "warn,bamboo_server::server::entrypoints=info");
     if mode == "missing" {
         c.env_remove("BAMBOO_REMOTE_HOST_TOKEN");
     } else {
@@ -677,27 +722,44 @@ async fn host(data: &Path, config: &Value, mode: &str) -> (Process, String) {
         );
     }
     let mut process = spawn(c, None, &data.join(format!("host-{mode}.log")));
-    let client = reqwest::Client::new();
-    tokio::time::timeout(Duration::from_secs(30), async {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let mut listener = ListenerDiscovery::new(0);
+    let mut health = "waiting for listener".to_owned();
+    let base = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             assert!(
                 process.0.try_wait().unwrap().is_none(),
-                "{}",
-                std::fs::read_to_string(data.join(format!("host-{mode}.stderr"))).unwrap()
+                "Host {mode} exited before health: {}",
+                process.diagnostic()
             );
-            if client
-                .get(format!("{base}/health"))
-                .send()
-                .await
-                .is_ok_and(|r| r.status().is_success())
-            {
-                break;
+            if let Some(addr) = listener.read(&process.1).expect("read Host listener") {
+                let base = format!("http://{addr}/api/v1");
+                health = format!("GET {addr} /health in flight");
+                match client.get(format!("{base}/health")).send().await {
+                    Ok(reply) if reply.status().is_success() => break base,
+                    Ok(reply) => health = format!("{addr} status={}", reply.status()),
+                    Err(error) => health = diagnostic_text(&error.to_string()),
+                }
             }
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
     })
     .await
-    .unwrap();
+    .unwrap_or_else(|_| {
+        panic!(
+            "Host {mode} health deadline: {health}; {}",
+            process.diagnostic()
+        )
+    });
+    assert!(
+        process.0.try_wait().unwrap().is_none(),
+        "Host {mode} exited during health: {}",
+        process.diagnostic()
+    );
     (process, base)
 }
 fn worker(data: &Path, spec: &ProvisionSpec, url: &str, cert: &Path, label: &str) -> Process {
@@ -1294,8 +1356,6 @@ async fn fixture(scenario: Scenario) {
         .expect("required openssl unavailable")
         .status
         .success());
-    let bind = address();
-    let url = format!("wss://{bind}");
     let expiry = Utc::now() + ChronoDuration::minutes(15);
     let mut host_kinds = vec![InboxKind::FencedRun, InboxKind::Steer];
     let mut worker_kinds = vec![
@@ -1332,8 +1392,9 @@ async fn fixture(scenario: Scenario) {
         {"credential":OBSERVER,"mailbox":"remote-observer","role":"observer","host":"observer-node","expires_at":expiry,
         "destinations":[],"presence":["worker"]}]});
     let mut c = command(&data);
-    c.args(["broker", "serve", "--bind"])
-        .arg(&bind)
+    c.args(["broker", "serve", "--bind", "127.0.0.1:0"])
+        .env("RUST_LOG", "warn,bamboo=info")
+        .env("NO_COLOR", "1")
         .arg("--root")
         .arg(data.join("broker"))
         .arg("--peer-policy-stdin")
@@ -1407,6 +1468,48 @@ async fn fixture(scenario: Scenario) {
         provider_type: None,
         credential_ref: None,
     });
+    let mut last_connect_error = None;
+    let mut listener = ListenerDiscovery::new(0);
+    let mut bound = None;
+    let (url, mut observer) = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            assert!(
+                _broker.0.try_wait().unwrap().is_none(),
+                "Broker exited before TLS: {}",
+                _broker.diagnostic()
+            );
+            bound = listener
+                .read_with(&_broker.1.with_extension("stderr"), broker_address)
+                .expect("read Broker listener");
+            let Some(addr) = bound else {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            };
+            let url = format!("wss://{addr}");
+            match BrokerClient::connect_with_tls(
+                &url,
+                AgentRef {
+                    session_id: "remote-parent".into(),
+                    role: Some("host".into()),
+                },
+                HOST,
+                Some(client_config_trusting_cert(&cert).unwrap()),
+            )
+            .await
+            {
+                Ok(client) => break (url, client),
+                Err(error) => last_connect_error = Some(diagnostic_text(&error.to_string())),
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|error| {
+        panic!(
+            "original broker TLS deadline: {error}; bound={bound:?}; last_connect_error={last_connect_error:?}; {}",
+            _broker.diagnostic()
+        )
+    });
     spec.bus = Some(BusEndpoint {
         endpoint: url.clone(),
         token: WORKER.into(),
@@ -1421,33 +1524,6 @@ async fn fixture(scenario: Scenario) {
             .into_owned(),
     );
     replacement_spec.workspace = Some(replacement_workspace.to_string_lossy().into_owned());
-    let mut last_connect_error = None;
-    let mut observer = tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            match BrokerClient::connect_with_tls(
-                &url,
-                AgentRef {
-                    session_id: "remote-parent".into(),
-                    role: Some("host".into()),
-                },
-                HOST,
-                Some(client_config_trusting_cert(&cert).unwrap()),
-            )
-            .await
-            {
-                Ok(client) => break client,
-                Err(error) => last_connect_error = Some(diagnostic_text(&error.to_string())),
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|error| {
-        panic!(
-            "original broker TLS deadline: {error}; last_connect_error={last_connect_error:?}; {}",
-            _broker.diagnostic()
-        )
-    });
     // A scoped old Worker can subscribe but has no lease capability. The Host
     // rejects it at placement, before it can receive a Run or call a provider.
     let mut legacy_worker = BrokerClient::connect_with_tls(
