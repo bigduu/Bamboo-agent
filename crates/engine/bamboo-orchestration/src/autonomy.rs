@@ -39,6 +39,12 @@ fn owner(session: &Session) -> Option<String> {
     )
 }
 
+/// A late turn can still have the same Root identity after the user changes
+/// their request. Compare the human input in the durable control-plane read.
+pub fn same_objective(executing: &Session, current: &Session) -> bool {
+    owner(executing).is_some_and(|key| owner(current).as_ref() == Some(&key))
+}
+
 fn load(session: &Session) -> Option<Journal> {
     let journal: Journal = serde_json::from_str(session.metadata.get(JOURNAL)?).ok()?;
     (journal.owner == owner(session)?
@@ -276,12 +282,12 @@ pub fn reconcile(session: &mut Session, board: &Snapshot, capacity: usize) -> De
         let mut advice = if fresh {
             let reviews = json!(reviews);
             format!(
-            "Current objective has ready work {ready:?} and verification needs {reviews}. \
-             Recheck the exact current state and capabilities. Advance authorized independent work within the original request. \
-             For verify or review, check the exact submission against original criteria using independent evidence. Worker claims are unverified. \
-             For correct, use the ledger's bounded rework for the failed check if authorized. For reconcile, report unresolved evidence and never retry uncertain effects. \
-             For await_owner or user_acceptance_required, leave acceptance to the user. Respect holds. Report blockers."
-        )
+                "Current objective has ready work {ready:?} and verification needs {reviews}. \
+                 Recheck the exact current state and capabilities. Advance authorized independent work within the original request. \
+                 For verify or review, check the exact submission against original criteria using independent evidence. Worker claims are unverified. \
+                 For correct, use the ledger's bounded rework for the failed check if authorized. For reconcile, report unresolved evidence and never retry uncertain effects. \
+                 For await_owner or user_acceptance_required, leave acceptance to the user. Respect holds. Report blockers."
+            )
         } else {
             String::new()
         };

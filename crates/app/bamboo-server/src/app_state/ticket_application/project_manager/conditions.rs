@@ -28,12 +28,6 @@ impl HostConditions for TicketApplication {
         let Ok((service, _)) = self.authority(coordinator()).await else {
             return Decision::Stop;
         };
-        let Ok(Some(current)) = self.storage.load_root_authority(&session.id).await else {
-            return Decision::Stop;
-        };
-        if !SessionCallerReference::from(&*session).matches_session(&current) {
-            return Decision::Stop;
-        }
         let config = self.config.read().await;
         if !config.features.ticket_mutation || !config.features.ticket_dispatch {
             return Decision::Stop;
@@ -44,6 +38,14 @@ impl HostConditions for TicketApplication {
             .max_parallel
             .map_or(usize::MAX, |n| n.get() as usize);
         drop(config);
+        let Ok(Some(current)) = self.storage.load_root_authority(&session.id).await else {
+            return Decision::Stop;
+        };
+        if !SessionCallerReference::from(&*session).matches_session(&current)
+            || !autonomy::same_objective(session, &current)
+        {
+            return Decision::Stop;
+        }
         let Ok((_, board)) = service.published() else {
             return Decision::Stop;
         };
