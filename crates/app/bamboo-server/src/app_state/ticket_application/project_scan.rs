@@ -1861,8 +1861,9 @@ mod tests {
         let epoch = writer.saved.projects[&project].epoch;
         let now = Utc::now();
         let start = tokio::time::Instant::now();
+        let observed = policy::ScanReadiness::default();
         let (scan, report) = tokio::join!(
-            app.take_scan_project(now, &policy::ScanReadiness::default()),
+            app.take_scan_project(now, &observed),
             app.deliver_dispatch_report()
         );
         assert!(matches!(scan, Err(Error::RevisionConflict)));
@@ -1879,9 +1880,7 @@ mod tests {
         // Waiting for a local writer also shares the same bounded budget.
         let local = app.project_scan_lock.lock().await;
         let start = tokio::time::Instant::now();
-        let blocked = app
-            .take_scan_project(now, &policy::ScanReadiness::default())
-            .await;
+        let blocked = app.take_scan_project(now, &observed).await;
         drop(local);
         assert!(matches!(blocked, Err(Error::RevisionConflict)));
         assert_eq!(start.elapsed(), SCHEDULED_SCAN_LOCK_WAIT);
@@ -1890,19 +1889,11 @@ mod tests {
             .unwrap();
         assert!(writes.deferred);
 
-        let recovered = app
-            .take_scan_project(now, &policy::ScanReadiness::default())
-            .await
-            .unwrap();
+        let recovered = app.take_scan_project(now, &observed).await.unwrap();
         assert_eq!(recovered, Some((project, epoch)));
         writes.record("scan", Ok(recovered.is_some())).unwrap();
         assert!(!writes.deferred);
-        assert_eq!(
-            app.take_scan_project(now, &policy::ScanReadiness::default())
-                .await
-                .unwrap(),
-            None
-        );
+        assert_eq!(app.take_scan_project(now, &observed).await.unwrap(), None);
     }
 
     #[tokio::test]
