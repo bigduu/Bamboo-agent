@@ -8,6 +8,8 @@ use bamboo_domain::{ActorDirectoryError, Session, SessionKind};
 use chrono::{DateTime, Utc};
 use tokio::fs;
 
+mod retirement;
+
 use super::{validate_session_id, SessionStoreV2, RUNTIME_SIDECAR_FILE};
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -16,6 +18,10 @@ pub struct RootChildBudget {
     pub max_descendants: Option<NonZeroU32>,
     /// Reserved or running Child activations with unexpired leases.
     pub max_active: Option<NonZeroU32>,
+    /// All committed births, including deleted Children.
+    pub max_births: Option<NonZeroU32>,
+    /// One credit per committed activation attempt, across all placements.
+    pub max_activations: Option<NonZeroU32>,
 }
 
 impl SessionStoreV2 {
@@ -33,7 +39,11 @@ impl SessionStoreV2 {
     }
 
     /// The caller retains the Root tree lock through first Main publication.
-    pub(super) async fn check_child_birth(&self, child: &Session) -> io::Result<()> {
+    pub(super) async fn check_child_birth(
+        &self,
+        child: &Session,
+        ownership: &(impl Clone + Send + Sync + 'static),
+    ) -> io::Result<()> {
         let root_id = &child.root_session_id;
         let resident_name = child.metadata.get("resident_name").filter(|name| {
             !name.trim().is_empty()
@@ -41,7 +51,21 @@ impl SessionStoreV2 {
                 && child.authority_identity.is_ordinary()
         });
         let limit = self.root_child_budget.max_descendants;
-        if limit.is_none() && resident_name.is_none() {
+        let births = self.root_child_budget.max_births;
+        let retired = self
+            .retired_before_birth(root_id, &child.id, ownership)
+            .await?;
+        let check_births = |retained: u64| {
+            if births.is_some_and(|cap| retired.saturating_add(retained) >= u64::from(cap.get())) {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "root cumulative child birth budget exhausted",
+                ));
+            }
+            Ok(())
+        };
+        check_births(0)?;
+        if limit.is_none() && births.is_none() && resident_name.is_none() {
             return Ok(());
         }
         let Some(mut directory) = self.child_budget_directory(root_id).await? else {
@@ -49,9 +73,10 @@ impl SessionStoreV2 {
         };
         let mut descendants = 0;
         while let Some((id, path)) = next_durable_child(&mut directory).await? {
+            descendants += 1;
+            check_births(descendants)?;
             if let Some(limit) = limit {
-                descendants += 1;
-                if descendants == limit.get() {
+                if descendants >= u64::from(limit.get()) {
                     return Err(io::Error::new(
                         io::ErrorKind::WouldBlock,
                         format!("root child descendant limit reached (limit {limit})"),
@@ -99,11 +124,30 @@ impl SessionStoreV2 {
         root_id: &str,
         actor_id: &str,
         now: DateTime<Utc>,
+        new_attempt: bool,
     ) -> Result<(), ActorDirectoryError> {
-        let Some(limit) = self.root_child_budget.max_active else {
+        let limit = self.root_child_budget.max_active;
+        // Repairing an expired lease rechecks capacity but never spends again.
+        let credits = self
+            .root_child_budget
+            .max_activations
+            .filter(|_| new_attempt);
+        if limit.is_none() && credits.is_none() {
             return Ok(());
-        };
+        }
         let read_error = |error: io::Error| ActorDirectoryError::Storage(error.to_string());
+        let mut spent = if let Some(cap) = credits {
+            let used = self
+                .retired_activations(root_id)
+                .await
+                .map_err(read_error)?;
+            if used >= u64::from(cap.get()) {
+                return Err(ActorDirectoryError::RootChildActivationBudget);
+            }
+            used
+        } else {
+            0
+        };
         let Some(mut directory) = self
             .child_budget_directory(root_id)
             .await
@@ -116,16 +160,23 @@ impl SessionStoreV2 {
             .await
             .map_err(read_error)?
         {
-            if id == actor_id
-                || !self
-                    .child_has_live_activation(&id, root_id, &dir, now)
-                    .await?
-            {
+            if id == actor_id && credits.is_none() {
                 continue;
             }
-            active += 1;
-            if active == limit.get() {
-                return Err(ActorDirectoryError::RootChildAdmissionLimit);
+            let (live, attempts) = self
+                .child_activation_usage(&id, root_id, &dir, now, credits.is_some())
+                .await?;
+            if let Some(cap) = credits {
+                spent = spent.saturating_add(attempts);
+                if spent >= u64::from(cap.get()) {
+                    return Err(ActorDirectoryError::RootChildActivationBudget);
+                }
+            }
+            if live && id != actor_id {
+                active += 1;
+                if limit.is_some_and(|cap| active >= cap.get()) {
+                    return Err(ActorDirectoryError::RootChildAdmissionLimit);
+                }
             }
         }
         Ok(())

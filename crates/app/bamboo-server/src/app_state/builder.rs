@@ -547,6 +547,8 @@ impl AppState {
         let root_child_budget = bamboo_storage::RootChildBudget {
             max_descendants: inputs.config.subagents().max_descendants_per_root,
             max_active: inputs.config.subagents().max_admitted_per_root,
+            max_births: inputs.config.subagents().max_child_births_per_root,
+            max_activations: inputs.config.subagents().max_child_activations_per_root,
         };
         let (session_store, storage) =
             init_storage_with_root_child_budget(&inputs.bamboo_home_dir, root_child_budget).await?;
