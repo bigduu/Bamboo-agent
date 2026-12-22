@@ -2910,6 +2910,9 @@ fn scope_expansion_and_cross_tree_revocation_require_fresh_goal_review() {
     assert!(!service.published().unwrap().1.objective_complete(&goal));
     execute(&service, &user(), "second-review", vec![review()]);
     assert!(service.published().unwrap().1.objective_complete(&goal));
+    assert!(service.published().unwrap().1.tickets[&goal]
+        .blocked
+        .is_none());
     execute(
         &service,
         &user(),

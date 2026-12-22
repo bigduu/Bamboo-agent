@@ -1823,6 +1823,7 @@ fn apply(
             }
             let goal = snapshot.tickets.get_mut(goal_id).expect("goal");
             goal.state = WorkState::Accepted;
+            goal.blocked = None;
             touch(goal, seq);
         }
         Reject {
