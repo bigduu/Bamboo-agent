@@ -8210,8 +8210,13 @@ mod anthropic_provider_tests {
                 }
             }))
             .unwrap();
+            let mut config = bamboo_config::Config::default();
+            config.keyword_masking = serde_json::from_value(json!({"presets_v2":{
+                "actions":{"username":"mask"},"accounts":["1h"]
+            }}))
+            .unwrap();
             let provider = crate::provider_factory::create_provider_from_instance(
-                &bamboo_config::Config::default(),
+                &config,
                 &instance,
                 std::env::temp_dir(),
             )
@@ -8219,7 +8224,7 @@ mod anthropic_provider_tests {
             .unwrap();
             let _stream = provider
                 .chat_stream_with_options(
-                    &[Message::user("hello")],
+                    &[Message::user("hello 1h")],
                     &[load_skill_tool()],
                     Some(64),
                     "claude-test",
@@ -8251,6 +8256,7 @@ mod anthropic_provider_tests {
             assert!(!other_model.headers.contains_key("anthropic-beta"));
             let body: Value = serde_json::from_slice(&configured.body).unwrap();
             assert_eq!(body["tools"][0]["cache_control"]["ttl"], "1h");
+            assert!(body["messages"].to_string().contains("[USER_"));
             match provider_type {
                 "anthropic" => {
                     assert_eq!(configured.headers["x-api-key"], "fixture-key");

@@ -94,6 +94,8 @@ enum Context {
     ResponseIdentity,
     Reasoning,
     ToolChoice,
+    CacheControl,
+    ImageReference,
     GeminiThinking,
     ResponsePart,
     GeminiContent,
@@ -188,6 +190,23 @@ impl Context {
                 | "parallel_tool_calls"
                 | "prompt_cache_retention",
             ) if value.is_string() => Opaque,
+            (Root, "include" | "modalities")
+                if value
+                    .as_array()
+                    .is_some_and(|a| a.iter().all(Value::is_string)) =>
+            {
+                Opaque
+            }
+            (Root, "system") => ContentBlock,
+            (
+                Root | ContentBlock | SignedThinking | ToolUse | ResultBlock | SearchBlock | Tool,
+                "cache_control",
+            )
+            | (Root, "prompt_cache_options")
+            | (ResponsePart, "prompt_cache_breakpoint") => CacheControl,
+            (CacheControl, "ttl" | "mode") if value.is_string() => Opaque,
+            (ContentBlock | ToolResult, "image_url") if value.is_object() => ImageReference,
+            (ImageReference | ResponsePart | ToolResult, "detail") if value.is_string() => Opaque,
             (Root, "tool_choice") | (ToolChoice, "allowed_tools") => ToolChoice,
             (ToolChoice, "mode") if value.is_string() => Opaque,
             (Format, "thinkingConfig" | "thinking_config") => GeminiThinking,
@@ -343,6 +362,51 @@ mod tests {
                 match_type: MatchType::Exact,
                 enabled: true,
             }],
+        }
+    }
+
+    #[test]
+    fn masking_preserves_protocol_cache_and_image_controls_only_on_wire() {
+        let cfg: KeywordMaskingConfig = serde_json::from_value(json!({"presets_v2":{
+            "actions":{"username":"mask"},"accounts":["1h","explicit","low","reasoning"]
+        }}))
+        .unwrap();
+        let cache = json!({"type":"ephemeral","ttl":"1h"});
+        let mut body = json!({
+            "include":["reasoning.encrypted_content"],
+            "system":[{"type":"text","text":"system","cache_control":cache}],
+            "tools":[{"cache_control":cache}],
+            "prompt_cache_options":{"mode":"explicit"},
+            "input":[{"content":[{"type":"input_text","prompt_cache_breakpoint":{"mode":"explicit"}}]}],
+            "messages":[{"content":[
+                {"type":"image_url","image_url":{"url":"fixture","detail":"low"}},
+                {"type":"text","text":"text","cache_control":cache}
+            ]}]
+        });
+        let controls = body.clone();
+        mask_outbound_body(&mut body, &cfg).unwrap();
+        assert_eq!(body, controls);
+
+        let mut tool = json!({"messages":[{"content":[{"type":"tool_use","input":controls}]}]});
+        mask_outbound_body(&mut tool, &cfg).unwrap();
+        let data = &tool["messages"][0]["content"][0]["input"];
+        for path in [
+            "/include/0",
+            "/system/0/cache_control/ttl",
+            "/tools/0/cache_control/ttl",
+            "/prompt_cache_options/mode",
+            "/input/0/content/0/prompt_cache_breakpoint/mode",
+            "/messages/0/content/0/image_url/detail",
+            "/messages/0/content/1/cache_control/ttl",
+        ] {
+            assert!(
+                data.pointer(path)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .starts_with("[USER_"),
+                "{path}"
+            );
         }
     }
 
