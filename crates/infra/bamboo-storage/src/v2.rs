@@ -48,12 +48,12 @@ use bamboo_domain::{
     DEFAULT_SUPERVISOR_SESSION_ID,
 };
 
-pub mod team_board;
 mod actor_checkpoint_lineage;
 #[cfg(test)]
 mod actor_checkpoint_lineage_tests;
 mod actor_directory;
 mod checkpoint_restore;
+pub mod team_board;
 pub use actor_directory::{
     terminal_recovery_blocked_detail, RecoveryCandidates, TerminalRecoveryCandidate,
     TerminalRecoveryVersion,
