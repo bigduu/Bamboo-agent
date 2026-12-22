@@ -1112,15 +1112,7 @@ pub(super) async fn project_request_usage_with_context_hash(
     );
     // Use exactly the replacements applied to this IR. Re-querying a live
     // archive here could yield a different set of available output logs.
-    let counter = TiktokenTokenCounter::default();
-    let message_counter = ProviderPreparedTokenCounter(&counter);
-    let prepared_message_input_tokens = if history.is_empty() {
-        message_counter.count_messages(&prepared_context.messages)
-    } else {
-        let mut projected = prepared_context.messages.clone();
-        history.apply(&mut projected);
-        message_counter.count_messages(&projected)
-    };
+    let prepared_message_input_tokens = history.message_tokens(&prepared_context.messages);
     let tool_footprint = llm
         .provider_visible_tool_footprint(&envelope.ir, wire_schemas.as_ref(), model, required_tool)
         .await
