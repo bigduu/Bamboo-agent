@@ -1072,7 +1072,7 @@ async fn inbox_write_shares_one_root_lease_per_check_and_reloads_before_replace(
 
     let checks = filesystem
         .clone()
-        .with_root_lease_proof({
+        .with_actor_lease_proof({
             let reads = reads.clone();
             move || {
                 Ok(if reads.fetch_add(1, Ordering::SeqCst) == 0 {
@@ -1082,14 +1082,14 @@ async fn inbox_write_shares_one_root_lease_per_check_and_reloads_before_replace(
                 })
             }
         })
-        .with_verified_root_lease({
+        .with_verified_actor_lease({
             let observed = observed.clone();
             move |deadline| {
                 observed.lock().unwrap().push(deadline);
                 Ok(())
             }
         })
-        .with_verified_root_lease(move |current| {
+        .with_verified_actor_lease(move |current| {
             SessionStoreV2::validate_root_inbox_deadline(current, requested)
         });
 
@@ -1100,7 +1100,7 @@ async fn inbox_write_shares_one_root_lease_per_check_and_reloads_before_replace(
     assert_eq!(reads.load(Ordering::SeqCst), 2);
     assert_eq!(*observed.lock().unwrap(), [initial, shortened]);
     // An unrelated check cannot acquire the observation from a previous job.
-    let unbound = filesystem.with_verified_root_lease(|_| Ok(()));
+    let unbound = filesystem.with_verified_actor_lease(|_| Ok(()));
     assert!(unbound.write(&path, b"unbound").await.is_err());
     assert_eq!(tokio::fs::read(path).await.unwrap(), b"committed");
 }
