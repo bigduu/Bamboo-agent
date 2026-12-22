@@ -188,12 +188,33 @@ impl TicketTool {
                 .await
             }
             "work_update" | "work_dispatch" => {
+                let mut args = args;
+                // Runtime-only observation preference, outside the canonical mutation.
+                if let Some(value) = args
+                    .as_object_mut()
+                    .and_then(|args| args.remove("follow_progress"))
+                {
+                    if !value.is_boolean() {
+                        return Err(Error::InvalidTransition(
+                            "follow_progress must be boolean".into(),
+                        ));
+                    }
+                }
                 if self.name == "work_update" && args.get("message_id").is_some() {
                     let request: SemanticMutation = decode(args)?;
                     return app
                         .resolve_message(&request.message_id, &request.proposal)
                         .await;
                 }
+                // Explicit null or malformed preflight must never fall through to a write.
+                let preflight = if self.name == "work_dispatch" {
+                    args.as_object_mut()
+                        .and_then(|args| args.remove("preflight"))
+                        .map(decode)
+                        .transpose()?
+                } else {
+                    None
+                };
                 let request: Mutation = decode(args)?;
                 if request.operations.iter().any(|op| {
                     matches!(op, Operation::Create { contract, .. }
@@ -236,6 +257,7 @@ impl TicketTool {
                         principal,
                         &command,
                         ctx.executing_caller_for(caller),
+                        preflight,
                     )
                     .await
                 } else {
@@ -267,7 +289,7 @@ impl Tool for TicketTool {
             "work_changes" => "Read stable published changes after since_seq. Retain the cursor high watermark; resync_required requires a fresh overview/snapshot.",
             "work_review" => "For a submission use mode auto to request a metered independent opinion only for gaps in recorded checks or progress. Inspect evidence.routing for the decision. Auto deduplicates per submission. Manual (default) reviews any current attempt using a stable operation UUID for retries. Work Review or Fast provides advice only. Verify the actual delivery before owner acceptance.",
             "work_update" => semantic_schema::work_update_guidance(),
-            _ => "Start a Task Ticket with optional Read and create-only Write for explicit required_new_files in an independent Session with its explicit isolated worktree. The receipt records the dispatch. Use Ticket inspection and exact Session progress to verify its delivery before owner acceptance. Pause stays blocked after stop and ready resumes a stopped pause. Reopen/start requires confirmed stop and reconciled effects.",
+            _ => "For a single Start first supply preflight to check execution, verification, workspace and budget without committing. On a fit repeat the same Start without preflight to dispatch. Start a Task Ticket with optional Read and create-only Write for explicit required_new_files in an independent Session with its explicit isolated worktree. The receipt records the dispatch. Use Ticket inspection and exact Session progress to verify its delivery before owner acceptance. Pause stays blocked after stop and ready resumes a stopped pause. Reopen/start requires confirmed stop and reconciled effects.",
         }
     }
     fn parameters_schema(&self) -> Value {

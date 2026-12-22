@@ -401,11 +401,11 @@ fn rule_schema(required_new_files: &BTreeSet<String>) -> u32 {
     }
 }
 
-fn has_policy(work: &Ticket) -> bool {
+pub(crate) fn has_policy(work: &Ticket) -> bool {
     work.expected_artifact_sha256.is_some() || !work.required_new_files.is_empty()
 }
 
-fn matches_policy(check: &SubmissionArtifactVerification, work: &Ticket) -> bool {
+pub(crate) fn matches_policy(check: &SubmissionArtifactVerification, work: &Ticket) -> bool {
     check.expected_sha256 == work.expected_artifact_sha256
         && check.required_new_files == work.required_new_files
 }
