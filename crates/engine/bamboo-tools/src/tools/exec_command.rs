@@ -1277,24 +1277,29 @@ pub fn observation_access(arguments: &str) -> Option<crate::parallel::Access> {
     if !cfg!(unix) || evaluation::enabled() || !matches!(ProjectShell::from_host(None), Ok(None)) {
         return None;
     }
-    let Ok(args) = serde_json::from_str::<ExecCommandArgs>(arguments) else {
+    // Exhaustive by design. New command options need a scheduling decision.
+    let Ok(ExecCommandArgs {
+        cmd,
+        acceptance: None,
+        assumption: None,
+        service: false,
+        interactive: false,
+        retain_output: false,
+        workdir: _,
+        yield_time_ms: _,
+        max_output_tokens: _,
+    }) = serde_json::from_str(arguments)
+    else {
         return None;
     };
-    (!args.interactive
-        && !args.service
-        && !args.retain_output
-        && args.intent.is_none()
-        && args.adapt.is_none()
-        && args.acceptance.is_none()
-        && args.assumption.is_none()
-        && args.cmd.len() <= MAX_COMMAND_BYTES
-        && literal_observation(&args.cmd))
-    .then(|| match args.cmd.split_ascii_whitespace().next() {
-        Some(
-            "/bin/sleep" | "/usr/bin/sleep" | "/bin/pwd" | "/usr/bin/whoami" | "/usr/bin/uname"
-            | "/bin/uname",
-        ) => crate::parallel::Access::Independent,
-        _ => crate::parallel::Access::WorkspaceRead,
+    (cmd.len() <= MAX_COMMAND_BYTES && literal_observation(&cmd)).then(|| {
+        match cmd.split_ascii_whitespace().next() {
+            Some(
+                "/bin/sleep" | "/usr/bin/sleep" | "/bin/pwd" | "/usr/bin/whoami" | "/usr/bin/uname"
+                | "/bin/uname",
+            ) => crate::parallel::Access::Independent,
+            _ => crate::parallel::Access::WorkspaceRead,
+        }
     })
 }
 
