@@ -172,19 +172,10 @@ impl WorkReviewEvidence {
                     prompt_revision: request.prompt_revision,
                 })
         });
-        let submission = work
-            .current_submission
-            .as_ref()
-            .and_then(|id| snapshot.submissions.get(id))
-            .filter(|submission| {
-                work.current_submission.as_ref() == Some(&submission.id)
-                    && submission.work_id == work_id
-                    && Some(&submission.runtime) == assignment.runtime.as_ref()
-                    && submission.assignment_id == assignment_id
-                    && submission.generation == scope.generation
-                    && submission.contract_revision == work.contract_revision
-                    && !submission.stale
-            });
+        let submission = snapshot
+            .outcome(work_id)
+            .and_then(|outcome| outcome.evidence)
+            .filter(|submission| submission.assignment_id == assignment_id);
         Ok(Self {
             scope,
             source_commit: commit,

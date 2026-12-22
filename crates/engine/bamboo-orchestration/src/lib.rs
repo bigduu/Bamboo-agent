@@ -23,6 +23,7 @@ pub mod supervision;
 pub mod ticket_actions;
 pub mod ticket_links;
 pub mod ticket_progress;
+pub mod verification;
 pub mod work_lifetime;
 pub mod work_review;
 pub mod worker_matching;

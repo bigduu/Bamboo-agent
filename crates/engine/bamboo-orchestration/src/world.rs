@@ -82,6 +82,7 @@ pub struct WorldRow {
     pub completed_outcomes: usize,
     pub attempt: Option<Attempt>,
     pub evidence: Option<Evidence>,
+    pub verification: Option<crate::verification::Assessment>,
 }
 
 #[derive(Debug, Serialize)]
@@ -354,6 +355,9 @@ impl<'a> Index<'a> {
             completed_outcomes: counts.completed,
             attempt,
             evidence,
+            verification: crate::verification::assess_with_completion(snapshot, ticket, || {
+                self.complete.contains(&ticket.id)
+            }),
         }
     }
 }
