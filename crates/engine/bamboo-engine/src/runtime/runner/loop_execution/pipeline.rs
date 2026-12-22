@@ -2878,6 +2878,73 @@ async fn handle_no_tool_calls_with_native(
         });
     }
 
+    // Only a natural, unowned idle transition can be reconsidered. Never
+    // override Gold, counted repetition, explicit waits or budget finalization.
+    if !add_message_before_gold
+        && !private_delivery
+        && !goal_no_progress_limit
+        && config.paced_loop_turn.is_none()
+        && config.run_deadline.is_none()
+        && config.run_budget == Default::default()
+        && runtime_state.plan_mode.is_none()
+        && !session.has_runtime_wait()
+        && !session.has_pending_question()
+        && !runtime_state.has_background_wait()
+        && runtime_state.waiting_for_children.is_none()
+        && bamboo_orchestration::autonomy::tracking(session)
+    {
+        use bamboo_orchestration::autonomy::Decision;
+        if let Some(host) = config
+            .bash_resume_hook
+            .as_ref()
+            .filter(|hook| hook.supports_conditions() && config.persistence.is_some())
+            .and_then(|hook| hook.condition_host())
+        {
+            let next = tokio::select! {
+                biased;
+                _=cancel_token.cancelled()=>return Err(AgentError::Cancelled),
+                result=tokio::time::timeout(Duration::from_secs(3),host.objective_decision(session))=>result.unwrap_or(Decision::Stop)
+            };
+            if !matches!(next, Decision::Stop) {
+                if cancel_token.is_cancelled() {
+                    return Err(AgentError::Cancelled);
+                }
+                if let Some(message) = deferred_assistant_message.take() {
+                    commit_assistant_message(session, message, &mut native_items)?;
+                }
+                if let Some(message) = buffered_candidate.as_ref() {
+                    publish_buffered_message(event_tx, message).await;
+                }
+                let waiting = match next {
+                    Decision::Reconsider(reason) => {
+                        let mut message = Message::user(reason);
+                        message.metadata = Some(
+                            serde_json::json!({"hidden_from_ui":true,"runtime_kind":"objective_reconsider"}),
+                        );
+                        session.add_message(message);
+                        false
+                    }
+                    Decision::Await(plan) => {
+                        suspend_for_conditions(session, config, runtime_state, plan).await?;
+                        true
+                    }
+                    Decision::Stop => unreachable!(),
+                };
+                record_no_tool_calls_round_completed(
+                    metrics_collector,
+                    round_id,
+                    session_id,
+                    session,
+                    round_usage,
+                );
+                return Ok(TurnOutcome {
+                    should_break: waiting,
+                    sent_complete: false,
+                });
+            }
+        }
+    }
+
     // Gold has decided to stop. Adversarial guardian review: before
     // completing, spawn a read-only reviewer child to verify the work and suspend
     // until its verdict returns. `maybe_spawn_guardian_review` returns `Some` when

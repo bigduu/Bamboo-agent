@@ -102,14 +102,14 @@ impl TicketService {
         if occupied >= capacity {
             return Ok(ClaimDecision::CapacityBlocked { occupied, capacity });
         }
+        let mut objectives = snapshot.objective_scope();
         let candidate = candidates
             .iter()
             .filter_map(|candidate| {
                 let work = snapshot.tickets.get(&candidate.work_id)?;
                 (work.kind == TicketKind::Work
                     && work.state == WorkState::Ready
-                    && !work.paused
-                    && !work.archived
+                    && objectives.is_open(work)
                     && work.active_assignment.is_none()
                     && snapshot.dependencies_ready(work))
                 .then_some((work, candidate))
