@@ -101,6 +101,57 @@ pub fn create_schedule_session(
     session
 }
 
+/// Reuse only the exact scheduled Root. A deleted, reassigned or recreated
+/// Session must never be adopted by looking at its title or Project alone.
+pub(super) fn can_continue(
+    binding: &super::store::SharedChat,
+    prior: &Session,
+    fresh: &Session,
+) -> bool {
+    prior.id == binding.session_id
+        && prior.created_at == binding.created_at
+        && prior.kind == bamboo_domain::SessionKind::Root
+        && prior.authority_identity.is_ordinary()
+        && prior.parent_session_id.is_none()
+        && prior.metadata.get("created_by_schedule_id")
+            == fresh.metadata.get("created_by_schedule_id")
+        && prior.metadata.get("schedule_run_id") == Some(&binding.run_id)
+        && prior.project_id_meta() == fresh.project_id_meta()
+        && prior.workspace_path_meta() == fresh.workspace_path_meta()
+        && prior.workspace == fresh.workspace
+        && prior.model == fresh.model
+        && prior.model_ref == fresh.model_ref
+        && prior.reasoning_effort == fresh.reasoning_effort
+}
+
+/// Preserve the durable transcript, compression state, UI metadata and actor
+/// identity. Refresh only the schedule's own startup fields for the new turn.
+pub(super) fn continue_chat(prior: &Session, fresh: &Session, system_prompt: &str) -> Session {
+    use bamboo_domain::session::{
+        SCHEDULE_NATIVE_CHECKPOINT_METADATA_KEY, SCHEDULE_NATIVE_POLICY_METADATA_KEY,
+    };
+    let mut session = prior.clone();
+    session
+        .metadata
+        .remove(SCHEDULE_NATIVE_CHECKPOINT_METADATA_KEY);
+    session.metadata.remove(SCHEDULE_NATIVE_POLICY_METADATA_KEY);
+    for key in ["schedule_run_id", "base_system_prompt"] {
+        session
+            .metadata
+            .insert(key.into(), fresh.metadata[key].clone());
+    }
+    apply_unattended_permission_posture(&mut session);
+    prepare_session_for_execution(&mut session, Some(system_prompt), None);
+    session.add_message(
+        fresh
+            .messages
+            .last()
+            .expect("shared chat has a task")
+            .clone(),
+    );
+    session
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -124,6 +175,32 @@ mod tests {
             claimed_at: chrono::Utc::now(),
             was_catch_up: false,
         }
+    }
+
+    #[test]
+    fn shared_chat_requires_matching_lifetime_schedule_and_workspace() {
+        let resolver = WorkspaceResolver::from_process_globals();
+        let mut job = test_job();
+        job.run_config.task_message = Some("run".into());
+        let make = |job: &ScheduleRunJob| {
+            create_schedule_session(job, "model", "system", "base", None, None, &resolver)
+        };
+        let prior = make(&job);
+        let binding = super::super::store::SharedChat {
+            session_id: prior.id.clone(),
+            created_at: prior.created_at,
+            run_id: job.run_id.clone(),
+        };
+        job.run_id = "next".into();
+        let mut fresh = make(&job);
+        assert!(can_continue(&binding, &prior, &fresh));
+        fresh.set_workspace_path_meta("/other");
+        assert!(!can_continue(&binding, &prior, &fresh));
+        let mut recreated = prior.clone();
+        recreated.created_at += chrono::Duration::seconds(1);
+        assert!(!can_continue(&binding, &recreated, &make(&job)));
+        job.schedule_id = "unrelated".into();
+        assert!(!can_continue(&binding, &prior, &make(&job)));
     }
 
     fn permission_evaluation(session: &Session, config: &PermissionConfig) -> PermissionEvaluation {

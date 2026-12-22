@@ -449,10 +449,15 @@ async fn closed_worker_queue_discards_only_the_unsubmitted_manual_occurrence() {
     assert_eq!(current.state, schedule.state);
 }
 
-#[tokio::test]
-async fn cancelling_a_live_occurrence_preserves_other_runs_and_the_schedule() {
-    let directory = tempfile::tempdir().unwrap();
-    let (provider_calls, mut provider_entered) = mpsc::unbounded_channel();
+async fn held_schedule(
+    directory: &tempfile::TempDir,
+    isolated_context: bool,
+) -> (
+    web::Data<crate::AppState>,
+    ScheduleEntry,
+    mpsc::UnboundedReceiver<oneshot::Sender<()>>,
+) {
+    let (provider_calls, provider_entered) = mpsc::unbounded_channel();
     let mut config = bamboo_llm::Config::default();
     config.features.provider_model_ref = false;
     config
@@ -476,6 +481,7 @@ async fn cancelling_a_live_occurrence_preserves_other_runs_and_the_schedule() {
             ScheduleRunConfig {
                 task_message: Some("Give a short confirmation".into()),
                 model: Some("held-schedule-model".into()),
+                isolated_context,
                 auto_execute: true,
                 ..Default::default()
             },
@@ -487,6 +493,107 @@ async fn cancelling_a_live_occurrence_preserves_other_runs_and_the_schedule() {
         )
         .await
         .unwrap();
+    (state, schedule, provider_entered)
+}
+
+async fn submit(state: &crate::AppState, schedule: &ScheduleEntry) -> String {
+    state
+        .schedule_manager
+        .submit_run_now(schedule.id.clone(), schedule.run_config.clone())
+        .await
+        .unwrap()
+        .unwrap()
+        .run_id
+}
+
+async fn settled(state: &crate::AppState, run_id: &str) -> bamboo_domain::ScheduleRunRecord {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let record = state.schedule_store.get_run_record(run_id).await.unwrap();
+            if record.status.is_terminal() {
+                return record;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("schedule occurrence must settle")
+}
+
+#[tokio::test]
+async fn recurring_chat_preserves_turns_and_skips_overlap_even_with_allow() {
+    let directory = tempfile::tempdir().unwrap();
+    let (state, schedule, mut calls) = held_schedule(&directory, false).await;
+    let mut records = Vec::new();
+    for round in 0..2 {
+        let run = submit(&state, &schedule).await;
+        let release = tokio::time::timeout(Duration::from_secs(30), calls.recv())
+            .await
+            .expect("scheduled chat must reach provider")
+            .unwrap();
+        let live = state.schedule_store.get_run_record(&run).await.unwrap();
+        let id = live.session_id.as_ref().unwrap();
+        let finalized = state.agent_runners.read().await[id].wait_for_exact_finalization();
+        if round == 0 {
+            let overlap = submit(&state, &schedule).await;
+            let skipped = settled(&state, &overlap).await;
+            assert_eq!(skipped.status, ScheduleRunStatus::Skipped);
+            assert!(skipped.session_id.is_none() && skipped.task_message_id.is_none());
+            assert!(calls.try_recv().is_err());
+        }
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), finalized)
+            .await
+            .unwrap();
+        let record = settled(&state, &run).await;
+        assert_eq!(record.status, ScheduleRunStatus::Success, "{record:?}");
+        let reopened = ScheduleStore::new(directory.path().to_path_buf())
+            .await
+            .unwrap();
+        let super::super::store::ChatTarget::Shared(Some(binding)) = reopened
+            .chat_target(&schedule.id, &schedule.run_config)
+            .await
+        else {
+            panic!("shared chat must survive reopening the schedule index")
+        };
+        assert_eq!(&binding.session_id, id);
+        assert_eq!(binding.run_id, run);
+        records.push(record);
+    }
+    assert_eq!(records[0].session_id, records[1].session_id);
+    assert_ne!(records[0].run_id, records[1].run_id);
+    let id = records[0].session_id.as_ref().unwrap();
+    let durable = state.storage.load_session(id).await.unwrap().unwrap();
+    assert_eq!(durable.metadata["schedule_run_id"], records[1].run_id);
+    let task_ids: Vec<_> = durable
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::User && m.content.contains("Give a short confirmation"))
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(
+        task_ids,
+        records
+            .iter()
+            .map(|r| r.task_message_id.as_deref().unwrap())
+            .collect::<Vec<_>>()
+    );
+    assert_ne!(task_ids[0], task_ids[1]);
+    assert_eq!(
+        durable
+            .messages
+            .iter()
+            .filter(|m| m.content == "Scheduled response")
+            .count(),
+        2
+    );
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelling_a_live_occurrence_preserves_other_runs_and_the_schedule() {
+    let directory = tempfile::tempdir().unwrap();
+    let (state, schedule, mut provider_entered) = held_schedule(&directory, true).await;
     let app = test::init_service(
         App::new()
             .app_data(state.clone())

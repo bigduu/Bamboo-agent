@@ -211,6 +211,9 @@ pub struct ScheduleRunRecord {
     pub terminal_marker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// User message that starts this occurrence in its conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_message_id: Option<String>,
     /// Lifetime of the Session attached by the native schedule executor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_created_at: Option<DateTime<Utc>>,
@@ -286,6 +289,10 @@ pub struct ScheduleRunConfig {
     /// If true, execute the task message or the explicitly configured Workflow target.
     #[serde(default)]
     pub auto_execute: bool,
+    /// Start each recurring chat in a separate conversation instead of
+    /// appending the next task to this schedule's conversation.
+    #[serde(default)]
+    pub isolated_context: bool,
     /// Stop recurrence when a successful final assistant reply equals this line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_marker: Option<String>,
@@ -319,6 +326,16 @@ mod workflow_target_tests {
         let legacy = serde_json::json!({"task_message":"existing task","auto_execute":true});
         let config: ScheduleRunConfig = serde_json::from_value(legacy).unwrap();
         assert!(config.workflow_target.is_none());
+        assert!(!config.isolated_context);
+        let isolated = ScheduleRunConfig {
+            isolated_context: true,
+            ..config.clone()
+        };
+        assert_eq!(
+            serde_json::from_value::<ScheduleRunConfig>(serde_json::to_value(&isolated).unwrap())
+                .unwrap(),
+            isolated
+        );
         assert!(serde_json::to_value(&config)
             .unwrap()
             .get("workflow_target")

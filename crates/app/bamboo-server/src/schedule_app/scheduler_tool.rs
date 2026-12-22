@@ -335,6 +335,10 @@ impl Tool for ScheduleTasksTool {
                         },
                         "workspace_path": { "type": "string" },
                         "enhance_prompt": { "type": "string" },
+                        "isolated_context": {
+                            "type": "boolean",
+                            "description": "Recurring chat defaults to one ongoing conversation. Set true to start fresh each time or allow parallel execution."
+                        },
                         "terminal_marker": {
                             "type": "string", "minLength": 1, "maxLength": 128,
                             "description": "For recurring auto-execution, request this exact final line in task_message. A successful matching reply stops future and queued runs."

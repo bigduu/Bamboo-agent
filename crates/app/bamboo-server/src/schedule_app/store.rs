@@ -183,6 +183,18 @@ impl ScheduleEntry {
         })
     }
 
+    fn shares_chat(&self) -> bool {
+        self.log_monitor.is_none()
+            && !matches!(self.trigger, ScheduleTrigger::Once { .. })
+            && self.run_config.workflow_target.is_none()
+            && !self.run_config.isolated_context
+            && self
+                .run_config
+                .task_message
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+    }
+
     fn dispatch_enabled(&self) -> bool {
         self.log_monitor
             .as_ref()
@@ -269,6 +281,21 @@ fn interval_seconds_from_trigger(trigger: &ScheduleTrigger) -> Option<u64> {
     }
 }
 
+/// Kept outside the bounded run history. Only a shared run may advance this
+/// pointer. In particular, never infer an owner from a title or legacy run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct SharedChat {
+    pub session_id: String,
+    pub created_at: DateTime<Utc>,
+    pub run_id: String,
+}
+
+pub(super) enum ChatTarget {
+    Fresh,
+    Shared(Option<SharedChat>),
+    Busy,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SchedulesIndex {
     version: u32,
@@ -276,6 +303,8 @@ struct SchedulesIndex {
     schedules: HashMap<String, ScheduleEntry>,
     #[serde(default)]
     run_records: HashMap<String, ScheduleRunRecord>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    shared_chats: HashMap<String, SharedChat>,
 }
 
 impl SchedulesIndex {
@@ -285,6 +314,7 @@ impl SchedulesIndex {
             updated_at: Utc::now(),
             schedules: HashMap::new(),
             run_records: HashMap::new(),
+            shared_chats: HashMap::new(),
         }
     }
 }
@@ -707,6 +737,7 @@ fn make_queued_run_record(
         outcome_reason: None,
         session_id: None,
         session_created_at: None,
+        task_message_id: None,
         workflow_run_id: None,
         dispatch_lag_ms: None,
         execution_duration_ms: None,
@@ -740,6 +771,7 @@ fn make_fallback_run_record(
         outcome_reason: None,
         session_id: None,
         session_created_at: None,
+        task_message_id: None,
         workflow_run_id: None,
         dispatch_lag_ms: None,
         execution_duration_ms: None,
@@ -801,6 +833,12 @@ pub(super) const TERMINAL_MARKER_MATCHED: &str = "terminal_marker_matched";
 
 impl SchedulesIndex {
     fn replace_definition(&mut self, existing: &ScheduleEntry, candidate: &ScheduleEntry) {
+        if !candidate.shares_chat()
+            || existing.run_config.project_id != candidate.run_config.project_id
+            || existing.run_config.workspace_path != candidate.run_config.workspace_path
+        {
+            self.shared_chats.remove(&candidate.id);
+        }
         // Never let a result from the previous definition stop newly configured work.
         if existing.run_config.terminal_marker.is_some()
             && (!candidate.enabled
@@ -1822,6 +1860,7 @@ impl ScheduleStore {
             }
             let deleted = index.schedules.remove(id).is_some();
             if deleted {
+                index.shared_chats.remove(id);
                 index
                     .run_records
                     .retain(|_, record| record.schedule_id != id);
@@ -2175,27 +2214,69 @@ impl ScheduleStore {
         .await
     }
 
-    pub(super) async fn bind_native_run_session(
+    /// The single dispatch worker serializes preparation through binding.
+    /// The previous occurrence may still be executing in the background or
+    /// suspended without a live runner, so check its durable status as well.
+    pub(super) async fn chat_target(
         &self,
         schedule_id: &str,
-        run_id: &str,
+        config: &ScheduleRunConfig,
+    ) -> ChatTarget {
+        let index = self.index.read().await;
+        if !index
+            .schedules
+            .get(schedule_id)
+            .is_some_and(|entry| entry.shares_chat() && entry.run_config == *config)
+        {
+            return ChatTarget::Fresh;
+        }
+        let previous = index.shared_chats.get(schedule_id);
+        if previous
+            .and_then(|chat| index.run_records.get(&chat.run_id))
+            .is_some_and(|record| !record.status.is_terminal())
+        {
+            return ChatTarget::Busy;
+        }
+        ChatTarget::Shared(previous.cloned())
+    }
+
+    pub(super) async fn bind_chat_run_session(
+        &self,
+        job: &super::manager::ScheduleRunJob,
         session: &bamboo_domain::Session,
+        native: bool,
+        shared: bool,
+        task_message_id: Option<String>,
     ) -> io::Result<()> {
         self.update_index_after_persistence(|index| {
             let record = index
                 .run_records
-                .get_mut(run_id)
+                .get_mut(&job.run_id)
                 .filter(|record| {
-                    record.schedule_id == schedule_id
+                    record.schedule_id == job.schedule_id
                         && record.status == ScheduleRunStatus::Running
                         && record.session_id.is_none()
                         && record.workflow_run_id.is_none()
                 })
-                .ok_or_else(|| {
-                    other_io_error("unbound native Schedule occurrence is unavailable")
-                })?;
+                .ok_or_else(|| other_io_error("unbound Schedule occurrence is unavailable"))?;
             record.session_id = Some(session.id.clone());
-            record.session_created_at = Some(session.created_at);
+            record.session_created_at = native.then_some(session.created_at);
+            record.task_message_id = task_message_id;
+            if shared
+                && index
+                    .schedules
+                    .get(&job.schedule_id)
+                    .is_some_and(|entry| entry.shares_chat() && entry.run_config == job.run_config)
+            {
+                index.shared_chats.insert(
+                    job.schedule_id.clone(),
+                    SharedChat {
+                        session_id: session.id.clone(),
+                        created_at: session.created_at,
+                        run_id: job.run_id.clone(),
+                    },
+                );
+            }
             Ok(())
         })
         .await
@@ -2425,6 +2506,7 @@ mod tests {
             outcome_reason: None,
             session_id: None,
             session_created_at: None,
+            task_message_id: None,
             workflow_run_id: None,
             dispatch_lag_ms: None,
             execution_duration_ms: None,
