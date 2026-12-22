@@ -610,7 +610,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // attributes and their test ownership in v2.rs are unchanged.
 
 // The notify 9 stale unwatch regression runs in default bamboo-storage (packages-0).
-const FEATURE_SOURCE_SHA256 = "57e7b74e2db2776e81e5893d46b79354abc78d416400a6b3379922ba76f719dd";
+const FEATURE_SOURCE_SHA256 = "ca8f9a1fc7a4fa65c37f3731098b679218a52111e2be08d3e725bf7319e78b4f";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
