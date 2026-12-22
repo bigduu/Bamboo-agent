@@ -19,7 +19,78 @@ impl Outcome<'_> {
     }
 }
 
+/// A read-only eligibility check bound to one board. Cache ancestors across
+/// candidates so a large goal's subtree is walked just once during a scan.
+pub struct ObjectiveScope<'a> {
+    board: &'a Snapshot,
+    open: BTreeMap<&'a str, bool>,
+}
+impl<'a> ObjectiveScope<'a> {
+    pub fn board(&self) -> &'a Snapshot {
+        self.board
+    }
+
+    pub fn is_open(&mut self, selected: &Ticket) -> bool {
+        let Some(mut current) = self.board.tickets.get(&selected.id) else {
+            return false;
+        };
+        if current.id != selected.id
+            || current.record_revision != selected.record_revision
+            || current.parent != selected.parent
+        {
+            return false;
+        }
+        let mut path = Vec::new();
+        let open = loop {
+            let id = current.id.as_str();
+            if let Some(open) = self.open.get(id) {
+                break *open;
+            }
+            // A second visit before resolving this path is a cycle.
+            self.open.insert(id, false);
+            path.push(id);
+            if current.scope_id != self.board.binding.scope_id
+                || current.paused
+                || current.archived
+                || current.state == WorkState::Cancelled
+            {
+                break false;
+            }
+            let Some(parent) = current.parent.as_deref() else {
+                break true;
+            };
+            let Some(goal) = self.board.tickets.get(parent) else {
+                break false;
+            };
+            if goal.id != parent || goal.kind != TicketKind::Goal {
+                break false;
+            }
+            current = goal;
+        };
+        if open {
+            for id in path {
+                self.open.insert(id, true);
+            }
+        }
+        open
+    }
+}
+
 impl Snapshot {
+    pub fn objective_scope(&self) -> ObjectiveScope<'_> {
+        ObjectiveScope {
+            board: self,
+            open: BTreeMap::new(),
+        }
+    }
+
+    /// Cancellation and archive stop new execution down the Goal tree. A
+    /// Goal awaiting fresh child evidence must still permit that correction.
+    /// This check never hides history or prevents manual stop operations.
+    pub fn objective_open(&self, work: &Ticket) -> bool {
+        self.objective_scope().is_open(work)
+    }
+
     /// Local identity and settlement only. Never follow dependency edges here:
     /// delivery_submission compares the recorded inputs against these bindings.
     pub fn accepted_input(&self, id: &str) -> Option<&Submission> {

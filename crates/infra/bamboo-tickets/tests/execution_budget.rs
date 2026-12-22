@@ -622,3 +622,30 @@ fn head_swap_without_ack_reopens_the_original_charge() {
         100
     );
 }
+
+#[test]
+fn preview_observes_the_same_limits_without_charging_or_holding_resources() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = open(dir.path());
+    let work = create(&service);
+    configure(&service, &work, 120, 130, 140);
+    let before = service.published().unwrap();
+    let limits = before.1.execution_budget.as_ref().unwrap();
+    assert_eq!(limits.check_capacity(&work, 120, 1).unwrap(), None);
+    assert_eq!(
+        limits.check_capacity(&work, 121, 1).unwrap(),
+        Some(WorkTokenBlock::Work)
+    );
+    assert_eq!(service.published().unwrap().0, before.0);
+    reserved(
+        service
+            .reserve_work_tokens(&runtime(), &input_request(&service, &work, "use"), 1)
+            .unwrap(),
+    );
+    let current = service.published().unwrap().1.execution_budget.unwrap();
+    assert_eq!(
+        current.check_capacity(&work, 21, 2).unwrap(),
+        Some(WorkTokenBlock::Work)
+    );
+    assert_eq!(current.check_capacity(&work, 20, 2).unwrap(), None);
+}
