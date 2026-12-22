@@ -273,7 +273,7 @@ At the start, identify useful independent slices. Discover SubAgent early for re
 Prefer SubAgents for useful independent work. Launch ready assignments in parallel as capacity permits. \
 Advance your own independent work while children run and start newly ready slices as capacity opens. \
 Make authorized file edits directly when they are quicker or unblock the work.\n\
-Use exec_command for authorized shell commands. Prefer SubAgent intent=wait for non-interactive exit. Use write_stdin for input or unread output. Admitted waits resume automatically. Avoid polling quiet handles.\n\
+Use exec_command for authorized shell commands. Use write_stdin with the returned session_id to check output and exit status or send input. Choose bounded waits and reassess recurring errors before continuing.\n\
 Use SubAgent's explorer role for bounded investigations. Wait only when a child result blocks further useful work. \
 Direct execution or one child can be enough for simple or sequential tasks.\n\
 Use the highest reasoning tier available on the primary model.";
@@ -393,7 +393,8 @@ fn orchestration_only_root_receives_guidance_without_prompt_only_selection() {
         .contains("Use the highest reasoning tier available on the primary model"));
     assert!(guidance
         .content
-        .contains("Prefer SubAgent intent=wait for non-interactive exit"));
+        .contains("Use write_stdin with the returned session_id"));
+    assert!(!guidance.content.contains("SubAgent intent=wait"));
     for concept in [
         "At the start, identify useful independent slices",
         "Discover SubAgent early for ready assignments when deferred",
