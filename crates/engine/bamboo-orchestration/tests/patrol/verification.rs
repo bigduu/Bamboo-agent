@@ -11,7 +11,7 @@ use bamboo_orchestration::{
 };
 use bamboo_tickets::{Effect, EffectState, Snapshot};
 
-fn deliver(fixture: &mut Fixture, content: &[u8]) -> String {
+pub(super) fn deliver(fixture: &mut Fixture, content: &[u8]) -> String {
     let assignment_id = fixture.scope.assignment_id.clone();
     let artifact = fixture
         .service()
@@ -163,44 +163,7 @@ fn controller_reconsiders_only_exact_corrections_then_hands_off_owner_acceptance
     );
     assert!(matches!(reconcile(&mut session, &board, 1), Decision::Stop));
 
-    let retry = fixture.apply(
-        Principal::Supervisor {
-            session_id: session.id.clone(),
-        },
-        vec![Operation::Start {
-            work_id: id.clone(),
-            temp_id: "next".into(),
-            workspace: board.assignments[&fixture.scope.assignment_id]
-                .workspace
-                .clone(),
-        }],
-    );
-    enroll(
-        &mut session,
-        &serde_json::json!({"status":"accepted_for_dispatch","receipt":retry}).to_string(),
-    );
-    let assignment_id = retry.ids["next"].clone();
-    let board = fixture.service().published().unwrap().1;
-    let assignment = &board.assignments[&assignment_id];
-    let intent = &board.intents[&assignment.dispatch_key];
-    fixture.scope.assignment_id = assignment_id.clone();
-    fixture.scope.generation = assignment.generation;
-    fixture.receipt = RuntimeReceipt {
-        dispatch_key: intent.dispatch_key.clone(),
-        spec_hash: intent.spec_hash.clone(),
-        run_id: "second-run".into(),
-        session_id: "second-session".into(),
-    };
-    fixture.apply(
-        Principal::Runtime,
-        vec![
-            Operation::Admitted {
-                assignment_id: assignment_id.clone(),
-                receipt: fixture.receipt.clone(),
-            },
-            Operation::Running { assignment_id },
-        ],
-    );
+    retry(&mut fixture, &mut session);
     let corrected = deliver(&mut fixture, b"expected");
     let board = fixture.service().published().unwrap().1;
     let check = assess(&board, &board.tickets[&id]).unwrap();
@@ -226,4 +189,47 @@ fn controller_reconsiders_only_exact_corrections_then_hands_off_owner_acceptance
         Action::Complete
     );
     assert!(matches!(reconcile(&mut session, &board, 1), Decision::Stop));
+}
+
+pub(super) fn retry(fixture: &mut Fixture, session: &mut Session) {
+    let board = fixture.service().published().unwrap().1;
+    let id = fixture.scope.work_id.clone();
+    let retry = fixture.apply(
+        Principal::Supervisor {
+            session_id: session.id.clone(),
+        },
+        vec![Operation::Start {
+            work_id: id.clone(),
+            temp_id: "next".into(),
+            workspace: board.assignments[&fixture.scope.assignment_id]
+                .workspace
+                .clone(),
+        }],
+    );
+    enroll(
+        session,
+        &serde_json::json!({"status":"accepted_for_dispatch","receipt":retry}).to_string(),
+    );
+    let assignment_id = retry.ids["next"].clone();
+    let board = fixture.service().published().unwrap().1;
+    let assignment = &board.assignments[&assignment_id];
+    let intent = &board.intents[&assignment.dispatch_key];
+    fixture.scope.assignment_id = assignment_id.clone();
+    fixture.scope.generation = assignment.generation;
+    fixture.receipt = RuntimeReceipt {
+        dispatch_key: intent.dispatch_key.clone(),
+        spec_hash: intent.spec_hash.clone(),
+        run_id: "second-run".into(),
+        session_id: "second-session".into(),
+    };
+    fixture.apply(
+        Principal::Runtime,
+        vec![
+            Operation::Admitted {
+                assignment_id: assignment_id.clone(),
+                receipt: fixture.receipt.clone(),
+            },
+            Operation::Running { assignment_id },
+        ],
+    );
 }
