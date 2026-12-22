@@ -243,7 +243,7 @@ pub struct AnthropicProvider {
     summary_reasoning: crate::summary_reasoning::SummaryReasoning,
     default_reasoning_effort: Option<ReasoningEffort>,
     request_overrides: Option<RequestOverridesConfig>,
-    masking_config: KeywordMaskingConfig,
+    masking_config: crate::masking::ProviderMasking,
     /// Whether to replay a prior turn's `reasoning` text as a `thinking` content
     /// block unconditionally (issue #520).
     ///
@@ -277,7 +277,7 @@ impl AnthropicProvider {
             summary_reasoning: Default::default(),
             default_reasoning_effort: None,
             request_overrides: None,
-            masking_config: KeywordMaskingConfig::default(),
+            masking_config: Default::default(),
             thinking_replay_always: false,
         }
     }
@@ -285,7 +285,7 @@ impl AnthropicProvider {
     /// Configure keyword masking applied as a last-moment scan of every outbound
     /// request body (see [`crate::masking`]).
     pub fn with_masking(mut self, masking_config: KeywordMaskingConfig) -> Self {
-        self.masking_config = masking_config;
+        self.masking_config = masking_config.into();
         self
     }
 
@@ -378,6 +378,14 @@ impl AnthropicProvider {
 
 #[async_trait]
 impl LLMProvider for AnthropicProvider {
+    fn holds_unchecked_media(&self) -> bool {
+        self.masking_config
+            .config
+            .presets_v2
+            .as_ref()
+            .is_some_and(|p| p.strict)
+    }
+
     async fn capability_loading_mode(
         &self,
         model: &str,
@@ -650,9 +658,10 @@ impl AnthropicProvider {
                 self.request_overrides.as_ref(),
                 model,
             )
-            && self.masking_config.apply_masking("adaptive") == "adaptive"
+            && self.masking_config.config.apply_masking("adaptive") == "adaptive"
             && self
                 .masking_config
+                .config
                 .apply_masking(DEFAULT_REASONING_EFFORT.as_str())
                 == DEFAULT_REASONING_EFFORT.as_str()
         {

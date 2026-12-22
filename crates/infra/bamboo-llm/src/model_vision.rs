@@ -13,6 +13,10 @@ pub(crate) struct ModelVisionProvider {
 
 #[async_trait]
 impl LLMProvider for ModelVisionProvider {
+    fn holds_unchecked_media(&self) -> bool {
+        self.inner.holds_unchecked_media()
+    }
+
     fn default_compression_reasoning_effort(&self, model: &str) -> Option<ReasoningEffort> {
         self.inner.default_compression_reasoning_effort(model)
     }

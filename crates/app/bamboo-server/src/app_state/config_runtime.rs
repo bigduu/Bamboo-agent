@@ -473,7 +473,7 @@ fn dependent_runtime_changes(previous: &Config, candidate: &Config) -> Dependent
         )
     }
     let proxy_changed = proxy(previous) != proxy(candidate);
-    let masking_changed = previous.keyword_masking.entries != candidate.keyword_masking.entries;
+    let masking_changed = previous.keyword_masking != candidate.keyword_masking;
     DependentRuntimeChanges {
         provider: proxy_changed || masking_changed,
         mcp: proxy_changed,

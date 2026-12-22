@@ -37,7 +37,10 @@ pub async fn update_keyword_masking_config(
     );
 
     // Validate all entries
-    let config = KeywordMaskingConfig { entries };
+    let config = KeywordMaskingConfig {
+        entries,
+        presets_v2: None,
+    };
 
     if let Err(errors) = config.validate() {
         let error_messages: Vec<String> = errors
@@ -48,7 +51,7 @@ pub async fn update_keyword_masking_config(
     }
 
     let mut root = Config::new();
-    root.keyword_masking = config.clone();
+    root.keyword_masking.entries.clone_from(&config.entries);
     root.save().map_err(|e| e.to_string())?;
 
     tracing::info!("Keyword masking configuration saved successfully");
@@ -62,7 +65,10 @@ pub async fn update_keyword_masking_config(
 pub async fn validate_keyword_entries(
     entries: Vec<KeywordEntry>,
 ) -> Result<(), Vec<ValidationError>> {
-    let config = KeywordMaskingConfig { entries };
+    let config = KeywordMaskingConfig {
+        entries,
+        presets_v2: None,
+    };
 
     match config.validate() {
         Ok(()) => Ok(()),

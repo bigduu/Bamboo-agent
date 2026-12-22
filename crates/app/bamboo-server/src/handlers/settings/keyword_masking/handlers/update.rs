@@ -17,7 +17,8 @@ pub async fn update_keyword_masking_config(
     app_state
         .update_config(
             |current| {
-                current.keyword_masking = config.clone();
+                // Legacy clients only edit custom rules.
+                current.keyword_masking.entries.clone_from(&config.entries);
                 Ok(())
             },
             ConfigUpdateEffects {

@@ -1420,7 +1420,7 @@ async fn mock_responses_provider_captures_four_exact_prefix_final_bodies() {
             if let Some(name) = options.and_then(|options| options.required_tool.as_deref()) {
                 body["tool_choice"] = json!({"type": "function", "name": name});
             }
-            bamboo_llm::masking::mask_outbound_body(&mut body, &self.masking);
+            bamboo_llm::masking::mask_outbound_body(&mut body, &self.masking).unwrap();
             self.bodies.lock().expect("bodies lock").push(body);
             Ok(Box::pin(stream::iter(vec![Ok(LLMChunk::Done)])))
         }
@@ -1442,6 +1442,7 @@ async fn mock_responses_provider_captures_four_exact_prefix_final_bodies() {
             rules: Vec::new(),
         },
         masking: KeywordMaskingConfig {
+            presets_v2: None,
             entries: vec![KeywordEntry {
                 pattern: "wire-secret".to_string(),
                 match_type: MatchType::Exact,

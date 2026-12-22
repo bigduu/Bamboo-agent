@@ -311,6 +311,7 @@ pub struct ResponsesRequestOptions {
 /// untrusted: only recognized reason codes are retained, never arbitrary text.
 #[derive(Debug, Clone, Default)]
 pub struct CompletionDiagnostics {
+    pub(crate) masking_conversation: Option<crate::masking::Conversation>,
     state: Arc<Mutex<CompletionDiagnosticState>>,
     agent_round: bool,
     recovery: Option<OutputLimitRecovery>,
@@ -652,6 +653,13 @@ impl CompletionDiagnostics {
             recovery,
             ..Self::default()
         }
+    }
+
+    /// Bind placeholders to the authorized engine session, including its
+    /// creation time so a recreated session cannot recover an earlier scope.
+    pub fn with_masking_conversation(mut self, session: &bamboo_domain::Session) -> Self {
+        self.masking_conversation = Some(crate::masking::Conversation::new(session));
+        self
     }
 
     pub fn with_model_window_limit(mut self, limit: Option<u32>) -> Self {
@@ -1406,6 +1414,12 @@ impl RequestToolSelection {
 /// ```
 #[async_trait]
 pub trait LLMProvider: Send + Sync {
+    /// Check before any image conversion, including dispatch to an auxiliary
+    /// provider. The final request is also checked independently.
+    fn holds_unchecked_media(&self) -> bool {
+        false
+    }
+
     /// Opt-in provider-native history used by the exact dispatch target.
     fn native_transcript_protocol(&self, _model: &str) -> Option<bamboo_domain::ProviderProtocol> {
         None
@@ -1810,6 +1824,10 @@ struct QueuedBudgetProvider {
 
 #[async_trait]
 impl LLMProvider for QueuedBudgetProvider {
+    fn holds_unchecked_media(&self) -> bool {
+        self.inner.holds_unchecked_media()
+    }
+
     fn fixed_gold_policy_delegate(&self) -> Option<Arc<dyn LLMProvider>> {
         Some(self.inner.clone())
     }

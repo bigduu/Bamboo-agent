@@ -138,6 +138,10 @@ impl BoundSdkProvider {
 
 #[async_trait]
 impl LLMProvider for BoundSdkProvider {
+    fn holds_unchecked_media(&self) -> bool {
+        self.delegate.holds_unchecked_media()
+    }
+
     fn default_compression_reasoning_effort(&self, model: &str) -> Option<ReasoningEffort> {
         self.delegate.default_compression_reasoning_effort(model)
     }

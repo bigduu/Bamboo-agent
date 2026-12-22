@@ -39,6 +39,14 @@ pub(super) async fn apply_image_fallback_to_llm_messages(
     #[cfg(not(windows))]
     let _ = attachment_reader;
 
+    if messages.iter().any(has_image_parts)
+        && llm.is_some_and(|provider| provider.holds_unchecked_media())
+    {
+        return Err(AgentError::LLMNonRetryable(
+            bamboo_llm::masking::MEDIA_HOLD.into(),
+        ));
+    }
+
     // Reject missing targets and explicit opt-outs before dispatch or mutation.
     // The enclosing helper bounds provider resolution and the complete stream.
     let budget = if fallback.mode == ImageFallbackMode::Vision
@@ -231,6 +239,9 @@ async fn rewrite_parts_via_vision(
                 };
                 let description = match description {
                     Ok(description) => description,
+                    Err(error) if error == bamboo_llm::masking::VISION_HOLD => {
+                        return Err(AgentError::LLMNonRetryable(error))
+                    }
                     Err(_) if options.failure_policy == VisionFailurePolicy::OmitImage => {
                         // Retain the legacy per-image degradation without
                         // echoing provider errors, partial text or source URLs.
@@ -280,7 +291,11 @@ async fn describe_image_via_llm(
         llm.chat_stream_with_options(messages, &[], max_output_tokens, vision_model, Some(&options)),
     )
         .await
-        .map_err(|_| "Vision model request failed. Check the configured Vision provider; no image or partial description was sent to the main model.".to_string())?;
+        .map_err(|err| if bamboo_llm::masking::is_hold(&err){
+            bamboo_llm::masking::VISION_HOLD.to_owned()
+        }else{
+            "Vision model request failed. Check the configured Vision provider; no image or partial description was sent to the main model.".to_owned()
+        })?;
 
     use bamboo_llm::types::LLMChunk;
 

@@ -4916,13 +4916,14 @@ mod tests {
         let mut body =
             build_responses_body("gpt-5.4", &messages, &[], None, None, None, None, None);
         let config = KeywordMaskingConfig {
+            presets_v2: None,
             entries: vec![KeywordEntry {
                 pattern: "hunter2".to_string(),
                 match_type: MatchType::Exact,
                 enabled: true,
             }],
         };
-        mask_outbound_body(&mut body, &config);
+        mask_outbound_body(&mut body, &config).unwrap();
 
         let input = body["input"].as_array().expect("input array");
         // The user message text is masked.
@@ -5270,6 +5271,7 @@ mod tests {
             rules: Vec::new(),
         };
         let masking = KeywordMaskingConfig {
+            presets_v2: None,
             entries: vec![KeywordEntry {
                 pattern: "wire-secret".to_string(),
                 match_type: MatchType::Exact,
@@ -5332,7 +5334,7 @@ mod tests {
                     Some("gpt-5.6"),
                     &HashMap::new(),
                 );
-                crate::masking::mask_outbound_body(&mut body, &masking);
+                crate::masking::mask_outbound_body(&mut body, &masking).unwrap();
                 body
             })
             .collect::<Vec<_>>();

@@ -4,6 +4,105 @@ use actix_web::{test, web, App};
 use tempfile::tempdir;
 
 #[actix_web::test]
+async fn keyword_masking_presets_use_isolated_drafts_and_hold_without_payloads() {
+    let dir = tempdir().unwrap();
+    let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(configure_routes),
+    )
+    .await;
+    let request = |body: serde_json::Value| {
+        test::TestRequest::post()
+            .uri("/api/v1/bamboo/keyword-masking/preview")
+            .peer_addr("127.0.0.1:1234".parse().unwrap())
+            .insert_header((header::HOST, "localhost:9562"))
+            .set_json(body)
+            .to_request()
+    };
+    state.config.write().await.features.provider_model_ref = true;
+    state.config.write().await.defaults = Some(
+        serde_json::from_value(serde_json::json!({
+            "chat":{"provider":"chat-fixture","model":"text-model"},
+            "vision":{"provider":"vision-fixture","model":"image-model"}
+        }))
+        .unwrap(),
+    );
+    let sample = "/Users/demo_user/code.rs";
+    for (action, media) in [
+        ("mask", false),
+        ("warn", false),
+        ("block", false),
+        ("mask", true),
+    ] {
+        let body = serde_json::json!({"version":2,"text":sample,"entries":[],"has_media":media,
+            "presets_v2":{"actions":{"path":action},"strict":true}});
+        let response = test::call_service(&app, request(body)).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let data: serde_json::Value = test::read_body_json(response).await;
+        assert_eq!(data["version"], 2);
+        assert_eq!(data["source"], "draft");
+        assert_eq!(data["matches_published"], false);
+        assert_eq!(data["categories"]["path"]["count"], 1);
+        assert_eq!(data["categories"]["path"]["action"], action);
+        assert_eq!(data["configured_roles"]["chat"]["model"], "text-model");
+        assert_eq!(
+            data["configured_roles"]["vision"]["provider"],
+            "vision-fixture"
+        );
+        assert_eq!(data["coverage"]["image_pixels"], "not_checked");
+        if action == "block" || media {
+            assert!(data.get("text").is_none());
+            assert_eq!(
+                data["hold"],
+                if media {
+                    "unchecked_media"
+                } else {
+                    "sensitive_value"
+                }
+            );
+        } else if action == "warn" {
+            assert_eq!(data["text"], sample);
+        } else {
+            assert!(data["text"].as_str().unwrap().starts_with("/Users/[PATH_"));
+        }
+        if action != "warn" {
+            assert!(!data.to_string().contains("demo_user"));
+        }
+    }
+    assert_eq!(state.config.read().await.keyword_masking.presets_v2, None);
+    for invalid in [
+        serde_json::json!({"text":sample,"presets_v2":{"actions":{}}}),
+        serde_json::json!({"version":2,"text":sample,"entries":[]}),
+        serde_json::json!({"version":2,"text":sample,"entries":[],"presets_v2":null}),
+        serde_json::json!({"version":2,"text":sample,"entries":[],"presets_v2":{"actions":{"unknown":"mask"}}}),
+        serde_json::json!({"version":2,"text":sample,"entries":[],"presets_v2":{"actions":{"username":"mask"}}}),
+        serde_json::json!({"version":3,"text":sample}),
+    ] {
+        let response = test::call_service(&app, request(invalid)).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert!(!String::from_utf8_lossy(&test::read_body(response).await).contains(sample));
+    }
+    state.config.write().await.defaults.as_mut().unwrap().vision = None;
+    state.config.write().await.keyword_masking.presets_v2 =
+        Some(serde_json::from_value(serde_json::json!({"actions":{"path":"block"}})).unwrap());
+    let legacy = test::call_service(&app, request(serde_json::json!({"text":sample}))).await;
+    assert_eq!(legacy.status(), StatusCode::CONFLICT);
+    let live = test::call_service(
+        &app,
+        request(serde_json::json!({"text":sample,"version":2})),
+    )
+    .await;
+    let data: serde_json::Value = test::read_body_json(live).await;
+    assert_eq!(data["source"], "published");
+    assert_eq!(data["matches_published"], true);
+    assert_eq!(data["hold"], "sensitive_value");
+    assert_eq!(data["configured_roles"]["vision"], serde_json::Value::Null);
+    assert!(data.get("text").is_none());
+}
+
+#[actix_web::test]
 async fn keyword_masking_preview_verifies_device_at_publication() {
     let dir = tempdir().unwrap();
     let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());

@@ -221,6 +221,10 @@ impl ChildGoldPolicyProvider {
 
 #[async_trait::async_trait]
 impl bamboo_llm::LLMProvider for ChildGoldPolicyProvider {
+    fn holds_unchecked_media(&self) -> bool {
+        self.delegate.holds_unchecked_media()
+    }
+
     fn fixed_gold_policy_delegate(&self) -> Option<Arc<dyn bamboo_llm::LLMProvider>> {
         // Every successful dispatch is rechecked to reach this immutable
         // delegate; a changed or opaque route is refused before dispatch.
