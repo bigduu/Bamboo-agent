@@ -178,6 +178,7 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
                 .route("/scope", web::get().to(agent::tickets::scope))
                 .route("/initialize", web::post().to(agent::tickets::initialize))
                 .route("/overview", web::get().to(agent::tickets::overview))
+                .route("/world", web::post().to(agent::tickets::world))
                 .route(
                     "/ingress/{message_id}",
                     web::get().to(agent::tickets::inspect_ingress),

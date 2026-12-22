@@ -33,14 +33,6 @@ pub fn ready_card(snapshot: &Snapshot, project: &ProjectId, ticket: &Ticket) -> 
         && ticket.active_assignment.is_none()
 }
 
-pub(crate) fn dependencies_ready(snapshot: &Snapshot, ticket: &Ticket) -> bool {
-    ticket.depends_on.iter().all(|id| {
-        snapshot.tickets.get(id).is_some_and(|work| {
-            work.state == WorkState::Accepted && work.accepted_submission.is_some()
-        })
-    })
-}
-
 pub(crate) fn prerequisite_blocker(snapshot: &Snapshot, ticket: &Ticket) -> Option<Blocker> {
     if ticket
         .draft_brief
@@ -49,7 +41,7 @@ pub(crate) fn prerequisite_blocker(snapshot: &Snapshot, ticket: &Ticket) -> Opti
     {
         return Some(Blocker::OpenQuestions);
     }
-    if !dependencies_ready(snapshot, ticket) {
+    if !snapshot.dependencies_ready(ticket) {
         return Some(Blocker::Dependencies);
     }
     None

@@ -432,3 +432,77 @@ fn opt_in_control_facts_use_the_requested_snapshot_and_never_grant_worker_access
         .get("controls")
         .is_none());
 }
+
+#[test]
+fn outcome_tracks_exact_attempt_and_only_current_evidence_unlocks_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = TicketService::open(dir.path(), binding()).unwrap();
+    let work = create(&service);
+    let (assignment, receipt, worker) = running(&service, &work, 1);
+    let running = service.published().unwrap().1;
+    let active = running.outcome(&work).unwrap();
+    assert_eq!(active.attempt.unwrap().id, assignment);
+    assert_eq!(active.tasks(), running.assignments[&assignment].plan.steps);
+    assert!(active.evidence.is_none());
+    assert!(!active.accepted);
+
+    let submission = submit(&service, &worker, &assignment, 1);
+    let pending = service.published().unwrap().1;
+    let observed = pending.outcome(&work).unwrap();
+    assert_eq!(observed.evidence.unwrap().id, submission);
+    assert!(!observed.accepted);
+    let mut downstream = pending.tickets[&work].clone();
+    downstream.id = "consumer".to_owned();
+    downstream.depends_on.insert(work.clone());
+    assert!(!pending.dependencies_ready(&downstream));
+    execute(
+        &service,
+        &runtime(),
+        "stop",
+        vec![Operation::RuntimeStopped {
+            assignment_id: assignment.clone(),
+            receipt,
+            completed: true,
+        }],
+    );
+    assert!(!service.published().unwrap().1.objective_complete(&work));
+    execute(
+        &service,
+        &owner(),
+        "accept",
+        vec![accept(&work, &submission)],
+    );
+    let accepted = service.published().unwrap().1;
+    assert!(accepted.objective_complete(&work));
+    assert!(accepted.dependencies_ready(&downstream));
+    assert!(accepted.outcome("absent").is_none());
+
+    for fault in 0..7 {
+        let mut invalid = accepted.clone();
+        let ticket = invalid.tickets.get_mut(&work).unwrap();
+        let attempt = invalid.assignments.get_mut(&assignment).unwrap();
+        match fault {
+            0 => ticket.contract_revision += 1,
+            1 => ticket.generation += 1,
+            2 => invalid.submissions.get_mut(&submission).unwrap().stale = true,
+            3 => attempt.process_stopped = false,
+            4 => attempt.runtime.as_mut().unwrap().run_id.push('x'),
+            5 => {
+                invalid.submissions.remove(&submission);
+            }
+            _ => {
+                ticket.accepted_submission = None;
+            }
+        }
+        assert!(!invalid.dependencies_ready(&downstream), "fault {fault}");
+        assert!(!invalid.objective_complete(&work), "fault {fault}");
+    }
+    let mut incomplete = accepted;
+    incomplete
+        .tickets
+        .get_mut(&work)
+        .unwrap()
+        .depends_on
+        .insert("missing".into());
+    assert!(!incomplete.objective_complete(&work));
+}
