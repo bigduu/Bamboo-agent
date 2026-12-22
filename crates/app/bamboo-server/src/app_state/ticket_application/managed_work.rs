@@ -9,7 +9,7 @@ use bamboo_domain::{
 use bamboo_engine::model_config_helper::{
     get_fast_model_for_provider, get_reasoning_effort_for_provider, resolve_provider_routing_key,
 };
-use bamboo_orchestration::managed_work;
+use bamboo_orchestration::managed_work::{self, routing};
 use bamboo_server_tools::session_control::root_creation::SupervisedRootCreateRequest;
 use bamboo_server_tools::session_control::root_run::SupervisedRootRunPort;
 pub use existing::BindWorkSession;
@@ -64,9 +64,65 @@ impl TicketApplication {
         principal: Principal,
         command: &Command,
         caller: Option<&SessionCallerReference>,
+        preflight: Option<routing::Requirements>,
     ) -> Result<Value> {
-        self.dispatch_managed_start(principal, command, caller, None)
+        let [Operation::Start {
+            work_id, workspace, ..
+        }] = command.operations.as_slice()
+        else {
+            if preflight.is_some() {
+                return Err(Error::InvalidTransition(
+                    "preflight requires exactly one Start".into(),
+                ));
+            }
+            return self
+                .dispatch_managed_start(principal, command, caller, None, None)
+                .await;
+        };
+        let (service, authority) = self.authority(principal.clone()).await?;
+        let (_, board) = service.published()?;
+        let bamboo_orchestration::dispatch::Admission::Prepare(starts) =
+            bamboo_orchestration::dispatch::decide(&board, command)?
+        else {
+            // A preview never admits, resumes or acknowledges an old dispatch.
+            if preflight.is_some() {
+                return Err(Error::IdempotencyConflict);
+            }
+            return self
+                .dispatch_managed_start(principal, command, caller, None, None)
+                .await;
+        };
+        let route = routing::select(
+            &board,
+            work_id,
+            workspace.is_some(),
+            preflight.as_ref(),
+            chrono::Utc::now().timestamp_millis().max(0) as u64,
+        )?;
+        drop(board);
+        if preflight.is_none() || workspace.is_some() {
+            return self
+                .dispatch_managed_start(principal, command, caller, None, preflight.map(|_| route))
+                .await;
+        }
+        self.require_managed_work_enabled().await?;
+        self.preflight_ticket_starts(starts).await?;
+        self.validate_project_operations(&service, command)?;
+        let _permit = self
+            .update_admission
+            .enter()
             .await
+            .map_err(|e| Error::ResourceBlocked(e.to_string()))?;
+        service.preview_start(&authority, command, None)?;
+        let adapter = self.adapter.get().ok_or_else(|| {
+            Error::AuthorityUnavailable("Ticket Child adapter unavailable".into())
+        })?;
+        if adapter.scheduler.acquire().is_none() {
+            return Err(Error::AuthorityUnavailable(
+                "Ticket Child scheduler unavailable".into(),
+            ));
+        }
+        Ok(preview_response(command, route))
     }
 
     pub(super) async fn dispatch_managed_start(
@@ -79,6 +135,7 @@ impl TicketApplication {
             Option<&str>,
             &project_manager::native_run::Initiator<'_>,
         )>,
+        preview: Option<routing::Route>,
     ) -> Result<Value> {
         let starts: Vec<_> = command
             .operations
@@ -90,7 +147,10 @@ impl TicketApplication {
             .collect();
         // The existing workspace-free Work route also handles legacy rework.
         // An explicit worktree selects the independent Session admission below.
-        if placement.is_none() && starts.iter().all(|workspace| workspace.is_none()) {
+        if placement.is_none()
+            && preview.is_none()
+            && starts.iter().all(|workspace| workspace.is_none())
+        {
             return self.dispatch(principal, command).await;
         }
         if command.operations.len() > 64 {
@@ -109,6 +169,9 @@ impl TicketApplication {
         if let bamboo_orchestration::dispatch::Admission::Replay(_) =
             bamboo_orchestration::dispatch::decide(&snapshot, command)?
         {
+            if preview.is_some() {
+                return Err(Error::IdempotencyConflict);
+            }
             self.record_update_dispatch().await?;
             host.creator
                 .check_original_caller(caller)
@@ -216,8 +279,22 @@ impl TicketApplication {
             }
             projects.insert(workspace.worktree.clone(), project.id);
         }
+        if let [Operation::Start {
+            work_id,
+            workspace: Some(workspace),
+            ..
+        }] = command.operations.as_slice()
+        {
+            let work = snapshot
+                .tickets
+                .get(work_id)
+                .ok_or(Error::RevisionConflict)?;
+            project_scan::verify_required_inputs(&service, work, workspace).await?;
+        }
         self.validate_project_operations(&service, command)?;
-        self.record_update_dispatch().await?;
+        if preview.is_none() {
+            self.record_update_dispatch().await?;
+        }
         host.creator
             .check_original_caller(caller)
             .await
@@ -227,36 +304,44 @@ impl TicketApplication {
         }
         self.require_managed_work_enabled().await?;
         self.validate_project_operations(&service, command)?;
-        let receipt = service.dispatch_managed_work(
-            &authority,
-            command,
-            &|spec| {
-                managed_work::validate_start(spec)?;
-                let project_id = spec
-                    .workspace
-                    .as_ref()
-                    .and_then(|workspace| projects.get(&workspace.worktree))
-                    .cloned()
-                    .ok_or_else(|| Error::ScopeDenied("Worktree Project changed".into()))?;
-                Ok(ManagedWorkRoot {
-                    operation_id: uuid::Uuid::new_v4(),
-                    caller: caller.clone(),
-                    scope_revision: scope.legacy_state_revision,
-                    project_id,
-                    model: model.clone(),
-                    thinking_mode,
-                    section_id: placement.and_then(|(_, section, _)| section.map(str::to_owned)),
-                    existing: None,
-                })
-            },
-            &|packet| {
-                managed_work::format_instruction(
-                    packet,
-                    bamboo_engine::session_messaging::MAX_SUPERVISOR_FOLLOWUP_BYTES,
-                )
-                .map(|_| ())
-            },
-        )?;
+        let select_root = |spec: &DispatchSpec| {
+            managed_work::validate_start(spec)?;
+            let project_id = spec
+                .workspace
+                .as_ref()
+                .and_then(|workspace| projects.get(&workspace.worktree))
+                .cloned()
+                .ok_or_else(|| Error::ScopeDenied("Worktree Project changed".into()))?;
+            Ok(ManagedWorkRoot {
+                operation_id: uuid::Uuid::new_v4(),
+                caller: caller.clone(),
+                scope_revision: scope.legacy_state_revision,
+                project_id,
+                model: model.clone(),
+                thinking_mode,
+                section_id: placement.and_then(|(_, section, _)| section.map(str::to_owned)),
+                existing: None,
+            })
+        };
+        let validate_input = |packet: &WorkContextPacket| {
+            managed_work::format_instruction(
+                packet,
+                bamboo_engine::session_messaging::MAX_SUPERVISOR_FOLLOWUP_BYTES,
+            )
+            .map(|_| ())
+        };
+        if let Some(route) = preview {
+            host.runs.get().ok_or_else(host_unavailable)?;
+            let _permit = self
+                .update_admission
+                .enter()
+                .await
+                .map_err(|e| Error::ResourceBlocked(e.to_string()))?;
+            service.preview_start(&authority, command, Some((&select_root, &validate_input)))?;
+            return Ok(preview_response(command, route));
+        }
+        let receipt =
+            service.dispatch_managed_work(&authority, command, &select_root, &validate_input)?;
         self.enqueue_receipt(&service, command, receipt).await
     }
 
@@ -584,4 +669,9 @@ impl ManagedWorkHost {
 
 fn host_unavailable() -> Error {
     Error::AuthorityUnavailable("managed Work Root Host unavailable".into())
+}
+
+fn preview_response(command: &Command, route: routing::Route) -> Value {
+    json!({"status":"preflight_only","route":route,"expected_seq":command.expected_seq,
+        "expected_epoch":command.expected_epoch, "dispatched":false, "reserved":false})
 }

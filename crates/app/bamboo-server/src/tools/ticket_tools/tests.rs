@@ -916,3 +916,60 @@ async fn ticket_tools_hot_after_scope_initialization_preserve_ordinary_root_deni
         stored_before,
     );
 }
+
+#[tokio::test]
+async fn capability_checks_cannot_start_or_escalate_a_ticket() {
+    let f = Fixture::new().await;
+    let create = f.mutation(
+        "create-check",
+        json!([{"op":"create","temp_id":"work","kind":"work","parent":null,"depends_on":[],
+            "contract":{"title":"Check","objective":"One result","constraints":[],
+                "acceptance":["Recorded evidence"],"user_acceptance_required":true,"allowed_tools":["Task"]}
+        }, {"op":"ready","work_id":"work"}]),
+    );
+    let created = f.tool("work_update").call(create, &f.ctx()).await.unwrap();
+    let work = &created["receipt"]["ids"]["work"];
+    let mut start = f.mutation(
+        "check",
+        json!([{"op":"start","work_id":work,"temp_id":"assignment","workspace":null}]),
+    );
+    let service = f.app.service().unwrap();
+    let before = service.published().unwrap().0;
+    let tool = f.tool("work_dispatch");
+    for (execute, verify, expected) in [
+        ("edit_existing", "handoff", "cannot edit"),
+        ("task", "run_tests", "cannot run tests"),
+        ("create_files", "handoff", "owner-declared"),
+        ("task", "read_sources", "requires Read"),
+        ("task", "artifact", "expected digest"),
+        ("task", "handoff", "adapter unavailable"),
+    ] {
+        start["preflight"] = json!({"execute":[execute],"verify":[verify],"minimum_tokens":1});
+        let (ok, result) = invoke(&tool, start.clone(), f.ctx()).await;
+        assert!(
+            !ok && result["error"].as_str().unwrap().contains(expected),
+            "{result}"
+        );
+    }
+    for bad in [
+        Value::Null,
+        json!({}),
+        json!({"execute":["task"],"verify":["handoff"],"minimum_tokens":0}),
+        json!({"execute":["task"],"verify":["handoff"],"minimum_tokens":1,"authorized":true}),
+    ] {
+        start["preflight"] = bad;
+        assert_eq!(
+            invoke(&tool, start.clone(), f.ctx()).await.1["status_code"],
+            422
+        );
+    }
+    start["preflight"] = json!({"execute":["task"],"verify":["handoff"],"minimum_tokens":1});
+    start["expected_seq"] = json!(0);
+    assert_eq!(
+        invoke(&tool, start.clone(), f.ctx()).await.1["status_code"],
+        409
+    );
+    start["operations"] = json!([{"op":"cancel","work_id":work}]);
+    assert_eq!(invoke(&tool, start, f.ctx()).await.1["status_code"], 422);
+    assert_eq!(service.published().unwrap().0, before);
+}

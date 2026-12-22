@@ -460,24 +460,8 @@ impl TicketService {
                 "operation batch must contain 1..=64 operations".into(),
             ));
         }
-        let mut next = snapshot.clone();
-        next.seq += 1;
-        let ids = apply_operations(
-            &mut next,
-            authority,
-            &command.operations,
-            store.root(),
-            managed_start.as_ref().map(|start| start.select_root),
-            self.work_start_check.as_deref(),
-        )?;
-        validate_snapshot(&next)?;
-        validate_new_assignment_contexts(
-            snapshot,
-            &next,
-            &store,
-            managed_start.map(|start| start.validate_input),
-        )?;
-        validate_answer_contexts(snapshot, &next, &store)?;
+        let (mut next, ids) =
+            self.project_operations(&store, snapshot, authority, command, managed_start)?;
         let receipt = OperationReceipt {
             operation_id: command.operation_id.clone(),
             principal: authority.identity(),
@@ -494,6 +478,75 @@ impl TicketService {
         #[cfg(not(feature = "test-utils"))]
         store.publish(next)?;
         Ok(receipt)
+    }
+
+    /// Validate a single new Start using the same projection as publication.
+    /// No ID, claim, authority, receipt or capacity escapes the projection.
+    /// Host selection runs under the Ticket lock and must have no side effects.
+    pub fn preview_start(
+        &self,
+        authority: &Authority,
+        command: &Command,
+        managed: Option<(&ManagedRootSelection<'_>, &ManagedInputValidation<'_>)>,
+    ) -> Result<()> {
+        let [Operation::Start { workspace, .. }] = command.operations.as_slice() else {
+            return Err(invalid("preview requires one Start"));
+        };
+        if workspace.is_some() != managed.is_some() {
+            return Err(invalid("preview needs the matching Supervisor route"));
+        }
+        let store = self.inner.lock().expect("store mutex");
+        let snapshot = &store
+            .published
+            .as_ref()
+            .ok_or_else(|| Error::AuthorityUnavailable("no verified snapshot".into()))?
+            .1;
+        if command_receipt(snapshot, authority, command)?.1.is_some() {
+            return Err(Error::IdempotencyConflict);
+        }
+        if store.health != Health::Writable {
+            return Err(Error::AuthorityUnavailable(format!("{:?}", store.health)));
+        }
+        if command.expected_seq != snapshot.seq
+            || command.expected_epoch != snapshot.authority_epoch
+        {
+            return Err(Error::RevisionConflict);
+        }
+        let managed = managed.map(|(select_root, validate_input)| ManagedStart {
+            select_root,
+            validate_input,
+        });
+        self.project_operations(&store, snapshot, authority, command, managed)?;
+        Ok(())
+    }
+
+    fn project_operations(
+        &self,
+        store: &FileStore,
+        snapshot: &Snapshot,
+        authority: &Authority,
+        command: &Command,
+        managed_start: Option<ManagedStart<'_>>,
+    ) -> Result<(Snapshot, BTreeMap<String, String>)> {
+        let mut next = snapshot.clone();
+        next.seq += 1;
+        let ids = apply_operations(
+            &mut next,
+            authority,
+            &command.operations,
+            store.root(),
+            managed_start.as_ref().map(|start| start.select_root),
+            self.work_start_check.as_deref(),
+        )?;
+        validate_snapshot(&next)?;
+        validate_new_assignment_contexts(
+            snapshot,
+            &next,
+            store,
+            managed_start.map(|start| start.validate_input),
+        )?;
+        validate_answer_contexts(snapshot, &next, store)?;
+        Ok((next, ids))
     }
 
     /// Builds repeatable commands for a trusted host ingress/tool adapter.
