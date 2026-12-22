@@ -2,7 +2,7 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
-use super::receipt_archive::arguments::Arguments;
+use super::receipt_archive::arguments::{ArgumentPreviewBudget, Arguments};
 use super::{bash_runtime::ShellSession, timeout_at, Instant, BACKGROUND_EXEC_STOP_TIMEOUT};
 
 tokio::task_local! {
@@ -206,6 +206,25 @@ impl ExecCommandScope {
         call: &str,
         original: &str,
     ) -> Option<String> {
+        self.argument_preview_with_budget(
+            session,
+            command,
+            output,
+            call,
+            original,
+            &mut ArgumentPreviewBudget::new(true),
+        )
+    }
+
+    pub fn argument_preview_with_budget(
+        &self,
+        session: &str,
+        command: u64,
+        output: &str,
+        call: &str,
+        original: &str,
+        budget: &mut ArgumentPreviewBudget,
+    ) -> Option<String> {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if state.stopped || state.headless_root.as_deref() != Some(session) {
             return None;
@@ -213,7 +232,7 @@ impl ExecCommandScope {
         state
             .arguments
             .as_mut()?
-            .preview(command, output, call, original)
+            .preview(command, output, call, original, budget)
     }
 
     pub fn record_argument_preview(&self, session: &str, call: &str, text: &str) {
