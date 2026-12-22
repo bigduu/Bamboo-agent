@@ -10,11 +10,11 @@ use tokio::sync::Semaphore;
 
 use super::validation::validate_entry_limits;
 use crate::app_state::AppState;
-use crate::handlers::agent::actor_snapshot::host_owner_authorized;
+use crate::handlers::agent::actor_snapshot::{host_owner_authorized, host_owner_for_config};
 
 // Compile untrusted draft regexes away from the request worker. Limit active
 // jobs across workers and keep the permit until the blocking task itself exits.
-static PREVIEWS: Semaphore = Semaphore::const_new(2);
+static PREVIEWS: Semaphore = Semaphore::const_new(3);
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -83,9 +83,6 @@ async fn preview(
     let Ok(Preview { text, entries }) = serde_json::from_slice(&body) else {
         return failure(StatusCode::BAD_REQUEST, "invalid_preview");
     };
-    let Ok(permit) = PREVIEWS.try_acquire() else {
-        return failure(StatusCode::TOO_MANY_REQUESTS, "preview_busy");
-    };
     let source = if entries.is_some() {
         "draft"
     } else {
@@ -96,6 +93,10 @@ async fn preview(
         // Release the publication lock before compiling any pattern.
         let _io = state.config_io_lock.lock().await;
         let live = state.config.read().await;
+        // A device may have been revoked while waiting for the publication lock.
+        if !host_owner_for_config(&live, &request) {
+            return failure(StatusCode::UNAUTHORIZED, "host_authentication_required");
+        }
         let runtime = state
             .config_application
             .read()
@@ -112,6 +113,9 @@ async fn preview(
         return failure(StatusCode::BAD_REQUEST, "preview_rule_limit");
     }
     let enabled = policy.entries.iter().filter(|rule| rule.enabled).count();
+    let Ok(permit) = PREVIEWS.try_acquire() else {
+        return failure(StatusCode::TOO_MANY_REQUESTS, "preview_busy");
+    };
     let result = web::block(move || {
         let _permit = permit;
         policy.preview_masking(&text)

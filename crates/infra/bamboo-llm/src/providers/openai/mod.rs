@@ -3265,7 +3265,9 @@ mod tests {
         };
         let sample = "hello 青熊示例";
         let preview = masking.preview_masking(sample).unwrap();
-        let provider = responses_provider(&server).with_masking(masking);
+        let provider = responses_provider(&server)
+            .with_client(crate::http_client::build_direct_gateway_client(false).unwrap())
+            .with_masking(masking);
         let mut options = options_with_previous_response_id(Some("resp_stale"));
         options.session_id = Some("resumed-session".to_string());
         options.request_purpose = Some("agent_loop".to_string());

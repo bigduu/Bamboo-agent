@@ -9,6 +9,9 @@ use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 async fn manual_preview_matches_final_provider_text_without_touching_identifiers() {
     let sample = "demo 青熊示例!";
     let mut config = Config::default();
+    // Avoid system proxy discovery. The provider builder always excludes
+    // loopback from explicit proxies.
+    config.http_proxy = "http://127.0.0.1:9".into();
     config.keyword_masking = KeywordMaskingConfig {
         entries: vec![
             KeywordEntry::regex(r"\p{Han}+"),

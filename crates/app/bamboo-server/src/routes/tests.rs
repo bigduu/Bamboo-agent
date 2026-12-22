@@ -4,6 +4,54 @@ use actix_web::{test, web, App};
 use tempfile::tempdir;
 
 #[actix_web::test]
+async fn keyword_masking_preview_verifies_device_at_publication() {
+    let dir = tempdir().unwrap();
+    let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
+    let (device, token) = crate::handlers::settings::issue_device_token("preview fixture");
+    let id = device.device_id.clone();
+    let mut access = password_access_control();
+    access.devices.push(device);
+    state.config.write().await.access_control = Some(access);
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(configure_routes),
+    )
+    .await;
+    let request = || {
+        test::TestRequest::post()
+            .uri("/api/v1/bamboo/keyword-masking/preview")
+            .peer_addr("198.51.100.7:3000".parse().unwrap())
+            .insert_header((header::HOST, "bamboo.example.com"))
+            .insert_header((header::AUTHORIZATION, format!("Bearer {token}")))
+            .insert_header(("x-device-id", id.clone()))
+            .set_json(serde_json::json!({"text": "sample"}))
+            .to_request()
+    };
+    // Ensure the grant works before a concurrent publication revokes it.
+    assert_eq!(
+        test::call_service(&app, request()).await.status(),
+        StatusCode::OK
+    );
+    let publication = state.config_io_lock.lock().await;
+    let mut pending = Box::pin(test::call_service(&app, request()));
+    assert!(futures::poll!(&mut pending).is_pending());
+    {
+        let mut config = state.config.write().await;
+        config.access_control.as_mut().unwrap().devices[0].revoked = true;
+        config
+            .keyword_masking
+            .add_entry(bamboo_config::KeywordEntry::exact("sample"));
+    }
+    drop(publication);
+    let response = pending.await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body: serde_json::Value = test::read_body_json(response).await;
+    assert!(body.get("text").is_none());
+    assert!(body.get("provider_runtime").is_none());
+}
+
+#[actix_web::test]
 async fn keyword_masking_preview_rejects_nonowners_and_never_echoes_errors() {
     let dir = tempdir().unwrap();
     let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
