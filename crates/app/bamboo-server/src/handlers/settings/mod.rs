@@ -52,6 +52,7 @@ pub use cluster_fabric::{
 };
 pub use config_share::config_share_routes;
 pub use env_vars::{delete_env_var, list_env_vars, replace_env_vars, upsert_env_var};
+pub(crate) use keyword_masking::masking_preview_route;
 pub use keyword_masking::{
     get_keyword_masking_config, update_keyword_masking_config, validate_keyword_entries,
 };
