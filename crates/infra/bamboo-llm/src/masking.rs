@@ -71,6 +71,10 @@ enum Context {
     SignedThinking,
     ToolUse,
     ResultBlock,
+    SearchBlock,
+    SearchResult,
+    ToolReference,
+    ReplayTools,
     ResponseCall,
     ResponseOutput,
     ToolResult,
@@ -115,7 +119,10 @@ impl Context {
             }
             (ContentBlock, Some("tool_use" | "server_tool_use")) => ToolUse,
             (ContentBlock, Some("tool_result")) => ResultBlock,
-            (ResponseItem, Some("function_call")) => ResponseCall,
+            (ContentBlock, Some("tool_search_tool_result")) => SearchBlock,
+            (ToolResult, Some("tool_reference")) => ToolReference,
+            (ResponseItem, Some("tool_search_output" | "additional_tools")) => ReplayTools,
+            (ResponseItem, Some("function_call" | "tool_search_call")) => ResponseCall,
             (ResponseItem, Some("function_call_output")) => ResponseOutput,
             _ => self,
         }
@@ -136,6 +143,9 @@ impl Context {
             (SignedThinking, "thinking") => Opaque,
             (ToolUse, "input") => Document,
             (ResultBlock, "content") => ToolResult,
+            (SearchBlock, "content") => SearchResult,
+            (SearchResult, "tool_references") => ToolResult,
+            (ToolReference, "tool_name") if value.is_string() => Opaque,
             (ToolResult, "text") => ToolResult,
             (Root, "input") => ResponseItem,
             (ResponseItem, "content") => ResponsePart,
@@ -145,16 +155,23 @@ impl Context {
                 Opaque
             }
             (ResponseCall, "arguments") => Encoded,
+            (ReplayTools, "tools") => Tool,
+            (ResponseCall | ReplayTools | Tool, "execution") if value.is_string() => Opaque,
             (ResponseOutput, "output") => ToolResult,
-            (Root, "toolConfig") | (GeminiControl, "functionCallingConfig") => GeminiControl,
-            (GeminiControl, "mode" | "allowedFunctionNames") => Opaque,
+            (Root, "toolConfig" | "tool_config")
+            | (GeminiControl, "functionCallingConfig" | "function_calling_config") => GeminiControl,
+            (GeminiControl, "mode" | "allowedFunctionNames" | "allowed_function_names") => Opaque,
             (Root, "contents") => GeminiContent,
             (GeminiContent, "parts") => GeminiPart,
             (GeminiPart, "functionCall" | "functionResponse") => GeminiFunction,
             (GeminiPart, "thoughtSignature") => Opaque,
             (GeminiFunction, "args" | "response") => Document,
-            (Root, "tools" | "functions") | (Tool, "function" | "functionDeclarations") => Tool,
-            (Tool, "parameters" | "parametersJsonSchema" | "input_schema") => Schema,
+            (Root, "tools" | "functions")
+            | (Tool, "function" | "functionDeclarations" | "function_declarations") => Tool,
+            (
+                Tool,
+                "parameters" | "parametersJsonSchema" | "parameters_json_schema" | "input_schema",
+            ) => Schema,
             (Root, "response_format" | "text" | "generationConfig" | "output_config")
             | (Format, "json_schema" | "format") => Format,
             (Format, "schema" | "responseSchema" | "responseJsonSchema") => Schema,
@@ -483,6 +500,64 @@ mod tests {
         assert_eq!(block["name"], "secret");
         assert_eq!(parts[0]["functionCall"]["name"], "secret");
         assert_eq!(parts[0]["thoughtSignature"], "secret");
+    }
+
+    #[test]
+    fn search_execution_is_a_wire_token_and_arguments_are_data() {
+        let mut body = json!({
+            "tools":[{"type":"tool_search","execution":"client"}],
+            "input":[
+                {"type":"tool_search_call","execution":"client","arguments":{"name":"client"}},
+                {"type":"tool_search_output","execution":"client","tools":[]}
+            ]
+        });
+        mask_outbound_body(&mut body, &config("client"));
+        assert_eq!(body["tools"][0]["execution"], "client");
+        assert_eq!(body["input"][0]["execution"], "client");
+        assert_eq!(body["input"][1]["execution"], "client");
+        assert_eq!(body["input"][0]["arguments"]["name"], "[MASKED]");
+    }
+
+    #[test]
+    fn replayed_declarations_keep_the_same_constraints_as_root_tools() {
+        let tool = json!({"type":"function","name":"fixture","parameters":{
+            "type":"object","properties":{"fixture":{"type":"string","description":"fixture"}},"required":["fixture"]
+        }});
+        let mut body = json!({"tools":[tool],"input":[
+            {"type":"tool_search_output","execution":"client","tools":[tool]},
+            {"type":"additional_tools","role":"developer","tools":[tool]}
+        ]});
+        mask_outbound_body(&mut body, &config("fixture"));
+        for item in body["input"].as_array().unwrap() {
+            assert_eq!(item["tools"], body["tools"]);
+        }
+        let params = &body["tools"][0]["parameters"];
+        assert_eq!(params["required"][0], "fixture");
+        assert_eq!(params["properties"]["fixture"]["description"], "[MASKED]");
+    }
+
+    #[test]
+    fn preserves_native_tool_references_only_in_protocol_positions() {
+        let reference = json!({"type":"tool_reference","tool_name":"get_weather"});
+        let mut body = json!({"messages":[{"content":[
+            {"type":"tool_result","content":[reference,{"type":"text","text":"weather"}]},
+            {"type":"tool_search_tool_result","content":{"type":"tool_search_tool_search_result","tool_references":[reference]}},
+            {"type":"tool_use","input":reference}
+        ]}]});
+        mask_outbound_body(&mut body, &config("weather"));
+        let blocks = &body["messages"][0]["content"];
+        assert_eq!(blocks[0]["content"][0], reference);
+        assert_eq!(blocks[0]["content"][1]["text"], "[MASKED]");
+        assert_eq!(blocks[1]["content"]["tool_references"][0], reference);
+        assert_eq!(blocks[2]["input"]["tool_name"], "get_[MASKED]");
+    }
+
+    #[test]
+    fn preserves_gemini_tool_selection_aliases() {
+        let mut body = json!({"tool_config":{"function_calling_config":{"mode":"ANY","allowed_function_names":["fixture"]}}});
+        let original = body.clone();
+        mask_outbound_body(&mut body, &config("fixture"));
+        assert_eq!(body, original);
     }
 
     #[test]
