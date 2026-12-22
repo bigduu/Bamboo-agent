@@ -1323,3 +1323,86 @@ fn concurrent_scoped_attempts_publish_once_and_reconcile_the_original_after_rest
     );
     assert!(dispatch::published(&recovered, &winner.operation_id, "foreign").is_err());
 }
+
+#[test]
+fn objective_controller_reconciles_exact_receipts_before_idle_and_after_restart() {
+    use bamboo_domain::{
+        AgentRuntimeState, HumanInputMark, Session, SessionAuthorityIdentity,
+        DEFAULT_SUPERVISOR_SESSION_ID,
+    };
+    use bamboo_orchestration::autonomy::{enroll, reconcile, tracking, Decision};
+    let root = TestRoot::new();
+    let mut caller = Session::new(DEFAULT_SUPERVISOR_SESSION_ID, "model");
+    caller.authority_identity = SessionAuthorityIdentity::Supervisor {
+        incarnation_id: "ca18a5a5-6400-48d1-bf43-d8de5ad96c36".parse().unwrap(),
+    };
+    let mut runtime = AgentRuntimeState::new("test");
+    runtime.set_last_human_input(HumanInputMark::user(chrono::Utc::now()));
+    caller.agent_runtime_state = Some(runtime);
+    let binding = ScopeBinding {
+        supervisor_session_id: caller.id.clone(),
+        scope_id: format!("supervisor/{}", caller.supervisor_incarnation_id().unwrap()),
+        binding_revision: 1,
+    };
+    let service = TicketService::open(&root.0, binding.clone()).unwrap();
+    let who = Authority::from_verified_host(
+        binding,
+        Principal::Supervisor {
+            session_id: caller.id.clone(),
+        },
+    );
+    let mut ops = Vec::new();
+    for id in ["a", "b"] {
+        ops.push(Operation::Create {
+            temp_id: id.into(),
+            kind: TicketKind::Work,
+            parent: None,
+            contract: contract(id),
+            depends_on: Default::default(),
+        });
+        ops.push(Operation::Ready { work_id: id.into() });
+    }
+    let command = service.prepare_command(&who, "initial", ops).unwrap();
+    let receipt = service.execute(&who, &command).unwrap();
+    let reply = serde_json::json!({"status":"committed","receipt":receipt}).to_string();
+    enroll(&mut caller, &reply);
+    assert!(tracking(&caller));
+    let mut board = service.published().unwrap().1;
+    let a = &receipt.ids["a"];
+    let b = &receipt.ids["b"];
+    board.tickets.get_mut(a).unwrap().state = WorkState::Blocked;
+    assert!(
+        matches!(reconcile(&mut caller,&board,1),Decision::Reconsider(reason) if reason.contains(b) && !reason.contains(a))
+    );
+    let mut restored: Session =
+        serde_json::from_value(serde_json::to_value(&caller).unwrap()).unwrap();
+    enroll(&mut restored, &reply);
+    assert!(matches!(
+        reconcile(&mut restored, &board, 1),
+        Decision::Stop
+    ));
+    board.tickets.get_mut(b).unwrap().state = WorkState::Active;
+    let Decision::Await(wait) = reconcile(&mut restored, &board, 1) else {
+        panic!("missing wake condition")
+    };
+    assert!(bamboo_orchestration::conditions::validate(&wait).is_ok());
+    assert_eq!(wait.conditions.len(), 1);
+    assert!(matches!(
+        reconcile(&mut restored, &board, 1),
+        Decision::Stop
+    ));
+    board.authority_epoch += 1;
+    board.tickets.get_mut(a).unwrap().state = WorkState::Ready;
+    assert!(matches!(
+        reconcile(&mut restored, &board, 1),
+        Decision::Stop
+    ));
+    restored
+        .agent_runtime_state
+        .as_mut()
+        .unwrap()
+        .set_last_human_input(HumanInputMark::user(
+            chrono::Utc::now() + chrono::Duration::seconds(1),
+        ));
+    assert!(!tracking(&restored));
+}
