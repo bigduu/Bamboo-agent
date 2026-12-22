@@ -118,39 +118,36 @@ struct ModelUsageWriter<'a> {
 }
 
 impl ModelUsageGuard<'_> {
+    fn provider_call(
+        &self,
+        status: &bamboo_domain::ModelCallStatus,
+        usage: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
+        completion: &CompletionDiagnostics,
+    ) -> Option<(&dyn RuntimeSessionPersistence, ProviderModelCallUsage)> {
+        let writer = self.receipt.as_ref()?;
+        Some((
+            writer.persistence,
+            ProviderModelCallUsage {
+                call_id: self.call_id,
+                provider_id: writer.provider_id.and_then(usage_identifier),
+                model_id: usage_identifier(writer.model_id),
+                status: status.clone(),
+                usage: provider_usage_evidence(completion.observed_provider_usage().or(usage)),
+            },
+        ))
+    }
+
     async fn finish(
         &mut self,
         status: bamboo_domain::ModelCallStatus,
         usage: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
         completion: &CompletionDiagnostics,
-        observation_usage: bool,
     ) -> Result<Option<bamboo_domain::ModelCallUsage>, AgentError> {
-        if let Some(writer) = &self.receipt {
-            let receipt_usage = completion.observed_provider_usage().or(usage);
-            let call = ProviderModelCallUsage {
-                call_id: self.call_id,
-                provider_id: writer.provider_id.and_then(usage_identifier),
-                model_id: usage_identifier(writer.model_id),
-                status: status.clone(),
-                usage: provider_usage_evidence(receipt_usage),
-            };
-            let result = if observation_usage {
-                writer
-                    .persistence
-                    .publish_observation_usage(self.metrics_session_id, self.session_birth, call)
-                    .await
-            } else {
-                writer
-                    .persistence
-                    .commit_model_call_usage(self.metrics_session_id, self.session_birth, call)
-                    .await
-            };
-            result.map_err(|error| {
-                AgentError::LLMNonRetryable(format!(
-                    "could not commit provider usage for model call {}: {error}",
-                    self.call_id
-                ))
-            })?;
+        if let Some((persistence, call)) = self.provider_call(&status, usage, completion) {
+            persistence
+                .commit_model_call_usage(self.metrics_session_id, self.session_birth, call)
+                .await
+                .map_err(|error| usage_error(self.call_id, error))?;
         }
         Ok(self.publish(status, usage))
     }
@@ -203,6 +200,31 @@ impl Drop for ModelUsageGuard<'_> {
             let _ = self.publish(
                 bamboo_infrastructure::telemetry::dropped_model_call_status(),
                 None,
+            );
+        }
+    }
+}
+
+fn usage_error(id: uuid::Uuid, error: std::io::Error) -> AgentError {
+    AgentError::LLMNonRetryable(format!(
+        "could not commit provider usage for model call {id}: {error}"
+    ))
+}
+
+async fn append_usage_log(
+    persistence: &dyn RuntimeSessionPersistence,
+    session_id: &str,
+    line: Option<String>,
+) {
+    if let Some(line) = line {
+        if let Err(error) = persistence
+            .append_token_usage_record(session_id, &line)
+            .await
+        {
+            tracing::warn!(
+                "[{}] Failed to append token-usage record: {}",
+                session_id,
+                error
             );
         }
     }
@@ -3440,8 +3462,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .output_limit_recovery
         .and_then(|p| p.observation_tools)
         .filter(|_| visible && !resuming && tool_schemas.iter().any(|s| s.function.name == "Read"))
-        .and_then(|(tools, guard)| {
-            super::super::streamed_reads::StreamReads::new(config, session, tools, guard)
+        .and_then(|plan| {
+            super::super::streamed_reads::StreamReads::new(config, session, plan.tools, plan.policy)
         });
     let mut reads = read_plan.map(Box::new);
     let consume = observation.scope(
@@ -3492,7 +3514,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     _ => None,
                 });
             let _ = usage_guard
-                .finish(usage_status(&failure.error), usage, &completion, false)
+                .finish(usage_status(&failure.error), usage, &completion)
                 .await?;
             if let Some(reported) = reported_token_usage(usage) {
                 observation.model_usage(&reported);
@@ -3649,22 +3671,34 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     .hook_runner
                     .has_hooks_for(bamboo_domain::AgentHookPoint::AfterModelCallUsage)
         })
-        .is_some_and(|(tools, _)| {
-            super::super::observation::Observation::eligible(config, tools, session, &stream_output)
-        });
+        .filter(|plan| {
+            super::super::observation::Observation::eligible(
+                config,
+                plan.tools,
+                session,
+                &stream_output,
+            )
+        })
+        .map(|plan| plan.receipt);
     if !response_rejected && matches!(status, bamboo_domain::ModelCallStatus::Success) {
         if let Some(reads) = reads {
             tool_dispatch.reads = reads.completed;
         }
     }
-    let model_call = usage_guard
-        .finish(
-            status,
-            stream_output.provider_usage,
-            &completion,
-            read_usage,
-        )
-        .await?;
+    // Only hook-free native observations can publish in-memory counters
+    // independently of the receipt. Keep the exact provider evidence.
+    let pending = read_usage.and_then(|receipt| {
+        usage_guard
+            .provider_call(&status, stream_output.provider_usage, &completion)
+            .map(|(_, call)| (receipt, call))
+    });
+    let model_call = if pending.is_some() {
+        usage_guard.publish(status, stream_output.provider_usage)
+    } else {
+        usage_guard
+            .finish(status, stream_output.provider_usage, &completion)
+            .await?
+    };
     if let Some(usage) = reported_token_usage(stream_output.provider_usage) {
         observation.model_usage(&usage);
     }
@@ -3753,19 +3787,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         );
     }
 
-    // Append a per-call record to the session's dedicated, append-only
-    // `token-usage.jsonl` (next to session.json) for offline cache/cost
-    // analysis. `session.token_usage` only keeps the latest overwritten
-    // snapshot; this log keeps the full per-round history. `cache_creation`
-    // lives only on the stream output (not on the budget snapshot), so it is
-    // read from there.
-    //
-    // Gated to dev: active in any debug build, and in release only when the
-    // `token-usage-log` feature is enabled. `cfg!(...)` keeps the code compiled
-    // either way (no unused-binding churn); the compiler eliminates the block in
-    // a release build with the feature off, so nothing is written.
-    if crate::token_usage_log::COLLECTION_ENABLED {
-        if let Some(persistence) = config.persistence.as_ref() {
+    // The optional analytics log shares the same turn-owned writer.
+    if let Some(persistence) = config.persistence.as_ref() {
+        let line = if crate::token_usage_log::COLLECTION_ENABLED {
             let record = crate::token_usage_log::TokenUsageRecord::new(
                 chrono::Utc::now().to_rfc3339(),
                 session_id,
@@ -3781,29 +3805,34 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 stream_output.thinking_tokens,
                 context_management_telemetry(session, config),
             );
-            match record
+            record
                 .to_json_line_with_model_call(model_call.as_ref(), frame_snapshot.as_deref())
-            {
-                Ok(line) => {
-                    if let Err(error) = persistence
-                        .append_token_usage_record(session_id, &line)
-                        .await
-                    {
-                        tracing::warn!(
-                            "[{}] Failed to append token-usage record: {}",
-                            session_id,
-                            error
-                        );
-                    }
-                }
-                Err(error) => {
+                .map_err(|error| {
                     tracing::warn!(
                         "[{}] Failed to serialize token-usage record: {}",
                         session_id,
                         error
-                    );
-                }
-            }
+                    )
+                })
+                .ok()
+        } else {
+            None
+        };
+        if let Some((receipt, call)) = pending {
+            let persistence = Arc::clone(persistence);
+            let session_id = session_id.to_owned();
+            let birth = usage_guard.session_birth;
+            receipt.start(async move {
+                let id = call.call_id;
+                persistence
+                    .publish_observation_usage(&session_id, birth, call)
+                    .await
+                    .map_err(|error| usage_error(id, error))?;
+                append_usage_log(persistence.as_ref(), &session_id, line).await;
+                Ok(())
+            })?;
+        } else {
+            append_usage_log(persistence.as_ref(), session_id, line).await;
         }
     }
 

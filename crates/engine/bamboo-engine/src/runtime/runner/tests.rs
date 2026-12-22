@@ -4000,3 +4000,100 @@ async fn synthetic_anthropic_and_gemini_streams_reach_usage_hook_and_local_span(
         assert!(observed_rx.try_recv().is_err(), "one event per model call");
     }
 }
+/// The writer cannot complete until the native tool has returned. A synchronous
+/// receipt deadlocks this test. A detached receipt lets the second call escape.
+#[tokio::test]
+async fn observation_receipt_can_overlap_read_but_failure_blocks_the_next_request() {
+    use bamboo_domain::{ProviderModelCallUsage, RootActorRuntimeWrite, RuntimeSessionPersistence};
+    struct HeldReceipt {
+        inner: Arc<dyn RuntimeSessionPersistence>,
+        release: tokio::sync::Notify,
+    }
+    #[async_trait]
+    impl RuntimeSessionPersistence for HeldReceipt {
+        fn root_actor_writer(&self) -> Option<RootActorRuntimeWrite> {
+            self.inner.root_actor_writer()
+        }
+        fn records_model_call_usage(&self) -> bool {
+            true
+        }
+        async fn save_runtime_session(&self, session: &mut Session) -> std::io::Result<()> {
+            self.inner.save_runtime_session(session).await
+        }
+        async fn checkpoint_runtime_session(&self, session: &mut Session) -> std::io::Result<()> {
+            self.inner.checkpoint_runtime_session(session).await
+        }
+        async fn publish_observation_usage(
+            &self,
+            _: &str,
+            _: chrono::DateTime<Utc>,
+            _: ProviderModelCallUsage,
+        ) -> std::io::Result<()> {
+            self.release.notified().await;
+            Err(std::io::Error::other("held receipt failed"))
+        }
+    }
+    let mut session = Session::new("usage-held", "test-model");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    session.set_workspace_path_meta(path.to_string_lossy().into_owned());
+    let input = path.join("file");
+    std::fs::write(&input, "test content").unwrap();
+    let root = PersistedUsageRoot::new(&session).await;
+    let persistence = Arc::new(HeldReceipt {
+        inner: root.binding.persistence.clone(),
+        release: Default::default(),
+    });
+    let call = bamboo_agent_core::tools::ToolCall {
+        id: "held-read".into(),
+        tool_type: "function".into(),
+        function: FunctionCall {
+            name: "Read".into(),
+            arguments: serde_json::json!({"file_path":input}).to_string(),
+        },
+    };
+    let provider = Arc::new(MetricsQueueProvider {
+        queue: Mutex::new(vec![vec![
+            Ok(LLMChunk::ToolCalls(vec![call])),
+            Ok(provider_usage(10, 2)),
+            Ok(LLMChunk::Done),
+        ]]),
+        requested_messages: Mutex::new(Vec::new()),
+    });
+    let config = AgentLoopConfig {
+        permission_mode: Some(bamboo_domain::PermissionMode::BypassPermissions),
+        persistence: Some(persistence.clone()),
+        storage: Some(root.store.clone()),
+        guidance_active_run_id: Some(root.binding.owner.fence.run_id.clone()),
+        model_name: Some("test-model".into()),
+        ..Default::default()
+    };
+    let (events, mut rx) = mpsc::channel(128);
+    let run = super::run_agent_loop_with_config(
+        &mut session,
+        "read".into(),
+        events,
+        provider.clone(),
+        Arc::new(bamboo_tools::BuiltinToolExecutor::new()),
+        CancellationToken::new(),
+        config,
+    );
+    tokio::pin!(run);
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            tokio::select! {
+                result = &mut run => panic!("runner ended before Read: {result:?}"),
+                Some(event) = rx.recv() => if let bamboo_agent_core::AgentEvent::ToolComplete {tool_call_id, result} = event {
+                    assert_eq!(tool_call_id, "held-read");
+                    assert!(result.success, "{result:?}");
+                    break;
+                }
+            }
+        }
+        assert!(futures::poll!(&mut run).is_pending());
+        persistence.release.notify_one();
+        let error = run.await.unwrap_err();
+        assert!(error.to_string().contains("held receipt failed"), "{error}");
+        assert_eq!(provider.requested_messages.lock().await.len(), 1);
+    }).await.expect("Read blocked on observation usage");
+}

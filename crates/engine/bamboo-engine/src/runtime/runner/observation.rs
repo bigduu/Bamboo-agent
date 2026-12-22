@@ -8,6 +8,46 @@ use bamboo_llm::LLMStream;
 use futures::StreamExt;
 use std::sync::Arc;
 
+/// One writer per ordinary turn. Only the first attempt can start it.
+/// Normal exits join it, including validation failure and cancellation.
+/// Dropping the entire runner aborts the task instead of detaching it.
+#[derive(Default)]
+pub(crate) struct ObservationReceipt(
+    std::sync::OnceLock<tokio_util::task::AbortOnDropHandle<Result<(), AgentError>>>,
+);
+
+impl ObservationReceipt {
+    pub(super) fn start(
+        &self,
+        write: impl std::future::Future<Output = Result<(), AgentError>> + Send + 'static,
+    ) -> Result<(), AgentError> {
+        if self.0.get().is_some() {
+            return Err(AgentError::LLMNonRetryable(
+                "duplicate observation receipt".into(),
+            ));
+        }
+        self.0
+            .set(tokio_util::task::AbortOnDropHandle::new(tokio::spawn(
+                write,
+            )))
+            .map_err(|_| AgentError::LLMNonRetryable("duplicate observation receipt".into()))
+    }
+
+    pub(super) async fn settle(&mut self) -> Result<(), AgentError> {
+        let Some(task) = self.0.take() else {
+            return Ok(());
+        };
+        let started = std::time::Instant::now();
+        let result = task.await.map_err(|error| {
+            AgentError::LLMNonRetryable(format!("observation usage writer failed: {error}"))
+        })?;
+        tracing::debug!(target:"bamboo.session_persistence", phase="observation_usage_join",
+            wait_us=started.elapsed().as_micros() as u64, success=result.is_ok(),
+            "Settled read-only model usage");
+        result
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Observation {
     start: usize,

@@ -23,7 +23,7 @@ use crate::runtime::guardian_state::{
 use crate::runtime::runner::loop_execution::startup::{
     resolve_auxiliary_models, InFlightTaskEvaluation, LoopRunState, QueuedEvaluation,
 };
-use crate::runtime::runner::observation::Observation;
+use crate::runtime::runner::observation::{Observation, ObservationReceipt};
 use crate::runtime::runner::round_lifecycle::{
     fallback_tool_is_resident, uses_sticky_fallback, AcceptanceStage, RoundRecoveryPolicy,
     RoundToolDispatch, TaskSplitPrompt, LLM_RETRY_BASE_DELAY_MS,
@@ -3455,13 +3455,13 @@ async fn handle_tool_calls_path(
     cancel_token: &CancellationToken,
     output_limit_recovery: bool,
     tool_dispatch: &RoundToolDispatch,
-    allow_observation: bool,
+    mut observation: Option<&mut ObservationReceipt>,
 ) -> Result<(TurnOutcome, Option<Observation>), AgentError> {
     use crate::runtime::runner::tool_execution::ToolBoundary;
     // The receipt policy is only about statistics. Decide transcript durability
     // here, against the actual response and the current permission posture.
     let admission =
-        if allow_observation && Observation::candidate(frame.config, session, &stream_output) {
+        if observation.is_some() && Observation::candidate(frame.config, session, &stream_output) {
             let boundary =
                 ToolBoundary::before_dispatch(frame, session, runtime_state, cancel_token).await?;
             Observation::admit(frame.config, frame.tools, session, &stream_output)
@@ -3469,6 +3469,13 @@ async fn handle_tool_calls_path(
         } else {
             None
         };
+    // A live permission change or transformed response can invalidate the
+    // preliminary classification. Rejoin before appending a durable intent.
+    if admission.is_none() {
+        if let Some(receipt) = observation.as_deref_mut() {
+            receipt.settle().await?;
+        }
+    }
     let reasoning = (!stream_output.reasoning_content.trim().is_empty())
         .then_some(stream_output.reasoning_content);
     // The signature only ever covers the reasoning text, so it rides along only
@@ -3614,6 +3621,12 @@ async fn handle_tool_calls_path(
         }
         Ok(result) => result,
     };
+
+    // Tool results may overlap statistics, but the round cannot report
+    // success or hand off to the next model call until the writer succeeds.
+    if let Some(receipt) = observation {
+        receipt.settle().await?;
+    }
 
     // Track round state for metrics
     let mut awaiting_clarification = false;
@@ -4532,6 +4545,7 @@ async fn run_pipeline_inner(
             )?;
         }
         let current_inputs = state.current_inputs.take();
+        let mut receipt = ObservationReceipt::default();
         let (round_result, current_inputs) =
             crate::runtime::managers::lifecycle::scope_input_request_data(current_inputs, boxed_for_debug(|| async {
         if let Some(host) = config.sdk_skill_execution_host.as_ref() {
@@ -4576,6 +4590,12 @@ async fn run_pipeline_inner(
             && bamboo_tools::tools::exec_command::ExecCommandScope::current()
                 .is_none_or(|scope| scope.owns_live_root(&session.id));
         for attempt in 1..=attempt_limit {
+            if attempt > 1 {
+                if let Err(error) = receipt.settle().await {
+                    terminal_error = Some(error);
+                    break;
+                }
+            }
             if config.goal_loop_active() && extra_attempts > 0 {
                 if let Some(delay_ms) = crate::runtime::goal_recovery::pending_delay(
                     session,
@@ -4605,7 +4625,9 @@ async fn run_pipeline_inner(
                 observation_tools: (attempt == 1 && split_request.is_none()
                     && output_limit_recovery.is_none() && !standalone_discovery
                     && !max_rounds_summary_used && !delivery.private_reply && !reporting_only)
-                    .then_some((&tools, &tool_policy_guard)),
+                    .then_some(super::super::round_lifecycle::ObservationPlan {
+                        tools: &tools, policy: &tool_policy_guard, receipt: &receipt,
+                    }),
                 pending_observation,
                 acceptance: acceptance_stage,
                 disconnect: (may_resume && output_limit_recovery.is_none()
@@ -5559,7 +5581,7 @@ async fn run_pipeline_inner(
                         cancel_token,
                         output_limit_recovery.is_some(),
                         &llm_output.tool_dispatch,
-                        output_limit_recovery.is_none() && split_request.is_none(),
+                        (output_limit_recovery.is_none() && split_request.is_none()).then_some(&mut receipt),
                     ))
                     .await
                 }
@@ -5644,6 +5666,10 @@ async fn run_pipeline_inner(
         Ok::<(), AgentError>(())
         })).await;
         state.current_inputs = current_inputs;
+        // No receipt can escape into the next round or race a terminal save.
+        if let Err(error) = receipt.settle().await {
+            terminal_error = Some(error);
+        }
         round_result?;
 
         // Commit once for every exit from the attempt loop. In particular, a
@@ -16442,7 +16468,7 @@ mod tests {
                 fallback_discovery: false,
                 selection: Default::default(),
             },
-            true,
+            Some(&mut super::ObservationReceipt::default()),
         )
         .await;
         assert!(
@@ -16520,7 +16546,7 @@ mod tests {
                 &cancel,
                 false,
                 &dispatch,
-                false,
+                None,
             );
             tokio::pin!(pending);
             assert!(futures::poll!(&mut pending).is_pending());
@@ -16614,7 +16640,7 @@ mod tests {
                     fallback_discovery: false,
                     selection: Default::default(),
                 },
-                false,
+                None,
             ),
         )
         .await;
@@ -16932,7 +16958,7 @@ mod tests {
                     fallback_discovery: false,
                     selection: Default::default(),
                 },
-                false,
+                None,
             ),
         )
         .await

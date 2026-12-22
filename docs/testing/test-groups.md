@@ -487,12 +487,21 @@ Every dispatch window refreshes the current permission and tool proofs.
 Look for `tool_authority_refreshed` before `observation_intent_deferred`.
 When Runtime links to Main, `tool_control_generation_reused` records a
 bounded match. An independent Runtime write supersedes that link. Test
-both a tightened permission after a receipt and an invalid replacement.
-The writer releases its lock before tool admission. A mixed or effectful
-round still requires its own durable intent before execution.
+both a tightened permission during publication and an invalid replacement.
+Only successful, hook-free native Root observations on the first attempt
+can overlap admission and execution with publication. Their analytics
+log shares the turn's writer. Compare the timestamps of
+`model_usage_receipt` and the first tool start in the same provider call.
+Either can arrive first. Require one successful `observation_usage_join`
+before reporting success or sending another request. Its `wait_us`
+includes any remaining analytics append. A failed receipt stops the run.
+When live policy invalidates admission, join before recording the intent.
+Mixed or effectful calls, terminal answers and usage hooks continue to
+require synchronous receipts. A mixed or effectful round still requires
+its own durable intent before execution.
 
 Run `cargo test --locked -p bamboo-storage --lib -- registered_root_shares framed_proof_rechecks observation_usage`
-and `cargo test --locked -p bamboo-engine --lib -- observation_admission observation_handoff usage_observer`.
+and `cargo test --locked -p bamboo-engine --lib -- observation_receipt_can_overlap observation_admission observation_handoff usage_observer`.
 
 ### Active Root checkpoint timings
 

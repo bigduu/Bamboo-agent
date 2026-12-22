@@ -491,13 +491,17 @@ pub(crate) struct DisconnectRetry {
     pub permit: Arc<bamboo_llm::retry::StreamRetryPermit>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ObservationPlan<'a> {
+    pub tools: &'a Arc<dyn bamboo_agent_core::tools::ToolExecutor>,
+    pub policy: &'a super::tool_execution::ToolPolicyGuard,
+    pub receipt: &'a super::observation::ObservationReceipt,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RoundRecoveryPolicy<'a> {
     /// Only normal requests can prepare private reads or relax usage accounting.
-    pub observation_tools: Option<(
-        &'a Arc<dyn bamboo_agent_core::tools::ToolExecutor>,
-        &'a super::tool_execution::ToolPolicyGuard,
-    )>,
+    pub observation_tools: Option<ObservationPlan<'a>>,
     /// In-memory start of the previous native observation, never reconstructed
     /// from history. The next request must settle it before consuming a reply.
     pub pending_observation: Option<super::observation::Observation>,
