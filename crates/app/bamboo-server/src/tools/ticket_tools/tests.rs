@@ -936,6 +936,10 @@ async fn capability_checks_cannot_start_or_escalate_a_ticket() {
     let service = f.app.service().unwrap();
     let before = service.published().unwrap().0;
     let tool = f.tool("work_dispatch");
+    let mut current = f.ctx();
+    current.executing_caller = Some(Arc::new(bamboo_domain::SessionCallerReference::from(
+        &f.session,
+    )));
     for (execute, verify, expected) in [
         ("edit_existing", "handoff", "cannot edit"),
         ("task", "run_tests", "cannot run tests"),
@@ -945,7 +949,7 @@ async fn capability_checks_cannot_start_or_escalate_a_ticket() {
         ("task", "handoff", "adapter unavailable"),
     ] {
         start["preflight"] = json!({"execute":[execute],"verify":[verify],"minimum_tokens":1});
-        let (ok, result) = invoke(&tool, start.clone(), f.ctx()).await;
+        let (ok, result) = invoke(&tool, start.clone(), current.clone()).await;
         assert!(
             !ok && result["error"].as_str().unwrap().contains(expected),
             "{result}"
@@ -964,6 +968,17 @@ async fn capability_checks_cannot_start_or_escalate_a_ticket() {
         );
     }
     start["preflight"] = json!({"execute":["task"],"verify":["handoff"],"minimum_tokens":1});
+    let mut old = f.session.clone();
+    old.created_at -= chrono::Duration::seconds(1);
+    let mut stale = f.ctx();
+    stale.executing_caller = Some(Arc::new(bamboo_domain::SessionCallerReference::from(&old)));
+    let denied = invoke(&tool, start.clone(), stale).await.1;
+    assert_eq!(denied["status_code"], 403);
+    assert!(denied["error"].as_str().unwrap().contains("caller changed"));
+    assert_eq!(
+        invoke(&tool, start.clone(), f.ctx()).await.1["status_code"],
+        403
+    );
     start["expected_seq"] = json!(0);
     assert_eq!(
         invoke(&tool, start.clone(), f.ctx()).await.1["status_code"],

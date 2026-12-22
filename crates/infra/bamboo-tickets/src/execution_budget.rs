@@ -720,11 +720,6 @@ impl TicketService {
         if let Some(block) = budget.check_capacity(&request.work_id, tokens, now_ms)? {
             return Ok(WorkTokenSubmission::Blocked(block));
         }
-        let used = budget
-            .work_charged
-            .get(&request.work_id)
-            .copied()
-            .unwrap_or(0);
         let day = now_ms / DAY_MS;
         let daily = budget.daily_usage(day);
         let record = WorkTokenReservation {

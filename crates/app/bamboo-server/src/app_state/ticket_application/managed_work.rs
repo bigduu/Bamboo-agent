@@ -9,6 +9,7 @@ use bamboo_domain::{
 use bamboo_engine::model_config_helper::{
     get_fast_model_for_provider, get_reasoning_effort_for_provider, resolve_provider_routing_key,
 };
+use bamboo_engine::session_app::child_session::ChildSessionPort;
 use bamboo_orchestration::managed_work::{self, routing};
 use bamboo_server_tools::session_control::root_creation::SupervisedRootCreateRequest;
 use bamboo_server_tools::session_control::root_run::SupervisedRootRunPort;
@@ -105,15 +106,12 @@ impl TicketApplication {
                 .dispatch_managed_start(principal, command, caller, None, preflight.map(|_| route))
                 .await;
         }
+        let caller = caller
+            .ok_or_else(|| Error::ScopeDenied("original Work dispatch caller missing".into()))?;
+        let supervisor = self.preview_caller(caller).await?;
         self.require_managed_work_enabled().await?;
         self.preflight_ticket_starts(starts).await?;
         self.validate_project_operations(&service, command)?;
-        let _permit = self
-            .update_admission
-            .enter()
-            .await
-            .map_err(|e| Error::ResourceBlocked(e.to_string()))?;
-        service.preview_start(&authority, command, None)?;
         let adapter = self.adapter.get().ok_or_else(|| {
             Error::AuthorityUnavailable("Ticket Child adapter unavailable".into())
         })?;
@@ -122,7 +120,38 @@ impl TicketApplication {
                 "Ticket Child scheduler unavailable".into(),
             ));
         }
+        // Resolve the same role as create_ticket_child_action. The eventual
+        // queue owner checks the frozen profile and current launch again.
+        if let Some(profile) = adapter
+            .resolve_named_profile(&supervisor, "worker")
+            .await
+            .map_err(|e| Error::ScopeDenied(e.to_string()))?
+        {
+            if !profile.supports_tool("Task") {
+                return Err(Error::ScopeDenied(
+                    "Native Work requires Task in the selected worker profile".into(),
+                ));
+            }
+        }
+        let _permit = self
+            .update_admission
+            .enter()
+            .await
+            .map_err(|e| Error::ResourceBlocked(e.to_string()))?;
+        self.require_managed_work_enabled().await?;
+        self.preview_caller(caller).await?;
+        service.preview_start(&authority, command, None)?;
         Ok(preview_response(command, route))
+    }
+
+    async fn preview_caller(&self, caller: &SessionCallerReference) -> Result<Session> {
+        self.storage
+            .load_root_authority(&caller.session_id)
+            .await?
+            .filter(|root| {
+                root.supervisor_incarnation_id().is_some() && caller.matches_session(root)
+            })
+            .ok_or_else(|| Error::ScopeDenied("Work preview caller changed".into()))
     }
 
     pub(super) async fn dispatch_managed_start(
@@ -337,6 +366,7 @@ impl TicketApplication {
                 .enter()
                 .await
                 .map_err(|e| Error::ResourceBlocked(e.to_string()))?;
+            self.preview_caller(caller).await?;
             service.preview_start(&authority, command, Some((&select_root, &validate_input)))?;
             return Ok(preview_response(command, route));
         }
