@@ -11,20 +11,30 @@ use tokio::sync::oneshot;
 use crate::app_state::planned_update::{HostUpdatePreparation, HostUpdateReadiness};
 use crate::schedule_app::{ScheduleEntry, ScheduleTasksTool};
 
-struct HeldProvider(mpsc::UnboundedSender<oneshot::Sender<()>>);
+struct HeldCall {
+    release: oneshot::Sender<()>,
+    saw_prior_answer: bool,
+}
+
+struct HeldProvider(mpsc::UnboundedSender<HeldCall>);
 
 #[async_trait::async_trait]
 impl LLMProvider for HeldProvider {
     async fn chat_stream(
         &self,
-        _messages: &[Message],
+        messages: &[Message],
         _tools: &[ToolSchema],
         _max_output_tokens: Option<u32>,
         _model: &str,
     ) -> Result<LLMStream, LLMError> {
         let (release, wait) = oneshot::channel();
         self.0
-            .send(release)
+            .send(HeldCall {
+                release,
+                saw_prior_answer: messages
+                    .iter()
+                    .any(|m| m.role == Role::Assistant && m.content.contains("Scheduled response")),
+            })
             .map_err(|_| LLMError::Api("fixture stopped listening for provider calls".into()))?;
         let first = futures::stream::once(async {
             wait.await
@@ -449,10 +459,15 @@ async fn closed_worker_queue_discards_only_the_unsubmitted_manual_occurrence() {
     assert_eq!(current.state, schedule.state);
 }
 
-#[tokio::test]
-async fn cancelling_a_live_occurrence_preserves_other_runs_and_the_schedule() {
-    let directory = tempfile::tempdir().unwrap();
-    let (provider_calls, mut provider_entered) = mpsc::unbounded_channel();
+async fn held_schedule(
+    directory: &tempfile::TempDir,
+    isolated_context: bool,
+) -> (
+    web::Data<crate::AppState>,
+    ScheduleEntry,
+    mpsc::UnboundedReceiver<HeldCall>,
+) {
+    let (provider_calls, provider_entered) = mpsc::unbounded_channel();
     let mut config = bamboo_llm::Config::default();
     config.features.provider_model_ref = false;
     config
@@ -476,6 +491,7 @@ async fn cancelling_a_live_occurrence_preserves_other_runs_and_the_schedule() {
             ScheduleRunConfig {
                 task_message: Some("Give a short confirmation".into()),
                 model: Some("held-schedule-model".into()),
+                isolated_context,
                 auto_execute: true,
                 ..Default::default()
             },
@@ -487,6 +503,232 @@ async fn cancelling_a_live_occurrence_preserves_other_runs_and_the_schedule() {
         )
         .await
         .unwrap();
+    (state, schedule, provider_entered)
+}
+
+async fn submit(state: &crate::AppState, schedule: &ScheduleEntry) -> String {
+    state
+        .schedule_manager
+        .submit_run_now(schedule.id.clone(), schedule.run_config.clone())
+        .await
+        .unwrap()
+        .unwrap()
+        .run_id
+}
+
+async fn settled(state: &crate::AppState, run_id: &str) -> bamboo_domain::ScheduleRunRecord {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let record = state.schedule_store.get_run_record(run_id).await.unwrap();
+            if record.status.is_terminal() {
+                return record;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("schedule occurrence must settle")
+}
+
+#[tokio::test]
+async fn restart_releases_an_interrupted_shared_turn_but_preserves_native_waits() {
+    use super::super::store::ChatTarget;
+    let home = tempfile::tempdir().unwrap();
+    let (state, _) = managed_schedule(&home).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ScheduleStore::new(dir.path().to_path_buf()).await.unwrap();
+    let config = ScheduleRunConfig {
+        task_message: Some("check".into()),
+        auto_execute: true,
+        ..Default::default()
+    };
+    let mut jobs = Vec::new();
+    for suspended in [false, true] {
+        let entry = store
+            .create_schedule(
+                "same title".into(),
+                ScheduleTrigger::legacy_interval(3600, None),
+                true,
+                config.clone(),
+            )
+            .await
+            .unwrap();
+        let job: ScheduleRunJob = store
+            .create_run_now_if_config(&entry.id, &config)
+            .await
+            .unwrap()
+            .unwrap()
+            .into();
+        store
+            .mark_run_started(&entry.id, &job.run_id)
+            .await
+            .unwrap();
+        let mut session = super::super::session_factory::create_schedule_session(
+            &job,
+            "model",
+            "system",
+            "base",
+            None,
+            None,
+            &state.workspace_resolver,
+        );
+        if suspended {
+            session
+                .metadata
+                .insert("runtime.suspend_reason".into(), "background".into());
+        }
+        state.storage.save_session(&session).await.unwrap();
+        store
+            .bind_chat_run_session(&job, &session, true, true, None)
+            .await
+            .unwrap();
+        jobs.push(job);
+    }
+    let reopened = ScheduleStore::new(dir.path().to_path_buf()).await.unwrap();
+    recover_shared_chats(&reopened, &state.persistence).await;
+    let interrupted = reopened.get_run_record(&jobs[0].run_id).await.unwrap();
+    assert_eq!(interrupted.status, ScheduleRunStatus::Failed);
+    assert!(matches!(
+        reopened.chat_target(&jobs[0].schedule_id, &config).await,
+        ChatTarget::Shared(None)
+    ));
+    assert!(matches!(
+        reopened.chat_target(&jobs[1].schedule_id, &config).await,
+        ChatTarget::Busy
+    ));
+    let isolated = ScheduleRunConfig {
+        isolated_context: true,
+        ..config
+    };
+    reopened
+        .patch_schedule(
+            &jobs[1].schedule_id,
+            None,
+            None,
+            None,
+            Some(isolated.clone()),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        reopened.chat_target(&jobs[1].schedule_id, &isolated).await,
+        ChatTarget::Fresh
+    ));
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn recurring_chat_preserves_turns_and_skips_overlap_even_with_allow() {
+    let directory = tempfile::tempdir().unwrap();
+    let (state, schedule, mut calls) = held_schedule(&directory, false).await;
+    let mut records = Vec::new();
+    for round in 0..2 {
+        let run = submit(&state, &schedule).await;
+        let HeldCall {
+            release,
+            saw_prior_answer,
+        } = tokio::select! {
+            call = calls.recv() => call.expect("scheduled provider must remain available"),
+            record = settled(&state, &run) => {
+                panic!("round {round} ended before provider call: {record:?}")
+            }
+            _ = tokio::time::sleep(Duration::from_secs(25)) => {
+                let record = state.schedule_store.get_run_record(&run).await;
+                panic!("round {round} did not reach provider: {record:?}")
+            }
+        };
+        assert_eq!(
+            saw_prior_answer,
+            round == 1,
+            "only the second request includes the first response"
+        );
+        let live = state.schedule_store.get_run_record(&run).await.unwrap();
+        let id = live.session_id.as_ref().unwrap();
+        let finalized = state.agent_runners.read().await[id].wait_for_exact_finalization();
+        if round == 0 {
+            let overlap = submit(&state, &schedule).await;
+            let skipped = settled(&state, &overlap).await;
+            assert_eq!(skipped.status, ScheduleRunStatus::Skipped);
+            assert!(skipped.session_id.is_none() && skipped.task_message_id.is_none());
+            assert!(calls.try_recv().is_err());
+        }
+        release.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(30), finalized)
+            .await
+            .unwrap();
+        let record = settled(&state, &run).await;
+        assert_eq!(record.status, ScheduleRunStatus::Success, "{record:?}");
+        // The execution finalizer and schedule completion are visible before
+        // the router releases the prior registration. Wait for both.
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while state
+                .session_activation_router
+                .has_activation_owner_or_reservation(id)
+                .await
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("completed schedule must retire its activation");
+        let reopened = ScheduleStore::new(directory.path().to_path_buf())
+            .await
+            .unwrap();
+        let super::super::store::ChatTarget::Shared(Some(binding)) = reopened
+            .chat_target(&schedule.id, &schedule.run_config)
+            .await
+        else {
+            panic!("shared chat must survive reopening the schedule index")
+        };
+        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        let fallback = state
+            .workspace_resolver
+            .preview_session_fallback(id)
+            .unwrap();
+        let saved_path = std::path::PathBuf::from(saved.workspace_path_meta().unwrap());
+        assert_eq!(
+            bamboo_config::paths::path_to_display_string(&saved_path.canonicalize().unwrap()),
+            bamboo_config::paths::path_to_display_string(&fallback.canonicalize().unwrap())
+        );
+        assert_eq!(&binding.session_id, id);
+        assert_eq!(binding.run_id, run);
+        records.push(record);
+    }
+    assert_eq!(records[0].session_id, records[1].session_id);
+    assert_ne!(records[0].run_id, records[1].run_id);
+    let id = records[0].session_id.as_ref().unwrap();
+    let durable = state.storage.load_session(id).await.unwrap().unwrap();
+    assert_eq!(durable.metadata["schedule_run_id"], records[1].run_id);
+    assert_eq!(durable.last_run_status().as_deref(), Some("completed"));
+    let task_ids: Vec<_> = durable
+        .messages
+        .iter()
+        .filter(|m| m.role == Role::User && m.content.contains("Give a short confirmation"))
+        .map(|m| m.id.as_str())
+        .collect();
+    assert_eq!(
+        task_ids,
+        records
+            .iter()
+            .map(|r| r.task_message_id.as_deref().unwrap())
+            .collect::<Vec<_>>()
+    );
+    assert_ne!(task_ids[0], task_ids[1]);
+    assert_eq!(
+        durable
+            .messages
+            .iter()
+            .filter(|m| m.content == "Scheduled response")
+            .count(),
+        2
+    );
+    state.shutdown().await;
+}
+
+#[tokio::test]
+async fn cancelling_a_live_occurrence_preserves_other_runs_and_the_schedule() {
+    let directory = tempfile::tempdir().unwrap();
+    let (state, schedule, mut provider_entered) = held_schedule(&directory, true).await;
     let app = test::init_service(
         App::new()
             .app_data(state.clone())
@@ -503,10 +745,14 @@ async fn cancelling_a_live_occurrence_preserves_other_runs_and_the_schedule() {
         assert_eq!(response.status(), StatusCode::OK);
         let body: Value = test::read_body_json(response).await;
         let run_id = body["run_id"].as_str().unwrap().to_owned();
-        let release = tokio::time::timeout(Duration::from_secs(30), provider_entered.recv())
+        let HeldCall {
+            release,
+            saw_prior_answer,
+        } = tokio::time::timeout(Duration::from_secs(30), provider_entered.recv())
             .await
             .expect("scheduled execution must reach its synthetic provider")
             .unwrap();
+        assert!(!saw_prior_answer);
         let record = state.schedule_store.get_run_record(&run_id).await.unwrap();
         assert_eq!(record.status, ScheduleRunStatus::Running);
         let session_id = record.session_id.unwrap();

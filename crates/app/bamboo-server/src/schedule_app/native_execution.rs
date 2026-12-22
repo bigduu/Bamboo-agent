@@ -83,6 +83,10 @@ impl ScheduleCheckpoint {
     }
 }
 
+pub(super) fn has_checkpoint(session: &Session, run_id: &str) -> io::Result<bool> {
+    Ok(ScheduleCheckpoint::for_occurrence(session, run_id)?.is_some())
+}
+
 fn background_wait_handle(session: &Session) -> Option<&str> {
     session
         .metadata

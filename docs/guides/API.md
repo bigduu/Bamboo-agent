@@ -1077,6 +1077,20 @@ Execute a built-in tool without running the full agent loop.
 
 ---
 
+### Recurring chat conversations
+
+Recurring schedules with a task message continue one conversation by default.
+The first shared run starts a new conversation and leaves older sessions intact.
+Set `run_config.isolated_context` to `true` to start fresh on every trigger.
+Use this option with `overlap_policy` set to `allow` for parallel execution.
+A trigger that finds the shared conversation busy records a skipped occurrence.
+One-time tasks, Workflows and log monitors retain their own execution behavior.
+
+`GET /api/v1/schedules/{schedule_id}/runs` returns one record per occurrence.
+Several records can share a `session_id`. Use the optional `task_message_id`
+to navigate to the task that started that turn. Older records and occurrences
+without a saved task message omit the field.
+
 ### Edit a Saved Interval Period
 
 ```http
