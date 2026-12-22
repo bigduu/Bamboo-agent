@@ -1321,6 +1321,7 @@ fn build_request_envelope_with_context_hashes<'a>(
         wire_tool_schemas,
         native_protocol,
         standalone_discovery,
+        config.context_management.strategy,
     );
     if let Some(hashes) = context_hashes.as_deref_mut() {
         for (call, preview) in &history.arguments {

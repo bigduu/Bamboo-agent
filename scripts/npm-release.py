@@ -21,7 +21,6 @@ TARGETS = json.loads((ROOT / 'npm/targets.json').read_bytes())
 HOST_FILES = ('browser-runtime/host.cjs', 'browser-runtime/package.json', 'browser-runtime/package-lock.json')
 MANIFEST = 'bamboo-sidecars-v3.json'
 NPM_MANIFEST = 'bamboo-npm-assets-v1.json'
-LAUNCHER_FILES = {'LICENSE', 'README.md', MANIFEST, NPM_MANIFEST, 'bin/bamboo.cjs', 'targets.json', 'package.json', *HOST_FILES}
 proof_spec = importlib.util.spec_from_file_location('bamboo_release_proof', ROOT / 'scripts/docker-release.py')
 release_proof = importlib.util.module_from_spec(proof_spec)
 proof_spec.loader.exec_module(release_proof)
@@ -29,6 +28,7 @@ download_release_asset = release_proof.download_release_asset
 browser_spec = importlib.util.spec_from_file_location('bamboo_browser_release', ROOT / 'scripts/desktop-runtime-release.py')
 browser_release = importlib.util.module_from_spec(browser_spec)
 browser_spec.loader.exec_module(browser_release)
+LAUNCHER_FILES = {'LICENSE', 'README.md', MANIFEST, NPM_MANIFEST, browser_release.MANIFEST, 'bin/bamboo.cjs', 'targets.json', 'package.json', *HOST_FILES}
 
 
 def sha256(data):
@@ -120,7 +120,7 @@ def published_browser(manifest_bytes):
     assert len(raw) == asset['size'] and asset['digest'] == 'sha256:' + sha256(raw)
     manifest = json.loads(raw)
     browser_release.verify_published_manifest(manifest, selection, release)
-    return {entry['target']: (entry, release_proof.asset(release['assets'], entry['assetName'])['id'])
+    return raw, {entry['target']: (entry, release_proof.asset(release['assets'], entry['assetName'])['id'])
             for entry in manifest['artifacts']}
 
 
@@ -135,7 +135,8 @@ def package_browser(directory, platform, launcher, record, selection, download):
     write_metadata(directory, platform_metadata(platform, launcher, BROWSER_PACKAGE, [name, 'receipt.json']))
 
 
-def assemble(output, manifest_bytes, raw_host, executables, browsers, download=download_release_asset):
+def assemble(output, manifest_bytes, raw_host, executables, published_runtimes, download=download_release_asset):
+    runtime_bytes, browsers = published_runtimes
     manifest = json.loads(manifest_bytes)
     assert manifest['schemaVersion'] == 3 and re.fullmatch(release_proof.VERSION, manifest['version'])
     assert re.fullmatch(release_proof.SHA, manifest['sourceRevision'])
@@ -159,6 +160,7 @@ def assemble(output, manifest_bytes, raw_host, executables, browsers, download=d
     shutil.copyfile(ROOT / 'npm/targets.json', launcher / 'targets.json')
     write_metadata(launcher, metadata)
     (launcher / MANIFEST).write_bytes(manifest_bytes)
+    (launcher / browser_release.MANIFEST).write_bytes(runtime_bytes)
     for path, data in files.items():
         (launcher / path).write_bytes(data)
 
