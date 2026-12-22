@@ -919,7 +919,7 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
         call: bamboo_domain::ProviderModelCallUsage,
     ) -> std::io::Result<()> {
         let owner = self.usage_owner(session_id, session_birth)?;
-        self.storage.commit_root_model_call_usage(owner, call).await
+        self.persistence.write_root_usage(owner, call, false).await
     }
 
     async fn publish_observation_usage(
@@ -929,9 +929,7 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
         call: bamboo_domain::ProviderModelCallUsage,
     ) -> std::io::Result<()> {
         let owner = self.usage_owner(session_id, session_birth)?;
-        self.storage
-            .publish_root_observation_usage(owner, call)
-            .await
+        self.persistence.write_root_usage(owner, call, true).await
     }
 
     fn bind_root_inbox_receipt(

@@ -1945,16 +1945,12 @@ async fn running_checkpoint_rechecks_owner_proof_and_revocation_before_publicati
             }
         };
         let mut candidate = live.clone();
-        assert!(
-            bamboo_domain::RootCheckpointWriter::checkpoint_running_root(
-                f.a.as_ref(),
-                owner,
-                &mut candidate,
-                f.publisher()
-            )
+        let bound = crate::session_merge::LockedSessionStore::new(f.a.clone())
+            .bind_root_actor_writer(owner.clone(), f.publisher())?;
+        assert!(bound
+            .checkpoint_runtime_session(&mut candidate)
             .await
-            .is_err()
-        );
+            .is_err());
         assert_eq!(
             serde_json::to_value(&candidate)?,
             serde_json::to_value(&live)?
@@ -1987,7 +1983,7 @@ async fn registered_root_shares_only_validated_main_during_one_activation() -> i
     bamboo_domain::RootCheckpointWriter::checkpoint_running_root(
         f.a.as_ref(),
         &f.owner,
-        &mut live,
+        Box::new(live),
         f.publisher(),
     )
     .await?;
@@ -2017,7 +2013,7 @@ async fn registered_root_shares_only_validated_main_during_one_activation() -> i
             .unwrap();
     let plain = f.b.load_runtime_control_plane(ROOT).await?.unwrap();
     assert_eq!(
-        serde_json::to_value(&control)?,
+        serde_json::to_value(control.as_ref())?,
         serde_json::to_value(&plain)?
     );
 
@@ -2045,10 +2041,32 @@ async fn registered_root_shares_only_validated_main_during_one_activation() -> i
     assert_eq!(
         current
             .agent_runtime_state
+            .as_ref()
             .unwrap()
             .effective_permission_mode(),
         bamboo_domain::SessionPermissionMode::Default
     );
+    // The old immutable view is still available but has no authority
+    // over the next observation, even with the same activation and Main.
+    assert_eq!(
+        control
+            .agent_runtime_state
+            .as_ref()
+            .unwrap()
+            .effective_permission_mode(),
+        bamboo_domain::SessionPermissionMode::Auto
+    );
+    let proof_path = f
+        .directory()
+        .join(root_context::ROOT_TOOL_AUTHORITY_PROOF_FILE);
+    let bytes = std::fs::read(&proof_path)?;
+    std::fs::write(&proof_path, b"{}")?;
+    assert!(f
+        .a
+        .load_tool_control_plane(ROOT, Some(&f.owner))
+        .await
+        .is_err());
+    std::fs::write(&proof_path, bytes)?;
     std::fs::write(&runtime, b"\0invalid")?;
     assert!(f
         .a

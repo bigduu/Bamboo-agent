@@ -74,7 +74,10 @@ fn control(bytes: &[u8]) -> io::Result<Session> {
     Ok(serde_json::from_slice::<SessionControlPlane>(bytes)?.session)
 }
 
-fn read_main(side: &Path, proof: Option<&super::control_main::ProofCache>) -> io::Result<Session> {
+pub(super) fn read_main(
+    side: &Path,
+    proof: Option<&super::control_main::ProofCache>,
+) -> io::Result<Session> {
     let path = side.with_file_name("session.json");
     let mut bytes = Vec::new();
     history_log::open(&path, false)?
@@ -114,16 +117,10 @@ pub(super) fn resolve(path: &Path, bytes: Vec<u8>) -> io::Result<Vec<u8>> {
 
 /// The linked representation already decoded a typed Main. Keep failures
 /// resolving the reference distinct from recoverable legacy JSON errors.
-pub(super) async fn projected(
-    path: &Path,
-    marker: Vec<u8>,
-    proof: Option<super::control_main::ProofCache>,
-) -> io::Result<Box<Session>> {
+pub(super) async fn projected(path: &Path, marker: Vec<u8>) -> io::Result<Box<Session>> {
     let path = path.to_owned();
-    tokio::task::spawn_blocking(move || {
-        project(&read_main(&path, proof.as_ref())?, &marker).map(Box::new)
-    })
-    .await?
+    tokio::task::spawn_blocking(move || project(&read_main(&path, None)?, &marker).map(Box::new))
+        .await?
 }
 
 pub(super) async fn read(path: impl AsRef<Path>) -> io::Result<Vec<u8>> {

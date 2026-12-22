@@ -67,9 +67,10 @@ impl RootCheckpointWriter for SessionStoreV2 {
     async fn checkpoint_running_root(
         &self,
         owner: &RootActorRuntimeWrite,
-        session: &mut Session,
+        mut candidate: Box<Session>,
         publish: RootActorRuntimePublisher,
-    ) -> io::Result<()> {
+    ) -> io::Result<Box<Session>> {
+        let session = candidate.as_ref();
         if session.id != owner.fence.actor_id
             || session.kind != SessionKind::Root
             || !session.authority_identity.is_ordinary()
@@ -108,9 +109,6 @@ impl RootCheckpointWriter for SessionStoreV2 {
             queue_us, work_us, lifetime_us=lifetime.elapsed().as_micros() as u64,
             "Root writer base verified");
         let merging = Instant::now();
-        // The caller can retain the runner after cancellation or an error.
-        // Own the candidate until publication returns a confirmed snapshot.
-        let mut candidate = Box::new(session.clone());
         base.merge(&mut candidate)?;
         tracing::debug!(target: "bamboo.session_persistence", phase="root_checkpoint_base",
             read_us = merging.duration_since(reading).as_micros() as u64,
@@ -124,8 +122,9 @@ impl RootCheckpointWriter for SessionStoreV2 {
         tracing::debug!(target: "bamboo.session_persistence", phase="root_checkpoint_candidate",
             check_us=checking.elapsed().as_micros() as u64, "Root candidate checked");
         boxed_for_debug(|| self.commit_full_save(save, started, &guards, None)).await?;
-        let committed = Self::publish_confirmed_root(&guards, publish).await?;
-        crate::session_merge::adopt_confirmed_root(session, committed)
+        Self::publish_confirmed_root(&guards, publish)
+            .await
+            .map(Box::new)
     }
 }
 

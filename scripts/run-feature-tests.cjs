@@ -613,7 +613,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // and Host tests run in default actor_dispatch. Additive cases are unchanged.
 // #4632 changes the default strategy in Config and its existing coverage.
 // Feature gates and additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "2f48bf185d7bab46fba99af7be8c64983039cc045478c31a6189ff4f37de7d4b";
+const FEATURE_SOURCE_SHA256 = "b281f9fd1b148ffc0caef83c6b5eedfe01ad97c819a99d24dc7fd7625b29a709";
 // Storage startup now separates recovery and index loading. The test-utils
 // attributes and their test ownership in v2.rs are unchanged.
 // Child Host admission and startup failure tests retain the existing default

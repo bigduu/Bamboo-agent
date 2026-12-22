@@ -763,6 +763,63 @@ impl SessionStoreV2 {
         .await
     }
 
+    /// Pin an immutable control view at one admission boundary. No writer
+    /// queue, Host cache or historical permission decision is consulted.
+    /// The linked Main is read within its original bounded byte contract.
+    pub(super) fn running_tool_snapshot(
+        owner: &RootActorRuntimeWrite,
+        directory: &Path,
+        revocation: &Path,
+        proof: &control_main::ProofCache,
+    ) -> io::Result<Option<Arc<Session>>> {
+        let id = &owner.fence.actor_id;
+        let runtime = directory.join(RUNTIME_SIDECAR_FILE);
+        if !std::fs::symlink_metadata(directory)?.is_dir()
+            || !std::fs::symlink_metadata(&runtime)?.is_file()
+            || !std::fs::symlink_metadata(directory.join("session.json"))?.is_file()
+        {
+            return Err(conflict("expected regular Root authority files"));
+        }
+        let bytes = std::fs::read(&runtime)?;
+        let mut side: Box<Session> = if joint_runtime::linked(&bytes) {
+            let main = joint_runtime::read_main(&runtime, Some(proof))?;
+            Box::new(joint_runtime::project(&main, &bytes)?)
+        } else {
+            serde_json::from_slice(&bytes)?
+        };
+        if side.id != *id
+            || side.kind != SessionKind::Root
+            || !side.authority_identity.is_ordinary()
+            || side.created_at != owner.created_at
+        {
+            return Err(conflict(
+                "tool snapshot belongs to a different Root lifetime",
+            ));
+        }
+        owner
+            .conversation_generation
+            .check_canonical(&side)
+            .map_err(conflict)?;
+        supervisor::validate_identity(&side)?;
+        supervisor::reject_main_only_outcomes_in_sidecar(&side)?;
+        if side
+            .metadata
+            .contains_key(resident_idle_assignment::PREPARED)
+            || crate::session_merge::has_uncommitted_response_marker(&side)
+        {
+            return Ok(None);
+        }
+        if let Some(metadata) = session_metadata::read(directory)? {
+            metadata.apply(&mut side)?;
+        }
+        side.clear_stale_root_token_budget();
+        Self::check_tool_proof_at(directory, &side)?;
+        if Self::read_revocation(revocation, id)?.is_some_and(|cutoff| side.created_at <= cutoff) {
+            return Err(conflict("tool snapshot belongs to a revoked Root"));
+        }
+        Ok(Some(Arc::from(side)))
+    }
+
     pub(super) async fn publish_root_actor_runtime_event_impl(
         &self,
         owner: &RootActorRuntimeWrite,

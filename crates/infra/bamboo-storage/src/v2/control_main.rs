@@ -322,6 +322,7 @@ fn typed_projection(session: &bamboo_domain::Session) -> Option<Vec<u8>> {
 static PROOF_BYTES: Semaphore = Semaphore::const_new(64 * 1024 * 1024);
 
 struct CheckedMain {
+    path: PathBuf,
     manifest_len: usize,
     logs: Vec<super::history_log::CheckedLog>,
     bytes: Vec<u8>,
@@ -333,10 +334,11 @@ struct CheckedMain {
     _budget: SemaphorePermit<'static>,
 }
 
+/// A writer is bound to one Main. Readers pin an immutable generation
+/// without holding a map lock through I/O or deserialization. A generation
+/// is evidence about bytes, never a permission grant.
 #[derive(Clone, Default)]
-pub(super) struct ProofCache(
-    Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, CheckedMain>>>,
-);
+pub(super) struct ProofCache(Arc<arc_swap::ArcSwapOption<CheckedMain>>);
 
 #[derive(Clone, Copy)]
 pub(super) enum ProofView {
@@ -363,8 +365,7 @@ impl ProofCache {
         if std::env::var_os("BAMBOO_DISABLE_ACTOR_PROOF_CACHE").is_some() {
             return None;
         }
-        let entries = self.0.try_lock().ok()?;
-        let entry = entries.get(path)?;
+        let entry = self.0.load_full().filter(|e| e.path == path)?;
         // Preserve the bounded runtime read even if the execution also
         // retained a much larger transcript for its next full checkpoint.
         if entry.hydrated.is_none()
@@ -417,12 +418,9 @@ impl ProofCache {
         budget: &'static Semaphore,
         view: ProofView,
     ) -> io::Result<bamboo_domain::Session> {
-        let Ok(mut entries) = self.0.try_lock() else {
-            return Self::uncached(path, raw);
-        };
         // Re-read the entire frame sequence and referenced physical prefixes
         // at every fence. Only an exact byte match can skip decompression.
-        if let Some(entry) = entries.get(path) {
+        if let Some(entry) = self.0.load_full().filter(|e| e.path == path) {
             if entry.matches(&raw) {
                 let bytes = match view {
                     ProofView::Fields => Some(&entry.fields),
@@ -435,7 +433,8 @@ impl ProofCache {
                     return Ok(serde_json::from_slice(bytes)?);
                 }
             }
-            entries.remove(path);
+            // Release obsolete capacity without evicting a concurrent successor.
+            self.0.compare_and_swap(&Some(entry), None);
         }
         let archived = cold_main::is_archived(&raw);
         let framed = !archived && raw.contains(&0);
@@ -477,17 +476,15 @@ impl ProofCache {
             |n, log| n.saturating_add(log.weight()),
         );
         if let Ok(permit) = budget.try_acquire_many(u32::try_from(weight).unwrap_or(u32::MAX)) {
-            entries.insert(
-                path.to_owned(),
-                CheckedMain {
-                    manifest_len,
-                    logs,
-                    bytes: raw,
-                    fields,
-                    hydrated,
-                    _budget: permit,
-                },
-            );
+            self.0.store(Some(Arc::new(CheckedMain {
+                path: path.to_owned(),
+                manifest_len,
+                logs,
+                bytes: raw,
+                fields,
+                hydrated,
+                _budget: permit,
+            })));
         }
         Ok(session)
     }

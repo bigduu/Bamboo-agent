@@ -15,6 +15,7 @@ memchr = "2"
 serde_json = { version = "1", features = ["raw_value"] }
 thiserror = { workspace = true }
 tokio = { version = "1", features = ["full"] }
+arc-swap = "1.9"
 async-trait = "0.1"
 chrono = { workspace = true }
 uuid = { workspace = true }

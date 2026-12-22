@@ -399,6 +399,10 @@ impl SessionStoreV2 {
         side: &Session,
     ) -> io::Result<()> {
         Self::validate_root_tool_authority_pair(&RootToolAuthorityMain::from(main), side)?;
+        Self::check_tool_proof_at(directory, side)
+    }
+
+    pub(super) fn check_tool_proof_at(directory: &Path, side: &Session) -> io::Result<()> {
         let proof = Self::read_tool_proof_at(&directory.join(ROOT_TOOL_AUTHORITY_PROOF_FILE))?;
         Self::validate_root_tool_proof_value(side, proof)
     }
@@ -834,7 +838,7 @@ impl SessionStoreV2 {
                 match validated_main.as_deref() {
                     Some(main) => super::joint_runtime::project(main, &bytes)
                         .map_err(|e| conflict(e.to_string()))?,
-                    None => *super::joint_runtime::projected(&runtime, bytes, None)
+                    None => *super::joint_runtime::projected(&runtime, bytes)
                         .await
                         .map_err(|e| conflict(e.to_string()))?,
                 }

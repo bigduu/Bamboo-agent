@@ -258,7 +258,7 @@ impl SessionStoreV2 {
         }
         if route.as_ref().is_some_and(|recorded| recorded.committed) {
             let runtime = directory.join(RUNTIME_SIDECAR_FILE);
-            if Self::read_runtime_sidecar_boxed_at(&runtime, resident_id, None)
+            if Self::read_runtime_sidecar_boxed_at(&runtime, resident_id)
                 .await?
                 .is_some_and(|side| side.metadata.contains_key(PREPARED))
             {

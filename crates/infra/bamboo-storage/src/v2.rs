@@ -3002,7 +3002,6 @@ impl SessionStoreV2 {
         let sidecar = match Self::read_runtime_sidecar_boxed_at(
             &abs_dir.join(RUNTIME_SIDECAR_FILE),
             id,
-            None,
         )
         .await
         {
@@ -5023,7 +5022,7 @@ impl SessionStoreV2 {
         session_id: &str,
     ) -> io::Result<Option<Session>> {
         Ok(self
-            .load_runtime_control_plane_boxed_unchecked(session_id, None)
+            .load_runtime_control_plane_boxed_unchecked(session_id)
             .await?
             .map(|session| *session))
     }
@@ -5031,7 +5030,6 @@ impl SessionStoreV2 {
     async fn load_runtime_control_plane_boxed_unchecked(
         &self,
         session_id: &str,
-        proof: Option<control_main::ProofCache>,
     ) -> io::Result<Option<Box<Session>>> {
         validate_session_id(session_id)?;
         if session_id == DEFAULT_SUPERVISOR_SESSION_ID {
@@ -5041,7 +5039,7 @@ impl SessionStoreV2 {
             // An Ordinary Child may already own this ID in another tree.
             // Only canonical Root absence permits its normal control-plane read.
         }
-        if let Some(mut side) = self.read_runtime_sidecar_boxed(session_id, proof).await? {
+        if let Some(mut side) = self.read_runtime_sidecar_boxed(session_id).await? {
             self.validate_root_tool_authority_against_proof(session_id, &side)
                 .await?;
             if crate::session_merge::has_uncommitted_response_marker(&side) {
@@ -6669,7 +6667,7 @@ impl SessionStoreV2 {
             .await?
             .map(Box::new)
         } else {
-            self.load_runtime_control_plane_boxed_unchecked(&incoming.id, None)
+            self.load_runtime_control_plane_boxed_unchecked(&incoming.id)
                 .await?
         };
         Self::check_runtime_task_base(incoming, durable.as_deref())
@@ -7019,7 +7017,7 @@ impl SessionStoreV2 {
     /// sessions not yet migrated). Path is resolved through the index.
     async fn read_runtime_sidecar(&self, session_id: &str) -> io::Result<Option<Session>> {
         Ok(self
-            .read_runtime_sidecar_boxed(session_id, None)
+            .read_runtime_sidecar_boxed(session_id)
             .await?
             .map(|session| *session))
     }
@@ -7027,12 +7025,11 @@ impl SessionStoreV2 {
     async fn read_runtime_sidecar_boxed(
         &self,
         session_id: &str,
-        proof: Option<control_main::ProofCache>,
     ) -> io::Result<Option<Box<Session>>> {
         let Some(path) = self.runtime_json_path(session_id).await? else {
             return Ok(None);
         };
-        Self::read_effective_runtime_sidecar_at(&path, session_id, proof).await
+        Self::read_effective_runtime_sidecar_at(&path, session_id).await
     }
 
     /// Read + deserialize a runtime sidecar (`runtime.json`) from a known path.
@@ -7042,7 +7039,7 @@ impl SessionStoreV2 {
     /// [`Self::read_runtime_sidecar`] (index-resolved path) and the index
     /// rebuild (directory-scanned path) so both overlay the sidecar identically.
     async fn read_runtime_sidecar_at(path: &Path, id: &str) -> io::Result<Option<Session>> {
-        Ok(Self::read_effective_runtime_sidecar_at(path, id, None)
+        Ok(Self::read_effective_runtime_sidecar_at(path, id)
             .await?
             .map(|session| *session))
     }
@@ -7052,9 +7049,8 @@ impl SessionStoreV2 {
     async fn read_effective_runtime_sidecar_at(
         path: &Path,
         id: &str,
-        proof: Option<control_main::ProofCache>,
     ) -> io::Result<Option<Box<Session>>> {
-        let Some(mut side) = Self::read_runtime_sidecar_boxed_at(path, id, proof).await? else {
+        let Some(mut side) = Self::read_runtime_sidecar_boxed_at(path, id).await? else {
             return Ok(None);
         };
         if side
@@ -7087,14 +7083,13 @@ impl SessionStoreV2 {
     async fn read_runtime_sidecar_boxed_at(
         path: &Path,
         id: &str,
-        proof: Option<control_main::ProofCache>,
     ) -> io::Result<Option<Box<Session>>> {
         if !path.exists() {
             return Ok(None);
         }
         let raw = fs::read(path).await?;
         let decoded = if joint_runtime::linked(&raw) {
-            Ok(joint_runtime::projected(path, raw, proof).await?)
+            Ok(joint_runtime::projected(path, raw).await?)
         } else {
             let raw = std::str::from_utf8(&raw)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -9096,7 +9091,7 @@ impl SessionStoreV2 {
         main: &Session,
     ) -> io::Result<Option<Session>> {
         let sidecar = if let Some(path) = self.runtime_json_path(session_id).await? {
-            Self::read_runtime_sidecar_boxed_at(&path, session_id, None)
+            Self::read_runtime_sidecar_boxed_at(&path, session_id)
                 .await?
                 .map(|side| *side)
         } else {
@@ -9627,7 +9622,7 @@ impl SessionStoreV2 {
                     .abs_path_from_rel(&intended_rel)
                     .join(RUNTIME_SIDECAR_FILE);
                 (
-                    Self::read_effective_runtime_sidecar_at(&path, &session.id, None).await?,
+                    Self::read_effective_runtime_sidecar_at(&path, &session.id).await?,
                     None,
                 )
             }
@@ -11446,22 +11441,58 @@ impl Storage for SessionStoreV2 {
     }
 
     async fn load_runtime_control_plane(&self, session_id: &str) -> io::Result<Option<Session>> {
-        self.load_tool_control_plane(session_id, None).await
+        let _task = self.lock_runtime_task_sidecar_shared().await?;
+        self.load_runtime_control_plane_unchecked(session_id).await
     }
 
     async fn load_tool_control_plane(
         &self,
         session_id: &str,
         owner: Option<&bamboo_domain::RootActorRuntimeWrite>,
-    ) -> io::Result<Option<Session>> {
-        let _runtime_task = self.lock_runtime_task_sidecar_shared().await?;
-        let proof = owner
-            .filter(|o| o.fence.actor_id == session_id)
-            .and_then(|o| self.root_executions.main_for(o));
+    ) -> io::Result<Option<Arc<Session>>> {
+        validate_session_id(session_id)?;
+        let start = Instant::now();
+        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let acquired = Instant::now();
+        if let Some((owner, proof)) = owner
+            .filter(|o| {
+                o.fence.actor_id == session_id && session_id != DEFAULT_SUPERVISOR_SESSION_ID
+            })
+            .and_then(|o| {
+                self.root_executions
+                    .main_for(o)
+                    .map(|proof| (o.clone(), proof))
+            })
+        {
+            let directory = self.sessions_dir.join(session_id);
+            let revocation = self.root_revocation_path(session_id);
+            let (snapshot, task) = tokio::task::spawn_blocking(move || {
+                let reading = Instant::now();
+                let snapshot =
+                    Self::running_tool_snapshot(&owner, &directory, &revocation, &proof)?;
+                tracing::debug!(target:"bamboo.session_persistence",phase="tool_snapshot",
+                    admission_us=acquired.duration_since(start).as_micros() as u64,
+                    queue_us=reading.duration_since(acquired).as_micros() as u64,
+                    read_us=reading.elapsed().as_micros() as u64,
+                    "Read current tool authority");
+                Ok::<_, io::Error>((snapshot, task))
+            })
+            .await??;
+            if let Some(snapshot) = snapshot {
+                return Ok(Some(snapshot));
+            }
+            // Interrupted assignment and permission handoff require the
+            // full reconciliation rules under the same task recovery guard.
+            let value = self
+                .load_runtime_control_plane_unchecked(session_id)
+                .await?;
+            drop(task);
+            return Ok(value.map(Arc::new));
+        }
         Ok(self
-            .load_runtime_control_plane_boxed_unchecked(session_id, proof)
+            .load_runtime_control_plane_unchecked(session_id)
             .await?
-            .map(|s| *s))
+            .map(Arc::new))
     }
 
     async fn load_task_control_plane(&self, session_id: &str) -> io::Result<Option<Session>> {
@@ -11705,7 +11736,7 @@ impl Storage for SessionStoreV2 {
                 // The index can retain the previous terminal run while an
                 // already-committed resident draft awaits projection.
                 status = self
-                    .load_runtime_control_plane_boxed_unchecked(&id, None)
+                    .load_runtime_control_plane_boxed_unchecked(&id)
                     .await?
                     .filter(|child| {
                         child.kind == SessionKind::Child

@@ -252,15 +252,15 @@ pub struct SummarySegment {
 /// Atomic ordinary Root checkpoint. The writer holds the physical lock from
 /// validating the complete read version through publication. Discard and
 /// reconcile any stale preparation against the locked canonical state.
-/// A successful return replaces the caller's session with the confirmed view.
+/// The writer owns the candidate. Only the confirmed view can return to the runner.
 #[async_trait::async_trait]
 pub trait RootCheckpointWriter: Send + Sync {
     async fn checkpoint_running_root(
         &self,
         owner: &RootActorRuntimeWrite,
-        session: &mut Session,
+        candidate: Box<Session>,
         publish: RootActorRuntimePublisher,
-    ) -> std::io::Result<()>;
+    ) -> std::io::Result<Box<Session>>;
 }
 
 /// Trait for session storage backends.
@@ -1288,8 +1288,11 @@ pub trait Storage: Send + Sync {
         &self,
         session_id: &str,
         _owner: Option<&RootActorRuntimeWrite>,
-    ) -> std::io::Result<Option<Session>> {
-        self.load_runtime_control_plane(session_id).await
+    ) -> std::io::Result<Option<std::sync::Arc<Session>>> {
+        Ok(self
+            .load_runtime_control_plane(session_id)
+            .await?
+            .map(std::sync::Arc::new))
     }
 
     /// Load the Task view without requiring a full runtime or history read.
