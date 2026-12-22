@@ -147,6 +147,7 @@ fn never_shortens_evidence_polls_partial_output_or_unavailable_logs() {
         ("verification", json!({})),
         ("behavior", json!({"outcome":"regressed"})),
         ("host_observation", json!({})),
+        ("assumption_request", json!("keep this reminder")),
         ("assumption_check", json!({})),
         ("output_omitted_bytes", json!(1)),
         ("command_id", Value::Null),
@@ -284,6 +285,7 @@ fn refuses_protected_transformed_stale_failed_partial_and_evidentiary_commands()
         ("verification", json!({})),
         ("behavior", json!({"outcome":"regressed"})),
         ("host_observation", json!({})),
+        ("assumption_request", json!("keep this reminder")),
         ("assumption_check", json!({})),
         ("output_omitted_bytes", json!(1)),
     ] {

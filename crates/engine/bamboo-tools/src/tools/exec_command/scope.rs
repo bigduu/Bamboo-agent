@@ -2,10 +2,6 @@
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
-mod delivery;
-pub(super) use delivery::Condition;
-mod review_budget;
-mod verification;
 use super::receipt_archive::arguments::Arguments;
 use super::{bash_runtime::ShellSession, timeout_at, Instant, BACKGROUND_EXEC_STOP_TIMEOUT};
 
@@ -17,7 +13,6 @@ tokio::task_local! {
 struct State {
     recovery: Option<Arc<super::OutputRecovery>>,
     stopped: bool,
-    cancelled: bool,
     headless_root: Option<String>,
     stop_rejected: bool,
     input_copy: Option<(String, std::path::PathBuf)>,
@@ -25,11 +20,10 @@ struct State {
     receipts: super::receipt_archive::Archive,
     arguments: Option<Arguments>,
     chat_input: Option<bamboo_llm::provider::ChatInput>,
-    state_context: verification::Metrics,
-    review_budget: review_budget::Budget,
+    acceptance_guidance_after_commands: Option<usize>,
+    shared_premise_warned: bool,
+    acceptance_review_after_commands: Option<usize>,
     observations: super::assumption::Stats,
-    verification: super::assumption::ledger::Ledger,
-    behavior: super::behavior::Ledger,
     commands: Vec<Arc<ShellSession>>,
 }
 
@@ -54,38 +48,74 @@ impl ExecCommandScope {
         }))
     }
 
-    pub fn tracks_candidates(&self, session: &str) -> bool {
+    pub fn can_review(&self, session: &str) -> bool {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        state.recording(session)
+        !state.stopped
+            && state.headless_root.as_deref() == Some(session)
+            && state.acceptance_review_after_commands.is_none()
     }
 
-    /// Siblings settle together. A parallel observation cannot revalidate
-    /// another check from the same batch.
-    pub fn finish_observation_batch(&self, session: &str) {
+    /// Reserve one inline reminder across resumed loops in the same invocation.
+    pub fn claim_acceptance_guidance(&self, session: &str, commands: usize) -> bool {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.recording(session) {
-            state.verification.finish_contrast_batch();
+        if state.stopped
+            || state.headless_root.as_deref() != Some(session)
+            || state.acceptance_guidance_after_commands.is_some()
+            || state.acceptance_review_after_commands.is_some()
+        {
+            return false;
         }
+        state.acceptance_guidance_after_commands = Some(commands);
+        true
     }
 
-    pub(super) fn validate_prediction(
-        &self,
-        session: &str,
-        args: &super::ExecCommandArgs,
-        tracked: bool,
-    ) -> Result<(), super::ToolError> {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if !state.stopped && state.headless_root.as_deref() == Some(session) {
-            if let Some(super::assumption::Decision::Predict(p)) = &args.assumption {
-                p.validate_contract()?;
-                if let Some(id) = p.candidate_id {
-                    if !tracked || !state.recovery.as_ref().is_some_and(|r| r.has_candidate(id)) {
-                        return Err(super::ToolError::InvalidArguments("Host check requires a current measured candidate in a complete tracked root. Command did not start.".into()));
-                    }
-                }
-            }
+    pub fn acceptance_guidance_after_commands(&self) -> Option<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .acceptance_guidance_after_commands
+    }
+
+    /// Reserve a single evidence advisory across loops in this headless invocation.
+    pub fn note_shared_premise(&self, session: &str) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped
+            || state.headless_root.as_deref() != Some(session)
+            || state.acceptance_review_after_commands.is_some()
+            || state.shared_premise_warned
+        {
+            return false;
         }
-        Ok(())
+        state.shared_premise_warned = true;
+        true
+    }
+
+    pub fn shared_premise_warnings(&self) -> usize {
+        usize::from(
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .shared_premise_warned,
+        )
+    }
+
+    pub fn request_acceptance_review(&self, session: &str, commands: usize) -> bool {
+        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if state.stopped
+            || state.headless_root.as_deref() != Some(session)
+            || state.acceptance_review_after_commands.is_some()
+        {
+            return false;
+        }
+        state.acceptance_review_after_commands = Some(commands);
+        true
+    }
+
+    pub fn acceptance_review_after_commands(&self) -> Option<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .acceptance_review_after_commands
     }
 
     pub fn measures_chat_input(&self, session: &str) -> bool {
@@ -105,27 +135,12 @@ impl ExecCommandScope {
         }
     }
 
-    pub fn verification_summary(&self) -> serde_json::Value {
+    pub fn context_summary(&self) -> serde_json::Value {
         let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        let running = state.command_running();
-        let snapshot = state
-            .recovery
-            .as_ref()
-            .and_then(|r| r.snapshot(state.cancelled));
-        let behavior = state.behavior.summary(snapshot.as_ref().map(|s| &s.0));
-        let delivery = state.delivery(snapshot.as_ref().map(|s| &s.0), running);
-        let mut report = state.verification.summary(snapshot);
-        report["behavior"] = behavior;
-        if state.recovery.is_some() && state.headless_root.is_some() {
-            report["delivery"] = serde_json::json!(delivery);
-        }
+        let mut report = serde_json::json!({});
         report["receipt_context"] = state.receipts.stats();
         if let Some(archive) = state.arguments.as_ref() {
             report["argument_context"] = archive.stats();
-        }
-        if state.state_context.presentations > 0 {
-            report["state_context"] = serde_json::json!(state.state_context);
-            report["review_budget"] = serde_json::json!(state.review_budget);
         }
         if let Some(input) = state.chat_input {
             report["prompt_footprint"] = serde_json::json!(input);
@@ -133,118 +148,23 @@ impl ExecCommandScope {
         report
     }
 
-    pub(super) fn input_reference(
-        &self,
-        id: u64,
-        command: &str,
-    ) -> Option<super::assumption::fields::Fields> {
-        let state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopped || !state.recovery.as_ref()?.frame()?.has_output() {
-            return None;
-        }
-        state.verification.input_reference(id, command)
-    }
-
-    pub(super) fn record_behavior(
-        &self,
-        result: &mut super::ExecSessionResult,
-        measurement: Option<super::behavior::Measurement>,
-        outputs: Option<&super::recovery::CommandOutputs>,
-    ) {
-        let Some(id) = result.command_id else { return };
-        // current_frame resolves the active scope, so do not hold its lock.
-        let current = outputs.and_then(|o| o.current_frame());
-        let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        if state.stopped {
-            return;
-        }
-        result.behavior = if let Some(measurement) = measurement {
-            let binding = outputs.and_then(|o| o.binding());
-            Some(
-                state
-                    .behavior
-                    .record(id, measurement, binding, current.as_ref()),
-            )
-        } else {
-            current
-                .as_ref()
-                .and_then(|frame| state.behavior.recheck(frame))
-        };
-    }
-
     pub(super) fn record_observation(
         &self,
         session: &str,
         result: &mut super::ExecSessionResult,
-        probe: Option<&super::assumption::ledger::Probe>,
-        args: &super::ExecCommandArgs,
-        outputs: Option<&super::recovery::CommandOutputs>,
+        cmd: &str,
     ) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if !state.stopped && state.headless_root.as_deref() == Some(session) {
-            // Commit only after initial delivery. Launch errors and cancelled
-            // tool futures cannot leave a phantom check or deferral.
-            if let Some(probe) = probe {
-                result.verification = Some(probe.initial(result));
-                state.verification.register(probe);
-            }
-            if let Some(id) = result.command_id {
-                let native = matches!(&args.assumption, Some(super::assumption::Decision::Predict(p)) if p.candidate_id.is_some());
-                if let Some(fields) = (!native)
-                    .then(|| super::assumption::report(result))
-                    .flatten()
-                {
-                    let observed = state.verification.observe(id, fields);
-                    result.host_observation = Some(observed);
-                    if probe.is_some()
-                        && state.recording(session)
-                        && outputs
-                            .zip(state.recovery.as_ref())
-                            .is_some_and(|(o, owner)| o.before_outputs(id, owner))
-                    {
-                        result.host_observation = Some(
-                            state
-                                .verification
-                                .retain_input(id, &args.cmd)
-                                .unwrap_or(observed),
-                        );
-                    }
-                }
-                if probe.is_some() || result.host_observation.is_some() {
-                    state.verification.bind(
-                        id,
-                        outputs
-                            .filter(|_| result.session_id.is_none())
-                            .and_then(|o| o.binding()),
-                    );
-                }
-            }
-            if let Some(id) = result.command_id {
-                if state.recording(session) {
-                    if let (Some(super::assumption::Decision::Predict(p)), Some(check)) =
-                        (&args.assumption, result.assumption_check)
-                    {
-                        state.verification.record_contrast(id, p, check);
-                    }
-                }
-            }
-            if let (Some(id), Some(super::assumption::Decision::Defer(d))) =
-                (result.command_id, &args.assumption)
-            {
-                state.verification.defer(id, d.defer);
-            }
-            state.observations.record(result);
+            let allow_prompt = state.acceptance_review_after_commands.is_none();
+            state.observations.record(result, allow_prompt);
             let tracked = state.recording(session);
             let State {
                 receipts,
                 arguments,
                 ..
             } = &mut *state;
-            receipts.remember(
-                result,
-                tracked,
-                arguments.as_mut().map(|a| (a, args.cmd.as_str())),
-            );
+            receipts.remember(result, tracked, arguments.as_mut().map(|a| (a, cmd)));
         }
     }
 
@@ -467,7 +387,6 @@ impl ExecCommandScope {
     fn stop_commands(&self, include_services: bool) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         state.stopped = true;
-        state.cancelled |= include_services;
         let mut rejected = false;
         for shell in selected(&state, include_services) {
             rejected |= !stop(shell);
@@ -539,16 +458,12 @@ mod tests {
         let recovery =
             super::super::OutputRecovery::begin(&private, &[work], &[], None, "main").unwrap();
         scope.enable_output_recovery(recovery.clone());
-        assert!(scope.tracks_candidates("main"));
         assert!(scope.measures_chat_input("main"));
         assert!(!scope.measures_chat_input("child"));
         scope.record_chat_input("child", Default::default());
-        assert!(scope
-            .verification_summary()
-            .get("prompt_footprint")
-            .is_none());
+        assert!(scope.context_summary().get("prompt_footprint").is_none());
         scope.record_chat_input("main", Default::default());
-        assert!(scope.verification_summary()["prompt_footprint"].is_object());
+        assert!(scope.context_summary()["prompt_footprint"].is_object());
         recovery.finish("finished").unwrap();
     }
 

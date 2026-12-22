@@ -53,11 +53,7 @@ impl Arguments {
             || args.interactive
             || args.service
             || args.retain_output
-            || args.acceptance.is_some()
-            || matches!(
-                args.assumption,
-                Some(crate::tools::exec_command::assumption::Decision::Predict(_))
-            )
+            || args.assumption.is_some()
         {
             return None;
         }
