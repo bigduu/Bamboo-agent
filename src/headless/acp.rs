@@ -583,12 +583,9 @@ impl Endpoint {
             }
             session.usage
         };
-        let meta = verification_metadata(terminal.counterevidence, terminal.delivery);
         if terminal.cleanup_unconfirmed {
-            return Err(prompt_failure(
-                "runner or command cleanup unconfirmed",
-                &meta,
-            ));
+            return Err(Error::internal_error()
+                .data(json!({"detail": "runner or command cleanup unconfirmed"})));
         }
         let stop = if control.cancellation.is_cancelled()
             || matches!(
@@ -597,7 +594,7 @@ impl Endpoint {
             ) {
             StopReason::Cancelled
         } else {
-            exit.map_err(|error| prompt_failure(&error, &meta))?;
+            exit.map_err(|error| Error::internal_error().data(json!({"detail": error})))?;
             if let Some(reply) = terminal.reply.filter(|_| !sent_text) {
                 notify(SessionUpdate::AgentMessageChunk(ContentChunk::new(
                     reply.into(),
@@ -605,72 +602,14 @@ impl Endpoint {
             }
             StopReason::EndTurn
         };
-        Ok(prompt_response(stop, usage, meta))
+        Ok(PromptResponse::new(stop).usage(usage.map(|usage| {
+            Usage::new(
+                usage.total_tokens,
+                usage.prompt_tokens,
+                usage.completion_tokens,
+            )
+        })))
     }
-}
-
-fn verification_metadata(
-    counterevidence: Option<Value>,
-    delivery: Option<Value>,
-) -> serde_json::Map<String, Value> {
-    let mut meta = serde_json::Map::new();
-    if let Some(gaps) = counterevidence {
-        meta.insert("bamboo/counterevidence".into(), gaps);
-    }
-    if let Some(status) = delivery {
-        meta.insert("bamboo/delivery".into(), status);
-    }
-    meta
-}
-
-fn prompt_failure(detail: &str, meta: &serde_json::Map<String, Value>) -> Error {
-    let mut data = json!({"detail":detail});
-    if !meta.is_empty() {
-        data["_meta"] = json!(meta);
-    }
-    Error::internal_error().data(data)
-}
-
-fn prompt_response(
-    stop: StopReason,
-    usage: Option<TokenUsage>,
-    meta: serde_json::Map<String, Value>,
-) -> PromptResponse {
-    let mut response = PromptResponse::new(stop).usage(usage.map(|usage| {
-        Usage::new(
-            usage.total_tokens,
-            usage.prompt_tokens,
-            usage.completion_tokens,
-        )
-    }));
-    if !meta.is_empty() {
-        response = response.meta(meta);
-    }
-    response
-}
-
-#[test]
-fn acp_counterevidence_uses_optional_prompt_metadata_without_changing_stop_reason() {
-    let original = PromptResponse::new(StopReason::EndTurn);
-    assert_eq!(
-        prompt_response(StopReason::EndTurn, None, verification_metadata(None, None)),
-        original
-    );
-    let gaps = json!({"assessment":"needs_verification","unresolved":1});
-    let delivery = json!({"status":"blocked","user":"contradicted"});
-    let meta = verification_metadata(Some(gaps.clone()), Some(delivery.clone()));
-    let error = serde_json::to_value(prompt_failure("disconnected", &meta)).unwrap();
-    assert_eq!(error["data"]["detail"], "disconnected");
-    assert_eq!(error["data"]["_meta"], json!(meta));
-    let with_gaps = prompt_response(StopReason::EndTurn, None, meta);
-    assert_eq!(with_gaps.stop_reason, StopReason::EndTurn);
-    let encoded = serde_json::to_value(&with_gaps).unwrap();
-    assert_eq!(encoded["_meta"]["bamboo/counterevidence"], gaps);
-    assert_eq!(encoded["_meta"]["bamboo/delivery"], delivery);
-    assert_eq!(
-        serde_json::from_value::<PromptResponse>(encoded).unwrap(),
-        with_gaps
-    );
 }
 
 fn invalid(message: &str) -> Error {

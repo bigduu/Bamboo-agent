@@ -1752,17 +1752,6 @@ fn retrieval_window_fallback_is_summary(config: &AgentLoopConfig) -> bool {
         == ContextManagementFallbackStrategy::Summary
 }
 
-// Keep a useful tail. The actual post-reset projection must still save
-// at least a fifth of the current input before any history can move.
-fn review_target(active: u32, window: u32, configured: u8) -> Option<u8> {
-    if active < 12 * 1024 || window == 0 || configured == 0 {
-        return None;
-    }
-    let target = u64::from(active) * 2 / 3;
-    let percent = (target * 100).div_ceil(u64::from(window));
-    Some(percent.clamp(1, u64::from(configured)) as u8)
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn maybe_prepare_retrieval_window_context(
     session: &mut Session,
@@ -1847,45 +1836,15 @@ async fn maybe_prepare_retrieval_window_context(
                     .last()
                     .is_some_and(|e| e.kind == bamboo_domain::CompressionEventKind::MessageSummary))
     };
-    let mut review = None;
-    let mut target_percent = range.target_usage_percent;
     if below_boundary && !should_rebuild(session) {
-        // Never replace manual or critical recovery. Without durable storage
-        // and the effective wire reader, keep the already fitting request.
-        if !automatic
-            || stage_only
-            || manual_archive_request.is_some()
-            || config.context_management.strategy != ContextManagementStrategy::StateFirst
-            || config.persistence.is_none()
-            || !preflight.history_slice_callable
-            || preflight.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
-        {
-            return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
-        }
-        let Some(scope) = bamboo_tools::tools::exec_command::ExecCommandScope::current()
-            .filter(|scope| scope.review_archive_due(session_id))
-        else {
-            return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
-        };
-        let Some(target) = review_target(
-            preflight.active_tokens,
-            budget.compression_window_tokens(),
-            target_percent,
-        ) else {
-            return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
-        };
-        if !scope.claim_review_archive(session_id) {
-            return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
-        }
-        target_percent = target;
-        review = Some(scope);
+        return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
     }
     let policy = RetrievalWindowPolicy {
         min_recent_user_turns: config
             .context_management
             .retrieval_window
             .min_recent_user_turns,
-        target_usage_percent: target_percent,
+        target_usage_percent: range.target_usage_percent,
     };
     let progress = observe_compaction(
         config,
@@ -1905,9 +1864,6 @@ async fn maybe_prepare_retrieval_window_context(
                     && schema.schema_type == "function"
             });
         if !history_tool_available {
-            if review.is_some() {
-                return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
-            }
             return Err(AgentError::Budget(
                 "retrieval-window requires the effective callable tool session_history_current before archiving any messages"
                     .to_string(),
@@ -1930,7 +1886,7 @@ async fn maybe_prepare_retrieval_window_context(
         } else {
             Box::new(candidate_base.clone())
         };
-        let frame = match build_retrieval_window_accounting_frame(
+        let frame = build_retrieval_window_accounting_frame(
             &staged,
             config,
             model_name,
@@ -1940,15 +1896,7 @@ async fn maybe_prepare_retrieval_window_context(
             budget,
             &counter,
         )
-        .await
-        {
-            Ok(frame) => frame,
-            Err(error) if review.is_some() => {
-                tracing::debug!(%session_id, %error, "keeping fitting request after optional review accounting failed");
-                return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
-            }
-            Err(error) => return Err(error),
-        };
+        .await?;
         let below_boundary = if critical_overflow {
             false
         } else if !automatic {
@@ -1956,7 +1904,7 @@ async fn maybe_prepare_retrieval_window_context(
         } else {
             frame.active_tokens_without_boundary < trigger_tokens
         };
-        if below_boundary && !rebuilding && review.is_none() {
+        if below_boundary && !rebuilding {
             // A rebase is authoritative durable state. Publish the fully
             // prepared candidate too so OCR caching performed on the retry is
             // not lost when the new suffix removes the need for an archive.
@@ -1984,7 +1932,6 @@ async fn maybe_prepare_retrieval_window_context(
                 // A ledger that already exceeds its byte limit needs the
                 // ordinary archive path even if all text fits the token cap.
                 automatic
-                    && review.is_none()
                     && !rebuilding
                     && manual_archive_request.is_none()
                     && frame.current_ledger_rendered_bytes <= MAX_MODEL_CONTEXT_RENDERED_BYTES
@@ -2027,14 +1974,6 @@ async fn maybe_prepare_retrieval_window_context(
                 &frame.accounting,
             )
         };
-        if review.is_some()
-            && !plan_result.as_ref().is_ok_and(|plan| {
-                plan.archive_group_count > 0
-                    && plan.projected_active_tokens_after < frame.current_projected_tokens
-            })
-        {
-            return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
-        }
         let plan_result = match plan_result {
             // The planner reserves a history marker for a prospective archive.
             // When only that reservation would exceed the input limit, keep
@@ -2327,28 +2266,11 @@ async fn maybe_prepare_retrieval_window_context(
                 staged,
                 retained,
                 projected_input_tokens,
-                projected.history_slice_callable,
                 applied.event_id,
             ))
         }
         .await;
-        let (mut staged, retained, projected_input_tokens, reader, archive_event_id) =
-            match projection {
-                Ok(prepared) => prepared,
-                Err(error) if review.is_some() => {
-                    tracing::debug!(%session_id, %error, "keeping fitting request after optional review projection failed");
-                    return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
-                }
-                Err(error) => return Err(error),
-            };
-        if let Some(scope) = &review {
-            if !reader
-                || !scope.review_pressure(session_id)
-                || projected_input_tokens > preflight.active_tokens - preflight.active_tokens / 5
-            {
-                return Ok(RetrievalWindowPreparationOutcome::NotNeeded);
-            }
-        }
+        let (mut staged, retained, projected_input_tokens, archive_event_id) = projection?;
         if let Some(usage) = staged.token_usage.as_mut() {
             usage.context_pressure = budget.context_pressure(projected_input_tokens);
         }
@@ -2379,10 +2301,6 @@ async fn maybe_prepare_retrieval_window_context(
                 // the runner's stale pre-rebase snapshot.
                 candidate_base = staged;
                 *session = candidate_base.clone();
-                if review.is_some() {
-                    // Never carry a speculative early target into a new base.
-                    return Ok(RetrievalWindowPreparationOutcome::Deferred);
-                }
                 if attempt == MAX_RETRIEVAL_WINDOW_CHECKPOINT_REBASE_RETRIES {
                     return Err(AgentError::Budget(format!(
                         "retrieval-window durable checkpoint could not stabilize after {} attempts with concurrent transcript changes",
@@ -2394,9 +2312,6 @@ async fn maybe_prepare_retrieval_window_context(
             RetrievalWindowCheckpointOutcome::Committed => {}
         }
 
-        if let Some(scope) = review.as_ref() {
-            scope.review_archive_committed(session_id);
-        }
         let (model_context_epoch, reset_reason) = staged
             .model_context_state
             .as_ref()
