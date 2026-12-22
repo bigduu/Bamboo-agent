@@ -465,7 +465,7 @@ mod listing_tests {
                     .recv_timeout(std::time::Duration::from_secs(5))
                     .expect("listing a current Project must not need the writer lock")
                     .unwrap();
-                assert_eq!(listed, [project.clone()]);
+                assert_eq!(listed, std::slice::from_ref(&project));
             })
             .unwrap();
             assert_eq!(proof, project);
@@ -481,7 +481,7 @@ mod listing_tests {
         std::fs::remove_file(&floor).unwrap();
         assert!(store.get_read_only(&project.id).is_err());
         assert!(!floor.exists());
-        assert_eq!(store.list().unwrap(), [project.clone()]);
+        assert_eq!(store.list().unwrap(), std::slice::from_ref(&project));
         assert_eq!(store.get_read_only(&project.id).unwrap(), project);
     }
 }
