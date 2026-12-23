@@ -716,6 +716,17 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         Ok(None)
     }
 
+    /// A continuing provider turn may have a narrower input policy than
+    /// ordinary Inbox admission. Preserve exact startup selection by default.
+    async fn admit_root_inbox_for_turn(
+        &self,
+        session: &mut Session,
+        inbox: Arc<dyn crate::SessionInboxPort>,
+        active_run_id: Option<&str>,
+    ) -> io::Result<Option<RootInboxAdmission>> {
+        self.admit_root_inbox(session, inbox, active_run_id).await
+    }
+
     /// Admit only the reserved first Work input through an existing owned
     /// Root writer. This selector alone does not grant dispatch or tool rights.
     async fn admit_managed_work_input(
@@ -1244,6 +1255,17 @@ impl<T: RuntimeSessionPersistence + ?Sized> RuntimeSessionPersistence for Arc<T>
     ) -> io::Result<Option<RootInboxAdmission>> {
         (**self)
             .admit_root_inbox(session, inbox, active_run_id)
+            .await
+    }
+
+    async fn admit_root_inbox_for_turn(
+        &self,
+        session: &mut Session,
+        inbox: Arc<dyn crate::SessionInboxPort>,
+        active_run_id: Option<&str>,
+    ) -> io::Result<Option<RootInboxAdmission>> {
+        (**self)
+            .admit_root_inbox_for_turn(session, inbox, active_run_id)
             .await
     }
 

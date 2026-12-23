@@ -1399,11 +1399,28 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
         inbox: Arc<dyn bamboo_domain::SessionInboxPort>,
         active_run_id: Option<&str>,
     ) -> std::io::Result<Option<bamboo_domain::RootInboxAdmission>> {
-        if crate::ticket_runtime::is_managed_work_root(session) {
-            return Ok(Some(bamboo_domain::RootInboxAdmission::default()));
-        }
-        self.admit_owned_root_inbox(session, inbox, active_run_id, None)
-            .await
+        self.admit_owned_root_inbox(
+            session,
+            inbox,
+            active_run_id,
+            root_inbox::Admission::Initial,
+        )
+        .await
+    }
+
+    async fn admit_root_inbox_for_turn(
+        &self,
+        session: &mut Session,
+        inbox: Arc<dyn bamboo_domain::SessionInboxPort>,
+        active_run_id: Option<&str>,
+    ) -> std::io::Result<Option<bamboo_domain::RootInboxAdmission>> {
+        self.admit_owned_root_inbox(
+            session,
+            inbox,
+            active_run_id,
+            root_inbox::Admission::Continuing,
+        )
+        .await
     }
 
     async fn admit_managed_work_input(
@@ -1413,9 +1430,14 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
         run_id: &str,
         expected: &bamboo_domain::SessionMessageId,
     ) -> std::io::Result<bamboo_domain::RootInboxAdmission> {
-        self.admit_owned_root_inbox(session, inbox, Some(run_id), Some(expected))
-            .await?
-            .ok_or_else(|| root_actor_binding_error("managed Work requires its exact Root writer"))
+        self.admit_owned_root_inbox(
+            session,
+            inbox,
+            Some(run_id),
+            root_inbox::Admission::Work(expected),
+        )
+        .await?
+        .ok_or_else(|| root_actor_binding_error("managed Work requires its exact Root writer"))
     }
 
     async fn checkpoint_retrieval_window(
