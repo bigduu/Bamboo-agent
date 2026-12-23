@@ -16,31 +16,39 @@ pub(crate) struct Decision {
     action: CorrectionAction,
 }
 
-fn stale() -> HttpResponse {
-    json_error(
-        StatusCode::CONFLICT,
-        "Correction unavailable or out of date",
-    )
+enum CorrectionError {
+    NotFound,
+    Stale,
+    Unavailable,
 }
 
-fn unavailable() -> HttpResponse {
-    json_error(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "Correction storage unavailable",
-    )
+impl CorrectionError {
+    fn response(self) -> HttpResponse {
+        match self {
+            Self::NotFound => json_error(StatusCode::NOT_FOUND, "Session not found"),
+            Self::Stale => json_error(
+                StatusCode::CONFLICT,
+                "Correction unavailable or out of date",
+            ),
+            Self::Unavailable => json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Correction storage unavailable",
+            ),
+        }
+    }
 }
 
 async fn resolve(
     state: &AppState,
     session_id: &str,
-) -> Result<(Session, MemoryStore), HttpResponse> {
+) -> Result<(Session, MemoryStore), CorrectionError> {
     let session = state
         .storage
         .load_session(session_id)
         .await
-        .map_err(|_| unavailable())?
+        .map_err(|_| CorrectionError::Unavailable)?
         .filter(|s| s.id == session_id)
-        .ok_or_else(|| json_error(StatusCode::NOT_FOUND, "Session not found"))?;
+        .ok_or(CorrectionError::NotFound)?;
     let caller = SessionCallerReference::from(&session);
     if session.root_session_id != session_id
         || !caller.is_ordinary_root()
@@ -54,24 +62,24 @@ async fn resolve(
             .as_ref()
             .is_some_and(|m| !m.project_dream_on_start)
     {
-        return Err(stale());
+        return Err(CorrectionError::Stale);
     }
     let store = &state.memory_store;
     let view = match ProjectContextResolver::session_project_identity(&session) {
         SessionProjectIdentity::Unassigned => store.clone(),
-        SessionProjectIdentity::Invalid { .. } => return Err(stale()),
+        SessionProjectIdentity::Invalid { .. } => return Err(CorrectionError::Stale),
         SessionProjectIdentity::Assigned(project) => {
             let context = state
                 .project_context_resolver
                 .resolve(&session, None)
                 .await
-                .map_err(|_| stale())?
+                .map_err(|_| CorrectionError::Stale)?
                 .filter(|ctx| ctx.project.id == project)
-                .ok_or_else(stale)?;
+                .ok_or(CorrectionError::Stale)?;
             match context.descriptions.section {
                 Some(section) => store.for_section(
                     &project,
-                    &SectionId::parse(section.id).map_err(|_| stale())?,
+                    &SectionId::parse(section.id).map_err(|_| CorrectionError::Stale)?,
                 ),
                 None => store.for_project(&project),
             }
@@ -94,13 +102,13 @@ pub(crate) async fn list(
     let (id, reply) = path.into_inner();
     let (session, store) = match resolve(&state, &id).await {
         Ok(context) => context,
-        Err(error) => return error,
+        Err(error) => return error.response(),
     };
     match store.corrections_for_reply(&session, &reply).await {
         Ok(items) => HttpResponse::Ok()
             .insert_header(("Cache-Control", "no-store"))
             .json(json!({"items":items})),
-        Err(_) => unavailable(),
+        Err(_) => CorrectionError::Unavailable.response(),
     }
 }
 
@@ -120,7 +128,7 @@ pub(crate) async fn apply(
     let _guard = state.persistence.acquire_lock(&id).await;
     let (session, store) = match resolve(&state, &id).await {
         Ok(context) => context,
-        Err(error) => return error,
+        Err(error) => return error.response(),
     };
     let Decision { target, action } = body.into_inner();
     match store
@@ -134,9 +142,9 @@ pub(crate) async fn apply(
                 io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput | io::ErrorKind::NotFound
             ) =>
         {
-            stale()
+            CorrectionError::Stale.response()
         }
-        Err(_) => unavailable(),
+        Err(_) => CorrectionError::Unavailable.response(),
     }
 }
 

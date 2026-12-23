@@ -53,6 +53,12 @@ async fn host_owner_only_rejects_forged_feedback_and_edited_replies() {
             serde_json::from_slice::<Value>(&bytes).unwrap_or_default()
         }};
     }
+    request!(
+        test::TestRequest::get()
+            .uri("/api/v1/sessions/missing-session/messages/unknown/corrections")
+            .peer_addr("127.0.0.1:1234".parse().unwrap()),
+        StatusCode::NOT_FOUND
+    );
     assert_eq!(request!(get(), StatusCode::OK), json!({"items":[]}));
     state.memory_store.record_lesson_exposure(LessonExposure {
         session_id: session.id.clone(),
