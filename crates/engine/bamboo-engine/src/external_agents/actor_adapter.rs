@@ -2556,6 +2556,25 @@ impl ActorChildRunner {
 
 #[async_trait]
 impl ExternalChildRunner for ActorChildRunner {
+    fn pool_bindings(&self) -> Option<std::collections::BTreeMap<String, String>> {
+        use super::runtime::valid_placement_identifier;
+        let mut bindings = std::collections::BTreeMap::new();
+        for (role, route) in &self.schedulable_placements {
+            // As in build_spec, a fixed remote route wins for this role.
+            if self.remote_placements.contains_key(role) {
+                continue;
+            }
+            if bindings.len() == super::pool_decision::MAX_BINDINGS
+                || !valid_placement_identifier(role)
+                || !valid_placement_identifier(&route.pool)
+            {
+                return None;
+            }
+            bindings.insert(role.clone(), route.pool.clone());
+        }
+        Some(bindings)
+    }
+
     fn last_pool_decision(&self) -> Option<super::pool_decision::PoolDecision> {
         self.pool_decisions.last()
     }
@@ -19873,6 +19892,46 @@ mod tests {
             requirements: None,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn pool_bindings_report_only_scheduled_roles_without_implying_eligibility() {
+        use crate::external_agents::runtime::CompositeExternalChildRunner;
+        let mut scheduled = sched_placement("workers", "unused");
+        scheduled.endpoint = "wss://private.invalid".into();
+        scheduled.token = Some("fixture-secret".into());
+        let runner = bogus_sched_runner(
+            HashMap::from([("fixed".into(), ResolvedRemotePlacement::default())]),
+            HashMap::from([
+                ("fixed".into(), scheduled.clone()),
+                ("reviewer".into(), scheduled),
+            ]),
+        );
+        let router = CompositeExternalChildRunner::new(vec![Arc::new(runner)]);
+        assert_eq!(
+            serde_json::to_value(router.pool_bindings()).unwrap(),
+            serde_json::json!({"reviewer": "workers"})
+        );
+        assert!(router.last_pool_decision().is_none());
+    }
+
+    #[test]
+    fn pool_bindings_withhold_unsafe_or_oversized_maps() {
+        let runner = |roles: Vec<String>| {
+            bogus_sched_runner(
+                HashMap::new(),
+                roles
+                    .into_iter()
+                    .map(|role| (role, sched_placement("workers", "unused")))
+                    .collect(),
+            )
+        };
+        assert!(runner(vec![]).pool_bindings().unwrap().is_empty());
+        assert!(runner(vec!["mailbox@example.test".into()])
+            .pool_bindings()
+            .is_none());
+        let roles = (0..=32).map(|i| format!("role-{i}")).collect();
+        assert!(runner(roles).pool_bindings().is_none());
     }
 
     #[test]

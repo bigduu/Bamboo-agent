@@ -529,6 +529,7 @@ pub async fn pool_decision(
         .insert_header(("Cache-Control", "no-store"))
         .json(json!({
             "observed_at":chrono::Utc::now(),
+            "pool_bindings":app_state.external_child_runner.pool_bindings(),
             "last_decision":last,
         }))
 }
@@ -1371,6 +1372,7 @@ mod tests {
                 assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
                 let body: Value = test::read_body_json(response).await;
                 assert!(body.get("last_decision").unwrap().is_null());
+                assert_eq!(body.get("pool_bindings"), Some(&json!({})));
             }
         }
     }

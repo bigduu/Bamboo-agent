@@ -84,6 +84,20 @@ impl CompositeExternalChildRunner {
 
 #[async_trait]
 impl ExternalChildRunner for CompositeExternalChildRunner {
+    fn pool_bindings(&self) -> Option<std::collections::BTreeMap<String, String>> {
+        let mut bindings = std::collections::BTreeMap::new();
+        for runner in &self.runners {
+            for (role, pool) in runner.pool_bindings()? {
+                if bindings.insert(role, pool).is_some()
+                    || bindings.len() > super::pool_decision::MAX_BINDINGS
+                {
+                    return None;
+                }
+            }
+        }
+        Some(bindings)
+    }
+
     fn last_pool_decision(&self) -> Option<super::pool_decision::PoolDecision> {
         self.runners
             .iter()
