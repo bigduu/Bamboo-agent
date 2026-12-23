@@ -772,18 +772,20 @@ pub(super) fn literal_trigram_projection(value: &str) -> String {
     // Each ASCII byte folds to one scalar. At most len - 2 trigrams
     // can be emitted, so leave all possible truncation to the general path.
     if value.len().saturating_sub(2) < MAX_LITERAL_TRIGRAMS_PER_TEXT && value.is_ascii() {
-        let mut projection = String::new();
+        let mut projection = Vec::new();
         for run in value.as_bytes().split(|byte| !byte.is_ascii_alphanumeric()) {
-            for gram in run.array_windows::<3>() {
-                if !projection.is_empty() {
-                    projection.push(' ');
-                }
-                for byte in gram {
-                    projection.push(char::from(byte.to_ascii_lowercase()));
-                }
+            for [a, b, c] in run.array_windows::<3>() {
+                projection.extend_from_slice(&[
+                    a.to_ascii_lowercase(),
+                    b.to_ascii_lowercase(),
+                    c.to_ascii_lowercase(),
+                    b' ',
+                ]);
             }
         }
-        return projection;
+        // Append whole grams in one write, then drop the final separator.
+        projection.pop();
+        return String::from_utf8(projection).expect("ASCII trigrams are valid UTF-8");
     }
 
     let mut projection = String::new();
@@ -1625,6 +1627,13 @@ mod tests {
         }
         for byte in 0..=127u8 {
             check(&format!("abC{}DeF", char::from(byte)));
+        }
+        for text in [
+            "a-b-c---1-2-3".repeat(4096),
+            "word ".repeat(13105),
+            "Ab9_cdE-fGH!iJk.LMno ".repeat(4096),
+        ] {
+            check(&text);
         }
         for extra in 1..=3 {
             check(&"A".repeat(MAX_LITERAL_TRIGRAMS_PER_TEXT + extra));
