@@ -27,8 +27,8 @@ pub(super) struct Client {
     pub home: PathBuf,
     pub config: Option<Arc<RwLock<Config>>>,
     pub facade: Option<Arc<ConfigFacade>>,
-    project: Option<String>,
-    section: Option<SectionId>,
+    pub(super) project: Option<String>,
+    pub(super) section: Option<SectionId>,
     pipe: Arc<Mutex<Option<Pipe>>>,
 }
 
@@ -37,6 +37,7 @@ struct Pipe {
     child: Child,
     output: BufReader<ChildStdout>,
     installation: Installation,
+    guarded_learning: Option<bool>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -239,13 +240,24 @@ impl Client {
             child,
             output,
             installation,
+            guarded_learning: None,
         })
     }
 
     fn frame(&self, method: &str, args: impl Serialize) -> io::Result<Vec<u8>> {
-        let mut frame = serde_json::to_vec(&serde_json::json!({
-            "method":method, "args":args, "project":self.project, "section":self.section
-        }))?;
+        #[derive(Serialize)]
+        struct Frame<'a, T> {
+            method: &'a str,
+            args: T,
+            project: Option<&'a str>,
+            section: Option<&'a SectionId>,
+        }
+        let mut frame = serde_json::to_vec(&Frame {
+            method,
+            args,
+            project: self.project.as_deref(),
+            section: self.section.as_ref(),
+        })?;
         frame.push(b'\n');
         if frame.len() as u64 > LIMIT {
             return Err(io::Error::new(
@@ -319,16 +331,70 @@ impl Client {
         Ok(value)
     }
 
+    // Cache only for the lifetime of one verified pipe. A replacement
+    // installation must negotiate again, including after a downgrade.
+    async fn guarded(&self, slot: &mut Option<Pipe>) -> io::Result<bool> {
+        if let Some(supported) = slot.as_ref().and_then(|p| p.guarded_learning) {
+            return Ok(supported);
+        }
+        let frame = self.frame("learning_capabilities", [] as [u8; 0])?;
+        let reply = Self::exchange(slot, &frame).await?;
+        let supported = match Self::decode::<Value>(reply) {
+            Ok(caps) if caps["feedback_generation"] == 1 => true,
+            Err(e)
+                if e.kind() == io::ErrorKind::InvalidInput
+                    && e.to_string() == "unsupported host-v1 operation" =>
+            {
+                false
+            }
+            Err(e) => return Err(e),
+            _ => return Err(io::ErrorKind::Unsupported.into()),
+        };
+        slot.as_mut().expect("complete reply").guarded_learning = Some(supported);
+        Ok(supported)
+    }
+
+    pub(super) async fn supports_feedback(&self) -> io::Result<bool> {
+        let Catalog { release } = serde_json::from_str(OFFICIAL_JIANDU_JSON)?;
+        tokio::time::timeout(CLIENT_TIMEOUT, async {
+            let mut slot = self.pipe.lock().await;
+            self.prepare(&mut slot, &release).await?;
+            self.guarded(&mut slot).await
+        })
+        .await
+        .map_err(|_| io::ErrorKind::TimedOut)?
+    }
+
+    async fn learning_frame(
+        &self,
+        slot: &mut Option<Pipe>,
+        method: &str,
+        args: impl Serialize,
+    ) -> io::Result<Vec<u8>> {
+        let method = match method {
+            "recall_lessons" if self.guarded(slot).await? => "recall_lessons_guarded",
+            "reflect" if self.guarded(slot).await? => "reflect_guarded",
+            "reflect_guarded" | "record_feedback_guarded" | "read_lesson"
+                if !self.guarded(slot).await? =>
+            {
+                return Err(io::ErrorKind::Unsupported.into())
+            }
+            _ => method,
+        };
+        self.frame(method, args)
+    }
+
     pub async fn call<T: DeserializeOwned>(
         &self,
         method: &str,
         args: impl Serialize,
     ) -> io::Result<T> {
-        let frame = self.frame(method, args)?;
+        let args = serde_json::to_value(args)?;
         let Catalog { release } = serde_json::from_str(OFFICIAL_JIANDU_JSON)?;
         let reply = tokio::time::timeout(CLIENT_TIMEOUT, async {
             let mut slot = self.pipe.lock().await;
             self.prepare(&mut slot, &release).await?;
+            let frame = self.learning_frame(&mut slot, method, args).await?;
             Self::exchange(&mut slot, &frame).await
         })
         .await
@@ -348,7 +414,7 @@ impl Client {
             .clone()
             .try_lock_owned()
             .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, "Jiandu is busy"))?;
-        let frame = self.frame("recall_lessons", (scope, query))?;
+        let query = query.to_owned();
         let Catalog { release } = serde_json::from_str(OFFICIAL_JIANDU_JSON)?;
         let client = self.clone();
         let (send, receive) = tokio::sync::oneshot::channel();
@@ -362,10 +428,15 @@ impl Client {
                     // Only the authenticated connection survives a cold miss.
                     return Err(io::ErrorKind::Interrupted.into());
                 }
-                let reply = tokio::time::timeout(
-                    PROMPT_EXCHANGE_TIMEOUT,
-                    Self::exchange(&mut slot, &frame),
-                )
+                let reply = tokio::time::timeout(PROMPT_EXCHANGE_TIMEOUT, async {
+                    let frame = client
+                        .learning_frame(&mut slot, "recall_lessons", (scope, query))
+                        .await?;
+                    if send.is_closed() {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    Self::exchange(&mut slot, &frame).await
+                })
                 .await
                 .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))??;
                 if !send.is_closed()
@@ -519,6 +590,7 @@ echo '{"ok":42}'"#,
             child,
             output,
             installation,
+            guarded_learning: None,
         });
         let mut line = String::new();
         tokio::select! {

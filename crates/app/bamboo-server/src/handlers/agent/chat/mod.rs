@@ -2,6 +2,7 @@
 //!
 //! This module provides the HTTP endpoint for initiating chat sessions with the AI agent.
 
+pub(crate) mod corrections;
 mod handler;
 mod task_retry;
 mod turn;

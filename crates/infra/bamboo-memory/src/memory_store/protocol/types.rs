@@ -66,6 +66,14 @@ pub struct Reflection {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
+/// Host-v1 feedback capability. Neither serializable nor printable.
+#[derive(Deserialize)]
+pub struct GuardedReflection {
+    #[serde(flatten)]
+    pub reflection: Reflection,
+    pub generation: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Lesson {
     pub id: String,

@@ -105,9 +105,17 @@ impl Binding {
             ("fail", Feedback::Failed)
         };
         let event = format!("shell_{}_{suffix}", self.birth);
-        let proposal = store.reflect(scope, &self.birth, procedure(check)).await?;
+        let proposal = store
+            .reflect_guarded(scope, &self.birth, procedure(check))
+            .await?;
         store
-            .record_feedback(scope, &proposal.id, &event, feedback)
+            .record_feedback_guarded(
+                scope,
+                &proposal.reflection.id,
+                &proposal.generation,
+                &event,
+                feedback,
+            )
             .await?;
         Ok(())
     }

@@ -492,11 +492,17 @@ impl Tool for MemoryTool {
             MemoryArgs::Lessons { scope, query } => {
                 let scope = Self::parse_scope(Some(&scope))?;
                 let access = self.resolve_memory_access(None, &ctx, Some(scope)).await?;
-                let data = access
+                let mut data = access
                     .store
                     .recall_lessons(scope, &query)
                     .await
                     .map_err(|err| ToolError::Execution(err.to_string()))?;
+                if let Some(session) = self.session_for_context(Some(session_id)).await {
+                    access
+                        .store
+                        .filter_once(&session, &mut data)
+                        .map_err(|err| ToolError::Execution(err.to_string()))?;
+                }
                 Ok(learning_result("lessons", data))
             }
             MemoryArgs::SessionRead { topic, options } => {

@@ -126,6 +126,35 @@ fn exit(code: i32) -> Value {
     json!({"status":"completed","output":"confidential transcript","exit_code":code})
 }
 
+/// Seed independently of the native learning observer. The pinned legacy
+/// plugin can expose existing lessons but must not accept new runner evidence.
+pub(in crate::runtime::runner) async fn seed(
+    store: &MemoryStore,
+    scope: MemoryScope,
+    experience: Experience,
+    outcome: Feedback,
+) -> String {
+    if store.supports_guarded_feedback().await.unwrap() {
+        let proposal = store
+            .reflect_guarded(scope, "seed", experience)
+            .await
+            .unwrap();
+        let id = proposal.reflection.id;
+        store
+            .record_feedback_guarded(scope, &id, &proposal.generation, "decision", outcome)
+            .await
+            .unwrap();
+        id
+    } else {
+        let id = store.reflect(scope, "seed", experience).await.unwrap().id;
+        store
+            .record_feedback(scope, &id, "decision", outcome)
+            .await
+            .unwrap();
+        id
+    }
+}
+
 pub(in crate::runtime::runner) struct Fixture {
     _tmp: tempfile::TempDir,
     source: Arc<Source>,
@@ -141,7 +170,11 @@ impl Fixture {
             tmp.path().canonicalize().unwrap(),
             Mutex::new(section),
         ));
-        let store = MemoryStore::new(tmp.path().join("jiandu"));
+        let home = std::env::var_os("BAMBOO_B3_SIGNED_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| tmp.path().join("host"));
+        let store =
+            MemoryStore::new(tmp.path().join("jiandu")).with_plugin_home(home, Default::default());
         let config = AgentLoopConfig {
             storage: Some(Arc::new(Sessions::default())),
             project_context_resolver: Some(Arc::new(ProjectContextResolver::new(source.clone()))),
@@ -174,7 +207,7 @@ impl Fixture {
             .unwrap();
         session
     }
-    async fn prompt(&self, session: &mut Session) -> String {
+    pub(in crate::runtime::runner) async fn prompt(&self, session: &mut Session) -> String {
         refresh_external_memory_context(
             session,
             Default::default(),
@@ -212,6 +245,18 @@ async fn independent_successes_promote_and_nonzero_exit_suspends() {
         .observe(&second, &f.config, &Owner(true), false, &success)
         .await;
     let text = f.prompt(&mut second).await;
+    if !scoped.supports_guarded_feedback().await.unwrap() {
+        assert!(text.is_empty(), "legacy learning needs guarded feedback");
+        assert_eq!(
+            scoped
+                .reflect(MemoryScope::Project, "seed", procedure(CHECKS[0]))
+                .await
+                .unwrap()
+                .successes,
+            0
+        );
+        return;
+    }
     assert!(text.contains("cargo test") && !text.contains("confidential"));
     assert!(!text.contains("unverified model claim"));
     assert_eq!(
@@ -262,6 +307,17 @@ async fn explicit_project_root_counts_but_a_subdirectory_cannot_change_guidance(
             )
             .await;
     }
+    let guarded = f.store.supports_guarded_feedback().await.unwrap();
+    if !guarded {
+        assert!(f.prompt(&mut first).await.is_empty());
+        seed(
+            &f.store.for_project(&f.project),
+            MemoryScope::Project,
+            procedure(CHECKS[0]),
+            Feedback::Confirmed,
+        )
+        .await;
+    }
     assert!(f.prompt(&mut first).await.contains("cargo test"));
     learning
         .observe(&second, &f.config, &Owner(true), false, &check(&subdir, 1))
@@ -276,7 +332,7 @@ async fn explicit_project_root_counts_but_a_subdirectory_cannot_change_guidance(
             &check(&f.source.0, 1),
         )
         .await;
-    assert!(f.prompt(&mut first).await.is_empty());
+    assert_eq!(f.prompt(&mut first).await.is_empty(), guarded);
 }
 
 #[tokio::test]
@@ -374,6 +430,17 @@ async fn polls_and_child_recall_follow_live_section_and_root_lifetime() {
     learning
         .observe(&second, &f.config, &Owner(true), false, &poll)
         .await;
+    if !f.store.supports_guarded_feedback().await.unwrap() {
+        assert!(f.prompt(&mut first).await.is_empty());
+        seed(
+            &f.store
+                .for_section(&f.project, &SectionId::parse("docs").unwrap()),
+            MemoryScope::Section,
+            procedure(CHECKS[0]),
+            Feedback::Confirmed,
+        )
+        .await;
+    }
     assert!(f.prompt(&mut first).await.contains("cargo test"));
     let mut child = Session::new_child_of("child", &first, "test", "task");
     child.set_project_id_meta(f.project.to_string());
@@ -411,14 +478,7 @@ async fn narrower_matches_win_and_removed_grants_never_reuse_previous_context() 
         ),
     ] {
         let check = CHECKS.iter().copied().find(|check| check.0 == cmd).unwrap();
-        let proposal = store
-            .reflect(scope, "seed", procedure(check))
-            .await
-            .unwrap();
-        store
-            .record_feedback(scope, &proposal.id, "host", Feedback::Confirmed)
-            .await
-            .unwrap();
+        seed(&store, scope, procedure(check), Feedback::Confirmed).await;
     }
     let text = f.prompt(&mut root).await;
     assert!(text.contains("cargo test") && !text.contains("npm test") && !text.contains("pytest"));
@@ -432,6 +492,21 @@ async fn narrower_matches_win_and_removed_grants_never_reuse_previous_context() 
 
 impl Fixture {
     async fn learn_check(&self, command: &str) {
+        if !self.store.supports_guarded_feedback().await.unwrap() {
+            let check = CHECKS
+                .iter()
+                .copied()
+                .find(|check| check.0 == command)
+                .unwrap();
+            seed(
+                &self.store.for_project(&self.project),
+                MemoryScope::Project,
+                procedure(check),
+                Feedback::Confirmed,
+            )
+            .await;
+            return;
+        }
         let success = reply("exec_command", json!({"cmd":command}), exit(0));
         for _ in 0..2 {
             let session = self.root().await;
@@ -482,28 +557,18 @@ async fn paraphrased_checks_respect_corrections_and_never_import_other_search_hi
     let f = Fixture::new(None);
     f.learn_check("cargo test").await;
     let store = f.store.for_project(&f.project);
-    let topic = store
-        .reflect(
-            MemoryScope::Project,
-            "seed",
-            Experience {
-                kind: LearningKind::Procedure,
-                title: "Test planning".into(),
-                content: "Record the experiment design".into(),
-                triggers: vec!["cargo test".into()],
-            },
-        )
-        .await
-        .unwrap();
-    store
-        .record_feedback(
-            MemoryScope::Project,
-            &topic.id,
-            "owner",
-            Feedback::Confirmed,
-        )
-        .await
-        .unwrap();
+    seed(
+        &store,
+        MemoryScope::Project,
+        Experience {
+            kind: LearningKind::Procedure,
+            title: "Test planning".into(),
+            content: "Record the experiment design".into(),
+            triggers: vec!["cargo test".into()],
+        },
+        Feedback::Confirmed,
+    )
+    .await;
     let query = "看看改完有没有回归";
     let mut session = f.root().await;
     session.add_message(Message::user(query));
@@ -513,19 +578,36 @@ async fn paraphrased_checks_respect_corrections_and_never_import_other_search_hi
     session.set_project_id_meta("other");
     assert!(f.prompt(&mut session).await.is_empty());
 
-    let prior = store
-        .reflect(MemoryScope::Project, "seed", procedure(CHECKS[0]))
-        .await
-        .unwrap();
-    store
-        .record_feedback(
-            MemoryScope::Project,
-            &prior.id,
-            "correction",
-            Feedback::Corrected,
-        )
-        .await
-        .unwrap();
+    if store.supports_guarded_feedback().await.unwrap() {
+        let prior = store
+            .reflect_guarded(MemoryScope::Project, "seed", procedure(CHECKS[0]))
+            .await
+            .unwrap();
+        store
+            .record_feedback_guarded(
+                MemoryScope::Project,
+                &prior.reflection.id,
+                &prior.generation,
+                "correction",
+                Feedback::Corrected,
+            )
+            .await
+            .unwrap();
+    } else {
+        let prior = store
+            .reflect(MemoryScope::Project, "seed", procedure(CHECKS[0]))
+            .await
+            .unwrap();
+        store
+            .record_feedback(
+                MemoryScope::Project,
+                &prior.id,
+                "correction",
+                Feedback::Corrected,
+            )
+            .await
+            .unwrap();
+    }
     assert!(f.prompt_for(query).await.is_empty());
     let discussion = f.prompt_for("explain cargo test").await;
     assert!(discussion.contains("experiment design"));
