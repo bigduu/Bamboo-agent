@@ -110,6 +110,64 @@ class TeamBenchmark(unittest.TestCase):
             (folder / "session.json").write_text(json.dumps(dict(messages=messages)))
             self.assertEqual(bench.evidence(folder)[1], {"reads": 2, "writes": 1})
 
+    def test_terminal_answer_evidence_is_strict_and_redacted(self):
+        answer = [244, 237, 481]
+        exact = "RESULT=244,237,481"
+        private = "PRIVATE-MODEL-BODY"
+        meter = Meter("http://localhost", "test", "key", 2).snapshot()
+        for value, status, wrong in [
+            ("  " + exact + "\n", "exact", None),
+            (None, "missing_text", None),
+            (123, "missing_text", None),
+            (exact + private, "format", None),
+            ("RESULT=244,237,0481", "format", None),
+            ("RESULT=244,237", "arity", None),
+            ("RESULT=244,237,482", "values", [3]),
+            ("RESULT=-1,999,481", "values", [1, 2]),
+        ]:
+            with self.subTest(status=status):
+                events = [dict(type="result", status="finished", result=value)]
+                row = bench.score(None, events, "sum", [], answer, True, meter)
+                self.assertEqual(row["answer_status"], status)
+                self.assertEqual(row.get("wrong_fields"), wrong)
+                self.assertEqual(row["correct"], status == "exact")
+                self.assertFalse(row["passed"])
+                self.assertNotIn(private, json.dumps(row))
+                self.assertNotIn("244", json.dumps(row))
+        self.assertEqual(bench.answer_diagnostics(None, exact)["answer_status"], "missing_event")
+        event = dict(type="result", status="error", result=exact)
+        self.assertEqual(bench.answer_diagnostics(event, exact)["answer_status"], "unfinished")
+        event["status"] = "finished"
+        self.assertFalse(bench.score(None, [event], "sum", [], answer, False, meter)["correct"])
+        meter.exhausted = True
+        self.assertFalse(bench.score(None, [event], "sum", [], answer, True, meter)["correct"])
+
+    def test_later_reply_replaces_earlier_exact_answer_without_changing_score(self):
+        exact = "RESULT=244,237,481"
+        other = "RESULT=244,237,482"
+        messages = [
+            dict(role="assistant", content=exact, tool_calls=[dict(function=dict(name="SubAgent"))]),
+            dict(role="user", content=exact),
+            dict(role="assistant", content=other),
+        ]
+        final = dict(type="result", status="finished", result=other)
+        self.assertFalse(bench.reply_diagnostics(messages, final, exact)["earlier_exact"])
+        messages.insert(0, dict(role="assistant", content=exact))
+        messages.insert(1, dict(role="user", content="late notification"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "session.json").write_text(json.dumps({"messages": messages}))
+            events = [dict(final, result=exact), final]
+            meter = Meter("http://localhost", "test", "key", 2).snapshot()
+            row = bench.score(root, events, "sum", ["east", "west"], [244, 237, 481], True, meter)
+            self.assertFalse(row["correct"])
+            self.assertEqual(row["wrong_fields"], [3])
+            self.assertTrue(row["earlier_exact"])
+            self.assertTrue(row["last_reply_matches_cli"])
+            self.assertEqual(row["root_answers"], 2)
+            self.assertNotIn("482", json.dumps(row))
+        self.assertFalse(bench.reply_diagnostics(messages, events[0], exact)["last_reply_matches_cli"])
+
     def test_fixtures_and_balance(self):
         self.assertEqual(fixture("sum", 1)[2], [271, 237, 508])
         self.assertEqual(fixture("join", 1)[2], [31, 280, 90])
@@ -277,6 +335,9 @@ class TeamBenchmark(unittest.TestCase):
                 self.assertTrue(left["passed"])
                 self.assertTrue(right["correct"])
                 self.assertFalse(right["passed"])
+                self.assertTrue(left["delivered"])
+                self.assertFalse(right["delivered"])
+                self.assertEqual(right["answer_status"], "exact")
                 self.assertEqual(summary["summary"]["sum"]["both_passed"], 0)
             finally:
                 provider.shutdown()

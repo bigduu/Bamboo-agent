@@ -44,12 +44,12 @@ def transcript(folder):
     return [json.loads(line) for line in content.splitlines()]
 
 
-def evidence(folder):
+def evidence(folder, messages=None):
     """Only credit successful reads and board operations. Never export their bodies."""
     calls = {}
     reads = {}
     board = Counter()
-    for m in transcript(folder):
+    for m in transcript(folder) if messages is None else messages:
         for c in m.get("tool_calls") or []:
             fn = c["function"]
             if fn["name"] not in ("Read", "team_board"):
@@ -106,14 +106,53 @@ def follows(events, base, other, reads, child):
     return False
 
 
+def answer_diagnostics(result, expected):
+    """Classify strict synthetic results without retaining model text or numbers."""
+    if result is None:
+        return {"answer_status": "missing_event"}
+    if result.get("status") != "finished":
+        return {"answer_status": "unfinished"}
+    value = result.get("result")
+    if not isinstance(value, str) or not value.strip():
+        return {"answer_status": "missing_text"}
+    text = value.strip()
+    if text == expected:
+        return {"answer_status": "exact"}
+    if not re.fullmatch(r"RESULT=-?(?:0|[1-9][0-9]*)(?:,-?(?:0|[1-9][0-9]*))*", text):
+        return {"answer_status": "format"}
+    fields = text.removeprefix("RESULT=").split(",")
+    target = expected.removeprefix("RESULT=").split(",")
+    if len(fields) != len(target):
+        return {"answer_status": "arity"}
+    return {
+        "answer_status": "values",
+        "wrong_fields": [i for i, (a, b) in enumerate(zip(fields, target), 1) if a != b],
+    }
+
+
+def reply_diagnostics(messages, result, expected):
+    """Headless emits the last Assistant, including a possible tool-call turn."""
+    replies = [m for m in messages if m["role"] == "assistant"]
+    last = replies[-1].get("content") if replies else None
+    return {
+        "root_answers": sum(not m.get("tool_calls") for m in replies),
+        "earlier_exact": any(
+            not m.get("tool_calls") and (m.get("content") or "").strip() == expected
+            for m in replies[:-1]
+        ),
+        "last_reply_matches_cli": (
+            last == result.get("result")
+            if isinstance(last, str) and result is not None
+            else None
+        ),
+    }
+
+
 def score(root, events, kind, files, answer, normal, meter):
-    result = next((e for e in reversed(events) if e["type"] == "result"), {})
-    correct = (
-        normal
-        and not meter.exhausted
-        and result.get("status") == "finished"
-        and (result.get("result") or "").strip() == "RESULT=" + ",".join(map(str, answer))
-    )
+    result = next((e for e in reversed(events) if e["type"] == "result"), None)
+    expected = "RESULT=" + ",".join(map(str, answer))
+    diagnosis = answer_diagnostics(result, expected)
+    correct = normal and not meter.exhausted and diagnosis["answer_status"] == "exact"
     wire = [v for v in meter.calls if v is not None]
     complete = bool(wire and len(wire) == len(meter.calls))
     tools = [e for e in events if e["type"] == "tool_start"]
@@ -121,6 +160,7 @@ def score(root, events, kind, files, answer, normal, meter):
         e["arguments"].get("intent", "chat") for e in tools if e["tool_name"] == "SubAgent"
     )
     row = dict(
+        **diagnosis,
         correct=correct,
         passed=False,
         requests=len(meter.calls),
@@ -172,7 +212,9 @@ def score(root, events, kind, files, answer, normal, meter):
         for e in events
         if e["type"] == "sub_agent_completed" and e.get("status") == "completed"
     }
-    root_reads, board = evidence(root)
+    messages = transcript(root)
+    row.update(reply_diagnostics(messages, result, expected))
+    root_reads, board = evidence(root, messages)
     reads = {}
     for child in (root / "children").glob("*"):
         if child.name in members & done:
@@ -198,6 +240,8 @@ def score(root, events, kind, files, answer, normal, meter):
         for a, b in permutations(reads, 2)
     )
     row.update(
+        delivered=delivered,
+        root_read=bool(root_reads),
         passed=correct
         and delivered
         and not root_reads
@@ -317,7 +361,9 @@ def trial(exe, kind, seed, model, meter, timeout):
             row = score(root, events, kind, list(docs), answer, code == 0, snapshot)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             # Incomplete stores after a kill are failures, not missing samples.
-            row = score(None, [], kind, list(docs), answer, False, snapshot)
+            # Preserve the terminal condition even if the session store is incomplete.
+            terminal = [e for e in events if e["type"] == "result"]
+            row = score(None, terminal, kind, list(docs), answer, False, snapshot)
             row["evidence_error"] = True
         row.update(
             routes=snapshot.routes,
