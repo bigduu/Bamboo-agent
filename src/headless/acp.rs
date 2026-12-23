@@ -7,25 +7,24 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use actix_web::web;
-use agent_client_protocol::schema::{
-    CancelNotification, ContentBlock, ContentChunk, Implementation, InitializeRequest,
-    InitializeResponse, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
-    ProtocolVersion, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
-    SessionId, SessionNotification, SessionUpdate, SetSessionConfigOptionRequest,
-    SetSessionConfigOptionResponse, StopReason, ToolCall, ToolCallStatus, ToolCallUpdate,
-    ToolCallUpdateFields, Usage,
+use agent_client_protocol::schema::ProtocolVersion;
+use agent_client_protocol::v1::schema::{
+    CancelNotification, CancelRequestNotification, ContentBlock, ContentChunk, Implementation,
+    InitializeRequest, InitializeResponse, NewSessionRequest, NewSessionResponse, PromptRequest,
+    PromptResponse, RequestId, SessionConfigOption, SessionConfigOptionCategory,
+    SessionConfigOptionValue, SessionConfigSelectOption, SessionId, SessionNotification,
+    SessionUpdate, SetSessionConfigOptionRequest, SetSessionConfigOptionResponse, StopReason,
+    ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, Usage,
 };
 use agent_client_protocol::{
-    on_receive_notification, on_receive_request, Agent, ByteStreams, Error, JsonRpcNotification,
-    JsonRpcRequest,
+    on_receive_notification, on_receive_request, Agent, ByteStreams, Error,
 };
 use bamboo_agent_core::{AgentEvent, TokenUsage};
 use bamboo_domain::ProviderModelRef;
 use bamboo_server::app_state::AppState;
 use futures::FutureExt;
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::json;
 use tokio::sync::mpsc;
 use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
@@ -112,24 +111,6 @@ pub struct AcpArgs {
     recovery_root: Vec<PathBuf>,
 }
 
-// Keep the current ACP v1 request fields that this SDK does not expose, so
-// Bamboo can reject unsupported session instructions and cancel by request ID.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcRequest)]
-#[request(method = "session/new", response = NewSessionResponse)]
-#[serde(rename_all = "camelCase")]
-struct NewSessionParams {
-    #[serde(flatten)]
-    request: NewSessionRequest,
-    system_prompt: Option<Value>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, JsonRpcNotification)]
-#[notification(method = "$/cancel_request")]
-#[serde(rename_all = "camelCase")]
-struct CancelRequest {
-    request_id: Value,
-}
-
 #[derive(Default)]
 struct Sessions {
     items: HashMap<SessionId, Session>,
@@ -145,7 +126,7 @@ impl Sessions {
 
 struct ActivePrompt {
     session: SessionId,
-    request_id: Value,
+    request_id: RequestId,
     cancellation: CancellationToken,
 }
 
@@ -262,7 +243,7 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
     let connection = local
         .run_until(
             Agent
-                .builder()
+                .v1()
                 .name("bamboo")
                 .on_receive_request(
                     async move |_: InitializeRequest, responder, _| {
@@ -282,7 +263,7 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
                     on_receive_request!(),
                 )
                 .on_receive_request(
-                    async move |request: NewSessionParams, responder, _| {
+                    async move |request: NewSessionRequest, responder, _| {
                         let result = for_new.new_session(request);
                         for_new.diagnostics.record(
                             Stage::SessionNew,
@@ -316,7 +297,7 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
                     on_receive_notification!(),
                 )
                 .on_receive_notification(
-                    async move |request: CancelRequest, _| {
+                    async move |request: CancelRequestNotification, _| {
                         for_request_cancel
                             .cancel_prompt(|active| active.request_id == request.request_id);
                         Ok(())
@@ -326,7 +307,7 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
                 .on_receive_request(
                     async move |request: PromptRequest, responder, connection| {
                         let requested_session = request.session_id.clone();
-                        let prompt = match endpoint.admit_prompt(request, responder.id()) {
+                        let prompt = match endpoint.admit_prompt(request, responder.id().clone()) {
                             Ok(prompt) => prompt,
                             Err(error) => {
                                 let known = endpoint.sessions.lock().known_id(&requested_session);
@@ -405,11 +386,7 @@ pub async fn serve(args: AcpArgs, data_dir: PathBuf) -> Result<(), String> {
 }
 
 impl Endpoint {
-    fn new_session(&self, params: NewSessionParams) -> Result<NewSessionResponse, Error> {
-        let NewSessionParams {
-            request,
-            system_prompt,
-        } = params;
+    fn new_session(&self, request: NewSessionRequest) -> Result<NewSessionResponse, Error> {
         if !request.cwd.is_absolute() || !request.cwd.is_dir() {
             return Err(invalid(
                 "ACP session cwd must be an existing absolute directory",
@@ -417,7 +394,7 @@ impl Endpoint {
         }
         if !request.mcp_servers.is_empty()
             || !request.additional_directories.is_empty()
-            || system_prompt.is_some()
+            || request.system_prompt.is_some()
         {
             return Err(invalid(
                 "Configure MCP, workspace scope and instructions in Bamboo",
@@ -451,7 +428,10 @@ impl Endpoint {
         if !self.sessions.lock().items.contains_key(&request.session_id) {
             return Err(invalid("unknown ACP session"));
         }
-        let value = request.value.0.as_ref();
+        let SessionConfigOptionValue::ValueId { value } = request.value else {
+            return Err(invalid("ACP model selection requires a model ID"));
+        };
+        let value = value.0.as_ref();
         let valid = request.config_id.0.as_ref() == "model"
             && (value == self.target.model
                 || value == format!("{}/{}", self.target.provider, self.target.model));
@@ -463,7 +443,7 @@ impl Endpoint {
         Ok(SetSessionConfigOptionResponse::new(self.config_options()))
     }
 
-    fn admit_prompt(&self, request: PromptRequest, request_id: Value) -> Result<Prompt, Error> {
+    fn admit_prompt(&self, request: PromptRequest, request_id: RequestId) -> Result<Prompt, Error> {
         let mut parts = Vec::new();
         for part in request.prompt {
             parts.push(match part {
