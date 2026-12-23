@@ -75,6 +75,10 @@ impl RoleReasoningProvider {
 
 #[async_trait]
 impl LLMProvider for RoleReasoningProvider {
+    fn masking_activity(&self) -> crate::masking::Activity {
+        self.inner.masking_activity()
+    }
+
     fn holds_unchecked_media(&self) -> bool {
         self.inner.holds_unchecked_media()
     }

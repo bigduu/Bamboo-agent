@@ -5,12 +5,16 @@
 //! string values irrespective of key names. Keys and protocol tokens can carry
 //! private data and remain outside this text-only policy.
 
+mod activity;
+pub use activity::Activity;
 mod encoded;
 mod policy;
+mod restore;
 use policy::Scan;
 pub use policy::{is_hold, MEDIA_HOLD, VISION_HOLD};
 pub use policy::{preview, Hold, Preview, Report};
 pub(crate) use policy::{Conversation, ProviderMasking};
+pub use restore::Restore;
 
 use bamboo_config::KeywordMaskingConfig;
 use serde_json::Value;

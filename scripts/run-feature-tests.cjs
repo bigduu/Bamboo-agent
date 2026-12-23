@@ -627,7 +627,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // owners. Existing feature gates and additive case ownership remain unchanged.
 // #3817 changes provider masking on ordinary request paths. Existing
 // litellm-wire-types gates and additive test ownership are unchanged.
-const FEATURE_SOURCE_SHA256 = "e0bc5a3f728433bf4c09f7bdf9bfef78b554d8421e9d4a7edbd8b05b31a153d4";
+// #3817 adds request-local restoration and counts in default LLM, Engine and
+// Server tests. No change to the feature gates or additive cases.
+const FEATURE_SOURCE_SHA256 = "d5f6267a114de783fdf5f27cf9b5b2ee59fb7acf641fadebc49d04c8445207e3";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

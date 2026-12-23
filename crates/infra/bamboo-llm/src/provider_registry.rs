@@ -727,6 +727,27 @@ impl ProviderRegistry {
         matches!(&state.origin, RegistryOrigin::Unmanaged) && state.providers.is_empty()
     }
 
+    /// One snapshot of this registry generation only. The default provider
+    /// and aliases may share a handle. Never call into providers under the lock.
+    pub fn masking_activity(&self) -> crate::masking::Activity {
+        let providers: Vec<_> = self
+            .state
+            .read()
+            .recover_poison()
+            .providers
+            .values()
+            .cloned()
+            .collect();
+        let mut seen = HashSet::new();
+        let mut activity = crate::masking::Activity::default();
+        for provider in &providers {
+            if seen.insert(Arc::as_ptr(provider) as *const ()) {
+                activity.merge(provider.masking_activity());
+            }
+        }
+        activity
+    }
+
     /// The catalog must enrich exactly the provider generation that admitted
     /// these IDs, including during account or model-list reloads.
     pub fn runtime_provider_snapshot(
