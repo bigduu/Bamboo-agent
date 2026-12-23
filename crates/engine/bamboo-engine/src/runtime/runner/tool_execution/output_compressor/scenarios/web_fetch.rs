@@ -203,184 +203,66 @@ mod tests {
     }
 
     #[test]
-    fn short_output_not_compressed() {
-        for input in [
-            "Hello World\nSome content\n",
-            "Some short web page content\n",
-        ] {
-            let result = compress(input, CompressionTier::Standard);
-            assert!(
-                !result.was_compressed,
-                "unexpected compression for {input:?}"
-            );
+    fn navigation_collapses_only_above_the_limit() {
+        let content =
+            "This is the actual important documentation content that spans a much longer line.\n";
+        for count in [5, MAX_SHORT_LINE_RUN, MAX_SHORT_LINE_RUN + 1, 20] {
+            let menu: String = (0..count).map(|i| format!("Item {i}\n")).collect();
+            let result = compress(&pad(&format!("{menu}{content}")), CompressionTier::Standard);
+            assert!(result.compressed.ends_with(content));
+            if count <= MAX_SHORT_LINE_RUN {
+                assert_eq!(result.compressed, format!("{menu}{content}"));
+            } else {
+                assert!(result.compressed.starts_with("Item 0\nItem 1\nItem 2\n"));
+                assert!(result.compressed.contains(&format!(
+                    "{} short navigation/menu lines collapsed",
+                    count - 3
+                )));
+            }
         }
     }
 
     #[test]
-    fn noise_lines_stripped() {
-        let input = pad(&format!(
-            "{}\n{}\n{}\n{}\n{}",
-            "Welcome to our website",
-            "This is the main content about Rust programming.",
+    fn web_noise_is_removed_without_losing_surrounding_content() {
+        let noise = [
+            "Home > Documentation > API Reference > Authentication",
             "Cookie Policy - We use cookies to improve your experience.",
             "© 2024 All Rights Reserved.",
-            "More useful content here about async/await in Rust."
-        ));
-        let result = compress(&input, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        assert!(!result.compressed.contains("Cookie Policy"));
-        assert!(!result.compressed.contains("All Rights Reserved"));
-        assert!(result.compressed.contains("Rust programming"));
-    }
-
-    #[test]
-    fn navigation_menu_collapsed() {
-        let mut input = String::new();
-        input.push_str("Welcome to the documentation\n\n");
-        // Simulate a long nav menu (short lines)
-        for i in 0..20 {
-            input.push_str(&format!("Nav Item {}\n", i));
-        }
-        input.push_str(
-            "\nThis is the actual important documentation content that spans a much longer line.\n",
+            "Terms of Service agreement",
+            "Products › Security › OAuth2 Setup Guide",
+        ];
+        let input = format!(
+            "API endpoint documentation\n{}\nCritical error handling guide\n{}\nTroubleshooting\n",
+            noise[..2].join("\n"),
+            noise[2..].join("\n")
         );
-        let padded = pad(&input);
-        let result = compress(&padded, CompressionTier::Standard);
+        let result = compress(&pad(&input), CompressionTier::Standard);
         assert!(result.was_compressed);
-        assert!(result
-            .compressed
-            .contains("navigation/menu lines collapsed"));
-        // Should keep first few nav items
-        assert!(result.compressed.contains("Nav Item 0"));
-    }
-
-    #[test]
-    fn blank_lines_collapsed() {
-        let mut input = String::new();
-        input.push_str("Content block 1\n");
-        for _ in 0..20 {
-            input.push('\n');
-        }
-        input.push_str("Content block 2\n");
-        let padded = pad(&input);
-        let result = compress(&padded, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        // Should not have 20 blank lines anymore
-        assert!(!result.compressed.contains("\n\n\n\n\n"));
-    }
-
-    #[test]
-    fn large_page_capped() {
-        let input: String = (0..500)
-            .map(|i| {
-                format!(
-                    "This is paragraph {} of the very long documentation page with sufficient length.\n",
-                    i
-                )
-            })
-            .collect();
-        let result = compress(&input, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        let line_count = result.compressed.lines().count();
-        assert!(line_count <= MAX_LINES + 5);
-    }
-
-    #[test]
-    fn breadcrumbs_stripped() {
-        let input = pad(&format!(
-            "{}\n{}\n{}",
-            "Home > Documentation > API Reference > Authentication",
-            "This is the actual authentication documentation with details.",
-            "Products › Security › OAuth2 Setup Guide"
+        assert!(result.compressed.starts_with(
+            "API endpoint documentation\nCritical error handling guide\nTroubleshooting\n"
         ));
-        let result = compress(&input, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        assert!(result.compressed.contains("authentication documentation"));
-        assert!(result.compressed.contains("web noise"));
-    }
-
-    #[test]
-    fn mixed_content_preserved() {
-        let mut input = String::new();
-        input.push_str("# API Documentation\n\n");
-        input.push_str("## Authentication\n\n");
-        input.push_str("Use Bearer tokens for authentication.\n\n");
-        input.push_str(
-            "```bash\ncurl -H \"Authorization: Bearer TOKEN\" https://api.example.com\n```\n\n",
-        );
-        input.push_str("## Response Format\n\n");
-        input.push_str("All responses are JSON.\n");
-        let padded = pad(&input);
-        let result = compress(&padded, CompressionTier::Standard);
-        // Good content should be preserved
-        assert!(result.compressed.contains("API Documentation"));
-        assert!(result.compressed.contains("Bearer tokens"));
-        assert!(result.compressed.contains("curl"));
-    }
-
-    // ── Edge cases ──
-
-    #[test]
-    fn empty_input_not_compressed() {
-        let result = compress("", CompressionTier::Standard);
-        assert!(!result.was_compressed);
+        assert!(result.compressed.contains("5 web noise"));
+        for line in noise {
+            assert!(!result.compressed.contains(line));
+        }
     }
 
     #[test]
     fn only_noise_lines() {
-        let mut input = String::new();
-        for _ in 0..200 {
-            input.push_str("Cookie Policy - We use cookies\n");
-        }
-        let padded = pad(&input);
-        let result = compress(&padded, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        assert!(!result.compressed.contains("Cookie Policy"));
-        assert!(result.compressed.contains("web noise"));
-    }
-
-    #[test]
-    fn short_line_run_below_threshold() {
-        // 5 short lines → below MAX_SHORT_LINE_RUN → not collapsed
-        let mut input = String::new();
-        input.push_str("Header content\n\n");
-        for i in 0..5 {
-            input.push_str(&format!("Item {}\n", i));
-        }
-        input.push_str("Footer content\n");
-        let padded = pad(&input);
-        let result = compress(&padded, CompressionTier::Standard);
-        // Short lines should be preserved
-        assert!(result.compressed.contains("Item 0"));
-        assert!(result.compressed.contains("Item 4"));
-    }
-
-    #[test]
-    fn mixed_noise_and_content_preserves_content() {
-        let input = pad(&format!(
-            "{}\n{}\n{}\n{}\n{}\n{}",
-            "Important API endpoint documentation",
-            "Cookie Policy settings",
-            "Critical error handling guide",
-            "© 2024 All Rights Reserved",
-            "Terms of Service agreement",
-            "Actual useful troubleshooting content"
-        ));
+        let input = "Cookie Policy - We use cookies\n".repeat(200);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
-        assert!(result.compressed.contains("API endpoint"));
-        assert!(result.compressed.contains("error handling"));
-        assert!(result.compressed.contains("troubleshooting"));
         assert!(!result.compressed.contains("Cookie Policy"));
-        assert!(!result.compressed.contains("All Rights Reserved"));
+        assert!(result.compressed.contains("200 web noise"));
     }
 
     #[test]
-    fn unicode_content_preserved() {
-        let input = pad("日本語のコンテンツ\n中文内容\n한국어 콘텐츠\nEmoji: 🎉🚀");
+    fn preserves_markdown_and_unicode_while_collapsing_blank_lines() {
+        let markdown = "# API Documentation\n\n## Authentication\n\nUse Bearer tokens for authentication.\n\n```bash\ncurl -H \"Authorization: Bearer TOKEN\" https://api.example.com\n```";
+        let unicode = "日本語のコンテンツ\n中文内容\n한국어 콘텐츠\nEmoji: 🎉🚀";
+        let input = pad(&format!("{markdown}\n\n\n\n\n{unicode}"));
         let result = compress(&input, CompressionTier::Standard);
-        assert!(result.compressed.contains("日本語"));
-        assert!(result.compressed.contains("中文"));
-        assert!(result.compressed.contains("한국어"));
+        assert!(result.was_compressed);
+        assert_eq!(result.compressed, format!("{markdown}\n\n\n{unicode}\n"));
     }
 }

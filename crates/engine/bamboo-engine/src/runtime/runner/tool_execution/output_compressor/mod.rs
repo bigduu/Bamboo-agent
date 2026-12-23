@@ -1545,75 +1545,41 @@ mod tests {
     // ── Context pressure tests ──
 
     #[test]
-    fn pressure_low_skips_light_tier() {
-        let pressure = ContextPressure {
-            usage_percent: 30,
-            remaining_tokens: 100_000,
-        };
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Light, Some(&pressure)),
-            CompressionTier::Passthrough
-        );
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Standard, Some(&pressure)),
-            CompressionTier::Standard
-        );
+    fn pressure_only_adjusts_light_tier() {
+        use CompressionTier::*;
+        for tier in [Passthrough, Light, Standard, Aggressive] {
+            assert_eq!(adjust_tier_for_pressure(tier, None), tier);
+            for (usage_percent, remaining_tokens, light) in [
+                (0, 200_000, Passthrough),
+                (10, 90_000, Passthrough),
+                (30, 100_000, Passthrough),
+                (49, 51_000, Passthrough),
+                (50, 50_000, Light),
+                (65, 50_000, Light),
+                (80, 20_000, Light),
+                (81, 19_000, Standard),
+                (90, 5_000, Standard),
+                (100, 0, Standard),
+            ] {
+                let pressure = ContextPressure {
+                    usage_percent,
+                    remaining_tokens,
+                };
+                let expected = if tier == Light { light } else { tier };
+                assert_eq!(
+                    adjust_tier_for_pressure(tier, Some(&pressure)),
+                    expected,
+                    "{tier:?} at {usage_percent}%"
+                );
+            }
+        }
     }
 
     #[test]
-    fn pressure_normal_uses_base_tier() {
-        let pressure = ContextPressure {
-            usage_percent: 65,
-            remaining_tokens: 50_000,
-        };
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Light, Some(&pressure)),
-            CompressionTier::Light
-        );
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Standard, Some(&pressure)),
-            CompressionTier::Standard
-        );
-    }
-
-    #[test]
-    fn pressure_high_promotes_light_to_standard() {
-        let pressure = ContextPressure {
-            usage_percent: 90,
-            remaining_tokens: 5_000,
-        };
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Light, Some(&pressure)),
-            CompressionTier::Standard
-        );
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Passthrough, Some(&pressure)),
-            CompressionTier::Passthrough
-        );
-    }
-
-    #[test]
-    fn pressure_none_uses_base_tier() {
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Light, None),
-            CompressionTier::Light
-        );
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Passthrough, None),
-            CompressionTier::Passthrough
-        );
-    }
-
-    // ── Tier classification edge cases ──
-
-    #[test]
-    fn classify_tier_empty_string() {
-        assert_eq!(classify_tier(""), CompressionTier::Passthrough);
-    }
-
-    #[test]
-    fn classify_tier_short_string() {
-        assert_eq!(classify_tier("hello world"), CompressionTier::Passthrough);
+    fn classify_tier_small_inputs_pass_through() {
+        for input in ["", "hello world"] {
+            assert_eq!(classify_tier(input), CompressionTier::Passthrough);
+        }
     }
 
     #[test]
@@ -1623,54 +1589,6 @@ mod tests {
         let big = words.join(" ");
         let tier = classify_tier(&big);
         assert_eq!(tier, CompressionTier::Aggressive);
-    }
-
-    // ── Pressure boundary edge cases ──
-
-    #[test]
-    fn pressure_boundaries_for_light_compression() {
-        for (usage_percent, remaining_tokens, expected) in [
-            (0, 200_000, CompressionTier::Passthrough),
-            (49, 51_000, CompressionTier::Passthrough),
-            (50, 50_000, CompressionTier::Light),
-            (80, 20_000, CompressionTier::Light),
-            (81, 19_000, CompressionTier::Standard),
-            (100, 0, CompressionTier::Standard),
-        ] {
-            let pressure = ContextPressure {
-                usage_percent,
-                remaining_tokens,
-            };
-            assert_eq!(
-                adjust_tier_for_pressure(CompressionTier::Light, Some(&pressure)),
-                expected,
-                "usage {usage_percent}% with {remaining_tokens} tokens left"
-            );
-        }
-    }
-
-    #[test]
-    fn pressure_does_not_change_aggressive() {
-        let low = ContextPressure {
-            usage_percent: 10,
-            remaining_tokens: 90_000,
-        };
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Aggressive, Some(&low)),
-            CompressionTier::Aggressive
-        );
-    }
-
-    #[test]
-    fn pressure_does_not_change_standard_at_low() {
-        let low = ContextPressure {
-            usage_percent: 10,
-            remaining_tokens: 90_000,
-        };
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Standard, Some(&low)),
-            CompressionTier::Standard
-        );
     }
 
     // ── Light compression edge cases ──
