@@ -1352,6 +1352,57 @@ URLs, signed thinking and opaque blobs have exclusions. A rule cannot
 guarantee removal from every field. In particular, JSON encoded inside a
 string is scanned as text and a match can alter its structure.
 
+### Restore an agent reply or a local file path
+
+Host owners can enable two independent options under `keyword_masking.presets_v2`
+in the model policy. Both default to false. For example,
+
+```json
+{
+  "entries": [],
+  "presets_v2": {
+    "actions": { "email": "mask", "path": "mask", "credential_mode": "block" },
+    "restore_replies": true,
+    "restore_file_paths": true
+  }
+}
+```
+
+* `restore_replies` lets the Host restore exact aliases in ordinary agent
+  replies. An email such as `alex@example.invalid` can travel as
+  `[EMAIL_a1b2…]` and appear locally as the original. Unambiguous manual
+  substitutions use distinct `[MANUAL_…]` aliases on this route. Previews
+  still show `[MASKED]` for manual rules. If manual rules hide secrets,
+  leave reply restoration off. Use the credential preset to block them.
+* `restore_file_paths` only restores entire PATH or USER segments in the
+  top-level `file_path` of native Read, Edit and Write or `path` of native Glob.
+  For example, `/Users/[PATH_3af2…]/notes.txt` can resolve to
+  `/Users/demo/notes.txt` before normal validation and permissions.
+  Custom tools with the same names, shell commands and external tools
+  receive no substitutions from this setting.
+
+Aliases here are abbreviated. Only values issued for the current agent
+request are eligible. The in-memory map holds up to 4,096 values, 4 KiB
+each, 1 MiB total. It is discarded after processing that response. No
+credential preset, reasoning, signature or protocol event is restored.
+Local history, the UI, logs and exports may contain the restored text.
+
+Ordinary text streams until the first known alias. The Host buffers the
+remaining text to check the whole reply. It leaves aliases unchanged if
+masking the proposed text would not reproduce the model's text exactly,
+if the reply exceeds 1 MiB, or if it contains link, image or HTML markers.
+This also protects against context changes such as a bare home folder
+name echoed outside its path. File paths undergo the same replay check.
+
+The owner-only `GET /api/v1/bamboo/keyword-masking` returns `activity`
+for the currently loaded providers. `requests` counts request preparations
+with replacements, including rebuilt retries. `replacements` and
+`by_category` count substitutions. `restored_text` and
+`restored_tool_arguments` count restored occurrences, including repeats.
+Preview and blocked requests do not increment these counters. Reloading a
+provider resets its totals. The activity object contains no samples,
+aliases, rules or session identifiers.
+
 ### Preview manual rules
 
 Host owners can POST JSON to `/api/v1/bamboo/keyword-masking/preview`.

@@ -1847,3 +1847,46 @@ async fn headless_stream_disconnect_signature_releases_reserved_wait_for_origina
         assert!(output.tool_calls.is_empty());
     }
 }
+
+#[tokio::test(start_paused = true)]
+async fn masking_withheld_text_advances_semantic_clock_but_pings_do_not() {
+    for text in [true, false] {
+        let mut context = timeout_context(30, 10, 10);
+        context.stage_initial_reasoning = true;
+        let input = stream::iter(0..5).then(move |_| async move {
+            tokio::time::sleep(Duration::from_secs(4)).await;
+            Ok(if text {
+                LLMChunk::Token("a".into())
+            } else {
+                LLMChunk::TransportActivity
+            })
+        });
+        let buffered = context
+            .observe_answer_before_masking(Box::pin(input))
+            .map(|_| Ok(LLMChunk::TransportActivity))
+            .chain(stream::iter([
+                Ok(LLMChunk::Token("checked".into())),
+                Ok(LLMChunk::Done),
+            ]));
+        let result = super::consume_llm_stream_for_round(
+            Box::pin(buffered),
+            None,
+            &CancellationToken::new(),
+            "masking",
+            &context,
+            None,
+        )
+        .await;
+        if text {
+            assert_eq!(
+                result.map_err(|failure| failure.error).unwrap().content,
+                "checked"
+            );
+        } else {
+            assert!(matches!(
+                result.err().unwrap().error,
+                AgentError::StreamTimeout(_)
+            ));
+        }
+    }
+}

@@ -3294,6 +3294,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             return Err(error);
         }
     };
+    // Use only the map produced by this accepted bootstrap. Filter visible
+    // tokens before either realtime delivery or buffered transcript assembly.
+    let stream = completion.masking_stream(timeout_context.observe_answer_before_masking(stream));
     let stream: bamboo_llm::LLMStream = if let Some(model_started) = model_started {
         let mut started = Some(model_started);
         Box::pin(stream.inspect(move |chunk| {

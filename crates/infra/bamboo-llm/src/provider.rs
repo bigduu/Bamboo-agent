@@ -1443,6 +1443,12 @@ impl RequestToolSelection {
 /// ```
 #[async_trait]
 pub trait LLMProvider: Send + Sync {
+    /// Aggregate counts for this provider instance. Never return source values
+    /// or placeholders. Custom providers without masking have no activity.
+    fn masking_activity(&self) -> crate::masking::Activity {
+        Default::default()
+    }
+
     /// Check before any image conversion, including dispatch to an auxiliary
     /// provider. The final request is also checked independently.
     fn holds_unchecked_media(&self) -> bool {
@@ -1853,6 +1859,10 @@ struct QueuedBudgetProvider {
 
 #[async_trait]
 impl LLMProvider for QueuedBudgetProvider {
+    fn masking_activity(&self) -> crate::masking::Activity {
+        self.inner.masking_activity()
+    }
+
     fn holds_unchecked_media(&self) -> bool {
         self.inner.holds_unchecked_media()
     }

@@ -4,6 +4,72 @@ use actix_web::{test, web, App};
 use tempfile::tempdir;
 
 #[actix_web::test]
+async fn keyword_masking_activity_counts_only_current_host_handles_once() {
+    use bamboo_llm::{masking::Activity, LLMProvider};
+    use std::sync::Arc;
+
+    struct Fixture;
+    #[async_trait::async_trait]
+    impl LLMProvider for Fixture {
+        fn masking_activity(&self) -> Activity {
+            Activity {
+                requests: 1,
+                replacements: 3,
+                restored_text: 2,
+                restored_tool_arguments: 1,
+                by_category: [("PATH".into(), 3)].into(),
+            }
+        }
+
+        async fn chat_stream(
+            &self,
+            _: &[bamboo_domain::Message],
+            _: &[bamboo_domain::ToolSchema],
+            _: Option<u32>,
+            _: &str,
+        ) -> bamboo_llm::provider::Result<bamboo_llm::LLMStream> {
+            unreachable!("reading activity must not send a model request")
+        }
+    }
+
+    let dir = tempdir().unwrap();
+    let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(configure_routes),
+    )
+    .await;
+    let first = Arc::new(Fixture);
+    state
+        .provider_registry
+        .insert("first".into(), first.clone());
+    state.provider_registry.insert("alias".into(), first);
+    state
+        .provider_registry
+        .insert("second".into(), Arc::new(Fixture));
+    let req = test::TestRequest::get()
+        .uri("/api/v1/bamboo/keyword-masking")
+        .peer_addr("127.0.0.1:1234".parse().unwrap())
+        .insert_header((header::HOST, "localhost:9562"))
+        .to_request();
+    let response = test::call_service(&app, req).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    let data: serde_json::Value = test::read_body_json(response).await;
+    assert_eq!(
+        data["activity"],
+        serde_json::json!({
+            "requests":2, "replacements":6, "restored_text":4,
+            "restored_tool_arguments":2, "by_category":{"PATH":6}
+        })
+    );
+}
+
+#[actix_web::test]
 async fn keyword_masking_presets_use_isolated_drafts_and_hold_without_payloads() {
     let dir = tempdir().unwrap();
     let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
@@ -72,6 +138,7 @@ async fn keyword_masking_presets_use_isolated_drafts_and_hold_without_payloads()
         }
     }
     assert_eq!(state.config.read().await.keyword_masking.presets_v2, None);
+    assert_eq!(state.provider_registry.masking_activity().requests, 0);
     for invalid in [
         serde_json::json!({"text":sample,"presets_v2":{"actions":{}}}),
         serde_json::json!({"version":2,"text":sample,"entries":[]}),
@@ -164,7 +231,8 @@ async fn keyword_masking_model_policy_and_legacy_routes_require_owner() {
     let policy = json!({"entries": [],"presets_v2":{
         "actions":{"path":"mask","credential_mode":"block","person":"warn","phone":"mask",
             "address":"mask","email":"mask","username":"mask","china_resident_id":"mask"},
-        "accounts":["fixture-user"],"folder_names":[marker],"strict":true
+        "accounts":["fixture-user"],"folder_names":[marker],"strict":true,
+        "restore_replies":true,"restore_file_paths":true
     }});
     let local = |method, uri: &str| {
         test::TestRequest::default()

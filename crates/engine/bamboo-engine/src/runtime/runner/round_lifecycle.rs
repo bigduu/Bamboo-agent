@@ -416,6 +416,7 @@ pub(super) struct RoundToolDispatch {
 }
 
 pub(crate) struct RoundLlmExecutionOutput {
+    pub(super) restore: bamboo_llm::masking::Restore,
     pub stream_output: StreamHandlingOutput,
     pub(super) tool_dispatch: RoundToolDispatch,
     pub standalone_supervisor_spawn: bool,
@@ -938,6 +939,7 @@ async fn execute_observed_round(
     );
 
     Ok(RoundLlmExecutionOutput {
+        restore: completion.take_masking_restore(),
         stream_output,
         standalone_supervisor_spawn:
             super::session_setup::tool_schemas::offers_standalone_supervisor_spawn(

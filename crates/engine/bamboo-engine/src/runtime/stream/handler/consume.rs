@@ -309,7 +309,12 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
         let mut flush = false;
         let mut retry = Err("not_disconnect");
         let mut pulse = false;
-        if staging {
+        let answer_progress = timeout_context.take_answer_progress();
+        if staging && answer_progress {
+            barrier = "answer";
+            staging = false;
+            flush = !state.reasoning().is_empty();
+        } else if staging {
             match &chunk_result {
                 Ok(LLMChunk::ReasoningToken(token))
                     if state.reasoning().len().saturating_add(token.len())
@@ -361,7 +366,7 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
             if replaced {
                 started_at = now;
             }
-            if classify_semantic_progress(chunk) {
+            if answer_progress || classify_semantic_progress(chunk) {
                 last_semantic_at = Some(now);
             } else if !replaced
                 && now >= semantic_deadline
