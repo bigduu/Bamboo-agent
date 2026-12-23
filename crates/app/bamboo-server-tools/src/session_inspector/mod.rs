@@ -197,7 +197,11 @@ impl Tool for SessionInspectorTool {
         }
         match self.access {
             SessionHistoryAccess::SelfOnly if self.tool_name == SESSION_HISTORY_CURRENT_TOOL_NAME => {
-                "Read-only search and bounded retrieval over the current Bamboo Session's own stored messages, including compressed history. Use search_current, then read_around or read_current for complete turns, or read_slice for character pages of one oversized message. Ordinary roots can also search visible paired command arguments literally (omit ranking) and use read_slice with the returned argument id and offset. Scope comes from the runtime."
+                concat!(
+                    "Read-only access to this runtime Session's stored messages including compressed history. ",
+                    "Use search_current then read_around or read_current for complete turns. ",
+                    "Ordinary Roots can also search visible paired command arguments literally without ranking.",
+                )
             }
             SessionHistoryAccess::SelfOnly => {
                 "Read-only search and bounded exact-turn retrieval over the current Bamboo Session's own stored messages, including compressed history. Scope is derived from trusted runtime context; no Session ID or compressed-state recovery is accepted from the caller. Use search_current, then read_around or read_current; raw Session history is transcript authority while memory is selective and may be stale."
@@ -275,14 +279,14 @@ impl Tool for SessionInspectorTool {
                         "maxLength": 512,
                         "description": "Literal or lexical message-content query."
                     },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Maximum search matches or logical turns to return. read_current has a hard maximum of 20 turns." },
-                    "cursor": { "type": "string", "maxLength": 4096, "description": "Opaque continuation cursor returned by read_current." },
-                    "direction": { "type": "string", "enum": ["backward", "forward"], "description": "Pagination direction for read_current (default backward)." },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50, "description": "Matches or turns. read_current allows at most 20 turns." },
+                    "cursor": { "type": "string", "maxLength": 4096, "description": "Opaque read_current continuation." },
+                    "direction": { "type": "string", "enum": ["backward", "forward"], "description": "read_current defaults to backward." },
                     "max_chars": { "type": "integer", "minimum": 1, "maximum": 20000, "description": "Hard character budget for exact content and tool arguments (default 12000)." },
-                    "archived_only": { "type": "boolean", "description": "For read_current, select only logical turns containing archived messages while retaining active companion messages needed for turn/tool-chain atomicity." },
+                    "archived_only": { "type": "boolean", "description": "read_current turns with archived messages, including active companions to keep tool chains intact." },
                     "message_id": { "type": "string", "minLength": 1, "maxLength": 512, "description": "Message ID returned by search_current to anchor read_around." },
-                    "before_turns": { "type": "integer", "minimum": 0, "maximum": 5, "description": "Complete turns before the anchor (default 1)." },
-                    "after_turns": { "type": "integer", "minimum": 0, "maximum": 5, "description": "Complete turns after the anchor (default 1)." }
+                    "before_turns": { "type": "integer", "minimum": 0, "maximum": 5, "description": "Prior complete turns (default 1)." },
+                    "after_turns": { "type": "integer", "minimum": 0, "maximum": 5, "description": "Following complete turns (default 1)." }
                 },
                 "required": ["action"],
                 "additionalProperties": false
@@ -295,21 +299,20 @@ impl Tool for SessionInspectorTool {
                     "read_around",
                     "read_slice"
                 ]);
-                properties["action"]["description"] = json!(
-                    "Search or page current Session history. Use read_slice for bounded text from one message."
-                );
+                properties["action"]["description"] =
+                    json!("Use read_slice to page one oversized message.");
                 properties["ranking"] = json!({
                     "type":"string", "enum":["relevance"],
-                    "description":"Optional for search_current. Rank complete turns by related words, file paths or task IDs (up to 8 hits, 1024 tokens). Use read_around or read_slice on a hit ID to verify original evidence. Omit for literal or lexical search."
+                    "description":"search_current ranks related terms, paths or task IDs by turn (8 hits, 1024 tokens max). Verify via read_around or read_slice. Omit for literal or lexical search."
                 });
                 properties["message_id"]["description"] =
-                    json!("Current-Session message ID for read_around or read_slice. For kind=arguments hits use read_slice with the returned id (<assistant-id>.args.<zero-based call index>).");
+                    json!("Hit ID for read_around or read_slice. For kind=arguments use read_slice with returned ID (<assistant-id>.args.<zero-based call index>) and offset.");
                 properties["offset"] = json!({
                     "type": "integer", "minimum": 0,
-                    "description": "For read_slice, zero-based Unicode scalar offset (default 0). Use next_offset to continue."
+                    "description": "read_slice zero-based Unicode scalar index (default 0). Resume with next_offset."
                 });
                 properties["max_chars"]["description"] = json!(
-                    "Hard character budget. read_current/read_around default to 12000; read_slice defaults to 2000 and pages saved text plus additional user multipart text joined with blank lines."
+                    "Hard cap. Default 12000 for read_current/read_around, 2000 for read_slice (saved text and user multipart text joined by blank lines)."
                 );
             }
             return schema;
