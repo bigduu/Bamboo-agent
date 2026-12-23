@@ -13,6 +13,7 @@ use futures::Stream;
 use serde::Serialize;
 
 mod chat_input;
+mod prompt_lines;
 pub use chat_input::ChatInput;
 use std::future::Future;
 use std::pin::Pin;
@@ -320,6 +321,7 @@ pub struct CompletionDiagnostics {
     tools_disabled: bool,
     observe_private_retry: bool,
     measure_chat_input: bool,
+    prompt_lines: Option<Arc<prompt_lines::PromptLines>>,
     single_answer: bool,
 }
 
