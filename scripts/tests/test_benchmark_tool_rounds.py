@@ -1,6 +1,8 @@
 """Offline contract checks for the CLI tool-round benchmark."""
 
 import runpy
+import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -11,6 +13,40 @@ probe = runpy.run_path(
 
 
 class ToolRounds(unittest.TestCase):
+    def test_exit_metrics_require_terminal_rows_exact_ids_and_aggregates(self):
+        plan = [[("discover_capabilities", {})], [("Read", {})]]
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / "metrics.db"
+            with closing(sqlite3.connect(path)) as db:
+                db.executescript("""
+                    CREATE TABLE session_metrics(session_id, status, total_rounds, tool_call_count);
+                    CREATE TABLE round_metrics(session_id, round_id, status);
+                    CREATE TABLE tool_call_metrics(session_id, round_id, tool_call_id, tool_name, success);
+                    INSERT INTO session_metrics VALUES ('s', 'completed', 3, 1);
+                    INSERT INTO round_metrics VALUES ('s', 1, 'success'), ('s', 2, 'success'), ('s', 3, 'success');
+                    INSERT INTO tool_call_metrics VALUES ('s', 2, 'call_2_0', 'Read', 1);
+                """)
+                probe["audit_metrics"](path, plan, "s")
+                snapshot = sqlite3.connect(":memory:")
+                self.addCleanup(snapshot.close)
+                db.backup(snapshot)
+                for mutation in (
+                    "UPDATE session_metrics SET status='running'",
+                    "UPDATE session_metrics SET tool_call_count=2",
+                    "UPDATE round_metrics SET status='running' WHERE round_id=3",
+                    "UPDATE tool_call_metrics SET tool_call_id='unexpected'",
+                    "UPDATE tool_call_metrics SET success=NULL",
+                    "DELETE FROM tool_call_metrics",
+                ):
+                    with self.subTest(mutation=mutation):
+                        db.execute(mutation)
+                        db.commit()
+                        with self.assertRaisesRegex(
+                            RuntimeError, "incomplete exit metrics"
+                        ):
+                            probe["audit_metrics"](path, plan, "s")
+                        snapshot.backup(db)
+
     def test_command_batch_and_mixed_barrier_have_distinct_scheduling(self):
         with tempfile.TemporaryDirectory() as root:
             plan = probe["batches"](Path(root), 1, False)

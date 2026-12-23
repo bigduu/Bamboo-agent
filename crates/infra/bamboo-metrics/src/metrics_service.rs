@@ -76,6 +76,15 @@ impl MetricsService {
         self.collector.clone()
     }
 
+    /// Stop this Host's collector and wait for accepted writes to finish.
+    /// Individual storage failures are logged by the best-effort collector.
+    pub async fn shutdown(&self) -> Result<(), MetricsError> {
+        // Allow one SQLite busy timeout (5 s) plus time to release the writer.
+        tokio::time::timeout(std::time::Duration::from_secs(6), self.collector.shutdown())
+            .await
+            .map_err(|_| MetricsError::Task("metrics drain timed out".into()))?
+    }
+
     pub async fn summary(
         &self,
         start_date: Option<NaiveDate>,

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use bamboo_agent_core::AgentEvent;
 use chrono::{DateTime, Duration, Utc};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::storage::{
     MetricsError, MetricsMutation, MetricsStorage, MetricsWrite, ToolCallCompletion,
@@ -15,6 +15,7 @@ use crate::types::{
 
 #[derive(Debug)]
 enum CollectorCommand {
+    Shutdown,
     Mutation(MetricsWrite),
     PromptMemoryExposure {
         observation: PromptMemoryExposureObservation,
@@ -61,6 +62,7 @@ impl Drop for PruneScheduler {
 pub struct MetricsCollector {
     tx: mpsc::UnboundedSender<CollectorCommand>,
     _scheduler: Arc<PruneScheduler>,
+    drained: watch::Receiver<bool>,
     #[cfg(test)]
     received_count: Arc<std::sync::atomic::AtomicUsize>,
 }
@@ -68,6 +70,7 @@ pub struct MetricsCollector {
 impl MetricsCollector {
     pub fn spawn(storage: Arc<dyn MetricsStorage>, retention_days: u32) -> Self {
         let (tx, mut rx) = mpsc::unbounded_channel::<CollectorCommand>();
+        let (finished, drained) = watch::channel(false);
         #[cfg(test)]
         let received_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         #[cfg(test)]
@@ -97,6 +100,13 @@ impl MetricsCollector {
                     }
                     Self::flush_mutations(storage.as_ref(), std::mem::take(&mut pending)).await;
                     let outcome = match command {
+                        CollectorCommand::Shutdown => {
+                            // Stop admission even if idle producers outlive the Host.
+                            // Finish the current buffer and everything accepted before
+                            // close, including commands queued behind this marker.
+                            rx.close();
+                            Ok(())
+                        }
                         CollectorCommand::PromptMemoryExposure { observation } => {
                             storage.record_prompt_memory_exposure(&observation).await
                         }
@@ -159,15 +169,29 @@ impl MetricsCollector {
             storage.release_collector_writer().await;
             tracing::debug!(target: "bamboo.metrics_sqlite", phase = "metrics_drained",
                 release_us = closing.elapsed().as_micros() as u64, "Metrics collector drained");
+            finished.send_replace(true);
         });
 
         let scheduler = Self::schedule_prune(tx.downgrade(), consumer, retention_days);
         Self {
             tx,
             _scheduler: Arc::new(scheduler),
+            drained,
             #[cfg(test)]
             received_count,
         }
+    }
+
+    /// Host shutdown waits for the consumer, including writer release. A cancelled
+    /// waiter leaves the drain running. Concurrent and later callers share its result.
+    pub(crate) async fn shutdown(&self) -> Result<(), MetricsError> {
+        let _ = self.tx.send(CollectorCommand::Shutdown);
+        self.drained
+            .clone()
+            .wait_for(|done| *done)
+            .await
+            .map(|_| ())
+            .map_err(|_| MetricsError::Task("metrics collector stopped before drain".into()))
     }
 
     async fn flush_mutations(storage: &dyn MetricsStorage, mutations: Vec<MetricsWrite>) {

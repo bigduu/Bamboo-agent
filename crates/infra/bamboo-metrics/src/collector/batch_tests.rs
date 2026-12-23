@@ -494,6 +494,47 @@ async fn burst_of_256_independent_sessions_drains_complete_rounds_and_tools() {
 }
 
 #[tokio::test]
+async fn cancelled_shutdown_waiter_keeps_the_accepted_suffix_and_shared_completion() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("metrics.db");
+    let storage = Arc::new(SqliteMetricsStorage::new(&path));
+    let collector = MetricsCollector::spawn(storage, 90);
+    collector.reconcile_startup(&[], vec![]).await.unwrap();
+    let writer = rusqlite::Connection::open(&path).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let now = Utc::now();
+    collector.execute_sync_mismatch("first", now);
+    // The consumer cannot reach the stop marker until the first write finishes.
+    assert!(
+        tokio::time::timeout(StdDuration::from_millis(50), collector.shutdown())
+            .await
+            .is_err()
+    );
+    assert!(!collector.tx.is_closed());
+    for _ in 0..MAX_METRICS_BATCH_SIZE * 2 {
+        collector.execute_sync_mismatch("suffix", now);
+    }
+    writer.execute_batch("COMMIT").unwrap();
+    drop(writer);
+    let other = collector.clone();
+    tokio::time::timeout(StdDuration::from_secs(10), async {
+        tokio::try_join!(collector.shutdown(), other.shutdown()).unwrap();
+        assert!(collector.tx.is_closed());
+        collector.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+    let summary = SqliteMetricsStorage::new(path)
+        .summary(MetricsDateFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        summary.total_sync_mismatches,
+        1 + MAX_METRICS_BATCH_SIZE as u64 * 2
+    );
+}
+
+#[tokio::test]
 async fn final_owner_drop_preserves_in_flight_segment_and_channel_suffix() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("metrics.db");
