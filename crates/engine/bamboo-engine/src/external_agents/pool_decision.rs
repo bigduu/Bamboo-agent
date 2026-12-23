@@ -5,6 +5,8 @@ use chrono::{DateTime, Utc};
 use serde::Serialize;
 use std::{collections::BTreeSet, sync::Mutex};
 
+pub(crate) const MAX_BINDINGS: usize = 32;
+
 #[derive(Clone, Debug, Serialize)]
 pub struct PoolDecision {
     pub observed_at: DateTime<Utc>,

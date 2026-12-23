@@ -1125,6 +1125,11 @@ response includes the server time in `observed_at` and `last_decision`, which
 is null until this Host makes a scheduling decision. Restarting clears it.
 Check the decision’s own timestamp, role and pool before using the result.
 
+- `pool_bindings` maps roles to pools on the active runner, including roles
+  with no eligible workers. Fixed routes take precedence and are excluded.
+  An empty object means no pool mappings. A missing or null field means
+  unknown, including unsafe identifiers, conflicting runners or more than
+  32 bindings. No worker identity or dispatch is implied by a mapping.
 - `candidates` counts permitted destinations and `eligible` counts those that
   passed the placement checks. A successful dispatch can still have rejected
   candidates. Their reasons appear in `blockers`.
