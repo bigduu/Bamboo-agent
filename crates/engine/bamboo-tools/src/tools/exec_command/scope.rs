@@ -151,13 +151,12 @@ impl ExecCommandScope {
     pub(super) fn record_observation(
         &self,
         session: &str,
-        result: &mut super::ExecSessionResult,
+        result: &super::ExecSessionResult,
         cmd: &str,
     ) {
         let mut state = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if !state.stopped && state.headless_root.as_deref() == Some(session) {
-            let allow_prompt = state.acceptance_review_after_commands.is_none();
-            state.observations.record(result, allow_prompt);
+            state.observations.record(result);
             let tracked = state.recording(session);
             let State {
                 receipts,

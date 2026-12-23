@@ -4,8 +4,6 @@
 use super::{ExecSessionResult, ToolError};
 use serde::{Deserialize, Serialize};
 
-const REQUEST: &str = "Before relying on an untested high-impact rule, identify a plausible alternative. Use your next authorized read of independent data as a test: add assumption={\"expected\":\"...\",\"alternative\":\"...\"} to exec_command with two distinct predicted output lines. Print only the observed value. Do not echo predictions or reuse the implementation. Skip if already supported or no material uncertainty.";
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Prediction {
@@ -74,6 +72,7 @@ impl Prediction {
 #[derive(Default, Serialize)]
 pub(super) struct Stats {
     foreground_successes: usize,
+    // Kept false for readers of the existing run.json schema.
     prompted: bool,
     submitted: usize,
     expected: usize,
@@ -84,7 +83,7 @@ pub(super) struct Stats {
 }
 
 impl Stats {
-    pub(super) fn record(&mut self, result: &mut ExecSessionResult, allow_prompt: bool) {
+    pub(super) fn record(&mut self, result: &ExecSessionResult) {
         if succeeded(result) {
             self.foreground_successes += 1;
         }
@@ -97,14 +96,6 @@ impl Stats {
                 Check::SharedLiteral => self.shared_literal += 1,
                 Check::Inconclusive => self.inconclusive += 1,
             }
-        } else if allow_prompt
-            && self.submitted == 0
-            && !self.prompted
-            && self.foreground_successes == 2
-            && succeeded(result)
-        {
-            result.assumption_request = Some(REQUEST);
-            self.prompted = true;
         }
     }
 }

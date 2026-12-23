@@ -515,7 +515,6 @@ impl PolledShellState {
         let (status, exit_code) = output.completion.unwrap_or(("running", None));
         ExecSessionResult {
             assumption_check: None,
-            assumption_request: None,
             command_id: self.command_id,
             session_id: output.completion.is_none().then(|| shell_id.to_owned()),
             status,
@@ -637,7 +636,6 @@ pub(super) async fn read_retained_output(
         .unwrap_or(("running", None));
     Ok(result_outcome(&ExecSessionResult {
         assumption_check: None,
-        assumption_request: None,
         command_id: state.command_id,
         session_id: None,
         status,
@@ -895,8 +893,6 @@ pub(crate) async fn pump_polled_stream(
 struct ExecSessionResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     assumption_check: Option<assumption::Check>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    assumption_request: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     command_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1359,7 +1355,7 @@ impl Tool for ExecCommandTool {
                 .as_ref()
                 .map(|p| p.observe(&parsed.cmd, &result));
             if let Some(scope) = ExecCommandScope::current() {
-                scope.record_observation(owner, &mut result, &parsed.cmd);
+                scope.record_observation(owner, &result, &parsed.cmd);
             }
         }
         Ok(result_outcome(&result))
