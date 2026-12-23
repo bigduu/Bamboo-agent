@@ -4695,7 +4695,7 @@ pub enum CommandPaletteTrigger {
 #[derive(Clone, Debug, PartialEq)]
 pub enum CommandPaletteEntry {
     Builtin(ActionId),
-    Server(CommandItem),
+    Server(Box<CommandItem>),
 }
 
 impl CommandPaletteEntry {
@@ -4919,7 +4919,7 @@ fn merged_command_palette_entries(commands: Vec<CommandItem>) -> Vec<CommandPale
     for command in commands {
         let key = (command.command_type.to_lowercase(), command.name.clone());
         if seen.insert(key) {
-            entries.push(CommandPaletteEntry::Server(command));
+            entries.push(CommandPaletteEntry::Server(Box::new(command)));
         }
     }
     entries
@@ -18619,8 +18619,8 @@ impl App {
             CommandPaletteEntry::Builtin(action) => self.run_builtin_palette_action(action),
             CommandPaletteEntry::Server(command) => {
                 match command.command_type.to_ascii_lowercase().as_str() {
-                    "prompt" | "workflow" => self.resolve_command_into_composer(command),
-                    "skill" | "mcp" => self.insert_slash_command(command),
+                    "prompt" | "workflow" => self.resolve_command_into_composer(*command),
+                    "skill" | "mcp" => self.insert_slash_command(*command),
                     _ => {
                         if let Some(palette) = self.command_palette.as_mut() {
                             palette.error = Some("Unsupported server command type".to_string());
@@ -18656,7 +18656,7 @@ impl App {
         };
         let session_id = palette.session_id.clone();
         let arguments = palette.arguments().to_string();
-        let command_key = CommandPaletteEntry::Server(command.clone()).key();
+        let command_key = CommandPaletteEntry::Server(Box::new(command.clone())).key();
         palette.epoch = epoch;
         palette.resolving = true;
         palette.resolving_key = Some(command_key.clone());
@@ -19129,8 +19129,8 @@ mod command_palette_tests {
     fn slash_query_filters_live_while_preserving_arguments() {
         let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
         let entries = vec![
-            CommandPaletteEntry::Server(command("review", "prompt", "workspace")),
-            CommandPaletteEntry::Server(command("release", "workflow", "project")),
+            CommandPaletteEntry::Server(Box::new(command("review", "prompt", "workspace"))),
+            CommandPaletteEntry::Server(Box::new(command("release", "workflow", "project"))),
         ];
         install_test_palette(
             &mut app,
@@ -19450,7 +19450,7 @@ mod command_palette_tests {
         app.chat.textarea.insert_str("original");
         app.chat.textarea.move_cursor(CursorMove::Jump(0, 3));
         let workflow = command("release", "workflow", "project");
-        let entry = CommandPaletteEntry::Server(workflow.clone());
+        let entry = CommandPaletteEntry::Server(Box::new(workflow.clone()));
         install_test_palette(
             &mut app,
             CommandPaletteTrigger::Slash,
@@ -19494,7 +19494,7 @@ mod command_palette_tests {
         app.chat.textarea.insert_str("untouched");
         let before = ComposerSnapshot::capture(&app.chat);
         let prompt = command("review", "prompt", "workspace");
-        let entry = CommandPaletteEntry::Server(prompt.clone());
+        let entry = CommandPaletteEntry::Server(Box::new(prompt.clone()));
         install_test_palette(
             &mut app,
             CommandPaletteTrigger::Slash,
@@ -19534,7 +19534,7 @@ mod command_palette_tests {
         app.chat.textarea.move_cursor(CursorMove::Jump(0, 2));
         let before = ComposerSnapshot::capture(&app.chat);
         let prompt = command("review", "prompt", "workspace");
-        let entry = CommandPaletteEntry::Server(prompt);
+        let entry = CommandPaletteEntry::Server(Box::new(prompt));
         install_test_palette(
             &mut app,
             CommandPaletteTrigger::Slash,
@@ -19575,7 +19575,7 @@ mod command_palette_tests {
                 &mut app,
                 CommandPaletteTrigger::Slash,
                 "inspect src/main.rs",
-                vec![CommandPaletteEntry::Server(server)],
+                vec![CommandPaletteEntry::Server(Box::new(server))],
             );
 
             app.activate_command_palette_selection();

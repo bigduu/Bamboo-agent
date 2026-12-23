@@ -2614,11 +2614,11 @@ impl SkillStore {
         HashMap<SkillId, Arc<CapturedSkill>>,
     ) {
         #[derive(Debug)]
-        enum Candidate {
-            Valid(LoadedSkillRecord),
-            Invalid(FailedSkillRecord),
+        enum Candidate<'a> {
+            Valid(&'a LoadedSkillRecord),
+            Invalid(&'a FailedSkillRecord),
         }
-        impl Candidate {
+        impl Candidate<'_> {
             fn source(&self) -> SkillDirectorySource {
                 match self {
                     Self::Valid(record) => record.source,
@@ -2702,14 +2702,14 @@ impl SkillStore {
             }
         }
 
-        let mut grouped: HashMap<String, Vec<Candidate>> = HashMap::new();
-        for record in loaded {
+        let mut grouped: HashMap<String, Vec<Candidate<'_>>> = HashMap::new();
+        for record in &loaded {
             grouped
                 .entry(record.skill.id.clone())
                 .or_default()
                 .push(Candidate::Valid(record));
         }
-        for record in failed {
+        for record in &failed {
             if let Some(id) = record.skill_id.clone() {
                 grouped
                     .entry(id)

@@ -2218,6 +2218,7 @@ impl SubAgentTool {
                 }
                 let policy = wait_for.unwrap_or(ChildWaitPolicy::All);
                 let broad_wait = compact && child_session_ids.is_none() && policy == ChildWaitPolicy::All;
+                let named_target = child_session_ids.as_ref().and_then(|ids| ids.first()).cloned();
                 // Default to every currently-active child; honor an explicit
                 // subset when provided. Explicit ids the index POSITIVELY
                 // reports terminal are dropped (issue #546): a terminal child
@@ -2279,13 +2280,16 @@ impl SubAgentTool {
                             dropped_ids.join(", ")
                         )
                     };
-                    return tool_result(json!({
+                    let mut payload = json!({
                         "status": "no_active_children",
                         "parent_session_id": parent_session_id,
                         "already_terminal_child_ids": dropped_ids,
                         "note": note,
-                    }))
-                    .map(ToolOutcome::Completed);
+                    });
+                    if compact {
+                        facade::observe_terminal_wait(self.sessions.as_ref(), &parent, &ctx, named_target.as_deref(), &mut payload).await;
+                    }
+                    return tool_result(payload).map(ToolOutcome::Completed);
                 }
 
                 if broad_wait {
@@ -2310,12 +2314,16 @@ impl SubAgentTool {
                     .map_err(tool_error_from_child_session)?;
 
                 if count == 0 {
-                    return tool_result(json!({
+                    let mut payload = json!({
                         "status": "already_satisfied",
                         "parent_session_id": parent_session_id,
                         "wait_for": policy.as_str(),
                         "note": "The requested wait is already satisfied by finished child sessions. Use SubAgent.get with view=result to read their answers.",
-                    })).map(ToolOutcome::Completed);
+                    });
+                    if compact {
+                        facade::observe_terminal_wait(self.sessions.as_ref(), &parent, &ctx, named_target.as_deref(), &mut payload).await;
+                    }
+                    return tool_result(payload).map(ToolOutcome::Completed);
                 }
 
                 waiting_for_children_tool_result(json!({
@@ -2508,7 +2516,14 @@ impl SubAgentTool {
                         gate,
                     )
                     .await
-                    .map_err(tool_error_from_child_session)?;
+                    .map_err(|error| match error {
+                        ChildSessionError::NotFound(_)
+                        | ChildSessionError::NotChildSession(_)
+                        | ChildSessionError::NotChildOfParent { .. } => {
+                            ToolError::InvalidArguments(facade::CHAT_TARGET_HINT.into())
+                        }
+                        other => tool_error_from_child_session(other),
+                    })?;
                     return tool_result(receipt).map(ToolOutcome::Completed);
                 }
                 let result = child_session::send_message_to_child_action_with_gate(

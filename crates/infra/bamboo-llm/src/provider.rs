@@ -1550,6 +1550,13 @@ pub trait LLMProvider: Send + Sync {
         None
     }
 
+    /// During progressive loading, does tool search require a separate
+    /// client round before the model can use a deferred tool? Hosted search
+    /// can discover and use it within one response.
+    async fn uses_client_tool_search(&self) -> bool {
+        false
+    }
+
     /// Select the provider's callable-catalog policy for one model request.
     ///
     /// Configured generation adapters select native or compatibility loading.
@@ -1913,6 +1920,10 @@ impl LLMProvider for QueuedBudgetProvider {
     async fn vision_support_override(&self, model: &str) -> Option<bool> {
         self.inner.vision_support_override(model).await
     }
+    async fn uses_client_tool_search(&self) -> bool {
+        self.inner.uses_client_tool_search().await
+    }
+
     async fn capability_loading_mode(
         &self,
         model: &str,

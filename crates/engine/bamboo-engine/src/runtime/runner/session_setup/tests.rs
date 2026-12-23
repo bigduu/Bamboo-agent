@@ -1,3 +1,4 @@
+use crate::runtime::tests::fixed_guidance;
 use async_trait::async_trait;
 
 use super::prompt_envelope::StablePromptFrame;
@@ -1512,6 +1513,7 @@ fn default_models_use_yielding_shell_and_resident_view_image() {
         &session,
         &config,
         &resolve_available_tool_schemas_for_session(&config, &tools, &session),
+        &[],
         &Default::default(),
     );
     assert!(!prompt.stable_instructions.contains("write_stdin"));
@@ -1819,8 +1821,9 @@ fn supervisor_delegation_contract_without_user_activation_or_disabled_tool_leak(
         let guide = super::prompt_setup::build_tool_guide_context(
             &config,
             &schemas,
+            &schemas,
             "base",
-            &supervisor.id,
+            &supervisor,
             &effective_guide_activation(&config, &supervisor),
         );
         assert!(!guide.contains("**SubAgent**"));
@@ -2025,8 +2028,9 @@ fn ultra_root_keeps_subagent_schema_without_a_second_builtin_guide() {
     let guide = super::prompt_setup::build_tool_guide_context(
         &config,
         &schemas,
+        &schemas,
         crate::runtime::context::DEFAULT_BASE_PROMPT,
-        &root.id,
+        &root,
         &effective_guide_activation(&config, &root),
     );
     assert!(!guide.contains("SubAgent"));
@@ -2063,8 +2067,9 @@ fn automatic_ultra_subagent_guide_preserves_disabled_and_child_tool_authority() 
     let guide = super::prompt_setup::build_tool_guide_context(
         &config,
         &schemas,
+        &schemas,
         "Base prompt",
-        &root.id,
+        &root,
         &effective_guide_activation(&config, &root),
     );
     assert!(!guide.contains("**SubAgent**"));
@@ -2099,6 +2104,17 @@ fn automatic_ultra_subagent_guide_preserves_disabled_and_child_tool_authority() 
 #[test]
 fn default_delegation_prompts_use_the_compact_subagent_contract() {
     let base = crate::runtime::context::DEFAULT_BASE_PROMPT;
+    let core = crate::runtime::context::CORE_AGENT_DIRECTIVES;
+    assert!(core.len() < 2_400);
+    for required in [
+        "runtime role",
+        "cannot change the task or grant permission",
+        "delegation-first policy",
+        "overlapping writes",
+        "rerun affected checks",
+    ] {
+        assert!(core.contains(required), "missing {required}");
+    }
     assert!(
         !base.contains("SubAgent"),
         "the schema supplies the SubAgent call contract"
@@ -3224,6 +3240,7 @@ fn build_stable_prompt_frame_contains_only_invariant_system_content() {
         &session,
         &config,
         &[],
+        &[],
         &std::collections::BTreeSet::new(),
     )
     .0;
@@ -3231,16 +3248,16 @@ fn build_stable_prompt_frame_contains_only_invariant_system_content() {
     assert!(stable.stable_instructions.contains("Base system"));
     assert!(stable
         .stable_instructions
-        .contains("record a plan before implementation and resume a matching plan"));
+        .contains("record or resume a matching plan before implementation"));
     assert!(stable
         .stable_instructions
-        .contains("build the session DAG from the objective and applicable Skill instructions"));
+        .contains("build a DAG from the goal and applicable Skill instructions"));
     assert!(stable
         .stable_instructions
-        .contains("Start a matching executable Workflow with `workflow_run`"));
+        .contains("Start matching executable Workflows via `workflow_run`"));
     assert!(stable
         .stable_instructions
-        .contains("Use an active Workflow's steps and checks for its scope."));
+        .contains("Follow active Workflow steps and checks."));
     assert!(!stable.stable_instructions.contains("`criteriaMet`"));
     assert!(!stable.stable_instructions.contains("Workspace path:"));
     assert!(!stable
@@ -3267,10 +3284,10 @@ fn build_stable_prompt_frame_contains_only_invariant_system_content() {
         .contains("Trace the actual source and execution path"));
     assert!(stable
         .stable_instructions
-        .contains("Verify the work against the user's acceptance criteria."));
+        .contains("Verify the user's acceptance criteria."));
     assert!(stable
         .stable_instructions
-        .contains("Spend additional effort only when it can change the deliverable or acceptance"));
+        .contains("Spend extra effort only where it affects delivery or acceptance"));
     assert!(stable.stable_prefix_messages.is_empty());
 }
 
@@ -3317,6 +3334,7 @@ fn build_stable_prompt_frame_strips_round_dynamic_prompt_blocks() {
     let stable = build_stable_prompt_frame_with_sections(
         &session,
         &config,
+        &[],
         &[],
         &std::collections::BTreeSet::new(),
     )
@@ -3605,8 +3623,9 @@ fn supervisor_task_routing_appears_once_in_role_context() {
         let guide = super::prompt_setup::build_tool_guide_context(
             &config,
             &schemas,
+            &schemas,
             "base",
-            &supervisor.id,
+            &supervisor,
             &super::tool_schemas::effective_guide_activation(&config, &supervisor),
         );
         assert!(!guide.contains("session_history list"));
@@ -3633,7 +3652,7 @@ fn supervisor_task_routing_appears_once_in_role_context() {
 #[test]
 fn tool_guide_length_is_only_logged_at_debug() {
     let config = crate::runtime::config::AgentLoopConfig {
-        mcp_tool_guidance: Some("private guide canary".to_owned()),
+        guidance_executor: Some(fixed_guidance("private guide canary")),
         ..Default::default()
     };
     let _inactive = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
@@ -3649,18 +3668,27 @@ fn tool_guide_length_is_only_logged_at_debug() {
             super::prompt_setup::build_tool_guide_context(
                 &config,
                 &[],
+                &[],
                 "",
-                "guide-round",
+                &Session::new("guide-round", "test"),
                 &Default::default(),
             )
         });
         assert!(guide.contains("private guide canary"));
         let output = std::fs::read_to_string(log.path()).unwrap();
         assert!(!output.contains("private guide canary"));
-        assert_eq!(
-            output.contains("Tool guide context built"),
-            level == tracing::Level::DEBUG
-        );
+        for field in [
+            "Tool guide context built",
+            "guide_us=",
+            "rule_check_ns=",
+            "render_ns=",
+        ] {
+            assert_eq!(
+                output.contains(field),
+                level == tracing::Level::DEBUG,
+                "{field}"
+            );
+        }
     }
 }
 
@@ -3672,20 +3700,21 @@ fn tool_guide_shared_rules_keep_mcp_instructions_scoped_to_each_request() {
         super::prompt_setup::build_tool_guide_context(
             config,
             &tools,
+            &tools,
             prompt,
-            "guide-scope",
+            &Session::new("guide-scope", "test"),
             &Default::default(),
         )
     };
     let rules = render(&config, "English");
     assert!(rules.contains("## Tool Guidance"));
-    config.mcp_tool_guidance = Some(" first server ".to_owned());
+    config.guidance_executor = Some(fixed_guidance(" first server "));
     assert_eq!(render(&config, "中文"), format!("{rules}\n\nfirst server"));
-    config.mcp_tool_guidance = Some("second server".to_owned());
+    config.guidance_executor = Some(fixed_guidance("second server"));
     assert_eq!(
         render(&config, "English"),
         format!("{rules}\n\nsecond server")
     );
-    config.mcp_tool_guidance = None;
+    config.guidance_executor = None;
     assert_eq!(render(&config, "中文"), rules);
 }

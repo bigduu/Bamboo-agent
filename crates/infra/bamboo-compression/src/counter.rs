@@ -1084,6 +1084,34 @@ mod tests {
 }
 
 #[tokio::test]
+async fn cancelled_request_does_not_share_short_counts_with_the_next_request() {
+    let counter = TiktokenTokenCounter::default();
+    let argument = r#"{"path":"会话.txt"}"#;
+    let expected = counter.encode_text(argument);
+    let (ready, started) = tokio::sync::oneshot::channel();
+    let interrupted = with_request_counts(async {
+        assert_eq!(counter.count_text(argument), expected);
+        assert_eq!(
+            REQUEST_COUNTS.with(|c| c.borrow().get(argument).copied()),
+            Some(expected)
+        );
+        ready.send(()).unwrap();
+        std::future::pending::<()>().await;
+    });
+    tokio::select! {
+        _ = interrupted => panic!("request must remain pending"),
+        result = started => result.unwrap(),
+    }
+    assert!(REQUEST_COUNTS.try_with(|_| ()).is_err());
+    assert!(!token_count_cache_contains(argument));
+    with_request_counts(async {
+        assert!(REQUEST_COUNTS.with(|c| c.borrow().is_empty()));
+        assert_eq!(counter.count_text(argument), expected);
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn short_counts_are_exact_bounded_and_request_scoped() {
     let counter = TiktokenTokenCounter::default();
     let expected = counter.count_text("call_1");

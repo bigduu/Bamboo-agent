@@ -3,19 +3,23 @@
 
 Run with Python 3.10+ on Unix. Use a trusted local binary. Each run uses a
 private HOME, data directory and workspace. The native CLI may bootstrap its
-signed plugins over the network. Only fixture reads and /bin/sleep execute.
+signed plugins over the network. Commands only sleep and update a
+fixture file in the private workspace.
 Example: python3 scripts/benchmark_tool_rounds.py target/debug/bamboo --wide
 """
 
 import argparse
 import concurrent.futures
+import hashlib
 import http.server
 import json
 import math
 import pathlib
 import platform
 import re
+import sqlite3
 import statistics
+from contextlib import ExitStack, closing
 import subprocess
 import tempfile
 import threading
@@ -42,7 +46,9 @@ def batches(work, rounds, wide):
                 read(-2),
                 (
                     "exec_command",
-                    {"cmd": "/bin/sleep 0.1", "assumption": {"defer": "settled"}},
+                    # A real write fences both pairs of reads. A bare literal
+                    # sleep would be eligible for independent scheduling.
+                    {"cmd": "/bin/sleep 0.1 && echo updated > f-3.txt"},
                 ),
                 read(-3),
                 read(-4),
@@ -61,7 +67,7 @@ def check(value, message):
         raise RuntimeError(message)
 
 
-def mock_handler(plan, timeline, rate):
+def mock_handler(plan, timeline, rate, before_reply=None):
     class Provider(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -89,6 +95,8 @@ def mock_handler(plan, timeline, rate):
                 ],
             }
             timeline.append(row)
+            if before_reply:
+                before_reply(index)
             calls = plan[index] if index < len(plan) else []
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -140,6 +148,100 @@ def mock_handler(plan, timeline, rate):
     return Provider
 
 
+def lifecycles(ids, events, mixed):
+    """Measure CLI lifecycle overlap separately from ordered result delivery."""
+    started = set()
+    active = set()
+    finished = {}
+    elapsed = {}
+    completed = {}
+    peak = 0
+    early = False
+    for at, event in events:
+        key = event["tool_call_id"]
+        kind = event["type"]
+        if kind == "tool_start":
+            check(key not in started, f"duplicate start for {key}")
+            if mixed:
+                barrier = ids[2]
+                if key == barrier:
+                    check(
+                        set(finished) == set(ids[:2]), "command crossed earlier reads"
+                    )
+                elif key in ids[3:]:
+                    check(barrier in finished, "read crossed command")
+            started.add(key)
+        elif kind == "tool_lifecycle":
+            phase = event["phase"]
+            if phase == "begin":
+                check(
+                    key in started and key not in active and key not in finished,
+                    f"unexpected lifecycle begin for {key}",
+                )
+                active.add(key)
+                peak = max(peak, len(active))
+            elif phase == "finished":
+                check(key in active, f"unexpected lifecycle finish for {key}")
+                active.remove(key)
+                finished[key] = at
+                elapsed[key] = event.get("elapsed_ms")
+            elif phase in ("error", "cancelled"):
+                raise RuntimeError(f"unsuccessful lifecycle for {key}")
+        elif kind == "tool_complete":
+            check(key in finished, f"completion before finish for {key}")
+            check(key not in completed, f"duplicate completion for {key}")
+            if not completed:
+                early = len(finished) < len(ids)
+            completed[key] = at
+    check(not active and set(finished) == set(ids), "missing finished lifecycle")
+    check(list(completed) == ids, "missing or unordered tool results")
+    return {
+        "peak": peak,
+        "first_complete_before_last_finish": early,
+        "lifecycle_ms": [elapsed[k] for k in ids],
+        "finish_to_complete_ms": [(completed[k] - finished[k]) * 1000 for k in ids],
+    }
+
+
+DEFERRED = 'phase="observation_intent_deferred"'
+CONFIRMED = 'phase="observation_confirmed"'
+
+
+def persistence_spans(log, count):
+    """Assign paired native observations to the call that produced them."""
+    spans = re.sub(r"\x1b\[[\d;]*m", "", log).split("OpenAI request protocol=")
+    check(len(spans) == count + 2, "unexpected number of request spans")
+    for index in range(1, count + 1):
+        # A paired checkpoint can finish while the next response is private.
+        # Move only its prefix, leaving the next round and final saves in place.
+        span = spans[index]
+        if DEFERRED in span and CONFIRMED not in span:
+            prefix, marker, rest = spans[index + 1].partition(CONFIRMED)
+            check(marker and DEFERRED not in prefix, f"unconfirmed batch {index}")
+            spans[index] += "\n" + prefix + marker
+            spans[index + 1] = rest
+        span = spans[index]
+        check(
+            span.count(DEFERRED) == span.count(CONFIRMED) <= 1
+            and span.find(DEFERRED) <= span.find(CONFIRMED),
+            f"ambiguous checkpoint in batch {index}",
+        )
+    check(
+        not any(marker in spans[-1] for marker in (DEFERRED, CONFIRMED)),
+        "orphan checkpoint marker",
+    )
+    return spans
+
+
+def check_read_checkpoint(row):
+    expected = 1 if row["paired_checkpoint"] else 2
+    check(
+        row["empty_inbox_checks"] == 1
+        and row["full_lock_acquisitions"] == row["commits"] == expected,
+        f"unexpected empty Inbox or checkpoint path in batch {row['batch']}",
+    )
+
+
 def analyze(plan, timeline, events, log):
     check(len(timeline) == len(plan) + 1, "provider did not reach final response")
     check(
@@ -152,8 +254,7 @@ def analyze(plan, timeline, events, log):
     stream = next((row for row in timeline if "stream_s" in row), None)
     text = "".join(e["content"] for _, e in events if e["type"] == "token")
     check(text == (" ping" * 2000 if stream else "") + "Done.", "stream text mismatch")
-    spans = re.sub(r"\x1b\[[\d;]*m", "", log).split("OpenAI request protocol=")
-    check(len(spans) == len(plan) + 2, "unexpected number of request spans")
+    spans = persistence_spans(log, len(plan))
     rows = []
     for i, calls in enumerate(plan, 1):
         if calls[0][0] == "discover_capabilities":
@@ -167,37 +268,19 @@ def analyze(plan, timeline, events, log):
             if e["type"] == "tool_complete" and e["result"]["success"]
         ]
         check(
-            sorted(e["tool_call_id"] for _, e in starts) == sorted(ids),
-            f"missing/duplicate starts in {i}",
-        )
-        check(
             [e["tool_call_id"] for _, e in done] == ids,
             f"missing/failed/out-of-order completions in {i}",
         )
         check(
-            timeline[i]["returned"][-len(ids) :] == ids,
+            timeline[i]["returned"][-len(ids) :] == ids
+            and [key for key in timeline[i]["returned"] if key in ids] == ids,
             f"unpaired provider results in {i}",
         )
         mixed = len({name for name, _ in calls}) > 1
-        finished = set()
-        active = set()
-        peak = 0
-        for _, e in relevant:
-            key = e["tool_call_id"]
-            if e["type"] == "tool_start":
-                if mixed:
-                    j = ids.index(key)
-                    barrier = ids[2]
-                    if j == 2:
-                        check(finished == set(ids[:2]), "command crossed earlier reads")
-                    elif j > 2:
-                        check(barrier in finished, "read crossed command")
-                active.add(key)
-                peak = max(peak, len(active))
-            elif e["type"] == "tool_lifecycle" and e["phase"] == "finished":
-                active.remove(key)
-                finished.add(key)
-        check(not active and finished == set(ids), "missing finished lifecycle")
+        timings = lifecycles(ids, relevant, mixed)
+        if mixed:
+            changed = pathlib.Path(calls[3][1]["file_path"])
+            check(changed.read_text() == "updated\n", "barrier write missing")
         for _, e in done:
             name, args = calls[ids.index(e["tool_call_id"])]
             output = e["result"]["result"]
@@ -235,7 +318,12 @@ def analyze(plan, timeline, events, log):
             r'phase="root_inbox_observation" empty=(true|false) actor_us=(\d+) total_us=(\d+)',
             spans[i],
         )
-        check(commits and waits, "missing persistence diagnostics")
+        check(commits and waits, f"missing persistence diagnostics in batch {i}")
+        if mixed:
+            check(
+                DEFERRED not in spans[i] and len(commits) >= 2,
+                "expected separate intent and result commits for the write",
+            )
         sent = timeline[i - 1]["sent"]
         arrival = timeline[i]["arrival"]
         first = starts[0][0]
@@ -244,20 +332,25 @@ def analyze(plan, timeline, events, log):
             {
                 "batch": i,
                 "tools": [n for n, _ in calls],
-                "peak": peak,
+                **timings,
+                "provider_ms": (sent - timeline[i - 1]["arrival"]) * 1000,
                 "before_ms": (first - sent) * 1000,
                 "tool_ms": (last - first) * 1000,
                 "after_ms": (arrival - last) * 1000,
                 "round_ms": (arrival - sent) * 1000,
+                "paired_checkpoint": DEFERRED in spans[i],
                 "commits": len(commits),
                 "full_lock_acquisitions": len(waits),
                 "runtime_lock_acquisitions": spans[i].count(
                     'save_type="runtime" phase="session_lock_acquired"'
                 ),
-                "empty_inbox_checks": sum(flag == "true" for flag, _, _ in observations),
+                "empty_inbox_checks": sum(
+                    flag == "true" for flag, _, _ in observations
+                ),
                 "inbox_observation_us": (
                     sum(int(total) for _, _, total in observations)
-                    if observations else None
+                    if observations
+                    else None
                 ),
                 "checkpoint_appends": len(appends),
                 "checkpoint_bytes": sum(int(delta) for delta, _ in appends),
@@ -285,6 +378,55 @@ def analyze(plan, timeline, events, log):
     }
 
 
+def hold_writer(path, ready, complete):
+    """Keep the writer busy across the terminal event without blocking stdout."""
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        ready.set()
+        check(complete.wait(2), "tool progress stalled behind metrics")
+        # Outlast the CLI's quiet window and polling interval within SQLite's
+        # 5 s busy timeout. Closing the connection rolls back the empty write.
+        time.sleep(2.5)
+        return time.monotonic()
+
+
+def audit_metrics(path, plan, session_id):
+    """Validate durable rows after process exit, including duplicate aggregates."""
+    expected = sorted(
+        (f"call_{batch}_{i}", name, 1)
+        for batch, calls in enumerate(plan, 1)
+        for i, (name, _) in enumerate(calls)
+        # Discovery is handled inside the model pipeline without tool events.
+        if name != "discover_capabilities"
+    )
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        check(
+            db.execute("PRAGMA quick_check").fetchall() == [("ok",)],
+            "invalid metrics database",
+        )
+        check(
+            not db.execute("PRAGMA foreign_key_check").fetchall(), "orphan metrics rows"
+        )
+        sessions = db.execute(
+            "SELECT session_id, status, total_rounds, tool_call_count FROM session_metrics"
+        ).fetchall()
+        rounds = db.execute(
+            "SELECT status, count(*) FROM round_metrics WHERE session_id=? GROUP BY status",
+            (session_id,),
+        ).fetchall()
+        tools = db.execute(
+            "SELECT tool_call_id, tool_name, success FROM tool_call_metrics "
+            "JOIN round_metrics USING (session_id, round_id) WHERE session_id=? ORDER BY tool_call_id",
+            (session_id,),
+        ).fetchall()
+        check(
+            sessions == [(session_id, "completed", len(plan) + 1, len(expected))]
+            and rounds == [("success", len(plan) + 1)]
+            and tools == expected,
+            f"incomplete exit metrics: {sessions=}, {rounds=}, tools={len(tools)}, missing={sorted(set(expected) - set(tools))}",
+        )
+
+
 def run(args):
     with tempfile.TemporaryDirectory(prefix="tool-rounds-") as directory:
         root = pathlib.Path(directory).resolve()
@@ -302,8 +444,28 @@ def run(args):
             (root / "data" / "sessions").mkdir(parents=True)
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as setup:
                 list(setup.map(lambda path: path.mkdir(parents=True), siblings))
-        handler = mock_handler(plan, timeline, args.rate)
+        metrics = root / "data" / "metrics.db"
+        blocker = None
+        complete = threading.Event()
+
+        def block_last_batches(index):
+            nonlocal blocker
+            if index == len(plan) - 2:
+                ready = threading.Event()
+                pool = stack.enter_context(
+                    concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                )
+                blocker = pool.submit(hold_writer, metrics, ready, complete)
+                check(ready.wait(6), "metrics writer unavailable")
+
+        handler = mock_handler(
+            plan,
+            timeline,
+            args.rate,
+            block_last_batches if args.block_metrics else None,
+        )
         with (
+            ExitStack() as stack,
             http.server.HTTPServer(("127.0.0.1", 0), handler) as server,
             (root / "err").open("w+") as err,
         ):
@@ -346,10 +508,14 @@ def run(args):
                     deadline.start()
                     try:
                         for line in proc.stdout:
-                            events.append((time.monotonic(), json.loads(line)))
+                            event = json.loads(line)
+                            events.append((time.monotonic(), event))
+                            if args.block_metrics and event["type"] == "complete":
+                                complete.set()
                             if args.consumer_ms:
                                 time.sleep(args.consumer_ms / 1000)
                         check(proc.wait() == 0, f"Bamboo exited with {proc.returncode}")
+                        exited = time.monotonic()
                     finally:
                         deadline.cancel()
             finally:
@@ -357,9 +523,27 @@ def run(args):
                 thread.join()
             err.seek(0)
             stats = analyze(plan, timeline, events, err.read())
-            check(all(p.is_dir() for p in siblings), "sibling directory fixture changed")
+            if args.audit_metrics or args.block_metrics:
+                at, result = next((t, e) for t, e in events if e["type"] == "result")
+                audit_metrics(metrics, plan, result["session_id"])
+                if args.block_metrics:
+                    check(
+                        blocker is not None and blocker.result() <= at,
+                        "CLI reported success with the metrics writer blocked",
+                    )
+                stats["final_response_to_exit_ms"] = (
+                    exited - timeline[-1]["sent"]
+                ) * 1000
+            check(
+                all(p.is_dir() for p in siblings), "sibling directory fixture changed"
+            )
             if args.require_parallel:
                 for row in stats["rows"]:
+                    if set(row["tools"]) == {"Sleep"}:
+                        check(
+                            row["first_complete_before_last_finish"],
+                            "fast Sleep result waited for all siblings",
+                        )
                     if len(set(row["tools"])) == 1 and len(row["tools"]) > 1:
                         check(
                             row["peak"] > 1,
@@ -368,11 +552,7 @@ def run(args):
             if args.require_empty_inbox:
                 for row in stats["rows"]:
                     if set(row["tools"]) == {"Read"}:
-                        check(
-                            row["empty_inbox_checks"] == 1
-                            and row["full_lock_acquisitions"] == row["commits"] == 2,
-                            f"unexpected empty Inbox or checkpoint path in batch {row['batch']}",
-                        )
+                        check_read_checkpoint(row)
             return stats
 
 
@@ -406,12 +586,12 @@ if __name__ == "__main__":
     parser.add_argument(
         "--require-parallel",
         action="store_true",
-        help="Fail if a homogeneous multi-tool batch never overlaps",
+        help="Require lifecycle overlap and early completion of the shortest Sleep",
     )
     parser.add_argument(
         "--require-empty-inbox",
         action="store_true",
-        help="Check that empty Read boundaries retain two commits without an extra full lock",
+        help="Require one paired or two separate Read commits without extra full locks",
     )
     parser.add_argument("--timeout", type=positive, default=90)
     parser.add_argument(
@@ -420,13 +600,27 @@ if __name__ == "__main__":
         default=0,
         help="Add N synthetic sibling session directories with empty children directories",
     )
+    parser.add_argument(
+        "--audit-metrics", action="store_true", help="Check SQLite after CLI exit"
+    )
+    parser.add_argument(
+        "--block-metrics",
+        action="store_true",
+        help="Hold the SQLite writer through the terminal event, then audit exit metrics",
+    )
     args = parser.parse_args()
+    digest = hashlib.sha256()
+    with args.binary.open("rb") as binary:
+        for block in iter(lambda: binary.read(1024 * 1024), b""):
+            digest.update(block)
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.sessions) as pool:
         runs = list(pool.map(lambda _: run(args), range(args.sessions)))
     print(
         json.dumps(
             {
                 "binary": args.binary.name,
+                "binary_sha256": digest.hexdigest(),
+                "machine": platform.machine(),
                 "platform": platform.platform(),
                 "target_rate": args.rate,
                 "consumer_ms": args.consumer_ms,

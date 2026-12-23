@@ -364,6 +364,14 @@ impl ToolExecutor for OverlayToolExecutor {
     fn tool_guidance(&self) -> Option<String> {
         self.base.tool_guidance()
     }
+    fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
+        let visible: Vec<_> = exposed
+            .iter()
+            .copied()
+            .filter(|name| *name != self.overlay.name())
+            .collect();
+        self.base.tool_guidance_for(&visible)
+    }
 
     fn owns_exact_tool(&self, tool_name: &str) -> bool {
         tool_name == self.overlay.name() || self.base.owns_exact_tool(tool_name)
@@ -469,6 +477,15 @@ mod tests {
                     .load(std::sync::atomic::Ordering::Relaxed)
                     .then(|| "Nova: Plan ahead by label".to_owned())
             }
+
+            fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
+                assert!(!exposed.contains(&"workspace") && !exposed.contains(&"SubAgent"));
+                if exposed.contains(&"opaque") {
+                    self.tool_guidance()
+                } else {
+                    None
+                }
+            }
         }
 
         let base = std::sync::Arc::new(LiveBase(std::sync::atomic::AtomicBool::new(false)));
@@ -485,6 +502,13 @@ mod tests {
             assert_eq!(
                 outer.tool_guidance().as_deref(),
                 ready.then_some("Nova: Plan ahead by label")
+            );
+            assert!(outer
+                .tool_guidance_for(&["workspace", "SubAgent"])
+                .is_none());
+            assert_eq!(
+                outer.tool_guidance_for(&["workspace", "SubAgent", "opaque"]),
+                outer.tool_guidance()
             );
         }
     }

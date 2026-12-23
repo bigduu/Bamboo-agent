@@ -1111,6 +1111,7 @@ pub(super) async fn project_request_usage_with_context_hash(
         model,
         loading_mode,
         native_transcript_protocol_for(llm, model),
+        loading_mode == CapabilityLoadingMode::Progressive && llm.uses_client_tool_search().await,
         false,
         None,
         context_hashes.as_deref_mut(),
@@ -1232,6 +1233,7 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
         model,
         loading_mode,
         native_protocol,
+        false,
         standalone_discovery,
         request_advisories,
         None,
@@ -1278,6 +1280,7 @@ fn build_request_envelope_with_context_hashes<'a>(
     model: &str,
     loading_mode: CapabilityLoadingMode,
     native_protocol: Option<ProviderProtocol>,
+    client_search: bool,
     standalone_discovery: bool,
     request_advisories: impl IntoIterator<Item = &'a str>,
     mut context_hashes: Option<&mut ProjectionContextHashes>,
@@ -1348,8 +1351,27 @@ fn build_request_envelope_with_context_hashes<'a>(
     let activated = crate::runtime::runner::session_setup::tool_schemas::effective_guide_activation(
         config, session,
     );
-    let (stable_frame, stable_prefix_sections) =
-        build_stable_prompt_frame_with_sections(session, config, tool_schemas, &activated);
+    // Native client search sends only Core definitions until a validated
+    // lookup can be replayed on this route. Keep the complete eligible catalog
+    // for provider lowering and dispatch. Hosted search can use it in one turn.
+    let callable = client_search.then(|| {
+        crate::runtime::runner::loop_execution::effective_callable_set_for_round(
+            session,
+            wire_tool_schemas,
+            loading_mode,
+        )
+    });
+    let (stable_frame, stable_prefix_sections) = build_stable_prompt_frame_with_sections(
+        session,
+        config,
+        tool_schemas,
+        wire_tool_schemas.iter().filter(|schema| {
+            callable
+                .as_ref()
+                .is_none_or(|set| set.contains_execution_name(&schema.function.name))
+        }),
+        &activated,
+    );
     let stable_instructions = stable_frame.stable_instructions.clone();
 
     // Host-owned context (task list, plan state, summary) is
@@ -1516,16 +1538,22 @@ fn build_request_envelope_with_context_hashes<'a>(
     // Session-variable context rides AFTER the invariant tool guide so it never
     // shifts the cached head. Workspace and instructions are added below from
     // authoritative session metadata, not from these diagnostic sections.
+    // The invariant core already covers conditional Skill discovery. An
+    // empty-catalog hint needs neither a snapshot nor a later removal. Match
+    // the entire generated hint so real catalogs retain their ledger.
+    let skill = section("skill");
     [
         (
             ContextBlockType::SkillContext,
             ContextBlockPriority::High,
             ContextBlockStability::RoundDynamic,
             "Available Skills",
-            if workflow_is_active {
+            if workflow_is_active
+                || skill.trim() == bamboo_skills::context::DISCOVERY_ONLY_CONTEXT.trim()
+            {
                 String::new()
             } else {
-                section("skill").to_owned()
+                skill.to_owned()
             },
         ),
         (
@@ -1625,6 +1653,7 @@ fn build_request_envelope_with_context_hashes<'a>(
     let ledger_context = build_external_memory_context_block(session);
     let has_ledger_context = ledger_context.is_some();
     let mut current_context = ledger_context.into_iter().collect::<Vec<_>>();
+    let mut catalog_guidance = Vec::new();
     let mut tool_guidance = Vec::new();
     let mut trimmed_history_reference = None;
     let mut live_routes = None;
@@ -1647,26 +1676,49 @@ fn build_request_envelope_with_context_hashes<'a>(
         }
         trimmed_history_reference =
             build_trimmed_history_reference(session, prepared_context, wire_tool_schemas);
-        tool_guidance.extend(build_memory_usage_context_block(
+        // Chat requests with the same tool surface can share these instructions
+        // across siblings and wakes, before the first Session-specific event ID.
+        // Keep them live: a lookup or permission change can alter either guide.
+        let share_catalog_guidance = requested_family == Some(ProviderFamily::OpenAi)
+            && native_protocol.is_none()
+            && super::uses_sticky_fallback(loading_mode)
+            && session.authority_identity.is_ordinary();
+        let memory = build_memory_usage_context_block(
             session,
             tool_schemas,
             wire_tool_schemas,
             loading_mode,
             permission_mode,
-        ));
-        tool_guidance.extend(build_session_coordination_context_block(
+        );
+        let coordination = build_session_coordination_context_block(
             session,
             tool_schemas,
             wire_tool_schemas,
             loading_mode,
             permission_mode,
-        ));
+        );
+        // Memory can embed Project or Session data. Keep that content with
+        // the other Session guidance, after the identity and workspace.
+        if share_catalog_guidance
+            && session.project_dream_context.is_none()
+            && session.lesson_context.is_none()
+        {
+            catalog_guidance.extend(memory);
+        } else {
+            tool_guidance.extend(memory);
+        }
+        if share_catalog_guidance {
+            catalog_guidance.extend(coordination);
+        } else {
+            tool_guidance.extend(coordination);
+        }
         tool_guidance.extend(guidance.project);
     }
     if let Some(hashes) = context_hashes.as_deref_mut() {
         if let Some(fixed) = hashes.fixed.as_mut() {
             hash_projection_context_blocks(fixed, &trimmed_history_reference);
         }
+        hash_projection_context_blocks(&mut hashes.live, &catalog_guidance);
         hash_projection_context_blocks(
             &mut hashes.live,
             current_context.iter().chain(&tool_guidance),
@@ -1742,6 +1794,14 @@ fn build_request_envelope_with_context_hashes<'a>(
         // guidance with the context preceding the current User request.
         has_ledger_context.then(|| model_transcript[index].id.clone())
     };
+    if !catalog_guidance.is_empty() {
+        model_transcript.splice(
+            ..0,
+            catalog_guidance
+                .into_iter()
+                .map(|block| block.render_runtime_context_message()),
+        );
+    }
     cache_plan.anthropic_history = real_transcript.last().map(|newest| {
         let previous_message_id = ledger
             .prior_message_count
@@ -2520,6 +2580,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             model,
             loading_mode,
             native_transcript_protocol_for(llm, model),
+            loading_mode == CapabilityLoadingMode::Progressive
+                && llm.uses_client_tool_search().await,
             standalone_discovery,
             observation_progress_hint
                 .into_iter()

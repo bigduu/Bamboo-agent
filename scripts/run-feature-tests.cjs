@@ -641,7 +641,18 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // No change to the feature gates or additive cases.
 // #4696 packs compact Child message previews under existing budgets.
 // The default Engine and Server tests cover the existing test-utils gates.
-const FEATURE_SOURCE_SHA256 = "512b92b77aac7dc94b422cf05673af4f441aa8fbcff5ec8e87f600fea5c80a65";
+// #4708 covers paced Loop guidance in server-app-state and owned claims in
+// packages-0 (Storage). Feature gates and additive cases are unchanged.
+// #4640 borrows skill candidates in the existing default Skills owner.
+// Feature expressions and additive cases are unchanged.
+// #4718 exposes client search policy on the existing OpenAI provider.
+// The default LLM and Engine tests retain ownership. Feature gates are unchanged.
+// #3914 changes compact chat routing in packages-4. The test-utils gates
+// stay unchanged. server-settings checks target privacy and server-app-state
+// checks live Child corrections. No additive cases change.
+// #4724 covers compact terminal waits in the default Engine and Server Tools
+// suites. The SubAgent test-utils gates and additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "d7f9b745884d2d3d702036faaf12092231b599976aaf5a0fe919e7093dba9331";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

@@ -72,7 +72,7 @@ impl AppState {
         }
     }
 
-    /// Shut down Child runtimes, MCP servers and owned browsers gracefully.
+    /// Shut down Child runtimes, MCP servers and owned browsers, then drain metrics.
     ///
     /// Sends shutdown signals to all running MCP server processes
     /// and waits for them to terminate cleanly.
@@ -103,6 +103,13 @@ impl AppState {
         self.tickets.drain_cancellation_tasks().await;
         if let Err(error) = self.session_store.export_session_index().await {
             tracing::warn!(%error, "could not export the session list snapshot at shutdown");
+        }
+        let started = std::time::Instant::now();
+        if let Err(error) = self.metrics_service.shutdown().await {
+            tracing::warn!(%error, "Metrics shutdown incomplete");
+        } else {
+            tracing::debug!(target: "bamboo.metrics_sqlite", phase = "metrics_shutdown",
+                drain_us = started.elapsed().as_micros() as u64, "Host metrics drain complete");
         }
         tracing::info!("MCP servers shut down complete");
     }

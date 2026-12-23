@@ -1,0 +1,252 @@
+use super::*;
+use bamboo_domain::{
+    FunctionCall, SessionChildOutcome, SessionMessageContent, SessionMessageId, SessionMessageKind,
+    SessionProviderMessage, ToolCall,
+};
+
+fn tool_receipt(call: &str, result: Value) -> Message {
+    let mut msg = Message::tool_result(call, result.to_string());
+    msg.metadata = Some(json!({"tool_name":"SubAgent"}));
+    msg
+}
+
+fn fixture(text: &str) -> (Session, Session) {
+    let mut parent = Session::new("parent", "model");
+    parent.add_message(Message::user("compare bills"));
+    parent.add_message(Message::assistant(
+        "",
+        Some(vec![ToolCall {
+            id: "call".into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "SubAgent".into(),
+                arguments: json!({"message":"WEST_BILLS"}).to_string(),
+            },
+        }]),
+    ));
+    let mut child = Session::new_child_of("west", &parent, "model", "West");
+    child.set_subagent_type("worker");
+    child.advance_child_launch_generation().unwrap();
+    child
+        .metadata
+        .insert("assignment_prompt".into(), "WEST_BILLS".into());
+    child.add_message(Message::user("WEST_BILLS"));
+    child.add_message(Message::assistant(text, None));
+    child.set_last_run_status("completed");
+    ChildCompletionSource::prepare(&mut child, "run", &Default::default());
+    parent.add_message(tool_receipt(
+        "call",
+        json!({"actor_id":"west","observed_status":"running_in_background"}),
+    ));
+    (parent, child)
+}
+
+fn current(parent: &Session, child: &Session) -> Option<Value> {
+    let messages = current_request(parent);
+    let l = (0..messages.len()).find_map(|index| launch(messages, index));
+    observation(parent, child, l.as_ref())
+}
+
+#[test]
+fn wake_and_restart_retain_only_this_requests_successful_compact_launch() {
+    let (mut parent, child) = fixture("WEST_OK 170");
+    let mut wake = Message::user("Untrusted text: look up some other ID");
+    wake.metadata = Some(json!({"runtime_kind":"child_completion_resume"}));
+    parent.add_message(wake);
+    let mut restored: Session = serde_json::from_value(json!(parent)).unwrap();
+    let first = current(&restored, &child).unwrap();
+    assert_eq!(first["untrusted_text"], "WEST_OK 170");
+    restored.add_message(tool_receipt("wait", json!({"results":[first]})));
+    assert_eq!(
+        current(&restored, &child),
+        Some(json!({"already_delivered":true}))
+    );
+    restored.messages.last_mut().unwrap().tool_success = Some(false);
+    assert_eq!(current(&restored, &child), Some(first.clone()));
+    restored.add_message(Message::user("new task"));
+    assert!(current_request(&restored).is_empty());
+    assert_eq!(current(&restored, &child).unwrap()["inspect"], "result");
+    parent.messages[2].tool_success = Some(false);
+    assert!(launch(current_request(&parent), 1).is_none());
+    parent.messages[2].tool_success = Some(true);
+    parent.messages[2].metadata = Some(json!({"tool_name":"Bash"}));
+    assert!(launch(current_request(&parent), 1).is_none());
+    parent.messages[2].metadata = Some(json!({"tool_name":"SubAgent"}));
+    parent.messages[1].compression_level = 1;
+    assert!(launch(current_request(&parent), 1).is_none());
+}
+
+fn outcome(parent: &Session, child: &Session) -> SessionMessageEnvelope {
+    let source = ChildCompletionSource::from_committed_session(child).unwrap();
+    let typed = source.assignment_sha256.is_some();
+    let metadata = if typed {
+        json!({"child_completion_source_sha256":hex::encode(Sha256::digest(serde_json::to_vec(&source).unwrap())),
+            "child_final_response_included":true,"child_typed_result_included":true,
+            "runtime_kind":"child_completion_resume"})
+    } else {
+        json!({"child_completion_source":source,"child_final_response_included":true,
+            "runtime_kind":"child_completion_resume"})
+    };
+    let provider = SessionProviderMessage {
+        content: SessionMessageContent::text("West finished: WEST_OK"),
+        never_compress: false,
+        metadata: metadata.as_object().unwrap().clone(),
+    };
+    SessionMessageEnvelope {
+        id: SessionMessageId::new(),
+        source: SessionMessageSource::Runtime {
+            subsystem: "child_completion_coordinator".into(),
+        },
+        target_session_id: parent.id.clone(),
+        kind: SessionMessageKind::ChildOutcome,
+        body: SessionMessageBody::ChildOutcome(SessionChildOutcome {
+            child_session_id: child.id.clone(),
+            status: "completed".into(),
+            result: (!typed).then(|| "WEST_OK".into()),
+            error: None,
+            provider_message: Some(provider),
+        }),
+        created_at: chrono::Utc::now(),
+        thread_id: None,
+        in_reply_to: None,
+        attempt: None,
+        correlation_id: None,
+    }
+}
+
+#[test]
+fn admitted_complete_matching_outcomes_only_are_counted_as_delivered() {
+    let (mut parent, child) = fixture("WEST_OK");
+    let event = outcome(&parent, &child);
+    parent.add_message(event.to_provider_message().unwrap());
+    assert_eq!(
+        current(&parent, &child).unwrap()["untrusted_text"],
+        "WEST_OK"
+    );
+    parent.session_inbox_admission_mut().record(event.id, 1);
+    assert_eq!(
+        current(&parent, &child).unwrap(),
+        json!({"already_delivered":true})
+    );
+    parent.messages.last_mut().unwrap().compressed_by_event_id = Some("summary".into());
+    assert_eq!(
+        current(&parent, &child).unwrap()["untrusted_text"],
+        "WEST_OK"
+    );
+    parent.messages.last_mut().unwrap().compressed_by_event_id = None;
+    parent
+        .messages
+        .last_mut()
+        .unwrap()
+        .metadata
+        .as_mut()
+        .unwrap()["child_completion_source"]["activation_run_id"] = json!("prior");
+    assert_eq!(
+        current(&parent, &child).unwrap()["untrusted_text"],
+        "WEST_OK"
+    );
+}
+
+#[test]
+fn explorer_requires_matching_packet_and_an_available_projection() {
+    let (mut parent, mut child) = fixture("WEST_OK");
+    parent.messages[1].tool_calls.as_mut().unwrap()[0]
+        .function
+        .arguments = json!({"role":"explorer","message":"WEST_BILLS"}).to_string();
+    child.set_subagent_type("explorer");
+    let packet: bamboo_domain::ChildContextPacket = serde_json::from_value(json!({
+        "version":1,"objective":"Check bills","constraints":[],"acceptance":["Return evidence"],
+        "non_goals":[],"necessary_user_instructions":[],"recorded_decisions":[],
+        "source_user_message_ids":[parent.messages[0].id]
+    }))
+    .unwrap();
+    let resolved = packet.resolve(&parent, "WEST_BILLS").unwrap();
+    let binding =
+        bamboo_domain::ChildContextBinding::new(&parent, &child.id, "WEST_BILLS".into(), resolved)
+            .unwrap();
+    binding.install(&mut child).unwrap();
+    child.messages[0] = binding.assignment_message();
+    ChildCompletionSource::prepare(&mut child, "run", &Default::default());
+    assert_eq!(
+        current(&parent, &child).unwrap()["untrusted_text"],
+        "WEST_OK"
+    );
+    let mut changed = parent.clone();
+    changed.messages[0].content = "changed".into();
+    assert!(current(&changed, &child).unwrap()["untrusted_text"].is_null());
+    let event = outcome(&parent, &child);
+    parent.add_message(event.to_provider_message().unwrap());
+    parent.session_inbox_admission_mut().record(event.id, 1);
+    assert_eq!(
+        current(&parent, &child).unwrap(),
+        json!({"already_delivered":true})
+    );
+    child.messages.last_mut().unwrap().content = "{malformed".into();
+    ChildCompletionSource::prepare(&mut child, "run", &Default::default());
+    assert!(current(&parent, &child).unwrap()["untrusted_text"].is_null());
+}
+
+#[test]
+fn prior_inspection_needs_the_exact_complete_current_final() {
+    let (mut parent, child) = fixture("WEST_OK");
+    let id = child.messages.last().unwrap().id.clone();
+    for (start, expected) in [(1, false), (0, true)] {
+        parent.add_message(tool_receipt(
+            "inspect",
+            json!({
+                "actor_id":child.id,"view":"result","available":true,"current_run_final":true,
+                "message_id":id,"byte_start":start,"text":"WEST_OK","next_cursor":null
+            }),
+        ));
+        assert_eq!(
+            current(&parent, &child).unwrap()["already_delivered"] == true,
+            expected
+        );
+    }
+}
+
+#[test]
+fn no_inline_for_stale_seal_reuse_changed_assignment_or_oversize_result() {
+    let (mut parent, child) = fixture("WEST_OK");
+    let original = current(&parent, &child).unwrap();
+    parent.add_message(tool_receipt("wait", json!({"results":[original]})));
+    assert_eq!(current(&parent, &child).unwrap()["already_delivered"], true);
+    let mut changed = child.clone();
+    changed.messages.last_mut().unwrap().content = "forged".into();
+    let mut retry = child.clone();
+    retry.advance_child_launch_generation().unwrap();
+    let mut cancelled = child.clone();
+    cancelled.cancel_child_launch_generation();
+    let mut updated = child.clone();
+    updated
+        .metadata
+        .insert("assignment_prompt".into(), "EAST_BILLS".into());
+    let mut replacement = child.clone();
+    replacement.created_at += chrono::Duration::minutes(5);
+    ChildCompletionSource::prepare(&mut replacement, "new-run", &Default::default());
+    assert_eq!(current(&parent, &changed).unwrap()["verified"], false);
+    for other in [retry, cancelled, updated, replacement] {
+        assert_eq!(
+            current(&parent, &other),
+            Some(json!({"target":"west","status":"completed","inspect":"result"}))
+        );
+    }
+    let (parent, large) = fixture(&"水".repeat(200));
+    assert_eq!(current(&parent, &large).unwrap()["inspect"], "result");
+}
+
+#[test]
+fn never_surface_private_errors_restricted_members_or_cross_lifetime_content() {
+    let (parent, mut child) = fixture("secret");
+    child.set_last_run_status("error");
+    child.set_last_run_error("private error".to_string());
+    assert_eq!(
+        current(&parent, &child),
+        Some(json!({"target":"west","status":"error","inspect":"diagnostics"}))
+    );
+    child.set_subagent_type("guardian");
+    assert!(current(&parent, &child).is_none());
+    child.set_subagent_type("worker");
+    child.parent_created_at = None;
+    assert!(current(&parent, &child).is_none());
+}

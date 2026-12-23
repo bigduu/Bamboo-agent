@@ -216,8 +216,11 @@ pub fn catalog() -> Value {
 }
 
 pub fn render() -> String {
+    // Published bytes must not depend on serde_json feature unification.
+    let mut catalog = catalog();
+    catalog.sort_all_objects();
     format!(
         "{}\n",
-        serde_json::to_string_pretty(&catalog()).expect("static catalog serializes")
+        serde_json::to_string_pretty(&catalog).expect("static catalog serializes")
     )
 }

@@ -16,6 +16,23 @@ const DEAD_LETTER_DIR: &str = "dead";
 const MAX_EXPLICIT_FAILURES: u32 = 3;
 const ACTOR_INPUT_LEASE: chrono::Duration = chrono::Duration::seconds(5);
 
+#[derive(Clone, Copy)]
+pub(super) enum InputFilter {
+    Ordinary,
+    ScopedControl,
+    Interjection,
+}
+
+impl InputFilter {
+    fn accepts(self, envelope: &SessionMessageEnvelope) -> bool {
+        match self {
+            Self::Ordinary => !bamboo_domain::is_scoped_loop_control(envelope),
+            Self::ScopedControl => bamboo_domain::is_scoped_loop_control(envelope),
+            Self::Interjection => envelope.is_round_guidance(),
+        }
+    }
+}
+
 pub(super) enum LeaseTiming<'a> {
     Absolute(&'a SessionInboxLeaseRequest),
     ActorInput {
@@ -1522,7 +1539,7 @@ impl FileSessionInbox {
         run: Option<&str>,
         timing: LeaseTiming<'_>,
         receipt: Option<&SessionInboxReceipt>,
-        scoped_only: bool,
+        filter: InputFilter,
     ) -> Result<Vec<SessionInboxOwnedClaim>, SessionInboxError> {
         if receipt.is_some_and(|receipt| receipt.generation == 0) {
             return Err(invalid("Inbox receipt generation must be nonzero"));
@@ -1650,7 +1667,7 @@ impl FileSessionInbox {
             {
                 continue;
             }
-            if bamboo_domain::is_scoped_loop_control(&envelope) != scoped_only {
+            if !filter.accepts(&envelope) {
                 continue;
             }
             // Receipt publication is terminal even if a process stopped before

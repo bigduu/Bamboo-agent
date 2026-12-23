@@ -392,6 +392,58 @@ fn manager_clone_and_event_channel_preserve_shared_authority() {
 }
 
 #[tokio::test]
+async fn tool_guidance_follows_exact_publications_readiness_and_skill_mode() {
+    let live = Arc::new(tokio::sync::RwLock::new(Config::default()));
+    let manager = Arc::new(McpServerManager::new_with_config(live.clone()));
+    let executor = McpToolExecutor::from_manager(manager.clone());
+    let alias = |server, name| manager.tool_index().generate_alias(server, name);
+    let first = alias("first", "echo");
+    let second = alias("second", "echo");
+    let extra = alias("first", "more");
+    assert!(executor.tool_guidance_for(&[&first]).is_none());
+
+    for id in ["first", "second"] {
+        let tools = vec![tool("echo", "test"), tool("more", "test")];
+        let (transport, _controls) = MockTransport::new(tools.clone(), "test");
+        let prepared = prepare_mock(&manager, id, tools, transport).await;
+        let publication = publish_mock(&manager, prepared).await;
+        publication.runtime.runtime.info.write().await.instructions =
+            Some(format!("Guide for {id}"));
+    }
+
+    let all = executor.tool_guidance().unwrap();
+    assert!(all.contains("Guide for first") && all.contains("Guide for second"));
+    assert_eq!(executor.tool_guidance_for(&[&second, &first]), Some(all));
+    assert!(executor.tool_guidance_for(&[]).is_none());
+    assert!(manager.snapshot().lookup("mcp__first__echo").is_some());
+    assert!(executor
+        .tool_guidance_for(&["mcp__first__echo", "echo"])
+        .is_none());
+    let guide = executor.tool_guidance_for(&[&first, &extra]).unwrap();
+    assert_eq!(guide.matches("Guide for first").count(), 1);
+    assert!(!guide.contains("second"));
+
+    let foreign = McpToolExecutor::new(manager.clone(), McpServerManager::new().tool_index());
+    assert!(foreign.tool_guidance_for(&[&first]).is_none());
+
+    {
+        let mut settings = live.write().await;
+        settings.skills.skill_over_mcp.enabled = true;
+        settings
+            .skills
+            .skill_over_mcp
+            .servers
+            .insert("first".into());
+    }
+    assert!(executor.tool_guidance_for(&[&first]).is_none());
+    let binding = executor.local_mcp_skill(&first, true).unwrap().unwrap();
+    assert_eq!(binding.instructions.as_deref(), Some("Guide for first"));
+    let publication = expected(&manager, "second").publication;
+    publication.runtime.runtime.info.write().await.status = ServerStatus::Stopped;
+    assert!(executor.tool_guidance_for(&[&first, &second]).is_none());
+}
+
+#[tokio::test]
 async fn resolved_calls_are_affine_to_their_manager_authority() {
     let manager = McpServerManager::new();
     let (transport, controls) = MockTransport::new(vec![tool("echo", "owned")], "owned");

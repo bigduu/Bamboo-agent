@@ -1,8 +1,10 @@
 //! Compact Root → direct Child caller; the existing actions remain internal
 //! compatibility routes. This module grants no placement or lifecycle authority.
 
+mod terminal_wait;
 #[cfg(test)]
 mod wait_tests;
+pub(super) use terminal_wait::observe_terminal_wait;
 
 use bamboo_agent_core::tools::{ToolError, ToolOutcome, ToolResult};
 use bamboo_domain::{
@@ -153,6 +155,8 @@ fn invalid(message: &'static str) -> ToolError {
     ToolError::InvalidArguments(message.into())
 }
 
+// Never reveal whether a target exists or which Project it belongs to.
+pub(super) const CHAT_TARGET_HINT: &str = "SubAgent chat targets require a direct Child ActorId. Project Managers use project_manager_work followup_sessions for independent Workers. Supervisors use work_project_manager send to reach the Manager. Use the Ticket for tracked work.";
 pub(super) const WAIT_TARGET_HINT: &str = "SubAgent wait target must be an available direct Child. For commands, use write_stdin with the session_id from exec_command.";
 
 fn delivery_schema() -> Value {
@@ -160,24 +164,24 @@ fn delivery_schema() -> Value {
         "type":"object","additionalProperties":false,"required":["provider"],
         "properties":{
             "provider":{"type":"string","enum":["github","gitlab","ticket"],"description":"Choose an available observation source."},
-            "instance":{"type":"string","description":"Configured GitLab hostname with any explicit port and prefix. No scheme, token or URL."},
-            "project_id":{"type":"integer","minimum":1,"description":"GitLab target project ID. The condition target is the project-local IID."},
-            "artifact_sha256":{"type":"string","description":"Optional required deployment digest. A GitLab job or SHA alone cannot attest it, so the requirement remains open."},
-            "environment_id":{"type":"integer","minimum":1,"description":"Only for deployment_succeeded. Use the deployment ID as target."},
+            "instance":{"type":"string","description":"Configured GitLab host including port and prefix. No scheme, token or URL."},
+            "project_id":{"type":"integer","minimum":1,"description":"GitLab target project ID. Condition target uses local IID."},
+            "artifact_sha256":{"type":"string","description":"Optional required deployment digest. GitLab job or SHA alone leaves it unverified."},
+            "environment_id":{"type":"integer","minimum":1,"description":"deployment_succeeded only. Target the deployment ID."},
             "fork":{"type":"object","additionalProperties":false,"required":["project_id","repository"],"properties":{
                 "project_id":{"type":"integer","minimum":1},"repository":{"type":"string"}}},
-            "submission":{"type":"string","description":"Exact Ticket submission identifier in your authorized scope."},
+            "submission":{"type":"string","description":"Exact authorized Ticket submission ID."},
             "sha256":{"type":"string","description":"Managed artifact digest for artifact_verified or report_passed."},
             "report":{"type":"object","additionalProperties":false,"required":["head","tests"],"properties":{
                 "head":{"type":"string"},"tests":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"string"}}}}
         }
     });
     json!({"type":"object","additionalProperties":false,"required":["id","revision","source"],
-    "description":"Task delivery. Use delivery=true, delivery_task, mode=all and one object per requirement. Existing requirements remain required.",
+    "description":"One object per requirement with delivery=true, delivery_task and mode=all. Track additional user requirements separately.",
     "properties":{
-        "id":{"type":"string","description":"Stable unique requirement ID within the task."},
-        "revision":{"type":"integer","minimum":1,"description":"Start at 1. Advance by one to recheck or bind a new revision without dropping conditions."},
-        "background":{"type":"boolean","description":"True returns immediately and observes independently until the deadline. Use target unbound with no head to reserve a change before its number exists."},
+        "id":{"type":"string","description":"Stable requirement ID unique per task."},
+        "revision":{"type":"integer","minimum":1,"description":"Start at 1. Increment by one for rechecks or revisions. Preserve conditions."},
+        "background":{"type":"boolean","description":"Return immediately and observe until deadline. Reserve an unnumbered change with target unbound and no head."},
         "source":source
     }})
 }
@@ -207,36 +211,65 @@ pub(super) fn parameters_schema() -> Value {
         "type": "object", "additionalProperties": false,
         "properties": {
             "until":{"type":"object","additionalProperties":false,"required":["conditions","deadline_ms"],
-                "description":"Root wait only. Omit target. The Host observes without model polling. Use delivery=true and all for required outcomes. PR / MR conditions need the authorized checkout, exact head SHA and target branch. Set delivery_v3.background to continue other work while observing changes. A reported approval must cover the current revision. Keep additional user requirements separate. Ticket and approval targets require board authority. Copy ticket_changed or worker_changed from inspect. Mode any also returns on revoked targets. Reinspect current results before waiting again. Only acceptance verifies Ticket delivery.",
-                "properties":{"delivery_v3":delivery_schema(),"mode":{"type":"string","enum":["any","all","quorum"]},"quorum":{"type":"integer","minimum":1,"maximum":8},"delivery":{"type":"boolean"},"delivery_task":{"type":"string","description":"Bind each delivery=true requirement to an existing task ID. Earlier commitments stay open until verified."},"checkout":{"type":"string","description":"Optional workspace-relative Git checkout for delivery_task."},"repository":{"type":"string","description":"Target repository path, including GitLab subgroups"},"head":{"type":"string"},"base":{"type":"string"},
+                "description":"Writable Root wait without target or model polling. Host tracks delegated Project Workers. Copy wait_condition from Manager list or ticket_changed/worker_changed from inspect. Mode any wakes on first change or revocation. Inspect before rewaiting. Ticket and approval targets require board authority. Only authorized Supervisor or Project Manager can observe ticket_accepted, approval_resolved and question_answered (last two for Ticket requests only). Review decisions including denial after wake. Only acceptance verifies Ticket delivery. Before reporting delivery use delivery=true and mode=all for every required outcome. PR/MR needs authorized checkout, exact head SHA and target branch. CI, reviews and approval must match current revision.",
+                "properties":{"delivery_v3":delivery_schema(),"mode":{"type":"string","enum":["any","all","quorum"]},"quorum":{"type":"integer","minimum":1,"maximum":8},"delivery":{"type":"boolean"},"delivery_task":{"type":"string","description":"Bind delivery=true requirements to an existing task ID. Keep prior commitments until verified."},"checkout":{"type":"string","description":"Optional workspace-relative checkout for delivery_task."},"repository":{"type":"string","description":"Target repository path including GitLab subgroups."},"head":{"type":"string"},"base":{"type":"string"},
                     "deadline_ms":{"type":"integer","minimum":1000,"maximum":21600000},
                     "conditions":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["kind","target"],
                         "properties":{"target":{"type":"string","maxLength":256},"kind":{"type":"string","enum":condition_kinds}}}}}},
-            "max_total_secs":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Optional total seconds per run for a new local Bamboo chat Worker only. Can shorten the Host limit. Omit to keep the current limit. Does not change idle timeout."},
-            "write_paths":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","maxLength":512},"description":"For a new chat Worker, declare known workspace-relative write paths. Overlaps defer launch. This gives no new permissions."},
-            "intent": {"type":"string", "enum":["chat","inspect","control","ask_parent","wait"], "description":"Defaults to chat. wait observes an exact direct Child. Omit target to wait for all active children; omit message, role, model and reply_to. ask_parent is Child-only and uses message as a bounded clarification question; it suspends until the canonical direct parent replies."},
-            "target": {"type":"string", "description":"Logical Child ActorId returned by this tool. For commands, use write_stdin with the session_id from exec_command. Omit for chat to create a durable child, or inspect to request a tree scoped to this session. Root sees its full tree; an active Child with a Host canonical tree route sees only its owned subtree. The forced permission audit remains Root-only."},
+            "max_total_secs":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"New local Bamboo chat Worker only. May shorten the Host total per run. Omit for Host limit. Idle timeout unchanged."},
+            "write_paths":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","maxLength":512},"description":"Declare known workspace-relative write paths for a new chat Worker. Overlap defers launch. Grants no permissions."},
+            "intent": {"type":"string", "enum":["chat","inspect","control","ask_parent","wait"], "description":"Default chat. For wait omit message, role, model and reply_to. Child-only ask_parent suspends for the canonical parent's answer to a bounded question in message."},
+            "target": {"type":"string", "description":"Exact logical Child ActorId. Chat continues or corrects it. Omit to create. Control requires target. Wait for one direct Child or omit for all active children. For commands use write_stdin with session_id from exec_command."},
             "role": {
                 "type": "string",
                 "description": concat!(
-                    "Only chat without target: select a named profile. Defaults include explorer (investigation), ",
-                    "implementer (bounded implementation), and reviewer (independent review). ",
-                    "Roles can use shell tools when permitted by the runtime. Use implementer for file edits. Give the child the relevant files and evidence. ",
-                    "Project overrides Global, then the builtin default. Omit for worker (no builtin role is implicitly selected). ",
-                    "Invalid or duplicate known catalog entries fail closed. The selected profile freezes its model, prompt, and read-only/tool posture. ",
-                    "Keep assignments within the tools the runtime exposes to the child. Role cannot change an existing target."
+                    "Exact catalog name for new chat only, never for an existing target. ",
+                    "Builtin explorer investigates without editing or delegating. ",
+                    "Use implementer for bounded edits, reviewer for independent review. ",
+                    "Include relevant files and evidence. ",
+                    "Roles can use shell tools when permitted by the runtime. ",
+                    "Named Project profiles override Global then builtin. ",
+                    "Invalid or duplicate entries fail closed. ",
+                    "Profiles fix model, prompt and read-only/tool limits. ",
+                    "Respect what the runtime exposes to the child. ",
+                    "Omit for worker (no builtin role is implicitly selected).",
                 )
             },
-            "model": {"type":"string", "maxLength":256, "description":"Only chat creating a new Worker on the built-in Bamboo runtime, without target, role or reply_to. Use an exact configured provider:model from intent=inspect, message=models. Unavailable and profile-managed routes fail before launch."},
-            "reasoning_effort": {"type":"string", "enum":["none","low","medium","high","xhigh","max"], "description":"Optional reasoning effort for a new Worker with an explicit model."},
-            "message": {"type":"string", "description":"Chat: complete natural-language task or correction. Inspect without target: models for the locally admitted provider:model catalog, tree, a JSON {view:tree,cursor} page request, or forced_permission_audit (Root-only read-only audit). Inspect with target: overview, diagnostics, messages, message, result, error, or a JSON query for pagination. For a truncated Child answer, pass its inspect object unchanged to read full_result once (up to 32 KiB of original text). Creation and overview model fields describe stored Session selection. Pass next_cursor unchanged with the same view; do not decode or edit it. Only view=message accepts message_id. Supply it when starting a read without a cursor. With a cursor, it is optional and must match if supplied. Omit message_id for view=result. Control: cancel or retry. No host, physical worker, or mailbox identifiers."},
-            "reply_to": {"type":"string", "description":"Exact pending direct-parent ParentRequest id. For forced permission use message exactly approve_once or deny; for a clarification use message as a bounded answer. Omit target and role. The Host checks the canonical request kind and deadline."}
+            "model": {"type":"string", "maxLength":256, "description":"New built-in Bamboo chat Worker only. Omit target, role and reply_to. Copy provider:model from intent=inspect message=models. Unavailable or profile-managed routes fail before launch. Keep explicit model requests on rejection."},
+            "reasoning_effort": {"type":"string", "enum":["none","low","medium","high","xhigh","max"], "description":"Optional with explicit model only."},
+            "message": {"type":"string", "description":"Chat needs the full task or correction. Control uses cancel or retry. Inspect with target for overview, diagnostics, messages, message, result or error. Without target use models for the local catalog, tree (Root tree or Host-routed Child's own subtree) or forced_permission_audit (Root read only). Creation and overview show stored model_ref and reasoning_effort. Verify actual inference separately. For truncated answers reuse the inspect object unchanged for full_result once (32 KiB). Page via JSON {view,cursor} using same view and unchanged next_cursor. Never decode or edit cursors. Tree changes invalidate cursors. Only view=message takes message_id, required initially, optional matching ID with cursor. Omit for result."},
+            "reply_to": {"type":"string", "description":"Chat only. Direct parent supplies the exact pending ParentRequest ID and omits target and role. Set message to approve_once or deny for forced permission, or a short clarification answer. Host checks kind, lineage, Project and deadline."}
         }
     })
 }
 
 pub(super) fn description() -> &'static str {
-    "Delegate bounded work to a durable child ActorId. Ordinary executing Sessions use it for parallel or context-heavy tasks and handle simple tasks directly. A trusted Supervisor delegates execution, including simple implementation tasks; necessary dedicated read-only acquisition and orchestration remain with the Supervisor. If a suitable authorized worker is unavailable, report the recoverable blocker without self-execution or repeated unchanged delegation. A child uses only the tools and permissions exposed to it by the runtime. Discover team_board when available to check ownership and share current task findings. When useful, authorize bounded nested delegation in the Worker assignment so it can split its own independent work. With default chat intent, message is the full assignment: omit target to create, include target to correct or continue. A follow-up returns its delivery receipt while the parent continues. Use intent=wait when you need the result. New compact children share this Session's selected workspace/worktree; an unavailable or policy-redirected parent workspace blocks creation. Independent Root creation and choosing another checkout require their separate authorized Host route. role=explorer, implementer, reviewer, or a catalog name applies only on creation; omitted role is worker. A fresh Worker on the built-in Bamboo runtime with no named profile may select an exact model=provider:model and optional reasoning_effort. Use intent=inspect with message=models to read locally admitted configured references. Creation receipts and overview expose stored model_ref and reasoning_effort. Completed inference requires its own runtime evidence. Do not drop an explicitly requested model after a route rejection. intent=inspect shows the tree without target (Root full tree; Host-routed Child its owned subtree) or target overview, diagnostics, messages, message, result, or error. Paginate with the same view and the exact unchanged next_cursor in a JSON message; do not decode or edit cursors. Only view=message accepts message_id. Supply it when starting a read without a cursor. With a cursor, it is optional and must match if supplied. Omit message_id for view=result. Changed trees reject stale cursors. intent=wait uses target for one direct Child, or omits target to wait for all active children. Omit message, role, model and reply_to. It reuses the native durable wait: each completion resumes this parent while unfinished children remain tracked; already finished children return immediately. Use write_stdin with the session_id from exec_command to check, wait for or stop a command. Advance independent work before waiting for a required result. A writable Root can use intent=wait with until for durable conditions. The Host tracks delegated Project Workers. For explicit waits use wait_condition from the Manager session list. Use mode=any to wake on the first change, then inspect the affected sessions. Only authorized Supervisor or Project Manager sessions can observe ticket_accepted, approval_resolved and question_answered. The latter two observe Ticket requests only. Inspect the decision after waking, including denials. Use delivery=true with every required outcome before reporting completion. Never infer delivery from a finished run or reuse CI or review evidence from an old head. After partial progress, untargeted wait may return work_available for ready Tasks or results_available for review without a plan, once per new outcome or newly ready Task. failed_targets need inspection. Only reusable_targets lists possible follow-ups. Use assignments for distinct task-to-worker suggestions. A null target needs another eligible Worker. Repeat wait to suspend. Use Work records and result inspection after waking instead of repeated unchanged inspection. intent=control uses target and message=cancel or retry. Children use intent=ask_parent with a bounded question in message. Direct parents answer an exact pending ParentRequest using reply_to and message, omitting target and role; forced permission accepts only approve_once or deny. Host verifies kind, direct-parent lineage, Project, and deadline. Root audit: intent=inspect, message=forced_permission_audit. Runtime handles activation and waiting; never pass physical worker or mailbox ids."
+    concat!(
+        "Delegate bounded parallel or context-heavy work to durable children. ",
+        "Prefer role=explorer for independent read-only investigation. ",
+        "For data handoffs, use default workers (omit role) and a fresh team_board key when authorized. ",
+        "Discover team_board when available to check ownership and share findings. ",
+        "Ordinary Sessions handle simple work directly. ",
+        "Trusted Supervisors delegate execution even for simple implementation, retaining orchestration and necessary read-only acquisition. ",
+        "Supervisors lacking an authorized worker report the blocker without self-execution or unchanged retries. ",
+        "Each child uses only the tools and permissions exposed to it by the runtime. ",
+        "Explicitly authorize useful nested delegation within scope. ",
+        "New children share the selected worktree. ",
+        "Missing or policy-redirected workspaces block creation. ",
+        "Other checkouts and independent Roots require separate Host authorization. ",
+        "Never pass host, physical worker or mailbox IDs. ",
+        "A follow-up returns a delivery receipt. ",
+        "Advance independent work before intent=wait for results. ",
+        "Each completion resumes the parent while tracking unfinished children. ",
+        "Finished targets return immediately. ",
+        "Untargeted waits can return work_available for ready Tasks or results_available without a plan once per new outcome or ready Task. ",
+        "Inspect failed_targets. ",
+        "Only reusable_targets are follow-up candidates. ",
+        "Use assignments for distinct matches and find another eligible Worker for null targets. ",
+        "Repeat wait to suspend. ",
+        "On wake check Work and results without polling. ",
+        "A finished run alone never proves delivery.",
+    )
 }
 
 /// Must run before launch-owner classification. Only legacy calls retain the
@@ -613,6 +646,13 @@ fn project(projection: Projection, input: &Value) -> Value {
                     .as_array().map_or(0, Vec::len),
             });
             copy_fields(&mut output, input, &["wait_for"]);
+            if input["status"] == "no_active_children" || input["status"] == "already_satisfied" {
+                copy_fields(
+                    &mut output,
+                    input,
+                    &["results", "already_delivered", "partial"],
+                );
+            }
             if input["status"] == "work_available" || input["status"] == "results_available" {
                 copy_fields(
                     &mut output,
@@ -1248,7 +1288,8 @@ pub(super) fn finish(
         // Keep all other argument failures redacted at the facade boundary.
         Err(ToolError::InvalidArguments(message))
             if projection == Projection::Chat
-                && (message == MODEL_NOT_ADMITTED_ERROR
+                && (message == CHAT_TARGET_HINT
+                    || message == MODEL_NOT_ADMITTED_ERROR
                     || message == bamboo_orchestration::work_lifetime::UNSUPPORTED_CHILD_TOTAL
                     || message == bamboo_domain::ChildContextPacketError::Budget.to_string()) =>
         {

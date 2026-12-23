@@ -268,6 +268,13 @@ impl bamboo_llm::LLMProvider for ChildGoldPolicyProvider {
         }
     }
 
+    async fn uses_client_tool_search(&self) -> bool {
+        match self.select(&self.model) {
+            Ok(provider) => provider.uses_client_tool_search().await,
+            Err(_) => false,
+        }
+    }
+
     async fn capability_loading_mode(
         &self,
         model: &str,

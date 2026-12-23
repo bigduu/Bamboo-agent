@@ -9451,6 +9451,43 @@ async fn forwarded_inspection_redacts_generic_host_retry_advice() {
 }
 
 #[tokio::test]
+async fn compact_chat_gives_the_same_routing_hint_for_unavailable_targets() {
+    let h = build_test_harness_with_storage(None, None, true).await;
+    let mut caller = Session::new("other-parent", "gpt-5");
+    caller.set_project_id_meta("private-project");
+    let mut worker = Session::new("private-worker", "gpt-5");
+    worker.set_project_id_meta("private-project");
+    h.storage.save_session(&caller).await.unwrap();
+    h.storage.save_session(&worker).await.unwrap();
+
+    let mut errors = Vec::new();
+    for target in ["missing-child", &worker.id, &h.child_session_id] {
+        let error = invoke_completed(
+            &h.tool,
+            json!({"intent":"chat","target":target,"message":"Continue the existing task."}),
+            subagent_test_ctx(&caller.id, "wrong-route"),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("direct Child"), "{error}");
+        assert!(
+            error.contains("project_manager_work followup_sessions"),
+            "{error}"
+        );
+        assert!(error.contains("work_project_manager send"), "{error}");
+        for private in [target, &caller.id, "private-project"] {
+            assert!(!error.contains(private), "{error}");
+        }
+        errors.push(error);
+    }
+    assert!(errors.windows(2).all(|pair| pair[0] == pair[1]));
+    for id in [&worker.id, &h.child_session_id] {
+        assert_eq!(h.session_inbox.inspect(id).await.unwrap().pending, 0);
+    }
+}
+
+#[tokio::test]
 async fn compact_inspection_redacts_both_missing_and_foreign_children() {
     let harness = build_test_harness_with_storage(None, None, true).await;
     let outsider = Session::new("unrelated-root", "gpt-5");

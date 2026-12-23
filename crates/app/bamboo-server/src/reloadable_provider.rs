@@ -112,6 +112,10 @@ impl LLMProvider for ReloadableProvider {
         self.current().await.vision_support_override(model).await
     }
 
+    async fn uses_client_tool_search(&self) -> bool {
+        self.current().await.uses_client_tool_search().await
+    }
+
     async fn capability_loading_mode(
         &self,
         model: &str,
