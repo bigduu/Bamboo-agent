@@ -85,6 +85,177 @@ pub(super) fn inbox_envelope(message: &Message) -> Option<SessionMessageEnvelope
     serde_json::from_value(marker.clone()).ok()
 }
 
+/// A successor fence can outlive the assignment that produced it. If the
+/// parent inspected that result and reused the same Child before it yielded,
+/// the old grant may now be the only pending wake for a newer, explicit wait.
+/// Leave the grant and its position intact. The new completion (or steering)
+/// will activate the parent and admit both messages in their original order.
+impl ChildCompletionCoordinator {
+    pub(super) async fn defer_prior_child_interrupt(
+        &self,
+        inbox: &dyn bamboo_domain::SessionInboxPort,
+        parent_id: &str,
+        backlog: bamboo_domain::SessionInboxBacklog,
+    ) -> bool {
+        if backlog.pending != 1 || backlog.claimed != 0 || !backlog.interrupt_pending() {
+            return false;
+        }
+        let Ok(Some(parent)) = self.storage.load_runtime_control_plane(parent_id).await else {
+            return false;
+        };
+        let Some(wait) = followup_wait(&parent, Utc::now()) else {
+            return false;
+        };
+        let id = &wait.child_session_ids[0];
+        let Ok(pending) = inbox.pending_child_outcomes(parent_id, id).await else {
+            return false;
+        };
+        let [old] = pending.as_slice() else {
+            return false;
+        };
+        let Some((birth, generation)) = prior_success(old, &parent, wait) else {
+            return false;
+        };
+
+        // The Host publishes the next launch before an Inbox follow-up can
+        // reach the new Child transcript. Check that generation directly.
+        let Ok(Some(child)) = self
+            .storage
+            .load_child_wait_session(&parent, id, false)
+            .await
+        else {
+            return false;
+        };
+        if child.id != *id
+            || !super::waited_child_matches_parent(&child, &parent)
+            || child.parent_created_at != Some(parent.created_at)
+            || child.created_at != birth
+            || child.created_at > old.created_at
+            || !ordinary_child_replay_candidate(&child)
+            || !child.authority_identity.is_ordinary()
+            || child.child_launch_generation() <= generation
+            || child.is_child_launch_cancelled(child.child_launch_generation())
+            || !matches!(
+                child.last_run_status().as_deref(),
+                Some("pending" | "running")
+            )
+        {
+            return false;
+        }
+
+        // A racing completion releases the wait and a mixed backlog can
+        // carry an independent interrupt. New reservations retry after NoWork.
+        let Ok(Some(current)) = self.storage.load_runtime_control_plane(parent_id).await else {
+            return false;
+        };
+        current.created_at == parent.created_at
+            && followup_wait(&current, Utc::now()) == Some(wait)
+            && inbox
+                .inspect(parent_id)
+                .await
+                .is_ok_and(|now| now == backlog)
+    }
+}
+
+fn followup_wait(parent: &Session, now: DateTime<Utc>) -> Option<&WaitingForChildrenState> {
+    let runtime = parent.agent_runtime_state.as_ref()?;
+    let wait = runtime.waiting_for_children.as_ref()?;
+    (parent.kind == SessionKind::Root
+        && parent.authority_identity.is_ordinary()
+        && !parent.has_pending_question()
+        && !runtime.has_background_wait()
+        && runtime.status == bamboo_domain::AgentStatusState::Suspended
+        && runtime
+            .suspension
+            .as_ref()
+            .is_none_or(|s| s.reason == "waiting_for_children")
+        && parent
+            .metadata
+            .get("runtime.suspend_reason")
+            .is_none_or(|reason| reason == "waiting_for_children")
+        && !runtime
+            .plan_mode
+            .as_ref()
+            .is_some_and(|plan| plan.status == bamboo_domain::PlanModeStatus::AwaitingApproval)
+        && wait.wait_for == ChildWaitPolicy::All
+        && wait.child_session_ids.len() == 1
+        && wait.provisional_deliveries.is_empty()
+        && wait
+            .registered_by_tool_call_id
+            .as_ref()
+            .is_some_and(|s| !s.is_empty())
+        && wait.timeout_at.is_none_or(|deadline| deadline > now))
+    .then_some(wait)
+}
+
+const CHILD_LAUNCH: &str = "child_completion_launch";
+
+fn fenced_success(old: &SessionMessageEnvelope) -> bool {
+    matches!(&old.body, SessionMessageBody::ChildOutcome(outcome)
+        if outcome.status == "completed" && outcome.error.is_none())
+        && old.correlation_id.as_deref().is_some_and(|value| {
+            value
+                .strip_prefix("child_completion_after_run:")
+                .is_some_and(|run| !run.is_empty() && old.child_outcome_waits_for_run(run))
+        })
+}
+
+/// Optional scheduling evidence for new fenced outcomes only. Never expand
+/// the result budget, mutate a historical receipt or expose launch IDs in text.
+pub(super) fn bind_child_launch(
+    envelope: &mut SessionMessageEnvelope,
+    child: &Session,
+    completion: &ChildCompletion,
+    max_bytes: usize,
+) {
+    if !fenced_success(envelope)
+        || !ordinary_child_replay_candidate(child)
+        || child.child_launch_generation() == 0
+        || completion.source.is_none()
+        || ChildCompletionSource::from_committed_session(child) != completion.source
+    {
+        return;
+    }
+    let mut bound = envelope.clone();
+    let SessionMessageBody::ChildOutcome(outcome) = &mut bound.body else {
+        return;
+    };
+    let Some(provider) = outcome.provider_message.as_mut() else {
+        return;
+    };
+    provider.metadata.insert(
+        CHILD_LAUNCH.into(),
+        serde_json::json!([child.created_at, child.child_launch_generation()]),
+    );
+    if super::fits_delivery_budget(&bound, max_bytes) {
+        *envelope = bound;
+    }
+}
+
+fn prior_success(
+    old: &SessionMessageEnvelope,
+    parent: &Session,
+    wait: &WaitingForChildrenState,
+) -> Option<(DateTime<Utc>, u64)> {
+    let SessionMessageBody::ChildOutcome(outcome) = &old.body else {
+        return None;
+    };
+    if old.target_session_id != parent.id
+        || old.created_at >= wait.registered_at
+        || old.created_at < parent.created_at
+        || !fenced_success(old)
+        || outcome.child_session_id != wait.child_session_ids[0]
+    {
+        return None;
+    }
+    let marker = outcome
+        .provider_message
+        .as_ref()?
+        .metadata
+        .get(CHILD_LAUNCH)?;
+    serde_json::from_value(marker.clone()).ok()
+}
+
 fn has_new_child_input_after(
     child: &Session,
     parent: &Session,

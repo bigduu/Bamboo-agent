@@ -95,7 +95,7 @@ pub enum MessageContent {
 }
 
 /// A single message in a conversation.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Message {
     #[serde(default = "generate_id", skip_serializing_if = "String::is_empty")]
     pub id: String,

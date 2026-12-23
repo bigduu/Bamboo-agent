@@ -279,6 +279,16 @@ pub trait ToolExecutor: Send + Sync {
         false
     }
 
+    /// Check a private native Read without prompting or consuming a grant.
+    /// An unknown owner cannot opt in by registering a tool called Read.
+    async fn permits_streamed_read(
+        &self,
+        _call: &ToolCall,
+        _ctx: &ToolExecutionContext<'_>,
+    ) -> bool {
+        false
+    }
+
     /// Observe semantics through the existing exact-owner chain. Calling only
     /// the owner's local hook avoids recursion when an owner returns `self`.
     /// Opaque wrappers supply no provenance, even when their catalog has a name.

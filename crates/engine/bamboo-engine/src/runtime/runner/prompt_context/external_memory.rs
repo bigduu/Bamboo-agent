@@ -156,13 +156,30 @@ pub(crate) async fn refresh_external_memory_context(
     // Share the host orientation opt-out, never persist or log the query.
     session.lesson_context = match (project_dream_store, latest_user_query(session)) {
         (Some(store), Some((input_id, query))) if session.allows_model_tool_execution("memory") => {
-            super::lesson_recall::recall(
+            // Only a polled lookup can time out. A suppressed retry never
+            // enters this future. Neither case carries text to the next turn.
+            let started = std::time::Instant::now();
+            let mut outcome = "backoff";
+            let context = super::lesson_recall::recall(
                 (&session.id, input_id, query, &project_id, &section),
-                bamboo_domain::future::boxed_for_debug(|| {
-                    applicable_lessons(store, project_id.as_ref(), section.as_ref(), query)
+                bamboo_domain::future::boxed_for_debug(|| async {
+                    outcome = "timeout";
+                    let result =
+                        applicable_lessons(store, project_id.as_ref(), section.as_ref(), query)
+                            .await;
+                    outcome = match &result {
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => "busy",
+                        Err(_) => "unavailable",
+                        Ok(None) => "empty",
+                        Ok(Some(_)) => "hit",
+                    };
+                    result.ok().flatten()
                 }),
             )
-            .await
+            .await;
+            tracing::debug!(target: "bamboo.memory", phase="prompt_lessons", outcome,
+                elapsed_us=started.elapsed().as_micros() as u64, "Prompt lesson lookup");
+            context
         }
         _ => {
             super::lesson_recall::clear();
@@ -223,30 +240,30 @@ async fn applicable_lessons(
     project: Option<&ProjectId>,
     section: Option<&SectionId>,
     query: &str,
-) -> Option<String> {
+) -> std::io::Result<Option<String>> {
     let query = LessonQuery::new(query);
     let mut items = Vec::new();
     // Resolve one scope at a time. Never retain other scopes' clients or
     // construct a second recall future while the first one is in flight.
-    let scopes = [
-        project.zip(section).map(|_| MemoryScope::Section),
-        project.map(|_| MemoryScope::Project),
-        Some(MemoryScope::Global),
-    ];
-    for scope in scopes.into_iter().flatten() {
+    for scope in [
+        MemoryScope::Section,
+        MemoryScope::Project,
+        MemoryScope::Global,
+    ] {
         let scoped;
-        let source = match scope {
-            MemoryScope::Section => {
-                scoped = store.for_section(project?, section?);
+        let source = match (scope, project, section) {
+            (MemoryScope::Section, Some(project), Some(section)) => {
+                scoped = store.for_section(project, section);
                 &scoped
             }
-            MemoryScope::Project => {
-                scoped = store.for_project(project?);
+            (MemoryScope::Project, Some(project), _) => {
+                scoped = store.for_project(project);
                 &scoped
             }
-            _ => store,
+            (MemoryScope::Global, _, _) => store,
+            _ => continue,
         };
-        items = query.recall(source, scope).await.ok()?;
+        items = query.recall(source, scope).await?;
         if !items.is_empty() {
             break;
         }
@@ -261,7 +278,7 @@ async fn applicable_lessons(
             context.push('\n');
         }
     }
-    (!context.is_empty()).then_some(context)
+    Ok((!context.is_empty()).then_some(context))
 }
 
 async fn read_project_dream(

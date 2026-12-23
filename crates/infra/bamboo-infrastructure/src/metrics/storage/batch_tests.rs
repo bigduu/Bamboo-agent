@@ -624,3 +624,217 @@ async fn burst_of_256_independent_sessions_preserves_records_and_bounds_resource
     );
     println!("metrics burst: commands={count}, tasks={}, opens={}, explicit_commits={}, elapsed={elapsed:?}", stats.tasks, stats.opens, stats.commits);
 }
+
+#[cfg(unix)]
+async fn collect(
+    storage: &SqliteMetricsStorage,
+    items: Vec<MetricsMutation>,
+) -> Vec<MetricsResult<()>> {
+    storage
+        .apply_collector_batch(items.into_iter().map(MetricsWrite::Ordinary).collect())
+        .await
+        .unwrap()
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn collector_reuses_idle_writer_across_batches_and_clones_then_drains() {
+    let (_dir, storage, probe) = store().await;
+    let clone = storage.clone();
+    for i in 0..8 {
+        let owner = if i % 2 == 0 { &storage } else { &clone };
+        assert!(collect(owner, vec![mismatch("same", i)]).await[0].is_ok());
+    }
+    assert_eq!((probe.stats().opens, probe.stats().tasks), (1, 8));
+    assert_eq!(probe.stats().cache_reuses, 7);
+    let writer = storage.collector_writer.take(&storage.db_path).unwrap();
+    assert!(writer.is_autocommit());
+    assert_eq!(
+        writer
+            .query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        5000
+    );
+    assert_eq!(
+        writer
+            .query_row("PRAGMA foreign_keys", [], |row| row.get::<_, i64>(0))
+            .unwrap(),
+        1
+    );
+    assert!(storage.collector_writer.put(&storage.db_path, writer));
+    storage.release_collector_writer().await;
+    assert!(clone.collector_writer.take(&storage.db_path).is_none());
+    assert!(collect(&clone, vec![mismatch("same", 9)]).await[0].is_ok());
+    assert_eq!(probe.stats().opens, 2);
+    let reader = Connection::open(&storage.db_path).unwrap();
+    assert_eq!(
+        rows(&reader, "SELECT count FROM execute_sync_mismatch_metrics"),
+        vec![vec![Value::Integer(9)]]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn collector_reopens_after_database_replacement_without_copying_old_rows() {
+    let (dir, storage, probe) = store().await;
+    assert!(collect(&storage, vec![mismatch("old", 1)]).await[0].is_ok());
+    let replacement = SqliteMetricsStorage::new(dir.path().join("replacement.db"));
+    replacement.init().await.unwrap();
+    replacement
+        .apply_batch(vec![mismatch("fresh", 1)])
+        .await
+        .unwrap()[0]
+        .as_ref()
+        .unwrap();
+    std::fs::rename(&replacement.db_path, &storage.db_path).unwrap();
+    assert!(collect(&storage, vec![mismatch("new", 2)]).await[0].is_ok());
+    assert_eq!(probe.stats().opens, 2);
+    storage.release_collector_writer().await;
+    let reader = Connection::open(&storage.db_path).unwrap();
+    assert_eq!(
+        rows(
+            &reader,
+            "SELECT reason FROM execute_sync_mismatch_metrics ORDER BY reason"
+        ),
+        vec![
+            vec![Value::Text("fresh".into())],
+            vec![Value::Text("new".into())]
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn collector_discards_failed_batch_and_does_not_replay_its_successful_prefix() {
+    let (_dir, storage, probe) = store().await;
+    assert!(collect(&storage, vec![mismatch("counter", 1)]).await[0].is_ok());
+    let results = collect(
+        &storage,
+        vec![
+            mismatch("counter", 2),
+            tool("missing", "missing"),
+            mismatch("counter", 3),
+        ],
+    )
+    .await;
+    assert!(results[0].is_ok() && results[1].is_err() && results[2].is_ok());
+    assert_eq!(probe.stats().opens, 2);
+    assert!(storage.collector_writer.take(&storage.db_path).is_none());
+    assert!(collect(&storage, vec![mismatch("counter", 4)]).await[0].is_ok());
+    assert_eq!(probe.stats().opens, 3);
+    let reader = Connection::open(&storage.db_path).unwrap();
+    assert_eq!(
+        rows(&reader, "SELECT count FROM execute_sync_mismatch_metrics"),
+        vec![vec![Value::Integer(4)]]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn collector_never_waits_for_reader_to_keep_writer_idle() {
+    let (_dir, storage, probe) = store().await;
+    assert!(collect(&storage, vec![mismatch("counter", 1)]).await[0].is_ok());
+    let reader = Connection::open(&storage.db_path).unwrap();
+    reader
+        .execute_batch("BEGIN; SELECT * FROM execute_sync_mismatch_metrics;")
+        .unwrap();
+    let result = tokio::time::timeout(
+        Duration::from_secs(3),
+        collect(&storage, vec![mismatch("counter", 2)]),
+    )
+    .await
+    .unwrap();
+    assert!(result[0].is_ok());
+    assert!(storage.collector_writer.take(&storage.db_path).is_none());
+    assert_eq!(probe.stats().opens, 1);
+    assert_eq!(
+        rows(&reader, "SELECT count FROM execute_sync_mismatch_metrics"),
+        vec![vec![Value::Integer(1)]]
+    );
+    reader.execute_batch("COMMIT").unwrap();
+    assert_eq!(
+        rows(&reader, "SELECT count FROM execute_sync_mismatch_metrics"),
+        vec![vec![Value::Integer(2)]]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn collector_checkout_does_not_block_a_second_writer_or_pool_two_connections() {
+    let (_dir, storage, probe) = store().await;
+    assert!(collect(&storage, vec![mismatch("counter", 1)]).await[0].is_ok());
+    probe.reset();
+    let (entered, release) = probe.pause_after(1);
+    let first = storage.clone();
+    let running = tokio::spawn(async move { collect(&first, vec![mismatch("counter", 2)]).await });
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    let concurrent = tokio::time::timeout(
+        Duration::from_secs(3),
+        collect(&storage, vec![mismatch("counter", 3)]),
+    )
+    .await;
+    release.send(()).unwrap();
+    assert!(concurrent.unwrap()[0].is_ok());
+    assert!(running.await.unwrap()[0].is_ok());
+    assert_eq!(probe.stats().opens, 1);
+    let writer = storage.collector_writer.take(&storage.db_path).unwrap();
+    assert!(storage.collector_writer.take(&storage.db_path).is_none());
+    assert_eq!(
+        rows(&writer, "SELECT count FROM execute_sync_mismatch_metrics"),
+        vec![vec![Value::Integer(3)]]
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn collector_rejects_retargeted_directory_even_when_original_db_still_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let b = dir.path().join("b");
+    let alias = dir.path().join("current");
+    for path in [&a, &b] {
+        SqliteMetricsStorage::new(path.join("metrics.db"))
+            .init()
+            .await
+            .unwrap();
+    }
+    std::os::unix::fs::symlink(&a, &alias).unwrap();
+    let storage = SqliteMetricsStorage::new(alias.join("metrics.db"));
+    assert!(collect(&storage, vec![mismatch("original", 1)]).await[0].is_ok());
+    std::fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink(&b, &alias).unwrap();
+    assert!(collect(&storage, vec![mismatch("next", 2)]).await[0].is_ok());
+    storage.release_collector_writer().await;
+    for (path, reason) in [(a, "original"), (b, "next")] {
+        let db = Connection::open(path.join("metrics.db")).unwrap();
+        assert_eq!(
+            rows(&db, "SELECT reason FROM execute_sync_mismatch_metrics"),
+            vec![vec![Value::Text(reason.into())]]
+        );
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn collector_panic_rolls_back_and_continues_on_a_new_connection() {
+    let (_dir, storage, probe) = store().await;
+    assert!(collect(&storage, vec![start("s"), round("panic", "s", 1)])
+        .await
+        .iter()
+        .all(Result::is_ok));
+    probe.panic_after_round_update("panic");
+    let results = collect(&storage, vec![done("panic", 99, 1), mismatch("suffix", 1)]).await;
+    assert!(matches!(results[0], Err(MetricsError::Task(_))));
+    assert!(results[1].is_ok());
+    assert!(storage.collector_writer.take(&storage.db_path).is_none());
+    assert_eq!(probe.stats().opens, 2);
+    let db = Connection::open(&storage.db_path).unwrap();
+    assert_eq!(
+        rows(&db, "SELECT completed_at, total_tokens FROM round_metrics"),
+        vec![vec![Value::Null, Value::Integer(0)]]
+    );
+    assert_eq!(
+        rows(&db, "SELECT count FROM execute_sync_mismatch_metrics"),
+        vec![vec![Value::Integer(1)]]
+    );
+}

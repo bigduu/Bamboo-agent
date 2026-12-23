@@ -223,6 +223,340 @@ Busy or full caches fall back to complete validation. Snapshot publication
 still decodes the full transcript. The switch leaves the Child Token cache
 and ordinary control reader unchanged.
 
+### Running Root checkpoint transaction
+
+An ordinary Root can lose at most its latest recoverable tool round on
+process failure. This requires the bound Root writer, noninteractive
+permissions and an entire batch of native Read or Glob calls. Reject
+shadowed tools, malformed arguments, tool hooks, native transcript items,
+managed work and recovery modes. Mixed batches, commands and writes still
+require a durable assistant intent before dispatch. A failed intent
+checkpoint must prevent their execution.
+
+The runner pairs recoverable calls and results in memory. For a complete
+successful text-only suffix with unchanged ledger events it can start the
+next model request while the existing writer commits the pair. This may
+incur provider costs even if the write fails. Discard the reply on failure
+or a conflicting merge. The transport may receive at most eight private
+frames before confirmation. It stops at the first error or EOF. No event,
+tool dispatch or retry registration may escape this boundary. On success
+the stream handler receives the prefix in order, exactly once, then the
+original stream. A slow request retains its live retry path. Changed inputs
+and incomplete results use synchronous reconciliation. No detached save
+survives cancellation.
+Run `cargo test --locked -p bamboo-engine --lib -- observation_admission observation_handoff`.
+
+Direct checkpoint returns and
+callback-based saves must retain the same execution-local token budget,
+manual compression request and project-scoped context. None of those
+fields should be recovered from disk. Run
+`cargo test --locked -p bamboo-server --lib execution_input_http_checked_queue_reaches_exact_ready_spawn_once`
+to exercise a real skills_list and skills_read sequence. Test rejection with
+`cargo test --locked -p bamboo-engine --lib activation_tool_call_checkpoint_failure`.
+
+The running Root writer takes the lifecycle and Task read guards, then
+the per-session writer. It loads the current Main, runtime, presentation
+and committed history once for reconciliation. A registered execution can
+reuse a validated Main generation across publication, empty Inbox inspection
+and the next checkpoint. Every reader compares fresh Main bytes and each
+committed physical history prefix. Framed generations retain the hydrated
+JSON under the existing 64 MiB proof budget. Each snapshot reader decodes
+its own complete history. Field-only readers may use the control projection.
+A missing registration, busy proof or exhausted budget permits a full read.
+The registration expires with execution renewal. Sidecars, metadata, actor
+records, input and tool permissions are checked independently every time.
+Uncommitted tails are invisible. The private candidate is adopted only
+after publication.
+Generation, ownership, lease, Task and publication checks remain live.
+An error after admission cannot fall back to another writer.
+
+Input claims, inherited waits, other authorities, intentional rewrites,
+finalization and backends without the writer retain their own protocols.
+A full snapshot write alone cannot adopt a newer Task.
+
+Run `cargo test --locked -p bamboo-storage --lib -- running_checkpoint checkpoint_projection incremental_compaction`.
+Park a peer before Main publication, queue a stale append and release the
+peer. Verify both suffixes in order in the cache, return value and reopened
+store. Exercise cancellation, ownership loss, Task adoption, equal-length
+changes and uncommitted tails.
+
+Incremental checkpoints queue only the placement, search revision and
+logical Main manifest digest. The coalesced worker hydrates the referenced
+history once a job is due. It skips a stale revision or a different Main
+under an unchanged revision. Search and compaction then run concurrently.
+The SQLite transaction rechecks the marker. Compaction also verifies the
+manifest and checks the physical generation under its nonblocking writer.
+A busy writer leaves a readable incremental log. Flushing waits for both
+jobs. Live list placement and the confirmed execution cache remain synchronous.
+
+Use identical CLI Read probes with bypass permissions. Expect one
+incremental Main commit, one usage receipt and one `root_checkpoint_base`
+per eligible turn. Measure both provider turnaround and continuous tool
+throughput so overlapping a commit cannot hide a backlog.
+
+### Live gauges and model receipts
+
+Compare identical CLI probes against the same local model. Keep the call
+IDs, command exit codes, file readbacks, model counters and event order in
+the checks. A missing gauge under channel or registry pressure is allowed.
+A missing usage receipt in a completed normal run is a failure.
+
+- `TokenBudgetUpdated` is a display sample. Both forwarders use the same
+  run ID, publication fence and registry snapshot boundary for replay and
+  broadcast. This path should not acquire a session file lock. Reject a
+  retired run even if a replacement reuses its ID.
+- The pre-dispatch interval starts at stream completion. Count runtime lock
+  acquisitions through the first tool start. For an isolated native read
+  expect the receipt writer alone. A separate writer can still run there.
+- Verify `mode=Observation` only on eligible read statistics. Expect
+  `mode=Durable` for commands, mixed requests, final responses, retries,
+  failures, stops and runs with usage hooks. Retain a confirmed intent
+  before dispatching effects. Cut the process at the next request and at
+  Write start. Refuse the prior Main commit or the Write intent and verify
+  no file change. These checks cover process loss, not sudden power loss.
+
+Run `cargo test --locked -p bamboo-engine --lib -- budget_gauge root_actor_event_forwarder_tests usage_reaches root_receipt_preserves`
+and `cargo test --locked -p bamboo-storage --lib -- model_call_usage`.
+
+### Request preparation and publication
+
+An ordinary StateFirst round uses the archive trigger on active history
+and fits the outgoing request after tool selection. Look for
+`dispatch_fit` and check the provider footprint against the sent request.
+When it exceeds the input limit, restore the ledger before refitting the
+already transformed messages. Preserve the latest user message and intact
+history when required. A checkpoint rebase forces fresh wire preparation.
+Standalone estimates, retrieval evidence, summary fallback, special
+advisories and retries retain their separate projection.
+
+Run `cargo test --locked -p bamboo-engine --lib -- dispatch_fit_`.
+
+A request draft owns the previous context ledger, native transcript and
+update time until confirmation. Drop the future during preparation and
+during a blocked write. Check that an incomplete merge, rejected checkpoint
+or retry leaves the prior request intact. After a successful commit, keep
+the committed version even if a same-ID message edit or changed provider
+route invalidates the private response. A control change requires refitting.
+
+Run `cargo test --locked -p bamboo-engine --lib -- request_draft:: observation_handoff`
+and `cargo test --locked -p bamboo-storage --lib -- registered_root_shares framed_proof_rechecks empty_root_turn_checks`.
+Inspect `main_generation_reused` with `snapshot=true` for full reads and
+`snapshot=false` for field checks. Corrupt an existing history prefix
+without changing its size and require both views to fail.
+
+### Handoff from a model response to tool execution
+
+Run `cargo test --locked -p bamboo-engine --lib -- observation_admission observation_handoff sequential_tool_boundary concurrent_calls_share_authority cancel_interrupts_checkpointed_failure`.
+
+Check three separate commitments in the same stream.
+
+1. The previous Read or Glob call and its results must be committed before
+   exposing the next model response. A failed commit discards private frames.
+2. The current model call publishes its usage receipt. Receipt classification
+   alone cannot grant permission to run or defer an intent.
+3. A candidate native read refreshes authority before deciding whether to
+   pair the intent with its results. Tighten Auto to Default during inference,
+   then refuse the intent write. Expect an error and no ToolStart. For durable
+   intents, read authority after the write, which can merge newer controls.
+   Concurrent siblings share their first read. A subsequent dispatch window
+   refreshes again after session changes.
+
+Time the complete receipt-to-execution interval. The
+`observation_intent_deferred` event now follows the first authority read.
+Compare the same CLI streams, sibling counts, mixed calls and failure probes.
+Keep initial startup, synchronized cross-version runs and separate concurrency
+repeats distinct from the six primary scenarios.
+
+### Streaming native Reads
+
+The provider adapters own wire decoding. Feed both indexed and unindexed
+fragments through Bamboo's tool call accumulator. A complete JSON object with
+an existing identity is only a candidate. Keep receiving frames while the
+ordinary Root checks live permission and reads regular files in its workspace.
+An immediate response, a cancelled stream or a failed attempt must never wait
+for this work. No private result grants a future Write or Edit.
+
+Exercise split and interleaved Chat arguments, Responses item completion,
+Anthropic input deltas and Gemini function calls. Delay the terminal event
+after the last argument. Measure first private file work separately from the
+normal ToolStart. Only count work that was adopted after the authority and
+byte rechecks as useful early execution. Verify the next request contains
+exactly one result per accepted call. Include a no-delay control.
+
+Change arguments, add a mutating sibling, tighten permissions, interrupt the
+stream and replace the file with different bytes at the same size and mtime.
+Expect a fresh Read or rejection at dispatch. Observe no early read baseline,
+tool events or side effects. Check intent-before-execution under write failure.
+
+Run the default suites filtered by `streamed_read` in bamboo-agent-core and
+bamboo-tools and `observation_admission` in bamboo-engine, alongside the
+existing stream, provider, storage and tool scheduling tests.
+
+### Optional Jiandu prompt recall
+
+Use the CI-pinned Jiandu fixture for local memory tests. Set
+`BAMBOO_TEST_JIANDU_PLUGIN` to the absolute path printed by
+`python3 scripts/install-jiandu-test-plugin.py`. Run
+`cargo test --locked -p bamboo-memory --lib -- memory_store::` and
+`cargo test --locked -p bamboo-engine --lib -- prompt_context::`.
+
+Check a cold client with a slow verified connection. Abandon a lookup
+before the first dispatch and during a reply. Only one optional exchange
+may occupy the store's pipe. A busy prompt skips recall, and an explicit
+operation waits for the clean frame boundary. An abandoned lookup must
+never send a new scope fallback or hand its answer to the next caller.
+Reject stale installation authority and discard interrupted frames.
+Re-read the query and scope on every turn, including after feedback.
+
+For loopback Read trials, compare the same 20 measured turns per CLI.
+Record `jiandu_connect`, `prompt_lessons` outcomes, and the broader
+`provider_turn_boundary.context_us` separately. The 150 ms deadline is
+shared across scopes and the lexical fallback. A busy turn omits optional
+lessons. A connection or one dispatched read can finish after its waiter
+leaves. The 60-second client limit includes authentication. The optional
+wire exchange has its own three-second limit within that deadline.
+Explicit calls can wait behind preparation, retain their normal timeout
+and never detach from their caller. Include a separate
+forced cold-start run since a normal CLI can already have a warm pipe.
+
+### Bound Root input observation
+
+An already bound file Inbox can prove an empty queue at the running
+Root's canonical directory without discovering an Actor by ID. Keep
+lifecycle, Task, session and tree guards through the nonblocking Inbox
+check. Validate canonical Main, runtime, incarnation, marker, generation
+and current activation. A missing marker must fail without repair. An
+empty observation grants no authority to claim input. Unknown bindings,
+contention and nonempty queues require global Actor resolution, including
+the duplicate-placement check, before admission.
+
+Run `cargo test --locked -p bamboo-storage --lib -- root_input_observation duplicate_physical_actor_id durable_proofs running_checkpoint`.
+Compare the same Read workload with and without 5,000 sibling directories.
+Record `root_inbox_observation` and the actual overlap of measured windows.
+
+For a continuing ordinary Root, use `provider_turn_boundary.single_read`
+to verify that permission audit, model selection, admission cursor and
+tool revision come from the same validated Main/Runtime pair as the empty
+Inbox observation. Check each turn independently. Validate the lifetime,
+tool proof and running lease under the same guards. Release the guards
+before prompt I/O. Preserve the independent authority read at dispatch.
+Startup, selected receipts, migration, pending assignments, busy queues
+and control revision transitions require normal admission. A missing or
+corrupt authority proof must stop prompt preparation.
+
+Run `cargo test --locked -p bamboo-storage --lib -- empty_root_turn root_input_observation`
+and `cargo test --locked -p bamboo-engine --lib -- state_bridge:: round_prelude::`.
+Repeat the live model switch and HTTP permission tightening tests. Compare
+tool completion to round start and request arrival against the same CLI
+workload. Separate session lock, tree lock, placement and read times.
+Blocking queue time is included in read time.
+
+### Tool resource conflicts
+
+Run `cargo test --locked -p bamboo-tools --lib -- parallel:: tools::file_change::`
+and `cargo test --locked -p bamboo-engine --lib -- runtime::runner::tool_execution::`.
+Exercise mixed calls under noninteractive admission. Interleave two literal
+sleep commands and reads, then supply the requested verification decision
+before measuring five commands of different durations. The fifth should
+start when any of the four slots becomes free. Check actual exit codes.
+
+In a single request, write two new files and read each back. Repeat with
+edits. Independent writes can overlap. Each read must observe the matching
+write even when the first result is waiting on an unrelated command.
+Result messages and completion events must remain in request order.
+Cancelling a waiter must release its reservation without bypassing an
+earlier writer. A timeout affects only its own call.
+
+The runner shares one admission snapshot until the next session boundary.
+Interactive mutations, opaque commands, active control scopes and before
+hooks retain the session owner. Unknown read footprints conflict with file
+writes. Multiple sessions in one process serialize the final validation
+and replacement of the same path. External programs do not participate.
+
+### Checkpoint, receipt and tool admission
+
+In a registered ordinary Root, inspect the interval from the stream
+completion to the first tool start. The paired checkpoint must settle
+before response consumption. A successful read-only usage receipt still
+acquires its own writer and rechecks the live actor before replacement.
+Use `main_generation_reused` with `snapshot=false` to count exact-byte
+matches for the receipt. A busy cache, a different owner or a failed match
+cannot authorize a tool.
+
+Every dispatch window refreshes the current permission and tool proofs.
+Look for `tool_authority_refreshed` before `observation_intent_deferred`.
+When Runtime links to Main, `tool_control_generation_reused` records a
+bounded match. An independent Runtime write supersedes that link. Test
+both a tightened permission during publication and an invalid replacement.
+Only successful, hook-free native Root observations on the first attempt
+can overlap admission and execution with publication. Their analytics
+log shares the turn's writer. Compare the timestamps of
+`model_usage_receipt` and the first tool start in the same provider call.
+Either can arrive first. Require one successful `observation_usage_join`
+before reporting success or sending another request. Its `wait_us`
+includes any remaining analytics append. A failed receipt stops the run.
+When live policy invalidates admission, join before recording the intent.
+Mixed or effectful calls, terminal answers and usage hooks continue to
+require synchronous receipts. A mixed or effectful round still requires
+its own durable intent before execution.
+
+Run `cargo test --locked -p bamboo-storage --lib -- registered_root_shares framed_proof_rechecks observation_usage`
+and `cargo test --locked -p bamboo-engine --lib -- observation_receipt_can_overlap observation_admission observation_handoff usage_observer`.
+
+### Active Root checkpoint timings
+
+An incremental commit retires the cached recent history before the first
+possible Main append. The next history read loads a versioned tail. Local
+Session list publication and the search revision still complete under
+the writer. The coalesced worker decodes one generation for search and
+compaction. Before replacing files it tries the writer lock and checks the
+revision, original Main bytes and any linked runtime marker again. A
+busy writer or stale generation leaves the newer files alone.
+
+Run `cargo test --locked -p bamboo-storage --lib -- running_checkpoint_reloads incremental_compaction checkpoint_projection`.
+
+In a debug CLI trace, group the following events by tool round. For
+`observation_intent_deferred`, include events through `observation_confirmed`
+even when they follow the next provider request in the log. Keep the two
+checkpoints of effectful turns separate when investigating an outlier.
+
+- `checkpoint_prepare.prepare_us` measures Main preparation on the blocking
+  thread, including JSONL selection and delta encoding. The active writer
+  uses the same open generation for the committed manifest and append offset.
+- `checkpoint_worker` splits blocking pool wait and work by role. Compare
+  Main and search work with `checkpoint_runtime.plan_us` and the runtime
+  action (reuse, install or separate). These jobs can overlap.
+- `checkpoint_publication` reports queue, preparation, fresh ownership
+  check and publication time for each target. For `model_usage_receipt`,
+  publication includes the check, rename and parent sync. On macOS the
+  data barrier remains in preparation and the final directory flush is
+  required before acknowledging a new receipt.
+- `tool_guide` reports elapsed microseconds and whether the request could
+  use shared default rules. Validate the outgoing guidance and schemas as
+  well as the timings. Registering custom notes must bypass the shared
+  path. Connected MCP instructions are appended on each request.
+- `checkpoint_append.sync_us` measures the final Main file sync. A full
+  replacement can emit stage timings without emitting an append event.
+- `checkpoint_stages` reports microseconds. `staging_us` spans concurrent
+  staging and includes Main preparation. `main_publish_us` includes the
+  ownership check and file sync. Both are inside `filesystem_us`. The
+  complete save is `elapsed_us`. These overlapping durations cannot be
+  added together.
+
+Writer proof reuse compares the entire freshly read checkpoint log and the
+referenced physical JSONL prefixes. A byte change requires validation again.
+This also applies to small framed snapshots. An incomplete suffix is excluded
+from the next append, and corruption in any complete frame fails validation.
+
+On macOS and Linux, active ordinary Root checkpoints may extend the
+derived search revision under the same Session lock after Main commits.
+The complete marker is an opaque equality token, including all separators.
+A short append cannot match either queued token. A missing, malformed,
+linked or full marker uses atomic replacement. The 32-UUID bound limits
+the marker to 1,183 bytes. Startup still rebuilds the derived index.
+Run `cargo test --locked -p bamboo-storage --lib search_revision` to
+check cancellation, delayed indexing, a changed file and short suffixes.
+
 ### Root append write volume
 
 For Root and Child sessions, `session.json` commits the control fields, Inbox

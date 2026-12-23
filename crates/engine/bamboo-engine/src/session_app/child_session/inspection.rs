@@ -133,6 +133,31 @@ fn message_page(
     raw_cursor: Option<&str>,
     requested_limit: Option<usize>,
 ) -> Result<Value, ChildSessionError> {
+    fitting_message_page(child, raw_cursor, requested_limit, |_| true)
+}
+
+/// Select a prefix under the caller's projected wire and output budgets.
+/// All candidates share one authorized snapshot. Leave an oversized singleton
+/// intact so the caller reports the original budget error without skipping it.
+pub async fn inspect_child_message_page(
+    port: &dyn ChildSessionPort,
+    parent_id: &str,
+    child_session_id: &str,
+    cursor: Option<&str>,
+    fits: impl FnMut(&Value) -> bool,
+) -> Result<Value, ChildSessionError> {
+    let child = port
+        .load_child_for_inspection(parent_id, child_session_id)
+        .await?;
+    fitting_message_page(&child, cursor, Some(MAX_MESSAGE_LIMIT), fits)
+}
+
+fn fitting_message_page(
+    child: &Session,
+    raw_cursor: Option<&str>,
+    requested_limit: Option<usize>,
+    mut fits: impl FnMut(&Value) -> bool,
+) -> Result<Value, ChildSessionError> {
     let limit = requested_limit
         .unwrap_or(DEFAULT_MESSAGE_LIMIT)
         .clamp(1, MAX_MESSAGE_LIMIT);
@@ -197,22 +222,33 @@ fn message_page(
             })
         })
         .collect();
-    let next_cursor = (end < total).then(|| {
-        encode_cursor(InspectionCursor::Messages {
-            child_session_id: child.id.clone(),
-            snapshot_message_count: total,
-            snapshot_sha256: fingerprint,
-            next_index: end,
-        })
-    });
-    Ok(json!({
+    let mut page = json!({
         "child_session_id": child.id,
         "view": "messages",
         "snapshot_message_count": total,
-        "messages": messages,
-        "next_cursor": next_cursor,
         "note": "Message previews are bounded. Use view=message with message_id for UTF-8 content slices.",
-    }))
+    });
+    page["messages"] = Value::Array(messages);
+    // Test the complete page first. The last page drops the cursor and can
+    // therefore be smaller than the preceding candidate with one fewer row.
+    for next in (start..=end).rev() {
+        page["next_cursor"] = json!((next < total).then(|| {
+            encode_cursor(InspectionCursor::Messages {
+                child_session_id: child.id.clone(),
+                snapshot_message_count: total,
+                snapshot_sha256: fingerprint.clone(),
+                next_index: next,
+            })
+        }));
+        if next <= start + 1 || fits(&page) {
+            break;
+        }
+        page["messages"]
+            .as_array_mut()
+            .expect("preview array")
+            .pop();
+    }
+    Ok(page)
 }
 
 fn content_slice(

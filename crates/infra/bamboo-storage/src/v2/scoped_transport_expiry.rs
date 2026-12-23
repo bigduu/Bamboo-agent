@@ -54,7 +54,11 @@ impl ScopedTransportCensus {
                     "transport census runtime sidecar missing",
                 )
             })?;
-        let mut side: Session = serde_json::from_slice(&side_bytes)?;
+        let mut side: Session = if joint_runtime::linked(&side_bytes) {
+            joint_runtime::project(&main, &side_bytes)?
+        } else {
+            serde_json::from_slice(&side_bytes)?
+        };
         for session in [&mut main, &mut side] {
             if session.root_session_id.is_empty() {
                 session.root_session_id = session.id.clone();

@@ -151,7 +151,7 @@ async fn core_dispatch(session: &mut Session, tools: &dyn ToolExecutor, id: &str
 async fn host_dispatch(session: &Session, tools: &dyn ToolExecutor, id: &str) {
     let (tx, _rx) = mpsc::channel(128);
     let call = load_call(id);
-    let schemas = tools.list_tools();
+    let schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
     let context = ToolExecutionContext::for_dispatch(
         &session.id,
         &session.root_session_id,
@@ -321,12 +321,13 @@ Use the declared context.
     // empty even though load_skill can read the current Supervisor configuration.
     for (id, observation) in [(fresh.id.as_str(), None), (ordinary.id.as_str(), original)] {
         let call = load_call("synthetic-load");
+        let empty = std::sync::Arc::default();
         let mut context = ToolExecutionContext::for_dispatch(
             id,
             id,
             &call.id,
             &tx,
-            &[],
+            &empty,
             flags(),
             false,
             None,
@@ -354,12 +355,13 @@ Use the declared context.
     // do, without changing that independent outer authorization policy.
     let call = load_call("owned-plan-load");
     let current = ExecutingSupervisorObservation::capture_from_executing_session(&fresh);
+    let empty = std::sync::Arc::default();
     let mut context = ToolExecutionContext::for_dispatch(
         &fresh.id,
         &fresh.root_session_id,
         &call.id,
         &tx,
-        &[],
+        &empty,
         flags(),
         false,
         None,
