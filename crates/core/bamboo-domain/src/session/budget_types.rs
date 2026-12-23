@@ -517,11 +517,13 @@ mod tests {
         // Below 100k the configured fallback applies. At and above 100k reserve 50k,
         // without postponing an earlier dynamic trigger.
         for (window, fallback, expected) in [
+            (60_000, 75, 45_000),
             (99_000, 75, 74_250),
             (99_000, 63, 62_370),
             (99_999, 75, 74_999),
             (100_000, 75, 50_000),
             (100_001, 75, 50_001),
+            (200_000, 75, 150_000),
             (1_000_000, 75, 800_000),
         ] {
             let mut budget = TokenBudget::for_model(window);
@@ -554,16 +556,44 @@ mod tests {
     }
 
     #[test]
-    fn compression_target_always_below_trigger() {
-        let mut budget = TokenBudget::for_model(200_000);
-        budget.working_reserve_tokens = 50_000;
-        budget.compression_target_percent = 40;
-        let trigger = budget.compression_trigger_context_tokens();
-        let target = budget.compression_target_context_tokens();
-        assert!(
-            target < trigger,
-            "target ({target}) must be < trigger ({trigger})"
-        );
+    fn model_budget_uses_default_compression_and_cache_policy() {
+        let budget = TokenBudget::for_model(128_000);
+        assert_eq!(budget.compression_trigger_percent, 80);
+        assert_eq!(budget.compression_target_percent, 25);
+        assert_eq!(budget.prompt_cache_min_tool_output_chars, 1_200);
+        assert_eq!(budget.prompt_cache_head_chars, 280);
+        assert_eq!(budget.prompt_cache_tail_chars, 180);
+        assert_eq!(budget.prompt_cache_recent_user_turns, 2);
+        assert_eq!(budget.prompt_cache_recent_tool_chains, 2);
+    }
+
+    #[test]
+    fn small_window_limits_target_below_the_effective_trigger() {
+        for (trigger, target, expected) in [
+            (50, 25, (500, 250)),
+            (80, 50, (560, 500)),
+            (80, 10, (560, 100)),
+            (30, 50, (300, 290)),
+            (0, 25, (560, 250)),
+        ] {
+            let mut budget = TokenBudget::with_safety_margin(
+                1000,
+                200,
+                BudgetStrategy::Window { size: 20 },
+                100,
+            );
+            budget.working_reserve_tokens = 0;
+            budget.compression_trigger_percent = trigger;
+            budget.compression_target_percent = target;
+            assert_eq!(
+                (
+                    budget.compression_trigger_context_tokens(),
+                    budget.compression_target_context_tokens()
+                ),
+                expected,
+                "trigger {trigger}, target {target}"
+            );
+        }
     }
 
     #[test]
