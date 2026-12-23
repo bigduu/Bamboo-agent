@@ -142,6 +142,99 @@ async fn tool_history_masks_values_and_preserves_tool_contracts_on_the_wire() {
 }
 
 #[tokio::test]
+async fn masking_presets_match_preview_and_block_across_protocols_and_retry() {
+    use crate::provider::{scope_completion_diagnostics, CompletionDiagnostics};
+    let sample = "/Users/demo_user/file.rs 119999200002290015";
+    let mut config = Config::default();
+    config.http_proxy = "http://127.0.0.1:9".into();
+    config.keyword_masking = serde_json::from_value(json!({"presets_v2":{
+        "actions":{"path":"mask","china_resident_id":"mask","credential_mode":"block"},
+        "strict":true
+    }}))
+    .unwrap();
+    let checked = crate::masking::preview(&config.keyword_masking, sample).unwrap();
+    let preview = checked.text.unwrap();
+    assert_eq!(checked.report.replacements, 2);
+    assert!(preview.starts_with("/Users/[PATH_") && preview.contains("]/file.rs [CN_ID_"));
+    let session = bamboo_domain::Session::new("synthetic", "fixture-model");
+    for (kind, responses, pointer) in [
+        ("openai", false, "/messages/0/content"),
+        ("openai", true, "/input/0/content"),
+        ("anthropic", false, "/messages/0/content"),
+        ("gemini", false, "/contents/0/parts"),
+    ] {
+        let server = MockServer::start().await;
+        let mut options = LLMRequestOptions::default();
+        if responses {
+            options.responses = Some(ResponsesRequestOptions {
+                previous_response_id: Some("resp_stale".into()),
+                store: Some(false),
+                ..Default::default()
+            });
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+                    "error":{"code":"previous_response_not_found","param":"previous_response_id",
+                    "message":"Previous response with id 'resp_stale' not found."}
+                })))
+                .up_to_n_times(1)
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(400).set_body_string("fixture rejection"))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let instance = serde_json::from_value(json!({
+            "provider_type":kind, "enabled":true, "api_key":"fixture-key", "base_url":server.uri(),
+            "responses_only_models": if responses {vec!["fixture-model"]} else {vec![]},
+        }))
+        .unwrap();
+        let provider = create_provider_from_instance(&config, &instance, std::env::temp_dir())
+            .await
+            .unwrap();
+        for (input, held) in [("password=example-private", true), (sample, false)] {
+            let error = scope_completion_diagnostics(
+                CompletionDiagnostics::for_agent_round(None).with_masking_conversation(&session),
+                provider.chat_stream_with_options(
+                    &[Message::user(input)],
+                    &[],
+                    Some(128),
+                    "fixture-model",
+                    Some(&options),
+                ),
+            )
+            .await
+            .err()
+            .expect("held or rejected by loopback");
+            assert_eq!(crate::masking::is_hold(&error), held, "{kind} {error}");
+            if held {
+                assert!(!error.to_string().contains("example-private"));
+                assert!(server.received_requests().await.unwrap().is_empty());
+            }
+        }
+        let calls = server.received_requests().await.unwrap();
+        assert_eq!(calls.len(), if responses { 2 } else { 1 });
+        let mut first = None;
+        for request in calls {
+            let body: Value = request.body_json().unwrap();
+            for marker in ["demo_user", "119999200002290015", "example-private"] {
+                assert!(!body.to_string().contains(marker));
+            }
+            let data = body.pointer(pointer).unwrap();
+            let text = data
+                .as_str()
+                .or_else(|| data.pointer("/0/text").and_then(Value::as_str))
+                .unwrap();
+            assert!(text.starts_with("/Users/[PATH_") && text.contains("]/file.rs [CN_ID_"));
+            assert_ne!(text, preview);
+            assert_eq!(text, first.get_or_insert_with(|| text.to_owned()).as_str());
+        }
+    }
+}
+
+#[tokio::test]
 async fn manual_preview_matches_final_provider_text_without_touching_identifiers() {
     let sample = "demo 青熊示例!";
     let mut config = Config::default();
@@ -149,6 +242,7 @@ async fn manual_preview_matches_final_provider_text_without_touching_identifiers
     // loopback from explicit proxies.
     config.http_proxy = "http://127.0.0.1:9".into();
     config.keyword_masking = KeywordMaskingConfig {
+        presets_v2: None,
         entries: vec![
             KeywordEntry::regex(r"\p{Han}+"),
             KeywordEntry::exact("fixture"),

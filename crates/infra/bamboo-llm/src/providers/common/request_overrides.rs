@@ -14,8 +14,8 @@ use crate::provider::{
     RequestToolSelection, Result, OUTPUT_LIMIT_CONVERGENCE_HINT,
 };
 use bamboo_config::{
-    BodyPatchOp, KeywordMaskingConfig, ModelRequestRule, PatchValue, RequestOverridesConfig,
-    RequestScopeOverride, TemplateExpr, TemplateExprSpec,
+    BodyPatchOp, ModelRequestRule, PatchValue, RequestOverridesConfig, RequestScopeOverride,
+    TemplateExpr, TemplateExprSpec,
 };
 use bamboo_domain::ReasoningEffort;
 
@@ -385,12 +385,13 @@ pub(crate) fn bind_catalog_limits(
 /// Keep recovery bound to the observed protocol, effort and output cap.
 pub(crate) fn mask_and_prepare_agent_request(
     body: &mut Value,
-    masking: &KeywordMaskingConfig,
+    masking: &crate::masking::ProviderMasking,
     overrides: Option<&RequestOverridesConfig>,
     endpoint: &'static str,
     model: &str,
 ) -> Result<()> {
-    crate::masking::mask_outbound_body(body, masking);
+    masking.apply(body, endpoint, model)?;
+    let masking = &masking.config;
     let Some(diagnostics) = current_completion_diagnostics().filter(|d| d.is_agent_round()) else {
         return Ok(());
     };

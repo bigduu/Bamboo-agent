@@ -2944,6 +2944,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let measurement_scope = bamboo_tools::tools::exec_command::ExecCommandScope::current()
         .filter(|s| s.measures_chat_input(session_id));
     let completion = CompletionDiagnostics::for_agent_round(recovery)
+        .with_masking_conversation(session)
         .with_chat_input_measurement(measurement_scope.is_some())
         .with_private_stream_retry(
             disconnect.is_some() && !resuming && previous_response_id.is_none(),
@@ -2976,6 +2977,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     round
                         .deadline
                         .finish(crate::runtime::context_compaction::recovery::Dispatch::Continuing);
+                    super::image_request::chat(&completion);
                     let request = llm.chat_stream_ir(
                         &prepared_envelope.ir,
                         tool_schemas,

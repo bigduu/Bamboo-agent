@@ -473,7 +473,7 @@ fn dependent_runtime_changes(previous: &Config, candidate: &Config) -> Dependent
         )
     }
     let proxy_changed = proxy(previous) != proxy(candidate);
-    let masking_changed = previous.keyword_masking.entries != candidate.keyword_masking.entries;
+    let masking_changed = previous.keyword_masking != candidate.keyword_masking;
     DependentRuntimeChanges {
         provider: proxy_changed || masking_changed,
         mcp: proxy_changed,
@@ -3241,7 +3241,12 @@ impl AppState {
         }
         if matches!(id, SectionId::Core | SectionId::ModelPolicy) {
             return self
-                .put_dependent_ordinary_section(id, expected_revision, candidate)
+                .put_dependent_ordinary_section(
+                    id,
+                    expected_revision,
+                    candidate,
+                    self.config_io_lock.clone().lock_owned().await,
+                )
                 .await;
         }
         let _io = self.config_io_lock.lock().await;
@@ -3300,13 +3305,13 @@ impl AppState {
         Ok(committed)
     }
 
-    async fn put_dependent_ordinary_section(
+    pub(crate) async fn put_dependent_ordinary_section(
         &self,
         id: SectionId,
         expected_revision: u64,
         data: Value,
+        io: tokio::sync::OwnedMutexGuard<()>,
     ) -> Result<bamboo_config::SectionEnvelope<Value>, ConfigSectionMutationError> {
-        let io = self.config_io_lock.clone().lock_owned().await;
         let context = self.dependent_runtime_context();
         let config = self.config.clone();
         let transaction = tokio::spawn(async move {
@@ -5618,6 +5623,15 @@ impl AppState {
     /// as degraded last-known-good state because the destructive reset itself
     /// has already crossed its durable boundary.
     pub async fn reset_legacy_config_and_runtime(&self) -> Result<Config, AppError> {
+        let io = self.config_io_lock.clone().lock_owned().await;
+        self.reset_legacy_config_under_lock(io).await
+    }
+
+    /// Keep the caller's owner check and deletion in the same publication generation.
+    pub(crate) async fn reset_legacy_config_under_lock(
+        &self,
+        io: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<Config, AppError> {
         if self.config_facade.is_some() {
             return Err(AppError::BadRequest(
                 "full config reset spans multiple revisioned sections and is disabled without a recoverable manifest; reset sections individually through the typed section API"
@@ -5625,7 +5639,6 @@ impl AppState {
             ));
         }
 
-        let io = self.config_io_lock.clone().lock_owned().await;
         let config_application = self.config_application.clone();
         let app_data_dir = self.app_data_dir.clone();
         let config = self.config.clone();

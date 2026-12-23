@@ -2938,6 +2938,11 @@ fn validate_hooks(value: &HooksSection) -> Result<(), String> {
 }
 
 fn validate_model_policy(value: &ModelPolicySection) -> Result<(), String> {
+    if let Some(presets) = &value.keyword_masking.presets_v2 {
+        presets
+            .validate()
+            .map_err(|_| "invalid masking preset configuration".to_owned())?;
+    }
     if let Some(model) = &value.patrol_model {
         model.validate()?;
     }

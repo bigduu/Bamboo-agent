@@ -13,6 +13,10 @@ pub(crate) struct ModelVisionProvider {
 
 #[async_trait]
 impl LLMProvider for ModelVisionProvider {
+    fn holds_unchecked_media(&self) -> bool {
+        self.inner.holds_unchecked_media()
+    }
+
     fn default_compression_reasoning_effort(&self, model: &str) -> Option<ReasoningEffort> {
         self.inner.default_compression_reasoning_effort(model)
     }
@@ -138,6 +142,9 @@ mod tests {
     struct LocalRefusal;
     #[async_trait]
     impl LLMProvider for LocalRefusal {
+        fn holds_unchecked_media(&self) -> bool {
+            true
+        }
         fn known_pre_dispatch_error(&self) -> Option<crate::provider::LLMError> {
             Some(crate::provider::LLMError::Auth("synthetic refusal".into()))
         }
@@ -164,7 +171,9 @@ mod tests {
         });
         let mut reference = ProviderModelRef::new("fixture", "model");
         reference.reasoning_effort = Some(ReasoningEffort::Low);
+        assert!(vision.holds_unchecked_media());
         let selected = ResolvedModel::from_ref(vision, &reference);
+        assert!(selected.provider.holds_unchecked_media());
         assert!(matches!(selected.provider.known_pre_dispatch_error(),
             Some(crate::provider::LLMError::Auth(message)) if message == "synthetic refusal"));
         assert!(

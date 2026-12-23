@@ -400,6 +400,10 @@ impl BudgetedProvider {
 
 #[async_trait::async_trait]
 impl LLMProvider for BudgetedProvider {
+    fn holds_unchecked_media(&self) -> bool {
+        self.inner.holds_unchecked_media()
+    }
+
     fn fixed_gold_policy_delegate(&self) -> Option<Arc<dyn LLMProvider>> {
         Some(self.inner.clone())
     }

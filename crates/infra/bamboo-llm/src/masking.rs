@@ -6,6 +6,11 @@
 //! private data and remain outside this text-only policy.
 
 mod encoded;
+mod policy;
+use policy::Scan;
+pub use policy::{is_hold, MEDIA_HOLD, VISION_HOLD};
+pub use policy::{preview, Hold, Preview, Report};
+pub(crate) use policy::{Conversation, ProviderMasking};
 
 use bamboo_config::KeywordMaskingConfig;
 use serde_json::Value;
@@ -58,10 +63,11 @@ const STRUCTURAL_KEYS: &[&str] = &[
 
 /// Mask the final request copy. The caller's transcript and executable tool
 /// arguments are never rewritten by this pass.
-pub fn mask_outbound_body(body: &mut Value, config: &KeywordMaskingConfig) {
-    if config.entries.iter().any(|entry| entry.enabled) {
-        mask_value(body, config, Context::Root);
-    }
+pub fn mask_outbound_body(
+    body: &mut Value,
+    config: &KeywordMaskingConfig,
+) -> Result<(), crate::provider::LLMError> {
+    ProviderMasking::from(config.clone()).apply(body, "standalone", "standalone")
 }
 
 /// Context belongs to the wire position, never to a key inside a user document.
@@ -86,6 +92,11 @@ enum Context {
     Function,
     ResponseItem,
     ResponseIdentity,
+    Reasoning,
+    ToolChoice,
+    CacheControl,
+    ImageReference,
+    GeminiThinking,
     ResponsePart,
     GeminiContent,
     GeminiControl,
@@ -102,6 +113,36 @@ enum Context {
 }
 
 impl Context {
+    fn is_media(self, map: &serde_json::Map<String, Value>) -> bool {
+        match self {
+            Self::ContentBlock | Self::ToolResult | Self::ResponsePart | Self::ResponseItem => {
+                matches!(
+                    map.get("type").and_then(Value::as_str),
+                    Some(
+                        "image"
+                            | "image_url"
+                            | "document"
+                            | "file"
+                            | "input_audio"
+                            | "input_image"
+                            | "input_file"
+                            | "audio"
+                            | "video"
+                    )
+                )
+            }
+            Self::GeminiPart | Self::GeminiFunction => [
+                "inlineData",
+                "fileData",
+                "inline_data",
+                "file_data",
+                "parts",
+            ]
+            .iter()
+            .any(|key| map.contains_key(*key)),
+            _ => false,
+        }
+    }
     fn object(self, parent: &serde_json::Map<String, Value>) -> Self {
         use Context::*;
         let kind = parent.get("type").and_then(Value::as_str);
@@ -139,6 +180,40 @@ impl Context {
             // Native tool arguments and results are data, even when their keys
             // happen to be called name, signature, type, data or id.
             (Document | Encoded, _) => Document,
+            (
+                Root,
+                "tool_choice"
+                | "function_call"
+                | "reasoning_effort"
+                | "service_tier"
+                | "truncation"
+                | "parallel_tool_calls"
+                | "prompt_cache_retention",
+            ) if value.is_string() => Opaque,
+            (Root, "include" | "modalities")
+                if value
+                    .as_array()
+                    .is_some_and(|a| a.iter().all(Value::is_string)) =>
+            {
+                Opaque
+            }
+            (Root, "system") => ContentBlock,
+            (
+                Root | ContentBlock | SignedThinking | ToolUse | ResultBlock | SearchBlock | Tool,
+                "cache_control",
+            )
+            | (Root, "prompt_cache_options")
+            | (ResponsePart | ToolResult, "prompt_cache_breakpoint") => CacheControl,
+            (CacheControl, "ttl" | "mode") if value.is_string() => Opaque,
+            (ContentBlock | ToolResult, "image_url") if value.is_object() => ImageReference,
+            (ImageReference | ResponsePart | ToolResult, "detail") if value.is_string() => Opaque,
+            (Root, "tool_choice") | (ToolChoice, "allowed_tools") => ToolChoice,
+            (ToolChoice, "mode") if value.is_string() => Opaque,
+            (Format, "thinkingConfig" | "thinking_config") => GeminiThinking,
+            (GeminiThinking, "thinkingLevel" | "thinking_level") if value.is_string() => Opaque,
+            (Root, "reasoning") => Reasoning,
+            (Reasoning, "effort" | "summary" | "generate_summary") if value.is_string() => Opaque,
+            (Format, "effort" | "verbosity") if value.is_string() => Opaque,
             (Root, "messages") => Message,
             (Message, "tool_calls") => ToolCall,
             (ToolCall, "function") | (Message, "function_call") => Function,
@@ -195,7 +270,11 @@ impl Context {
                 | "input_schema"
                 | "output_schema",
             ) => Schema,
-            (Root, "response_format" | "text" | "generationConfig" | "output_config")
+            (
+                Root,
+                "response_format" | "text" | "generationConfig" | "generation_config"
+                | "output_config",
+            )
             | (Format, "json_schema" | "format") => Format,
             (Format, "schema" | "responseSchema" | "responseJsonSchema") => Schema,
             (SchemaMap, _) => Schema,
@@ -220,7 +299,10 @@ impl Context {
     }
 }
 
-fn mask_value(value: &mut Value, config: &KeywordMaskingConfig, context: Context) {
+fn mask_value(value: &mut Value, config: &mut Scan<'_>, context: Context) {
+    if config.stopped() {
+        return;
+    }
     match value {
         // Bare numeric tool output is plain text and may itself match a rule.
         Value::String(text)
@@ -228,7 +310,7 @@ fn mask_value(value: &mut Value, config: &KeywordMaskingConfig, context: Context
                 || (context == Context::ToolResult
                     && text.trim_start().starts_with(['{', '[', '"'])) =>
         {
-            encoded::mask(text, config);
+            encoded::mask(text, config, context == Context::Encoded);
         }
         Value::String(text) => {
             let masked = config.apply_masking(text);
@@ -242,9 +324,21 @@ fn mask_value(value: &mut Value, config: &KeywordMaskingConfig, context: Context
             }
         }
         Value::Object(map) => {
+            if context.is_media(map) {
+                config.unsupported(Hold::UncheckedMedia);
+                if config.stopped() {
+                    return;
+                }
+            }
             let object = context.object(map);
             for (key, value) in map.iter_mut() {
                 let child = object.child(key, value);
+                if child == Context::Document && context == Context::Document {
+                    if let Value::String(text) = value {
+                        *text = config.apply_field(Some(key), text);
+                        continue;
+                    }
+                }
                 if child != Context::Opaque {
                     mask_value(value, config, child);
                 }
@@ -262,12 +356,111 @@ mod tests {
 
     fn config(pattern: &str) -> KeywordMaskingConfig {
         KeywordMaskingConfig {
+            presets_v2: None,
             entries: vec![KeywordEntry {
                 pattern: pattern.to_string(),
                 match_type: MatchType::Exact,
                 enabled: true,
             }],
         }
+    }
+
+    #[test]
+    fn masking_preserves_protocol_cache_and_image_controls_only_on_wire() {
+        let cfg: KeywordMaskingConfig = serde_json::from_value(json!({"presets_v2":{
+            "actions":{"username":"mask"},"accounts":["1h","explicit","low","reasoning"]
+        }}))
+        .unwrap();
+        let cache = json!({"type":"ephemeral","ttl":"1h"});
+        let mut body = json!({
+            "include":["reasoning.encrypted_content"],
+            "system":[{"type":"text","text":"system","cache_control":cache}],
+            "tools":[{"cache_control":cache}],
+            "prompt_cache_options":{"mode":"explicit"},
+            "input":[{"content":[{"type":"input_text","prompt_cache_breakpoint":{"mode":"explicit"}}]}],
+            "messages":[{"content":[
+                {"type":"image_url","image_url":{"url":"fixture","detail":"low"}},
+                {"type":"text","text":"text","cache_control":cache}
+            ]}]
+        });
+        let controls = body.clone();
+        mask_outbound_body(&mut body, &cfg).unwrap();
+        assert_eq!(body, controls);
+
+        let mut tool = json!({"messages":[{"content":[{"type":"tool_use","input":controls}]}]});
+        mask_outbound_body(&mut tool, &cfg).unwrap();
+        let data = &tool["messages"][0]["content"][0]["input"];
+        for path in [
+            "/include/0",
+            "/system/0/cache_control/ttl",
+            "/tools/0/cache_control/ttl",
+            "/prompt_cache_options/mode",
+            "/input/0/content/0/prompt_cache_breakpoint/mode",
+            "/messages/0/content/0/image_url/detail",
+            "/messages/0/content/1/cache_control/ttl",
+        ] {
+            assert!(
+                data.pointer(path)
+                    .unwrap()
+                    .as_str()
+                    .unwrap()
+                    .starts_with("[USER_"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn masking_keeps_gemini_thinking_level_and_both_allowed_tool_modes() {
+        let cfg: KeywordMaskingConfig = serde_json::from_value(json!({"presets_v2":{
+            "actions":{"username":"mask"},"accounts":["auto","LOW"]
+        }}))
+        .unwrap();
+        for choice in [
+            json!({"type":"allowed_tools","mode":"auto","tools":[]}),
+            json!({"type":"allowed_tools","allowed_tools":{"mode":"auto","tools":[]}}),
+        ] {
+            let generation = json!({"thinkingConfig":{"thinkingLevel":"LOW"}});
+            let mut body = json!({"generationConfig": generation, "tool_choice": choice,
+            "contents":[{"parts":[{"functionCall":{"args":{
+                "generationConfig":generation, "tool_choice":choice
+            }}}]}]});
+            mask_outbound_body(&mut body, &cfg).unwrap();
+            assert_eq!(body["generationConfig"], generation);
+            assert_eq!(body["tool_choice"], choice);
+            let args = &body["contents"][0]["parts"][0]["functionCall"]["args"];
+            assert!(args["generationConfig"]["thinkingConfig"]["thinkingLevel"]
+                .as_str()
+                .unwrap()
+                .starts_with("[USER_"));
+            assert!(args["tool_choice"]
+                .get("allowed_tools")
+                .unwrap_or(&args["tool_choice"])["mode"]
+                .as_str()
+                .unwrap()
+                .starts_with("[USER_"));
+        }
+    }
+
+    #[test]
+    fn masking_tool_selection_and_effort_are_protocol_controls() {
+        let cfg: KeywordMaskingConfig = serde_json::from_value(json!({"presets_v2":{
+            "actions":{"username":"mask"},"accounts":["auto","low"]
+        }}))
+        .unwrap();
+        let mut body = json!({"tool_choice":"auto","reasoning":{"effort":"low"},"reasoning_effort":"low",
+            "input":[{"type":"function_call","arguments":r#"{"tool_choice":"auto","reasoning":{"effort":"low"}}"#}]});
+        mask_outbound_body(&mut body, &cfg).unwrap();
+        assert_eq!(body["tool_choice"], "auto");
+        assert_eq!(body["reasoning"]["effort"], "low");
+        assert_eq!(body["reasoning_effort"], "low");
+        let args: Value =
+            serde_json::from_str(body["input"][0]["arguments"].as_str().unwrap()).unwrap();
+        assert!(args["tool_choice"].as_str().unwrap().starts_with("[USER_"));
+        assert!(args["reasoning"]["effort"]
+            .as_str()
+            .unwrap()
+            .starts_with("[USER_"));
     }
 
     #[test]
@@ -288,7 +481,7 @@ mod tests {
                 { "type": "function_call_output", "call_id": "call_secret_1", "output": "secret output" }
             ]
         });
-        mask_outbound_body(&mut body, &config("secret"));
+        mask_outbound_body(&mut body, &config("secret")).unwrap();
 
         // Structural fields preserved (correlation, routing, dispatch, enums).
         assert_eq!(body["model"], "gpt-secret-5"); // model id untouched
@@ -324,7 +517,7 @@ mod tests {
             }],
             "thinking": { "type": "thinking", "signature": "secret-signature-blob" }
         });
-        mask_outbound_body(&mut body, &config("secret"));
+        mask_outbound_body(&mut body, &config("secret")).unwrap();
 
         assert_eq!(body["messages"][0]["content"][0]["text"], "[MASKED] text");
         // url under structural key "url" untouched (don't corrupt the link).
@@ -375,7 +568,7 @@ mod tests {
                 ]
             }]
         });
-        mask_outbound_body(&mut body, &config("secret"));
+        mask_outbound_body(&mut body, &config("secret")).unwrap();
 
         let content = body["messages"][0]["content"].as_array().unwrap();
         assert_eq!(content[0]["thinking"], "secret private reasoning");
@@ -392,14 +585,14 @@ mod tests {
     fn is_idempotent_and_noop_when_disabled() {
         let mut body = json!({ "content": "a secret" });
         let disabled = KeywordMaskingConfig::default();
-        mask_outbound_body(&mut body, &disabled);
+        mask_outbound_body(&mut body, &disabled).unwrap();
         assert_eq!(body["content"], "a secret", "no entries → no-op");
 
         let cfg = config("secret");
-        mask_outbound_body(&mut body, &cfg);
+        mask_outbound_body(&mut body, &cfg).unwrap();
         assert_eq!(body["content"], "a [MASKED]");
         // Second pass changes nothing (the keyword is already gone).
-        mask_outbound_body(&mut body, &cfg);
+        mask_outbound_body(&mut body, &cfg).unwrap();
         assert_eq!(body["content"], "a [MASKED]");
     }
 
@@ -418,7 +611,7 @@ mod tests {
                 ]
             }]
         });
-        mask_outbound_body(&mut body, &config("secret"));
+        mask_outbound_body(&mut body, &config("secret")).unwrap();
         let part = |i: usize| &body["contents"][0]["parts"][i];
         assert_eq!(part(0)["text"], "a [MASKED] prompt"); // free text masked
         assert_eq!(part(1)["inlineData"]["mimeType"], "secret/type"); // exempt
@@ -439,7 +632,7 @@ mod tests {
                 {"role":"tool","content":args}
             ]
         });
-        mask_outbound_body(&mut body, &config("secret"));
+        mask_outbound_body(&mut body, &config("secret")).unwrap();
         assert_eq!(body["input"][0]["arguments"], expected);
         assert_eq!(body["input"][1]["output"], expected);
         assert_eq!(
@@ -459,7 +652,7 @@ mod tests {
             {"type":"function_call_output","output":"raw secret"},
             {"type":"message","content":"secret"}
         ]});
-        mask_outbound_body(&mut body, &config("secret"));
+        mask_outbound_body(&mut body, &config("secret")).unwrap();
         assert_eq!(body["input"][0]["arguments"], original);
         assert_eq!(body["input"][1]["arguments"], r#"{"x":"[MASKED]""#);
         assert_eq!(body["input"][2]["output"], "raw [MASKED]");
@@ -479,7 +672,7 @@ mod tests {
             "messages":[{"role":"tool","content":"123"}],
             "toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["fn_123"]}}
         });
-        mask_outbound_body(&mut body, &config("123"));
+        mask_outbound_body(&mut body, &config("123")).unwrap();
         assert_eq!(
             body["input"][0]["output"][0]["text"],
             r#"{"123":"[MASKED]"}"#
@@ -509,7 +702,7 @@ mod tests {
                 {"functionResponse":{"name":"secret","response":doc}}
             ]}]
         });
-        mask_outbound_body(&mut body, &config("secret"));
+        mask_outbound_body(&mut body, &config("secret")).unwrap();
         let block = &body["messages"][0]["content"][0];
         let parts = &body["contents"][0]["parts"];
         for value in [
@@ -534,7 +727,7 @@ mod tests {
                 {"type":"tool_search_output","execution":"client","tools":[]}
             ]
         });
-        mask_outbound_body(&mut body, &config("client"));
+        mask_outbound_body(&mut body, &config("client")).unwrap();
         assert_eq!(body["tools"][0]["execution"], "client");
         assert_eq!(body["input"][0]["execution"], "client");
         assert_eq!(body["input"][1]["execution"], "client");
@@ -552,7 +745,7 @@ mod tests {
              "arguments":r#"{"allowed_callers":["direct"],"namespace":"direct"}"#}
         ]});
         let original = body.clone();
-        mask_outbound_body(&mut body, &config("direct"));
+        mask_outbound_body(&mut body, &config("direct")).unwrap();
         assert_eq!(body["input"][0], original["input"][0]);
         let call = &body["input"][1];
         for key in ["name", "namespace", "caller", "agent", "created_by"] {
@@ -573,7 +766,7 @@ mod tests {
             {"type":"tool_search_output","execution":"client","tools":[tool]},
             {"type":"additional_tools","role":"developer","tools":[tool]}
         ]});
-        mask_outbound_body(&mut body, &config("fixture"));
+        mask_outbound_body(&mut body, &config("fixture")).unwrap();
         for item in body["input"].as_array().unwrap() {
             assert_eq!(item["tools"], body["tools"]);
         }
@@ -590,7 +783,7 @@ mod tests {
             {"type":"tool_search_tool_result","content":{"type":"tool_search_tool_search_result","tool_references":[reference]}},
             {"type":"tool_use","input":reference}
         ]}]});
-        mask_outbound_body(&mut body, &config("weather"));
+        mask_outbound_body(&mut body, &config("weather")).unwrap();
         let blocks = &body["messages"][0]["content"];
         assert_eq!(blocks[0]["content"][0], reference);
         assert_eq!(blocks[0]["content"][1]["text"], "[MASKED]");
@@ -602,7 +795,7 @@ mod tests {
     fn preserves_gemini_tool_selection_aliases() {
         let mut body = json!({"tool_config":{"function_calling_config":{"mode":"ANY","allowed_function_names":["fixture"]}}});
         let original = body.clone();
-        mask_outbound_body(&mut body, &config("fixture"));
+        mask_outbound_body(&mut body, &config("fixture")).unwrap();
         assert_eq!(body, original);
     }
 
@@ -617,7 +810,7 @@ mod tests {
             {"name":"secret","input_schema":schema},
             {"functionDeclarations":[{"name":"secret","parameters":schema}]}
         ]});
-        mask_outbound_body(&mut body, &config("secret"));
+        mask_outbound_body(&mut body, &config("secret")).unwrap();
         let mut expected = schema;
         expected["properties"]["secret"]["description"] = json!("[MASKED]");
         let tools = &body["tools"];
@@ -642,7 +835,7 @@ mod tests {
                 }]
             }]
         });
-        mask_outbound_body(&mut body, &config("secret"));
+        mask_outbound_body(&mut body, &config("secret")).unwrap();
         let block = &body["messages"][0]["content"][0];
         assert_eq!(block["tool_use_id"], "toolu_secret123"); // correlation id exempt
         assert_eq!(block["content"], "the [MASKED] result"); // result text masked

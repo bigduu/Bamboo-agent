@@ -622,7 +622,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4660 reuses the Ticket service dependency fence. Default patrol_restart covers verification. The test-utils gates are unchanged.
 // #4649 adds Root admission cases under the default Config, Storage and Engine
 // owners. Existing feature gates and additive case ownership remain unchanged.
-const FEATURE_SOURCE_SHA256 = "862d0a9f2c7523db2eda039de402c7ffad313b74b6e38419942b28a4c44956ab";
+// #3817 changes provider masking on ordinary request paths. Existing
+// litellm-wire-types gates and additive test ownership are unchanged.
+const FEATURE_SOURCE_SHA256 = "d2f4c2c254759dc89f3a73f80a1441e44759e84f01c953b1cbacb882b14426c4";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

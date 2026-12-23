@@ -4916,13 +4916,14 @@ mod tests {
         let mut body =
             build_responses_body("gpt-5.4", &messages, &[], None, None, None, None, None);
         let config = KeywordMaskingConfig {
+            presets_v2: None,
             entries: vec![KeywordEntry {
                 pattern: "hunter2".to_string(),
                 match_type: MatchType::Exact,
                 enabled: true,
             }],
         };
-        mask_outbound_body(&mut body, &config);
+        mask_outbound_body(&mut body, &config).unwrap();
 
         let input = body["input"].as_array().expect("input array");
         // The user message text is masked.
@@ -5159,14 +5160,14 @@ mod tests {
 
     #[test]
     fn explicit_breakpoint_can_end_after_typed_tool_output() {
-        let mut tool_output = Message::tool_result("call_1", "stable tool output");
+        let mut tool_output = Message::tool_result("call_1", "stable tool output explicit");
         tool_output.id = "tool-output".to_string();
         let plan = PromptCachePlan {
             breakpoint_message_ids: vec!["tool-output".to_string()],
             ..Default::default()
         };
 
-        let body = build_responses_body(
+        let mut body = build_responses_body(
             "gpt-5.6",
             &[tool_output],
             &[],
@@ -5177,12 +5178,20 @@ mod tests {
             Some(&plan),
         );
 
+        let cfg = serde_json::from_value(json!({"presets_v2":{
+            "actions":{"username":"mask"},"accounts":["explicit"]
+        }}))
+        .unwrap();
+        crate::masking::mask_outbound_body(&mut body, &cfg).unwrap();
         assert_eq!(body["input"][0]["type"], "function_call_output");
         assert_eq!(
             body["input"][0]["output"][0]["prompt_cache_breakpoint"]["mode"],
             "explicit"
         );
-        assert_eq!(body["input"][0]["output"][0]["text"], "stable tool output");
+        assert!(body["input"][0]["output"][0]["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("stable tool output [USER_"));
     }
 
     #[test]
@@ -5270,6 +5279,7 @@ mod tests {
             rules: Vec::new(),
         };
         let masking = KeywordMaskingConfig {
+            presets_v2: None,
             entries: vec![KeywordEntry {
                 pattern: "wire-secret".to_string(),
                 match_type: MatchType::Exact,
@@ -5332,7 +5342,7 @@ mod tests {
                     Some("gpt-5.6"),
                     &HashMap::new(),
                 );
-                crate::masking::mask_outbound_body(&mut body, &masking);
+                crate::masking::mask_outbound_body(&mut body, &masking).unwrap();
                 body
             })
             .collect::<Vec<_>>();
