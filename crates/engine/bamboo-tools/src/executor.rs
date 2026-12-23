@@ -612,6 +612,12 @@ impl BuiltinToolExecutor {
             tool.invoke(args, tool_ctx).await
         };
         let outcome = if let Some(resources) = owned_resources {
+            // Task locals do not propagate to owned invocations. Capture the
+            // observer only for the exact authorized native shell.
+            let observer = (execution_name == "exec_command")
+                .then(crate::tools::exec_command::current_start_observer)
+                .flatten();
+            let invoke = crate::tools::exec_command::with_start_observer(observer, invoke);
             let approval = crate::current_approval_proxy();
             let permission_override = crate::current_hook_permission_override(&call.id);
             let root_writer = bamboo_agent_core::tools::context::root_actor_tool_writer();

@@ -1,6 +1,7 @@
 use super::*;
 use bamboo_agent_core::{tools::FunctionCall, ToolExecutionContext};
 use bamboo_storage::SessionStoreV2;
+use bamboo_tools::tools::exec_command::{with_start_observer, StartObserver};
 
 const CMD: &str = "go test -json -count=1 .";
 
@@ -17,7 +18,12 @@ fn call() -> ToolCall {
 
 async fn fixture() -> (Fixture, Session, PathBuf) {
     let mut f = Fixture::new(Some("first"));
-    let home = f.source.0.join("home");
+    let package = f.source.0.join("pkg");
+    std::fs::create_dir(&package).unwrap();
+    f.source = Arc::new(Source(package, Mutex::new(Some("first"))));
+    f.config.project_context_resolver =
+        Some(Arc::new(ProjectContextResolver::new(f.source.clone())));
+    let home = f._tmp.path().join("home");
     f.config.storage = Some(Arc::new(SessionStoreV2::new(home.clone()).await.unwrap()));
     let s = f.root().await;
     let file = home
@@ -58,7 +64,7 @@ async fn repair_rejects_impostors_missing_receipts_and_scope_changes() {
     let (f, s, file) = fixture().await;
     source(&f, false);
     let mut learning = Learning::default();
-    let outcome = reply("exec_command", json!({"cmd":CMD}), exit(0));
+
     for i in 0..4 {
         let mut result = reply(
             "exec_command",
@@ -70,14 +76,21 @@ async fn repair_rejects_impostors_missing_receipts_and_scope_changes() {
 {"Action":"pass","Package":"app","Test":"TestInvalid"}
 {"Action":"fail","Package":"app"}"#}),
         );
-        let attempt = Learning::begin_repair(&s, &f.config, &Owner(true), &call())
+        let call = call();
+        let attempt = Learning::begin_repair(&s, &f.config, &Owner(true), &call)
             .await
             .unwrap();
+        if i < 3 {
+            let mut ctx = bamboo_agent_core::ToolCtx::none(call.id.as_str());
+            ctx.session_id = Some(Arc::from(s.id.as_str()));
+            ctx.executing_caller = Some(Arc::new(SessionCallerReference::from(&s)));
+            attempt.before_spawn(&ctx, CMD, &f.source.0).await;
+        }
         match i {
             0 => {}
             1 => result.post_tool_hook_eligible = false,
             2 => *f.source.1.lock().unwrap() = Some("second"),
-            _ => result.result = Ok(outcome.result.as_ref().unwrap().clone()),
+            _ => {} // no native spawn, even though the result looks complete
         }
         assert!(learning
             .finish_repair(&s, &f.config, &Owner(i != 0), attempt, &result)
@@ -105,7 +118,15 @@ async fn repair_native_shell_retries_and_restart() {
             bypass_permissions: true,
             ..ToolExecutionContext::none(&call.id)
         };
-        let result = tools.execute_with_context(&call, ctx).await.unwrap();
+        let result = with_start_observer(
+            Some(attempt.clone()),
+            bamboo_agent_core::tools::with_executing_session_caller(
+                Some(Arc::new(SessionCallerReference::from(&s))),
+                tools.execute_with_context(&call, ctx),
+            ),
+        )
+        .await
+        .unwrap();
         let raw: Value = serde_json::from_str(&result.result).unwrap();
         assert_eq!(raw["exit_code"], i32::from(!correct), "{raw}");
         let mut outcome = reply(
@@ -120,7 +141,7 @@ async fn repair_native_shell_retries_and_restart() {
         assert_eq!(saved.is_some(), n != 0, "{raw}");
         assert_eq!(file.exists(), n >= 2);
     }
-    let home = f.source.0.join("home");
+    let home = f._tmp.path().join("home");
     assert_after_reopen(f, s, file, home).await;
 }
 
@@ -177,6 +198,10 @@ async fn repair_capture_latency() {
             let attempt = Learning::begin_repair(&s, &f.config, &Owner(true), &call)
                 .await
                 .unwrap();
+            let mut ctx = bamboo_agent_core::ToolCtx::none(call.id.as_str());
+            ctx.session_id = Some(Arc::from(s.id.as_str()));
+            ctx.executing_caller = Some(Arc::new(SessionCallerReference::from(&s)));
+            attempt.before_spawn(&ctx, CMD, &f.source.0).await;
             learning
                 .finish_repair(&s, &f.config, &Owner(true), attempt, &result)
                 .await

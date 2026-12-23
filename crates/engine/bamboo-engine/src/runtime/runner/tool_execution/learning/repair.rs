@@ -2,7 +2,9 @@
 //! later analysis, never a vote for a lesson. No command is run by this code.
 use super::*;
 use bamboo_domain::storage::{DerivedSessionScope, RepairCase};
+use bamboo_tools::tools::exec_command::StartObserver;
 use sha2::{Digest, Sha256};
+use std::sync::{Arc, OnceLock};
 use std::{collections::BTreeMap, io::Read, path::Path};
 
 const COMMAND: &str = "go test -json -count=1 .";
@@ -34,8 +36,13 @@ async fn snapshot(root: &Path) -> Option<Snapshot> {
             }
             let name = entry.ok()?.file_name().into_string().ok()?;
             let manifest = matches!(name.as_str(), "go.mod" | "go.sum");
-            if !manifest && !name.ends_with(".go") {
+            // Golden files and nested testdata can change the oracle without
+            // changing a test function. Do not read arbitrary workspace files.
+            if name == ".git" && dir.symlink_metadata(&name).ok()?.is_dir() {
                 continue;
+            }
+            if !manifest && (!name.ends_with(".go") || name.starts_with(['.', '_'])) {
+                return None;
             }
             if tests.len() + source.len() >= 128 || !dir.symlink_metadata(&name).ok()?.is_file() {
                 return None;
@@ -152,7 +159,7 @@ fn suite(output: &str, exit_code: i32) -> Option<Suite> {
 
 #[derive(Clone, Debug)]
 pub(super) struct Failure {
-    attempt: Attempt,
+    attempt: Arc<Attempt>,
     suite: Suite,
 }
 
@@ -160,8 +167,34 @@ pub(super) struct Failure {
 pub(in crate::runtime::runner::tool_execution) struct Attempt {
     binding: Binding,
     task: Hash,
-    snapshot: Snapshot,
+    authorized: OnceLock<Snapshot>,
+    caller: SessionCallerReference,
     call: Hash,
+}
+
+#[async_trait::async_trait]
+impl StartObserver for Attempt {
+    async fn before_spawn(
+        &self,
+        ctx: &bamboo_agent_core::ToolCtx,
+        command: &str,
+        directory: &Path,
+    ) {
+        if command == COMMAND
+            && !ctx.plan_read_only
+            && ctx.session_id() == Some(self.caller.session_id.as_str())
+            && ctx.executing_caller.as_deref() == Some(&self.caller)
+            && hash(ctx.tool_call_id.as_bytes()) == self.call
+            && directory == self.binding.workspace
+        {
+            if let Ok(Some(snapshot)) =
+                tokio::time::timeout(std::time::Duration::from_millis(150), snapshot(directory))
+                    .await
+            {
+                let _ = self.authorized.set(snapshot);
+            }
+        }
+    }
 }
 
 fn task(session: &Session) -> Option<Hash> {
@@ -183,7 +216,7 @@ impl Learning {
         config: &AgentLoopConfig,
         tools: &dyn ToolExecutor,
         call: &bamboo_agent_core::tools::ToolCall,
-    ) -> Option<Attempt> {
+    ) -> Option<Arc<Attempt>> {
         if !call.function.arguments.contains(COMMAND)
             || config.project_dream_store.is_none()
             || !session.allows_model_tool_execution("memory")
@@ -194,13 +227,13 @@ impl Learning {
         }
         let binding = Binding::current(session, config).await?;
         let task = task(session)?;
-        let snapshot = snapshot(&binding.workspace).await?;
-        Some(Attempt {
+        Some(Arc::new(Attempt {
             binding,
             task,
-            snapshot,
+            authorized: OnceLock::new(),
+            caller: SessionCallerReference::from(session),
             call: hash(&call.id),
-        })
+        }))
     }
 
     pub(in crate::runtime::runner::tool_execution) async fn finish_repair(
@@ -208,10 +241,11 @@ impl Learning {
         session: &Session,
         config: &AgentLoopConfig,
         tools: &dyn ToolExecutor,
-        attempt: Attempt,
+        attempt: Arc<Attempt>,
         outcome: &ToolExecutionOutcome,
     ) -> Option<()> {
         let prior = self.repair.take();
+        let captured = attempt.authorized.get()?;
         let tool = outcome.portable_tool.as_ref()?;
         if tool.execution_name() != "exec_command"
             || !supported(tool.input())
@@ -253,7 +287,7 @@ impl Learning {
             return None;
         }
         let current = suite(response["output"].as_str()?, exit_code)?;
-        if snapshot(&binding.workspace).await? != attempt.snapshot {
+        if &snapshot(&binding.workspace).await? != captured {
             return None;
         }
         if current.failure.is_some() {
@@ -265,12 +299,11 @@ impl Learning {
         }
         let red = prior?;
         let before = red.attempt;
+        let failed = before.authorized.get()?;
         if before.binding != *binding
             || before.task != attempt.task
             || before.call == attempt.call
-            || !red
-                .suite
-                .repaired_by(&current, &before.snapshot, &attempt.snapshot)
+            || !red.suite.repaired_by(&current, failed, captured)
         {
             return None;
         }
@@ -283,15 +316,15 @@ impl Learning {
         }
         let controls: Hash = controls.finalize().into();
         let section = binding.section.as_ref().map(|s| hash(s.as_str()));
-        let tests = attempt.snapshot.tests;
-        let after = attempt.snapshot.source;
+        let tests = captured.tests;
+        let after = captured.source;
         let evidence = hash(
             [
                 hash(binding.project.as_str()),
                 section.unwrap_or_default(),
                 current.package,
                 tests,
-                before.snapshot.source,
+                failed.source,
                 after,
                 regression,
                 controls,
@@ -303,7 +336,7 @@ impl Learning {
             task: attempt.task,
             section,
             tests,
-            before: before.snapshot.source,
+            before: failed.source,
             after,
             regression,
             controls,

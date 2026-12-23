@@ -45,6 +45,14 @@ async fn require_changed_source_frozen_tests_and_control() {
     assert!(red.repaired_by(&green, &before, &after));
     let other = suite(&events("pass", "pass").replace("Control", "Other"), 0).unwrap();
     assert!(!red.repaired_by(&other, &before, &after));
+    let golden = root.join("expected.txt");
+    std::fs::write(&golden, "different answer").unwrap();
+    assert!(snapshot(root).await.is_none());
+    std::fs::remove_file(golden).unwrap();
+    let nested = root.join("testdata");
+    std::fs::create_dir(&nested).unwrap();
+    assert!(snapshot(root).await.is_none());
+    std::fs::remove_dir(nested).unwrap();
     std::fs::write(&test, "weakened").unwrap();
     assert!(!red.repaired_by(&green, &before, &snapshot(root).await.unwrap()));
     #[cfg(unix)]

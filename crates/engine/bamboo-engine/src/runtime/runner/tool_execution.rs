@@ -411,6 +411,13 @@ async fn execute_and_apply_single_tool_call(
                     available_tool_schemas,
                 },
             );
+            let dispatch = bamboo_tools::tools::exec_command::with_start_observer(
+                repair_attempt.as_ref().map(|attempt| {
+                    attempt.clone()
+                        as std::sync::Arc<dyn bamboo_tools::tools::exec_command::StartObserver>
+                }),
+                dispatch,
+            );
             if managed_parallel_call {
                 // Routing an active managed call through the sequential apply
                 // boundary must retain the old parallel path's finite limits.
