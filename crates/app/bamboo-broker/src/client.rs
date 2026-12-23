@@ -601,8 +601,19 @@ impl BrokerClient {
     /// so the single `connected` reply is unambiguously ours. Bounded by
     /// [`DELIVER_RECEIPT_TIMEOUT`] so a stalled broker can't hang the caller.
     pub async fn list_connected(&mut self, role: &str) -> BrokerResult<Vec<String>> {
-        self.send(ClientFrame::ListConnected { role: role.into() })
-            .await?;
+        self.connected_ids(ClientFrame::ListConnected { role: role.into() })
+            .await
+    }
+
+    /// Candidate discovery for scoped, generation-fenced dispatch. Do not
+    /// substitute a presence query if a legacy broker rejects this frame.
+    pub async fn list_fenced_run_destinations(&mut self, role: &str) -> BrokerResult<Vec<String>> {
+        self.connected_ids(ClientFrame::ListFencedRunDestinations { role: role.into() })
+            .await
+    }
+
+    async fn connected_ids(&mut self, frame: ClientFrame) -> BrokerResult<Vec<String>> {
+        self.send(frame).await?;
         match tokio::time::timeout(DELIVER_RECEIPT_TIMEOUT, self.connected.recv()).await {
             Ok(Some(ids)) => Ok(ids),
             Ok(None) => Err(BrokerError::Transport(
