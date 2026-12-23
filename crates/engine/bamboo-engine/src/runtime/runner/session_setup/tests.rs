@@ -3668,10 +3668,18 @@ fn tool_guide_length_is_only_logged_at_debug() {
         assert!(guide.contains("private guide canary"));
         let output = std::fs::read_to_string(log.path()).unwrap();
         assert!(!output.contains("private guide canary"));
-        assert_eq!(
-            output.contains("Tool guide context built"),
-            level == tracing::Level::DEBUG
-        );
+        for field in [
+            "Tool guide context built",
+            "guide_us=",
+            "rule_check_ns=",
+            "render_ns=",
+        ] {
+            assert_eq!(
+                output.contains(field),
+                level == tracing::Level::DEBUG,
+                "{field}"
+            );
+        }
     }
 }
 
