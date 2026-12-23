@@ -32,8 +32,8 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Feature checks already passed before protected Dev admission. This job builds
-  # only the immutable release source, never a main push or another test suite.
+  # Keep the compatibility check on the authenticated controller, before checking
+  # out the frozen product or reserving a version. No product tests run here.
   automatic:
     if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
@@ -116,6 +116,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: node "${{ runner.temp }}/bamboo-release-controller/scripts/release-source.cjs"
+
+      - name: Replay historical release admission on the protected controller
+        run: node --test scripts/crate-release-replay.test.cjs
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
