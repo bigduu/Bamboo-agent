@@ -66,6 +66,42 @@ pub struct PartialToolCall {
     pub index: Option<u32>,
 }
 
+impl PartialToolCall {
+    /// A bounded, strict candidate for private preparation. Missing identities
+    /// are never synthesized here. Only finalization accepts provider fallbacks.
+    pub fn complete_object(&self) -> Option<(ToolCall, serde_json::Value)> {
+        if self.id.trim().is_empty()
+            || self.name.trim().is_empty()
+            || !matches!(self.tool_type.as_str(), "" | "function")
+            || self.arguments.len() > 16 * 1024
+            || !self.arguments.trim_end().ends_with('}')
+        {
+            return None;
+        }
+        let value = serde_json::from_str::<serde_json::Value>(&self.arguments).ok()?;
+        value.is_object().then(|| (self.clone().into_call(), value))
+    }
+
+    fn into_call(self) -> ToolCall {
+        ToolCall {
+            id: if self.id.is_empty() {
+                format!("call_{}", Uuid::new_v4())
+            } else {
+                self.id
+            },
+            tool_type: if self.tool_type.is_empty() {
+                "function".to_owned()
+            } else {
+                self.tool_type
+            },
+            function: FunctionCall {
+                name: self.name,
+                arguments: self.arguments,
+            },
+        }
+    }
+}
+
 /// Accumulator for reconstructing complete tool calls from streaming chunks
 ///
 /// This struct manages the accumulation of partial tool calls received from
@@ -334,22 +370,7 @@ pub fn finalize_tool_calls(parts: Vec<PartialToolCall>) -> Vec<ToolCall> {
     parts
         .into_iter()
         .filter(|part| !part.name.trim().is_empty())
-        .map(|part| ToolCall {
-            id: if part.id.is_empty() {
-                format!("call_{}", Uuid::new_v4())
-            } else {
-                part.id
-            },
-            tool_type: if part.tool_type.is_empty() {
-                "function".to_string()
-            } else {
-                part.tool_type
-            },
-            function: FunctionCall {
-                name: part.name,
-                arguments: part.arguments,
-            },
-        })
+        .map(PartialToolCall::into_call)
         .collect()
 }
 
@@ -366,6 +387,30 @@ mod tests {
                 arguments: arguments.to_string(),
             },
         }
+    }
+
+    #[test]
+    fn streamed_read_candidates_share_final_identity_across_wire_shapes() {
+        let mut indexed = ToolCallAccumulator::new();
+        indexed.update_indexed(0, make_tool_call("a", "Read", r#"{"file_path":"a}"#));
+        assert!(indexed.parts()[0].complete_object().is_none());
+        indexed.update_indexed(1, make_tool_call("b", "Read", r#"{"file_path":"b"}"#));
+        indexed.update_indexed(0, make_tool_call("", "", r#""}"#));
+        let mut whole = ToolCallAccumulator::new();
+        whole.update(make_tool_call("a", "Read", r#"{"file_path":"a}"}"#));
+        whole.update(make_tool_call("b", "Read", r#"{"file_path":"b"}"#));
+        let candidates: Vec<_> = indexed
+            .parts()
+            .iter()
+            .map(|p| p.complete_object().unwrap().0)
+            .collect();
+        assert_eq!(candidates, whole.finalize());
+        assert_eq!(candidates, indexed.clone().finalize());
+        indexed.update_indexed(0, make_tool_call("", "", "x"));
+        assert!(indexed.parts()[0].complete_object().is_none());
+        let mut missing = ToolCallAccumulator::new();
+        missing.update(make_tool_call("", "Read", "{}"));
+        assert!(missing.parts()[0].complete_object().is_none());
     }
 
     #[test]

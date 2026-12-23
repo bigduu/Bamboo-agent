@@ -126,7 +126,7 @@ async fn native_dispatch_events(
     let llm: Arc<dyn LLMProvider> = Arc::new(NoopProvider);
     let session_id = session.id.clone();
     let frame = crate::runtime::runner::round_frame::RoundFrame {
-        vision_support: true,
+        model_name: "test-model",
         session_id: &session_id,
         round_id: "supervisor-dispatch",
         turn: 0,

@@ -506,6 +506,8 @@ pub enum ActorDirectoryError {
     Busy,
     #[error("root child admission limit reached")]
     RootChildAdmissionLimit,
+    #[error("root cumulative child activation budget exhausted")]
+    RootChildActivationBudget,
     #[error("actor activation fence is stale or expired")]
     StaleFence,
     #[error("actor lifecycle transition is invalid")]
@@ -537,6 +539,27 @@ pub trait ActorDirectoryPort: Send + Sync {
         &self,
         actor_id: &str,
     ) -> Result<ActorDirectoryEntry, ActorDirectoryError>;
+    /// Observe a running Root at an unselected input boundary. The second
+    /// value may be true only when the same observation also proved its
+    /// bound Inbox empty under the transport lock. It grants no later claim.
+    async fn inspect_root_input(
+        &self,
+        owner: &crate::RootActorRuntimeWrite,
+        _inbox: &dyn crate::SessionInboxPort,
+    ) -> Result<(ActorDirectoryEntry, bool), ActorDirectoryError> {
+        Ok((self.inspect_actor(&owner.fence.actor_id).await?, false))
+    }
+    /// One guarded read for a continuing, unselected Root turn. Some proves
+    /// a live owner, empty bound Inbox, canonical Session pair and current
+    /// tool authority together. None requires normal admission. This snapshot
+    /// cannot authorize a later claim, checkpoint or tool dispatch.
+    async fn observe_empty_root_turn(
+        &self,
+        _owner: &crate::RootActorRuntimeWrite,
+        _inbox: &dyn crate::SessionInboxPort,
+    ) -> Result<Option<(ActorDirectoryEntry, Box<crate::Session>)>, ActorDirectoryError> {
+        Ok(None)
+    }
     /// Bind the effective revision and logical placement selected by trusted
     /// Host configuration before activation. Physical worker claims and
     /// Session display metadata are never sources for this binding. Existing

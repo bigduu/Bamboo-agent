@@ -43,30 +43,32 @@ const ACTOR_INITIALIZED_FILE: &str = "actor-authority.initialized.json";
 impl SessionStoreV2 {
     /// Observe an existing Child while the caller holds its Root's tree lock.
     /// A draft without Actor authority has no activation to count.
-    pub(super) async fn child_has_live_activation(
+    pub(super) async fn child_activation_usage(
         &self,
         child_id: &str,
         root_id: &str,
         directory: &Path,
         now: DateTime<Utc>,
-    ) -> Result<bool, ActorDirectoryError> {
+        include_history: bool,
+    ) -> Result<(bool, u64), ActorDirectoryError> {
         let path = directory.join(ACTOR_AUTHORITY_FILE);
         let marker = directory.join(ACTOR_INITIALIZED_FILE);
         if !Self::regular_actor_file(&path).await? {
             return if Self::regular_actor_file(&marker).await? {
                 Err(ActorDirectoryError::Corrupt)
             } else {
-                Ok(false)
+                Ok((false, 0))
             };
         }
         let raw = fs::read(&path).await.map_err(storage)?;
         let record: ActorDirectoryEntry =
             serde_json::from_slice(&raw).map_err(|_| ActorDirectoryError::Corrupt)?;
         record.validate()?;
-        if !record.activation.as_ref().is_some_and(|activation| {
+        let live = record.activation.as_ref().is_some_and(|activation| {
             activation.status.is_live() && activation.lease_expires_at > now
-        }) {
-            return Ok(false);
+        });
+        if !live && !include_history {
+            return Ok((false, 0));
         }
         let Some(child) = self
             .load_session_from_dir_strict_view(
@@ -79,7 +81,11 @@ impl SessionStoreV2 {
             .await
             .map_err(storage)?
         else {
-            return Ok(false);
+            return if include_history {
+                Err(ActorDirectoryError::Corrupt)
+            } else {
+                Ok((false, 0))
+            };
         };
         if !Self::regular_actor_file(&marker).await? {
             return Err(ActorDirectoryError::Corrupt);
@@ -92,7 +98,7 @@ impl SessionStoreV2 {
             .map_err(|_| ActorDirectoryError::InvalidIdentity)?;
         validate_census_witnesses(&raw, &marker, &child, project.as_ref())
             .map_err(|_| ActorDirectoryError::Corrupt)?;
-        Ok(true)
+        Ok((live, record.actor.current_attempt))
     }
 
     /// The caller retains lifecycle and the exact Child physical writer.
@@ -156,7 +162,7 @@ pub(super) fn validate_census_witnesses(
     read_initialized_actor_record(record, marker, session, project).map(|_| ())
 }
 
-fn read_initialized_actor_record(
+pub(super) fn read_initialized_actor_record(
     record: &[u8],
     marker: &[u8],
     session: &Session,
@@ -388,6 +394,75 @@ struct ActorLookup {
     actor_id: String,
 }
 
+// The common case is a missing children/<id>. Let the kernel walk that
+// path once, refusing symlinks in *every* component. Only ENOENT proves a
+// miss. A hit, malformed path, denied access or unavailable syscall still
+// goes through the regular component checks. Never cache a negative result
+// across scans: a different process can introduce a second physical Session.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct ChildAbsenceProbe(std::fs::File);
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl ChildAbsenceProbe {
+    fn new(sessions: &Path) -> Option<Self> {
+        use rustix::fs::{open, Mode, OFlags};
+        // Older Darwin kernels can ignore unknown open flags. Restrict
+        // this optimization to modern kernels supporting O_NOFOLLOW_ANY.
+        #[cfg(target_os = "macos")]
+        {
+            static SUPPORTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if !*SUPPORTED.get_or_init(|| {
+                rustix::system::uname()
+                    .release()
+                    .to_str()
+                    .ok()
+                    .and_then(|s| s.split('.').next()?.parse::<u32>().ok())
+                    .is_some_and(|major| major >= 23)
+            }) {
+                return None;
+            }
+        }
+        let fd = open(
+            sessions,
+            OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )
+        .ok()?;
+        Some(Self(fd.into()))
+    }
+
+    fn missing(&self, root: &str, actor: &str) -> bool {
+        use rustix::fs::{Mode, OFlags};
+        let child = format!("{root}/children/{actor}");
+        #[cfg(target_os = "macos")]
+        let result = rustix::fs::openat(
+            &self.0,
+            child.as_str(),
+            OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW_ANY | OFlags::NONBLOCK,
+            Mode::empty(),
+        );
+        #[cfg(target_os = "linux")]
+        let result = rustix::fs::openat2(
+            &self.0,
+            child.as_str(),
+            OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::PATH,
+            Mode::empty(),
+            rustix::fs::ResolveFlags::NO_SYMLINKS,
+        );
+        matches!(result, Err(rustix::io::Errno::NOENT))
+    }
+
+    fn verify_directory(&self, sessions: &Path) -> Result<(), ActorDirectoryError> {
+        use std::os::unix::fs::MetadataExt;
+        let pinned = self.0.metadata().map_err(storage)?;
+        let current = std::fs::symlink_metadata(sessions).map_err(storage)?;
+        if !current.is_dir() || pinned.dev() != current.dev() || pinned.ino() != current.ino() {
+            return Err(ActorDirectoryError::Corrupt);
+        }
+        Ok(())
+    }
+}
+
 impl ActorLookup {
     fn new(store: &SessionStoreV2, actor_id: &str) -> Self {
         Self {
@@ -425,6 +500,8 @@ impl ActorLookup {
             return Err(ActorDirectoryError::NotFound(self.actor_id));
         }
         let mut candidate = self.probe(SessionStoreV2::root_rel_path(&self.actor_id))?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let absence = ChildAbsenceProbe::new(&self.sessions);
         for root in std::fs::read_dir(&self.sessions).map_err(storage)? {
             let root = root.map_err(storage)?;
             if !root.file_type().map_err(storage)?.is_dir() {
@@ -436,12 +513,23 @@ impl ActorLookup {
             if validate_session_id(&root_id).is_err() {
                 continue;
             }
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if absence
+                .as_ref()
+                .is_some_and(|probe| probe.missing(&root_id, &self.actor_id))
+            {
+                continue;
+            }
             let child_rel = SessionStoreV2::child_rel_path(&root_id, &self.actor_id);
             if let Some(child) = self.probe(child_rel)? {
                 if candidate.replace(child).is_some() {
                     return Err(ActorDirectoryError::Corrupt);
                 }
             }
+        }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if let Some(probe) = absence {
+            probe.verify_directory(&self.sessions)?;
         }
         candidate.ok_or(ActorDirectoryError::NotFound(self.actor_id))
     }
@@ -645,12 +733,25 @@ impl SessionStoreV2 {
             None
         };
         let mut expected = ActorSession::from_session(&session)?;
-        expected.ancestor_observations = self
-            .validate_actor_lineage_with_record(
-                &expected,
-                existing.as_ref().map(|entry| &entry.actor),
-            )
-            .await?;
+        // The guarded strict load above already read this canonical Root.
+        // Only a Child has ancestor births to resolve. Keep the same terminal
+        // lineage checks without decoding the Root transcript a second time.
+        if kind == bamboo_domain::SessionKind::Root {
+            if expected.parent_actor_id.is_some()
+                || expected.actor_id != expected.root_actor_id
+                || expected.spawn_depth != 0
+                || rel != Self::root_rel_path(actor_id)
+            {
+                return Err(ActorDirectoryError::InvalidIdentity);
+            }
+        } else {
+            expected.ancestor_observations = self
+                .validate_actor_lineage_with_record(
+                    &expected,
+                    existing.as_ref().map(|entry| &entry.actor),
+                )
+                .await?;
+        }
         let marker_path = directory.join(ACTOR_INITIALIZED_FILE);
         let marker = match Self::regular_actor_file(&marker_path).await? {
             true => {
@@ -859,6 +960,7 @@ impl SessionStoreV2 {
         let mut entry = self
             .read_or_create_actor_entry(actor_id, &rel, &path, &guards)
             .await?;
+        let previous_attempt = entry.actor.current_attempt;
         let Mutation {
             value,
             changed,
@@ -871,6 +973,7 @@ impl SessionStoreV2 {
                     &entry.actor.root_actor_id,
                     actor_id,
                     now.max(Utc::now()),
+                    entry.actor.current_attempt != previous_attempt,
                 )
                 .await?;
             }
@@ -926,10 +1029,10 @@ impl SessionStoreV2 {
         .map_err(storage)
     }
 
-    async fn lock_actor_runtime(
+    async fn lock_actor_session(
         &self,
         actor_id: &str,
-    ) -> Result<(String, PathBuf, Arc<ActorAuthorityGuards>), ActorDirectoryError> {
+    ) -> Result<Arc<ActorAuthorityGuards>, ActorDirectoryError> {
         // Same lock order as strict Session control-plane writes: lifecycle,
         // Task sidecar, then the exact Session maintenance/file lock. The last
         // lock spans read/CAS/durable rename, including independent processes.
@@ -953,6 +1056,14 @@ impl SessionStoreV2 {
             _task: task,
             _lifecycle: lifecycle,
         });
+        Ok(guards)
+    }
+
+    async fn lock_actor_runtime(
+        &self,
+        actor_id: &str,
+    ) -> Result<(String, PathBuf, Arc<ActorAuthorityGuards>), ActorDirectoryError> {
+        let guards = self.lock_actor_session(actor_id).await?;
         let (rel, path) = self.actor_authority_location(actor_id).await?;
         let (_, root_id) = Self::copy_source_identity_from_rel(actor_id, &rel).map_err(storage)?;
         let tree = self
@@ -1149,7 +1260,7 @@ impl ActorDirectoryPort for SessionStoreV2 {
         owner: &bamboo_domain::RootActorRuntimeWrite,
         heartbeat: std::sync::Weak<dyn bamboo_domain::RootActorHeartbeat>,
     ) -> Box<dyn Send + Sync> {
-        self.root_heartbeats.register(owner, heartbeat)
+        self.root_executions.register(owner, heartbeat)
     }
 
     async fn ensure_actor(
@@ -1165,6 +1276,113 @@ impl ActorDirectoryPort for SessionStoreV2 {
         actor_id: &str,
     ) -> Result<ActorDirectoryEntry, ActorDirectoryError> {
         self.ensure_actor(actor_id).await
+    }
+
+    async fn inspect_root_input(
+        &self,
+        owner: &bamboo_domain::RootActorRuntimeWrite,
+        inbox: &dyn bamboo_domain::SessionInboxPort,
+    ) -> Result<(ActorDirectoryEntry, bool), ActorDirectoryError> {
+        if let Some((entry, _)) = self.observe_empty_root_turn(owner, inbox).await? {
+            Ok((entry, true))
+        } else {
+            Ok((self.inspect_actor(&owner.fence.actor_id).await?, false))
+        }
+    }
+
+    async fn observe_empty_root_turn(
+        &self,
+        owner: &bamboo_domain::RootActorRuntimeWrite,
+        inbox: &dyn bamboo_domain::SessionInboxPort,
+    ) -> Result<Option<(ActorDirectoryEntry, Box<Session>)>, ActorDirectoryError> {
+        let started = std::time::Instant::now();
+        let id = &owner.fence.actor_id;
+        let Some(inbox) = inbox
+            .as_any()
+            .and_then(|v| v.downcast_ref::<crate::FileSessionInbox>())
+            .filter(|bound| bound.bound_to_root(owner, &self.sessions_dir))
+        else {
+            return Ok(None);
+        };
+
+        // This is a read of a specific, already running Root incarnation.
+        // It cannot select, initialize or repair an Actor. Unbound lookups
+        // and every actual claim still go through global identity resolution.
+        validate_session_id(id).map_err(storage)?;
+        let guards = self.lock_actor_session(id).await?;
+        let locked = started.elapsed();
+        let tree = self
+            .acquire_actor_tree_write_guard(id)
+            .await
+            .map_err(storage)?;
+        *guards._tree.lock().expect("Actor tree writer guard") = Some(tree);
+        let tree_locked = started.elapsed();
+        let rel = Self::root_rel_path(id);
+        if self.indexed_actor_rel_path(id, &rel).await?.is_none() {
+            return Err(ActorDirectoryError::NotFound(id.clone()));
+        }
+        self.canonical_actor_tree_root(id).await.map_err(storage)?;
+        let proof = self
+            .root_executions
+            .proof(self.sessions_dir.join(id), owner);
+        let inbox = inbox.clone();
+        let observed = started.elapsed();
+        // Never wait behind an Inbox producer while holding the tree.
+        // Cancellation leaves all guards with the blocking filesystem job.
+        let keep_alive = guards.clone();
+        let candidate = tokio::task::spawn_blocking(move || {
+            let queued = started.elapsed() - observed;
+            let _guards = keep_alive;
+            let pair = proof
+                .validate_main(super::control_main::ProofView::Snapshot)
+                .map_err(storage)?;
+            // The directory must advance a single edit or reject an ambiguous
+            // gap. Never skip that transition even with no pending input.
+            if pair.side.metadata_version != pair.entry.actor.observed_metadata_version
+                || !inbox.try_empty_root_input()
+            {
+                return Ok(None);
+            }
+            Ok::<_, ActorDirectoryError>(Some((Box::new(pair), queued)))
+        })
+        .await
+        .map_err(|e| storage(io::Error::other(e)))??;
+        let decoded = started.elapsed();
+        let queue_us = candidate.as_ref().map(|(_, wait)| wait.as_micros() as u64);
+        let result = if let Some((pair, _)) = candidate {
+            // The actor witnesses alone cannot prove the Session lifetime or
+            // tool revision. Validate the actual Main/Runtime pair before
+            // overlaying it. A resident transaction needs normal read recovery.
+            if pair
+                .side
+                .metadata
+                .contains_key(super::resident_idle_assignment::PREPARED)
+                || !super::resident_idle_assignment::views_match(&pair.main, &pair.side)
+                || !self
+                    .session_lifetime_is_live(&pair.main)
+                    .await
+                    .map_err(storage)?
+            {
+                return Ok(None);
+            }
+            self.validate_root_tool_authority_overlay(id, &pair.main, Some(&pair.side))
+                .await
+                .map_err(storage)?;
+            current_live(&pair.entry, &owner.fence, Utc::now())?;
+            let mut session = super::overlay_runtime_sidecar(pair.main, Some(pair.side));
+            session.clear_stale_root_token_budget();
+            Some((pair.entry, Box::new(session)))
+        } else {
+            None
+        };
+        drop(guards);
+        let empty = result.is_some();
+        tracing::debug!(target: "bamboo.session_persistence", phase="root_inbox_observation", empty,
+            actor_us=observed.as_micros() as u64, total_us=started.elapsed().as_micros() as u64,
+            lock_us=locked.as_micros() as u64, tree_us=(tree_locked-locked).as_micros() as u64,
+            placement_us=(observed-tree_locked).as_micros() as u64, read_us=(decoded-observed).as_micros() as u64, queue_us,
+            "Root input boundary inspected");
+        Ok(result)
     }
 
     async fn bind_control_plane(
@@ -2313,9 +2531,113 @@ mod tests {
         Ok(())
     }
 
+    fn assert_rescan_after_child_rename_and_recreation() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let sessions = home.path().join("sessions");
+        let root = sessions.join("active");
+        let children = sessions.join("other/children");
+        let child = children.join("active");
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("session.json"), b"{}")?;
+        std::fs::create_dir_all(&children)?;
+        let scan = || {
+            ActorLookup {
+                home: home.path().to_owned(),
+                sessions: sessions.clone(),
+                actor_id: "active".into(),
+            }
+            .scan()
+        };
+        let staged = home.path().join("staged");
+        std::fs::create_dir(&staged)?;
+        std::fs::write(staged.join("session.json"), b"{}")?;
+        assert_eq!(scan().unwrap(), "sessions/active");
+        std::fs::rename(&staged, &child)?;
+        assert_eq!(scan(), Err(ActorDirectoryError::Corrupt));
+        std::fs::rename(&child, &staged)?;
+        assert_eq!(scan().unwrap(), "sessions/active");
+        std::fs::create_dir(&child)?;
+        assert_eq!(scan().unwrap(), "sessions/active");
+        std::fs::write(child.join("session.json"), b"{}")?;
+        assert_eq!(scan(), Err(ActorDirectoryError::Corrupt));
+        std::fs::remove_file(root.join("session.json"))?;
+        assert_eq!(scan().unwrap(), "sessions/other/children/active");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actor_location_does_not_treat_dangling_or_empty_symlinks_as_absence() -> io::Result<()> {
+        use std::os::unix::fs::symlink;
+        let home = tempfile::tempdir()?;
+        let sessions = home.path().join("sessions");
+        let children = sessions.join("other/children");
+        let target = home.path().join("target");
+        std::fs::create_dir_all(sessions.join("active"))?;
+        std::fs::write(sessions.join("active/session.json"), b"{}")?;
+        std::fs::create_dir_all(sessions.join("other"))?;
+        let scan = || {
+            ActorLookup {
+                home: home.path().to_owned(),
+                sessions: sessions.clone(),
+                actor_id: "active".into(),
+            }
+            .scan()
+        };
+        assert_eq!(scan().unwrap(), "sessions/active");
+        symlink(&target, &children)?;
+        assert_eq!(scan(), Err(ActorDirectoryError::Corrupt));
+        std::fs::create_dir(&target)?;
+        assert_eq!(scan(), Err(ActorDirectoryError::Corrupt));
+        std::fs::remove_file(&children)?;
+        std::fs::create_dir(&children)?;
+        symlink(target.join("missing"), children.join("active"))?;
+        assert_eq!(scan(), Err(ActorDirectoryError::Corrupt));
+        std::fs::remove_file(children.join("active"))?;
+        std::fs::create_dir(children.join("active"))?;
+        symlink(target.join("missing"), children.join("active/session.json"))?;
+        assert_eq!(scan(), Err(ActorDirectoryError::Corrupt));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actor_location_rejects_replaced_sessions_directory() -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let sessions = home.path().join("sessions");
+        let old = home.path().join("old");
+        std::fs::create_dir(&old)?;
+        std::os::unix::fs::symlink(&old, &sessions)?;
+        let lookup = ActorLookup {
+            home: home.path().to_owned(),
+            sessions: sessions.clone(),
+            actor_id: "active".into(),
+        };
+        assert_eq!(lookup.scan(), Err(ActorDirectoryError::Corrupt));
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            std::fs::remove_file(&sessions)?;
+            std::fs::rename(&old, &sessions)?;
+            if let Some(probe) = ChildAbsenceProbe::new(&sessions) {
+                probe.verify_directory(&sessions).unwrap();
+                std::fs::rename(&sessions, &old)?;
+                std::fs::create_dir(&sessions)?;
+                assert_eq!(
+                    probe.verify_directory(&sessions),
+                    Err(ActorDirectoryError::Corrupt)
+                );
+            }
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn duplicate_physical_actor_id_fails_closed_across_stale_stores(
     ) -> Result<(), Box<dyn std::error::Error>> {
+        // Exercise the physical lookup directly before repeating the collision
+        // through two independently indexed stores.
+        assert_rescan_after_child_rename_and_recreation()?;
         let home = tempfile::tempdir()?;
         let first = SessionStoreV2::new(home.path().to_path_buf()).await?;
         let origin = Session::new("origin", "model");

@@ -10,6 +10,8 @@ use std::path::PathBuf;
 mod access_password;
 #[path = "bamboo/background_serve.rs"]
 mod background_serve;
+#[path = "bamboo/diagnostics.rs"]
+mod diagnostics;
 #[path = "bamboo/nofile_limit.rs"]
 mod nofile_limit;
 
@@ -1434,6 +1436,7 @@ fn main() {
     // Flush before runtime teardown: unrelated blocking tasks can delay Tokio's
     // Drop. The exporter has its own worker and a fixed shutdown budget.
     let _ = telemetry.shutdown();
+    diagnostics::drain();
 }
 
 fn exit_after_telemetry(
@@ -1443,6 +1446,7 @@ fn exit_after_telemetry(
     // Ordinary command errors use process::exit, which does not run destructors.
     // Preserve the exit status while giving completed spans a bounded flush.
     let _ = telemetry.shutdown();
+    diagnostics::drain();
     std::process::exit(code)
 }
 
@@ -1594,8 +1598,9 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
             // Worker/CLI logs go to stderr only: stdin/stdout are part of the
             // bootstrap & streaming protocol and must stay clean. (`None` is
             // the top-level `-p` quick run, or bare `bamboo` -> help.)
+            let sink = diagnostics::writer(cli.command.is_none());
             tracing_subscriber::fmt()
-                .with_writer(std::io::stderr)
+                .with_writer(move || sink.clone())
                 .with_target(true)
                 .with_env_filter(
                     tracing_subscriber::EnvFilter::try_from_default_env()

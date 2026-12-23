@@ -5,6 +5,27 @@ use tokio::io::{duplex, AsyncWriteExt};
 use tokio::time::timeout;
 
 #[test]
+fn running_command_guidance_keeps_control_with_write_stdin() {
+    let exec = ExecCommandTool::new();
+    let start = exec.description();
+    assert!(start.contains("write_stdin"));
+    assert!(start.contains("session_id"));
+    assert!(!start.contains("SubAgent"));
+    assert!(!start.contains("automatically"));
+    let poll = WriteStdinTool::new();
+    assert!(poll.description().contains("Ctrl-C"));
+    assert!(
+        poll.parameters_schema()["properties"]["yield_time_ms"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("250..30000")
+    );
+    assert_eq!(yield_duration(None), 10_000);
+    assert_eq!(yield_duration(Some(0)), 250);
+    assert_eq!(yield_duration(Some(60_000)), 30_000);
+}
+
+#[test]
 fn invocation_only_fields_do_not_inflate_the_shared_tool_budget() {
     let schema = ExecCommandTool.parameters_schema();
     for key in ["assumption", "service"] {
@@ -142,16 +163,12 @@ async fn quiet_poll_advisory_counts_three_delivered_polls_once_per_streak() {
     let initial = state.take("quiet-handle", None).await;
     assert!(initial.polling.unwrap().advisory.is_none());
     for count in 1..QUIET_POLL_ADVISORY_POLLS {
-        let result = state
-            .take_poll("quiet-handle", None, Some(EmptyPoll::Deliver))
-            .await;
+        let result = state.take_poll("quiet-handle", None, true).await;
         let progress = result.polling.unwrap();
         assert_eq!(progress.consecutive_empty_readouts, count + 1);
         assert!(progress.advisory.is_none());
     }
-    let result = state
-        .take_poll("quiet-handle", None, Some(EmptyPoll::Deliver))
-        .await;
+    let result = state.take_poll("quiet-handle", None, true).await;
     assert_eq!(result.session_id.as_deref(), Some("quiet-handle"));
     assert_eq!(result.status, "running");
     assert!(result.exit_code.is_none());
@@ -165,9 +182,7 @@ async fn quiet_poll_advisory_counts_three_delivered_polls_once_per_streak() {
 
     // A legitimate long command remains pending, even beyond the advisory.
     tokio::time::advance(Duration::from_secs(3600)).await;
-    let later = state
-        .take_poll("quiet-handle", None, Some(EmptyPoll::Deliver))
-        .await;
+    let later = state.take_poll("quiet-handle", None, true).await;
     assert_eq!(later.status, "running");
     assert!(later.exit_code.is_none());
     assert!(later.polling.unwrap().advisory.is_none());
@@ -201,15 +216,11 @@ async fn captured_output_resets_quiet_polling_even_when_the_response_cap_omits_i
     let state = PolledShellState::new().unwrap();
     tokio::time::advance(QUIET_POLL_DIAGNOSIS_AFTER).await;
     for _ in 1..QUIET_POLL_ADVISORY_POLLS {
-        state
-            .take_poll("output-resumes", None, Some(EmptyPoll::Deliver))
-            .await;
+        state.take_poll("output-resumes", None, true).await;
     }
     // One token cannot render either character, but capture made progress.
     state.push("\0汉".as_bytes()).await;
-    let resumed = state
-        .take_poll("output-resumes", Some(1), Some(EmptyPoll::Deliver))
-        .await;
+    let resumed = state.take_poll("output-resumes", Some(1), true).await;
     assert!(resumed.output.is_empty());
     assert_eq!(resumed.output_omitted_bytes, 4);
     let progress = resumed.polling.unwrap();
@@ -219,24 +230,16 @@ async fn captured_output_resets_quiet_polling_even_when_the_response_cap_omits_i
     assert!(progress.advisory.is_none());
 
     tokio::time::advance(QUIET_POLL_DIAGNOSIS_AFTER).await;
-    let first_empty = state
-        .take_poll("output-resumes", None, Some(EmptyPoll::Deliver))
-        .await;
+    let first_empty = state.take_poll("output-resumes", None, true).await;
     assert!(first_empty.polling.unwrap().advisory.is_none());
     state.push(b"").await;
-    let second_empty = state
-        .take_poll("output-resumes", None, Some(EmptyPoll::Deliver))
-        .await;
+    let second_empty = state.take_poll("output-resumes", None, true).await;
     assert_eq!(second_empty.polling.unwrap().consecutive_empty_readouts, 2);
-    let third_empty = state
-        .take_poll("output-resumes", None, Some(EmptyPoll::Deliver))
-        .await;
+    let third_empty = state.take_poll("output-resumes", None, true).await;
     assert!(third_empty.polling.unwrap().advisory.is_some());
     state.reset_poll_advisory().await;
     state.reset_empty_readouts().await;
-    let after_input = state
-        .take_poll("output-resumes", None, Some(EmptyPoll::Deliver))
-        .await;
+    let after_input = state.take_poll("output-resumes", None, true).await;
     let progress = after_input.polling.unwrap();
     assert_eq!(progress.consecutive_empty_readouts, 1);
     assert!(progress.advisory.is_none());
@@ -245,24 +248,12 @@ async fn captured_output_resets_quiet_polling_even_when_the_response_cap_omits_i
 #[tokio::test(start_paused = true)]
 async fn exit_observed_during_capture_is_not_a_terminal_result() {
     let state = PolledShellState::new().unwrap();
-    state
-        .take_poll("draining", None, Some(EmptyPoll::Deliver))
-        .await;
-    let pending = serde_json::to_value(
-        state
-            .take_poll("draining", None, Some(EmptyPoll::Deliver))
-            .await,
-    )
-    .unwrap();
+    state.take_poll("draining", None, true).await;
+    let pending = serde_json::to_value(state.take_poll("draining", None, true).await).unwrap();
     assert_eq!(pending["polling"]["exit_observed"], false);
     assert!(pending.get("exit_code").is_none());
     state.mark_process_exited();
-    let draining = serde_json::to_value(
-        state
-            .take_poll("draining", None, Some(EmptyPoll::Deliver))
-            .await,
-    )
-    .unwrap();
+    let draining = serde_json::to_value(state.take_poll("draining", None, true).await).unwrap();
     assert_eq!(draining["polling"]["exit_observed"], true);
     assert_eq!(draining["status"], "running");
     assert_eq!(draining["session_id"], "draining");
@@ -276,57 +267,6 @@ async fn exit_observed_during_capture_is_not_a_terminal_result() {
     assert_eq!(terminal["exit_code"], 0);
     assert!(terminal.get("session_id").is_none());
     assert!(terminal.get("polling").is_none());
-}
-
-#[tokio::test(start_paused = true)]
-async fn deferred_poll_is_counted_only_when_its_current_result_is_delivered() {
-    let state = PolledShellState::new().unwrap();
-    let old = Arc::<str>::from("canceled-call");
-    let current = Arc::<str>::from("current-call");
-    for _ in 1..QUIET_POLL_ADVISORY_POLLS {
-        let delivered = state
-            .take_poll("handle", None, Some(EmptyPoll::Deliver))
-            .await;
-        assert!(delivered.polling.unwrap().advisory.is_none());
-    }
-    let canceled = state
-        .take_poll("handle", None, Some(EmptyPoll::Defer(&old)))
-        .await;
-    assert!(canceled.polling.unwrap().advisory.is_none());
-    let first = state
-        .take_poll("handle", None, Some(EmptyPoll::Defer(&current)))
-        .await;
-    assert!(first.polling.unwrap().advisory.is_none());
-    assert!(state.finish_empty_poll(&old).await.is_none());
-    let continued = state
-        .take_poll("handle", None, Some(EmptyPoll::Continue(&current)))
-        .await;
-    assert_eq!(
-        continued.polling.unwrap().advisory,
-        Some(QUIET_POLL_ADVISORY)
-    );
-    assert!(state.finish_empty_poll(&current).await.is_none());
-
-    state.reset_poll_advisory().await;
-    for _ in 1..QUIET_POLL_ADVISORY_POLLS {
-        state
-            .take_poll("handle", None, Some(EmptyPoll::Deliver))
-            .await;
-    }
-    state
-        .take_poll("handle", None, Some(EmptyPoll::Defer(&current)))
-        .await;
-    state.push(b"progress between reads").await;
-    state.take("handle", None).await;
-    let resumed = state
-        .take_poll("handle", None, Some(EmptyPoll::Continue(&current)))
-        .await;
-    assert!(resumed.polling.unwrap().advisory.is_none());
-    assert!(state.finish_empty_poll(&current).await.is_none());
-    let next = state
-        .take_poll("handle", None, Some(EmptyPoll::Deliver))
-        .await;
-    assert!(next.polling.unwrap().advisory.is_none());
 }
 
 #[test]
@@ -967,7 +907,7 @@ mod process_tests {
         state.record_error("late capture error".to_owned()).await;
         state.output.lock().await.omitted_bytes += 3;
         std::fs::write(&release, b"release").unwrap();
-        let last = payload(poll_result(&shell, 5_000, None, None).await);
+        let last = payload(poll_result(&shell, 5_000, None, false).await);
         let (reaped, removed) = await_initial_cleanup(&shell).await;
         assert!(worker_result.is_ok());
         assert_eq!(observation, Some((false, false)));
@@ -1385,16 +1325,16 @@ mod process_tests {
     }
 
     #[tokio::test]
-    async fn prompt_for_contrast_is_scoped_and_once_only() {
+    async fn headless_foreground_successes_are_counted_without_assumption_reminders() {
         let _environment = environment();
         let owner = format!("contrast-{}", uuid::Uuid::new_v4());
         let scope = Arc::new(ExecCommandScope::headless(&owner));
-        for (who, cmd, prompt) in [
-            ("unrelated", "true", false),
-            (&owner, "false", false),
-            (&owner, "true", false),
-            (&owner, "true", true),
-            (&owner, "true", false),
+        for (who, cmd) in [
+            ("unrelated", "true"),
+            (&owner, "false"),
+            (&owner, "true"),
+            (&owner, "true"),
+            (&owner, "true"),
         ] {
             let result = payload(
                 scope
@@ -1402,8 +1342,13 @@ mod process_tests {
                     .await
                     .unwrap(),
             );
-            assert_eq!(result.get("assumption_request").is_some(), prompt);
+            assert!(result.get("assumption_request").is_none());
+            assert!(result.get("assumption_check").is_none());
         }
+        let stats = scope.assumption_summary();
+        assert_eq!(stats["foreground_successes"], 3);
+        assert_eq!(stats["submitted"], 0);
+        assert_eq!(stats["prompted"], false);
     }
 
     #[tokio::test]
@@ -1479,7 +1424,7 @@ mod process_tests {
         }
         assert!(!state.is_complete().await);
         assert!(bash_runtime::get_shell(id).is_some());
-        let last_running = payload(poll_result(&shell, 0, None, None).await);
+        let last_running = payload(poll_result(&shell, 0, None, false).await);
         assert!(last_running["polling"].get("advisory").is_none());
         assert_eq!(last_running["polling"]["state"], "needs_diagnosis");
         assert_eq!(last_running["polling"]["terminal_result_ttl_ms"], 300_000);
@@ -1512,113 +1457,10 @@ mod process_tests {
     }
 
     #[tokio::test]
-    async fn short_poll_keeps_its_deadline_after_diagnosis() {
-        use crate::tools::write_stdin::{continue_empty_poll, defer_empty_poll_advisory};
-
+    async fn noninteractive_command_returns_one_readout_per_requested_poll() {
         let _environment = environment();
         let directory = tempfile::tempdir().unwrap();
-        let owner = format!("short-quiet-poll-{}", uuid::Uuid::new_v4());
-        let release = directory.path().join("release");
-        let _cleanup = InitialProcessCleanup {
-            owner: &owner,
-            release: release.clone(),
-        };
-        workspace_state::publish_resolved_workspace(&owner, directory.path().to_path_buf());
-        let first = start(
-            "while [ ! -f release ]; do sleep 0.01; done; printf tail".into(),
-            &owner,
-            false,
-        )
-        .await;
-        let id = first["session_id"].as_str().unwrap();
-        let args = json!({"session_id": id, "yield_time_ms": 250});
-        let ctx = context(&owner);
-        let ToolOutcome::Completed(mut initial) =
-            defer_empty_poll_advisory(WriteStdinTool::new().invoke(args.clone(), ctx.clone()))
-                .await
-                .unwrap()
-        else {
-            panic!("expected an ordinary empty poll");
-        };
-        let mut signal: Value = serde_json::from_str(&initial.result).unwrap();
-        signal["polling"]["state"] = json!("needs_diagnosis");
-        initial.result = signal.to_string();
-
-        let completed = timeout(
-            Duration::from_secs(2),
-            continue_empty_poll(
-                &owner,
-                &ctx.tool_call_id,
-                &args,
-                initial,
-                Duration::from_millis(250),
-                Duration::from_secs(90),
-            ),
-        )
-        .await
-        .expect("the requested short wait has already elapsed");
-        let result = payload(completed);
-        assert_eq!(result["status"], "running");
-        assert_eq!(result["session_id"], id);
-        assert_eq!(result["output"], "");
-    }
-
-    #[tokio::test]
-    async fn requested_long_poll_waits_for_exit_on_the_first_empty_read() {
-        let _environment = environment();
-        let directory = tempfile::tempdir().unwrap();
-        let owner = format!("first-long-poll-{}", uuid::Uuid::new_v4());
-        let release = directory.path().join("release");
-        let _cleanup = InitialProcessCleanup {
-            owner: &owner,
-            release: release.clone(),
-        };
-        workspace_state::publish_resolved_workspace(&owner, directory.path().to_path_buf());
-        let first = start(
-            "while [ ! -f release ]; do sleep 0.01; done; printf tail; exit 7".into(),
-            &owner,
-            false,
-        )
-        .await;
-        let id = first["session_id"].as_str().unwrap();
-        let args = json!({"session_id": id, "yield_time_ms": 250});
-        let call_ctx = context(&owner);
-        let ToolOutcome::Completed(previous) =
-            crate::tools::write_stdin::defer_empty_poll_advisory(
-                WriteStdinTool::new().invoke(args, call_ctx.clone()),
-            )
-            .await
-            .unwrap()
-        else {
-            panic!("exec sessions must return ordinary completed tool calls");
-        };
-        let running: Value = serde_json::from_str(&previous.result).unwrap();
-        assert_eq!(running["polling"]["state"], "waiting");
-        let args = json!({"session_id": id, "yield_time_ms": 60_000});
-        let mut continued = std::pin::pin!(crate::tools::write_stdin::continue_empty_poll(
-            &owner,
-            &call_ctx.tool_call_id,
-            &args,
-            previous,
-            Duration::from_secs(30),
-            Duration::from_secs(90),
-        ));
-        assert!(futures::poll!(continued.as_mut()).is_pending());
-        std::fs::write(release, b"release").unwrap();
-        let terminal = payload(timeout(Duration::from_secs(5), continued).await.unwrap());
-        assert_eq!(terminal["status"], "completed");
-        assert_eq!(terminal["output"], "tail");
-        assert_eq!(terminal["exit_code"], 7);
-        assert!(terminal.get("session_id").is_none());
-    }
-
-    #[tokio::test]
-    async fn longer_wait_delivers_the_third_quiet_advisory_once() {
-        use crate::tools::write_stdin::{continue_empty_poll, defer_empty_poll_advisory};
-
-        let _environment = environment();
-        let directory = tempfile::tempdir().unwrap();
-        let owner = format!("continued-quiet-poll-{}", uuid::Uuid::new_v4());
+        let owner = format!("requested-quiet-poll-{}", uuid::Uuid::new_v4());
         let release = directory.path().join("release");
         let _cleanup = InitialProcessCleanup {
             owner: &owner,
@@ -1635,46 +1477,13 @@ mod process_tests {
         let id = first["session_id"].as_str().unwrap();
         let tool = WriteStdinTool::new();
         for index in 1..=4 {
-            let mut call_ctx = context(&owner);
-            call_ctx.tool_call_id = Arc::from(format!("quiet-{index}"));
-            let initial = json!({"session_id": id, "yield_time_ms": 250});
-            let ToolOutcome::Completed(previous) =
-                defer_empty_poll_advisory(tool.invoke(initial.clone(), call_ctx.clone()))
-                    .await
-                    .unwrap()
-            else {
-                panic!("exec sessions must return ordinary completed tool calls");
-            };
-            let first_read: Value = serde_json::from_str(&previous.result).unwrap();
-            assert_eq!(first_read["status"], "running");
-            assert!(first_read["polling"].get("advisory").is_none());
-
-            let continued = json!({"session_id": id, "yield_time_ms": 60_000});
-            let (arguments, elapsed, remaining) = if index == 1 {
-                (
-                    &initial,
-                    Duration::from_millis(250),
-                    Duration::from_secs(90),
-                )
-            } else {
-                // Virtualize the elapsed first wait, then take the second
-                // real readout with a short remaining tool budget.
-                (
-                    &continued,
-                    Duration::from_secs(30),
-                    Duration::from_millis(10),
-                )
-            };
             let delivered = payload(
-                continue_empty_poll(
-                    &owner,
-                    &call_ctx.tool_call_id,
-                    arguments,
-                    previous,
-                    elapsed,
-                    remaining,
+                tool.invoke(
+                    json!({"session_id": id, "yield_time_ms": 250}),
+                    context(&owner),
                 )
-                .await,
+                .await
+                .unwrap(),
             );
             assert_eq!(delivered["session_id"], id);
             assert_eq!(delivered["status"], "running");
@@ -1686,7 +1495,7 @@ mod process_tests {
             );
             assert_eq!(
                 delivered["polling"]["consecutive_empty_readouts"].as_u64(),
-                Some(2 * index as u64),
+                Some(index as u64 + 1),
             );
         }
         std::fs::write(release, b"release").unwrap();

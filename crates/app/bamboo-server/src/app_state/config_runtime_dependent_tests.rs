@@ -300,6 +300,67 @@ fn external_edit(dir: &Path, id: SectionId, update: impl FnOnce(&mut Value)) {
 }
 
 #[tokio::test]
+async fn masking_presets_reload_independently_and_keep_reports_clean() {
+    let _key = bamboo_config::encryption::set_test_encryption_key([0x68; 32]);
+    let sink = request_sink().await;
+    let (_dir, state) = configured_state(&sink.uri()).await;
+    let policy = section(&state, SectionId::ModelPolicy);
+    let mut model = policy.data.clone();
+    model["keyword_masking"] = serde_json::json!({"entries":[],"presets_v2":{
+        "actions":{"username":"mask"},"accounts":["project-code"]}});
+    let masked = state
+        .put_ordinary_section(SectionId::ModelPolicy, policy.revision, model.clone())
+        .await
+        .unwrap();
+    request(&state).await;
+    let requests = sink.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    let sent = String::from_utf8_lossy(&requests[0].body);
+    assert!(sent.contains("[USER_") && !sent.contains("project-code"));
+    let activity = state.provider_registry.masking_activity();
+    assert_eq!(activity.requests, 1);
+    assert_eq!(activity.replacements, 1);
+    assert_eq!(activity.by_category.get("USER"), Some(&1));
+    assert!(state.get_provider().await.masking_activity() == activity);
+    let report = {
+        let _io = state.config_io_lock.lock().await;
+        serde_json::to_value(state.config_application_diagnostics_locked().await).unwrap()
+    };
+    assert!(!report.to_string().contains("project-code"));
+    assert!(state
+        .put_ordinary_section(SectionId::ModelPolicy, policy.revision, policy.data)
+        .await
+        .is_err());
+    model["keyword_masking"]["presets_v2"]["actions"]["username"] = serde_json::json!("block");
+    let blocked = state
+        .put_ordinary_section(SectionId::ModelPolicy, masked.revision, model.clone())
+        .await
+        .unwrap();
+    let error = state
+        .get_provider()
+        .await
+        .chat_stream(&[Message::user("project-code")], &[], None, "gpt-4o")
+        .await
+        .err()
+        .expect("blocked before dispatch");
+    assert!(bamboo_llm::masking::is_hold(&error));
+    // A newly published policy replaces the generation. Held requests do
+    // not count as masked dispatch attempts.
+    assert_eq!(state.provider_registry.masking_activity().requests, 0);
+    assert!(!error.to_string().contains("project-code"));
+    assert_eq!(sink.received_requests().await.unwrap().len(), 1);
+    model["keyword_masking"]["presets_v2"]["actions"]["username"] = serde_json::json!("warn");
+    state
+        .put_ordinary_section(SectionId::ModelPolicy, blocked.revision, model)
+        .await
+        .unwrap();
+    request(&state).await;
+    let requests = sink.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert!(String::from_utf8_lossy(&requests[1].body).contains("project-code"));
+}
+
+#[tokio::test]
 async fn dependent_typed_proxy_and_masking_affect_subsequent_provider_requests() {
     let _key = bamboo_config::encryption::set_test_encryption_key([0x61; 32]);
     let first = request_sink().await;

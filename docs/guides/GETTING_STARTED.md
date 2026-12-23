@@ -292,9 +292,12 @@ compute its answer from the same assumptions as the implementation.
 Inspect aggregate counts under `settings.assumption_checks` in `run.json`.
 A submitted forecast alone establishes no result.
 
-If no forecast has been submitted, the second successful foreground
-command can carry an optional `assumption_request`. A separate reminder
-can flag a shared numeric premise across successful command batches.
+Submit a forecast with the command that will test it. Headless command
+results no longer include an automatic `assumption_request` after the
+second success. The `prompted` field remains false in new runs.
+
+A separate reminder can flag a shared numeric premise across successful
+command batches.
 Check that the expected value has an independent source. A repeated
 constant can also be legitimate.
 
@@ -735,14 +738,14 @@ One hides Edit and the other changes approval mode. Both preserve the
 final answer. This checks engine behavior under fixed replies. A live task
 evaluation still needs independent scoring and repeated trials.
 
-#### Use State First
+#### Use the retrieval window
 
-New Bamboo configurations default to `state_first`. Bamboo keeps the live
-request and current state available, archives older messages exactly and
-supports on-demand recovery through `session_history_current`. The shared
-trigger and target remain 80% and 25%. An explicitly saved strategy stays
-in effect. Set `context_management.strategy` to `retrieval_window` for the
-previous exact-history mode. See [context management](../config-reference.md#context-management)
+Bamboo defaults to `retrieval_window`. It keeps the live request in context
+and archives eligible older messages. The model can search and read the
+original text through `session_history_current`. The shared trigger and
+target remain 80% and 25%. An explicitly saved strategy stays in effect.
+Set `context_management.strategy` to `state_first` to add a current-state
+card alongside the same archive. See [context management](../config-reference.md#context-management)
 for recovery permissions, budget limits and the optional summary strategies.
 The isolated evaluation shell omits the ordinary user-source card. The
 current request stays in the transcript. Inspect session archive events

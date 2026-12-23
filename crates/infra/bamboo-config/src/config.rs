@@ -838,6 +838,15 @@ pub struct SubagentsConfig {
     /// Optional cap on the retained Child sessions in one Root tree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_descendants_per_root: Option<std::num::NonZeroU32>,
+    /// Cumulative durable Child births per Root, including deleted sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_child_births_per_root: Option<std::num::NonZeroU32>,
+    /// Cumulative Child activation attempts per Root, including retries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_child_activations_per_root: Option<std::num::NonZeroU32>,
+    /// Native per-Root queue timeout. Omitted waits 20 s, zero fails fast.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_admission_wait_ms: Option<u16>,
     /// Total time limit in seconds for a local Child run. Defaults to 3600.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_total_secs: Option<std::num::NonZeroU32>,
@@ -981,6 +990,11 @@ pub struct SubagentsConfig {
 }
 
 impl SubagentsConfig {
+    /// Keep the native queue bounded below the Host's delayed-start notice.
+    pub fn effective_root_admission_wait_ms(&self) -> u16 {
+        self.root_admission_wait_ms.unwrap_or(20_000).min(30_000)
+    }
+
     pub fn effective_max_spawn_depth(&self) -> u32 {
         self.max_spawn_depth.unwrap_or(DEFAULT_MAX_SPAWN_DEPTH)
     }
@@ -1597,7 +1611,7 @@ pub fn is_host_trusted(url: &str, trusted_hosts: &[String]) -> bool {
 
 /// Host strategy used when the active model context approaches its input limit.
 ///
-/// `StateFirst` is the default. Both exact-history strategies archive
+/// `RetrievalWindow` is the default. Both exact-history strategies archive
 /// old messages only after the runtime has verified that the
 /// current-session history capability is callable and the boundary can be
 /// durably checkpointed.
@@ -1606,9 +1620,9 @@ pub fn is_host_trusted(url: &str, trusted_hosts: &[String]) -> bool {
 pub enum ContextManagementStrategy {
     Summary,
     MessageSummary,
+    #[default]
     RetrievalWindow,
     /// Keep current user intent and task state alongside the recoverable archive.
-    #[default]
     StateFirst,
 }
 
@@ -6317,12 +6331,12 @@ mod tests {
     }
 
     #[test]
-    fn context_management_uses_state_first_only_when_strategy_is_omitted() {
+    fn context_management_defaults_to_retrieval_window_and_preserves_explicit_strategies() {
         let config: Config = serde_json::from_value(serde_json::json!({})).unwrap();
         assert!(!config.context_management.prune_old_tool_outputs);
         assert_eq!(
             config.context_management.strategy,
-            ContextManagementStrategy::StateFirst
+            ContextManagementStrategy::RetrievalWindow
         );
         assert_eq!(
             config
@@ -6336,13 +6350,13 @@ mod tests {
             25
         );
         let json = serde_json::to_value(&config).unwrap();
-        assert_eq!(json["context_management"]["strategy"], "state_first");
+        assert_eq!(json["context_management"]["strategy"], "retrieval_window");
         for input in [
             serde_json::json!({}),
             serde_json::json!({"target_usage_ratio": 0.35}),
         ] {
             let policy: ContextManagementConfig = serde_json::from_value(input).unwrap();
-            assert_eq!(policy.strategy, ContextManagementStrategy::StateFirst);
+            assert_eq!(policy.strategy, ContextManagementStrategy::RetrievalWindow);
             assert!(policy.retrieval_window.history_tool_required);
             assert_eq!(
                 policy.retrieval_window.fallback_strategy,
@@ -6356,7 +6370,10 @@ mod tests {
         }))
         .unwrap();
         let migrated = ConfigValues::from(legacy).context_management;
-        assert_eq!(migrated.strategy, ContextManagementStrategy::StateFirst);
+        assert_eq!(
+            migrated.strategy,
+            ContextManagementStrategy::RetrievalWindow
+        );
         assert_eq!(migrated.trigger_usage_ratio, 0.50);
         assert_eq!(migrated.target_usage_ratio, 0.15);
         assert!(
@@ -6377,6 +6394,9 @@ mod tests {
             .unwrap();
             let saved = serde_json::to_value(explicit).unwrap();
             assert_eq!(saved["context_management"]["strategy"], name);
+            let reopened: ConfigRoot = serde_json::from_value(saved).unwrap();
+            let strategy = ConfigValues::from(reopened).context_management.strategy;
+            assert_eq!(serde_json::to_value(strategy).unwrap(), name);
         }
     }
 
@@ -6462,7 +6482,7 @@ mod tests {
         );
         assert_eq!(
             ContextManagementConfig::default().strategy,
-            ContextManagementStrategy::StateFirst
+            ContextManagementStrategy::RetrievalWindow
         );
     }
 

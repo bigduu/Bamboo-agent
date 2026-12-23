@@ -16,6 +16,8 @@ pub use openai::OpenAIProvider;
 #[cfg(test)]
 mod header_passthrough_tests;
 #[cfg(test)]
+mod masking_tests;
+#[cfg(test)]
 mod reasoning_passthrough_tests;
 #[cfg(test)]
 mod test_events;

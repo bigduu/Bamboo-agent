@@ -23,6 +23,7 @@ use crate::runtime::guardian_state::{
 use crate::runtime::runner::loop_execution::startup::{
     resolve_auxiliary_models, InFlightTaskEvaluation, LoopRunState, QueuedEvaluation,
 };
+use crate::runtime::runner::observation::{Observation, ObservationReceipt};
 use crate::runtime::runner::round_lifecycle::{
     fallback_tool_is_resident, uses_sticky_fallback, AcceptanceStage, RoundRecoveryPolicy,
     RoundToolDispatch, TaskSplitPrompt, LLM_RETRY_BASE_DELAY_MS,
@@ -101,12 +102,13 @@ pub(in crate::runtime::runner) fn effective_callable_set_for_round(
 ) -> EffectiveCallableSet {
     let catalog = tool_schemas
         .iter()
-        .cloned()
-        .filter_map(ClassifiedToolSchema::new)
+        .filter_map(|schema| {
+            bamboo_domain::ClassifiedToolIdentity::from_schema_name(&schema.function.name)
+        })
         .filter(|entry| session.allows_model_tool_execution(entry.execution_name()))
         .collect::<Vec<_>>();
     if capability_loading_mode == CapabilityLoadingMode::LegacyFullCatalog {
-        return EffectiveCallableSet::from_catalog(
+        return EffectiveCallableSet::from_identities(
             &catalog,
             capability_loading_mode,
             std::iter::empty::<&str>(),
@@ -150,7 +152,7 @@ pub(in crate::runtime::runner) fn effective_callable_set_for_round(
         loaded_names.extend(
             catalog
                 .iter()
-                .map(ClassifiedToolSchema::execution_name)
+                .map(bamboo_domain::ClassifiedToolIdentity::execution_name)
                 .filter(|name| fallback_tool_is_resident(session, name))
                 .map(str::to_owned),
         );
@@ -158,7 +160,7 @@ pub(in crate::runtime::runner) fn effective_callable_set_for_round(
     } else {
         capability_loading_mode
     };
-    EffectiveCallableSet::from_catalog(&catalog, mode, loaded_names.iter().map(String::as_str))
+    EffectiveCallableSet::from_identities(&catalog, mode, loaded_names.iter().map(String::as_str))
 }
 
 fn openai_client_tool_search_requests(
@@ -1786,99 +1788,6 @@ async fn maybe_suspend_for_outstanding_bash(
     Some(outcome)
 }
 
-/// Commit the command wait before starting the Host monitor.
-async fn maybe_suspend_for_background_exec(
-    session: &mut Session,
-    config: &AgentLoopConfig,
-    runtime: &mut AgentRuntimeState,
-    event_tx: &mpsc::Sender<AgentEvent>,
-    handle: &str,
-) -> std::io::Result<bool> {
-    if !crate::runtime::runner::tool_execution::background_exec_handoff_active(
-        session, runtime, config,
-    ) {
-        return Ok(false);
-    }
-    if let Some(wait) = runtime.waiting_for_bash.as_ref() {
-        // A Human follow-up may poll an exec already handed off in a previous
-        // turn. Let terminal wait reconciliation restore this suspension if
-        // the durable monitor still owns it.
-        return Ok(matches!(wait.bash_ids.as_slice(), [id] if id == handle)
-            && session
-                .metadata
-                .get("runtime.background_exec_id")
-                .is_some_and(|id| id == handle));
-    }
-    let (Some(persistence), Some(hook)) = (
-        config.persistence.as_ref(),
-        config.bash_resume_hook.as_ref(),
-    ) else {
-        return Ok(false);
-    };
-    if !hook.supports_background_exec() {
-        return Ok(false);
-    }
-    let Some(job) = bamboo_tools::tools::exec_command::reserve_background_job(&session.id, handle)
-    else {
-        return Ok(false);
-    };
-    let mut candidate = session.clone();
-    let mut waiting_runtime = runtime.clone();
-    let now = Utc::now();
-    waiting_runtime.status = AgentStatusState::Suspended;
-    waiting_runtime.suspension = Some(SuspensionState {
-        reason: "waiting_for_bash".into(),
-        suspended_at: now,
-        resumable: true,
-        hook_point: Some("AfterToolExecution".into()),
-    });
-    waiting_runtime.waiting_for_bash =
-        Some(WaitingForBashState::for_bash(vec![handle.to_owned()], now));
-    state_bridge::write_runtime_state(&mut candidate, &waiting_runtime);
-    candidate
-        .metadata
-        .insert("runtime.suspend_reason".into(), "waiting_for_bash".into());
-    candidate
-        .metadata
-        .insert("runtime.background_exec_id".into(), handle.to_owned());
-    candidate.updated_at = now;
-    let mut notice = Message::assistant(
-        format!("Moved command `{handle}` to background monitoring. Its result will return automatically unless you send a new message. You can still check the command afterward."),
-        None,
-    );
-    let mut notice_metadata = serde_json::json!({
-        "runtime_kind": "background_exec_wait",
-        "source": "runtime",
-        "exec_session_id": handle,
-    });
-    let run_id = persistence
-        .root_actor_writer()
-        .map(|owner| owner.fence.run_id.clone())
-        .or_else(|| candidate.host_run_id().map(str::to_owned))
-        .unwrap_or_else(|| waiting_runtime.run_id.clone());
-    if !run_id.is_empty() {
-        notice_metadata["run_id"] = serde_json::json!(run_id);
-    }
-    if let Some(invocation) = job.invocation() {
-        use bamboo_tools::tools::exec_command::{
-            BACKGROUND_COMMAND_INVOCATION_KEY, BACKGROUND_COMMAND_SUMMARY_KEY,
-        };
-        notice_metadata[BACKGROUND_COMMAND_SUMMARY_KEY] = serde_json::json!(invocation.summary);
-        notice_metadata[BACKGROUND_COMMAND_INVOCATION_KEY] = serde_json::json!(invocation);
-    }
-    notice.metadata = Some(notice_metadata);
-    candidate.add_message(notice.clone());
-    persistence.save_runtime_session(&mut candidate).await?;
-    *session = candidate;
-    *runtime = waiting_runtime;
-    job.bind_observation(session.created_at, &run_id).await;
-    hook.arrange_bound_exec_self_resume(job, session);
-    let _ = event_tx
-        .send(AgentEvent::message_appended(&session.id, &notice))
-        .await;
-    Ok(true)
-}
-
 /// Build the guardian reviewer's task brief: the static rubric plus the active
 /// task's completion criteria, the session goal, and (issue #400) the agent's
 /// own final assistant message, when present.
@@ -2971,6 +2880,73 @@ async fn handle_no_tool_calls_with_native(
         });
     }
 
+    // Only a natural, unowned idle transition can be reconsidered. Never
+    // override Gold, counted repetition, explicit waits or budget finalization.
+    if !add_message_before_gold
+        && !private_delivery
+        && !goal_no_progress_limit
+        && config.paced_loop_turn.is_none()
+        && config.run_deadline.is_none()
+        && config.run_budget == Default::default()
+        && runtime_state.plan_mode.is_none()
+        && !session.has_runtime_wait()
+        && !session.has_pending_question()
+        && !runtime_state.has_background_wait()
+        && runtime_state.waiting_for_children.is_none()
+        && bamboo_orchestration::autonomy::tracking(session)
+    {
+        use bamboo_orchestration::autonomy::Decision;
+        if let Some(host) = config
+            .bash_resume_hook
+            .as_ref()
+            .filter(|hook| hook.supports_conditions() && config.persistence.is_some())
+            .and_then(|hook| hook.condition_host())
+        {
+            let next = tokio::select! {
+                biased;
+                _=cancel_token.cancelled()=>return Err(AgentError::Cancelled),
+                result=tokio::time::timeout(Duration::from_secs(3),host.objective_decision(session))=>result.unwrap_or(Decision::Stop)
+            };
+            if !matches!(next, Decision::Stop) {
+                if cancel_token.is_cancelled() {
+                    return Err(AgentError::Cancelled);
+                }
+                if let Some(message) = deferred_assistant_message.take() {
+                    commit_assistant_message(session, message, &mut native_items)?;
+                }
+                if let Some(message) = buffered_candidate.as_ref() {
+                    publish_buffered_message(event_tx, message).await;
+                }
+                let waiting = match next {
+                    Decision::Reconsider(reason) => {
+                        let mut message = Message::user(reason);
+                        message.metadata = Some(
+                            serde_json::json!({"hidden_from_ui":true,"runtime_kind":"objective_reconsider"}),
+                        );
+                        session.add_message(message);
+                        false
+                    }
+                    Decision::Await(plan) => {
+                        suspend_for_conditions(session, config, runtime_state, plan).await?;
+                        true
+                    }
+                    Decision::Stop => unreachable!(),
+                };
+                record_no_tool_calls_round_completed(
+                    metrics_collector,
+                    round_id,
+                    session_id,
+                    session,
+                    round_usage,
+                );
+                return Ok(TurnOutcome {
+                    should_break: waiting,
+                    sent_complete: false,
+                });
+            }
+        }
+    }
+
     // Gold has decided to stop. Adversarial guardian review: before
     // completing, spawn a read-only reviewer child to verify the work and suspend
     // until its verdict returns. `maybe_spawn_guardian_review` returns `Some` when
@@ -3302,33 +3278,6 @@ async fn handle_no_tool_calls(
 
 // ---- Tool-calls path (from round_flow/tool_calls.rs) ----
 
-const QUIET_EXEC_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
-
-async fn wait_for_exec(
-    job: bamboo_tools::tools::exec_command::BackgroundExecJob,
-    cancel_token: &CancellationToken,
-    ceiling: Option<Duration>,
-) -> Result<Message, AgentError> {
-    use crate::session_app::child_completion_coordinator::{
-        exec_completion_message, exec_wait_resume_message,
-    };
-
-    let result = tokio::select! {
-        biased;
-        _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
-        result = async {
-            match ceiling {
-                Some(ceiling) => tokio::time::timeout(ceiling, job.completion()).await.ok(),
-                None => Some(job.completion().await),
-            }
-        } => result,
-    };
-    Ok(match result {
-        Some(info) => exec_completion_message(&info),
-        None => exec_wait_resume_message(&[job.id().to_owned()], true),
-    })
-}
-
 async fn suspend_for_conditions(
     session: &mut Session,
     config: &AgentLoopConfig,
@@ -3386,60 +3335,6 @@ async fn suspend_for_conditions(
     Ok(())
 }
 
-async fn observe_explicit_exec_waits(
-    session: &mut Session,
-    config: &AgentLoopConfig,
-    runtime: &mut AgentRuntimeState,
-    event_tx: &mpsc::Sender<AgentEvent>,
-    handles: &[String],
-    cancel_token: &CancellationToken,
-) -> Result<bool, AgentError> {
-    use crate::session_app::child_completion_coordinator::exec_wait_resume_message;
-    use bamboo_tools::tools::exec_command::reserve_background_job;
-
-    if let [handle] = handles {
-        match maybe_suspend_for_background_exec(session, config, runtime, event_tx, handle).await {
-            Ok(true) => return Ok(true),
-            Ok(false) => {}
-            Err(error)
-                if error
-                    .get_ref()
-                    .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>()) =>
-            {
-                return Err(AgentError::Tool(format!(
-                    "Background command wait could not be saved: {error}"
-                )));
-            }
-            Err(error) => {
-                tracing::warn!(
-                    session_id = %session.id,
-                    exec_session_id = %handle,
-                    %error,
-                    "Could not checkpoint exec wait; observing completion in the current run"
-                );
-            }
-        }
-    }
-
-    // Reserve every requested capture before awaiting any of them. A shorter
-    // command can finish and age out of the pull registry while another runs.
-    let jobs: Vec<_> = handles
-        .iter()
-        .map(|handle| reserve_background_job(&session.id, handle))
-        .collect();
-    for (handle, job) in handles.iter().zip(jobs) {
-        let message = match job {
-            Some(job) => wait_for_exec(job, cancel_token, None).await?,
-            None => exec_wait_resume_message(std::slice::from_ref(handle), false),
-        };
-        session.add_message(message.clone());
-        let _ = event_tx
-            .send(AgentEvent::message_appended(&session.id, &message))
-            .await;
-    }
-    Ok(false)
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn handle_tool_calls_path(
     frame: &crate::runtime::runner::round_frame::RoundFrame<'_>,
@@ -3454,7 +3349,27 @@ async fn handle_tool_calls_path(
     cancel_token: &CancellationToken,
     output_limit_recovery: bool,
     tool_dispatch: &RoundToolDispatch,
-) -> Result<TurnOutcome, AgentError> {
+    mut observation: Option<&mut ObservationReceipt>,
+) -> Result<(TurnOutcome, Option<Observation>), AgentError> {
+    use crate::runtime::runner::tool_execution::ToolBoundary;
+    // The receipt policy is only about statistics. Decide transcript durability
+    // here, against the actual response and the current permission posture.
+    let admission =
+        if observation.is_some() && Observation::candidate(frame.config, session, &stream_output) {
+            let boundary =
+                ToolBoundary::before_dispatch(frame, session, runtime_state, cancel_token).await?;
+            Observation::admit(frame.config, frame.tools, session, &stream_output)
+                .map(|round| (boundary, round))
+        } else {
+            None
+        };
+    // A live permission change or transformed response can invalidate the
+    // preliminary classification. Rejoin before appending a durable intent.
+    if admission.is_none() {
+        if let Some(receipt) = observation.as_deref_mut() {
+            receipt.settle().await?;
+        }
+    }
     let reasoning = (!stream_output.reasoning_content.trim().is_empty())
         .then_some(stream_output.reasoning_content);
     // The signature only ever covers the reasoning text, so it rides along only
@@ -3465,9 +3380,12 @@ async fn handle_tool_calls_path(
     let mut usable = Vec::with_capacity(stream_output.tool_calls.len());
     let mut rejected = Vec::new();
     for call in &stream_output.tool_calls {
-        if crate::runtime::runner::tool_execution::streamed_arguments_are_executable(
-            &call.function.arguments,
-        ) {
+        // Admission already checked the exact argument bytes for every sibling.
+        if admission.is_some()
+            || crate::runtime::runner::tool_execution::streamed_arguments_are_executable(
+                &call.function.arguments,
+            )
+        {
             usable.push(call.clone());
         } else {
             rejected.push(call);
@@ -3489,21 +3407,29 @@ async fn handle_tool_calls_path(
         &rejected,
     )?;
 
-    // Tool calls are a durable conversation boundary. In particular,
-    // repository-backed tools such as load_skill update metadata through a
-    // separate locked session transaction; persist the assistant/tool-call
-    // message first so a crash during the tool cannot lose or be overwritten
-    // by that transaction.
-    if let Some(persistence) = frame.config.persistence.as_ref() {
-        persistence
-            .save_runtime_session(session)
-            .await
-            .map_err(|error| {
+    // Only a fully admitted native read can carry the first window across
+    // the in-memory append. A durable write can adopt other control fields.
+    let (boundary, recoverable) = if let Some((boundary, round)) = admission {
+        tracing::debug!(target:"bamboo.session_persistence",phase="observation_intent_deferred",
+            calls=stream_output.tool_calls.len(), "Deferring native observation until paired");
+        (boundary, Some(round))
+    } else {
+        if let Some(persistence) = frame.config.persistence.as_ref() {
+            let result = if SessionCallerReference::from(&*session).is_ordinary_root() {
+                persistence.checkpoint_runtime_session(session).await
+            } else {
+                persistence.save_runtime_session(session).await
+            };
+            result.map_err(|error| {
                 AgentError::Tool(format!(
                     "assistant tool-call checkpoint could not be persisted: {error}"
                 ))
             })?;
-    }
+        }
+        let boundary =
+            ToolBoundary::before_dispatch(frame, session, runtime_state, cancel_token).await?;
+        (boundary, None)
+    };
 
     let mut tool_schemas =
         resolve_available_tool_schemas_for_session(frame.config, frame.tools.as_ref(), session);
@@ -3555,7 +3481,9 @@ async fn handle_tool_calls_path(
     } else {
         None
     };
-    let dispatch = crate::runtime::runner::tool_execution::execute_checkpointed_tool_calls(
+    let caller = bamboo_domain::SessionCallerReference::from(&*session);
+    let dispatch = crate::runtime::runner::tool_execution::execute_admitted_tool_calls(
+        boundary,
         crate::runtime::runner::tool_execution::RoundToolExecution {
             tool_calls: &stream_output.tool_calls,
             frame,
@@ -3572,7 +3500,27 @@ async fn handle_tool_calls_path(
             .map(|call| call.function.arguments.clone())
             .collect(),
     );
-    let tool_execution = dispatch_tool_round(mcp_round, cancel_token, dispatch).await?;
+    let dispatch = bamboo_tools::tools::read::PreparedRead::scope(
+        &tool_dispatch.reads,
+        &caller,
+        &stream_output.tool_calls,
+        dispatch,
+    );
+    let tool_execution = match dispatch_tool_round(mcp_round, cancel_token, dispatch).await {
+        Err(error) => {
+            if let Some(observation) = recoverable {
+                observation.discard_incomplete(session, &stream_output.tool_calls);
+            }
+            return Err(error);
+        }
+        Ok(result) => result,
+    };
+
+    // Tool results may overlap statistics, but the round cannot report
+    // success or hand off to the next model call until the writer succeeds.
+    if let Some(receipt) = observation {
+        receipt.settle().await?;
+    }
 
     // Track round state for metrics
     let mut awaiting_clarification = false;
@@ -3612,21 +3560,6 @@ async fn handle_tool_calls_path(
         || waiting_for_children
         || tool_execution.yield_supervisor_wait
     {
-        if !tool_execution.explicit_exec_waits.is_empty() {
-            let handles = tool_execution.explicit_exec_waits.join(", ");
-            let mut notice = Message::user(format!(
-                "Runtime notification: waiting for commands [{handles}] was deferred by another wait in this batch. If a later step needs a command's result, request a wait again with its original session_id."
-            ));
-            notice.metadata = Some(serde_json::json!({
-                "hidden_from_ui": true,
-                "runtime_kind": "exec_wait_deferred",
-            }));
-            session.add_message(notice.clone());
-            let _ = frame
-                .event_tx
-                .send(AgentEvent::message_appended(&session.id, &notice))
-                .await;
-        }
         crate::runtime::runner::metrics_lifecycle::record_round_completed(
             frame.metrics_collector,
             frame.round_id,
@@ -3664,10 +3597,14 @@ async fn handle_tool_calls_path(
                     .await;
             }
         }
-        return Ok(TurnOutcome {
-            should_break: true,
-            sent_complete: ticket_question_yield && !super::defers_terminal_complete(frame.config),
-        });
+        return Ok((
+            TurnOutcome {
+                should_break: true,
+                sent_complete: ticket_question_yield
+                    && !super::defers_terminal_complete(frame.config),
+            },
+            recoverable,
+        ));
     }
 
     if frame.debug_enabled {
@@ -3681,42 +3618,9 @@ async fn handle_tool_calls_path(
         );
     }
 
-    let waiting_for_exec = if let Some(plan) = tool_execution.condition_wait {
+    let waiting_for_conditions = tool_execution.condition_wait.is_some();
+    if let Some(plan) = tool_execution.condition_wait {
         suspend_for_conditions(session, frame.config, runtime_state, plan).await?;
-        true
-    } else {
-        observe_explicit_exec_waits(
-            session,
-            frame.config,
-            runtime_state,
-            frame.event_tx,
-            &tool_execution.explicit_exec_waits,
-            cancel_token,
-        )
-        .await?
-    };
-
-    // The poll has already returned and its tool result is paired. A sole
-    // follow-up quiet read can now wait within this run, outside tool deadlines
-    // and without spending another provider turn.
-    if tool_execution.explicit_exec_waits.is_empty()
-        && !output_limit_recovery
-        && round_status == MetricsRoundStatus::Success
-    {
-        if let Some(handle) = tool_execution.quiet_exec_handle {
-            if let Some(job) =
-                bamboo_tools::tools::exec_command::reserve_quiet_exec_job(&session.id, &handle)
-                    .await
-            {
-                let message =
-                    wait_for_exec(job, cancel_token, Some(QUIET_EXEC_WAIT_TIMEOUT)).await?;
-                session.add_message(message.clone());
-                let _ = frame
-                    .event_tx
-                    .send(AgentEvent::message_appended(&session.id, &message))
-                    .await;
-            }
-        }
     }
 
     // ---- Dynamic model routing: classify task complexity ----
@@ -3781,10 +3685,13 @@ async fn handle_tool_calls_path(
         round_error,
     );
 
-    Ok(TurnOutcome {
-        should_break: waiting_for_exec,
-        sent_complete: false,
-    })
+    Ok((
+        TurnOutcome {
+            should_break: waiting_for_conditions,
+            sent_complete: false,
+        },
+        recoverable,
+    ))
 }
 
 // ---- Core pipeline ----
@@ -3945,6 +3852,7 @@ pub(super) async fn run_pipeline(
     state.terminal_usage_after_task = None;
     state.final_reply_id = None;
     let mut delivery = DeliveryReplies::default();
+    let mut receipt = ObservationReceipt::default();
     let result = boxed_pipeline_inner(
         session,
         event_tx,
@@ -3954,8 +3862,10 @@ pub(super) async fn run_pipeline(
         config,
         state,
         &mut delivery,
+        &mut receipt,
     )
     .await;
+    receipt.drain_diagnostic().await;
     // Stop/budget checkpoint awaits can race Session cancellation. Until a
     // Complete was actually published, cancellation retains its error path.
     let result = if config.effective_counted_loop().is_some()
@@ -4041,6 +3951,7 @@ fn boxed_pipeline_inner<'a>(
     config: &'a mut AgentLoopConfig,
     state: &'a mut LoopRunState,
     delivery: &'a mut DeliveryReplies,
+    receipt: &'a mut ObservationReceipt,
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = super::super::Result<bool>> + Send + 'a>> {
     Box::pin(run_pipeline_inner(
         session,
@@ -4051,6 +3962,7 @@ fn boxed_pipeline_inner<'a>(
         config,
         state,
         delivery,
+        receipt,
     ))
 }
 
@@ -4063,6 +3975,7 @@ async fn run_pipeline_inner(
     config: &mut AgentLoopConfig,
     state: &mut LoopRunState,
     delivery: &mut DeliveryReplies,
+    receipt: &mut ObservationReceipt,
 ) -> super::super::Result<bool> {
     if config.run_budget.max_rounds == Some(0) {
         return Err(AgentError::Budget(
@@ -4115,6 +4028,8 @@ async fn run_pipeline_inner(
     // across rounds, so resetting it per iteration would make the guard unable
     // to ever fire (#2425).
     let mut no_tool_call_continuation_streak: u32 = 0;
+    // One runner-local handoff. No detached saves can outlive this owner.
+    let mut pending_observation = None;
     let mut split_recovery: Option<SplitRecovery> = None;
     let recovery_token_limit = config.run_budget.max_total_tokens;
 
@@ -4347,7 +4262,7 @@ async fn run_pipeline_inner(
             }
         }
         // Evaluate feedback after the real tool batch and any newly admitted
-        // Human input. A capped summary cannot start another background wait.
+        // Human input. Keep quiet-command feedback advisory.
         // Existing waits are reconciled when the run exits.
         let quiet_poll_active = !max_rounds_summary_used
             && crate::runtime::runner::tool_execution::quiet_poll_guard_active(
@@ -4355,31 +4270,6 @@ async fn run_pipeline_inner(
                 &state.runtime_state,
                 config,
             );
-        if !max_rounds_summary_used
-            && crate::runtime::runner::tool_execution::background_exec_handoff_active(
-                session,
-                &state.runtime_state,
-                config,
-            )
-        {
-            if let Some(handle) = tool_policy_guard.quiet_command_for_background() {
-                if maybe_suspend_for_background_exec(
-                    session,
-                    config,
-                    &mut state.runtime_state,
-                    event_tx,
-                    handle,
-                )
-                .await
-                .map_err(|error| {
-                    AgentError::Tool(format!(
-                        "Background command wait could not be saved: {error}"
-                    ))
-                })? {
-                    break;
-                }
-            }
-        }
         let delivery_eligible = ordinary_root
             && split_request.is_none()
             && !max_rounds_summary_used
@@ -4526,6 +4416,14 @@ async fn run_pipeline_inner(
             && bamboo_tools::tools::exec_command::ExecCommandScope::current()
                 .is_none_or(|scope| scope.owns_live_root(&session.id));
         for attempt in 1..=attempt_limit {
+            if attempt > 1 {
+                if let Err(error) = receipt.settle().await {
+                    terminal_error = Some(error);
+                    break;
+                }
+            }
+            // Keep analytics ordered across attempts without blocking tool completion.
+            receipt.drain_diagnostic().await;
             if config.goal_loop_active() && extra_attempts > 0 {
                 if let Some(delay_ms) = crate::runtime::goal_recovery::pending_delay(
                     session,
@@ -4552,6 +4450,13 @@ async fn run_pipeline_inner(
                 limit.saturating_sub(run_tokens_used(&spent))
             });
             let recovery_policy = RoundRecoveryPolicy {
+                observation_tools: (attempt == 1 && split_request.is_none()
+                    && output_limit_recovery.is_none() && !standalone_discovery
+                    && !max_rounds_summary_used && !delivery.private_reply && !reporting_only)
+                    .then_some(super::super::round_lifecycle::ObservationPlan {
+                        tools: &tools, policy: &tool_policy_guard, receipt,
+                    }),
+                pending_observation,
                 acceptance: acceptance_stage,
                 disconnect: (may_resume && output_limit_recovery.is_none()
                     && (attempt == 1 || disconnect.get().is_some())).then_some(&disconnect),
@@ -4727,7 +4632,8 @@ async fn run_pipeline_inner(
                                         provenance: &prompt_memory_exposure,
                                     },
                                 ),
-                                (delivery.private_reply || buffer_acceptance).then_some(RoundRecoveryPolicy {
+                                (pending_observation.is_some() || delivery.private_reply || buffer_acceptance).then_some(RoundRecoveryPolicy {
+                                    pending_observation,
                                     acceptance: acceptance_stage,
                                     private_delivery_reply: delivery.private_reply,
                                     ..Default::default()
@@ -4873,9 +4779,22 @@ async fn run_pipeline_inner(
                     }
                 }
             };
+            pending_observation = None;
 
             // --- Handle LLM output ---
             let mut stream_output = llm_output.stream_output;
+            // Names alone do not establish ownership. A plugin can shadow Read.
+            // Resolve complete arguments before admission, approvals and persistence.
+            for call in &mut stream_output.tool_calls {
+                let name = &call.function.name;
+                if tools
+                    .exact_tool_owner(name)
+                    .is_some_and(|owner| owner.local_tool_is_native_builtin(name))
+                {
+                    llm_output.restore.tool_arguments(name, &mut call.function.arguments);
+                }
+            }
+            drop(llm_output.restore);
             // Capture before any field is moved out of `stream_output` below.
             round_had_tool_calls = round_counts_as_progress(
                 &stream_output.tool_calls,
@@ -5465,7 +5384,7 @@ async fn run_pipeline_inner(
             }
 
             let frame = crate::runtime::runner::round_frame::RoundFrame {
-                vision_support: llm.supports_vision(&state.model_name).await,
+                model_name: &state.model_name,
                 session_id: &state.session_id,
                 round_id: &round_id,
                 turn: turn_counter as usize,
@@ -5502,6 +5421,7 @@ async fn run_pipeline_inner(
                         cancel_token,
                         output_limit_recovery.is_some(),
                         &llm_output.tool_dispatch,
+                        (output_limit_recovery.is_none() && split_request.is_none()).then_some(&mut *receipt),
                     ))
                     .await
                 }
@@ -5513,7 +5433,8 @@ async fn run_pipeline_inner(
             // shell receipts can drive host guidance or a reporting-only turn.
             acceptance.observe_tool_batch(if config.native_exec_guidance { batch } else { &[] });
             match handler_result {
-                Ok(outcome) => {
+                Ok((outcome, observation)) => {
+                    pending_observation = observation;
                     if let Some(attempt) = activation_attempt.as_ref() {
                         if !outcome.should_break {
                             if let Err(error) =
@@ -5585,6 +5506,10 @@ async fn run_pipeline_inner(
         Ok::<(), AgentError>(())
         })).await;
         state.current_inputs = current_inputs;
+        // No receipt can escape into the next round or race a terminal save.
+        if let Err(error) = receipt.settle().await {
+            terminal_error = Some(error);
+        }
         round_result?;
 
         // Commit once for every exit from the attempt loop. In particular, a
@@ -6341,6 +6266,7 @@ mod tests {
                 &mut config,
                 &mut state,
                 &mut super::DeliveryReplies::default(),
+                &mut super::ObservationReceipt::default(),
             )
             .await
             .unwrap());
@@ -10803,6 +10729,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn team_board_discovery_after_delegation_in_the_real_loop() {
+        use crate::session_app::approval_replay::framework_fixture::FixtureTools;
+        struct TeamProvider(AtomicUsize);
+        #[async_trait::async_trait]
+        impl LLMProvider for TeamProvider {
+            async fn capability_loading_mode(
+                &self,
+                _: &str,
+                required: Option<&str>,
+            ) -> CapabilityLoadingMode {
+                assert!(required.is_none());
+                CapabilityLoadingMode::StickyFallback
+            }
+            async fn chat_stream(
+                &self,
+                _: &[Message],
+                tools: &[bamboo_agent_core::tools::ToolSchema],
+                _: Option<u32>,
+                _: &str,
+            ) -> Result<LLMStream, LLMError> {
+                let round = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let offered = |name| tools.iter().any(|s| s.function.name == name);
+                assert!(offered("SubAgent"));
+                assert_eq!(offered("team_board"), round > 0);
+                let chunk = match round {
+                    0 => LLMChunk::ToolCalls(vec![activation_call(
+                        "delegate",
+                        "SubAgent",
+                        r#"{"intent":"chat","message":"Review the evidence"}"#,
+                    )]),
+                    1 => LLMChunk::ToolCalls(vec![activation_call(
+                        "coordinate",
+                        "team_board",
+                        r#"{"action":"search"}"#,
+                    )]),
+                    _ => LLMChunk::Token("Review complete.".into()),
+                };
+                Ok(Box::pin(stream::iter([Ok(chunk), Ok(LLMChunk::Done)])))
+            }
+        }
+        let mut session = Session::new("team-delegation", "model");
+        session.add_message(Message::user("Delegate a review"));
+        let tools = FixtureTools::new(&["SubAgent", "team_board"]);
+        let mut state = e2e_loop_state(&session.id);
+        let (tx, _rx) = tokio::sync::mpsc::channel(256);
+        let complete = super::run_pipeline(
+            &mut session,
+            &tx,
+            Arc::new(TeamProvider(AtomicUsize::new(0))),
+            tools.clone(),
+            &tokio_util::sync::CancellationToken::new(),
+            &mut delegation_loop_config(),
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert!(complete);
+        assert_eq!(tools.invocations(), ["SubAgent", "team_board"]);
+    }
+
+    #[tokio::test]
     async fn repeated_subagent_failures_stop_native_run_and_a_fresh_run_resets_the_guard() {
         use std::sync::atomic::Ordering;
         let mut session = Session::new("delegation-failure-loop", "model");
@@ -14161,6 +14148,7 @@ mod tests {
 
     #[derive(Default)]
     struct TestStorage {
+        loads: std::sync::atomic::AtomicUsize,
         sessions: RwLock<HashMap<String, Session>>,
     }
 
@@ -14175,6 +14163,8 @@ mod tests {
         }
 
         async fn load_session(&self, session_id: &str) -> std::io::Result<Option<Session>> {
+            self.loads
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(self.sessions.read().await.get(session_id).cloned())
         }
 
@@ -16246,6 +16236,221 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn observation_admission_tightening_requires_intent_before_a_native_read() {
+        use bamboo_domain::{
+            PermissionAuditSnapshot, RootActorRuntimeWrite, SessionPermissionMode,
+        };
+        struct RefuseIntent(RootActorRuntimeWrite);
+        #[async_trait::async_trait]
+        impl bamboo_domain::RuntimeSessionPersistence for RefuseIntent {
+            fn root_actor_writer(&self) -> Option<RootActorRuntimeWrite> {
+                Some(self.0.clone())
+            }
+            async fn save_runtime_session(&self, _: &mut Session) -> std::io::Result<()> {
+                unreachable!()
+            }
+            async fn checkpoint_runtime_session(&self, s: &mut Session) -> std::io::Result<()> {
+                assert_eq!(
+                    s.agent_runtime_state
+                        .as_ref()
+                        .unwrap()
+                        .effective_permission_mode(),
+                    SessionPermissionMode::Default
+                );
+                assert_eq!(
+                    s.messages.last().unwrap().tool_calls.as_ref().unwrap()[0].id,
+                    "call-read"
+                );
+                Err(std::io::Error::other("intent refused after tightening"))
+            }
+        }
+        fn set_mode(s: &mut Session, mode: SessionPermissionMode, revision: u64) {
+            s.agent_runtime_state
+                .as_mut()
+                .unwrap()
+                .set_permission_mode(mode);
+            let resolution = bamboo_domain::resolve_permission_mode(
+                mode,
+                bamboo_domain::PermissionMode::Default,
+            );
+            PermissionAuditSnapshot {
+                audit_revision: revision,
+                policy_revision: revision,
+                resolution,
+                executor_mapping: format!("bamboo_runtime:{}", resolution.effective.as_str()),
+                transitioned_at: format!("2026-07-31T12:00:{revision:02}Z"),
+            }
+            .write_to(&mut s.metadata);
+        }
+        let mut session = Session::new("tighten", "model");
+        session.agent_runtime_state = Some(AgentRuntimeState::new("run"));
+        set_mode(&mut session, SessionPermissionMode::Auto, 1);
+        let mut state = session.agent_runtime_state.clone().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("private.txt");
+        std::fs::write(&path, "private").unwrap();
+        session.set_workspace_path_meta(root.to_string_lossy().into_owned());
+        let mut latest = session.clone();
+        set_mode(&mut latest, SessionPermissionMode::Default, 2);
+        let storage = Arc::new(TestStorage::default());
+        storage.save_session(&session).await.unwrap();
+        let config = AgentLoopConfig {
+            storage: Some(storage.clone()),
+            persistence: Some(Arc::new(RefuseIntent(RootActorRuntimeWrite {
+                fence: bamboo_domain::ActorActivationFence {
+                    schema_version: bamboo_domain::ACTOR_DIRECTORY_SCHEMA_VERSION,
+                    actor_id: session.id.clone(),
+                    activation_id: "a".into(),
+                    attempt: 1,
+                    run_id: "run".into(),
+                    lease_owner: "worker".into(),
+                    lease_epoch: 1,
+                },
+                created_at: session.created_at,
+                conversation_generation: session.conversation_generation_observation(),
+            }))),
+            ..Default::default()
+        };
+        let tools: Arc<dyn ToolExecutor> = Arc::new(bamboo_tools::BuiltinToolExecutor::new());
+        let (event_tx, mut rx) = mpsc::channel(8);
+        let llm: Arc<dyn LLMProvider> = Arc::new(StubProvider);
+        let frame = RoundFrame {
+            model_name: "test-model",
+            session_id: "tighten",
+            round_id: "round",
+            turn: 0,
+            debug_enabled: false,
+            event_tx: &event_tx,
+            metrics_collector: None,
+            config: &config,
+            llm: &llm,
+            tools: &tools,
+        };
+        let mut call = single_read_call();
+        call.function.arguments = serde_json::json!({"file_path": path}).to_string();
+        use crate::runtime::runner::{
+            streamed_reads::StreamReads, tool_execution::ToolPolicyGuard,
+        };
+        let guard = ToolPolicyGuard::default();
+        let mut parts = bamboo_agent_core::ToolCallAccumulator::new();
+        parts.update(call.clone());
+        // The unconfirmed prefix already contains Done. A pending commit
+        // can fund the private first pass, never a visible Read or baseline.
+        use bamboo_llm::LLMChunk;
+        let mut early = StreamReads::new(&config, &session, &tools, &guard).unwrap();
+        let mut first = call.clone();
+        let tail = first.function.arguments.split_off(1);
+        let mut last = call.clone();
+        last.id.clear();
+        last.function.name.clear();
+        last.function.arguments = tail;
+        let mut stream = futures::stream::iter([
+            Ok(LLMChunk::ToolCallsIndexed(vec![(0, first)])),
+            Ok(LLMChunk::ToolCallsIndexed(vec![(0, last)])),
+            Ok(LLMChunk::Done),
+        ]);
+        let mut prefix = Vec::new();
+        crate::runtime::runner::observation::prepare_response(
+            &mut stream,
+            &mut prefix,
+            Some(&mut early),
+        )
+        .await;
+        assert_eq!(prefix.len(), 3);
+        assert_eq!(early.completed.len(), 1);
+        // Normal consumption sees the original frames again, not a second
+        // permit to read or a speculative modification to the transcript.
+        early.offer(parts.parts());
+        early.drive().await;
+        assert_eq!(early.completed.len(), 1);
+        for suffix in [
+            Ok(LLMChunk::ToolCalls(vec![{
+                let mut write = call.clone();
+                write.id = "write".into();
+                write.function.name = "Write".into();
+                write
+            }])),
+            Err(bamboo_llm::LLMError::RequestFailed("lost".into())),
+        ] {
+            let mut plan = StreamReads::new(&config, &session, &tools, &guard).unwrap();
+            let mut stream =
+                futures::stream::iter([Ok(LLMChunk::ToolCalls(vec![call.clone()])), suffix]);
+            let mut prefix = Vec::new();
+            crate::runtime::runner::observation::prepare_response(
+                &mut stream,
+                &mut prefix,
+                Some(&mut plan),
+            )
+            .await;
+            assert_eq!(prefix.len(), 2);
+            assert!(plan.completed.is_empty());
+        }
+        assert!(
+            !bamboo_tools::tools::read_tracker::has_read(&session.id, path.to_str().unwrap()).await
+        );
+        let loads = || storage.loads.load(std::sync::atomic::Ordering::Relaxed);
+        let before = loads();
+        let mut batch = StreamReads::new(&config, &session, &tools, &guard).unwrap();
+        let mut second = call.clone();
+        second.id = "second".into();
+        parts.update(second);
+        batch.offer(parts.parts());
+        batch.drive().await;
+        assert_eq!(batch.completed.len(), 2);
+        assert_eq!(loads(), before + 1);
+        // A later frame must see the revocation, even in the same stream.
+        storage.save_session(&latest).await.unwrap();
+        let mut third = call.clone();
+        third.id = "third".into();
+        parts.update(third);
+        batch.offer(parts.parts());
+        batch.drive().await;
+        assert_eq!(loads(), before + 2);
+        assert_eq!(batch.completed.len(), 2);
+        let mut tightened = StreamReads::new(&config, &session, &tools, &guard).unwrap();
+        tightened.offer(parts.parts());
+        tightened.drive().await;
+        assert!(tightened.completed.is_empty());
+
+        let output = stream_output_with_tool_call(call);
+        assert!(super::Observation::admit(&config, &tools, &session, &output).is_some());
+        let result = handle_tool_calls_path(
+            &frame,
+            output,
+            MetricsTokenUsage {
+                prompt_tokens: 0,
+                completion_tokens: 0,
+                total_tokens: 0,
+            },
+            &mut session,
+            &mut state,
+            &mut crate::runtime::runner::tool_execution::ToolPolicyGuard::default(),
+            &crate::runtime::config::AuxiliaryModelConfig::default(),
+            "model",
+            &mut None,
+            &CancellationToken::new(),
+            false,
+            &super::RoundToolDispatch {
+                reads: early.completed,
+                mode: CapabilityLoadingMode::LegacyFullCatalog,
+                catalog: tools.list_tools(),
+                fallback_discovery: false,
+                selection: Default::default(),
+            },
+            Some(&mut super::ObservationReceipt::default()),
+        )
+        .await;
+        assert!(
+            matches!(result, Err(AgentError::Tool(reason)) if reason.contains("intent refused after tightening"))
+        );
+        assert!(rx.try_recv().is_err());
+        assert!(
+            !bamboo_tools::tools::read_tracker::has_read(&session.id, path.to_str().unwrap()).await
+        );
+    }
+
+    #[tokio::test]
     async fn cancel_interrupts_checkpointed_failure_on_a_full_event_channel() {
         let started = Arc::new(AtomicBool::new(false));
         let tools: Arc<dyn ToolExecutor> = Arc::new(CancelProbeToolExecutor {
@@ -16264,7 +16469,7 @@ mod tests {
             ..Default::default()
         };
         let frame = RoundFrame {
-            vision_support: true,
+            model_name: "test-model",
             session_id: "cancel-rejected",
             round_id: "round",
             turn: 0,
@@ -16287,6 +16492,7 @@ mod tests {
         let mut task = None;
         let cancel = CancellationToken::new();
         let dispatch = super::RoundToolDispatch {
+            reads: Vec::new(),
             mode: CapabilityLoadingMode::LegacyFullCatalog,
             catalog: tools.list_tools(),
             fallback_discovery: false,
@@ -16310,6 +16516,7 @@ mod tests {
                 &cancel,
                 false,
                 &dispatch,
+                None,
             );
             tokio::pin!(pending);
             assert!(futures::poll!(&mut pending).is_pending());
@@ -16342,7 +16549,7 @@ mod tests {
         let config = AgentLoopConfig::default();
         let mut session = Session::new("s-cancel", "model");
         let frame = RoundFrame {
-            vision_support: true,
+            model_name: "test-model",
             session_id: "s-cancel",
             round_id: "r1",
             turn: 0,
@@ -16397,11 +16604,13 @@ mod tests {
                 &cancel_token,
                 false,
                 &super::RoundToolDispatch {
+                    reads: Vec::new(),
                     mode: CapabilityLoadingMode::LegacyFullCatalog,
                     catalog: tools.list_tools(),
                     fallback_discovery: false,
                     selection: Default::default(),
                 },
+                None,
             ),
         )
         .await;
@@ -16443,7 +16652,7 @@ mod tests {
         let config = AgentLoopConfig::default();
         let mut session = Session::new("s-normal", "model");
         let frame = RoundFrame {
-            vision_support: true,
+            model_name: "test-model",
             session_id: "s-normal",
             round_id: "r1",
             turn: 0,
@@ -16654,7 +16863,7 @@ mod tests {
         session.add_message(Message::user("keep going"));
 
         let frame = RoundFrame {
-            vision_support: true,
+            model_name: "test-model",
             session_id: "s-compress-fail",
             round_id: "r1",
             turn: 0,
@@ -16713,11 +16922,13 @@ mod tests {
                 &cancel_token,
                 false,
                 &super::RoundToolDispatch {
+                    reads: Vec::new(),
                     mode: CapabilityLoadingMode::LegacyFullCatalog,
                     catalog: tools.list_tools(),
                     fallback_discovery: false,
                     selection: Default::default(),
                 },
+                None,
             ),
         )
         .await
@@ -19779,3 +19990,7 @@ mod output_limit_split_tests;
 #[cfg(all(test, unix))]
 #[path = "pipeline_exec_sessions_tests.rs"]
 mod exec_sessions_tests;
+
+#[cfg(test)]
+#[path = "pipeline_masking_tests.rs"]
+mod masking_tests;

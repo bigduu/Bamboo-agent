@@ -3594,6 +3594,63 @@ async fn create_with_wait_true_suspends_and_registers_wait() {
     assert_eq!(wait.child_session_ids.len(), 1);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn compact_and_legacy_child_waits_reject_a_live_exec_without_consuming_it() {
+    let harness = build_test_harness().await;
+    // The shell workspace registry is process-wide. Other harnesses reuse
+    // "root-session" and can remove their temporary directories concurrently.
+    let session = Session::new(format!("exec-wait-{}", Uuid::new_v4()), "gpt-5");
+    harness.storage.save_session(&session).await.unwrap();
+    let owner = &session.id;
+    bamboo_agent_core::workspace_state::publish_resolved_workspace(
+        owner,
+        harness.workspace_path.clone(),
+    );
+    let ToolOutcome::Completed(start) = bamboo_tools::tools::ExecCommandTool::new()
+        .invoke(
+            json!({"cmd":"cat","interactive":true,"yield_time_ms":250}),
+            ctx_for(owner, "exec-start").to_tool_ctx(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected a running command");
+    };
+    let start: serde_json::Value = serde_json::from_str(&start.result).unwrap();
+    let handle = start["session_id"].as_str().unwrap();
+    for args in [
+        json!({"intent":"wait","target":handle}),
+        json!({"action":"wait","child_session_ids":["other-child",handle]}),
+    ] {
+        let error = invoke_completed(
+            &harness.tool,
+            args,
+            ctx_for(owner, "child-wait").to_tool_ctx(),
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("write_stdin"), "{error}");
+    }
+    let ToolOutcome::Completed(pulled) = bamboo_tools::tools::WriteStdinTool::new()
+        .invoke(
+            json!({"session_id":handle,"chars":"still here","eof":true,"yield_time_ms":5000}),
+            ctx_for(owner, "exec-finish").to_tool_ctx(),
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("expected a terminal result");
+    };
+    let output: serde_json::Value = serde_json::from_str(&pulled.result).unwrap();
+    assert_eq!(output["output"], "still here");
+    assert_eq!(output["exit_code"], 0);
+    let parent = harness.storage.load_session(owner).await.unwrap().unwrap();
+    assert!(parent.agent_runtime_state.as_ref().is_none_or(|runtime| {
+        runtime.waiting_for_children.is_none() && !runtime.has_background_wait()
+    }));
+}
+
 #[tokio::test]
 async fn wait_action_with_explicit_children_suspends_and_registers() {
     let harness = build_test_harness().await;
@@ -9463,19 +9520,14 @@ async fn compact_owned_inspection_correction_and_control_keep_one_logical_child(
             assert_eq!(payload["permission"]["status"], "none");
         }
         if query == "messages" {
-            assert_eq!(payload["messages"].as_array().unwrap().len(), 1);
-            let cursor = payload["next_cursor"].as_str().unwrap();
-            let page = invoke_completed(
-                &h.tool,
-                json!({"intent":"inspect", "target":h.child_session_id,
-                "message":json!({"view":"messages", "cursor":cursor}).to_string()}),
-                subagent_test_ctx(&h.parent_session_id, "compact-page"),
-            )
-            .await
-            .unwrap();
-            let page: serde_json::Value = serde_json::from_str(&page.result).unwrap();
-            assert_eq!(page["messages"][0]["index"], 1);
-            assert_eq!(page["messages"][0]["content_preview"], "initial assignment");
+            assert_eq!(payload["messages"].as_array().unwrap().len(), 3);
+            assert_eq!(payload["messages"][1]["index"], 1);
+            assert_eq!(
+                payload["messages"][1]["content_preview"],
+                "initial assignment"
+            );
+            assert_eq!(payload["messages"][2]["content_preview"], "initial answer");
+            assert!(payload["next_cursor"].is_null());
         }
         if query == "result" {
             assert_eq!(payload["text"], "initial answer");
@@ -9713,6 +9765,85 @@ async fn compact_result_adapts_page_size_and_keeps_cursor_snapshot_checks() {
     )
     .await;
     assert!(error.is_err());
+}
+
+#[tokio::test]
+async fn compact_messages_pack_snapshot_pages_within_wire_and_token_limits() {
+    use bamboo_compression::TokenCounter;
+    let h = build_test_harness_with_storage(None, None, true).await;
+    let mut child = h
+        .storage
+        .load_session(&h.child_session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..18 {
+        child.add_message(Message::assistant("\\".repeat(600), None));
+    }
+    child.metadata_version += 1;
+    h.storage.save_session(&child).await.unwrap();
+    let counter = bamboo_compression::TiktokenTokenCounter::default();
+    let mut sizes = vec![];
+    for cap in [None, Some(512), Some(1)] {
+        let total = child.messages.len();
+        let mut index = 0;
+        let mut cursor: Option<String> = None;
+        loop {
+            let query = cursor.as_ref().map_or_else(
+                || "messages".to_string(),
+                |cursor| json!({"view":"messages","cursor":cursor}).to_string(),
+            );
+            let id = "compact-snapshot";
+            let result = bamboo_agent_core::tools::scope_tool_output_cap(
+                &h.parent_session_id,
+                id,
+                cap,
+                invoke_completed(
+                    &h.tool,
+                    json!({"intent":"inspect","target":h.child_session_id,"message":query}),
+                    subagent_test_ctx(&h.parent_session_id, id),
+                ),
+            )
+            .await;
+            if cap == Some(1) {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("max_tool_output_tokens"));
+                break;
+            }
+            let result = result.unwrap();
+            assert!(serde_json::to_vec(&result).unwrap().len() <= 8192);
+            assert!(cap.is_none_or(|limit| counter.count_text(&result.result) <= limit));
+            let page: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+            assert_eq!(page["snapshot_message_count"], total);
+            let messages = page["messages"].as_array().unwrap();
+            assert!(!messages.is_empty());
+            if cursor.is_none() {
+                sizes.push(messages.len());
+                child.add_message(Message::assistant("late completion", None));
+                child.metadata_version += 1;
+                h.storage.save_session(&child).await.unwrap();
+            }
+            for preview in messages {
+                assert_eq!(preview["index"], index);
+                assert_eq!(preview["message_id"], child.messages[index].id);
+                assert!(child.messages[index]
+                    .content
+                    .starts_with(preview["content_preview"].as_str().unwrap()));
+                assert!(preview.get("tool_call_previews").is_none());
+                index += 1;
+            }
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                assert_eq!(index, total);
+                break;
+            }
+            assert!(index < total);
+        }
+    }
+    assert!(sizes[0] > 3 && sizes[0] < 16, "{sizes:?}");
+    assert!(sizes[1] >= 2 && sizes[1] < sizes[0], "{sizes:?}");
 }
 
 #[tokio::test]

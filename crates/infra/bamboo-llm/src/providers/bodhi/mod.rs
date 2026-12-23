@@ -41,7 +41,7 @@ pub struct BodhiProvider {
     summary_reasoning: crate::summary_reasoning::SummaryReasoning,
     default_reasoning_effort: Option<ReasoningEffort>,
     request_overrides: Option<RequestOverridesConfig>,
-    masking_config: KeywordMaskingConfig,
+    masking_config: crate::masking::ProviderMasking,
 }
 
 impl BodhiProvider {
@@ -57,14 +57,14 @@ impl BodhiProvider {
             summary_reasoning: Default::default(),
             default_reasoning_effort: None,
             request_overrides: None,
-            masking_config: KeywordMaskingConfig::default(),
+            masking_config: Default::default(),
         }
     }
 
     /// Configure keyword masking applied as a last-moment scan of every outbound
     /// request body (see [`crate::masking`]).
     pub fn with_masking(mut self, masking_config: KeywordMaskingConfig) -> Self {
-        self.masking_config = masking_config;
+        self.masking_config = masking_config.into();
         self
     }
 
@@ -162,6 +162,18 @@ impl BodhiProvider {
 
 #[async_trait]
 impl LLMProvider for BodhiProvider {
+    fn masking_activity(&self) -> crate::masking::Activity {
+        self.masking_config.activity.snapshot()
+    }
+
+    fn holds_unchecked_media(&self) -> bool {
+        self.masking_config
+            .config
+            .presets_v2
+            .as_ref()
+            .is_some_and(|p| p.strict)
+    }
+
     async fn capability_loading_mode(
         &self,
         _model: &str,

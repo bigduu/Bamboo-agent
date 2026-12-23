@@ -527,6 +527,165 @@ async fn shared_range_reuses_the_only_paid_vision_transform_for_actual_dispatch(
     }
 }
 
+#[tokio::test]
+async fn masking_holds_before_vision_and_chat_on_the_engine_request_path() {
+    use bamboo_llm::providers::OpenAIProvider;
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+    let _env = isolate_prompt_safe_env_cache().await;
+    for (strict_main, strict_vision, block_chat, chat_status, vision_status) in [
+        (true, false, false, "held", "not_attempted"),
+        (false, true, false, "not_attempted", "held"),
+        (false, false, true, "held", "failed"),
+        (false, false, false, "attempted", "failed"),
+    ] {
+        let expected = usize::from(!strict_main && !strict_vision);
+        let expected_chat = usize::from(expected == 1 && !block_chat);
+        let chat = MockServer::start().await;
+        let vision = MockServer::start().await;
+        for (server, calls) in [(&chat, expected_chat), (&vision, expected)] {
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(400).set_body_string("fixture rejection"))
+                .expect(calls as u64)
+                .mount(server)
+                .await;
+        }
+        let provider = |server: &MockServer, strict: bool, action: &str| -> Arc<dyn LLMProvider> {
+            let policy = serde_json::from_value(
+                serde_json::json!({"presets_v2":{"strict":strict,"actions":{"path":action}}}),
+            )
+            .unwrap();
+            Arc::new(
+                OpenAIProvider::new("fixture-key")
+                    .with_base_url(server.uri())
+                    .with_client(reqwest::Client::builder().no_proxy().build().unwrap())
+                    .with_masking(policy),
+            )
+        };
+        let with_role = |provider, model| {
+            let reference = bamboo_domain::ProviderModelRef::new("fixture", model)
+                .with_reasoning_effort(bamboo_domain::ReasoningEffort::Low);
+            bamboo_llm::ResolvedModel::from_ref(provider, &reference).provider
+        };
+        let main = with_role(
+            provider(
+                &chat,
+                strict_main,
+                if block_chat { "block" } else { "mask" },
+            ),
+            "test-model",
+        );
+        let auxiliary = with_role(provider(&vision, strict_vision, "mask"), "vision-fixture");
+        let id = "masking-media";
+        let mut session = Session::new(id, "test-model");
+        session.token_budget = Some(TokenBudget::with_safety_margin(
+            200_000,
+            8_000,
+            BudgetStrategy::default(),
+            2_000,
+        ));
+        let sample = "/Users/demo_user/file.rs";
+        // The same synthetic path is visible in the pixels of this screenshot.
+        use base64::Engine as _;
+        let pixels =
+            base64::engine::general_purpose::STANDARD.encode(include_bytes!("masking-sample.png"));
+        let url = format!("data:image/png;base64,{pixels}");
+        session.add_message(original_image_message(sample, &url));
+        let config = AgentLoopConfig {
+            model_name: Some("test-model".into()),
+            image_fallback: Some(ImageFallbackConfig {
+                mode: ImageFallbackMode::Vision,
+                vision_model: Some("vision-fixture".into()),
+            }),
+            legacy_vision_model_resolver: Some(Arc::new(move || {
+                let target = bamboo_llm::ResolvedModel::new(auxiliary.clone(), "vision-fixture");
+                Box::pin(async move { Ok(target) })
+            })),
+            ..Default::default()
+        };
+        let (tx, mut rx) = mpsc::channel(128);
+        let error = super::super::super::execute_llm_round(
+            &mut session,
+            &config,
+            &main,
+            &tx,
+            &tokio_util::sync::CancellationToken::new(),
+            id,
+            "test-model",
+            &[],
+            None,
+            None,
+            None,
+        )
+        .await
+        .err()
+        .expect("held locally or rejected by loopback");
+        assert_eq!(
+            error.to_string().contains(bamboo_llm::masking::MEDIA_HOLD),
+            expected == 0,
+            "{error}"
+        );
+        if expected == 0 {
+            assert!(matches!(
+                error,
+                bamboo_agent_core::AgentError::LLMNonRetryable(_)
+            ));
+        }
+        let main_calls = chat.received_requests().await.unwrap();
+        let aux_calls = vision.received_requests().await.unwrap();
+        assert_eq!(main_calls.len(), expected_chat);
+        let mut outcomes = vec![];
+        while let Ok(event) = rx.try_recv() {
+            let value = serde_json::to_value(&event).unwrap();
+            if value["type"] == "image_request_status" {
+                assert!(!event.is_durable_change());
+                assert!(event.is_replayable_session_state());
+                outcomes.push(
+                    serde_json::to_value(event.bind_connection_retry_run("round-1")).unwrap(),
+                );
+            }
+        }
+        assert_eq!(
+            outcomes,
+            [serde_json::json!({
+                "type": "image_request_status", "session_id": id, "run_id": "round-1",
+                "chat": chat_status, "vision": vision_status,
+            })]
+        );
+        let posts: Vec<_> = aux_calls
+            .iter()
+            .filter(|r| r.method.as_str() == "POST")
+            .collect();
+        if expected == 0 {
+            assert!(aux_calls.is_empty());
+        }
+        assert_eq!(
+            posts.len(),
+            expected,
+            "{:?}",
+            aux_calls
+                .iter()
+                .map(|r| (&r.method, r.url.path()))
+                .collect::<Vec<_>>()
+        );
+        for req in aux_calls.iter().filter(|r| r.method.as_str() != "POST") {
+            assert_eq!(req.method.as_str(), "GET");
+            assert!(req.body.is_empty());
+            assert!(!req.url.as_str().contains("demo_user"));
+        }
+        for req in posts {
+            let body = String::from_utf8_lossy(&req.body);
+            assert!(body.contains(&pixels));
+            assert!(!body.contains("demo_user"));
+        }
+        if let Some(request) = main_calls.first() {
+            let wire = String::from_utf8_lossy(&request.body);
+            assert!(!wire.contains("demo_user") && wire.contains("[PATH_"));
+            assert!(!wire.contains("base64,"));
+        }
+        assert!(session.messages.iter().any(|m| m.content.contains(sample)));
+    }
+}
+
 fn original_image_message(text: &str, url: &str) -> Message {
     Message::user_with_parts(
         text,

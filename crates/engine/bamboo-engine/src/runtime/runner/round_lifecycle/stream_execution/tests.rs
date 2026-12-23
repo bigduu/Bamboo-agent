@@ -1420,7 +1420,7 @@ async fn mock_responses_provider_captures_four_exact_prefix_final_bodies() {
             if let Some(name) = options.and_then(|options| options.required_tool.as_deref()) {
                 body["tool_choice"] = json!({"type": "function", "name": name});
             }
-            bamboo_llm::masking::mask_outbound_body(&mut body, &self.masking);
+            bamboo_llm::masking::mask_outbound_body(&mut body, &self.masking).unwrap();
             self.bodies.lock().expect("bodies lock").push(body);
             Ok(Box::pin(stream::iter(vec![Ok(LLMChunk::Done)])))
         }
@@ -1442,6 +1442,7 @@ async fn mock_responses_provider_captures_four_exact_prefix_final_bodies() {
             rules: Vec::new(),
         },
         masking: KeywordMaskingConfig {
+            presets_v2: None,
             entries: vec![KeywordEntry {
                 pattern: "wire-secret".to_string(),
                 match_type: MatchType::Exact,
@@ -3477,6 +3478,7 @@ async fn projected_epoch_reseed_refits_and_dispatches_an_idempotent_request() {
         observation_progress_hint: None,
         prompt_memory_exposure: None,
     };
+    let mut direct = session.clone();
     execute_llm_stream(
         &mut session,
         &config,
@@ -3559,6 +3561,39 @@ async fn projected_epoch_reseed_refits_and_dispatches_an_idempotent_request() {
         first_messages
     );
     assert_eq!(session.model_context_state, first_state);
+
+    // Start at the same ledger with the deliberately oversized candidate.
+    // Dispatch must roll back its first draft and fit the same request as
+    // the separate projection path without committing the discarded draft.
+    let direct_llm = mock_llm(vec![LLMChunk::Done]);
+    let provider: Arc<dyn LLMProvider> = direct_llm.clone();
+    super::execute_llm_stream_with_summary_deadline(
+        &mut direct,
+        &config,
+        &provider,
+        naive,
+        None,
+        &[],
+        &frame,
+        &super::RoundPreparation::for_request(true),
+    )
+    .await
+    .expect("the exact dispatch budget should absorb the same reseed");
+    assert_eq!(
+        request_shape(&direct_llm.requested_messages.lock().unwrap()),
+        first_messages
+    );
+    assert_eq!(
+        direct_llm
+            .ir_call_count
+            .load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+    assert_eq!(
+        persistence.0.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "one additional commit for the independent dispatch"
+    );
 }
 
 #[test]
@@ -8224,7 +8259,7 @@ async fn retrieval_window_wire_admits_evidence_only_with_final_read_authority_an
             &mut session,
             &config,
             &llm_dyn,
-            &prepared,
+            prepared,
             Some(EvidenceCandidate {
                 context,
                 input_ceiling: ceiling,
@@ -8707,4 +8742,209 @@ fn mcp_batch_requires_registered_successful_calls_and_excludes_discovery() {
         ]),
     );
     assert!(super::completed_mcp_batch(&mixed, &catalog));
+}
+
+#[test]
+fn text_fit_reuse_requires_same_controls_and_transcript_only_extension() {
+    let mut session = Session::new("fit-checkpoint", "model");
+    let mut old = bamboo_domain::ModelContextState::default();
+    old.transcript_item_sha256.push("a".into());
+    let mut next = old.clone();
+    next.transcript_item_sha256.push("b".into());
+    next.state_revision += 1;
+    assert!(super::transcript_only_extension(&old, &next));
+    assert!(!super::transcript_only_extension(&next, &old));
+    let mut changed = next.clone();
+    changed.transcript_item_sha256[0] = "other".into();
+    assert!(!super::transcript_only_extension(&old, &changed));
+    changed = next.clone();
+    changed.next_sequence += 1;
+    assert!(!super::transcript_only_extension(&old, &changed));
+    changed = next.clone();
+    changed.prefix_epoch += 1;
+    assert!(!super::transcript_only_extension(&old, &changed));
+    session.model_context_state = Some(next);
+    let initial = super::fit_inputs(&session).unwrap();
+    session.lesson_context = Some("new host guidance".into());
+    assert_ne!(initial, super::fit_inputs(&session).unwrap());
+    session.lesson_context = None;
+    session
+        .metadata
+        .insert("workspace".into(), "changed".into());
+    assert_ne!(initial, super::fit_inputs(&session).unwrap());
+}
+
+#[tokio::test]
+async fn dropped_provider_preflight_restores_the_live_request_ledger() {
+    struct Waiting(Arc<tokio::sync::Notify>);
+    #[async_trait]
+    impl LLMProvider for Waiting {
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[ToolSchema],
+            _: Option<u32>,
+            _: &str,
+        ) -> bamboo_llm::provider::Result<LLMStream> {
+            panic!("a cancelled preflight cannot start inference")
+        }
+
+        async fn provider_visible_tool_footprint(
+            &self,
+            _: &bamboo_llm::PromptIR,
+            _: &[ToolSchema],
+            _: &str,
+            _: Option<&str>,
+        ) -> bamboo_llm::provider::Result<bamboo_llm::ProviderVisibleToolFootprint> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+    }
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    let id = "discard-request-during-footprint";
+    let mut session = Session::new(id, "test-model");
+    session.add_message(Message::user("do not keep this unverified ledger"));
+    let before = serde_json::to_value(&session).unwrap();
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let provider: Arc<dyn LLMProvider> = Arc::new(Waiting(reached.clone()));
+    let config = test_config("test");
+    let prepared = prefix_context(session.messages.clone());
+    let (tx, _rx) = mpsc::channel(16);
+    let frame = LlmStreamFrame {
+        event_tx: &tx,
+        cancel_token: &CancellationToken::new(),
+        session_id: id,
+        model: "test-model",
+        provider_name: None,
+        provider_type: None,
+        reasoning_effort: None,
+        output_limit_recovery: None,
+        budget: &bamboo_domain::TokenBudget::with_safety_margin(16384, 1024, Default::default(), 0),
+        observation_progress_hint: None,
+        prompt_memory_exposure: None,
+    };
+    tokio::select! {
+        _ = reached.notified() => {}
+        _ = execute_llm_stream(&mut session, &config, &provider, &prepared, &[], &frame) => panic!("footprint did not block"),
+    }
+    assert_eq!(serde_json::to_value(session).unwrap(), before);
+}
+
+#[tokio::test]
+async fn dispatch_fit_measures_archive_and_outgoing_request_once_each() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    struct Probe(AtomicUsize, Arc<MockLlmProvider>);
+    #[async_trait]
+    impl LLMProvider for Probe {
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[ToolSchema],
+            _: Option<u32>,
+            _: &str,
+        ) -> bamboo_llm::provider::Result<LLMStream> {
+            unreachable!()
+        }
+        async fn chat_stream_ir(
+            &self,
+            ir: &bamboo_llm::PromptIR,
+            tools: &[ToolSchema],
+            max: Option<u32>,
+            model: &str,
+            options: Option<&LLMRequestOptions>,
+        ) -> bamboo_llm::provider::Result<LLMStream> {
+            self.1.chat_stream_ir(ir, tools, max, model, options).await
+        }
+        async fn provider_visible_tool_footprint(
+            &self,
+            _: &bamboo_llm::PromptIR,
+            _: &[ToolSchema],
+            _: &str,
+            _: Option<&str>,
+        ) -> bamboo_llm::provider::Result<ProviderVisibleToolFootprint> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(ProviderVisibleToolFootprint::default())
+        }
+    }
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    use bamboo_config::ContextManagementStrategy::{RetrievalWindow, StateFirst};
+    for (strategy, adaptive, hint, expected) in [
+        (StateFirst, false, None, 2),
+        (StateFirst, true, None, 2),
+        (StateFirst, false, Some("extra guidance"), 3),
+        (RetrievalWindow, false, None, 2),
+        (RetrievalWindow, true, None, 3),
+        (RetrievalWindow, false, Some("extra guidance"), 3),
+    ] {
+        let id = "fit-at-dispatch";
+        let mut session = Session::new(id, "test-model");
+        session.add_message(Message::user("preserve the latest request"));
+        let mut config = test_config("system");
+        config.context_management.strategy = strategy;
+        config
+            .context_management
+            .retrieval_window
+            .adaptive_remaining_rounds = adaptive.then(|| std::num::NonZeroU16::new(2).unwrap());
+        let probe = Arc::new(Probe(
+            AtomicUsize::new(0),
+            mock_llm(vec![LLMChunk::Token("ok".into()), LLMChunk::Done]),
+        ));
+        let llm: Arc<dyn LLMProvider> = probe.clone();
+        run_vision_round(&mut session, &config, &llm, id, hint)
+            .await
+            .unwrap();
+        assert_eq!(
+            probe.0.load(Ordering::SeqCst),
+            expected,
+            "strategy={strategy:?}, hint={hint:?}"
+        );
+        assert_eq!(probe.1.ir_call_count.load(Ordering::SeqCst), 1);
+        assert!(probe
+            .1
+            .requested_messages
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|m| m.content.contains("preserve the latest request")));
+    }
+}
+
+#[tokio::test]
+async fn dispatch_fit_rejects_oversized_latest_input_without_committing_the_draft() {
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    let id = "dispatch-fit-overflow";
+    let mut session = Session::new(id, "test-model");
+    session.add_message(Message::user("keep intact ".repeat(4_000)));
+    let prepared = prefix_context(session.messages.clone());
+    let before = serde_json::to_value(&session).unwrap();
+    let config = test_config("system");
+    let mock = mock_llm(vec![LLMChunk::Done]);
+    let llm: Arc<dyn LLMProvider> = mock.clone();
+    let (tx, _rx) = mpsc::channel(32);
+    let result = super::execute_llm_stream_with_summary_deadline(
+        &mut session,
+        &config,
+        &llm,
+        prepared,
+        None,
+        &[],
+        &LlmStreamFrame {
+            event_tx: &tx,
+            cancel_token: &CancellationToken::new(),
+            session_id: id,
+            model: "test-model",
+            provider_name: None,
+            provider_type: None,
+            reasoning_effort: None,
+            output_limit_recovery: None,
+            budget: &TokenBudget::new(1024, 256, Default::default()),
+            observation_progress_hint: None,
+            prompt_memory_exposure: None,
+        },
+        &super::RoundPreparation::for_request(true),
+    )
+    .await;
+    assert!(matches!(result, Err(AgentError::Budget(_))));
+    assert!(!*mock.ir_invoked.lock().unwrap());
+    assert_eq!(serde_json::to_value(session).unwrap(), before);
 }

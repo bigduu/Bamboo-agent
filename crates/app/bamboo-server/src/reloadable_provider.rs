@@ -41,6 +41,19 @@ impl ReloadableProvider {
 
 #[async_trait]
 impl LLMProvider for ReloadableProvider {
+    fn masking_activity(&self) -> bamboo_llm::masking::Activity {
+        self.inner
+            .try_read()
+            .map(|provider| provider.masking_activity())
+            .unwrap_or_default()
+    }
+
+    fn holds_unchecked_media(&self) -> bool {
+        self.inner
+            .try_read()
+            .map_or(true, |provider| provider.holds_unchecked_media())
+    }
+
     fn legacy_injected_provider_snapshot(&self) -> Result<Option<Arc<dyn LLMProvider>>> {
         let Some(injected) = self.initial_injected_provider.as_ref() else {
             return Ok(None);

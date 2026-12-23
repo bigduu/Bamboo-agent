@@ -124,6 +124,9 @@ pub struct TicketView {
     pub assignments: Vec<Assignment>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub managed_admissions: BTreeMap<String, bamboo_domain::ManagedRootAdmission>,
+    /// Original dispatch epochs for visible owner assignments advanced by reconciliation.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dispatch_authority_epochs: BTreeMap<String, u64>,
     pub requests: Vec<PendingRequest>,
     pub submissions: Vec<Submission>,
     /// Opt-in owner control facts; absence on an older producer is unsupported.
@@ -167,6 +170,9 @@ fn largest_inspect_section(rows: &[TicketView]) -> Result<&'static str> {
         }
         if !row.managed_admissions.is_empty() {
             assignments += serde_json::to_vec(&row.managed_admissions)?.len();
+        }
+        if !row.dispatch_authority_epochs.is_empty() {
+            assignments += serde_json::to_vec(&row.dispatch_authority_epochs)?.len();
         }
         if !row.requests.is_empty() {
             requests += serde_json::to_vec(&row.requests)?.len();
@@ -325,6 +331,15 @@ pub(crate) fn envelope<T>(
 }
 
 impl TicketService {
+    /// Current decision input for the verified owner or Supervisor only.
+    /// The projection must not expose this private board to a scoped Worker.
+    pub fn supervisor_snapshot(&self, authority: &Authority) -> Result<(String, Snapshot)> {
+        authority.supervisor()?;
+        let (commit, snapshot) = self.published()?;
+        validate_authority(authority, &snapshot)?;
+        Ok((commit, snapshot))
+    }
+
     pub fn work_overview(&self, authority: &Authority) -> Result<ReadEnvelope<Overview>> {
         let (commit, snapshot) = self.published()?;
         let refs = visible(authority, &snapshot)?;
@@ -630,10 +645,26 @@ impl TicketService {
                         .map(|admission| (assignment.id.clone(), admission))
                 })
                 .collect();
+            let dispatch_authority_epochs = if authority.user().is_ok() {
+                assignments
+                    .iter()
+                    .filter_map(|assignment| {
+                        let intent = snapshot.intents.get(&assignment.dispatch_key)?;
+                        let spec = &intent.immutable_spec;
+                        (intent.assignment_id == assignment.id
+                            && spec.assignment_id == assignment.id
+                            && spec.authority_epoch < assignment.authority_epoch)
+                            .then(|| (assignment.id.clone(), spec.authority_epoch))
+                    })
+                    .collect()
+            } else {
+                BTreeMap::new()
+            };
             data.push(TicketView {
                 ticket,
                 assignments,
                 managed_admissions,
+                dispatch_authority_epochs,
                 requests,
                 submissions,
                 controls,

@@ -10,7 +10,7 @@
   "entries": [
     {
       "aliases": [],
-      "default": "state_first",
+      "default": "retrieval_window",
       "example": "summary",
       "key": "context_management.strategy",
       "meaning": "Context strategy; retrieval-window validation and history-tool requirements still apply.",

@@ -13,6 +13,8 @@ pub(super) struct ChildInspectionProgress {
     current: Option<BTreeMap<[u8; 32], ChildObservation>>,
     previous: BTreeMap<[u8; 32], ChildObservation>,
     last_round: Option<usize>,
+    displayed: Option<([u8; 32], [u8; 32])>,
+    hint: Option<&'static str>,
 }
 
 #[derive(Debug, Clone)]
@@ -29,7 +31,9 @@ impl ChildInspectionProgress {
             .is_some_and(|last| last.checked_add(1) != Some(round))
         {
             self.previous.clear();
+            self.displayed = None;
         }
+        self.hint = None;
         self.last_round = Some(round);
         self.current = Some(BTreeMap::new());
     }
@@ -137,6 +141,112 @@ impl ChildInspectionProgress {
         }
     }
 
+    /// Apply to the final ordinary-Root projection, after authorization, hooks
+    /// and compression. The original sample still drives Supervisor waits.
+    pub(super) fn project(
+        &mut self,
+        session: &bamboo_domain::Session,
+        outcome: &mut super::per_call::ToolExecutionOutcome,
+        cap: u32,
+    ) {
+        let last = self.displayed.take();
+        self.hint = None;
+        let Some(tool) = outcome.portable_tool.as_ref() else {
+            return;
+        };
+        if tool.execution_name() != "SubAgent"
+            || tool.input()["intent"] != "inspect"
+            || !outcome.post_tool_hook_eligible
+            || outcome.rejected_before_dispatch
+            || !bamboo_domain::SessionCallerReference::from(session).is_ordinary_root()
+        {
+            return;
+        }
+        let Some(current) = self.current.as_ref().filter(|batch| batch.len() == 1) else {
+            return;
+        };
+        let (selector, raw) = current.first_key_value().expect("singleton");
+        let Ok(result) = &mut outcome.result else {
+            return;
+        };
+        if !result.success
+            || !result.images.is_empty()
+            || !matches!(
+                result.display_preference.as_deref(),
+                None | Some("Collapsible")
+            )
+        {
+            return;
+        }
+        let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&result.result) else {
+            return;
+        };
+        if value["actor_id"] != raw.target
+            || value["actor_id"] != tool.input()["target"]
+            || value.get("runtime_control").is_some()
+        {
+            return;
+        }
+        let sample = (*selector, raw.version);
+        let repeated = last == Some(sample);
+        self.displayed = Some(sample);
+        let active = matches!(
+            value["observed_status"].as_str(),
+            Some("running" | "pending" | "queued" | "running_in_background")
+        );
+        match value.get("view").and_then(|v| v.as_str()) {
+            // The next request carries the guidance separately. Preserve
+            // every transcript byte and cursor, even at the exact output cap.
+            Some("messages") if value["snapshot_message_count"].is_u64() => {
+                self.hint = Some("Message pages cover a fixed snapshot. Paging cannot refresh it. For new work use SubAgent intent=wait with the same target, then intent=inspect with message=result and no cursor.");
+            }
+            Some("result") if active && value["current_run_final"] != true => {
+                self.hint = Some("The Child has no current final reply yet. Disregard older output. Use SubAgent intent=wait with the same target when ready instead of polling.");
+            }
+            Some("result") if repeated && value["current_run_final"] == true => {
+                self.hint = Some("This Child result page is unchanged. Use its evidence or follow next_cursor if present. Check that the answer covers the latest assignment.");
+            }
+            None if repeated
+                && value["is_running"].is_boolean()
+                && value.get("intervention").is_none()
+                && value.get("next_action").is_none() =>
+            {
+                let action = if active
+                    || value["is_running"] == true
+                    || value["has_pending_injected_messages"] == true
+                {
+                    "Use intent=wait with this target when ready."
+                } else if value["observed_status"] == "completed" {
+                    "Read intent=inspect message=result for this target."
+                } else {
+                    return;
+                };
+                let Some(fields) = value.as_object_mut() else {
+                    return;
+                };
+                for key in ["title", "model", "model_ref", "reasoning_effort"] {
+                    fields.remove(key);
+                }
+                value["unchanged"] = serde_json::json!(true);
+                value["next_action"] = serde_json::json!(action);
+                let compact = value.to_string();
+                use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
+                if compact.len() < result.result.len()
+                    && (cap == 0 || TiktokenTokenCounter::default().count_text(&compact) <= cap)
+                {
+                    result.result = compact;
+                } else {
+                    self.hint = Some(action);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn take_hint(&mut self) -> Option<&'static str> {
+        self.hint.take()
+    }
+
     /// A third unchanged observation in an inspection-only stretch hands off
     /// to the durable wait. Alternating targets cannot refund the same status.
     /// Let the model see any new evidence in this batch before suspending.
@@ -196,6 +306,145 @@ mod tests {
                 arguments: args.to_string(),
             },
         }
+    }
+
+    fn displayed(
+        guard: &mut ChildInspectionProgress,
+        root: &bamboo_domain::Session,
+        round: usize,
+        query: &str,
+        raw: serde_json::Value,
+    ) -> serde_json::Value {
+        use super::super::per_call::{PortableToolExecution, ToolExecutionOutcome};
+        let args = json!({"intent":"inspect","target":raw["actor_id"],"message":query});
+        let tool = call("SubAgent", args.clone());
+        let mut result = ToolResult::text(true, raw.to_string());
+        result.display_preference = Some("Collapsible".into());
+        let mut outcome = ToolExecutionOutcome {
+            result: Ok(result),
+            output_cap: Some(Some(2048)),
+            portable_tool: Some(PortableToolExecution::with_input_fixture("SubAgent", args)),
+            permission_replay_origin: None,
+            needs_human: None,
+            post_tool_hook_eligible: true,
+            managed_running_violation: false,
+            rejected_before_dispatch: false,
+            tool_duration: std::time::Duration::ZERO,
+        };
+        guard.begin_round(round);
+        guard.observe(&tool, &outcome.result, Some("SubAgent"));
+        guard.project(root, &mut outcome, 2048);
+        guard.finish_round();
+        serde_json::from_str(&outcome.result.unwrap().result).unwrap()
+    }
+
+    #[test]
+    fn child_inspection_repeated_overviews_keep_live_progress_and_rearm_on_changes() {
+        let mut guard = ChildInspectionProgress::default();
+        let root = bamboo_domain::Session::new("root", "m");
+        let mut value = json!({"actor_id":"a","is_running":true,"observed_status":"running",
+            "model":"model","model_ref":{"provider":"provider","model":"m"},"title":"T".repeat(80),
+            "message_count":2,"round_count":1,"last_event_at":"first"});
+        assert_eq!(
+            displayed(&mut guard, &root, 0, "overview", value.clone()),
+            value
+        );
+        value["last_event_at"] = json!("newest");
+        let repeat = displayed(
+            &mut guard,
+            &root,
+            1,
+            r#"{"view":"overview"}"#,
+            value.clone(),
+        );
+        assert_eq!(repeat["unchanged"], true);
+        assert_eq!(repeat["last_event_at"], "newest");
+        assert!(repeat["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("intent=wait"));
+        assert!(repeat.to_string().len() < value.to_string().len());
+        value["round_count"] = json!(2);
+        assert_eq!(
+            displayed(&mut guard, &root, 2, "overview", value.clone()),
+            value
+        );
+        value["actor_id"] = json!("b");
+        assert_eq!(
+            displayed(&mut guard, &root, 3, "overview", value.clone()),
+            value
+        );
+        value["observed_status"] = json!("completed");
+        value["is_running"] = json!(false);
+        assert_eq!(
+            displayed(&mut guard, &root, 4, "overview", value.clone()),
+            value
+        );
+        let repeat = displayed(&mut guard, &root, 5, "overview", value.clone());
+        assert!(repeat["next_action"]
+            .as_str()
+            .unwrap()
+            .contains("message=result"));
+        let plain = value.clone();
+        value["intervention"] = json!("ask_owner");
+        value["next_action"] = json!("real advice");
+        for round in 6..9 {
+            assert_eq!(
+                displayed(&mut guard, &root, round, "overview", value.clone()),
+                value
+            );
+        }
+        let child = bamboo_domain::Session::new_child_of("caller", &root, "m", "title");
+        for round in 9..12 {
+            assert_eq!(
+                displayed(&mut guard, &child, round, "overview", plain.clone()),
+                plain
+            );
+            assert!(guard.take_hint().is_none());
+        }
+    }
+
+    #[test]
+    fn child_inspection_snapshot_and_pending_result_hints_preserve_complete_pages() {
+        let mut guard = ChildInspectionProgress::default();
+        let root = bamboo_domain::Session::new("root", "m");
+        for round in 0..2 {
+            let page = json!({"actor_id":"a","view":"messages","snapshot_message_count":9,
+                "messages":[{"index":round,"content_preview":"private"}],"next_cursor":format!("cursor{round}")});
+            assert_eq!(
+                displayed(&mut guard, &root, round, "messages", page.clone()),
+                page
+            );
+            let mut policy = super::super::policy::ToolPolicyGuard::new(10, 3);
+            policy.child_inspections = guard.clone();
+            let hint = policy.feedback_for_next_round(false, true).unwrap();
+            assert!(policy.feedback_for_next_round(false, true).is_none());
+            policy.child_inspections = guard.clone();
+            assert!(policy.feedback_for_next_round(false, false).is_none());
+            assert!(policy.feedback_for_next_round(false, true).is_none());
+            assert!(hint.contains("fixed snapshot") && hint.contains("message=result"));
+            assert!(!hint.contains("private"));
+        }
+        let mut result = json!({"actor_id":"a","view":"result","observed_status":"running",
+            "text":"old reply","available":true,"current_run_final":false,"next_cursor":"opaque"});
+        assert_eq!(
+            displayed(&mut guard, &root, 2, "result", result.clone()),
+            result
+        );
+        assert!(guard.take_hint().unwrap().contains("intent=wait"));
+        result["current_run_final"] = json!(true);
+        result["observed_status"] = json!("completed");
+        result["text"] = json!("new reply");
+        assert_eq!(
+            displayed(&mut guard, &root, 3, "result", result.clone()),
+            result
+        );
+        assert!(guard.take_hint().is_none());
+        assert_eq!(
+            displayed(&mut guard, &root, 4, "result", result.clone()),
+            result
+        );
+        assert!(guard.take_hint().unwrap().contains("next_cursor"));
     }
 
     #[test]

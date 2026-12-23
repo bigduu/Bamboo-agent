@@ -409,6 +409,185 @@ fn native_leaf_and_read_only_children_do_not_inherit_their_parents_routes() {
 }
 
 #[tokio::test]
+async fn team_board_discovery_tracks_delegation_on_wire_and_at_dispatch() {
+    use crate::runtime::runner::{
+        loop_execution::effective_callable_set_for_round,
+        round_lifecycle::request_tool_schemas_for_loading_mode,
+    };
+    use crate::session_app::approval_replay::framework_fixture::FixtureTools;
+    use CapabilityLoadingMode::{LegacyFullCatalog, Progressive, StickyFallback};
+
+    let tools = FixtureTools::new(&["team_board"]);
+    let mut config = config(1);
+    config
+        .additional_tool_schemas
+        .push(schema("SubAgent", &["chat"]));
+    let mut root = Session::new("PRIVATE_ROOT", "model");
+    let catalog = round_schemas(&mut root, &mut config, tools.as_ref()).await;
+    let check = |session: &Session, mode, expected: &str| {
+        let wire = request_tool_schemas_for_loading_mode(session, &catalog, mode, true);
+        let present = wire.iter().any(|s| s.function.name == "team_board");
+        assert_eq!(present, mode == Progressive || expected == "callable");
+        let set = effective_callable_set_for_round(session, &catalog, mode);
+        assert_eq!(
+            set.contains_execution_name("team_board"),
+            expected == "callable"
+        );
+        let view = guidance(session, &config, &catalog, &wire, mode);
+        assert_eq!(facts(&view)["team_board"], expected);
+        let hint = view.routes.unwrap().content;
+        assert!(hint.contains("receive once"));
+        assert_eq!(
+            hint.contains("omit role"),
+            session.kind == bamboo_domain::SessionKind::Root
+        );
+        assert_eq!(
+            hint.contains("peer data"),
+            session.kind == bamboo_domain::SessionKind::Child
+        );
+        if expected == "discoverable" {
+            assert!(hint.contains(if mode == Progressive {
+                "native tool discovery"
+            } else {
+                "discover_capabilities"
+            }));
+        }
+    };
+    check(&root, StickyFallback, "discoverable");
+    check(&root, LegacyFullCatalog, "callable");
+    let wire = request_tool_schemas_for_loading_mode(&root, &catalog, StickyFallback, false);
+    let view = guidance(&root, &config, &catalog, &wire, StickyFallback);
+    assert!(!view.routes.unwrap().content.contains("team_board"));
+    root.agent_runtime_state
+        .get_or_insert_default()
+        .round
+        .total_subagents_spawned = 1;
+    check(&root, StickyFallback, "callable");
+    check(&root, Progressive, "discoverable");
+    let child = Session::new_child_of("PRIVATE_CHILD", &root, "model", "Review");
+    check(&child, StickyFallback, "callable");
+    check(&child, Progressive, "discoverable");
+    root.agent_runtime_state = Some(bamboo_domain::AgentRuntimeState::new("new-run"));
+    check(&root, StickyFallback, "discoverable");
+    assert!(tools.invocations().is_empty());
+}
+
+#[test]
+fn team_board_handoff_requires_both_operations() {
+    let root = Session::new("PRIVATE_ROOT", "model");
+    for actions in [&["search", "post"], &["search", "receive"]] {
+        let tools = [schema("SubAgent", &["chat"]), schema("team_board", actions)];
+        let view = guidance(
+            &root,
+            &config(1),
+            &tools,
+            &tools,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        );
+        assert_eq!(facts(&view)["team_board"], "callable");
+        let hint = view.routes.unwrap().content;
+        assert!(hint.contains("Search team_board"));
+        assert!(!hint.contains("receive once"));
+        assert!(!hint.contains("omit role"));
+    }
+}
+
+#[test]
+fn team_board_discovery_skips_blocked_delegation_and_read_only_assignments() {
+    let mut root = Session::new("PRIVATE_ROOT", "model");
+    let tools = [
+        schema("SubAgent", &["chat"]),
+        schema("team_board", &["search", "post", "claim"]),
+    ];
+    let limited = config(0);
+    let check = |session: &Session| {
+        let view = guidance(
+            session,
+            &limited,
+            &tools,
+            &tools,
+            CapabilityLoadingMode::Progressive,
+        );
+        assert!(!view.routes.unwrap().content.contains("team_board"));
+    };
+    check(&root);
+    let mut child = Session::new_child_of("PRIVATE_CHILD", &root, "model", "Review");
+    child
+        .metadata
+        .insert(NATIVE_LEAF_ROLE_HINT.into(), "explorer".into());
+    check(&child);
+    let state = root.agent_runtime_state.get_or_insert_default();
+    state.round.total_subagents_spawned = 1;
+    state.read_only = true;
+    check(&root);
+}
+
+#[tokio::test]
+async fn team_board_discovery_requires_a_live_host_and_current_tool_selection() {
+    use crate::runtime::runner::round_lifecycle::{
+        request_tool_schemas_for_loading_mode, select_request_tool_schemas,
+    };
+    use crate::session_app::approval_replay::framework_fixture::FixtureTools;
+    use bamboo_llm::provider::RequestToolSelection;
+
+    let tools = FixtureTools::new(&["team_board", "Read"]);
+    let mut config = config(2);
+    // A stale schema must never substitute for a revoked Host instance.
+    config
+        .additional_tool_schemas
+        .push(schema("team_board", &["search"]));
+    let mut root = Session::new("PRIVATE_ROOT", "model");
+    root.agent_runtime_state
+        .get_or_insert_default()
+        .round
+        .total_subagents_spawned = 1;
+    let mut child = Session::new_child_of("PRIVATE_CHILD", &root, "model", "Review");
+    let mode = CapabilityLoadingMode::StickyFallback;
+    for session in [&mut root, &mut child] {
+        tools
+            .proofs_enabled
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        config.disabled_tools.clear();
+        let catalog = round_schemas(session, &mut config, tools.as_ref()).await;
+        let wire = request_tool_schemas_for_loading_mode(session, &catalog, mode, true);
+        assert!(wire.iter().any(|s| s.function.name == "team_board"));
+        let selected = select_request_tool_schemas(
+            session,
+            &catalog,
+            &RequestToolSelection::Named {
+                names: vec!["Read".into()],
+                required: false,
+            },
+            CapabilityLoadingMode::LegacyFullCatalog,
+        )
+        .unwrap();
+        let view = guidance(
+            session,
+            &config,
+            &selected,
+            &selected,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        );
+        assert!(!view.routes.unwrap().content.contains("team_board"));
+        for proof in [true, false] {
+            tools
+                .proofs_enabled
+                .store(proof, std::sync::atomic::Ordering::SeqCst);
+            config.disabled_tools = if proof {
+                ["team_board".into()].into()
+            } else {
+                Default::default()
+            };
+            let catalog = round_schemas(session, &mut config, tools.as_ref()).await;
+            assert!(catalog.iter().all(|s| s.function.name != "team_board"));
+            let wire = request_tool_schemas_for_loading_mode(session, &catalog, mode, true);
+            let view = guidance(session, &config, &catalog, &wire, mode);
+            assert!(!view.routes.unwrap().content.contains("team_board"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn catalog_rechecks_disabled_names_and_does_not_invent_host_scope() {
     let mut session = Session::new("PRIVATE_ROOT", "model");
     let tools = crate::session_app::approval_replay::framework_fixture::FixtureTools::new(&[
@@ -522,7 +701,7 @@ fn supervised_worker_observation_ends_with_its_own_run() {
 }
 
 #[test]
-fn task_replanning_and_process_checks_follow_the_current_surface() {
+fn task_replanning_does_not_advertise_managed_command_waits() {
     let now = chrono::Utc::now();
     let mut session = Session::new("PRIVATE_ROOT", "test");
     session.set_task_list(bamboo_domain::TaskList {
@@ -536,6 +715,29 @@ fn task_replanning_and_process_checks_follow_the_current_surface() {
         }],
     });
     session.set_task_list_version_meta("41");
+    let delegation = [
+        schema("Task", &[]),
+        schema("SubAgent", &["chat", "wait", "inspect"]),
+        schema("team_board", &["search", "receive", "post"]),
+        schema("session_message", &["send"]),
+        schema("spawn_session", &[]),
+    ];
+    let mut wire = delegation[..2].to_vec();
+    wire.push(schema(DISCOVERY_CONTROL_FALLBACK_TOOL_NAME, &[]));
+    let view = guidance(
+        &session,
+        &config(2),
+        &delegation,
+        &wire,
+        CapabilityLoadingMode::StickyFallback,
+    );
+    assert_eq!(facts(&view)["team_board"], "discoverable");
+    assert_eq!(facts(&view)["Task"]["expected_version"], 41);
+    assert!(view
+        .routes
+        .unwrap()
+        .content
+        .contains("discover_capabilities"));
     let tools = [
         schema("Task", &[]),
         schema("SubAgent", &["wait"]),
@@ -561,10 +763,8 @@ fn task_replanning_and_process_checks_follow_the_current_surface() {
     );
     assert_eq!(facts(&task_only)["Task"]["expected_version"], 41);
     assert_eq!(plan["Task"]["ready_count"], 1);
-    assert!(plan["Task"]["observation"]
-        .as_str()
-        .unwrap()
-        .contains("process_succeeded"));
+    assert!(plan["Task"]["observation"].is_null());
+    assert!(!plan["wait_targets"].to_string().contains("own_process"));
     assert!(observe(&session, &tools[..2])["Task"]["observation"].is_null());
     assert!(observe(&session, &tools[1..])["Task"].is_null());
     session.task_list.as_mut().unwrap().session_id = "peer".into();

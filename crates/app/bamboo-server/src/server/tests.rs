@@ -1017,6 +1017,121 @@ async fn plaintext_server_is_http11_and_reports_insecure_context() {
 }
 
 #[actix_web::test]
+async fn renewed_pem_pair_reloads_on_the_same_listener_and_failed_reloads_keep_identity() {
+    use rustls::pki_types::pem::PemObject;
+    use tokio::io::AsyncBufReadExt;
+    let old = tempfile::tempdir().unwrap();
+    let renewed = tempfile::tempdir().unwrap();
+    let (cert_file, key_file) = gen_self_signed(old.path())
+        .expect("generate original throwaway pair")
+        .expect("openssl is required for the renewal reproduction");
+    let (new_cert, new_key) = gen_self_signed(renewed.path())
+        .expect("generate renewed throwaway pair")
+        .expect("openssl is required for the renewal reproduction");
+    let leaf = |path: &std::path::Path| {
+        rustls::pki_types::CertificateDer::from_pem_file(path)
+            .unwrap()
+            .to_vec()
+    };
+    let old_der = leaf(&cert_file);
+    let renewed_der = leaf(&new_cert);
+    assert_ne!(old_der, renewed_der);
+    let config = TlsConfig {
+        cert_file,
+        key_file,
+    };
+    let (rustls, reload) = super::tls::reloadable_config_for_test(&config).unwrap();
+    let (listener, port) = test_listener();
+    let server = build_h1_server(
+        || {
+            App::new().route(
+                "/renewal",
+                web::get().to(|| async { HttpResponse::Ok().finish() }),
+            )
+        },
+        vec![listener],
+        1,
+        Some(rustls),
+    )
+    .unwrap();
+    let handle = server.handle();
+    let join = tokio::spawn(server);
+    async fn fresh_connection(port: u16) -> tokio_native_tls::TlsStream<TcpStream> {
+        // New connector/context and TCP socket each time: no shared client
+        // session cache, pooled connection or resumed handshake.
+        let connector = TlsConnector::builder()
+            .danger_accept_invalid_certs(true)
+            .build()
+            .unwrap();
+        let tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            TokioTlsConnector::from(connector).connect("localhost", tcp),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+    fn peer_leaf(tls: &tokio_native_tls::TlsStream<TcpStream>) -> Vec<u8> {
+        tls.get_ref()
+            .peer_certificate()
+            .unwrap()
+            .unwrap()
+            .to_der()
+            .unwrap()
+    }
+    let mut existing = fresh_connection(port).await;
+    assert_eq!(peer_leaf(&existing), old_der);
+
+    // A half-replaced pair must be rejected before publication. Confirm the
+    // diagnostic and the certificate on a real new, non-resumed connection.
+    std::fs::copy(&new_cert, &config.cert_file).unwrap();
+    assert!(reload.refresh().is_err());
+    assert!(reload.last_error().is_some());
+    assert_eq!(peer_leaf(&fresh_connection(port).await), old_der);
+
+    std::fs::copy(&new_key, &config.key_file).unwrap();
+    // Do not invoke refresh for the valid replacement: prove the production
+    // watcher activates it automatically, without rebuilding the server.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if peer_leaf(&fresh_connection(port).await) == renewed_der {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("renewed identity becomes visible to new full handshakes");
+    assert!(reload.last_error().is_none());
+
+    std::fs::write(&config.key_file, b"invalid private PEM").unwrap();
+    assert!(reload.refresh().is_err());
+    assert!(reload.last_error().is_some());
+    assert_eq!(peer_leaf(&fresh_connection(port).await), renewed_der);
+
+    // The pre-renewal TLS connection survives both publication and rejection.
+    existing
+        .write_all(b"GET /renewal HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    existing.flush().await.unwrap();
+    let mut status = String::new();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::io::BufReader::new(&mut existing).read_line(&mut status),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+    assert_eq!(peer_leaf(&existing), old_der);
+    drop(existing);
+    drop(reload);
+    stop_server(handle, join).await;
+}
+
+#[actix_web::test]
 async fn password_cookie_transport_uses_native_tls_not_forwarded_scheme_labels() {
     let fixture = tempfile::tempdir().unwrap();
     let (cert_file, key_file) = gen_self_signed(fixture.path())

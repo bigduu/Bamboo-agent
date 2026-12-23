@@ -11,6 +11,29 @@ use tokio::sync::{Barrier, Notify};
 
 type HandoffPause = (Arc<Barrier>, Arc<Barrier>);
 
+fn legacy_occurrences() -> &'static Mutex<std::collections::HashSet<String>> {
+    static RUNS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    RUNS.get_or_init(Default::default)
+}
+
+// Only explicitly registered fixture occurrences simulate an older writer.
+// The original completion, cancellation and recovery paths own the checkpoint.
+pub(super) async fn restore_legacy_fixture(
+    occurrence: &str,
+    run: &str,
+    session: &mut Session,
+    hook: &ScheduledShellHook,
+) {
+    if legacy_occurrences().lock().unwrap().remove(occurrence) {
+        let [handle]: [String; 1] =
+            bamboo_tools::tools::bash_runtime::uncollected_polled_shells_for_session(&session.id)
+                .try_into()
+                .expect("one command in the legacy fixture");
+        let job = crate::legacy_exec_tests::seed_wait(session, run, &handle).await;
+        hook.arrange_bound_exec_self_resume(job, session);
+    }
+}
+
 fn handoff_pauses() -> &'static Mutex<HashMap<String, HandoffPause>> {
     static PAUSES: OnceLock<Mutex<HashMap<String, HandoffPause>>> = OnceLock::new();
     PAUSES.get_or_init(Mutex::default)
@@ -46,7 +69,7 @@ struct QuietScheduledExec {
     calls: AtomicUsize,
     reached_early_followup: AtomicBool,
     tool_names: Mutex<Vec<String>>,
-    allow_polls: Notify,
+    allow_checkpoint: Notify,
 }
 const SCHEDULED_SHELL_MODEL: &str = "scheduled-shell-model";
 const TAKEOVER_REQUEST: &str = "I'll take over this conversation now.";
@@ -92,28 +115,15 @@ impl LLMProvider for QuietScheduledExec {
                 )])
             }
             1 => {
-                self.allow_polls.notified().await;
+                self.allow_checkpoint.notified().await;
                 let result = messages
                     .iter()
                     .find(|message| message.tool_call_id.as_deref() == Some("start-quiet-schedule"))
                     .expect("paired exec result");
                 assert_eq!(result.tool_success, Some(true), "{}", result.content);
                 let result: Value = serde_json::from_str(&result.content).unwrap();
-                let handle = result["session_id"].as_str().expect("yielded command");
-                tokio::time::pause();
-                tokio::time::advance(Duration::from_secs(90)).await;
-                tokio::time::resume();
-                LLMChunk::ToolCalls(
-                    (0..8)
-                        .map(|index| {
-                            shell_call(
-                                &format!("scheduled-shell-poll-{index}"),
-                                "write_stdin",
-                                json!({"session_id":handle,"chars":"","yield_time_ms":250}),
-                            )
-                        })
-                        .collect(),
-                )
+                assert!(result["session_id"].is_string());
+                LLMChunk::Token("Checkpointing the held command.".into())
             }
             2 if messages
                 .iter()
@@ -192,7 +202,7 @@ async fn submit_quiet_scheduled_occurrence(
         calls: Default::default(),
         reached_early_followup: Default::default(),
         tool_names: Default::default(),
-        allow_polls: Default::default(),
+        allow_checkpoint: Default::default(),
     });
     let state = crate::AppState::new_with_provider(
         home.to_path_buf(),
@@ -275,7 +285,8 @@ async fn submit_quiet_scheduled_occurrence(
             .unwrap()
             .insert(run_id.clone(), pause);
     }
-    provider.allow_polls.notify_one();
+    legacy_occurrences().lock().unwrap().insert(run_id.clone());
+    provider.allow_checkpoint.notify_one();
     (state, provider, run_id)
 }
 
@@ -537,7 +548,10 @@ async fn scheduled_quiet_command_honours_stop_during_handoff() {
         .await
         .unwrap()
         .unwrap();
-    let handle = background_wait_handle(&saved).unwrap().to_owned();
+    let [handle]: [String; 1] =
+        bamboo_tools::tools::bash_runtime::uncollected_polled_shells_for_session(session_id)
+            .try_into()
+            .expect("one command before committing the legacy wait");
     assert_ne!(saved.last_run_status().as_deref(), Some("suspended"));
     assert_eq!(record.status, ScheduleRunStatus::Running);
     let app = test::init_service(

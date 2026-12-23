@@ -83,7 +83,7 @@ default. The full field list of `Config`:
 | `access_control` | `Option<AccessControlConfig>` | Password gate for the HTTP API/UI (`password_enabled`, hashed+salted). |
 | `features` | `FeatureFlags` | Runtime feature settings. New profiles enable manual Work recording and dispatch with one concurrent Work. `final_evidence_check` enables the single final-answer check described below. |
 | `stream_timeout` | `StreamTimeoutConfig` | Independent transport, first-semantic, and midstream-semantic watchdog deadlines. See below. |
-| `context_management` | `ContextManagementConfig` | Defaults to State First with exact history. Conversation summaries and prose-only message summaries are also available. |
+| `context_management` | `ContextManagementConfig` | Defaults to the exact-history retrieval window. Conversation summaries and prose-only message summaries are also available. |
 | `memory` | `Option<MemoryConfig>` | Memory/auto-dream/gardener settings. See below. |
 | `subagents` | `SubagentsConfig` | Sub-agent execution + the `claude_code` executor. See below. |
 | `cluster_fabric` | `ClusterFabricConfig` | Operator-managed remote nodes for deploying `broker-agent` workers over SSH; empty by default. SSH secrets encrypted at rest. |
@@ -614,6 +614,26 @@ bundled frontend from a custom path), `workers` (Actix worker threads, default
 TLS termination — no ACME/auto-cert). All overridable per-invocation with
 `bamboo serve --port/--bind/--workers`.
 
+When TLS is configured, Bamboo checks those same PEM paths once per second on a
+background reader. Replace the certificate chain and its matching private key
+with the renewed pair (prefer atomic file replacement). New full TLS handshakes
+on the existing HTTP/WSS listener use the pair only after PEM parsing and Rustls
+key/certificate matching both succeed. Existing connections remain open; resumed
+TLS sessions need not perform a new certificate exchange.
+
+A partial replacement, malformed/mismatched pair, missing file or file above the
+1 MiB-per-PEM read ceiling keeps the last accepted identity. Logs report a fixed
+rejection reason without PEM contents or key fingerprints; repeated identical
+failure reasons are suppressed until the state changes. A subsequent valid pair
+recovers automatically. Handshake callbacks only clone the cached identity and
+never access the filesystem. Operator-managed PEM symlinks remain supported.
+
+Initial TLS errors still refuse startup rather than falling back to HTTP.
+Changing the configured paths/listener still requires normal server
+reconfiguration; this mechanism only renews the existing files. It does not
+issue certificates, alter client trust validation, or validate that an operator's
+certificate names, expiry and trust chain meet each client's requirements.
+
 ## Tools, skills, hooks
 
 - `tools.disabled: Vec<String>` — tool names (e.g. `"Bash"`) hidden from every
@@ -719,7 +739,7 @@ not recommended.
 
 ## Context management
 
-`context_management` defaults to the `state_first` strategy with shared trigger/target
+`context_management` defaults to the `retrieval_window` strategy with shared trigger/target
 ratios of `0.80` and `0.25`. All four strategies calculate their effective token
 boundaries from the current model window, output allowance and safety margin;
 changing the history representation does not change that maintenance range.
@@ -736,7 +756,7 @@ Headless acceptance reminders do not request early archival.
 ```json
 {
   "context_management": {
-    "strategy": "state_first",
+    "strategy": "retrieval_window",
     "trigger_usage_ratio": 0.8,
     "target_usage_ratio": 0.25,
     "retrieval_window": {
@@ -749,7 +769,7 @@ Headless acceptance reminders do not request early archival.
 
 | Field | Default | What it does |
 |---|---|---|
-| `strategy` | `state_first` | `summary` preserves the current summarizer path. `message_summary` summarizes historical user and assistant prose and removes unpinned completed tool exchanges from the active model view. `retrieval_window` enables exact-history archival at the ordinary pre-turn pressure boundary. `state_first` uses the same archive and keeps current intent and recorded task state in the model context. |
+| `strategy` | `retrieval_window` | `summary` preserves the current summarizer path. `message_summary` summarizes historical user and assistant prose and removes unpinned completed tool exchanges from the active model view. `retrieval_window` enables exact-history archival at the ordinary pre-turn pressure boundary. `state_first` uses the same archive and keeps current intent and recorded task state in the model context. |
 | `prune_old_tool_outputs` | `false` | Experimental. For a persistent ordinary Root using `summary`, try shortening older build, test and search results before auto-summarizing. |
 | `trigger_usage_ratio` | `0.80` | Shared proactive compression upper bound relative to the smaller of the joint model window and any independent input ceiling. Output and safety headroom can move the effective trigger earlier. |
 | `target_usage_ratio` | `0.25` | Shared post-compression target on the same window. The effective target is rounded down to whole percentages and remains below the trigger. Required content must fit; the target is not silently raised. |
@@ -879,10 +899,10 @@ When switching a Session with an existing mixed-message summary, Bamboo rebuilds
 from the durable user/assistant prose rather than merging the old summary's tool
 details. Choose `summary` or `message_summary` through the Bamboo configuration
 API, file, or Lotus context-management settings to opt into summarization.
-A new configuration or an omitted strategy selects `state_first`. This also
-applies to older files that omitted their default. An explicit strategy is
-preserved, including `retrieval_window` saved by an earlier version. To use
-the exact archive without the state card, choose `retrieval_window`.
+New configurations and older files that omit the strategy use
+`retrieval_window`. Bamboo preserves any explicitly saved strategy,
+including `state_first`. Choose `state_first` to add a current-state card
+alongside the exact archive.
 Read `effective_context_strategy` from the configuration endpoint with
 `?effective_context_strategy=true` to confirm the active choice.
 
@@ -1042,11 +1062,31 @@ backend for the default route. Setting only `fabric_dir` leaves native execution
 in place. Named `externalAgents` profiles can serve individual roles via
 `subagentRouting` while unrelated roles keep the default route.
 
+Set per-Root budgets on every Host sharing the store and restart them together.
+For example, set `max_admitted_per_root` to 2, `max_child_births_per_root` to 8
+and `max_child_activations_per_root` to 20 for two concurrent leases across up
+to eight Child identities and twenty activation attempts. Activation credits
+measure scheduling work. Provider token usage and monetary cost vary per run.
+Cumulative limits include retained history at startup and deletions recorded
+while cumulative accounting is enabled. They cannot reconstruct earlier
+deletions. Each Root has its own allowance. The Root itself consumes no credits.
+
+With local Root waiting enabled, the native scheduler starts automatic Child
+launches in order within each Root. Other Roots can start while one waits.
+Pending launches share the existing 128 queue slots across Roots. The wait
+timeout starts when the launch requests its local permit. A nested launch
+can therefore time out if its own parent holds the last slot. A refused
+automatic launch records a terminal result for that generation without
+creating a run. The parent can retry with a new launch generation.
+
 | Field | Purpose |
 |---|---|
 | `max_concurrent` | Cap on simultaneously running sub-agents (default: 200). |
 | `max_admitted_per_root` | Optional positive cap on unexpired Child Actor leases in one Root tree. Native tasks, owned local Actors, and broker placements using the Host's Actor Directory share it. A reservation counts before the Child starts and releases capacity on completion, cancellation, or lease expiry. |
 | `max_descendants_per_root` | Optional positive cap on retained Child sessions in one Root tree, including nested and completed Children. Each durable Child identity counts once, and deleting the session frees its slot. |
+| `max_child_births_per_root` | Optional positive cumulative cap on durable Child births across all depths, including idle drafts. Reusing a Child avoids spending another birth. Deletion leaves the cumulative charge in place. |
+| `max_child_activations_per_root` | Optional positive cumulative cap on Host Actor Directory Child activation attempts across all depths and placements. Each new reservation costs one credit, including retries and replacements. Exact replay, renewal, and rejected claims cost zero. Terminal outcomes and lease expiry free concurrency while preserving spent credits. |
+| `root_admission_wait_ms` | When `max_admitted_per_root` is set, native Children wait in FIFO order for a local Root slot for up to 20,000 ms by default. Set `0` to fail immediately or specify a timeout up to 30,000 ms (larger accepted values are clamped). A cancelled wait releases its queue position. A timeout or refused admission closes that pending automatic launch and reports the failure to a waiting parent. Durable lease and cumulative budget checks still apply, including for broker and other Host placements. |
 | `max_spawn_depth` | Maximum depth for new child sessions. Defaults to 4. A root is at depth 0, and 0 disables new children. |
 | `max_total_secs` | Total time limit for a built-in local Child run in seconds (default: 3600). |
 | `max_idle_secs` | Time without recognized activity before cancelling a built-in local Child run, in seconds (default: 900). |
@@ -1303,12 +1343,105 @@ Local (`local_dir`/`local_archive`) installs are never subject to this policy
 
 ## Keyword masking
 
-Key `keyword_masking` (`KeywordMaskingConfig { entries: Vec<KeywordEntry> }`,
-each `{ pattern, match_type: "exact" | "regex", enabled }`). Applied as a
-value-aware scan over the FINAL serialized outbound provider request body
-(not field-by-field) — every string value matching a pattern is masked before
-the request leaves the process, catching secrets that end up embedded in tool
-output, file contents, etc., not just ones typed directly into chat.
+Key `keyword_masking` holds an ordered `entries` list. Each entry has a
+`pattern`, a `match_type` of `exact` (substring) or `regex` (Rust regex),
+and an `enabled` flag. The provider scanner replaces matches with
+`[MASKED]` in eligible string values of the serialized request. Later rules
+can match earlier replacements. Protocol fields such as model names, IDs,
+URLs, signed thinking and opaque blobs have exclusions. A rule cannot
+guarantee removal from every field. In particular, JSON encoded inside a
+string is scanned as text and a match can alter its structure.
+
+### Restore an agent reply or a local file path
+
+Host owners can enable two independent options under `keyword_masking.presets_v2`
+in the model policy. Both default to false. For example,
+
+```json
+{
+  "entries": [],
+  "presets_v2": {
+    "actions": { "email": "mask", "path": "mask", "credential_mode": "block" },
+    "restore_replies": true,
+    "restore_file_paths": true
+  }
+}
+```
+
+* `restore_replies` lets the Host restore exact aliases in ordinary agent
+  replies. An email such as `alex@example.invalid` can travel as
+  `[EMAIL_a1b2…]` and appear locally as the original. Unambiguous manual
+  substitutions use distinct `[MANUAL_…]` aliases on this route. Previews
+  still show `[MASKED]` for manual rules. If manual rules hide secrets,
+  leave reply restoration off. Use the credential preset to block them.
+* `restore_file_paths` only restores entire PATH or USER segments in the
+  top-level `file_path` of native Read, Edit and Write or `path` of native Glob.
+  For example, `/Users/[PATH_3af2…]/notes.txt` can resolve to
+  `/Users/demo/notes.txt` before normal validation and permissions.
+  Custom tools with the same names, shell commands and external tools
+  receive no substitutions from this setting.
+
+Aliases here are abbreviated. Only values issued for the current agent
+request are eligible. The in-memory map holds up to 4,096 values, 4 KiB
+each, 1 MiB total. It is discarded after processing that response. No
+credential preset, reasoning, signature or protocol event is restored.
+Local history, the UI, logs and exports may contain the restored text.
+
+Ordinary text streams until the first known alias. The Host buffers the
+remaining text to check the whole reply. It leaves aliases unchanged if
+masking the proposed text would not reproduce the model's text exactly,
+if the reply exceeds 1 MiB, or if it contains link, image or HTML markers.
+This also protects against context changes such as a bare home folder
+name echoed outside its path. File paths undergo the same replay check.
+
+The owner-only `GET /api/v1/bamboo/keyword-masking` returns `activity`
+for the currently loaded providers. `requests` counts request preparations
+with replacements, including rebuilt retries. `replacements` and
+`by_category` count substitutions. `restored_text` and
+`restored_tool_arguments` count restored occurrences, including repeats.
+Preview and blocked requests do not increment these counters. Reloading a
+provider resets its totals. The activity object contains no samples,
+aliases, rules or session identifiers.
+
+### Preview manual rules
+
+Host owners can POST JSON to `/api/v1/bamboo/keyword-masking/preview`.
+Omit `entries` to use the currently published list. Include the entire list
+to try a draft. An empty array disables all rules for that preview.
+
+```json
+{
+  "text": "demo 青熊示例!",
+  "entries": [{ "pattern": "\\p{Han}+", "match_type": "regex" }]
+}
+```
+
+The selected Host receives the sample and returns `demo [MASKED]!` in
+`text` with `replacements` set to 1. Unmatched text is returned verbatim.
+Use synthetic samples. The preview makes no provider calls and saves no
+changes. A remote Host receives the sample even when no model is configured.
+
+Version 1 reports `source` (`draft` or `published`), `enabled_rules` and
+`coverage.scope` (`manual_text`). It checks one eligible text value. It
+does not inspect image pixels, attached file bytes, protocol fields or
+outgoing tool calls. History, logs, exports and UI hiding have separate
+policies. This endpoint does not determine a Chat or Vision destination.
+
+`matches_published` compares the full ordered list with the published rules.
+`provider_runtime` always describes the Host's published settings at the
+start of the preview, independently of the draft. `published_revision` and
+`applied_revision` are model-policy section revisions. Only `applied`
+confirms a successful provider publication with matching inputs and
+revision. `pending` indicates a mismatch, `failed` a recorded application
+failure and `unknown` insufficient evidence. An earlier applied revision
+can remain visible after a failure. This receipt does not describe requests
+already in flight or guarantee a particular route.
+
+The sample limit is 4096 UTF-8 bytes. Each replacement pass is limited to
+16 KiB of output. The request body is limited to 128 KiB, with up to 100
+rules of 500 bytes each. Invalid enabled patterns or unsupported options
+return HTTP 400. Exceeding a sample, output or body limit returns HTTP 413.
+Busy workers return HTTP 429. A failed preview provides no coverage result.
 
 ## Permissions
 

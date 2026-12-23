@@ -164,6 +164,7 @@ pub(super) async fn consume_llm_stream_internal(
         session_id,
         timeout_context,
         None,
+        None,
     )
     .await
     .map_err(|failure| failure.error)
@@ -176,8 +177,10 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
     session_id: &str,
     timeout_context: &StreamTimeoutContext,
     update: Option<&StreamUpdateControl>,
+    mut reads: Option<&mut crate::runtime::runner::streamed_reads::StreamReads<'_>>,
 ) -> Result<StreamHandlingOutput, StreamHandlingFailure> {
     let mut state = StreamAccumulationState::new();
+    let mut calls_changed = false;
     let mut staging = timeout_context.stage_initial_reasoning;
     let mut barrier = "not_staged";
     let mut last_pulse: Option<tokio::time::Instant> = None;
@@ -283,15 +286,35 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
                 );
                 return Err(timed_out(state, timeout_context, staging, error));
             }
+            // Do useful work only while the provider is pending. Buffered
+            // frames, cancellation, timeouts and an immediately ready EOF win.
+            _ = async {
+                if let Some(reads) = reads.as_deref_mut() {
+                    if std::mem::take(&mut calls_changed) {
+                        reads.offer(state.tool_calls.parts());
+                    }
+                    reads.drive().await;
+                }
+                std::future::pending::<()>().await
+            } => unreachable!(),
         };
 
-        // Indexed Chat function calls only accumulate here. They cannot
-        // execute until the entire stream succeeds. The adapter separately
-        // rejects non-client tools and unexpected wire fields.
+        calls_changed |= matches!(
+            &chunk_result,
+            Ok(LLMChunk::ToolCalls(_) | LLMChunk::ToolCallsIndexed(_))
+        );
+        if matches!(&chunk_result, Ok(LLMChunk::Done)) {
+            reads = None;
+        }
         let mut flush = false;
         let mut retry = Err("not_disconnect");
         let mut pulse = false;
-        if staging {
+        let answer_progress = timeout_context.take_answer_progress();
+        if staging && answer_progress {
+            barrier = "answer";
+            staging = false;
+            flush = !state.reasoning().is_empty();
+        } else if staging {
             match &chunk_result {
                 Ok(LLMChunk::ReasoningToken(token))
                     if state.reasoning().len().saturating_add(token.len())
@@ -343,7 +366,7 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
             if replaced {
                 started_at = now;
             }
-            if classify_semantic_progress(chunk) {
+            if answer_progress || classify_semantic_progress(chunk) {
                 last_semantic_at = Some(now);
             } else if !replaced
                 && now >= semantic_deadline

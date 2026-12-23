@@ -1,0 +1,54 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="392" viewBox="0 0 960 392" role="img" aria-labelledby="title">
+<title id="title">Supervisor assigns two checks and collects evidence for review</title>
+<style>
+text {font-family:system-ui,"PingFang SC","Microsoft YaHei",sans-serif;font-size:22px;fill:#eaf6f0}
+.mono {font-family:ui-monospace,"SFMono-Regular",Consolas,"Liberation Mono",monospace}
+.muted {fill:#a7bebc;font-size:19px}
+.green {fill:#8aebbc}
+.bold {font-weight:650}
+@media (prefers-reduced-motion:no-preference) {
+ .one {animation:first 9s infinite} .two {animation:second 9s infinite}
+ .three {animation:third 9s infinite} .four {animation:fourth 9s infinite}
+ .progress {animation:fill 9s linear infinite}
+}
+@keyframes first {0%,9%{opacity:.2} 14%,95%{opacity:1} 100%{opacity:.2}}
+@keyframes second {0%,23%{opacity:.14} 28%,95%{opacity:1} 100%{opacity:.14}}
+@keyframes third {0%,39%{opacity:.14} 44%,95%{opacity:1} 100%{opacity:.14}}
+@keyframes fourth {0%,54%{opacity:.05} 61%,95%{opacity:1} 100%{opacity:.05}}
+@keyframes fill {from{transform:scaleX(0)} 96%,100%{transform:scaleX(1)}}
+</style>
+<rect width="960" height="392" rx="18" fill="#101c23"/>
+<text x="32" y="46" class="green bold">Goal   /   Check a release candidate</text>
+<text x="925" y="45" class="muted" text-anchor="end">Example workflow</text>
+<g class="one">
+  <rect x="25" y="145" width="220" height="110" rx="14" fill="#183831" stroke="#447f68"/>
+  <text x="135" text-anchor="middle" y="188" class="green bold">Supervisor</text>
+  <text x="135" text-anchor="middle" y="224">Assign checks</text>
+</g>
+<g class="two" transform="translate(0 93)">
+  <path d="M245 107H270Q283 107 283 97V65Q283 55 296 55H329M596 55H622Q635 55 635 65V97Q635 107 647 107H683" fill="none" stroke="#79ddb2" stroke-width="3"/>
+  <rect x="333" width="263" height="110" rx="14" fill="#1b323e" stroke="#3e606b"/>
+  <path d="M321 48L330 55L321 62" fill="none" stroke="#79ddb2" stroke-width="3"/>
+  <text x="464" text-anchor="middle" y="42" class="muted">Session A</text>
+  <text x="464" text-anchor="middle" y="78" class="bold">Check the build</text>
+</g>
+<g class="three" transform="translate(0 237)">
+  <path d="M245 -37H270Q283 -37 283 -27V45Q283 55 296 55H329M596 55H622Q635 55 635 45V-27Q635 -37 647 -37H683" fill="none" stroke="#79ddb2" stroke-width="3"/>
+  <rect x="333" width="263" height="110" rx="14" fill="#1b323e" stroke="#3e606b"/>
+  <path d="M321 48L330 55L321 62" fill="none" stroke="#79ddb2" stroke-width="3"/>
+  <text x="464" text-anchor="middle" y="42" class="muted">Session B</text>
+  <text x="464" text-anchor="middle" y="78" class="bold">Review the docs</text>
+</g>
+
+<g class="four">
+  <path d="M675 193L685 200L675 207" fill="none" stroke="#79ddb2" stroke-width="3"/>
+  <rect x="688" y="130" width="246" height="140" rx="14" fill="#183831" stroke="#447f68"/>
+  <text x="811" text-anchor="middle" y="170" class="green bold">Your review</text>
+  <text x="811" text-anchor="middle" y="210">Build log</text>
+  <text x="811" text-anchor="middle" y="242">Missing setup step</text>
+</g>
+<g transform="translate(30 375)">
+ <rect width="900" height="3" fill="#314650"/>
+ <rect class="progress" width="900" height="3" fill="#76dfb0"/>
+</g>
+</svg>

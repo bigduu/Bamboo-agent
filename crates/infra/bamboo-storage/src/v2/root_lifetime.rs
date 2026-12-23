@@ -110,7 +110,7 @@ impl SessionStoreV2 {
         Ok(())
     }
 
-    fn root_revocation_path(&self, session_id: &str) -> PathBuf {
+    pub(super) fn root_revocation_path(&self, session_id: &str) -> PathBuf {
         self.bamboo_home_dir
             .join(ROOT_REVOCATIONS_DIR)
             .join(format!("{session_id}.json"))
@@ -121,13 +121,31 @@ impl SessionStoreV2 {
         session_id: &str,
     ) -> io::Result<Option<DateTime<Utc>>> {
         validate_session_id(session_id)?;
-        let directory = self.bamboo_home_dir.join(ROOT_REVOCATIONS_DIR);
-        if !real_directory(&directory).await? {
-            return Ok(None);
+        let path = self.root_revocation_path(session_id);
+        let id = session_id.to_owned();
+        tokio::task::spawn_blocking(move || Self::read_revocation(&path, &id)).await?
+    }
+
+    pub(super) fn read_revocation(
+        path: &Path,
+        session_id: &str,
+    ) -> io::Result<Option<DateTime<Utc>>> {
+        let directory = path
+            .parent()
+            .ok_or_else(|| invalid("missing Root revocation directory"))?;
+        match std::fs::symlink_metadata(directory) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(invalid("Root lifetime directory is not a real directory")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
         }
-        let Some(bytes) = read_regular(&self.root_revocation_path(session_id)).await? else {
-            return Ok(None);
-        };
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_file() => {}
+            Ok(_) => return Err(invalid("Root lifetime evidence is not a regular file")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        }
+        let bytes = std::fs::read(path)?;
         let evidence: RootRevocation = serde_json::from_slice(&bytes)
             .map_err(|error| invalid(format!("invalid Root revocation: {error}")))?;
         if evidence.version != 1 || evidence.session_id != session_id {

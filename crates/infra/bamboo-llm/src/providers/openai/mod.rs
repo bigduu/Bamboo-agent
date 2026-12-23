@@ -121,7 +121,7 @@ pub struct OpenAIProvider {
     default_reasoning_effort: Option<ReasoningEffort>,
     explicit_prompt_cache: bool,
     request_overrides: Option<RequestOverridesConfig>,
-    masking_config: KeywordMaskingConfig,
+    masking_config: crate::masking::ProviderMasking,
     wire_prefix_tracker: ResponsesWirePrefixTracker,
 }
 
@@ -196,7 +196,7 @@ impl OpenAIProvider {
             default_reasoning_effort: None,
             explicit_prompt_cache: true,
             request_overrides: None,
-            masking_config: KeywordMaskingConfig::default(),
+            masking_config: Default::default(),
             wire_prefix_tracker: ResponsesWirePrefixTracker::default(),
         }
     }
@@ -204,7 +204,7 @@ impl OpenAIProvider {
     /// Configure keyword masking applied as a last-moment scan of every outbound
     /// request body (see [`crate::masking`]).
     pub fn with_masking(mut self, masking_config: KeywordMaskingConfig) -> Self {
-        self.masking_config = masking_config;
+        self.masking_config = masking_config.into();
         self
     }
 
@@ -782,6 +782,18 @@ impl OpenAIProvider {
 
 #[async_trait]
 impl LLMProvider for OpenAIProvider {
+    fn masking_activity(&self) -> crate::masking::Activity {
+        self.masking_config.activity.snapshot()
+    }
+
+    fn holds_unchecked_media(&self) -> bool {
+        self.masking_config
+            .config
+            .presets_v2
+            .as_ref()
+            .is_some_and(|p| p.strict)
+    }
+
     async fn request_tool_selection(
         &self,
         model: &str,

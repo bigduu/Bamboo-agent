@@ -294,7 +294,7 @@ async fn state_first_section_edit_persists_and_can_be_switched_off() {
     )
     .await;
     assert!(base.get("effective_context_strategy").is_none());
-    assert_eq!(base["context_management"]["strategy"], "state_first");
+    assert_eq!(base["context_management"]["strategy"], "retrieval_window");
     let effective: Value = test::call_and_read_body_json(
         &app,
         test::TestRequest::get()
@@ -302,12 +302,12 @@ async fn state_first_section_edit_persists_and_can_be_switched_off() {
             .to_request(),
     )
     .await;
-    assert_eq!(effective["effective_context_strategy"], "state_first");
+    assert_eq!(effective["effective_context_strategy"], "retrieval_window");
     for strategy in [
-        "retrieval_window",
+        "state_first",
         "summary",
         "message_summary",
-        "state_first",
+        "retrieval_window",
     ] {
         let mut context = json!({"strategy":strategy});
         if strategy == "state_first" {
@@ -1217,7 +1217,10 @@ async fn compact_oversize_final_result_is_not_no_work() {
         fixture(ContextManagementStrategy::MessageSummary).await;
     configure_summary_route(&state).await;
     let n = session.messages.len();
-    session.messages[n - 2].content = " retain".repeat(48_000);
+    // The full Root tool catalog shares the 64k target. Leave room to
+    // actually run the reducer, between the small result and the 3,500-token
+    // response. Both the no-publication and successful retry paths matter.
+    session.messages[n - 2].content = " retain".repeat(46_000);
     state.storage.save_session(&session).await.unwrap();
     let app = test::init_service(App::new().app_data(state.clone()).configure(agent_routes)).await;
     for large in [true, false] {

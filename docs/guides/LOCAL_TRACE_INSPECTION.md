@@ -207,7 +207,7 @@ A reviewed, runnable portable example is in
 It reads JSON from stdin and keeps the last 1,000 distinct event IDs in the
 plugin data directory. This is an example, not a billing or durable audit system.
 
-## Durable Root usage receipts
+## Root usage receipts
 
 The ordinary native Root runner commits an accepted primary model stream's
 usage before publishing its terminal usage observation. V2 stores one
@@ -226,6 +226,20 @@ committed receipts. A bootstrap
 failure before an accepted stream still reports its diagnostic observation.
 If the process exits before committing a receipt, any counters it held in
 memory can be lost.
+
+A successful ordinary Root request for eligible native Read or Glob calls
+can publish its statistics by atomic rename without forcing the parent
+directory to disk. The writer still orders the file data, proves ownership,
+rejects a conflicting call ID and publishes before the usage event. A power
+failure can lose recent receipt names, so the per-run sum can undercount.
+There is no one-round bound on lost statistics after power loss. Explicit
+durable replay also syncs the directory. Calls with model usage hooks,
+mixed or effectful requests, failures, stops, final responses and Child
+calls keep the durable path. Tool intent and result checkpoints are separate.
+
+The session token budget gauge is a local display sample. A full channel
+or busy runner registry can skip it. Late subscribers see the most recent
+published sample. This does not affect budget enforcement or provider usage.
 
 ## Replay prompt frame changes locally
 

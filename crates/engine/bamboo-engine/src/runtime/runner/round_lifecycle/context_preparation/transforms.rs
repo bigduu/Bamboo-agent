@@ -87,6 +87,15 @@ pub(super) async fn apply_message_transforms_with_vision_budget(
         });
     }
     normalize_tool_chains(&mut prepared_context.messages, session_id);
+    if prepared_context.messages.iter().any(has_image_parts) {
+        let held = llm.holds_unchecked_media();
+        super::super::image_request::images(held);
+        if held {
+            return Err(AgentError::LLMNonRetryable(
+                bamboo_llm::masking::MEDIA_HOLD.into(),
+            ));
+        }
+    }
     match image_projection(config, llm.as_ref(), model_name).await {
         ImageProjection::Nonvision => {
             let has_images = prepared_context.messages.iter().any(has_image_parts);

@@ -12,7 +12,9 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use dashmap::DashMap;
 use futures::future::BoxFuture;
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex, OwnedMutexGuard, RwLock};
+#[cfg(test)]
+use tokio::sync::mpsc;
+use tokio::sync::{broadcast, oneshot, Mutex, OwnedMutexGuard, RwLock};
 use tokio_util::sync::CancellationToken;
 
 use bamboo_agent_core::storage::Storage;
@@ -32,6 +34,8 @@ use super::runner_state::AgentRunner;
 /// reconstruct authority from a persisted job.
 pub type QueueAdmissionCheck = dyn Fn() -> Result<(), String> + Send + Sync;
 
+mod queue;
+use queue::{spawn_queue, QueuePermit, SpawnQueue};
 mod startup;
 #[cfg(test)]
 mod watchdog_tests;
@@ -43,7 +47,7 @@ pub(crate) use startup::{notify_child_startup_blocked, ChildStartup};
 pub struct QueueCapacityReservation<'a> {
     scheduler: &'a SpawnScheduler,
     gate: Option<&'a AdmissionGate>,
-    permit: mpsc::Permit<'a, QueuedSpawnJob>,
+    permit: QueuePermit<'a>,
     startup: Option<ChildStartup>,
 }
 
@@ -134,6 +138,7 @@ pub(crate) struct ChildLaunch {
 }
 
 struct QueuedSpawnJob {
+    slot: tokio::sync::OwnedSemaphorePermit,
     launch: ChildLaunch,
     title: Option<String>,
     launch_generation: Option<u64>,
@@ -280,6 +285,10 @@ impl NativeTaskLiveness {
 
 pub(crate) const ROOT_CHILD_ADMISSION_LIMIT_MESSAGE: &str =
     "This Root has reached its native Child admission limit.";
+pub(crate) const ROOT_WAIT_CANCELLED_MESSAGE: &str =
+    "Child launch cancelled while waiting for Root admission.";
+pub(crate) const ROOT_CHILD_ACTIVATION_BUDGET_MESSAGE: &str =
+    "This Root has exhausted its cumulative Child activation budget.";
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -287,6 +296,10 @@ pub enum ChildPreparationError {
     /// The local admission check refused this attempt before creating an Actor activation.
     #[error("{}", ROOT_CHILD_ADMISSION_LIMIT_MESSAGE)]
     RootAdmissionLimit,
+    #[error("{}", ROOT_CHILD_ACTIVATION_BUDGET_MESSAGE)]
+    RootActivationBudget,
+    #[error("{}", ROOT_WAIT_CANCELLED_MESSAGE)]
+    RootWaitCancelled,
     #[error("{0}")]
     RequiresRecovery(String),
 }
@@ -342,6 +355,15 @@ pub trait ExternalChildRunner: Send + Sync {
     fn supports_native_child_startup(&self, _session: &Session) -> bool {
         false
     }
+
+    /// Split native setup by Root only when the selected backend can
+    /// wait for a local Root permit. All other queues remain sequential.
+    fn queues_native_root_admission(&self) -> bool {
+        false
+    }
+
+    /// Wake only the permit wait for this unstarted Child generation.
+    async fn cancel_native_root_wait(&self, _child: &Session) {}
 
     /// Read the current native owner and its last acknowledged renewal.
     fn native_task_liveness(
@@ -608,7 +630,7 @@ impl SpawnContext {
 
 #[derive(Clone)]
 pub struct SpawnScheduler {
-    tx: mpsc::Sender<QueuedSpawnJob>,
+    tx: SpawnQueue,
     ctx: SpawnContext,
     launch_locks: ChildLaunchLocks,
 }
@@ -701,11 +723,31 @@ impl SpawnScheduler {
     }
 
     pub fn new(ctx: SpawnContext) -> Self {
-        let (tx, mut rx) = mpsc::channel::<QueuedSpawnJob>(128);
-        let worker_ctx = ctx.clone();
+        let (tx, rx) = spawn_queue(queue::CAPACITY);
         let launch_locks = ChildLaunchLocks::default();
-        let worker_launch_locks = launch_locks.clone();
+        tokio::spawn(queue::dispatch(ctx.clone(), launch_locks.clone(), rx));
+        Self {
+            tx,
+            ctx,
+            launch_locks,
+        }
+    }
 
+    async fn run_queued_job(
+        worker_ctx: &SpawnContext,
+        worker_launch_locks: &ChildLaunchLocks,
+        queued: QueuedSpawnJob,
+    ) {
+        let QueuedSpawnJob {
+            slot,
+            launch,
+            title,
+            launch_generation,
+            announcement_ready,
+            start_published,
+            startup,
+        } = queued;
+        drop(slot);
         // The worker loop is a single point of failure for ALL child spawning:
         // if it unwinds, queued jobs are dropped with no completion published
         // and every later enqueue fails with "spawn scheduler is not running"
@@ -713,126 +755,106 @@ impl SpawnScheduler {
         // and await the JoinHandle — a panicking job is isolated, keeps the
         // worker alive, and still publishes a terminal error completion so the
         // waiting parent is woken instead of stranded.
-        tokio::spawn(async move {
-            while let Some(QueuedSpawnJob {
-                launch,
-                title,
-                launch_generation,
-                announcement_ready,
-                start_published,
-                startup,
-            }) = rx.recv().await
-            {
-                let job_ctx = worker_ctx.clone();
-                let job_for_panic = launch.job.clone();
-                let job_launch_locks = worker_launch_locks.clone();
-                let startup_for_job = startup.clone();
-                let handle = tokio::spawn(async move {
-                    let job = &launch.job;
-                    // The producer publishes Start before returning to the
-                    // tool. If it is aborted after queue admission, the worker
-                    // publishes Start before any child execution/completion.
-                    if let Some(startup) = &startup_for_job {
-                        startup.preparing();
-                    }
-                    let fallback_start =
-                        needs_fallback_start(announcement_ready, &start_published).await;
-                    if let Some(hook) = job_ctx.child_run_launch_hook.as_ref() {
-                        hook.before_queued_dequeue(job).await;
-                    }
-                    let launch_guard = if let Some(generation) = launch_generation {
-                        let guard = job_launch_locks.acquire(&job.child_session_id).await;
-                        if queued_launch_state(&job_ctx, job, generation, startup_for_job.as_ref())
-                            .await?
-                            != QueuedLaunchState::Eligible
-                        {
-                            if let Some(startup) = &startup_for_job {
-                                startup.finish();
-                            }
-                            return Ok(());
-                        }
-                        Some(guard)
-                    } else {
-                        None
-                    };
-                    if let Some(hook) = job_ctx.child_run_launch_hook.as_ref() {
-                        hook.before_queued_reservation(job).await;
-                    }
-                    if fallback_start {
-                        Self::prepare_child_launch(&job_ctx, job).await;
-                        job_ctx
-                            .replayable_event_publisher()
-                            .publish(
-                                &job.parent_session_id,
-                                AgentEvent::SubAgentStarted {
-                                    parent_session_id: job.parent_session_id.clone(),
-                                    child_session_id: job.child_session_id.clone(),
-                                    title,
-                                },
-                            )
-                            .await;
-                    }
-                    let report = startup_for_job
-                        .as_ref()
-                        .map(|startup| (startup.clone(), job_ctx.clone(), job.clone()));
-                    if let Err(err) = crate::sdk::spawn::run_spawn_job(
-                        job_ctx,
-                        launch,
-                        launch_guard,
-                        startup_for_job.clone(),
-                    )
-                    .await
-                    {
-                        tracing::warn!("spawn job failed: {}", err);
-                        if let Some((startup, ctx, job)) = report {
-                            startup.finish();
-                            startup.report(ctx, job);
-                        }
-                    } else if let Some(startup) = &startup_for_job {
-                        startup.finish_unless_native();
-                    }
-                    Ok(())
-                });
-                let failure = match handle.await {
-                    Ok(Ok(())) => continue,
-                    Ok(Err(error)) => error,
-                    Err(error) => format!("child spawn panicked: {error}"),
-                };
-                if let Some(startup) = startup {
-                    tracing::warn!(
-                        child_session_id = %job_for_panic.child_session_id,
-                        error = %failure,
-                        "could not confirm startup of the admitted Child"
-                    );
-                    startup.finish();
-                    startup.report(worker_ctx.clone(), job_for_panic);
-                    continue;
-                }
+        let job_ctx = worker_ctx.clone();
+        let job_for_panic = launch.job.clone();
+        let job_launch_locks = worker_launch_locks.clone();
+        let startup_for_job = startup.clone();
+        let handle = tokio::spawn(async move {
+            let job = &launch.job;
+            // The producer publishes Start before returning to the
+            // tool. If it is aborted after queue admission, the worker
+            // publishes Start before any child execution/completion.
+            if let Some(startup) = &startup_for_job {
+                startup.preparing();
+            }
+            let fallback_start = needs_fallback_start(announcement_ready, &start_published).await;
+            if let Some(hook) = job_ctx.child_run_launch_hook.as_ref() {
+                hook.before_queued_dequeue(job).await;
+            }
+            let launch_guard = if let Some(generation) = launch_generation {
+                let guard = job_launch_locks.acquire(&job.child_session_id).await;
+                if queued_launch_state(&job_ctx, job, generation, startup_for_job.as_ref()).await?
+                    != QueuedLaunchState::Eligible
                 {
-                    tracing::error!(
-                        parent_session_id = %job_for_panic.parent_session_id,
-                        child_session_id = %job_for_panic.child_session_id,
-                        error = %failure,
-                        "admitted spawn job failed; publishing terminal error completion"
-                    );
-                    let publisher = worker_ctx.replayable_event_publisher();
-                    publish_child_completion_parts(
-                        &publisher,
-                        worker_ctx.completion_handler.clone(),
-                        job_for_panic.parent_session_id.clone(),
-                        job_for_panic.child_session_id.clone(),
-                        "error".to_string(),
-                        Some(failure),
+                    if let Some(startup) = &startup_for_job {
+                        startup.finish();
+                    }
+                    return Ok(());
+                }
+                Some(guard)
+            } else {
+                None
+            };
+            if let Some(hook) = job_ctx.child_run_launch_hook.as_ref() {
+                hook.before_queued_reservation(job).await;
+            }
+            if fallback_start {
+                Self::prepare_child_launch(&job_ctx, job).await;
+                job_ctx
+                    .replayable_event_publisher()
+                    .publish(
+                        &job.parent_session_id,
+                        AgentEvent::SubAgentStarted {
+                            parent_session_id: job.parent_session_id.clone(),
+                            child_session_id: job.child_session_id.clone(),
+                            title,
+                        },
                     )
                     .await;
-                }
             }
+            let report = startup_for_job
+                .as_ref()
+                .map(|startup| (startup.clone(), job_ctx.clone(), job.clone()));
+            if let Err(err) = crate::sdk::spawn::run_spawn_job(
+                job_ctx,
+                launch,
+                launch_guard,
+                startup_for_job.clone(),
+            )
+            .await
+            {
+                tracing::warn!("spawn job failed: {}", err);
+                if let Some((startup, ctx, job)) = report {
+                    startup.finish();
+                    startup.report(ctx, job);
+                }
+            } else if let Some(startup) = &startup_for_job {
+                startup.finish_unless_native();
+            }
+            Ok(())
         });
-
-        Self {
-            tx,
-            ctx,
-            launch_locks,
+        let failure = match handle.await {
+            Ok(Ok(())) => return,
+            Ok(Err(error)) => error,
+            Err(error) => format!("child spawn panicked: {error}"),
+        };
+        if let Some(startup) = startup {
+            tracing::warn!(
+                child_session_id = %job_for_panic.child_session_id,
+                error = %failure,
+                "could not confirm startup of the admitted Child"
+            );
+            startup.finish();
+            startup.report(worker_ctx.clone(), job_for_panic);
+            return;
+        }
+        {
+            tracing::error!(
+                parent_session_id = %job_for_panic.parent_session_id,
+                child_session_id = %job_for_panic.child_session_id,
+                error = %failure,
+                "admitted spawn job failed; publishing terminal error completion"
+            );
+            let publisher = worker_ctx.replayable_event_publisher();
+            publish_child_completion_parts(
+                &publisher,
+                worker_ctx.completion_handler.clone(),
+                job_for_panic.parent_session_id.clone(),
+                job_for_panic.child_session_id.clone(),
+                "error".to_string(),
+                Some(failure),
+            )
+            .await;
         }
     }
 
@@ -1005,6 +1027,38 @@ impl SpawnScheduler {
         self.launch_locks.acquire(child_id).await
     }
 
+    /// Ordinary parent cancellation may arrive while the launch fence is
+    /// held across native admission. Interrupt only that generation's permit
+    /// wait. All durable cancellation still runs under the launch fence.
+    pub async fn lock_child_launch_for_cancel(&self, child_id: &str) -> ChildLaunchGuard {
+        let guard = self.launch_locks.acquire(child_id);
+        tokio::pin!(guard);
+        let interrupt = async {
+            let backend = &self.ctx.external_child_runner;
+            if !backend.queues_native_root_admission() {
+                return;
+            }
+            if let Ok(Some(child)) = self
+                .ctx
+                .agent
+                .storage()
+                .load_runtime_control_plane(child_id)
+                .await
+            {
+                if backend.supports_native_child_startup(&child)
+                    && ChildStartup::new(&child).is_some()
+                {
+                    backend.cancel_native_root_wait(&child).await;
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            guard = &mut guard => guard,
+            _ = interrupt => guard.await,
+        }
+    }
+
     pub async fn reconcile_cancelled_child_wait(&self, child: &Session) {
         if let Some(handler) = &self.ctx.completion_handler {
             handler.reconcile_cancelled_child_wait(child).await;
@@ -1092,7 +1146,7 @@ fn invoke_child_run_launch_hook(
 /// setup and `SubAgentStarted` run only for a committed queue entry, before
 /// the child execution starts.
 async fn reserve_and_send(
-    tx: &mpsc::Sender<QueuedSpawnJob>,
+    tx: &SpawnQueue,
     launch: ChildLaunch,
     title: Option<String>,
     gate: Option<&AdmissionGate>,
@@ -1115,9 +1169,9 @@ async fn reserve_and_send(
 }
 
 async fn reserve_queue_permit<'a>(
-    tx: &'a mpsc::Sender<QueuedSpawnJob>,
+    tx: &'a SpawnQueue,
     gate: Option<&AdmissionGate>,
-) -> Result<AdmissionCommit<mpsc::Permit<'a, QueuedSpawnJob>>, String> {
+) -> Result<AdmissionCommit<QueuePermit<'a>>, String> {
     if let Some(gate) = gate {
         if gate.is_committed() {
             return Ok(AdmissionCommit::AlreadyCommitted);
@@ -1139,7 +1193,7 @@ async fn reserve_queue_permit<'a>(
 }
 
 fn send_reserved(
-    permit: mpsc::Permit<'_, QueuedSpawnJob>,
+    permit: QueuePermit<'_>,
     launch: ChildLaunch,
     title: Option<String>,
     gate: Option<&AdmissionGate>,
@@ -1161,7 +1215,8 @@ fn send_reserved(
         if let Some(check) = admission_check {
             check()?;
         }
-        permit.send(QueuedSpawnJob {
+        permit.channel.send(QueuedSpawnJob {
+            slot: permit.slot,
             launch,
             title,
             launch_generation,
@@ -1617,7 +1672,7 @@ mod launch_hook_tests {
 
     #[tokio::test]
     async fn closed_scheduler_does_not_prepare_phantom_launch() {
-        let (tx, rx) = mpsc::channel(1);
+        let (tx, rx) = spawn_queue(1);
         drop(rx);
         let result = reserve_and_send(&tx, job(), None, None, None, None).await;
 
@@ -1626,7 +1681,7 @@ mod launch_hook_tests {
 
     #[tokio::test]
     async fn headless_child_cancel_before_commit_never_publishes_a_job() {
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = spawn_queue(1);
         let router = crate::SessionActivationRouter::new();
         let run = router.bind_headless_run("parent".into());
         let mut launch = job();
@@ -1645,18 +1700,10 @@ mod launch_hook_tests {
 
     #[tokio::test]
     async fn cancellation_while_waiting_for_queue_capacity_never_sends() {
-        let (tx, mut rx) = mpsc::channel(1);
-        let (_, announcement_ready) = oneshot::channel();
-        tx.send(QueuedSpawnJob {
-            launch: job(),
-            title: None,
-            launch_generation: None,
-            announcement_ready,
-            start_published: Arc::new(AtomicBool::new(false)),
-            startup: None,
-        })
-        .await
-        .unwrap();
+        let (tx, mut rx) = spawn_queue(1);
+        reserve_and_send(&tx, job(), None, None, None, None)
+            .await
+            .unwrap();
         let gate = Arc::new(AdmissionGate::default());
         let waiting = {
             let tx = tx.clone();
@@ -1684,8 +1731,32 @@ mod launch_hook_tests {
     }
 
     #[tokio::test]
+    async fn parked_root_jobs_keep_queue_backpressure_until_dispatch_or_shutdown() {
+        let (tx, mut rx) = spawn_queue(1);
+        reserve_and_send(&tx, job(), None, None, None, None)
+            .await
+            .unwrap();
+        let parked = rx.recv().await.unwrap();
+        let waiting = reserve_and_send(&tx, job(), None, None, None, None);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        drop(parked);
+        assert!(matches!(
+            waiting.await.unwrap(),
+            AdmissionCommit::Committed(_)
+        ));
+
+        let _parked = rx.recv().await.unwrap();
+        let waiting = reserve_and_send(&tx, job(), None, None, None, None);
+        tokio::pin!(waiting);
+        assert!(futures::poll!(&mut waiting).is_pending());
+        drop(rx);
+        assert_eq!(waiting.await.unwrap_err(), "spawn scheduler is not running");
+    }
+
+    #[tokio::test]
     async fn committed_queue_gate_does_not_enqueue_a_duplicate_job() {
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = spawn_queue(1);
         let gate = AdmissionGate::default();
         assert!(matches!(
             reserve_and_send(&tx, job(), None, Some(&gate), None, None)
@@ -1707,7 +1778,7 @@ mod launch_hook_tests {
     }
 
     async fn assert_expired_queue_check(gate: Option<&AdmissionGate>) {
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = spawn_queue(1);
         let _first = reserve_and_send(&tx, job(), None, None, None, None)
             .await
             .unwrap();
@@ -1758,7 +1829,7 @@ mod launch_hook_tests {
 
     #[tokio::test]
     async fn queue_admission_check_runs_once_for_successful_send() {
-        let (tx, mut rx) = mpsc::channel(1);
+        let (tx, mut rx) = spawn_queue(1);
         let gate = AdmissionGate::default();
         let calls = Arc::new(AtomicUsize::new(0));
         let check = {
@@ -1791,10 +1862,7 @@ mod launch_hook_tests {
     mod queue_capacity_revalidation {
         use super::*;
 
-        async fn reserve<'a>(
-            tx: &'a mpsc::Sender<QueuedSpawnJob>,
-            gate: &AdmissionGate,
-        ) -> mpsc::Permit<'a, QueuedSpawnJob> {
+        async fn reserve<'a>(tx: &'a SpawnQueue, gate: &AdmissionGate) -> QueuePermit<'a> {
             match reserve_queue_permit(tx, Some(gate)).await.unwrap() {
                 AdmissionCommit::Committed(permit) => permit,
                 _ => panic!("fresh gate must reserve without committing"),
@@ -1803,7 +1871,7 @@ mod launch_hook_tests {
 
         #[tokio::test]
         async fn reservation_does_not_commit_the_original_gate() {
-            let (tx, mut rx) = mpsc::channel(1);
+            let (tx, mut rx) = spawn_queue(1);
             let gate = AdmissionGate::default();
             let permit = reserve(&tx, &gate).await;
             assert!(!gate.is_committed());
@@ -1823,7 +1891,7 @@ mod launch_hook_tests {
 
         #[tokio::test]
         async fn preflight_error_keeps_pending_gate_and_releases_capacity() {
-            let (tx, mut rx) = mpsc::channel(1);
+            let (tx, mut rx) = spawn_queue(1);
             let gate = AdmissionGate::default();
             let permit = reserve(&tx, &gate).await;
             let error = send_reserved(
@@ -1848,7 +1916,7 @@ mod launch_hook_tests {
 
         #[tokio::test]
         async fn concurrent_commit_wins_over_a_late_preflight_error() {
-            let (tx, mut rx) = mpsc::channel(2);
+            let (tx, mut rx) = spawn_queue(2);
             let gate = AdmissionGate::default();
             let late = reserve(&tx, &gate).await;
             let first = reserve(&tx, &gate).await;
@@ -1886,7 +1954,7 @@ mod launch_hook_tests {
 
         #[tokio::test]
         async fn cancellation_wins_over_a_late_preflight_error() {
-            let (tx, mut rx) = mpsc::channel(1);
+            let (tx, mut rx) = spawn_queue(1);
             let gate = AdmissionGate::default();
             let permit = reserve(&tx, &gate).await;
             gate.cancel_if_pending();
@@ -1912,7 +1980,7 @@ mod launch_hook_tests {
 
         #[tokio::test]
         async fn successful_preflight_cannot_bypass_the_final_live_fence() {
-            let (tx, mut rx) = mpsc::channel(1);
+            let (tx, mut rx) = spawn_queue(1);
             let gate = AdmissionGate::default();
             let permit = reserve(&tx, &gate).await;
             let check = || Err("Ready policy expired during resource preflight".into());

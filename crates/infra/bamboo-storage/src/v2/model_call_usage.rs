@@ -9,8 +9,8 @@ use serde::{de::DeserializeOwned, Serialize};
 use uuid::Uuid;
 
 use super::{
-    durable_atomic_write_blocking, sync_parent_directory_entry_blocking, validate_session_id,
-    DurableWritePhase, SessionStoreV2,
+    sync_parent_directory_entry_blocking, validate_session_id, DurableWritePhase, SessionStoreV2,
+    StagedReplacement,
 };
 
 use crate::model_usage::{Breakdown, ModelUsageSummary};
@@ -52,11 +52,40 @@ fn read_receipt<T: DeserializeOwned>(
     Ok(Some(receipt))
 }
 
+// Only the directory flush is optional. Always order complete data before
+// rename, even for statistics. A durable replay syncs an existing receipt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Receipt {
+    Durable,
+    Observation,
+}
+
+fn order_receipt(file: &std::fs::File) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the borrowed file owns the descriptor for this call.
+        // F_BARRIERFSYNC takes no pointer argument.
+        if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_BARRIERFSYNC) } == 0 {
+            return Ok(());
+        }
+        let error = io::Error::last_os_error();
+        if !matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTSUP | libc::EINVAL | libc::ENOTTY)
+        ) {
+            return Err(error);
+        }
+    }
+    file.sync_all()
+}
+
 /// The calling writer job holds the physical guards through the revalidation,
 /// durable publication, and any failed-write cleanup.
 fn commit_receipt<T: DeserializeOwned + Serialize + PartialEq>(
     path: &Path,
     receipt: &T,
+    mode: Receipt,
     schema_version: impl FnOnce(&T) -> u8,
     revalidate: &dyn Fn() -> io::Result<()>,
 ) -> io::Result<()> {
@@ -72,13 +101,29 @@ fn commit_receipt<T: DeserializeOwned + Serialize + PartialEq>(
         // directory sync returned.
         return sync_parent_directory_entry_blocking(path);
     }
+    let started = std::time::Instant::now();
     let bytes = serde_json::to_vec(receipt)?;
-    durable_atomic_write_blocking(path, &bytes, |phase| {
+    let staged = StagedReplacement::prepare_for_publication(path, &bytes, None, order_receipt)?;
+    let prepared = std::time::Instant::now();
+    let mut checked = prepared;
+    let mut replaced = prepared;
+    staged.publish_with_directory_sync(mode == Receipt::Durable, |phase| {
         if phase == DurableWritePhase::BeforeReplace {
             revalidate()?;
+            checked = std::time::Instant::now();
+        } else if phase == DurableWritePhase::AfterReplace {
+            replaced = std::time::Instant::now();
         }
         Ok(())
-    })
+    })?;
+    tracing::debug!(target: "bamboo.session_persistence", phase = "model_usage_receipt",
+        prepare_us = prepared.duration_since(started).as_micros() as u64,
+        publish_us = prepared.elapsed().as_micros() as u64,
+        check_us = checked.duration_since(prepared).as_micros() as u64,
+        rename_us = replaced.duration_since(checked).as_micros() as u64,
+        parent_sync_us = replaced.elapsed().as_micros() as u64,
+        ?mode, "Model usage receipt published");
+    Ok(())
 }
 
 fn collect_run_usage<T: DeserializeOwned>(
@@ -111,7 +156,12 @@ impl SessionStoreV2 {
         &self,
         owner: &RootActorRuntimeWrite,
         call: ProviderModelCallUsage,
+        mode: Receipt,
     ) -> io::Result<()> {
+        let mode = match call.status {
+            bamboo_domain::ModelCallStatus::Success => mode,
+            _ => Receipt::Durable,
+        };
         validate_session_id(&owner.fence.actor_id)?;
         let path = self
             .sessions_dir
@@ -128,7 +178,13 @@ impl SessionStoreV2 {
         self.publish_root_actor_runtime_event_impl(
             owner,
             Box::new(move |revalidate| {
-                commit_receipt(&path, &receipt, |stored| stored.schema_version, revalidate)
+                commit_receipt(
+                    &path,
+                    &receipt,
+                    mode,
+                    |stored| stored.schema_version,
+                    revalidate,
+                )
             }),
         )
         .await
@@ -233,7 +289,13 @@ impl SessionStoreV2 {
         self.publish_child_actor_runtime_event_impl(
             owner,
             Box::new(move |revalidate| {
-                commit_receipt(&path, &receipt, |stored| stored.schema_version, revalidate)
+                commit_receipt(
+                    &path,
+                    &receipt,
+                    Receipt::Durable,
+                    |stored| stored.schema_version,
+                    revalidate,
+                )
             }),
         )
         .await
@@ -361,6 +423,58 @@ mod tests {
             created_at: session.created_at,
             conversation_generation: session.conversation_generation_observation(),
         }
+    }
+
+    #[tokio::test]
+    async fn observation_usage_is_atomic_replayable_and_fenced() {
+        let data = tempfile::tempdir().unwrap();
+        let store = SessionStoreV2::new(data.path().to_owned()).await.unwrap();
+        let root = Session::new("usage-observation", "synthetic-model");
+        store.save_session(&root).await.unwrap();
+        let owner = start(&store, &root, "observation-run").await;
+        let call = ProviderModelCallUsage {
+            call_id: Uuid::new_v4(),
+            provider_id: None,
+            model_id: None,
+            status: ModelCallStatus::Success,
+            usage: ProviderUsageEvidence::Unavailable,
+        };
+        store
+            .publish_root_observation_usage(&owner, call.clone())
+            .await
+            .unwrap();
+        let peer = SessionStoreV2::new(data.path().to_owned()).await.unwrap();
+        let found = peer
+            .load_root_model_call_usage(&root.id, call.call_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.call, call);
+        peer.commit_root_model_call_usage(&owner, call.clone())
+            .await
+            .unwrap();
+        let mut different = call.clone();
+        different.model_id = Some("changed".into());
+        let err = peer
+            .publish_root_observation_usage(&owner, different)
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        let mut stale = owner;
+        stale.fence.run_id = "stale".into();
+        let next = ProviderModelCallUsage {
+            call_id: Uuid::new_v4(),
+            ..call
+        };
+        assert!(peer
+            .publish_root_observation_usage(&stale, next.clone())
+            .await
+            .is_err());
+        assert!(store
+            .load_root_model_call_usage(&root.id, next.call_id)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

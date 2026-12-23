@@ -50,7 +50,7 @@ fn state(board: &Snapshot, t: &Ticket) -> String {
         assignment,
         t.current_submission,
         submitted,
-        crate::project_scan::dependencies_ready(board, t),
+        board.dependencies_ready(t),
         t.accepted_submission,
         request_seq
     ]))
@@ -69,12 +69,42 @@ fn proof(caller: &SessionCallerReference, board: &Snapshot, t: &Ticket, previous
     ]))
 }
 
+/// Include occupied slots only on the Supervisor's own capacity waits.
+/// Project Manager tokens must not expose other projects' activity.
+fn capacity_state(caller: &SessionCallerReference, board: &Snapshot, t: &Ticket) -> Option<String> {
+    if caller.session_id != board.binding.supervisor_session_id
+        || caller.authority_identity.is_ordinary()
+    {
+        return None;
+    }
+    Some(format!(
+        "slots-{}",
+        digest(json!([state(board, t), board.occupied_dispatch_slots()]))
+    ))
+}
+
+pub(crate) fn capacity_condition(
+    caller: &SessionCallerReference,
+    board: &Snapshot,
+    t: &Ticket,
+) -> Option<WaitCondition> {
+    with_state(caller, board, t, capacity_state(caller, board, t)?)
+}
+
 pub fn condition(
     caller: &SessionCallerReference,
     board: &Snapshot,
     t: &Ticket,
 ) -> Option<WaitCondition> {
-    let previous = state(board, t);
+    with_state(caller, board, t, state(board, t))
+}
+
+fn with_state(
+    caller: &SessionCallerReference,
+    board: &Snapshot,
+    t: &Ticket,
+    previous: String,
+) -> Option<WaitCondition> {
     let token = proof(caller, board, t, &previous);
     let target = format!("{}:{previous}:{token}", t.id);
     (target.len() <= 256).then_some(WaitCondition {
@@ -97,13 +127,24 @@ pub fn observe(
     let (Some(token), Some(previous), Some(id)) = (parts.next(), parts.next(), parts.next()) else {
         return Observation::Unavailable;
     };
-    if id != t.id || previous.len() != 32 || token.len() != 32 {
+    if id != t.id
+        || (previous.len() != 32 && !(previous.len() == 38 && previous.starts_with("slots-")))
+        || token.len() != 32
+    {
         return Observation::Unavailable;
     }
     if token != proof(caller, board, t, previous) {
         return Observation::RevisionChanged;
     }
-    if previous == state(board, t) {
+    let current = if previous.starts_with("slots-") {
+        let Some(current) = capacity_state(caller, board, t) else {
+            return Observation::Unavailable;
+        };
+        current
+    } else {
+        state(board, t)
+    };
+    if previous == current {
         Observation::Pending
     } else {
         Observation::Satisfied
@@ -137,26 +178,15 @@ fn current_submission<'a>(
     board: &'a Snapshot,
     t: &Ticket,
 ) -> Option<(&'a Submission, &'a Assignment)> {
-    let id = t.current_submission.as_ref()?;
-    let s = board.submissions.get(id)?;
-    if s.stale
-        || s.id != *id
-        || s.work_id != t.id
-        || s.generation != t.generation
-        || s.contract_revision != t.contract_revision
+    let current = board.outcome(&t.id)?;
+    if current.work.record_revision != t.record_revision
+        || current.work.current_submission != t.current_submission
+        || current.work.generation != t.generation
+        || current.work.contract_revision != t.contract_revision
     {
         return None;
     }
-    let attempt = board.assignments.get(&s.assignment_id)?;
-    if attempt.id != s.assignment_id
-        || attempt.work_id != t.id
-        || attempt.generation != s.generation
-        || attempt.contract_revision != s.contract_revision
-        || attempt.runtime.as_ref() != Some(&s.runtime)
-    {
-        return None;
-    }
-    Some((s, attempt))
+    Some((current.evidence?, current.attempt?))
 }
 
 /// A bounded projection of the exact current submission. Evidence is Worker
@@ -186,6 +216,7 @@ pub fn review(board: &Snapshot, t: &Ticket) -> Option<Value> {
         "truncated": s.evidence.len() > 4 || s.evidence.iter().take(4).any(|v| v.chars().nth(384).is_some()),
         "artifact_count": s.artifacts.len(),
         "verification": checks,
+        "assessment": crate::verification::assess(board,t),
         "process_stopped": attempt.process_stopped,
         "user_acceptance_required": t.contract.user_acceptance_required
     }))

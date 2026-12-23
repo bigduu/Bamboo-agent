@@ -77,9 +77,9 @@
 //! # Thread Safety
 //!
 //! All storage operations are thread-safe and can be called from multiple
-//! async tasks concurrently. Each standalone operation or bounded batch segment
-//! opens a connection on the blocking pool. Commands retain their individual
-//! transaction boundaries; a segment does not create an outer transaction.
+//! async tasks concurrently. Standalone operations open their own connections.
+//! The collector may reuse one idle writer between bounded segments. Commands
+//! retain individual transaction boundaries and run on the blocking pool.
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -105,6 +105,7 @@ mod batch;
 mod batch_probe;
 #[cfg(test)]
 mod batch_tests;
+mod collector_writer;
 mod writes;
 
 /// Result type for metrics storage operations.
@@ -270,6 +271,10 @@ pub trait MetricsStorage: Send + Sync {
         self.apply_batch(writes.into_iter().map(MetricsWrite::into_legacy).collect())
             .await
     }
+
+    /// Release any idle writer after the collector has drained its accepted work.
+    #[doc(hidden)]
+    async fn release_collector_writer(&self) {}
 
     /// Initializes the storage backend.
     ///
@@ -986,6 +991,7 @@ pub trait MetricsStorage: Send + Sync {
 pub struct SqliteMetricsStorage {
     /// Path to the SQLite database file
     db_path: PathBuf,
+    collector_writer: collector_writer::WriterSlot,
 }
 
 impl SqliteMetricsStorage {
@@ -1009,6 +1015,7 @@ impl SqliteMetricsStorage {
     pub fn new(db_path: impl AsRef<Path>) -> Self {
         Self {
             db_path: db_path.as_ref().to_path_buf(),
+            collector_writer: Default::default(),
         }
     }
 
@@ -1077,15 +1084,26 @@ impl MetricsStorage for SqliteMetricsStorage {
         &self,
         mutations: Vec<MetricsMutation>,
     ) -> MetricsResult<Vec<MetricsResult<()>>> {
-        self.apply_mutations(mutations.into_iter().map(MetricsWrite::Ordinary).collect())
-            .await
+        self.apply_mutations(
+            mutations.into_iter().map(MetricsWrite::Ordinary).collect(),
+            None,
+        )
+        .await
     }
 
     async fn apply_collector_batch(
         &self,
         writes: Vec<MetricsWrite>,
     ) -> MetricsResult<Vec<MetricsResult<()>>> {
-        self.apply_mutations(writes).await
+        self.apply_mutations(writes, Some(&self.collector_writer))
+            .await
+    }
+
+    async fn release_collector_writer(&self) {
+        let writer = self.collector_writer.clone();
+        if let Err(error) = tokio::task::spawn_blocking(move || writer.release()).await {
+            tracing::warn!(%error, "SQLite metrics writer cleanup failed");
+        }
     }
 
     async fn init(&self) -> MetricsResult<()> {
@@ -2492,6 +2510,7 @@ impl MetricsStorage for SqliteMetricsStorage {
 /// - Database file cannot be opened
 /// - PRAGMA settings fail to apply
 fn open_connection(path: &Path) -> MetricsResult<Connection> {
+    let started = std::time::Instant::now();
     #[cfg(test)]
     batch_probe::before_open(path)?;
     if let Some(parent) = path.parent() {
@@ -2513,6 +2532,8 @@ fn open_connection(path: &Path) -> MetricsResult<Connection> {
     connection.set_prepared_statement_cache_capacity(32);
     #[cfg(test)]
     batch_probe::opened(path);
+    tracing::debug!(target: "bamboo.metrics_sqlite", phase = "metrics_open",
+        open_us = started.elapsed().as_micros() as u64, "SQLite metrics connection opened");
     Ok(connection)
 }
 
@@ -3395,7 +3416,13 @@ fn with_immediate_transaction<T>(
         return operation();
     }
 
+    let started = std::time::Instant::now();
     connection.execute_batch("BEGIN IMMEDIATE")?;
+    let wait = started.elapsed();
+    if wait.as_millis() > 0 {
+        tracing::debug!(target: "bamboo.metrics_sqlite", phase = "metrics_begin_wait",
+            wait_us = wait.as_micros() as u64, "SQLite metrics transaction acquired");
+    }
     match operation() {
         Ok(value) => match connection.execute_batch("COMMIT") {
             Ok(()) => {

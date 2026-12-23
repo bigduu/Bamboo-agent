@@ -11,7 +11,7 @@ use bamboo_engine::events::{
     account_sink::ReservedAccountEvent, PreparedRootActorEvent, RootActorEventPublication,
 };
 use bamboo_engine::execution::event_forwarder::{
-    capture_root_startup_transport, interrupt_root_on_authority_loss,
+    capture_root_startup_transport, interrupt_root_on_authority_loss, publish_budget_gauge,
 };
 use bamboo_engine::execution::{history_commit_barrier, HistoryCommitBarrier};
 use bamboo_engine::gold_auto_answer::{maybe_auto_answer_pending_question, GoldAutoAnswerOutcome};
@@ -222,6 +222,12 @@ pub(crate) fn spawn_event_forwarder_with_root_actor(
             let mut tool_event_display = NativeToolEventDisplay::default();
             while let Some(event) = mpsc_rx.recv().await {
                 match &event {
+                    AgentEvent::TokenBudgetUpdated { usage } => {
+                        if !publish_budget_gauge(&state.agent_runners, &session_id, &run_id, &publication, &session_tx, usage.clone()) {
+                            return;
+                        }
+                        continue;
+                    }
                     AgentEvent::VisibleMessageStart {
                         message_id,
                         created_at,
@@ -258,8 +264,7 @@ pub(crate) fn spawn_event_forwarder_with_root_actor(
                     );
                     continue;
                 }
-                let needs_runner_update = is_critical_event(&event)
-                    || matches!(&event, AgentEvent::TokenBudgetUpdated { .. });
+                let needs_runner_update = is_critical_event(&event);
                 let tool_activity = match &event {
                     AgentEvent::ToolStart { tool_name, .. } => Some((tool_name.clone(), "begin".into())),
                     AgentEvent::ToolLifecycle { tool_name, phase, .. } => Some((tool_name.clone(), phase.clone())),
@@ -280,7 +285,6 @@ pub(crate) fn spawn_event_forwarder_with_root_actor(
                     Ok(prepared) if needs_runner_update || tool_activity.is_some() => {
                         prepared.publish_to_runner(state.agent_runners.clone(), &session_id, &run_id, move |runner, account| {
                             if is_critical_event(&event) { runner.push_critical_event(event.clone()); }
-                            if matches!(&event, AgentEvent::TokenBudgetUpdated { .. }) { runner.last_budget_event = Some(event.clone()); }
                             let forward = || {
                                 if let Some(account) = account { account.enqueue(); }
                                 let _ = publish_tx.send(event);

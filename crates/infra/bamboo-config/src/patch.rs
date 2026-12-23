@@ -2377,6 +2377,59 @@ mod tests {
         .is_err());
     }
 
+    #[test]
+    fn root_admission_wait_defaults_to_bounded_queue_and_allows_explicit_zero() {
+        let current = Config::default();
+        assert_eq!(
+            current.subagents().effective_root_admission_wait_ms(),
+            20_000
+        );
+        for (value, expected) in [(0, 0), (12, 12), (45_000, 30_000)] {
+            let configured = merge_and_deserialize(
+                &current,
+                json!({"subagents": {"root_admission_wait_ms": value}}),
+            );
+            assert_eq!(
+                configured.subagents().effective_root_admission_wait_ms(),
+                expected
+            );
+            let cleared = merge_and_deserialize(
+                &configured,
+                json!({"subagents": {"root_admission_wait_ms": null}}),
+            );
+            assert_eq!(cleared.subagents().root_admission_wait_ms, None);
+            assert_eq!(
+                cleared.subagents().effective_root_admission_wait_ms(),
+                20_000
+            );
+        }
+    }
+
+    #[test]
+    fn cumulative_root_budgets_are_optional_positive_and_clearable() {
+        for field in [
+            "max_child_births_per_root",
+            "max_child_activations_per_root",
+        ] {
+            let current = Config::default();
+            assert!(serde_json::to_value(current.subagents())
+                .unwrap()
+                .get(field)
+                .is_none());
+            let configured = merge_and_deserialize(&current, json!({"subagents": {(field): 12}}));
+            assert_eq!(
+                serde_json::to_value(configured.subagents()).unwrap()[field],
+                12
+            );
+            let cleared = merge_and_deserialize(&configured, json!({"subagents": {(field): null}}));
+            assert!(serde_json::to_value(cleared.subagents())
+                .unwrap()
+                .get(field)
+                .is_none());
+            assert!(serde_json::from_value::<crate::SubagentsConfig>(json!({(field): 0})).is_err());
+        }
+    }
+
     // ── #505: secret-field composition (intents recognize null as clear) ──
 
     #[test]

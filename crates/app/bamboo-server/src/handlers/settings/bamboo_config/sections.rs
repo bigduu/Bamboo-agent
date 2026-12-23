@@ -609,6 +609,7 @@ pub async fn put_mcp_section(
 /// Read any non-secret typed section through the process-owned facade. The
 /// provider/MCP names retain their stricter diagnostic projections above.
 pub async fn get_typed_section(
+    req: HttpRequest,
     app_state: web::Data<AppState>,
     path: web::Path<String>,
 ) -> Result<HttpResponse, AppError> {
@@ -629,6 +630,7 @@ pub async fn get_typed_section(
         }
         _ => {
             let _io = app_state.config_io_lock.lock().await;
+            require_policy_owner(&app_state, &req, id).await?;
             let facade = app_state.config_facade.as_ref().ok_or_else(|| {
                 AppError::BadRequest(
                     "typed sections require the modular configuration facade".to_string(),
@@ -638,15 +640,56 @@ pub async fn get_typed_section(
                 .registry()
                 .envelope_value(id)
                 .map_err(|error| map_mutation_error(ConfigSectionMutationError::Store(error)))?;
-            Ok(HttpResponse::Ok().json(envelope))
+            Ok(HttpResponse::Ok()
+                .insert_header(("Cache-Control", "no-store"))
+                .json(envelope))
         }
     }
+}
+
+pub(super) async fn require_policy_owner(
+    state: &web::Data<AppState>,
+    req: &HttpRequest,
+    id: SectionId,
+) -> Result<(), AppError> {
+    if id == SectionId::ModelPolicy
+        && !crate::handlers::agent::actor_snapshot::host_owner_authorized(state, req).await
+    {
+        return Err(AppError::Unauthorized(
+            "host_authentication_required".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Bind the owner grant to the same generation as the model-policy CAS.
+/// Pass the guard into the existing cancellation-safe publication transaction.
+pub(super) async fn commit_ordinary_section(
+    state: &web::Data<AppState>,
+    req: &HttpRequest,
+    id: SectionId,
+    revision: u64,
+    data: Value,
+) -> Result<SectionEnvelope<Value>, AppError> {
+    if id == SectionId::ModelPolicy {
+        let io = state.config_io_lock.clone().lock_owned().await;
+        require_policy_owner(state, req, id).await?;
+        return state
+            .put_dependent_ordinary_section(id, revision, data, io)
+            .await
+            .map_err(map_mutation_error);
+    }
+    state
+        .put_ordinary_section(id, revision, data)
+        .await
+        .map_err(map_mutation_error)
 }
 
 /// Replace one typed ordinary section with revision/CAS semantics. Provider,
 /// MCP and credential mutations stay on their runtime-staged or secret-only
 /// endpoints.
 pub async fn put_typed_section(
+    req: HttpRequest,
     app_state: web::Data<AppState>,
     path: web::Path<String>,
     payload: web::Json<PutTypedSectionRequest>,
@@ -658,10 +701,14 @@ pub async fn put_typed_section(
         ));
     }
     let payload = payload.into_inner();
-    let committed = app_state
-        .put_ordinary_section(id, payload.expected_revision, payload.data)
-        .await
-        .map_err(map_mutation_error)?;
+    let committed = commit_ordinary_section(
+        &app_state,
+        &req,
+        id,
+        payload.expected_revision,
+        payload.data,
+    )
+    .await?;
     Ok(HttpResponse::Ok().json(committed))
 }
 
@@ -722,15 +769,14 @@ pub async fn reset_typed_section(
         }
         ordinary => {
             let candidate = default_section_value(ordinary)?;
-            let committed = app_state
-                .put_ordinary_section(ordinary, expected_revision, candidate)
-                .await
-                .map_err(map_mutation_error)?;
+            let committed =
+                commit_ordinary_section(&app_state, &req, ordinary, expected_revision, candidate)
+                    .await?;
             return Ok(HttpResponse::Ok().json(committed));
         }
     }
 
-    get_typed_section(app_state, web::Path::from(name)).await
+    get_typed_section(req, app_state, web::Path::from(name)).await
 }
 
 fn cluster_reset_response(

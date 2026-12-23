@@ -112,7 +112,7 @@ pub struct GeminiProvider {
     summary_reasoning: crate::summary_reasoning::SummaryReasoning,
     default_reasoning_effort: Option<ReasoningEffort>,
     request_overrides: Option<RequestOverridesConfig>,
-    masking_config: KeywordMaskingConfig,
+    masking_config: crate::masking::ProviderMasking,
     #[cfg(feature = "litellm-wire-types")]
     litellm_wire_types: bool,
 }
@@ -128,7 +128,7 @@ impl GeminiProvider {
             summary_reasoning: Default::default(),
             default_reasoning_effort: None,
             request_overrides: None,
-            masking_config: KeywordMaskingConfig::default(),
+            masking_config: Default::default(),
             #[cfg(feature = "litellm-wire-types")]
             litellm_wire_types: false,
         }
@@ -152,7 +152,7 @@ impl GeminiProvider {
     /// Configure keyword masking applied as a last-moment scan of every outbound
     /// request body (see [`crate::masking`]).
     pub fn with_masking(mut self, masking_config: KeywordMaskingConfig) -> Self {
-        self.masking_config = masking_config;
+        self.masking_config = masking_config.into();
         self
     }
 
@@ -276,16 +276,24 @@ pub(super) fn build_gemini_request_body(
 
 #[async_trait]
 impl LLMProvider for GeminiProvider {
+    fn masking_activity(&self) -> crate::masking::Activity {
+        self.masking_config.activity.snapshot()
+    }
+
+    fn holds_unchecked_media(&self) -> bool {
+        self.masking_config
+            .config
+            .presets_v2
+            .as_ref()
+            .is_some_and(|p| p.strict)
+    }
+
     #[cfg(feature = "litellm-wire-types")]
     fn native_transcript_protocol(&self, model: &str) -> Option<bamboo_domain::ProviderProtocol> {
         // Raw native parts cannot be replayed exactly if operator patches or
         // keyword masking are allowed to rewrite them.
         (self.litellm_wire_types
-            && !self
-                .masking_config
-                .entries
-                .iter()
-                .any(|entry| entry.enabled)
+            && !self.masking_config.config.active()
             && !request_overrides::gemini_contents_overridden(
                 self.request_overrides.as_ref(),
                 model,

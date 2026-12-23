@@ -762,6 +762,8 @@ impl AgentBuilder {
             bamboo_storage::RootChildBudget {
                 max_descendants: config.subagents().max_descendants_per_root,
                 max_active: config.subagents().max_admitted_per_root,
+                max_births: config.subagents().max_child_births_per_root,
+                max_activations: config.subagents().max_child_activations_per_root,
             }
         };
         let store = Arc::new(

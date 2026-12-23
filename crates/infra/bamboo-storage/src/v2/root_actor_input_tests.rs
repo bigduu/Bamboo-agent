@@ -1615,3 +1615,468 @@ async fn root_receipt_claim_rejects_stale_actor_and_lease_beyond_actor_deadline(
     let backlog = f.raw.inspect(ROOT).await.unwrap();
     assert_eq!((backlog.pending, backlog.claimed), (1, 0));
 }
+
+#[tokio::test]
+async fn incremental_active_root_is_readable_before_and_after_background_snapshot() -> io::Result<()>
+{
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let path = f.directory().join("session.json");
+    let mut session = f.base.clone();
+    let mut run = bamboo_domain::AgentRuntimeState::new("run-a");
+    run.status = bamboo_domain::AgentStatusState::Running;
+    session.agent_runtime_state = Some(run);
+    for i in 0..3 {
+        session.add_message(Message::assistant(format!("checkpoint {i}"), None));
+        session.metadata.insert("live-round".into(), i.to_string());
+        f.a.save_root_actor_runtime(&f.owner, &session, false, f.publisher())
+            .await?;
+        let stored = std::fs::read(&path)?;
+        assert!(stored.contains(&0));
+        if i == 2 {
+            let marker = std::fs::read(f.directory().join(RUNTIME_SIDECAR_FILE))?;
+            assert!(joint_runtime::linked(&marker), "expected joint transaction");
+            let mut wrong = session.clone();
+            wrong.agent_runtime_state.as_mut().unwrap().run_id = "another run".into();
+            assert!(joint_runtime::project(&wrong, &marker).is_err());
+            assert_eq!(
+                f.b.read_runtime_sidecar(ROOT).await?.unwrap().metadata["live-round"],
+                "2"
+            );
+        }
+        let loaded = f.b.load_session(ROOT).await?.unwrap();
+        assert_eq!(loaded.metadata["live-round"], i.to_string());
+        assert_eq!(loaded.messages.len(), session.messages.len());
+        assert_eq!(
+            loaded.messages.last().unwrap().content,
+            format!("checkpoint {i}")
+        );
+    }
+    let before = cold_main::read(&path).await?;
+    f.a.flush_search_index().await;
+    assert!(!std::fs::read(&path)?.contains(&0));
+    assert_eq!(cold_main::read(&path).await?, before);
+    assert!(!joint_runtime::linked(&std::fs::read(
+        f.directory().join(RUNTIME_SIDECAR_FILE)
+    )?));
+    let reopened = SessionStoreV2::new(f.a.bamboo_home_dir.clone()).await?;
+    assert_eq!(
+        reopened.load_session(ROOT).await?.unwrap().messages.len(),
+        4
+    );
+    let side = f.directory().join(RUNTIME_SIDECAR_FILE);
+    let valid = std::fs::read(&side)?;
+    for broken in [b"\0BRT".as_slice(), b"\0BRT9[]"] {
+        std::fs::write(&side, broken)?;
+        let result = reopened.read_runtime_sidecar(ROOT).await;
+        std::fs::write(&side, &valid)?;
+        assert!(matches!(result, Err(e) if e.kind() == io::ErrorKind::InvalidData));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn root_input_observation_only_elides_an_empty_initialized_queue() {
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let empty = || async {
+        f.a.inspect_root_input(&f.owner, f.bound.as_ref())
+            .await
+            .unwrap()
+            .1
+    };
+    assert!(!empty().await, "pending input");
+    let claim = f.claim(LeaseDuration::seconds(15)).await;
+    assert!(!empty().await, "leased input");
+    f.checkpoint(&claim).await.unwrap();
+    assert!(empty().await);
+    assert!(
+        !f.a.inspect_root_input(&f.owner, f.raw.as_ref())
+            .await
+            .unwrap()
+            .1
+    );
+    let dir = f.directory().join("inbox");
+    let watermark = dir.join("interrupt-generation");
+    let original = std::fs::read(&watermark).unwrap();
+    std::fs::write(&watermark, b"0").unwrap();
+    assert!(!empty().await, "incomplete upgrade");
+    std::fs::write(&watermark, original).unwrap();
+    let unknown = dir.join("cur/unknown");
+    std::fs::write(&unknown, b"?").unwrap();
+    assert!(!empty().await);
+    std::fs::remove_file(unknown).unwrap();
+    let lock = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .open(dir.join(".session-inbox.lock"))
+        .unwrap();
+    fs2::FileExt::lock_exclusive(&lock).unwrap();
+    assert!(!tokio::time::timeout(WAIT, empty()).await.unwrap());
+    drop(lock);
+    assert!(empty().await);
+    let other = crate::FileSessionInbox::new(f.b.clone(), SessionInboxLimits::default());
+    let next = SessionMessageEnvelope::user_input(ROOT, "from another store");
+    let delivery = other.deliver(&next).await.unwrap();
+    assert!(!empty().await);
+    // Physical presence alone never authorizes activation.
+    assert!(f
+        .bound
+        .claim_root_input(ROOT, "run-a", None, &SessionInboxConsumerId::new())
+        .await
+        .unwrap()
+        .is_none());
+    other
+        .mark_activation_eligible(
+            ROOT,
+            delivery.generation,
+            SessionActivationPolicy::InterruptSpecificWait,
+        )
+        .await
+        .unwrap();
+    assert!(!empty().await);
+    let claimed = f
+        .bound
+        .claim_root_input(ROOT, "run-a", None, &SessionInboxConsumerId::new())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(claimed.claim.envelope, next);
+}
+
+#[tokio::test]
+async fn root_input_observation_rejects_superseded_owner_even_when_empty() {
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let claim = f.claim(LeaseDuration::seconds(15)).await;
+    f.checkpoint(&claim).await.unwrap();
+    let mut stale = f.owner.clone();
+    stale.fence.attempt += 1;
+    let inbox = f.a.bind_root_actor_inbox(&stale, f.raw.clone()).unwrap();
+    assert!(f
+        .a
+        .inspect_root_input(&stale, inbox.as_ref())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn cancelled_root_input_observation_never_claims_or_blocks_the_next_reader() {
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let guard =
+        f.a.acquire_session_write_lock(ROOT, SaveKind::Full)
+            .await
+            .unwrap();
+    {
+        let blocked = f.a.inspect_root_input(&f.owner, f.bound.as_ref());
+        assert!(tokio::time::timeout(Duration::from_millis(30), blocked)
+            .await
+            .is_err());
+    }
+    drop(guard);
+    let (_, empty) = tokio::time::timeout(WAIT, f.a.inspect_root_input(&f.owner, f.bound.as_ref()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!empty);
+    f.assert_unadmitted().await;
+    let claim = f.claim(LeaseDuration::seconds(15)).await;
+    f.checkpoint(&claim).await.unwrap();
+    assert!(
+        f.a.inspect_root_input(&f.owner, f.bound.as_ref())
+            .await
+            .unwrap()
+            .1
+    );
+}
+
+#[tokio::test]
+async fn root_input_observation_is_bound_but_a_claim_still_rejects_ambiguous_placement(
+) -> io::Result<()> {
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let claim = f.claim(LeaseDuration::seconds(15)).await;
+    f.checkpoint(&claim).await?;
+    let next = SessionMessageEnvelope::user_input(ROOT, "second");
+    let duplicate = f.a.sessions_dir.join("other").join("children").join(ROOT);
+    std::fs::create_dir_all(&duplicate)?;
+    let main = duplicate.join("session.json");
+    std::fs::write(&main, b"{}")?;
+    // No global lookup is needed to observe an empty, already bound queue.
+    assert!(
+        f.a.inspect_root_input(&f.owner, f.bound.as_ref())
+            .await
+            .unwrap()
+            .1
+    );
+    assert!(f.a.inspect_actor(ROOT).await.is_err());
+    std::fs::remove_file(&main)?;
+    f.raw.deliver(&next).await.unwrap();
+    std::fs::write(main, b"{}")?;
+    assert!(f
+        .a
+        .inspect_root_input(&f.owner, f.bound.as_ref())
+        .await
+        .is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn root_input_observation_never_recreates_missing_authority() -> io::Result<()> {
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let claim = f.claim(LeaseDuration::seconds(15)).await;
+    f.checkpoint(&claim).await?;
+    let marker = f.directory().join("actor-authority.initialized.json");
+    std::fs::remove_file(&marker)?;
+    assert!(f
+        .a
+        .inspect_root_input(&f.owner, f.bound.as_ref())
+        .await
+        .is_err());
+    assert!(!marker.exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn root_input_observation_refreshes_each_control_revision_even_when_empty() {
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let claim = f.claim(LeaseDuration::seconds(15)).await;
+    f.checkpoint(&claim).await.unwrap();
+    let mut current = f.b.load_session(ROOT).await.unwrap().unwrap();
+    for title in ["first live update", "second live update"] {
+        current.title = title.into();
+        current.metadata_version += 1;
+        f.b.save_runtime_state(&current).await.unwrap();
+        let (observed, _) =
+            f.a.inspect_root_input(&f.owner, f.bound.as_ref())
+                .await
+                .unwrap();
+        assert_eq!(
+            observed.actor.observed_metadata_version,
+            current.metadata_version
+        );
+    }
+    assert!(
+        f.a.inspect_root_input(&f.owner, f.bound.as_ref())
+            .await
+            .unwrap()
+            .1
+    );
+    current.metadata_version += 2;
+    f.b.save_runtime_state(&current).await.unwrap();
+    assert!(matches!(
+        f.a.inspect_root_input(&f.owner, f.bound.as_ref()).await,
+        Err(bamboo_domain::ActorDirectoryError::ProjectTransitionBlocked)
+    ));
+}
+
+#[tokio::test]
+async fn empty_root_turn_checks_the_current_pair_and_never_consumes_input() -> io::Result<()> {
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let observe = || f.a.observe_empty_root_turn(&f.owner, f.bound.as_ref());
+    assert!(observe().await.unwrap().is_none());
+    let claim = f.claim(LeaseDuration::seconds(15)).await;
+    assert!(observe().await.unwrap().is_none());
+    f.checkpoint(&claim).await?;
+    assert!(f
+        .a
+        .observe_empty_root_turn(&f.owner, f.raw.as_ref())
+        .await
+        .unwrap()
+        .is_none());
+    let (_, latest) = observe().await.unwrap().unwrap();
+    let mut disk = f.b.load_session(ROOT).await?.unwrap();
+    assert_eq!(serde_json::to_value(&latest)?, serde_json::to_value(&disk)?);
+
+    disk.metadata_version += 1;
+    disk.title = "changed during a tool".into();
+    f.b.save_runtime_state(&disk).await?;
+    assert!(
+        observe().await.unwrap().is_none(),
+        "directory must advance the control revision"
+    );
+    f.a.inspect_actor(ROOT).await.unwrap();
+    let (entry, updated) = observe().await.unwrap().unwrap();
+    assert_eq!(updated.title, disk.title);
+    assert_eq!(entry.actor.observed_metadata_version, disk.metadata_version);
+
+    let proof = f
+        .directory()
+        .join(root_context::ROOT_TOOL_AUTHORITY_PROOF_FILE);
+    let original = std::fs::read(&proof)?;
+    std::fs::write(&proof, b"{}")?;
+    assert!(
+        observe().await.is_err(),
+        "actor ownership alone cannot grant tools"
+    );
+    assert_eq!(std::fs::read(&proof)?, b"{}");
+    std::fs::write(&proof, original)?;
+    let next = SessionMessageEnvelope::user_input(ROOT, "next");
+    f.raw.deliver(&next).await.unwrap();
+    assert!(observe().await.unwrap().is_none());
+    assert!(observe().await.unwrap().is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn running_checkpoint_rechecks_owner_proof_and_revocation_before_publication(
+) -> io::Result<()> {
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let mut live = f.base.clone();
+    let mut run = bamboo_domain::AgentRuntimeState::new("run-a");
+    run.status = bamboo_domain::AgentStatusState::Running;
+    live.agent_runtime_state = Some(run);
+    live.add_message(Message::assistant("private until confirmed", None));
+    let main = f.directory().join("session.json");
+    let bytes = std::fs::read(&main)?;
+    let proof = f
+        .directory()
+        .join(root_context::ROOT_TOOL_AUTHORITY_PROOF_FILE);
+    let original = std::fs::read(&proof)?;
+    let mut stale = f.owner.clone();
+    stale.fence.lease_epoch += 1;
+    for case in 0..3 {
+        let owner = match case {
+            0 => &stale,
+            1 => {
+                std::fs::write(&proof, b"{}")?;
+                &f.owner
+            }
+            _ => {
+                std::fs::write(&proof, &original)?;
+                assert!(f.b.revoke_root_lifetime(ROOT).await?);
+                &f.owner
+            }
+        };
+        let mut candidate = live.clone();
+        let bound = crate::session_merge::LockedSessionStore::new(f.a.clone())
+            .bind_root_actor_writer(owner.clone(), f.publisher())?;
+        assert!(bound
+            .checkpoint_runtime_session(&mut candidate)
+            .await
+            .is_err());
+        assert_eq!(
+            serde_json::to_value(&candidate)?,
+            serde_json::to_value(&live)?
+        );
+        assert_eq!(std::fs::read(&main)?, bytes);
+        assert!(f.publications.lock().unwrap().is_empty());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn registered_root_shares_only_validated_main_during_one_activation() -> io::Result<()> {
+    struct Heartbeat;
+    #[async_trait::async_trait]
+    impl bamboo_domain::RootActorHeartbeat for Heartbeat {
+        async fn renew_if_due(&self) -> Result<(), bamboo_domain::ActorDirectoryError> {
+            Ok(())
+        }
+    }
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let heartbeat: Arc<dyn bamboo_domain::RootActorHeartbeat> = Arc::new(Heartbeat);
+    let registration =
+        f.a.register_root_heartbeat(&f.owner, Arc::downgrade(&heartbeat));
+    let mut live = f.base.clone();
+    let mut run = bamboo_domain::AgentRuntimeState::new("run-a");
+    run.status = bamboo_domain::AgentStatusState::Running;
+    run.set_permission_mode(bamboo_domain::SessionPermissionMode::Auto);
+    live.agent_runtime_state = Some(run);
+    live.add_message(Message::assistant("confirmed", None));
+    bamboo_domain::RootCheckpointWriter::checkpoint_running_root(
+        f.a.as_ref(),
+        &f.owner,
+        Box::new(live),
+        f.publisher(),
+    )
+    .await?;
+    let path = f.directory().join("session.json");
+    assert!(std::fs::read(&path)?.contains(&0));
+    let proof = |owner| f.a.root_executions.proof(f.directory(), owner).main_proof();
+    let snapshot = proof(&f.owner).snapshot(&path)?;
+    assert_eq!(snapshot.messages.last().unwrap().content, "confirmed");
+    assert!(proof(&f.owner).fields(&path)?.messages.is_empty());
+    let runtime = f.directory().join(RUNTIME_SIDECAR_FILE);
+    let marker = joint_runtime::reference(&snapshot)?.unwrap();
+    std::fs::write(&runtime, &marker)?;
+    f.a.publish_root_observation_usage(
+        &f.owner,
+        bamboo_domain::ProviderModelCallUsage {
+            call_id: uuid::Uuid::new_v4(),
+            provider_id: None,
+            model_id: None,
+            status: bamboo_domain::ModelCallStatus::Success,
+            usage: bamboo_domain::ProviderUsageEvidence::Unavailable,
+        },
+    )
+    .await?;
+    let control =
+        f.a.load_tool_control_plane(ROOT, Some(&f.owner))
+            .await?
+            .unwrap();
+    let plain = f.b.load_runtime_control_plane(ROOT).await?.unwrap();
+    assert_eq!(
+        serde_json::to_value(control.as_ref())?,
+        serde_json::to_value(&plain)?
+    );
+
+    // A receipt can precede a control-only edit. The same active Main proof
+    // must never hide a changed Runtime or a damaged link.
+    assert_eq!(
+        plain
+            .agent_runtime_state
+            .as_ref()
+            .unwrap()
+            .effective_permission_mode(),
+        bamboo_domain::SessionPermissionMode::Auto
+    );
+    let mut updated = plain;
+    updated
+        .agent_runtime_state
+        .as_mut()
+        .unwrap()
+        .set_permission_mode(bamboo_domain::SessionPermissionMode::Default);
+    std::fs::write(&runtime, serde_json::to_vec(&updated)?)?;
+    let current =
+        f.a.load_tool_control_plane(ROOT, Some(&f.owner))
+            .await?
+            .unwrap();
+    assert_eq!(
+        current
+            .agent_runtime_state
+            .as_ref()
+            .unwrap()
+            .effective_permission_mode(),
+        bamboo_domain::SessionPermissionMode::Default
+    );
+    // The old immutable view is still available but has no authority
+    // over the next observation, even with the same activation and Main.
+    assert_eq!(
+        control
+            .agent_runtime_state
+            .as_ref()
+            .unwrap()
+            .effective_permission_mode(),
+        bamboo_domain::SessionPermissionMode::Auto
+    );
+    let proof_path = f
+        .directory()
+        .join(root_context::ROOT_TOOL_AUTHORITY_PROOF_FILE);
+    let bytes = std::fs::read(&proof_path)?;
+    std::fs::write(&proof_path, b"{}")?;
+    assert!(f
+        .a
+        .load_tool_control_plane(ROOT, Some(&f.owner))
+        .await
+        .is_err());
+    std::fs::write(&proof_path, bytes)?;
+    std::fs::write(&runtime, b"\0invalid")?;
+    assert!(f
+        .a
+        .load_tool_control_plane(ROOT, Some(&f.owner))
+        .await
+        .is_err());
+    let mut stale = f.owner.clone();
+    stale.fence.run_id.push_str("-other");
+    assert!(!proof(&stale).fields(&path)?.messages.is_empty());
+    drop(registration);
+    assert!(!proof(&f.owner).fields(&path)?.messages.is_empty());
+    Ok(())
+}

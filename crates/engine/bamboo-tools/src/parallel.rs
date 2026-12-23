@@ -1,35 +1,114 @@
-//! Parallel tool execution runtime.
-//!
-//! Inspired by Codex's `ToolCallRuntime`, this module provides a concurrency
-//! manager for tool calls using an RwLock strategy:
-//!
-//! - **Read-only tools** (Read, Grep, Glob, etc.) acquire a *read* lock and
-//!   can execute concurrently with other read-only tools.
-//! - **Mutating tools** (Write, Edit, Bash, etc.) acquire a *write* lock and
-//!   run exclusively — blocking other tools until they finish.
-//!
-//! This ensures that multiple reads can happen in parallel while mutations
-//! are safely serialized.
-
-use std::sync::Arc;
+//! Calls reserve their resources in request order. Only the execution future
+//! owns the sender, so completion, cancellation and timeout all release it.
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use tokio::sync::RwLock;
+use futures::stream::{FuturesOrdered, StreamExt};
+use tokio::sync::watch;
 
 use crate::orchestrator::ToolMutability;
 use bamboo_agent_core::{ToolCall, ToolError, ToolExecutionContext, ToolExecutor, ToolResult};
 
-/// The parallel tool call runtime.
-///
-/// Wraps a `ToolExecutor` and adds concurrency control via RwLock.
-/// Clone is cheap — all state is behind Arc.
+#[derive(Debug, PartialEq)]
+pub enum Access {
+    Read(PathBuf),
+    Write(PathBuf),
+    WorkspaceRead,
+    Independent,
+    Exclusive,
+}
+
+impl Access {
+    /// A name alone never grants a custom executor parallel write access.
+    pub async fn native_file(executor: &dyn ToolExecutor, call: &ToolCall) -> Option<Self> {
+        let name = call.function.name.as_str();
+        if !matches!(name, "Read" | "Edit" | "Write")
+            || !executor
+                .exact_tool_owner(name)?
+                .local_tool_is_native_builtin(name)
+        {
+            return None;
+        }
+        let args = serde_json::from_str::<serde_json::Value>(&call.function.arguments).ok()?;
+        let path = args.get("file_path")?.as_str()?.trim();
+        if !Path::new(path).is_absolute()
+            || Path::new(path)
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
+            return None;
+        }
+        let key = file_key(path).await;
+        Some(if name == "Read" {
+            Self::Read(key)
+        } else {
+            Self::Write(key)
+        })
+    }
+
+    fn conflicts(&self, other: &Self) -> bool {
+        use Access::*;
+        match (self, other) {
+            (Exclusive, _) | (_, Exclusive) => true,
+            (Write(a), Read(b) | Write(b)) | (Read(b), Write(a)) => {
+                a.starts_with(b) || b.starts_with(a)
+            }
+            (WorkspaceRead, Write(_)) | (Write(_), WorkspaceRead) => true,
+            _ => false,
+        }
+    }
+}
+
+async fn file_key(path: &str) -> PathBuf {
+    let path = crate::tools::read_tracker::normalize_path(path).await;
+    #[cfg(any(windows, target_os = "macos"))]
+    let path = path.to_lowercase();
+    path.into()
+}
+
+/// Independent sessions do not share a dispatch queue. Protect only the
+/// compare-and-replace interval across callers in the same process.
+pub(crate) async fn reserve_replacement(path: &Path) -> impl Drop + use<> {
+    static WRITERS: std::sync::LazyLock<Mutex<Reservations>> =
+        std::sync::LazyLock::new(Default::default);
+    let access = Access::Write(file_key(&path.to_string_lossy()).await);
+    let reservation = WRITERS.lock().unwrap().reserve(access);
+    reservation.await
+}
+
+#[derive(Default)]
+pub struct Reservations(Vec<(Access, watch::Receiver<()>)>);
+
+impl Reservations {
+    /// Register synchronously, before polling any executor. A queued writer
+    /// also blocks later conflicting readers, without holding a worker slot.
+    pub fn reserve(
+        &mut self,
+        access: Access,
+    ) -> impl std::future::Future<Output = impl Drop> + use<> {
+        self.0.retain(|(_, done)| done.has_changed().is_ok());
+        let predecessors: Vec<_> = self
+            .0
+            .iter()
+            .filter(|(prior, _)| access.conflicts(prior))
+            .map(|(_, done)| done.clone())
+            .collect();
+        let (release, done) = watch::channel(());
+        self.0.push((access, done));
+        async move {
+            for mut done in predecessors {
+                let _ = done.changed().await;
+            }
+            release
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ToolCallRuntime {
     executor: Arc<dyn ToolExecutor>,
-    /// RwLock for concurrency control:
-    /// - Read lock = parallel-safe (multiple readers)
-    /// - Write lock = exclusive (single writer)
-    parallel_lock: Arc<RwLock<()>>,
+    reservations: Arc<Mutex<Reservations>>,
 }
 
 /// Result of a tool call execution with timing metadata.
@@ -47,7 +126,7 @@ impl ToolCallRuntime {
     pub fn new(executor: Arc<dyn ToolExecutor>) -> Self {
         Self {
             executor,
-            parallel_lock: Arc::new(RwLock::new(())),
+            reservations: Default::default(),
         }
     }
 
@@ -59,88 +138,55 @@ impl ToolCallRuntime {
         mutability == ToolMutability::ReadOnly && concurrency_safe
     }
 
-    /// Execute a single tool call with appropriate concurrency control.
-    pub async fn execute(&self, call: &ToolCall, ctx: ToolExecutionContext<'_>) -> ToolCallResult {
-        let tool_name = call.function.name.trim().to_string();
-        let parallel = Self::supports_parallel(&self.executor, call);
-        let started = Instant::now();
-
-        let result = if parallel {
-            // Read lock — allows concurrent execution with other readers
-            let _guard = self.parallel_lock.read().await;
-            self.executor.execute_with_context(call, ctx).await
+    async fn schedule<'a>(
+        &'a self,
+        call: ToolCall,
+        ctx: ToolExecutionContext<'a>,
+    ) -> impl std::future::Future<Output = ToolCallResult> + 'a {
+        let parallel = Self::supports_parallel(&self.executor, &call);
+        let interactive =
+            ctx.plan_read_only || !(ctx.auto_approve_permissions || ctx.bypass_permissions);
+        let access = if !parallel && interactive {
+            Access::Exclusive
         } else {
-            // Write lock — exclusive execution
-            let _guard = self.parallel_lock.write().await;
-            self.executor.execute_with_context(call, ctx).await
+            Access::native_file(self.executor.as_ref(), &call)
+                .await
+                .unwrap_or(if parallel {
+                    Access::WorkspaceRead
+                } else {
+                    Access::Exclusive
+                })
         };
-
-        ToolCallResult {
-            call_id: call.id.clone(),
-            tool_name,
-            result,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            was_parallel: parallel,
+        let parallel = access != Access::Exclusive;
+        let reservation = self.reservations.lock().unwrap().reserve(access);
+        async move {
+            let started = Instant::now();
+            let _guard = reservation.await;
+            let result = self.executor.execute_with_context(&call, ctx).await;
+            ToolCallResult {
+                call_id: call.id,
+                tool_name: call.function.name.trim().to_string(),
+                result,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                was_parallel: parallel,
+            }
         }
     }
 
-    /// Execute multiple tool calls with automatic parallel/sequential scheduling.
-    ///
-    /// Tool calls are partitioned into batches:
-    /// - Consecutive read-only tools run concurrently
-    /// - Mutating tools run one at a time
-    /// - Order is preserved (mutating tools act as barriers)
+    pub async fn execute(&self, call: &ToolCall, ctx: ToolExecutionContext<'_>) -> ToolCallResult {
+        self.schedule(call.clone(), ctx).await.await
+    }
+
+    /// Preserve request order at the API boundary only.
     pub async fn execute_batch(
         &self,
         calls: Vec<(ToolCall, ToolExecutionContext<'_>)>,
     ) -> Vec<ToolCallResult> {
-        if calls.is_empty() {
-            return Vec::new();
-        }
-
-        // Split into groups: consecutive parallel-safe calls are batched
-        let mut results = Vec::with_capacity(calls.len());
-        let mut parallel_batch: Vec<(ToolCall, ToolExecutionContext<'_>)> = Vec::new();
-
+        let mut pending = FuturesOrdered::new();
         for (call, ctx) in calls {
-            if Self::supports_parallel(&self.executor, &call) {
-                parallel_batch.push((call, ctx));
-            } else {
-                // Flush any pending parallel batch first
-                if !parallel_batch.is_empty() {
-                    let batch_results = self.execute_parallel_group(parallel_batch).await;
-                    results.extend(batch_results);
-                    parallel_batch = Vec::new();
-                }
-                // Execute the mutating tool sequentially
-                let result = self.execute(&call, ctx).await;
-                results.push(result);
-            }
+            pending.push_back(self.schedule(call, ctx).await);
         }
-
-        // Flush remaining parallel batch
-        if !parallel_batch.is_empty() {
-            let batch_results = self.execute_parallel_group(parallel_batch).await;
-            results.extend(batch_results);
-        }
-
-        results
-    }
-
-    /// Execute a group of parallel-safe tool calls concurrently.
-    async fn execute_parallel_group(
-        &self,
-        calls: Vec<(ToolCall, ToolExecutionContext<'_>)>,
-    ) -> Vec<ToolCallResult> {
-        let futures: Vec<_> = calls
-            .into_iter()
-            .map(|(call, ctx)| {
-                let runtime = self.clone();
-                async move { runtime.execute(&call, ctx).await }
-            })
-            .collect();
-
-        futures::future::join_all(futures).await
+        pending.collect().await
     }
 }
 
@@ -221,6 +267,46 @@ mod tests {
         fn list_tools(&self) -> Vec<ToolSchema> {
             vec![]
         }
+    }
+
+    #[tokio::test]
+    async fn conflicts_wait_in_order_but_unrelated_files_can_finish_first() {
+        let mut queue = Reservations::default();
+        let read = |p: &str| Access::Read(p.into());
+        let write = |p: &str| Access::Write(p.into());
+        let first = queue.reserve(read("/a")).await;
+        let second = queue.reserve(read("/a")).await;
+        let writer = queue.reserve(write("/a"));
+        let later = queue.reserve(read("/a"));
+        let sibling = queue.reserve(write("/b"));
+        tokio::pin!(writer, later, sibling);
+        assert!(futures::poll!(&mut writer).is_pending());
+        assert!(futures::poll!(&mut later).is_pending());
+        assert!(futures::poll!(&mut sibling).is_ready());
+        drop(first);
+        assert!(futures::poll!(&mut writer).is_pending());
+        drop(second);
+        let active = writer.await;
+        assert!(futures::poll!(&mut later).is_pending());
+        drop(active);
+        assert!(futures::poll!(&mut later).is_ready());
+    }
+
+    #[tokio::test]
+    async fn cancelled_waiter_does_not_strand_or_unblock_the_wrong_successor() {
+        let mut queue = Reservations::default();
+        let active = queue.reserve(Access::Read("/dir".into())).await;
+        let cancelled = queue.reserve(Access::Write("/dir/file".into()));
+        let next = queue.reserve(Access::Write("/dir/file".into()));
+        let scan = queue.reserve(Access::WorkspaceRead);
+        tokio::pin!(next, scan);
+        drop(cancelled);
+        assert!(futures::poll!(&mut next).is_pending());
+        drop(active);
+        let active = next.await;
+        assert!(futures::poll!(&mut scan).is_pending());
+        drop(active);
+        assert!(futures::poll!(&mut scan).is_ready());
     }
 
     #[test]

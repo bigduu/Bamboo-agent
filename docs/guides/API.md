@@ -626,6 +626,14 @@ data: {"type":"complete","usage":{"prompt_tokens":10,"completion_tokens":5,"tota
 
 The `type` discriminant is the snake_case form of the `AgentEvent` variant (the enum is `#[serde(tag = "type", rename_all = "snake_case")]`).
 
+An image-bearing model round can emit `image_request_status` on its session stream. The runner binds the event to the current `run_id` and retains only the latest image observation for replay. It stays off the durable account feed.
+
+```json
+{"type":"image_request_status","session_id":"session-123","run_id":"run-1","chat":"held","vision":"failed"}
+```
+
+The two fields describe independent legs of this round. `not_attempted` means that leg did not reach a provider call. `held` records a local policy refusal. `attempted` marks entry into the managed HTTP transport, with delivery unconfirmed. `failed` means at least one attempted auxiliary Vision description failed. `unknown` means a provider call lacks transport evidence. An absent event gives no evidence. The status covers model requests during round preparation and Chat execution. It makes no assertion about pixels, OCR, separate tool calls or subsequent rounds.
+
 **Terminal Events:**
 
 - `complete` - Agent finished successfully
@@ -1026,7 +1034,12 @@ stdin, or stop the process with a lone Ctrl-C. Direct HTTP calls to either
 tool require the owning Bamboo `session_id` in the request. The `session_id`
 parameter of `write_stdin` is the handle returned by `exec_command`.
 
-To stop an exact monitored command in a suspended chat, the Host owner can
+New command handles stay under model control. An empty `write_stdin` call
+waits up to its requested yield interval. Use the returned output and status
+to decide when to check again. The Host does not suspend the chat or wake it
+when the command exits.
+
+For a chat suspended on a command by an earlier version, the Host owner can
 send `POST /api/v1/sessions/{session_id}/background-command-wait/cancel` with
 `{"exec_session_id":"<command UUID>"}`. A confirmed stop returns `200` with
 `{"status":"cancelled","exec_session_id":"<command UUID>"}`. `409` means
@@ -1076,6 +1089,20 @@ Execute a built-in tool without running the full agent loop.
 - And more...
 
 ---
+
+### Recurring chat conversations
+
+Recurring schedules with a task message continue one conversation by default.
+The first shared run starts a new conversation and leaves older sessions intact.
+Set `run_config.isolated_context` to `true` to start fresh on every trigger.
+Use this option with `overlap_policy` set to `allow` for parallel execution.
+A trigger that finds the shared conversation busy records a skipped occurrence.
+One-time tasks, Workflows and log monitors retain their own execution behavior.
+
+`GET /api/v1/schedules/{schedule_id}/runs` returns one record per occurrence.
+Several records can share a `session_id`. Use the optional `task_message_id`
+to navigate to the task that started that turn. Older records and occurrences
+without a saved task message omit the field.
 
 ### Edit a Saved Interval Period
 

@@ -82,9 +82,6 @@ fn tool_start_name_for_display(tool_name: &str) -> String {
 }
 
 pub(super) struct ToolExecutionOnlyContext<'a> {
-    /// Continue an empty poll within the active runner when the model has
-    /// requested only that poll and there is no interactive approver.
-    pub await_quiet_exec: bool,
     pub vision_support: bool,
     pub session_behavior_version: Option<u32>,
     pub tool_call: &'a ToolCall,
@@ -117,18 +114,8 @@ pub(super) struct ToolExecutionOnlyContext<'a> {
     /// and threaded through so this (parallel-safe) path can apply them without
     /// borrowing the session.
     pub session_flags: ToolExecutionSessionFlags,
-    /// Snapshot of every tool schema the executor exposes for THIS round, built
-    /// once per round (in `execute_round_tool_calls`) rather than re-cloned on
-    /// every single tool call. Passed straight into the dispatch context's
-    /// `available_tool_schemas`. Scoped to the round — never global/static — so
-    /// one session's tool set can't leak into another. ASSUMPTION: the
-    /// executor's tool set is stable for the duration of a round (the agent loop
-    /// only registers hooks mid-round, never tools), so the snapshot equals what
-    /// a fresh `list_tools()` would return on every call. It is consumed only by
-    /// `for_dispatch`, which threads it into the dispatch context's
-    /// `available_tool_schemas` — a metadata field no builtin tool currently
-    /// inspects — so even a hypothetical divergence would be unobservable today.
-    pub available_tool_schemas: &'a [ToolSchema],
+    /// One immutable executor inventory shared by all siblings and owned invocations.
+    pub available_tool_schemas: &'a Arc<[ToolSchema]>,
 }
 
 pub(super) struct ToolExecutionApplyContext<'a> {
@@ -1150,7 +1137,6 @@ async fn execute_tool_call_only_with_execution_name_inner(
         &ctx.tool_call.id,
         dispatch,
     );
-    let await_quiet_exec = ctx.await_quiet_exec && execution_name == "write_stdin";
     let mcp_task_permit = if execution_name.starts_with("mcp__")
         && !ctx
             .config
@@ -1163,32 +1149,10 @@ async fn execute_tool_call_only_with_execution_name_inner(
     };
     let observed_dispatch = if mcp_task_permit.is_some() {
         bamboo_agent_core::tools::with_mcp_task_handoff(&ctx.tool_call.id, dispatch).await
-    } else if await_quiet_exec {
-        bamboo_tools::tools::write_stdin::defer_empty_poll_advisory(dispatch).await
     } else {
         dispatch.await
     }
     .map(ToolOutcome::enforce_suspension_restriction);
-    // Await the same admitted command before completing the tool lifecycle.
-    // The outer runner's cancellation still covers this tool future.
-    let observed_dispatch = match observed_dispatch {
-        Ok(ToolOutcome::Completed(previous)) if await_quiet_exec => {
-            let elapsed = tool_timer.elapsed();
-            let remaining = std::time::Duration::from_secs(ctx.config.per_tool_timeout_secs)
-                .saturating_sub(elapsed);
-            let result = bamboo_tools::tools::write_stdin::continue_empty_poll(
-                ctx.session_id,
-                &ctx.tool_call.id,
-                &args,
-                previous,
-                elapsed,
-                remaining,
-            )
-            .await;
-            Ok(result)
-        }
-        outcome => outcome,
-    };
     use bamboo_infrastructure::telemetry::Outcome as TraceOutcome;
     let trace_outcome = match &observed_dispatch {
         Ok(ToolOutcome::Completed(result)) if !result.success => TraceOutcome::ToolError,
@@ -1890,6 +1854,19 @@ async fn apply_completed_tool_execution_outcome(
             )?;
         }
     }
+    if matches!(
+        ctx.admitted_execution_name,
+        Some("work_update" | "work_dispatch")
+    ) && ctx.session.supervisor_incarnation_id().is_some()
+        && serde_json::from_str::<serde_json::Value>(&ctx.tool_call.function.arguments)
+            .is_ok_and(|args| args["follow_progress"] == true)
+    {
+        if let Ok(receipt) = &outcome.result {
+            if receipt.success {
+                bamboo_orchestration::autonomy::enroll(ctx.session, &receipt.result);
+            }
+        }
+    }
     if ctx.admitted_execution_name == Some("project_manager_work")
         && ctx.session.is_project_manager_session()
     {
@@ -1934,7 +1911,7 @@ async fn apply_completed_tool_execution_outcome(
             .unwrap_or_default();
         let until = serde_json::from_value::<bamboo_domain::ConditionWait>(args["until"].clone())
             .ok()
-            .filter(|w| bamboo_orchestration::conditions::validate(w).is_ok());
+            .filter(|w| bamboo_orchestration::conditions::validate_model_wait(w).is_ok());
         if let Some(w) = until
             .as_ref()
             .filter(|w| w.delivery_v3.as_ref().is_some_and(|s| s.background))
@@ -1980,7 +1957,6 @@ async fn apply_completed_tool_execution_outcome(
             }
             outcome.result = Ok(result);
         } else if !ctx.state.single_tool_call
-            || ctx.session.has_runtime_wait()
             || ctx.config.persistence.is_none()
             || !ctx
                 .config
@@ -1996,33 +1972,20 @@ async fn apply_completed_tool_execution_outcome(
                 !bamboo_orchestration::status::retains_requirements(ctx.session, w, binding)
             }) {
                 outcome.result=Ok(ToolResult::text(false,"Retain every open delivery requirement for the same repository, base and targets. For an unrelated wait omit delivery.".to_string()));
-            } else {
-                ctx.state.condition_wait = until;
+            } else if let Some(plan) = until {
+                match super::condition_wait::reconcile(
+                    ctx.session,
+                    ctx.runtime_state,
+                    ctx.config,
+                    &plan,
+                )
+                .await
+                {
+                    Ok(None) => ctx.state.condition_wait = Some(plan),
+                    Ok(Some(existing)) => outcome.result = Ok(existing),
+                    Err(reason) => outcome.result = Ok(ToolResult::text(false, reason)),
+                }
             }
-        }
-    }
-    // The tool has validated the exact target. Recover it from the call so a
-    // small tool-output budget cannot erase the runtime's wait request.
-    if ctx.admitted_execution_name == Some("SubAgent")
-        && outcome.result.as_ref().is_ok_and(|result| {
-            result.success
-                && result.display_preference.as_deref()
-                    == Some(bamboo_tools::tools::exec_command::WAIT_FOR_EXEC_DISPLAY)
-        })
-    {
-        let arguments =
-            serde_json::from_str::<serde_json::Value>(&ctx.tool_call.function.arguments);
-        let handle = arguments
-            .as_ref()
-            .ok()
-            .and_then(|value| value["target"].as_str());
-        if let Some(handle) = handle.filter(|handle| {
-            !ctx.state
-                .explicit_exec_waits
-                .iter()
-                .any(|id| id.as_str() == *handle)
-        }) {
-            ctx.state.explicit_exec_waits.push(handle.to_owned());
         }
     }
     // A successful broad wait consumes the scheduling decision for the
@@ -2033,8 +1996,10 @@ async fn apply_completed_tool_execution_outcome(
             && tool.input()["intent"] == "wait"
             && outcome.result.as_ref().is_ok_and(|result| result.success)
     });
-    let considered_work =
-        subagent_wait.is_some_and(|tool| tool.input()["target"].as_str().is_none_or(str::is_empty));
+    let considered_work = subagent_wait.is_some_and(|tool| {
+        !tool.input()["until"].is_object()
+            && tool.input()["target"].as_str().is_none_or(str::is_empty)
+    });
     let child_wait_scope = (subagent_wait.is_some()
         && outcome.result.as_ref().is_ok_and(|result| {
             result.display_preference.as_deref() == Some("runtime_control:waiting_for_children")
@@ -2073,6 +2038,11 @@ async fn apply_completed_tool_execution_outcome(
                 .map(|tool| tool.execution_name()),
             feedback_cap,
         );
+    }
+    if !loop_result_checkpointed {
+        ctx.policy_guard
+            .child_inspections
+            .project(ctx.session, &mut outcome, feedback_cap);
     }
     // Exactly one common observation sees the final owner/compression result.
     // Raw observation remains at dispatch, before compression and owner apply.
@@ -2565,7 +2535,7 @@ mod task_progress_tests {
             let tools: Arc<dyn ToolExecutor> = Arc::new(
                 bamboo_tools::BuiltinToolExecutor::new_with_permissions(checker),
             );
-            let schemas = tools.list_tools();
+            let schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
             let command = format!("printf forbidden > '{}'", sentinel.display());
             let args = match execution_name {
                 "exec_command" => serde_json::json!({"cmd":command}),
@@ -2600,7 +2570,6 @@ mod task_progress_tests {
                     execution_name,
                     ToolExecutionOnlyContext {
                         tool_start_emitted: None,
-                        await_quiet_exec: false,
                         session_behavior_version: None,
                         vision_support: true,
                         output_cap: None,
@@ -3363,7 +3332,7 @@ mod hook_tests {
             persistence: Some(Arc::new(LockedSessionStore::new(store.clone()))),
             ..Default::default()
         };
-        let available_schemas = tools.list_tools();
+        let available_schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
         let callable = super::super::legacy_effective_callable_set(&available_schemas);
         let mut session = Session::new("capped-write", "model");
         let session_id = session.id.clone();
@@ -3405,7 +3374,6 @@ mod hook_tests {
                 &mut None,
                 &mut state,
                 &mut policy::ToolPolicyGuard::default(),
-                0,
             ),
         )
         .await
@@ -3639,7 +3607,7 @@ mod hook_tests {
             mode.enabled = true;
             mode.servers.insert("docs".into());
         }
-        let schemas = surface(&config);
+        let schemas = std::sync::Arc::<[_]>::from(surface(&config));
         assert!(!schemas.iter().any(|s| s.function.name == alias));
         assert!(schemas.iter().any(|s| s.function.name == other));
         assert!(schemas
@@ -3765,7 +3733,6 @@ mod hook_tests {
             callable,
             ToolExecutionOnlyContext {
                 tool_start_emitted: None,
-                await_quiet_exec: false,
                 session_behavior_version: None,
                 vision_support: true,
                 output_cap: None,
@@ -3783,7 +3750,7 @@ mod hook_tests {
                 hook_session: Some(&mut session),
                 hook_runtime_state: Some(&mut runtime),
                 session_flags: flags,
-                available_tool_schemas: &[],
+                available_tool_schemas: &std::sync::Arc::default(),
             },
         )
         .await
@@ -3951,11 +3918,11 @@ mod hook_tests {
             .await
             .unwrap();
         let outcome = {
+            let inventory = std::sync::Arc::default();
             let execution = execute_model_requested_tool_call_only(
                 &callable,
                 ToolExecutionOnlyContext {
                     tool_start_emitted: None,
-                    await_quiet_exec: false,
                     session_behavior_version: None,
                     vision_support: true,
                     output_cap: cap,
@@ -3973,7 +3940,7 @@ mod hook_tests {
                     hook_session: sequential.then_some(&mut session),
                     hook_runtime_state: sequential.then_some(&mut runtime),
                     session_flags: flags,
-                    available_tool_schemas: &[],
+                    available_tool_schemas: &inventory,
                 },
             );
             tokio::pin!(execution);
@@ -4086,7 +4053,6 @@ mod hook_tests {
             effective_callable_set,
             ToolExecutionOnlyContext {
                 tool_start_emitted: None,
-                await_quiet_exec: false,
                 session_behavior_version: None,
                 vision_support: true,
                 output_cap: None,
@@ -4104,7 +4070,7 @@ mod hook_tests {
                 hook_session: None,
                 hook_runtime_state: None,
                 session_flags: ToolExecutionSessionFlags::from_session(&session),
-                available_tool_schemas: &[],
+                available_tool_schemas: &std::sync::Arc::default(),
             },
         )
         .await
@@ -4236,7 +4202,6 @@ mod hook_tests {
                     &callable,
                     ToolExecutionOnlyContext {
                         tool_start_emitted: None,
-                        await_quiet_exec: false,
                         session_behavior_version: None,
                         vision_support: true,
                         output_cap: None,
@@ -4254,7 +4219,7 @@ mod hook_tests {
                         hook_session: None,
                         hook_runtime_state: None,
                         session_flags: ToolExecutionSessionFlags::from_session(&session),
-                        available_tool_schemas: &[],
+                        available_tool_schemas: &std::sync::Arc::default(),
                     },
                 )
                 .await
@@ -4312,7 +4277,6 @@ mod hook_tests {
                     &callable,
                     ToolExecutionOnlyContext {
                         tool_start_emitted: None,
-                        await_quiet_exec: false,
                         session_behavior_version: None,
                         vision_support: true,
                         output_cap: None,
@@ -4330,7 +4294,7 @@ mod hook_tests {
                         hook_session: None,
                         hook_runtime_state: None,
                         session_flags: ToolExecutionSessionFlags::from_session(&supervisor),
-                        available_tool_schemas: &[],
+                        available_tool_schemas: &std::sync::Arc::default(),
                     },
                 )
                 .await
@@ -4401,7 +4365,6 @@ mod hook_tests {
                         &callable,
                         ToolExecutionOnlyContext {
                             tool_start_emitted: None,
-                            await_quiet_exec: false,
                             session_behavior_version: None,
                             vision_support: true,
                             output_cap: None,
@@ -4419,7 +4382,7 @@ mod hook_tests {
                             hook_session: None,
                             hook_runtime_state: None,
                             session_flags: ToolExecutionSessionFlags::from_session(&supervisor),
-                            available_tool_schemas: &[],
+                            available_tool_schemas: &std::sync::Arc::default(),
                         },
                     )
                     .await
@@ -4557,7 +4520,6 @@ mod hook_tests {
                 &callable,
                 ToolExecutionOnlyContext {
                     tool_start_emitted: None,
-                    await_quiet_exec: false,
                     session_behavior_version: None,
                     vision_support: false,
                     output_cap: None,
@@ -4575,7 +4537,7 @@ mod hook_tests {
                     hook_session: None,
                     hook_runtime_state: None,
                     session_flags: ToolExecutionSessionFlags::from_session(&session),
-                    available_tool_schemas: &[],
+                    available_tool_schemas: &std::sync::Arc::default(),
                 },
             )
             .await
@@ -4663,7 +4625,6 @@ mod hook_tests {
             &effective_callable_set,
             ToolExecutionOnlyContext {
                 tool_start_emitted: None,
-                await_quiet_exec: false,
                 session_behavior_version: None,
                 vision_support: true,
                 output_cap: None,
@@ -4681,7 +4642,7 @@ mod hook_tests {
                 hook_session: Some(&mut session),
                 hook_runtime_state: Some(&mut runtime_state),
                 session_flags,
-                available_tool_schemas: &[],
+                available_tool_schemas: &std::sync::Arc::default(),
             },
         )
         .await
@@ -5329,7 +5290,6 @@ mod hook_tests {
         let outcome = trace
             .scope(execute_tool_call_only(ToolExecutionOnlyContext {
                 tool_start_emitted: None,
-                await_quiet_exec: false,
                 session_behavior_version: None,
                 vision_support: true,
                 output_cap: None,
@@ -5347,7 +5307,7 @@ mod hook_tests {
                 hook_session: Some(&mut session),
                 hook_runtime_state: Some(&mut runtime_state),
                 session_flags,
-                available_tool_schemas: &[],
+                available_tool_schemas: &std::sync::Arc::default(),
             }))
             .await
             .expect("deny is a tool outcome, not a runner error");
@@ -5399,7 +5359,6 @@ mod hook_tests {
 
         let outcome = execute_tool_call_only(ToolExecutionOnlyContext {
             tool_start_emitted: None,
-            await_quiet_exec: false,
             session_behavior_version: None,
             vision_support: true,
             output_cap: None,
@@ -5417,7 +5376,7 @@ mod hook_tests {
             hook_session: Some(&mut session),
             hook_runtime_state: Some(&mut runtime_state),
             session_flags,
-            available_tool_schemas: &[],
+            available_tool_schemas: &std::sync::Arc::default(),
         })
         .await
         .expect("hook denial is represented as a synthetic tool error");
@@ -5484,7 +5443,6 @@ mod hook_tests {
 
         let outcome = execute_tool_call_only(ToolExecutionOnlyContext {
             tool_start_emitted: None,
-            await_quiet_exec: false,
             session_behavior_version: None,
             vision_support: true,
             output_cap: None,
@@ -5502,7 +5460,7 @@ mod hook_tests {
             hook_session: Some(&mut session),
             hook_runtime_state: Some(&mut runtime_state),
             session_flags,
-            available_tool_schemas: &[],
+            available_tool_schemas: &std::sync::Arc::default(),
         })
         .await
         .unwrap();
@@ -5544,7 +5502,6 @@ mod hook_tests {
             reviewer,
             execute_tool_call_only(ToolExecutionOnlyContext {
                 tool_start_emitted: None,
-                await_quiet_exec: false,
                 session_behavior_version: None,
                 vision_support: true,
                 output_cap: None,
@@ -5562,7 +5519,7 @@ mod hook_tests {
                 hook_session: Some(&mut session),
                 hook_runtime_state: Some(&mut runtime_state),
                 session_flags,
-                available_tool_schemas: &[],
+                available_tool_schemas: &std::sync::Arc::default(),
             }),
         )
         .await
@@ -6173,7 +6130,6 @@ mod hook_tests {
                         &callable,
                         ToolExecutionOnlyContext {
                             tool_start_emitted: None,
-                            await_quiet_exec: false,
                             session_behavior_version: Some(2),
                             vision_support: true,
                             output_cap: None,
@@ -6194,7 +6150,7 @@ mod hook_tests {
                             hook_session: None,
                             hook_runtime_state: None,
                             session_flags: ToolExecutionSessionFlags::from_session(&session),
-                            available_tool_schemas: &[],
+                            available_tool_schemas: &std::sync::Arc::default(),
                         },
                     )
                     .with_subscriber(subscriber)
@@ -6404,7 +6360,6 @@ mod hook_tests {
             let session_flags = ToolExecutionSessionFlags::from_session(&session);
             let outcome = execute_tool_call_only(ToolExecutionOnlyContext {
                 tool_start_emitted: None,
-                await_quiet_exec: false,
                 session_behavior_version: None,
                 vision_support: true,
                 output_cap: Some(97),
@@ -6422,7 +6377,7 @@ mod hook_tests {
                 hook_session: None,
                 hook_runtime_state: None,
                 session_flags,
-                available_tool_schemas: &[],
+                available_tool_schemas: &std::sync::Arc::default(),
             })
             .await
             .unwrap();
@@ -6470,7 +6425,6 @@ mod hook_tests {
 
         let outcome = execute_tool_call_only(ToolExecutionOnlyContext {
             tool_start_emitted: None,
-            await_quiet_exec: false,
             session_behavior_version: None,
             vision_support: true,
             output_cap: None,
@@ -6488,7 +6442,7 @@ mod hook_tests {
             hook_session: Some(&mut session),
             hook_runtime_state: Some(&mut runtime_state),
             session_flags,
-            available_tool_schemas: &[],
+            available_tool_schemas: &std::sync::Arc::default(),
         })
         .await
         .expect("missing parent is represented as a denied tool outcome");
@@ -6560,7 +6514,6 @@ mod hook_tests {
             &callable,
             ToolExecutionOnlyContext {
                 tool_start_emitted: None,
-                await_quiet_exec: false,
                 session_behavior_version: None,
                 vision_support: true,
                 output_cap: None,
@@ -6578,7 +6531,7 @@ mod hook_tests {
                 hook_session: Some(session),
                 hook_runtime_state: Some(&mut runtime),
                 session_flags: flags,
-                available_tool_schemas: &[],
+                available_tool_schemas: &std::sync::Arc::default(),
             },
         )
         .await
@@ -6842,7 +6795,6 @@ mod hook_tests {
                             &callable,
                             ToolExecutionOnlyContext {
                                 tool_start_emitted: None,
-                                await_quiet_exec: false,
                                 session_behavior_version: version,
                                 vision_support: true,
                                 output_cap: None,
@@ -6863,7 +6815,7 @@ mod hook_tests {
                                 hook_session: None,
                                 hook_runtime_state: None,
                                 session_flags: ToolExecutionSessionFlags::from_session(&session),
-                                available_tool_schemas: &[],
+                                available_tool_schemas: &std::sync::Arc::default(),
                             },
                         )
                         .await
@@ -6925,7 +6877,6 @@ mod hook_tests {
                     &callable,
                     ToolExecutionOnlyContext {
                         tool_start_emitted: None,
-                        await_quiet_exec: false,
                         session_behavior_version: None,
                         vision_support: true,
                         output_cap: None,
@@ -6943,7 +6894,7 @@ mod hook_tests {
                         hook_session: None,
                         hook_runtime_state: None,
                         session_flags: ToolExecutionSessionFlags::from_session(&session),
-                        available_tool_schemas: &[],
+                        available_tool_schemas: &std::sync::Arc::default(),
                     },
                 )
                 .await
@@ -7006,7 +6957,6 @@ mod hook_tests {
                 &callable,
                 ToolExecutionOnlyContext {
                     tool_start_emitted: None,
-                    await_quiet_exec: false,
                     session_behavior_version: Some(2),
                     vision_support: true,
                     output_cap: None,
@@ -7025,7 +6975,7 @@ mod hook_tests {
                     hook_session: None,
                     hook_runtime_state: None,
                     session_flags: ToolExecutionSessionFlags::from_session(&session),
-                    available_tool_schemas: &[],
+                    available_tool_schemas: &std::sync::Arc::default(),
                 },
             )
             .await

@@ -14,8 +14,8 @@ use crate::provider::{
     RequestToolSelection, Result, OUTPUT_LIMIT_CONVERGENCE_HINT,
 };
 use bamboo_config::{
-    BodyPatchOp, KeywordMaskingConfig, ModelRequestRule, PatchValue, RequestOverridesConfig,
-    RequestScopeOverride, TemplateExpr, TemplateExprSpec,
+    BodyPatchOp, ModelRequestRule, PatchValue, RequestOverridesConfig, RequestScopeOverride,
+    TemplateExpr, TemplateExprSpec,
 };
 use bamboo_domain::ReasoningEffort;
 
@@ -385,14 +385,13 @@ pub(crate) fn bind_catalog_limits(
 /// Keep recovery bound to the observed protocol, effort and output cap.
 pub(crate) fn mask_and_prepare_agent_request(
     body: &mut Value,
-    masking: &KeywordMaskingConfig,
+    masking: &crate::masking::ProviderMasking,
     overrides: Option<&RequestOverridesConfig>,
     endpoint: &'static str,
     model: &str,
 ) -> Result<()> {
-    crate::masking::mask_outbound_body(body, masking);
     let Some(diagnostics) = current_completion_diagnostics().filter(|d| d.is_agent_round()) else {
-        return Ok(());
+        return masking.apply(body, endpoint, model);
     };
     if diagnostics.tools_disabled() {
         if let Some(body) = body.as_object_mut() {
@@ -409,15 +408,6 @@ pub(crate) fn mask_and_prepare_agent_request(
             }
         }
     }
-    if parse_tool_selection(body, endpoint)?
-        .names()
-        .iter()
-        .any(|name| !wire_declares_tool(body, endpoint, name))
-    {
-        return Err(LLMError::RequestFailed(
-            "A tool selected by the provider request is missing from its declarations".into(),
-        ));
-    }
     if diagnostics.is_task_split() {
         if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
             tools.retain(|tool| {
@@ -427,6 +417,18 @@ pub(crate) fn mask_and_prepare_agent_request(
                     != Some(bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME)
             });
         }
+    }
+    // Removed declarations must not contribute aliases or counters to this request.
+    masking.apply(body, endpoint, model)?;
+    let masking = &masking.config;
+    if parse_tool_selection(body, endpoint)?
+        .names()
+        .iter()
+        .any(|name| !wire_declares_tool(body, endpoint, name))
+    {
+        return Err(LLMError::RequestFailed(
+            "A tool selected by the provider request is missing from its declarations".into(),
+        ));
     }
     let (effort_path, limit_path, low) = match endpoint {
         ENDPOINT_CHAT_COMPLETIONS => ("/reasoning_effort", "/max_completion_tokens", "low"),

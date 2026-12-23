@@ -11,8 +11,12 @@ use bamboo_tickets::{
     TicketService, WorkState,
 };
 
+#[path = "patrol/benchmark.rs"]
+mod benchmark;
 #[path = "patrol/evidence.rs"]
 mod evidence;
+#[path = "patrol/verification.rs"]
+mod verification;
 
 struct Root(PathBuf);
 impl Root {
@@ -166,8 +170,14 @@ impl Fixture {
         Self::with_digest(None)
     }
     fn with_digest(expected: Option<&[u8]>) -> Self {
+        Self::with_binding(expected, binding())
+    }
+    fn with_binding(expected: Option<&[u8]>, binding: ScopeBinding) -> Self {
         let root = Root::new();
-        let service = TicketService::open(root.0.join("tickets"), binding()).unwrap();
+        let supervisor = Principal::Supervisor {
+            session_id: binding.supervisor_session_id.clone(),
+        };
+        let service = TicketService::open(root.0.join("tickets"), binding).unwrap();
         let contract = Contract {
             title: "Patrol fixture".into(),
             objective: "Read canonical facts".into(),
@@ -177,9 +187,6 @@ impl Fixture {
             allowed_tools: BTreeSet::from(["Task".into()]),
         };
         let project = ProjectId::parse("patrol-project").unwrap();
-        let supervisor = Principal::Supervisor {
-            session_id: "supervisor".into(),
-        };
         let mut fixture = Self {
             root,
             service: Some(service),
@@ -975,6 +982,37 @@ fn completed_receipt_reconciliation_changes_no_effective_progress_or_patrol_iden
     )
     .unwrap();
     assert_eq!(actual, fixture.scope);
+    let owner = fixture.authority(Principal::User {
+        user_id: "owner".into(),
+    });
+    let commit = fixture.service().published().unwrap().0;
+    let inspect = |sections| {
+        fixture
+            .service()
+            .work_inspect_sections(
+                &owner,
+                std::slice::from_ref(&actual.work_id),
+                &bamboo_tickets::InspectOptions {
+                    sections,
+                    depth: 0,
+                    budget_bytes: 65536,
+                    fixed_commit: Some(commit.clone()),
+                },
+            )
+            .unwrap()
+            .data
+            .remove(0)
+    };
+    let row = inspect(BTreeSet::from([
+        bamboo_tickets::InspectSection::Assignments,
+    ]));
+    assert_eq!(
+        row.dispatch_authority_epochs,
+        BTreeMap::from([(actual.assignment_id.clone(), actual.authority_epoch)])
+    );
+    assert!(inspect(BTreeSet::new())
+        .dispatch_authority_epochs
+        .is_empty());
     let (report, mut probe, provider) = pass(&fixture, probe.journal, 101);
     assert_eq!(report.incident, first.incident);
     assert_ne!(report.status, Status::Resolved);
@@ -1728,6 +1766,21 @@ fn auto_work_review_uses_the_full_current_submission_and_never_overrides_verific
                 receipt: fixture.receipt.clone(),
                 completed: true,
             }],
+        );
+        let board = fixture.service().published().unwrap().1;
+        let check = bamboo_orchestration::verification::assess(
+            &board,
+            &board.tickets[&fixture.scope.work_id],
+        )
+        .unwrap();
+        use bamboo_orchestration::verification::Action;
+        assert_eq!(
+            check.action,
+            match case {
+                "failed" => Action::Correct,
+                "pinned" => Action::AwaitOwner,
+                _ => Action::Verify,
+            }
         );
         if case == "failed" {
             assert!(

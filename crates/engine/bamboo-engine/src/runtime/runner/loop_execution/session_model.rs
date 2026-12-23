@@ -161,7 +161,7 @@ pub(super) async fn execute(
             return Err(AgentError::Cancelled);
         }
         refresh(session, state, config, llm).await?;
-        let result = boxed_for_debug(|| {
+        let result = bamboo_compression::counter::with_request_counts(boxed_for_debug(|| {
             crate::runtime::runner::round_lifecycle::execute_llm_round(
                 session,
                 config,
@@ -175,7 +175,7 @@ pub(super) async fn execute(
                 memory,
                 recovery,
             )
-        })
+        }))
         .await;
         if !matches!(result, Err(AgentError::ModelSelectionChanged)) {
             return result;

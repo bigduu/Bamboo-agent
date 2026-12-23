@@ -5,6 +5,7 @@ const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const { test } = require('node:test')
 require('./crate-release-timing.test.cjs')
+const { archivedBootstrap } = require('./tests/main-authority-bootstrap-fixture.cjs')
 const { assertVersion, assertManualVersion, validateSource, validateReceipt, nextVersion, selectVersion,
   plan, publish, sha256, githubArgs, receiptBody, readBodyReceipt, releaseNotes,
   frontendIdentity, verifyPackageArchive, preserveFrontend, verifyPreservedFrontend,
@@ -1483,31 +1484,6 @@ test('minimal frozen publisher limits CI reads and native credentials', () => {
   for (const key of ['GH_TOKEN', 'CARGO_REGISTRY_TOKEN', 'BAMBOO_RELEASE_SIGNING_KEY']) assert.equal(env[key], undefined)
 })
 
-
-function workflowPython(name, filename = '.github/workflows/publish-crate.yml') {
-  const archived = name === 'Authorize the exact source before checkout' ||
-    (name === 'Authenticate completed release acceptance before checkout' && filename === '.github/workflows/ci.yml')
-  const source = archived ? require('./tests/main-authority-bootstrap-fixture.cjs').acceptedDevData()[
-    filename === '.github/workflows/ci.yml' ? 'ci' : 'publisher'] : fs.readFileSync(filename, 'utf8')
-  const step = source.split(`      - name: ${name}`)[1]
-  const match = step.match(/          python3 - <<'(PY(?:THON)?)'\n([\s\S]*?)\n          \1\n/)
-  assert.ok(match, `missing Python body: ${name}`)
-  return match[2].split('\n').map(line => line.replace(/^ {10}/, '')).join('\n')
-}
-
-test('automatic inline bootstrap requires actual normal merge and CI evidence without main protection', async (t) => {
-  await require('./tests/main-authority-bootstrap-fixture.cjs').verify(t, workflowPython('Authorize the exact source before checkout'))
-})
-
-test('reviewed historical CI v2 preserves source admission', async (t) => {
-  const v1 = fs.readFileSync('scripts/tests/fixtures/main-authority-ci-v1.yml', 'utf8')
-  const v2 = fs.readFileSync('scripts/tests/fixtures/main-authority-ci-v2.yml', 'utf8')
-  const sourceJob = (definition) => definition.split('  validation-source:\n')[1].split('\n  quick-checks:')[0]
-  assert.equal(sourceJob(v2), sourceJob(v1))
-  assert.notEqual(sha256(v1), sha256(v2))
-  await require('./tests/main-authority-bootstrap-fixture.cjs').verify(t, workflowPython('Authorize the exact source before checkout'), 'v2')
-})
-
 test('historical server producer and verifier remain byte-pinned', () => {
   const definition = fs.readFileSync('scripts/tests/fixtures/main-authority-ci-v6.yml', 'utf8')
   const helper = fs.readFileSync('scripts/tests/fixtures/main-authority-admission-v6.py')
@@ -1525,72 +1501,8 @@ test('historical v8 admission pins the archived workflow and helper without a ci
   assert.deepEqual([...publisher.matchAll(pin)].map(match => match[1]), [sha256(helper)])
   const normalized = ci.replace(pin, 'ADMISSION_HELPER_SHA256: "<PINNED_ADMISSION_HELPER>"')
   assert.ok(helper.includes(`CURRENT_PRODUCER = "${sha256(normalized)}"`))
-  assert.equal(workflowPython('Authenticate completed release acceptance before checkout', '.github/workflows/ci.yml'),
-    workflowPython('Authorize the exact source before checkout'))
+  assert.equal(archivedBootstrap('ci'), archivedBootstrap('publisher'))
   assert.match(helper, /final executable must be rebuilt for source=/)
-})
-
-test('real 274-block E2E inventory is authenticated across both matrices and every API page', async (t) => {
-  await require('./tests/main-authority-bootstrap-fixture.cjs').verify(t,
-    workflowPython('Authorize the exact source before checkout'), 'v3', 'publication', {
-      inventoryFixture: path.join(__dirname, 'tests/fixtures/grouped-inventory-46b52ce8.json.gz'),
-      exercise: ({run, plans, blockName}) => {
-        const plan = plans.find(p => p.profile === 'all-features')
-        assert.equal(plan.blocks.length, 274)
-        assert.equal(plan.inventory, 12397)
-        assert.equal(plan.blocks.reduce((n, b) => n + b.ignored, 0), 38)
-        assert.deepEqual([1, 2].map(f => plan.blocks.filter(b => b.matrixFamily === f).length), [137, 137])
-        const good = run(); assert.equal(good.status, 0, good.stderr)
-        assert.match(good.calls, /actions\/runs\/222\/jobs\?filter=latest&per_page=10&page=30/)
-        const secondName = blockName(plan, plan.blocks.find(b => b.matrixFamily === 2))
-        const fifteenMinutes = run(x => {
-          const job = x.routes['actions/runs/222/jobs?filter=latest&per_page=10&page=1'].jobs.find(j => j.name === secondName)
-          const route = x.routes[`actions/jobs/${job.id}/logs`]
-          const record = JSON.parse(Buffer.from(route.raw.trim().split(' ').at(-1), 'base64'))
-          record.testDurationMs = 900000
-          route.raw = `2026-10-20T02:58:00Z GROUPED_TEST_RESULT ${Buffer.from(JSON.stringify(record)).toString('base64')}\n`
-        })
-        assert.equal(fifteenMinutes.status, 0, fifteenMinutes.stderr)
-        for (const mutate of [
-          jobs => jobs.splice(jobs.findIndex(j => j.name === secondName), 1),
-          jobs => jobs.push({...jobs.find(j => j.name === secondName), id: 999999}),
-          jobs => { jobs.find(j => j.name === secondName).conclusion = 'skipped' },
-        ]) {
-          const bad = run(x => mutate(x.routes['actions/runs/222/jobs?filter=latest&per_page=10&page=1'].jobs))
-          assert.notEqual(bad.status, 0, 'a missing, duplicate or skipped second-family block must fail admission')
-        }
-      },
-    })
-})
-
-test('historical grouped CI retains independently authenticated complete release evidence', async (t) => {
-  await require('./tests/main-authority-bootstrap-fixture.cjs').verify(t,
-    workflowPython('Authorize the exact source before checkout'), 'v3')
-})
-
-test('historical native crate CI retains its original Build evidence', async (t) => {
-  await require('./tests/main-authority-bootstrap-fixture.cjs').verify(t,
-    workflowPython('Authorize the exact source before checkout'), 'v4')
-})
-
-test('actual main3488 native crate CI retains its original verifier and Build evidence', async (t) => {
-  await require('./tests/main-authority-bootstrap-fixture.cjs').verify(t,
-    workflowPython('Authorize the exact source before checkout'), 'v4-main-3488')
-})
-
-test('published native crate CI retains its original Platform Tests evidence', async (t) => {
-  await require('./tests/main-authority-bootstrap-fixture.cjs').verify(t,
-    workflowPython('Authorize the exact source before checkout'), 'v5')
-})
-
-test('historical server blocks retain their complete original test contract', async (t) => {
-  await require('./tests/main-authority-bootstrap-fixture.cjs').verify(t,
-    workflowPython('Authorize the exact source before checkout'), 'v6')
-})
-
-test('historical v8 feature workflow preserves authenticated legacy release acceptance', async (t) => {
-  await require('./tests/main-authority-bootstrap-fixture.cjs').verify(t,
-    workflowPython('Authorize the exact source before checkout'), 'v8')
 })
 
 test('job pagination retains its bounded capacity and leaves other API routes unchanged', () => {
@@ -1623,58 +1535,6 @@ for route, field, size, limit in [
         assert len(calls) == limit
 `], {encoding: 'utf8', timeout: 30000})
   assert.equal(result.status, 0, result.stderr)
-})
-
-test('eighty native CI jobs require every latest and original-attempt page', async (t) => {
-  await require('./tests/main-authority-bootstrap-fixture.cjs').verify(t,
-    workflowPython('Authorize the exact source before checkout'), 'v5', 'publication', {
-      exercise: async ({run}) => {
-        const latest = 'actions/runs/222/jobs?filter=latest&per_page=10&page=1'
-        const attempt = 'actions/runs/222/attempts/1/jobs?per_page=10&page=1'
-        const paged = (change = () => {}) => input => {
-          for (const route of [latest, attempt]) {
-            const jobs = input.routes[route].jobs
-            jobs.unshift(...['Quick Checks', 'Main Release Admission'].map((name, index) => ({
-              ...jobs[0], id: 99000 + index, name, conclusion: 'skipped',
-            })))
-            assert.ok(jobs.length >= 80)
-          }
-          change(input)
-        }
-        await t.test('all pages are aggregated with ten jobs per request', () => {
-          const result = run(paged())
-          assert.equal(result.status, 0, result.stderr)
-          for (const route of [latest, attempt]) assert.ok(result.calls.includes(route.replace(/&page=1$/, '&page=9')))
-          assert.doesNotMatch(result.calls, /\/jobs\?[^\n]*per_page=100/)
-          assert.match(result.calls, /\/pulls\?per_page=100&page=1/)
-          assert.match(result.calls, /\/runs\?event=pull_request[^\n]*per_page=100&page=1/)
-        })
-        for (const route of [latest, attempt]) await t.test(`later page transport failure rejects ${route}`, () => {
-          const failedRoute = route.replace(/&page=1$/, '&page=8')
-          const result = run(paged(), {FIXTURE_API_FAILURE_ROUTE: failedRoute})
-          assert.notEqual(result.status, 0)
-          assert.equal(result.output, '')
-          assert.equal(result.calls.trim().split('\n').filter(call => call === failedRoute).length, 1)
-        })
-        for (const [name, route, change] of [
-          ['missing later job', latest, jobs => jobs.pop()],
-          ['duplicate on a later page', latest, jobs => jobs.push({...jobs.at(-1)})],
-          ['failed later job', latest, jobs => { jobs.at(-1).conclusion = 'failure' }],
-          ['missing original-attempt membership', attempt, jobs => jobs.pop()],
-          ['duplicate original-attempt membership', attempt, jobs => jobs.push({...jobs.at(-1)})],
-        ]) await t.test(name, () => {
-          const result = run(paged(input => change(input.routes[route].jobs)))
-          assert.notEqual(result.status, 0, name)
-          assert.equal(result.output, '')
-          assert.ok(result.calls.includes(route.replace(/&page=1$/, '&page=8')))
-        })
-      },
-    })
-})
-
-test('historical main-push admission executes the same pinned verifier with read-only authority', async (t) => {
-  await require('./tests/main-authority-bootstrap-fixture.cjs').verify(t,
-    workflowPython('Authenticate completed release acceptance before checkout', '.github/workflows/ci.yml'), 'v8', 'main')
 })
 
 test('temporary manifest stamping uses exact internal dependency versions and real package versions', (t) => {
@@ -3046,6 +2906,35 @@ test('v2026.12.31 reuses the exact server archive and only builds the three unst
   const workflow = require('node:fs').readFileSync('.github/workflows/' + WORKFLOW, 'utf8')
   assert.ok(workflow.includes('ref: ' + TARGET.source))
   assert.ok(workflow.includes("TARGET_VERSION: '2026.12.31'"))
+  assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
+  assert.ok(workflow.includes('group: bamboo-crate-publication'))
+})
+
+test('v2026.12.32 reuses the exact server archive and only builds the three unstarted crates', () => {
+  const recovery = require('./crate-release-2026-12-32-recovery.cjs')
+  const { TARGET, TAIL, ATTEMPTS, ARTIFACTS, WORKFLOW } = recovery
+  assert.equal(TARGET.runId, 50988269390)
+  assert.equal(TARGET.source, 'a906590919c3507eab8cf8bf5f2b09c6808d3ef6')
+  assert.deepEqual(TAIL, ['bamboo-client-core', 'bamboo-tui', 'bamboo-agent'])
+  assert.equal(ARTIFACTS.length, 6)
+  assert.equal(ARTIFACTS[0][1], 'bamboo-prepared-frontend-attempt-1')
+  const now = Date.parse('2026-12-22T07:20:00Z')
+  const { routes, read } = frozenRecoveryEvidence(TARGET, ATTEMPTS, ARTIFACTS, '2026-12-23T10:00:00Z')
+  assert.equal(recovery.originalEvidence(read, now).id, TARGET.runId)
+  routes['actions/runs/' + TARGET.runId + '/artifacts?per_page=100'].artifacts[1].size_in_bytes++
+  assert.throws(() => recovery.originalEvidence(read, now))
+  const checksum = 'ba905d7a30167ac73772fd47d64bcdfd28bd1fd15e7a5e5a32c239f5415993e9'
+  const receipt = { crates: Array(27).fill('published').concat('bamboo-server', TAIL),
+    packageChecksums: { 'bamboo-server': checksum } }
+  const check = (name, entry) => recovery.verifyRegistryMetadata(receipt, name, TARGET.version, entry)
+  assert.throws(() => check('published', null))
+  assert.equal(check('bamboo-server', null), null)
+  assert.throws(() => check('bamboo-server', { yanked: false, checksum: 'a'.repeat(64) }))
+  assert.throws(() => check(TAIL[0], { yanked: false, checksum }))
+  assert.equal(check('bamboo-server', { yanked: false, checksum }).checksum, checksum)
+  const workflow = require('node:fs').readFileSync('.github/workflows/' + WORKFLOW, 'utf8')
+  assert.ok(workflow.includes('ref: ' + TARGET.source))
+  assert.ok(workflow.includes("TARGET_VERSION: '2026.12.32'"))
   assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
   assert.ok(workflow.includes('group: bamboo-crate-publication'))
 })

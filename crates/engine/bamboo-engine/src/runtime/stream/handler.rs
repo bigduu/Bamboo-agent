@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -29,6 +30,7 @@ pub struct StreamTimeoutContext {
     pub(crate) model: Option<String>,
     request_started_at: Option<Instant>,
     pub(crate) request_activity: Option<tokio::sync::watch::Receiver<u32>>,
+    answer_progress: Option<Arc<AtomicBool>>,
     turn_retry_eligible: bool,
     pub(crate) stage_initial_reasoning: bool,
     // Only the first semantic wait can borrow time from the single managed
@@ -60,10 +62,31 @@ impl StreamTimeoutContext {
             model: model.and_then(sanitize_identifier),
             request_started_at: None,
             request_activity: None,
+            answer_progress: None,
             turn_retry_eligible: false,
             stage_initial_reasoning: false,
             private_first_wait: None,
         }
+    }
+
+    /// The response filter can temporarily withhold text while checking
+    /// aliases. Only genuine non-empty upstream text advances the semantic
+    /// clock and ends private retry eligibility. Pings remain transport only.
+    pub(crate) fn observe_answer_before_masking(&mut self, stream: LLMStream) -> LLMStream {
+        use futures::StreamExt;
+        let progress = Arc::new(AtomicBool::new(false));
+        self.answer_progress = Some(progress.clone());
+        Box::pin(stream.inspect(move |item| {
+            if matches!(item, Ok(bamboo_llm::LLMChunk::Token(text)) if !text.is_empty()) {
+                progress.store(true, Ordering::Relaxed);
+            }
+        }))
+    }
+
+    fn take_answer_progress(&self) -> bool {
+        self.answer_progress
+            .as_ref()
+            .is_some_and(|p| p.swap(false, Ordering::Relaxed))
     }
 
     /// Mark this as the primary turn response. Only that stream can safely ask
@@ -453,6 +476,7 @@ pub(crate) async fn consume_llm_stream_for_round(
     session_id: &str,
     timeout_context: &StreamTimeoutContext,
     update: Option<&StreamUpdateControl>,
+    reads: Option<&mut crate::runtime::runner::streamed_reads::StreamReads<'_>>,
 ) -> Result<StreamHandlingOutput, StreamHandlingFailure> {
     consume::consume_llm_stream_internal_with_partial(
         stream,
@@ -461,6 +485,7 @@ pub(crate) async fn consume_llm_stream_for_round(
         session_id,
         timeout_context,
         update,
+        reads,
     )
     .await
 }
@@ -501,6 +526,7 @@ pub(crate) async fn consume_llm_stream_silent_with_context_and_partial(
         cancel_token,
         session_id,
         timeout_context,
+        None,
         None,
     )
     .await

@@ -599,14 +599,49 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4517 covers owner decisions in server-handlers, retry admission in
 // server-chat and the final Inbox guard in packages-0 (bamboo-storage).
 // Feature gates and additive selections are unchanged.
+// #4526 keeps V2 history rollback and publication tests with bamboo-storage.
+// Tool classification and execution stay with their existing default owners.
+// #4526 checkpoint recovery and CLI trace flushing use default Storage and
+// Agent tests. No feature gates or additive selections changed.
+// #4526 and #4544-4546 extend default Storage, Engine and Compression tests.
+// No changes to feature selection.
+// #4547 adds default storage coverage for guarded empty Root input.
 // #4558 shares Ticket receipt validation between writes and owner reads.
 // Default service_contract and HTTP suites cover it. The test-utils
 // publication gates and additive test selections are unchanged.
 // #4609 shares listener parsing with the Ticket fixtures. The new Broker
 // and Host tests run in default actor_dispatch. Additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "648545a2baadb0de6cc1182f5de3b6fbdb9513037223752430b8e55207c261b1";
+// #4632 changes the default strategy in Config and its existing coverage.
+// Feature gates and additive cases are unchanged.
 // Storage startup now separates recovery and index loading. The test-utils
 // attributes and their test ownership in v2.rs are unchanged.
+
+// The notify 9 stale unwatch regression runs in default bamboo-storage (packages-0).
+// #4659 shares Start projection with preflight in bamboo-tickets. Default
+// admission_validation covers preview. Publication feature gates and
+// additive test ownership are unchanged.
+// #4665 retires exec waits in SubAgent. Engine test-utils seeds legacy checkpoints.
+// Default Tools, Engine, Server Tools and Server suites cover command polling.
+// #4495 keeps Actor snapshot and Task publication regressions in default
+// Storage (packages-0), and HTTP / tree subscriptions in server-handlers.
+// No feature gate or additive case selection changes.
+// #4647 registers a V2 module, with board tests under the default Storage,
+// Permission and Server owners. Feature gates and additive cases are unchanged.
+// #4655 runs in default Ticket service_contract and accept_stop_guard. Publication test-utils cases are unchanged.
+// #4657 shares workspace overlap checks with default ready_work and native_work_acceptance. No additive feature change.
+// #4660 reuses the Ticket service dependency fence. Default patrol_restart covers verification. The test-utils gates are unchanged.
+// #4649 adds Root admission cases under the default Config, Storage and Engine
+// owners. Existing feature gates and additive case ownership remain unchanged.
+// #3817 changes provider masking on ordinary request paths. Existing
+// litellm-wire-types gates and additive test ownership are unchanged.
+// #4684 updates native Root queue tests under the default Config and Engine
+// owners. Existing feature gates and additive case ownership remain unchanged.
+// #3817 adds request-local restoration and counts in default LLM, Engine and
+// Server tests. #4691 covers removed tools under the default LLM owner.
+// No change to the feature gates or additive cases.
+// #4696 packs compact Child message previews under existing budgets.
+// The default Engine and Server tests cover the existing test-utils gates.
+const FEATURE_SOURCE_SHA256 = "72392bd887eb0809dfdb479b13f6d8dec598e877fe0cb2122a4a43e92b47101f";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

@@ -29,7 +29,8 @@ use crate::runtime::execution::spawn::{
     notify_child_startup_blocked, publish_child_completion, publish_child_completion_parts,
     watch_child_liveness, watchdog_policy_for_session, ChildLaunch, ChildLaunchGuard,
     ChildPreparationError, ChildStartup, SpawnContext, SpawnJob,
-    ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
+    ROOT_CHILD_ACTIVATION_BUDGET_MESSAGE, ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
+    ROOT_WAIT_CANCELLED_MESSAGE,
 };
 use crate::runtime::execution::SessionExecutionReservation;
 
@@ -597,20 +598,53 @@ async fn run_child_spawn_inner(
     };
     let prepared_persistence = match preparation {
         Ok(prepared) => prepared,
-        Err(error @ ChildPreparationError::RootAdmissionLimit) => {
-            execution_reservation.abandon().await;
-            if let Some(startup) = startup.as_ref() {
-                startup
-                    .notify(&ctx, &job, ROOT_CHILD_ADMISSION_LIMIT_MESSAGE)
-                    .await;
+        Err(
+            error @ (ChildPreparationError::RootAdmissionLimit
+            | ChildPreparationError::RootActivationBudget
+            | ChildPreparationError::RootWaitCancelled),
+        ) => {
+            let reason = match error {
+                ChildPreparationError::RootActivationBudget => ROOT_CHILD_ACTIVATION_BUDGET_MESSAGE,
+                ChildPreparationError::RootWaitCancelled => ROOT_WAIT_CANCELLED_MESSAGE,
+                _ => ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
+            };
+            let status = if matches!(error, ChildPreparationError::RootWaitCancelled) {
+                "cancelled"
             } else {
-                // Reserved and direct starts use the same nonterminal parent notice.
-                notify_child_startup_blocked(
-                    &ctx,
-                    &job,
-                    parent_tx.clone(),
-                    ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
-                );
+                "error"
+            };
+            let closed = match &startup {
+                Some(startup) => {
+                    startup
+                        .close_refused_launch(&ctx, &job, &session, status, reason)
+                        .await
+                }
+                None => Ok(false),
+            };
+            execution_reservation.abandon().await;
+            if let Err(cause) = &closed {
+                tracing::warn!(child_session_id = %session.id, %cause,
+                    "could not close refused Child launch; withholding completion");
+            }
+            if matches!(closed, Ok(true)) {
+                // A UI notice alone cannot wake the parent. Publish only after
+                // the unstarted generation has a durable terminal outcome.
+                drop(launch_guard);
+                notify_child_startup_blocked(&ctx, &job, parent_tx, reason);
+                publish_child_completion_parts(
+                    &parent_event_publisher,
+                    ctx.completion_handler.clone(),
+                    job.parent_session_id.clone(),
+                    job.child_session_id.clone(),
+                    status.to_owned(),
+                    Some(reason.to_owned()),
+                )
+                .await;
+            } else if let Some(startup) = startup.as_ref() {
+                startup.notify(&ctx, &job, reason).await;
+            } else {
+                // Reserved and direct starts have no announced generation to close.
+                notify_child_startup_blocked(&ctx, &job, parent_tx, reason);
             }
             return Err(format!("Child {} could not start. {error}", session.id));
         }

@@ -292,7 +292,7 @@ impl Tool for ScheduleTasksTool {
     }
 
     fn description(&self) -> &str {
-        "Manage Bamboo scheduled automation jobs (list/create/patch/delete/run_now/list_sessions). Server-only tool that calls the internal scheduler directly instead of HTTP. Child sessions cannot use this."
+        "Manage scheduled tasks from a root session."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -304,14 +304,14 @@ impl Tool for ScheduleTasksTool {
                     "type": "string",
                     "enum": ["list", "create", "patch", "delete", "run_now", "list_sessions"]
                 },
-                "schedule_id": { "type": "string", "description": "Required for patch/delete/run_now/list_sessions." },
+                "schedule_id": { "type": "string", "description": "Required except list/create." },
                 "name": { "type": "string" },
                 "enabled": { "type": "boolean" },
                 "trigger": {
                     "type": "object",
-                    "description": "Required on create. Set type to interval {every_seconds}, once {at RFC3339 UTC}, daily {hour,minute[,second]}, weekly {weekdays,hour,minute[,second]}, monthly {days,hour,minute[,second]} or cron {expr}."
+                    "description": "Create requires type and fields. interval {every_seconds}, once {at RFC3339 UTC}, cron {expr} or daily {hour,minute[,second]}. Weekly adds weekdays, monthly adds days."
                 },
-                "timezone": { "type": "string", "description": "IANA zone for calendar triggers." },
+                "timezone": { "type": "string", "description": "IANA calendar zone." },
                 "start_at": { "type": "string", "description": "Inclusive RFC3339 start." },
                 "end_at": { "type": "string", "description": "Exclusive RFC3339 end." },
                 "misfire_policy": { "type": "object" },
@@ -322,12 +322,12 @@ impl Tool for ScheduleTasksTool {
                         "system_prompt": { "type": "string" },
                         "task_message": {
                             "type": "string",
-                            "description": "Initial user message. Specify auto_execute."
+                            "description": "Requires auto_execute."
                         },
                         "model": { "type": "string" },
                         "project_id": {
                             "type": "string",
-                            "description": "Stable Project id for sessions created by this schedule. It must exactly match the caller session's Project; Unassigned callers cannot set one."
+                            "description": "Must match caller Project. Omit if unassigned."
                         },
                         "reasoning_effort": {
                             "type": "string",
@@ -335,13 +335,17 @@ impl Tool for ScheduleTasksTool {
                         },
                         "workspace_path": { "type": "string" },
                         "enhance_prompt": { "type": "string" },
+                        "isolated_context": {
+                            "type": "boolean",
+                            "description": "True starts fresh per run. Required for parallel runs."
+                        },
                         "terminal_marker": {
                             "type": "string", "minLength": 1, "maxLength": 128,
-                            "description": "For recurring auto-execution, request this exact final line in task_message. A successful matching reply stops future and queued runs."
+                            "description": "Request this exact final line to stop recurring auto-execution on success."
                         },
                         "auto_execute": {
                             "type": "boolean",
-                            "description": "True runs the task. False creates a session for manual execution."
+                            "description": "False saves for manual execution."
                         }
                     }
                 }
@@ -444,7 +448,7 @@ impl Tool for ScheduleTasksTool {
                     success: true,
                     result: json!({
                         "schedule": ScheduleView::from(created),
-                        "note": "If run_config.auto_execute is false, scheduled runs will only create sessions (they will not run the agent loop)."
+                        "note": "With auto_execute false, each trigger saves the task for manual execution."
                     })
                     .to_string(),
                     display_preference: Some("Collapsible".to_string()),

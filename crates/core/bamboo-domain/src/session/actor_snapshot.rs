@@ -152,6 +152,23 @@ pub struct PublicLocalTaskObservation {
     pub lease_expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
+/// An unread source is not a valid runtime pair. Only Host-owner v2 diagnostics
+/// can carry this state; it supplies neither actor nor execution authority.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct PublicActorRuntimeUnavailable {
+    /// The unread regular runtime source; never a path or runtime authority.
+    pub source_actor_id: String,
+    pub reason: PublicActorRuntimeUnavailableReason,
+    pub limit_bytes: usize,
+    pub observed_bytes: u64,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PublicActorRuntimeUnavailableReason {
+    SourceFileLimit,
+}
+
 /// Separate opt-in wire shape: adding diagnostics must not alter v1 bodies or
 /// identities. Only whitelisted observations appear here, never private proof.
 /// A current native Child binding can also supply `placement_class = local`
@@ -161,6 +178,12 @@ pub struct PublicActorSnapshotNodeV2 {
     #[serde(flatten)]
     pub actor: PublicActorSnapshotNode,
     pub local_task: Option<PublicLocalTaskObservation>,
+    /// Internal completeness metadata for Host diagnostics. A present value
+    /// suppresses runtime claims throughout the affected ancestry. The frozen
+    /// v2 JSON shape cannot gain keys: HTTP carries this in bounded headers,
+    /// and the opaque snapshot identity includes the completeness observation.
+    #[serde(skip)]
+    pub runtime_unavailable: Option<PublicActorRuntimeUnavailable>,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
