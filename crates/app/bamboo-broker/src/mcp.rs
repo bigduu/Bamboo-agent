@@ -518,26 +518,20 @@ async fn handle_mcp_request(
 /// Worker-side proxy `ToolExecutor`: advertises the orchestrator's proxiable MCP
 /// tools and forwards calls to them over the broker.
 pub struct McpProxyExecutor {
-    /// The multiplexed driver over the proxy's broker sub-connection. A
-    /// `RwLock<Arc<…>>` so reconnect can SWAP the whole driver while in-flight
-    /// requests keep running on their cloned `Arc` of the old one. A request
-    /// clones the `Arc` and releases the lock BEFORE the round-trip, so parallel
-    /// MCP calls overlap instead of serializing behind one exclusive lock. #56.
-    client: tokio::sync::RwLock<Arc<MultiplexedClient>>,
-    /// Serializes reconnect attempts so concurrent callers don't each rebuild
-    /// the client. Held only across the (bounded) reconnect — the `client` lock
-    /// above is never held across a backoff sleep, so a reconnect can't deadlock
-    /// or stall an unrelated caller's lock acquisition.
-    reconnect_lock: Mutex<()>,
     me: AgentRef,
     endpoint: String,
     token: String,
     orchestrator: String,
-    /// Proxiable tool surface, refreshed on each (re)connect. Behind a sync
-    /// `RwLock` because `list_tools` is a sync trait method; reads/writes are
-    /// instantaneous (clone/swap a `Vec`), never held across an `.await`.
-    manifest: RwLock<Vec<ToolSchema>>,
     timeout: Duration,
+    // Publish the tools and their connection together. None means discovery
+    // failed or hasn't run yet. A successful empty list is a real observation.
+    snapshot: RwLock<Option<ProxySnapshot>>,
+    refreshed: Mutex<Option<std::time::Instant>>,
+}
+
+struct ProxySnapshot {
+    client: Arc<MultiplexedClient>,
+    tools: Vec<ToolSchema>,
 }
 
 impl McpProxyExecutor {
@@ -562,139 +556,96 @@ impl McpProxyExecutor {
         orchestrator: impl Into<String>,
         timeout: Duration,
     ) -> BrokerResult<Self> {
-        let me = AgentRef {
-            session_id: proxy_id.into(),
-            role,
-        };
-        let orchestrator = orchestrator.into();
-        let mut client = BrokerClient::connect(endpoint, me.clone(), token).await?;
-        client.subscribe().await?;
-        let mux = client.into_multiplexed(me.clone());
+        let proxy = Self::deferred(endpoint, proxy_id, role, token, orchestrator, timeout);
+        proxy.refresh_manifest().await?;
+        Ok(proxy)
+    }
 
-        let reply = mux
-            .request(
-                &orchestrator,
-                InboxKind::McpRequest,
-                serde_json::to_value(McpRequest::Manifest).expect("McpRequest serializes"),
-                timeout,
-            )
-            .await?;
-        let reply: McpReply = serde_json::from_value(reply)
-            .map_err(|e| BrokerError::Protocol(format!("bad manifest reply: {e}")))?;
-        let manifest = reply.manifest.unwrap_or_default();
-
-        Ok(Self {
-            client: tokio::sync::RwLock::new(Arc::new(mux)),
-            reconnect_lock: Mutex::new(()),
-            me,
+    /// Construct a long-lived worker proxy before the host is ready.
+    /// Call `refresh_manifest` before assembling each turn's tools.
+    pub fn deferred(
+        endpoint: &str,
+        proxy_id: impl Into<String>,
+        role: Option<String>,
+        token: &str,
+        orchestrator: impl Into<String>,
+        timeout: Duration,
+    ) -> Self {
+        Self {
+            me: AgentRef {
+                session_id: proxy_id.into(),
+                role,
+            },
             endpoint: endpoint.to_string(),
             token: token.to_string(),
-            orchestrator,
-            manifest: RwLock::new(manifest),
+            orchestrator: orchestrator.into(),
             timeout,
-        })
+            snapshot: RwLock::new(None),
+            refreshed: Mutex::new(None),
+        }
     }
 
-    /// Number of proxiable tools advertised.
+    /// Currently advertised tools. Use the refresh result to distinguish
+    /// an empty list from unavailable discovery.
     pub fn tool_count(&self) -> usize {
-        self.manifest.read().map(|m| m.len()).unwrap_or(0)
+        self.snapshot
+            .read()
+            .ok()
+            .and_then(|s| s.as_ref().map(|s| s.tools.len()))
+            .unwrap_or(0)
     }
 
-    /// One request/reply over the current client (under its lock). Does NOT
-    /// reconnect — callers decide that from the error + connection state.
-    async fn request_once(&self, body: serde_json::Value) -> BrokerResult<serde_json::Value> {
-        // Clone the Arc and RELEASE the lock before the round-trip, so concurrent
-        // proxy calls overlap instead of serializing behind one exclusive lock.
-        let mux = self.client.read().await.clone();
-        mux.request(
-            &self.orchestrator,
-            InboxKind::McpRequest,
-            body,
-            self.timeout,
-        )
-        .await
-    }
-
-    /// Forward one MCP call, lazily reconnecting a single time if the broker
-    /// connection is *actually* broken (reader exited). A transient timeout or
-    /// an unrelated error is returned as-is — only a dead connection triggers
-    /// the reconnect+retry. On reconnect exhaustion a transient error is
-    /// returned (a later call may succeed), never a permanent one.
-    async fn request_with_reconnect(
-        &self,
-        body: serde_json::Value,
-    ) -> Result<serde_json::Value, ToolError> {
-        match self.request_once(body.clone()).await {
-            Ok(v) => Ok(v),
-            Err(first) => {
-                // Only worth a reconnect if the connection itself is gone; a
-                // plain timeout (reader still alive) surfaces directly.
-                if !self.connection_broken().await {
-                    return Err(ToolError::Execution(format!("mcp proxy: {first}")));
-                }
-                tracing::warn!("mcp proxy connection dropped; reconnecting: {first}");
-                self.reconnect_if_needed()
-                    .await
-                    .map_err(|re| ToolError::Execution(format!("mcp proxy (reconnect): {re}")))?;
-                // Retry exactly once over the freshly established client.
-                self.request_once(body)
-                    .await
-                    .map_err(|re| ToolError::Execution(format!("mcp proxy: {re}")))
+    /// Only discovery is repeatable. Overlapping turns share a single
+    /// bounded exchange, including when the host fails to answer.
+    pub async fn refresh_manifest(&self) -> BrokerResult<usize> {
+        let start = std::time::Instant::now();
+        let mut completed = self.refreshed.lock().await;
+        if completed.is_some_and(|when| when > start) {
+            return self
+                .snapshot
+                .read()
+                .ok()
+                .and_then(|s| s.as_ref().map(|s| s.tools.len()))
+                .ok_or_else(|| BrokerError::Transport("MCP discovery unavailable".into()));
+        }
+        let budget = self.timeout.min(Duration::from_secs(5));
+        let result = tokio::time::timeout(budget, self.fetch_manifest())
+            .await
+            .unwrap_or_else(|_| Err(BrokerError::Transport("MCP discovery timed out".into())));
+        let mut snapshot = self
+            .snapshot
+            .write()
+            .map_err(|_| BrokerError::Transport("MCP discovery state unavailable".into()))?;
+        *completed = Some(std::time::Instant::now());
+        match result {
+            Ok(next) => {
+                let count = next.tools.len();
+                *snapshot = Some(next);
+                Ok(count)
+            }
+            Err(error) => {
+                *snapshot = None;
+                Err(error)
             }
         }
     }
 
-    /// `true` when the broker connection is known to be dead (the background
-    /// reader has exited). Used to decide whether a failed request is worth a
-    /// reconnect+retry rather than a plain error.
-    async fn connection_broken(&self) -> bool {
-        !self.client.read().await.reader_alive()
-    }
-
-    /// Lazily re-establish the broker sub-connection: re-Hello/Subscribe and
-    /// re-fetch the manifest, then swap in the fresh client. Serialized by
-    /// [`reconnect_lock`](Self.reconnect_lock); a concurrent caller that already
-    /// reconnected is a no-op. Bounded exponential backoff so a dead broker
-    /// can't hot-loop. Returns a *transient* error (not a permanent one) on
-    /// exhaustion, so a later call can try again — the executor is never
-    /// permanently disabled by a transient drop (issue #47).
-    async fn reconnect_if_needed(&self) -> BrokerResult<()> {
-        let _guard = self.reconnect_lock.lock().await;
-        // While we waited for the guard, another caller may already have
-        // rebuilt the client; if so, there is nothing to do.
-        if !self.connection_broken().await {
-            return Ok(());
-        }
-        let mut backoff = WORKER_RECONNECT_INITIAL_BACKOFF;
-        for _ in 0..WORKER_RECONNECT_MAX_ATTEMPTS {
-            match self.reconnect_once().await {
-                Ok(()) => return Ok(()),
-                Err(e) => {
-                    tracing::warn!("mcp proxy reconnect failed (backoff {:?}): {e}", backoff);
-                }
-            }
-            // Backoff WITHOUT holding the client mutex — only the reconnect
-            // serialization guard, which is the intended behavior (concurrent
-            // callers await the same single reconnect instead of racing).
-            tokio::time::sleep(backoff).await;
-            backoff = std::cmp::min(backoff * 2, WORKER_RECONNECT_MAX_BACKOFF);
-        }
-        Err(BrokerError::Transport(
-            "mcp proxy reconnect attempts exhausted".into(),
-        ))
-    }
-
-    /// One reconnect attempt: connect, subscribe, re-fetch the manifest, and
-    /// swap the new client + manifest into place. No backoff here — the caller
-    /// (`reconnect_if_needed`) owns the bounded retry/backoff loop.
-    async fn reconnect_once(&self) -> BrokerResult<()> {
-        let mut client =
-            BrokerClient::connect(&self.endpoint, self.me.clone(), &self.token).await?;
-        client.subscribe().await?;
-        let mux = client.into_multiplexed(self.me.clone());
-        // Re-fetch the manifest so any tool-surface change during the outage is
-        // reflected (the only state the proxy keeps beyond the live connection).
-        let reply = mux
+    async fn fetch_manifest(&self) -> BrokerResult<ProxySnapshot> {
+        let current = self
+            .snapshot
+            .read()
+            .ok()
+            .and_then(|s| s.as_ref().map(|s| s.client.clone()));
+        let client = if let Some(client) = current.filter(|client| client.reader_alive()) {
+            client
+        } else {
+            let mut client =
+                BrokerClient::connect(&self.endpoint, self.me.clone(), &self.token).await?;
+            client.subscribe().await?;
+            let mux = client.into_multiplexed(self.me.clone());
+            Arc::new(mux)
+        };
+        let reply = client
             .request(
                 &self.orchestrator,
                 InboxKind::McpRequest,
@@ -704,47 +655,71 @@ impl McpProxyExecutor {
             .await?;
         let reply: McpReply = serde_json::from_value(reply)
             .map_err(|e| BrokerError::Protocol(format!("bad manifest reply: {e}")))?;
-        let manifest = reply.manifest.unwrap_or_default();
-        {
-            // Swap in the new driver. The old Arc lives until in-flight requests
-            // on it finish; its router ends when the old (dead) connection's
-            // reader closes `messages`, failing any stragglers. #56.
-            let mut slot = self.client.write().await;
-            *slot = Arc::new(mux);
+        if let Some(error) = reply.error {
+            return Err(BrokerError::Protocol(error));
         }
-        if let Ok(mut m) = self.manifest.write() {
-            *m = manifest;
+        let tools = reply
+            .manifest
+            .ok_or_else(|| BrokerError::Protocol("MCP reply missing manifest".into()))?;
+        Ok(ProxySnapshot { client, tools })
+    }
+
+    fn client_for(&self, name: &str) -> Result<Arc<MultiplexedClient>, ToolError> {
+        let current = self
+            .snapshot
+            .read()
+            .map_err(|_| ToolError::Execution("MCP discovery state unavailable".into()))?;
+        let snapshot = current.as_ref().ok_or_else(|| {
+            ToolError::Execution("MCP discovery unavailable before dispatch".into())
+        })?;
+        if !snapshot.tools.iter().any(|s| s.function.name == name) {
+            return Err(ToolError::NotFound(name.to_owned()));
         }
-        Ok(())
+        Ok(snapshot.client.clone())
+    }
+
+    // Reconnect only before dispatch. A lost reply cannot prove that the
+    // host never ran a tool, so a Call must never be retried here.
+    async fn ready_client(&self, name: &str) -> Result<Arc<MultiplexedClient>, ToolError> {
+        let client = self.client_for(name)?;
+        if client.reader_alive() {
+            return Ok(client);
+        }
+        let mut backoff = WORKER_RECONNECT_INITIAL_BACKOFF;
+        for attempt in 0..WORKER_RECONNECT_MAX_ATTEMPTS {
+            if self.refresh_manifest().await.is_ok() {
+                return self.client_for(name);
+            }
+            if attempt + 1 < WORKER_RECONNECT_MAX_ATTEMPTS {
+                tokio::time::sleep(backoff).await;
+                backoff = std::cmp::min(backoff * 2, WORKER_RECONNECT_MAX_BACKOFF);
+            }
+        }
+        Err(ToolError::Execution(
+            "MCP discovery unavailable before dispatch".into(),
+        ))
     }
 }
 
 #[async_trait]
 impl ToolExecutor for McpProxyExecutor {
     async fn execute(&self, call: &ToolCall) -> Result<ToolResult, ToolError> {
-        {
-            let manifest = self
-                .manifest
-                .read()
-                .map_err(|_| ToolError::Execution("mcp proxy manifest lock poisoned".into()))?;
-            if !manifest
-                .iter()
-                .any(|s| s.function.name == call.function.name)
-            {
-                return Err(ToolError::NotFound(call.function.name.clone()));
-            }
-        }
+        let client = self.ready_client(&call.function.name).await?;
         let body = serde_json::to_value(McpRequest::Call {
             tool: call.function.name.clone(),
             arguments: call.function.arguments.clone(),
         })
         .expect("McpRequest serializes");
 
-        // Forward the call, lazily reconnecting once if the broker connection
-        // is actually broken (reader exited). A healthy connection takes the
-        // fast path below — identical bytes to the pre-reconnect behavior.
-        let reply = self.request_with_reconnect(body).await?;
-
+        let reply = client
+            .request(
+                &self.orchestrator,
+                InboxKind::McpRequest,
+                body,
+                self.timeout,
+            )
+            .await
+            .map_err(|error| ToolError::Execution(format!("mcp proxy: {error}")))?;
         let reply: McpReply = serde_json::from_value(reply)
             .map_err(|e| ToolError::Execution(format!("bad mcp reply: {e}")))?;
         if let Some(err) = reply.error {
@@ -770,18 +745,15 @@ impl ToolExecutor for McpProxyExecutor {
     }
 
     fn list_tools(&self) -> Vec<ToolSchema> {
-        self.manifest.read().map(|m| m.clone()).unwrap_or_default()
+        self.snapshot
+            .read()
+            .ok()
+            .and_then(|s| s.as_ref().map(|s| s.tools.clone()))
+            .unwrap_or_default()
     }
 
     fn owns_exact_tool(&self, tool_name: &str) -> bool {
-        self.manifest
-            .read()
-            .map(|manifest| {
-                manifest
-                    .iter()
-                    .any(|schema| schema.function.name == tool_name)
-            })
-            .unwrap_or(false)
+        self.client_for(tool_name).is_ok()
     }
 }
 
@@ -1063,6 +1035,115 @@ mod tests {
         )
         .await;
         assert!(manifest_names(&reply).is_empty());
+    }
+
+    #[derive(Default)]
+    struct ChangingMcp {
+        available: AtomicBool,
+        lists: AtomicU32,
+        calls: AtomicU32,
+    }
+
+    #[async_trait]
+    impl ToolExecutor for ChangingMcp {
+        async fn execute(&self, call: &ToolCall) -> Result<ToolResult, ToolError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            StubMcp.execute(call).await
+        }
+
+        async fn execute_with_context(
+            &self,
+            call: &ToolCall,
+            _ctx: ToolExecutionContext<'_>,
+        ) -> Result<ToolResult, ToolError> {
+            self.execute(call).await
+        }
+
+        fn list_tools(&self) -> Vec<ToolSchema> {
+            self.lists.fetch_add(1, Ordering::SeqCst);
+            if self.available.load(Ordering::SeqCst) {
+                StubMcp.list_tools()
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_discovers_late_tools_and_forgets_removed_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = Arc::new(BrokerCore::new(dir.path()));
+        let server = Arc::new(BrokerServer::new(core, TOKEN));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("ws://{addr}");
+        let proxy = McpProxyExecutor::deferred(
+            &endpoint,
+            "worker#mcp",
+            None,
+            TOKEN,
+            "orchestrator",
+            Duration::from_secs(2),
+        );
+        // No server is accepting yet. Recovery must not require a new worker.
+        let unavailable = tokio::time::timeout(Duration::from_secs(4), proxy.refresh_manifest())
+            .await
+            .expect("discovery has a deadline");
+        assert!(unavailable.is_err());
+        assert!(matches!(
+            proxy.client_for("nova_click"),
+            Err(ToolError::Execution(_))
+        ));
+        tokio::spawn(async move {
+            let _ = server.serve(listener).await;
+        });
+
+        // Orchestrator runs the proxy service backed by the stub host-bound MCP.
+        let tools = Arc::new(ChangingMcp::default());
+        let host = tools.clone();
+        let ep = endpoint.clone();
+        tokio::spawn(async move {
+            let _ = serve_mcp_proxy(
+                &ep,
+                AgentRef {
+                    session_id: "orchestrator".into(),
+                    role: None,
+                },
+                TOKEN,
+                host,
+                Arc::new(RoleToolAllowlist::unrestricted()),
+            )
+            .await;
+        });
+
+        assert_eq!(proxy.refresh_manifest().await.unwrap(), 0);
+        assert!(matches!(
+            proxy.client_for("nova_click"),
+            Err(ToolError::NotFound(_))
+        ));
+        assert!(proxy.list_tools().is_empty());
+        let call = ToolCall {
+            id: "once".into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "nova_click".into(),
+                arguments: "{}".into(),
+            },
+        };
+        tools.available.store(true, Ordering::SeqCst);
+        let (first, second) = tokio::join!(proxy.refresh_manifest(), proxy.refresh_manifest());
+        assert_eq!((first.unwrap(), second.unwrap()), (1, 1));
+        assert_eq!(tools.lists.load(Ordering::SeqCst), 2);
+        assert_eq!(proxy.tool_count(), 1);
+        assert!(proxy.execute(&call).await.unwrap().success);
+        tools.available.store(false, Ordering::SeqCst);
+        assert_eq!(proxy.refresh_manifest().await.unwrap(), 0);
+        assert!(!proxy.owns_exact_tool("nova_click"));
+        assert!(matches!(
+            proxy.execute(&call).await,
+            Err(ToolError::NotFound(_))
+        ));
+        assert_eq!(tools.calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -1563,7 +1644,7 @@ mod tests {
     /// one `Call`, then closes the socket — simulating a transient WebSocket
     /// drop. Subsequent connections (reconnects) stay open and keep answering.
     /// Returns (endpoint, connections-accepted-counter).
-    async fn flaky_mcp_broker() -> (String, Arc<AtomicU32>) {
+    async fn flaky_mcp_broker(lose_call_reply: bool) -> (String, Arc<AtomicU32>) {
         use futures_util::{SinkExt, StreamExt};
         use tokio_tungstenite::accept_async;
         use tokio_tungstenite::tungstenite::Message;
@@ -1637,6 +1718,12 @@ mod tests {
                                 if is_first {
                                     delivered += 1;
                                     if delivered == 2 {
+                                        if lose_call_reply {
+                                            // The call was delivered and handled, but the
+                                            // result never reached the caller.
+                                            let _ = sink.send(Message::Close(None)).await;
+                                            break;
+                                        }
                                         close_after_ack = Some(reply.id.clone());
                                     }
                                 }
@@ -1673,12 +1760,42 @@ mod tests {
         (format!("ws://{addr}"), conns)
     }
 
+    #[tokio::test]
+    async fn lost_tool_reply_does_not_trigger_a_second_dispatch() {
+        let (endpoint, conns) = flaky_mcp_broker(true).await;
+        let proxy = McpProxyExecutor::connect(
+            &endpoint,
+            "worker#mcp",
+            None,
+            TOKEN,
+            "orchestrator",
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let call = ToolCall {
+            id: "one".into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "nova_click".into(),
+                arguments: "{}".into(),
+            },
+        };
+        assert!(matches!(
+            proxy.execute(&call).await,
+            Err(ToolError::Execution(_))
+        ));
+        assert_eq!(conns.load(Ordering::SeqCst), 1);
+        assert_eq!(proxy.refresh_manifest().await.unwrap(), 1);
+        assert_eq!(conns.load(Ordering::SeqCst), 2);
+    }
+
     /// Worker reconnect (issue #47): after the broker connection drops mid-run,
     /// a later call transparently reconnects and succeeds instead of surfacing a
     /// permanent transport error.
     #[tokio::test]
     async fn proxy_executor_reconnects_after_transient_drop() {
-        let (endpoint, conns) = flaky_mcp_broker().await;
+        let (endpoint, conns) = flaky_mcp_broker(false).await;
 
         let proxy = McpProxyExecutor::connect(
             &endpoint,
@@ -1705,8 +1822,7 @@ mod tests {
         let r1 = proxy.execute(&call(1)).await.expect("call1 on conn1");
         assert!(r1.success);
 
-        // conn1 is now closed. This call must lazily reconnect (conn2) and retry
-        // — NOT return a permanent "connection closed before reply" error.
+        // The second call reconnects before dispatch on the new connection.
         let r2 = tokio::time::timeout(Duration::from_secs(15), proxy.execute(&call(2)))
             .await
             .expect("call2 did not hang")
