@@ -4,6 +4,7 @@ use bamboo_domain::storage::{DerivedSessionScope, RepairCase};
 
 pub(super) const FILE: &str = "repair-cases-v1.json";
 const LIMIT: usize = 16;
+const MAX_BYTES: u64 = 64 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct Cases {
@@ -64,10 +65,18 @@ impl SessionStoreV2 {
                 records: Vec::new(),
             };
             match std::fs::symlink_metadata(&path) {
-                Ok(m) if m.is_file() && m.len() <= 64 * 1024 => {
+                Ok(m) if m.is_file() && m.len() <= MAX_BYTES => {
                     use std::io::Read;
-                    let prior: Cases =
-                        serde_json::from_reader(std::fs::File::open(&path)?.take(65537))?;
+                    // Bound the read itself in case the file grows after stat.
+                    // Avoid a separate read syscall for each byte of JSON.
+                    let mut bytes = Vec::with_capacity(m.len() as usize);
+                    std::fs::File::open(&path)?
+                        .take(MAX_BYTES + 1)
+                        .read_to_end(&mut bytes)?;
+                    if bytes.len() as u64 > MAX_BYTES {
+                        return Err(io::ErrorKind::InvalidData.into());
+                    }
+                    let prior: Cases = serde_json::from_slice(&bytes)?;
                     if prior.session == rows.session
                         && prior.project == rows.project
                         && prior.epoch == epoch
@@ -144,6 +153,15 @@ mod tests {
             .unwrap()
             .with_file_name(FILE);
         assert!(path.exists());
+        std::fs::write(&path, vec![b' '; MAX_BYTES as usize + 1])?;
+        assert_eq!(
+            store
+                .repair_cases(&scope, "atlas", None)
+                .await
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
         assert!(store.delete_session(&root.id).await?);
         assert!(!path.exists());
         Ok(())

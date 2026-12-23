@@ -16,7 +16,7 @@ fn call() -> ToolCall {
     }
 }
 
-async fn fixture() -> (Fixture, Session, PathBuf) {
+async fn package() -> Fixture {
     let mut f = Fixture::new(Some("first"));
     let package = f.source.0.join("pkg");
     std::fs::create_dir(&package).unwrap();
@@ -25,11 +25,6 @@ async fn fixture() -> (Fixture, Session, PathBuf) {
         Some(Arc::new(ProjectContextResolver::new(f.source.clone())));
     let home = f._tmp.path().join("home");
     f.config.storage = Some(Arc::new(SessionStoreV2::new(home.clone()).await.unwrap()));
-    let s = f.root().await;
-    let file = home
-        .join("sessions")
-        .join(&s.id)
-        .join("repair-cases-v1.json");
     std::fs::write(
         f.source.0.join("go.mod"),
         "module example.test/repair\n\ngo 1.18\n",
@@ -43,6 +38,23 @@ func TestWhitespace(t *testing.T){if !accept(" ok "){t.Fatal("valid whitespace")
 func TestInvalid(t *testing.T){if accept("other"){t.Fatal("invalid value")}}"#,
     )
     .unwrap();
+    f
+}
+
+async fn new_case(f: &Fixture) -> (Session, PathBuf) {
+    let s = f.root().await;
+    let file = f
+        ._tmp
+        .path()
+        .join("home/sessions")
+        .join(&s.id)
+        .join("repair-cases-v1.json");
+    (s, file)
+}
+
+async fn fixture() -> (Fixture, Session, PathBuf) {
+    let f = package().await;
+    let (s, file) = new_case(&f).await;
     (f, s, file)
 }
 
@@ -171,9 +183,23 @@ async fn assert_after_reopen(mut f: Fixture, s: Session, file: PathBuf, home: Pa
 #[tokio::test]
 #[ignore = "local filesystem timing"]
 async fn repair_capture_latency() {
+    capture_samples(false).await;
+}
+
+#[tokio::test]
+#[ignore = "local filesystem timing with an existing session store"]
+async fn repair_warm_store_latency() {
+    capture_samples(true).await;
+}
+
+async fn capture_samples(reuse_store: bool) {
     let mut times = vec![];
-    for _ in 0..20 {
-        let (f, s, file) = fixture().await;
+    let mut f = package().await;
+    for i in 0..20 {
+        if !reuse_store && i > 0 {
+            f = package().await;
+        }
+        let (s, file) = new_case(&f).await;
         let mut learning = Learning::default();
         let mut elapsed = std::time::Duration::ZERO;
         for correct in [false, true] {
