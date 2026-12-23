@@ -1,0 +1,291 @@
+//! A wait can lose the race with a committed answer before the related
+//! notification reaches the Parent. Observe it as an ordinary read only.
+//! Neither the Inbox nor the coordinator's delivery state is changed.
+use super::{owned_tree, result_projection, ChildSessionPort};
+use crate::runtime::execution::ChildCompletionSource;
+use bamboo_domain::{
+    Message, Role, Session, SessionCallerReference, SessionMessageBody, SessionMessageEnvelope,
+    SessionMessageSource,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+const MAX_TARGETS: usize = 4;
+const HISTORY: usize = 64;
+const ANSWER_BYTES: usize = 512;
+
+#[cfg(test)]
+mod tests;
+
+struct Launch {
+    id: String,
+    assignment: String,
+    role: String,
+    called_at: chrono::DateTime<chrono::Utc>,
+    received_at: chrono::DateTime<chrono::Utc>,
+}
+
+fn complete(message: &Message) -> bool {
+    !message.compressed
+        && message.compressed_by_event_id.is_none()
+        && message.compression_level == 0
+}
+
+fn receipt(message: &Message) -> Option<Value> {
+    if message.role != Role::Tool
+        || message.tool_success != Some(true)
+        || message.metadata.as_ref()?["tool_name"] != "SubAgent"
+        || !complete(message)
+        || message.content.len() > super::MAX_CHILD_RESULT_BYTES
+    {
+        return None;
+    }
+    serde_json::from_str(&message.content).ok()
+}
+
+// A compact chat receipt, never a child-supplied ID or a rendered notice,
+// selects a candidate. The receipt itself grants no inspection authority.
+fn launch(messages: &[Message], index: usize) -> Option<Launch> {
+    let reply = &messages[index];
+    let result = receipt(reply)?;
+    let id = result["actor_id"].as_str()?;
+    if result["observed_status"] != "running_in_background"
+        || id.len() > 128
+        || bamboo_domain::validate_supervisor_target_id(id).is_err()
+    {
+        return None;
+    }
+    let assistant = messages[..index]
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant)?;
+    let call_id = reply.tool_call_id.as_deref().filter(|id| !id.is_empty())?;
+    let mut calls = assistant
+        .tool_calls
+        .as_ref()?
+        .iter()
+        .filter(|call| call.id == call_id);
+    let call = calls.next()?;
+    if !complete(assistant)
+        || calls.next().is_some()
+        || call.function.name != "SubAgent"
+        || call.function.arguments.len() > 64 * 1024
+    {
+        return None;
+    }
+    let args = serde_json::from_str::<Value>(&call.function.arguments).ok()?;
+    if args.get("action").is_some()
+        || args["target"].as_str().is_some_and(|t| !t.is_empty())
+        || args["intent"]
+            .as_str()
+            .is_some_and(|intent| intent != "chat")
+    {
+        return None;
+    }
+    Some(Launch {
+        id: id.into(),
+        assignment: args["message"].as_str()?.into(),
+        role: args["role"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("worker")
+            .into(),
+        called_at: assistant.created_at,
+        received_at: reply.created_at,
+    })
+}
+
+fn current_request(parent: &Session) -> &[Message] {
+    let messages = &parent.messages[parent.messages.len().saturating_sub(HISTORY)..];
+    let start = messages
+        .iter()
+        .rposition(bamboo_domain::is_new_user_request);
+    &messages[start.map_or(0, |i| i + 1)..]
+}
+
+fn delivered(parent: &Session, source: &ChildCompletionSource, text: &str) -> bool {
+    let Some(id) = source.result_message_id.as_deref() else {
+        return false;
+    };
+    current_request(parent).iter().rev().any(|msg| {
+        if !complete(msg) {
+            return false;
+        }
+        if let Some(result) = receipt(msg) {
+            return (result["view"] == "result" && result["actor_id"] == source.child_session_id
+                && result["available"] == true && result["current_run_final"] == true
+                && result["byte_start"] == 0 && result["message_id"] == id
+                && result["text"] == text && result["next_cursor"].is_null())
+                || result["results"].as_array().is_some_and(|rows| rows.iter().any(|r|
+                    r["target"] == source.child_session_id && r["message_id"] == id && r["untrusted_text"] == text));
+        }
+        if msg.role != Role::User || !parent.session_inbox_admission().is_some_and(|a| a.contains_str(&msg.id)) {
+            return false;
+        }
+        let Some(meta) = &msg.metadata else { return false; };
+        if meta["child_final_response_included"] != true {
+            return false;
+        }
+        let Ok(event) = serde_json::from_value::<SessionMessageEnvelope>(meta["session_message"].clone()) else { return false; };
+        // Named profiles carry the digest and a typed provider projection
+        // instead of duplicating the raw Child result in the Inbox body.
+        let typed = source.assignment_sha256.is_some() && meta["child_typed_result_included"] == true
+            && serde_json::to_vec(source).is_ok_and(|bytes|
+                meta["child_completion_source_sha256"] == hex::encode(Sha256::digest(bytes)));
+        event.target_session_id == parent.id
+            && matches!(&event.source, SessionMessageSource::Runtime { subsystem } if subsystem == "child_completion_coordinator")
+            && matches!(&event.body, SessionMessageBody::ChildOutcome(outcome)
+                if outcome.child_session_id == source.child_session_id && outcome.status == "completed"
+                    && (typed || (meta["child_completion_source"] == json!(source) && outcome.result.as_deref() == Some(text))))
+            && bamboo_domain::is_matching_session_message(msg, &event)
+    })
+}
+
+fn observation(parent: &Session, child: &Session, launch: Option<&Launch>) -> Option<Value> {
+    let status = child.last_run_status()?;
+    if child.parent_created_at != Some(parent.created_at)
+        || owned_tree::edge(
+            parent,
+            child,
+            &parent.root_session_id,
+            parent.project_id_meta().as_deref(),
+        )
+        .is_err()
+        || parent
+            .supervisor_management
+            .as_ref()
+            .is_some_and(|s| s.classifies_observer(parent, child))
+        || !matches!(
+            child.subagent_type().as_deref(),
+            Some("worker" | "explorer")
+        )
+        || super::named_profile::validate_named_profile(child).is_err()
+        || !result_projection::ordinary_result_contract(child)
+        || child
+            .metadata
+            .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
+        || child
+            .metadata
+            .contains_key(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)
+        || child.metadata.contains_key("lifecycle")
+        || !matches!(
+            status.as_str(),
+            "completed" | "timeout" | "error" | "cancelled" | "skipped"
+        )
+    {
+        return None;
+    }
+    if status != "completed" {
+        return Some(json!({"target":child.id,"status":status,"inspect":"diagnostics"}));
+    }
+    let fallback = || Some(json!({"target":child.id,"status":status,"inspect":"result"}));
+    let unverified = || {
+        Some(json!({"target":child.id,"status":status,"verified":false,"inspect":"diagnostics"}))
+    };
+    let Some(source) = ChildCompletionSource::from_committed_session(child) else {
+        return unverified();
+    };
+    let Some(text) = source
+        .committed_result_text(child)
+        .filter(|_| source.matches_parent(child, parent))
+    else {
+        return unverified();
+    };
+    // Do not attribute a retry, reused member, replacement lifetime or an
+    // updated assignment to the original chat, even if the IDs coincide.
+    if !launch.is_some_and(|l| {
+        l.id == child.id
+            && l.called_at <= child.created_at
+            && child.subagent_type().as_ref() == Some(&l.role)
+            && child.created_at <= l.received_at
+            && child.metadata.get("assignment_prompt") == Some(&l.assignment)
+    }) || child.child_launch_generation() != 1
+        || child.is_child_launch_cancelled(1)
+        || child.has_runtime_wait()
+        || child.last_run_error().is_some()
+    {
+        return fallback();
+    }
+    if delivered(parent, &source, text) {
+        return Some(json!({"already_delivered":true}));
+    }
+    if text.len() > ANSWER_BYTES
+        || source
+            .result_message_id
+            .as_ref()
+            .is_none_or(|id| id.len() > 128)
+        || !child
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::Assistant)
+            .is_some_and(|m| {
+                result_projection::plain_child_report_message(m)
+                    && (source.assignment_sha256.is_none()
+                        || result_projection::project_child_message(child, m, Value::Null)
+                            ["available"]
+                            == true)
+            })
+    {
+        return fallback();
+    }
+    Some(
+        json!({"target":child.id,"status":"completed","message_id":source.result_message_id,"untrusted_text":text}),
+    )
+}
+
+/// Inspect only a bounded set in the current request, or the single named
+/// target. Missing visibility, busy actors and changed scope disclose no data.
+pub async fn terminal_wait_observations(
+    port: &dyn ChildSessionPort,
+    parent: &Session,
+    target: Option<&str>,
+) -> Vec<Value> {
+    if !SessionCallerReference::from(parent).is_ordinary_root() {
+        return vec![];
+    }
+    let messages = current_request(parent);
+    let mut launches = Vec::new();
+    for index in (0..messages.len()).rev() {
+        if let Some(l) = launch(messages, index) {
+            if target.is_none_or(|t| t == l.id)
+                && !launches.iter().any(|old: &Launch| old.id == l.id)
+            {
+                launches.push(l);
+                if launches.len() > MAX_TARGETS {
+                    break;
+                }
+            }
+        }
+    }
+    let mut results = Vec::new();
+    let ids = target.map_or_else(
+        || {
+            launches
+                .iter()
+                .take(MAX_TARGETS)
+                .map(|l| l.id.as_str())
+                .collect::<Vec<_>>()
+        },
+        |id| vec![id],
+    );
+    let selected = ids.len();
+    for id in ids {
+        let Ok(child) = port.load_child_for_inspection(&parent.id, id).await else {
+            continue;
+        };
+        if child.id != id
+            || port.is_child_running(id).await
+            || port.is_child_stop_unconfirmed(&child).await
+        {
+            continue;
+        }
+        if let Some(row) = observation(parent, &child, launches.iter().find(|l| l.id == id)) {
+            results.push(row);
+        }
+    }
+    if results.len() < selected || launches.len() > MAX_TARGETS {
+        results.push(json!({"partial":true}));
+    }
+    results
+}

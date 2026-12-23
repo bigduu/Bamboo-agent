@@ -1,8 +1,10 @@
 //! Compact Root → direct Child caller; the existing actions remain internal
 //! compatibility routes. This module grants no placement or lifecycle authority.
 
+mod terminal_wait;
 #[cfg(test)]
 mod wait_tests;
+pub(super) use terminal_wait::observe_terminal_wait;
 
 use bamboo_agent_core::tools::{ToolError, ToolOutcome, ToolResult};
 use bamboo_domain::{
@@ -644,6 +646,13 @@ fn project(projection: Projection, input: &Value) -> Value {
                     .as_array().map_or(0, Vec::len),
             });
             copy_fields(&mut output, input, &["wait_for"]);
+            if input["status"] == "no_active_children" || input["status"] == "already_satisfied" {
+                copy_fields(
+                    &mut output,
+                    input,
+                    &["results", "already_delivered", "partial"],
+                );
+            }
             if input["status"] == "work_available" || input["status"] == "results_available" {
                 copy_fields(
                     &mut output,
