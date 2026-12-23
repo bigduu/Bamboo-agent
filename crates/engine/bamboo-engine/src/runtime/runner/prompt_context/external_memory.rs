@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use crate::project_context::ProjectContextResolver;
 use crate::runtime::config::PromptMemoryFlags;
-use bamboo_agent_core::{PromptMemoryObservability, Role, Session};
+use bamboo_agent_core::{PromptMemoryObservability, Session};
 use bamboo_domain::ledger::LedgerScope;
 use bamboo_domain::ProjectId;
 use bamboo_memory::ledger_store::{AgendaItem, AgendaSnapshot, LedgerStore};
@@ -491,13 +491,14 @@ pub(super) fn latest_user_query_text(session: &Session) -> Option<&str> {
 }
 
 fn latest_user_query(session: &Session) -> Option<(&str, &str)> {
-    session.messages.iter().rev().find_map(|message| {
-        if message.role != Role::User || bamboo_domain::is_system_resume_message(message) {
-            return None;
-        }
-        let content = message.content.trim();
-        (!content.is_empty()).then_some((message.id.as_str(), message.content.as_str()))
-    })
+    // A visible request with no text (e.g. an image) still starts a new
+    // turn. Never inherit a previous question across that boundary.
+    let message = session
+        .messages
+        .iter()
+        .rev()
+        .find(|m| bamboo_domain::is_new_user_request(m))?;
+    (!message.content.trim().is_empty()).then_some((message.id.as_str(), message.content.as_str()))
 }
 
 fn render_context_pressure_warning(session: &Session) -> Option<String> {

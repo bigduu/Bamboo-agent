@@ -652,7 +652,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // checks live Child corrections. No additive cases change.
 // #4724 covers compact terminal waits in the default Engine and Server Tools
 // suites. The SubAgent test-utils gates and additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "09f181fbea4f452cbd8eae042f364c169166765b41ea3bc2fee6c7a50d1f80cd";
+// #4742 keeps lesson exposure and wire regressions in default Engine
+// (packages-3), LLM (packages-2) and Memory (packages-0). Metrics stays
+// in packages-0. No feature gates or additive cases change.
+const FEATURE_SOURCE_SHA256 = "9cfc1bd41196b17d3564eb418651381b3a2ed5aba5ec580a656867f0e6b42df5";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
