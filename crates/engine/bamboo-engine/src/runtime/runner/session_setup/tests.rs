@@ -1,3 +1,4 @@
+use crate::runtime::tests::fixed_guidance;
 use async_trait::async_trait;
 
 use super::prompt_envelope::StablePromptFrame;
@@ -1512,6 +1513,7 @@ fn default_models_use_yielding_shell_and_resident_view_image() {
         &session,
         &config,
         &resolve_available_tool_schemas_for_session(&config, &tools, &session),
+        &[],
         &Default::default(),
     );
     assert!(!prompt.stable_instructions.contains("write_stdin"));
@@ -1819,8 +1821,9 @@ fn supervisor_delegation_contract_without_user_activation_or_disabled_tool_leak(
         let guide = super::prompt_setup::build_tool_guide_context(
             &config,
             &schemas,
+            &schemas,
             "base",
-            &supervisor.id,
+            &supervisor,
             &effective_guide_activation(&config, &supervisor),
         );
         assert!(!guide.contains("**SubAgent**"));
@@ -2025,8 +2028,9 @@ fn ultra_root_keeps_subagent_schema_without_a_second_builtin_guide() {
     let guide = super::prompt_setup::build_tool_guide_context(
         &config,
         &schemas,
+        &schemas,
         crate::runtime::context::DEFAULT_BASE_PROMPT,
-        &root.id,
+        &root,
         &effective_guide_activation(&config, &root),
     );
     assert!(!guide.contains("SubAgent"));
@@ -2063,8 +2067,9 @@ fn automatic_ultra_subagent_guide_preserves_disabled_and_child_tool_authority() 
     let guide = super::prompt_setup::build_tool_guide_context(
         &config,
         &schemas,
+        &schemas,
         "Base prompt",
-        &root.id,
+        &root,
         &effective_guide_activation(&config, &root),
     );
     assert!(!guide.contains("**SubAgent**"));
@@ -3235,6 +3240,7 @@ fn build_stable_prompt_frame_contains_only_invariant_system_content() {
         &session,
         &config,
         &[],
+        &[],
         &std::collections::BTreeSet::new(),
     )
     .0;
@@ -3328,6 +3334,7 @@ fn build_stable_prompt_frame_strips_round_dynamic_prompt_blocks() {
     let stable = build_stable_prompt_frame_with_sections(
         &session,
         &config,
+        &[],
         &[],
         &std::collections::BTreeSet::new(),
     )
@@ -3616,8 +3623,9 @@ fn supervisor_task_routing_appears_once_in_role_context() {
         let guide = super::prompt_setup::build_tool_guide_context(
             &config,
             &schemas,
+            &schemas,
             "base",
-            &supervisor.id,
+            &supervisor,
             &super::tool_schemas::effective_guide_activation(&config, &supervisor),
         );
         assert!(!guide.contains("session_history list"));
@@ -3644,7 +3652,7 @@ fn supervisor_task_routing_appears_once_in_role_context() {
 #[test]
 fn tool_guide_length_is_only_logged_at_debug() {
     let config = crate::runtime::config::AgentLoopConfig {
-        mcp_tool_guidance: Some("private guide canary".to_owned()),
+        guidance_executor: Some(fixed_guidance("private guide canary")),
         ..Default::default()
     };
     let _inactive = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
@@ -3660,8 +3668,9 @@ fn tool_guide_length_is_only_logged_at_debug() {
             super::prompt_setup::build_tool_guide_context(
                 &config,
                 &[],
+                &[],
                 "",
-                "guide-round",
+                &Session::new("guide-round", "test"),
                 &Default::default(),
             )
         });
@@ -3691,20 +3700,21 @@ fn tool_guide_shared_rules_keep_mcp_instructions_scoped_to_each_request() {
         super::prompt_setup::build_tool_guide_context(
             config,
             &tools,
+            &tools,
             prompt,
-            "guide-scope",
+            &Session::new("guide-scope", "test"),
             &Default::default(),
         )
     };
     let rules = render(&config, "English");
     assert!(rules.contains("## Tool Guidance"));
-    config.mcp_tool_guidance = Some(" first server ".to_owned());
+    config.guidance_executor = Some(fixed_guidance(" first server "));
     assert_eq!(render(&config, "中文"), format!("{rules}\n\nfirst server"));
-    config.mcp_tool_guidance = Some("second server".to_owned());
+    config.guidance_executor = Some(fixed_guidance("second server"));
     assert_eq!(
         render(&config, "English"),
         format!("{rules}\n\nsecond server")
     );
-    config.mcp_tool_guidance = None;
+    config.guidance_executor = None;
     assert_eq!(render(&config, "中文"), rules);
 }

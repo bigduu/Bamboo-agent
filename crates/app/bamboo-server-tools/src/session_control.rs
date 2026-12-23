@@ -488,6 +488,9 @@ pub mod versioned {
         fn tool_guidance(&self) -> Option<String> {
             self.selected().tool_guidance()
         }
+        fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
+            self.selected().tool_guidance_for(exposed)
+        }
         fn tool_mutability(&self, name: &str) -> bamboo_agent_core::ToolMutability {
             self.selected()
                 .tool_mutability(&self.classification_reference(name))

@@ -189,8 +189,9 @@ pub(crate) async fn prepare_session_for_loop(
     let tool_guide_context = prompt_setup::build_tool_guide_context(
         config,
         &tool_schemas,
+        &tool_schemas,
         &base_prompt_for_language,
-        session_id,
+        session,
         &activated,
     );
 

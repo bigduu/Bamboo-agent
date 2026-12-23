@@ -564,7 +564,9 @@ checkpoints of effectful turns separate when investigating an outlier.
 - `tool_guide` reports elapsed microseconds and whether the request could
   use shared default rules. Validate the outgoing guidance and schemas as
   well as the timings. Registering custom notes must bypass the shared
-  path. Connected MCP instructions are appended on each request.
+  path. A connected MCP server contributes instructions once per request
+  that exposes one of its exact tools. With sticky fallback, check both
+  the discovery request and the next request with the loaded tool.
 - `checkpoint_append.sync_us` measures the final Main file sync. A full
   replacement can emit stage timings without emitting an append event.
 - `checkpoint_stages` reports microseconds. `staging_us` spans concurrent

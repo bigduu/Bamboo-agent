@@ -117,6 +117,9 @@ impl ToolExecutor for Reads {
     fn tool_guidance(&self) -> Option<String> {
         self.0.tool_guidance()
     }
+    fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
+        self.0.tool_guidance_for(exposed)
+    }
 
     async fn execute(&self, _: &ToolCall) -> Result<ToolResult, ToolError> {
         Err(ToolError::Execution("missing test context".into()))

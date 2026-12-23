@@ -1348,8 +1348,13 @@ fn build_request_envelope_with_context_hashes<'a>(
     let activated = crate::runtime::runner::session_setup::tool_schemas::effective_guide_activation(
         config, session,
     );
-    let (stable_frame, stable_prefix_sections) =
-        build_stable_prompt_frame_with_sections(session, config, tool_schemas, &activated);
+    let (stable_frame, stable_prefix_sections) = build_stable_prompt_frame_with_sections(
+        session,
+        config,
+        tool_schemas,
+        wire_tool_schemas,
+        &activated,
+    );
     let stable_instructions = stable_frame.stable_instructions.clone();
 
     // Host-owned context (task list, plan state, summary) is
