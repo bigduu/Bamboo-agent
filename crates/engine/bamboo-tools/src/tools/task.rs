@@ -625,13 +625,25 @@ impl Tool for TaskTool {
     }
 
     fn description(&self) -> &str {
-        "Manage the current task list. Use updates to change existing step statuses by stable id and keep every other step. Use tasks to create or replace the entire list, including all steps to retain. Send only one of updates, tasks or replan. Use replan with expected_version, reason and changes to insert steps with content or adapt approach, priority, phase, dependsOn and parentId on pending or blocked steps. Preserve the outcome, criteria and active or completed work. Choose a method suited to the goal. A reusable workflow is optional. In tasks, use parentId for groups and dependsOn for acyclic prerequisites. Start steps with satisfied prerequisites and keep one locally executing item in_progress. To complete a step, send all verified criterion IDs (c1, c2, ...) in criteriaMet. updates[].evidence records a note. Host observations verify delivery."
+        concat!(
+            "Manage the current plan. ",
+            "Send one of updates, tasks or replan. ",
+            "Replan inserts steps with content or changes approach, priority, phase, dependsOn or parentId on pending or blocked steps. ",
+            "Preserve outcome, criteria and active or completed work. ",
+            "Choose a suitable method. ",
+            "A reusable workflow is optional. ",
+            "Group via parentId. ",
+            "Keep dependsOn acyclic. ",
+            "Start only ready steps, one local step in_progress. ",
+            "Completion needs all verified criteriaMet. ",
+            "Host observations verify delivery.",
+        )
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
         let criteria_met = json!({
             "type": "array",
-            "description": "Verified IDs for this step in the current list (c1 = first completion criterion, c2 = second, etc.) or the matching criterion text.",
+            "description": "Verified step criteria by ID (c1 first, c2 second, etc.) or exact text.",
             "items": { "type": "string" }
         });
         json!({
@@ -643,14 +655,14 @@ impl Tool for TaskTool {
                     "changes":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,
                     "properties":{"id":{"type":"string"},"content":{"type":"string"},"phase":{"type":"string","enum":["planning","execution","verification","handoff"]},
                     "priority":{"type":"string","enum":["low","medium","high","critical"]},"completionCriteria":{"type":"array","items":{"type":"string"}},
-                    "parentId":{"type":"string","description":"Task group ID. An empty string detaches this step."},
-                    "approach":{"type":"string","maxLength":512,"description":"How to proceed. Leaves the original content and criteria intact."},
+                    "parentId":{"type":"string","description":"Group ID or empty string to detach."},
+                    "approach":{"type":"string","maxLength":512,"description":"Method only. Preserve content and criteria."},
                     "dependsOn":{"type":"array","maxItems":64,"items":{"type":"string"}}},"required":["id"]}}}
                 },
                 "tasks": {
                     "type": "array",
                     "minItems": 1,
-                    "description": "Complete list for creation, reordering or removal. Omitted steps are removed.",
+                    "description": "Create or replace the whole ordered list. Omitted steps are removed.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -688,7 +700,7 @@ impl Tool for TaskTool {
                 "updates": {
                     "type": "array",
                     "minItems": 1,
-                    "description": "Status changes for existing steps. Each entry needs its current id. Omitted steps stay as they are.",
+                    "description": "Change status by stable ID. Omitted steps stay unchanged.",
                     "items": {
                         "type": "object",
                         "properties": {
@@ -698,7 +710,7 @@ impl Tool for TaskTool {
                                 "enum": ["pending", "in_progress", "completed", "blocked"]
                             },
                             "criteriaMet": criteria_met,
-                            "evidence": {"type":"string", "description":"Optional proof note. Does not satisfy a criterion by itself."}
+                            "evidence": {"type":"string", "description":"Proof note alone cannot satisfy criteria."}
                         },
                         "required": ["id", "status"],
                         "additionalProperties": false
