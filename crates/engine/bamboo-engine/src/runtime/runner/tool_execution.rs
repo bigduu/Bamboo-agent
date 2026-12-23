@@ -381,9 +381,10 @@ async fn execute_and_apply_single_tool_call(
             if admitted_execution_name.as_deref() == Some("exec_command")
                 && !session_flags.plan_read_only
             {
-                repair_attempt =
+                repair_attempt = boxed_for_debug(|| {
                     learning::Learning::begin_repair(session, config, tools.as_ref(), tool_call)
-                        .await;
+                })
+                .await;
             }
             let managed_parallel_call = crate::runtime::loop_control::suspension::active(config)
                 && is_shared_read(tool_call, tools);
@@ -486,21 +487,23 @@ async fn execute_and_apply_single_tool_call(
     // Compare raw output: changing evidence hidden by compression is still progress.
     let raw_fingerprint = policy::dispatched_tool_fingerprint(tool_call, &outcome);
     if let Some(attempt) = repair_attempt {
-        policy_guard
-            .learning
-            .finish_repair(session, config, tools.as_ref(), attempt, &outcome)
-            .await;
+        boxed_for_debug(|| {
+            policy_guard
+                .learning
+                .finish_repair(session, config, tools.as_ref(), attempt, &outcome)
+        })
+        .await;
     }
-    policy_guard
-        .learning
-        .observe(
+    boxed_for_debug(|| {
+        policy_guard.learning.observe(
             session,
             config,
             tools.as_ref(),
             session_flags.plan_read_only,
             &outcome,
         )
-        .await;
+    })
+    .await;
     policy_guard.observe_raw_observation(tool_call, &outcome.result);
     policy_guard.child_inspections.observe(
         tool_call,
@@ -1110,16 +1113,16 @@ async fn execute_round_tool_calls_inner(
                     let (completed_call, outcome, prepared, started, admitted_execution_name) =
                         completion?;
                     next_index += 1;
-                    policy_guard
-                        .learning
-                        .observe(
+                    boxed_for_debug(|| {
+                        policy_guard.learning.observe(
                             session,
                             config,
                             tools.as_ref(),
                             session_flags.plan_read_only,
                             &outcome,
                         )
-                        .await;
+                    })
+                    .await;
                     policy_guard.observe_raw_observation(completed_call, &outcome.result);
                     policy_guard.child_inspections.observe(
                         completed_call,
