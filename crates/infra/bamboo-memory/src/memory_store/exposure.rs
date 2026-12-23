@@ -33,7 +33,7 @@ pub struct LessonExposure {
     pub session_birth: DateTime<Utc>,
     pub input_id: String,
     pub reply_id: String,
-    /// Exact UTF-8 content bindings. A retained message ID after editing
+    /// Exact message content bindings. A retained message ID after editing
     /// must not allow a new input or answer to reuse a previous observation.
     pub input_sha256: [u8; 32],
     pub reply_sha256: [u8; 32],
@@ -42,6 +42,38 @@ pub struct LessonExposure {
     /// Resolved Session Section even when a Project or Global lesson won.
     pub section_id: Option<String>,
     pub items: Vec<ExposedLesson>,
+}
+
+impl LessonExposure {
+    /// Bind the fallback text and the full ordered provider input. Feed image
+    /// URLs directly into the digest instead of copying inline image data.
+    pub fn message_digest(message: &bamboo_domain::Message) -> [u8; 32] {
+        use bamboo_domain::MessagePart;
+        let Some(parts) = &message.content_parts else {
+            return Sha256::digest(message.content.as_bytes()).into();
+        };
+        let mut hash = Sha256::new();
+        // 0xff cannot start a UTF-8 text-only message.
+        hash.update(b"\xffmultipart-v1");
+        let mut field = |kind: u8, text: &str| {
+            hash.update([kind]);
+            hash.update((text.len() as u64).to_le_bytes());
+            hash.update(text.as_bytes());
+        };
+        field(0, &message.content);
+        for part in parts {
+            match part {
+                MessagePart::Text { text } => field(1, text),
+                MessagePart::ImageUrl { image_url } => {
+                    field(2, &image_url.url);
+                    if let Some(detail) = &image_url.detail {
+                        field(3, detail);
+                    }
+                }
+            }
+        }
+        hash.finalize().into()
+    }
 }
 
 impl std::fmt::Debug for LessonExposure {
@@ -109,9 +141,8 @@ impl MemoryStore {
             .rev()
             .find(|m| bamboo_domain::is_new_user_request(m))
             .filter(|m| m.id == receipt.input_id)?;
-        let digest = |content: &str| -> [u8; 32] { Sha256::digest(content.as_bytes()).into() };
-        (digest(&input.content) == receipt.input_sha256
-            && digest(&session.messages[reply].content) == receipt.reply_sha256)
+        (LessonExposure::message_digest(input) == receipt.input_sha256
+            && LessonExposure::message_digest(&session.messages[reply]) == receipt.reply_sha256)
             .then_some(receipt)
     }
 }
@@ -126,7 +157,19 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let host = MemoryStore::new(tmp.path());
         let mut session = Session::new("session", "model");
-        let input = Message::user("private question");
+        use bamboo_domain::{ImageUrlRef, MessagePart};
+        let parts = |text: &str, url: &str, detail: &str| {
+            vec![
+                MessagePart::Text { text: text.into() },
+                MessagePart::ImageUrl {
+                    image_url: ImageUrlRef {
+                        url: url.into(),
+                        detail: Some(detail.into()),
+                    },
+                },
+            ]
+        };
+        let input = Message::user_with_parts("private question", parts("original", "a", "low"));
         session.add_message(input.clone());
         let reply = Message::assistant("private answer", None);
         let receipt = LessonExposure {
@@ -134,7 +177,7 @@ mod tests {
             session_birth: session.created_at,
             input_id: input.id.clone(),
             reply_id: reply.id.clone(),
-            input_sha256: Sha256::digest(input.content.as_bytes()).into(),
+            input_sha256: LessonExposure::message_digest(&input),
             reply_sha256: Sha256::digest(reply.content.as_bytes()).into(),
             round_id: "round".into(),
             project_id: None,
@@ -151,6 +194,19 @@ mod tests {
         assert!(lookup(&session).is_none(), "discarded answer");
         session.add_message(reply.clone());
         assert_eq!(lookup(&session), Some(receipt.clone()));
+        let mut reordered = parts("original", "a", "low");
+        reordered.reverse();
+        for edited in [
+            Some(parts("changed", "a", "low")),
+            Some(parts("original", "b", "low")),
+            Some(parts("original", "a", "high")),
+            Some(reordered),
+            None,
+        ] {
+            let mut changed = session.clone();
+            changed.messages[0].content_parts = edited;
+            assert!(lookup(&changed).is_none(), "same ID, edited parts");
+        }
         let mut resume = Message::user("hidden retry");
         resume.metadata = Some(serde_json::json!({"runtime_kind":"retry_resume"}));
         let mut resumed = session.clone();

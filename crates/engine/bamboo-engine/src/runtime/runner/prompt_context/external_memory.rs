@@ -224,10 +224,9 @@ pub(crate) async fn refresh_external_memory_context(
     // Share the host orientation opt-out, never persist or log the query.
     let mut lessons = None;
     session.lesson_context = match (project_dream_store, latest_user_query(session)) {
-        (Some(store), Some((input_id, original)))
-            if session.allows_model_tool_execution("memory") =>
-        {
-            let query = original.trim();
+        (Some(store), Some(input)) if session.allows_model_tool_execution("memory") => {
+            let input_id = input.id.as_str();
+            let query = input.content.trim();
             // Only a polled lookup can time out. A suppressed retry never
             // enters this future. Neither case carries text to the next turn.
             let started = std::time::Instant::now();
@@ -255,7 +254,7 @@ pub(crate) async fn refresh_external_memory_context(
                 lessons = Some(Box::new(SelectedLessons {
                     project_id: project_key.clone(),
                     input_id: input_id.to_owned(),
-                    input_sha256: Sha256::digest(original.as_bytes()).into(),
+                    input_sha256: LessonExposure::message_digest(input),
                     section_id: section.as_ref().map(|id| id.as_str().to_owned()),
                     rendered_sha256: Sha256::digest(body.as_bytes()).into(),
                     items,
@@ -487,10 +486,10 @@ fn render_ledger_agenda_section(snippet: &LedgerAgendaSnippet) -> String {
 }
 
 pub(super) fn latest_user_query_text(session: &Session) -> Option<&str> {
-    latest_user_query(session).map(|(_, query)| query.trim())
+    latest_user_query(session).map(|input| input.content.trim())
 }
 
-fn latest_user_query(session: &Session) -> Option<(&str, &str)> {
+fn latest_user_query(session: &Session) -> Option<&bamboo_domain::Message> {
     // A visible request with no text (e.g. an image) still starts a new
     // turn. Never inherit a previous question across that boundary.
     let message = session
@@ -498,7 +497,7 @@ fn latest_user_query(session: &Session) -> Option<(&str, &str)> {
         .iter()
         .rev()
         .find(|m| bamboo_domain::is_new_user_request(m))?;
-    (!message.content.trim().is_empty()).then_some((message.id.as_str(), message.content.as_str()))
+    (!message.content.trim().is_empty()).then_some(message)
 }
 
 fn render_context_pressure_warning(session: &Session) -> Option<String> {
