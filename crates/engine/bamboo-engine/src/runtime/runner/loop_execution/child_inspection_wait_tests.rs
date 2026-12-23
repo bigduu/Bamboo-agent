@@ -63,10 +63,7 @@ impl bamboo_agent_core::tools::ToolExecutor for ChildInspectionExecutor {
                 "round_count":progress,
             })
         };
-        Ok(ToolResult::text(
-            true,
-            observation.to_string(),
-        ))
+        Ok(ToolResult::text(true, observation.to_string()))
     }
     fn list_tools(&self) -> Vec<bamboo_agent_core::tools::ToolSchema> {
         vec![loading_test_schema("SubAgent")]
@@ -93,7 +90,12 @@ fn supervisor_child_inspection_wait_bounds_provider_calls_and_resets_on_changed_
 
 async fn supervisor_child_inspection_wait_fixture() {
     for ultra in [false, true] {
-        for (change_at, diagnostics) in [(None, false), (Some(2), false), (None, true), (Some(2), true)] {
+        for (change_at, diagnostics) in [
+            (None, false),
+            (Some(2), false),
+            (None, true),
+            (Some(2), true),
+        ] {
             let inner = Arc::new(TestStorage::default());
             let storage: Arc<dyn Storage> = Arc::new(ChildIndexStorage {
                 inner,
@@ -289,4 +291,83 @@ async fn child_inspection_wait_failed_checkpoint_is_a_real_blocker_without_phant
         serde_json::to_value(storage.load_session(&session.id).await.unwrap().unwrap()).unwrap(),
         before
     );
+}
+
+#[tokio::test]
+async fn ordinary_root_child_inspection_suggests_result_without_truncating_snapshot() {
+    struct Provider(AtomicUsize);
+    #[async_trait::async_trait]
+    impl LLMProvider for Provider {
+        async fn chat_stream(
+            &self,
+            messages: &[Message],
+            _: &[bamboo_agent_core::tools::ToolSchema],
+            _: Option<u32>,
+            _: &str,
+        ) -> Result<LLMStream, LLMError> {
+            let round = self.0.fetch_add(1, Ordering::SeqCst);
+            let chunk = match round {
+                0 => LLMChunk::ToolCalls(vec![activation_call(
+                    "snapshot",
+                    "SubAgent",
+                    r#"{"intent":"inspect","message":"messages","target":"member"}"#,
+                )]),
+                1 => {
+                    let hint = messages
+                        .iter()
+                        .find(|m| m.content.contains("fixed snapshot"))
+                        .unwrap();
+                    assert!(hint.content.contains("message=result"));
+                    assert!(messages
+                        .iter()
+                        .any(|m| m.tool_call_id.as_deref() == Some("snapshot")
+                            && m.content.contains("opaque-page")));
+                    LLMChunk::Token("Snapshot received.".into())
+                }
+                _ => panic!("unexpected model round"),
+            };
+            Ok(Box::pin(stream::iter([Ok(chunk), Ok(LLMChunk::Done)])))
+        }
+    }
+    struct Pages;
+    #[async_trait::async_trait]
+    impl bamboo_agent_core::tools::ToolExecutor for Pages {
+        async fn execute(
+            &self,
+            _: &ToolCall,
+        ) -> Result<ToolResult, bamboo_agent_core::tools::ToolError> {
+            let mut result = ToolResult::text(
+                true,
+                serde_json::json!({
+                    "actor_id":"member","view":"messages","snapshot_message_count":4,
+                    "messages":[{"index":0,"content_preview":"a"}],"next_cursor":"opaque-page"
+                })
+                .to_string(),
+            );
+            result.display_preference = Some("Collapsible".into());
+            Ok(result)
+        }
+        fn list_tools(&self) -> Vec<bamboo_agent_core::tools::ToolSchema> {
+            vec![loading_test_schema("SubAgent")]
+        }
+    }
+    let mut session = Session::new("inspect-snapshot", "m");
+    session.add_message(Message::user("Inspect a team member"));
+    let (tx, _rx) = mpsc::channel(256);
+    let mut state = e2e_loop_state(&session.id);
+    assert!(super::run_pipeline(
+        &mut session,
+        &tx,
+        Arc::new(Provider(AtomicUsize::new(0))),
+        Arc::new(Pages),
+        &CancellationToken::new(),
+        &mut delegation_loop_config(),
+        &mut state
+    )
+    .await
+    .unwrap());
+    assert!(session
+        .messages
+        .iter()
+        .all(|m| !m.content.contains("fixed snapshot")));
 }

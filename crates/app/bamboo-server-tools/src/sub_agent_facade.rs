@@ -524,7 +524,6 @@ pub(super) fn normalize(mut args: Value) -> Result<NormalizedCall, ToolError> {
                 args["message_id"] = json!(message_id);
             }
             match projection {
-                Projection::Messages => args["limit"] = json!(1),
                 Projection::Content => args["max_bytes"] = json!(4096),
                 Projection::Error => args["max_bytes"] = json!(512),
                 _ => {}
@@ -587,6 +586,17 @@ fn copy_fields(output: &mut Value, input: &Value, fields: &[&str]) {
             output[*field] = value.clone();
         }
     }
+}
+
+pub(super) fn message_page_fits(
+    page: &Value,
+    output_cap: Option<u32>,
+    counter: &impl bamboo_compression::TokenCounter,
+) -> bool {
+    super::sub_agent::tool_result(project(Projection::Messages, page)).is_ok_and(|result| {
+        serde_json::to_vec(&result).is_ok_and(|bytes| bytes.len() <= MAX_RESULT_BYTES)
+            && output_cap.is_none_or(|cap| counter.count_text(&result.result) <= cap)
+    })
 }
 
 fn project(projection: Projection, input: &Value) -> Value {
