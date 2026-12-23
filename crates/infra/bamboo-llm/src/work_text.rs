@@ -48,8 +48,7 @@ pub(crate) fn active() -> bool {
 pub(crate) async fn send(request: RequestBuilder) -> crate::provider::Result<Response> {
     let (client, mut request) = crate::http_client::build_provider_request(request)?;
     let gateway = crate::magpie::prepare(&mut request);
-    let client = gateway.as_ref().unwrap_or(&client);
-    let response = match WORK_TEXT.try_with(Clone::clone) {
+    let client = match WORK_TEXT.try_with(Clone::clone) {
         Ok(dispatch) => {
             if let Err(error) = (dispatch.admit)().await {
                 dispatch.admission_refused.store(true, Ordering::Release);
@@ -58,12 +57,11 @@ pub(crate) async fn send(request: RequestBuilder) -> crate::provider::Result<Res
             dispatch
                 .physical_send_started
                 .store(true, Ordering::Release);
-            let client = if gateway.is_some() {
-                &dispatch.direct_magpie
+            if gateway.is_some() {
+                dispatch.direct_magpie
             } else {
-                &dispatch.client
-            };
-            client.execute(request).await?
+                dispatch.client
+            }
         }
         Err(_) if crate::retry::non_replayable_recovery() => {
             let body = request
@@ -81,10 +79,14 @@ pub(crate) async fn send(request: RequestBuilder) -> crate::provider::Result<Res
             *request.body_mut() = Some(reqwest::Body::wrap_stream(futures::stream::once(async {
                 Ok::<_, std::io::Error>(body)
             })));
-            client.execute(request).await?
+            gateway.unwrap_or(client)
         }
-        Err(_) => client.execute(request).await?,
+        Err(_) => gateway.unwrap_or(client),
     };
+    if let Some(diagnostics) = crate::provider::current_completion_diagnostics() {
+        diagnostics.mark_transport_started();
+    }
+    let response = client.execute(request).await?;
     crate::http_client::observe_provider_response(&response);
     Ok(response)
 }

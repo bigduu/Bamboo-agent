@@ -965,7 +965,6 @@ pub(super) fn build_exec_session_continuation_context_block(
     session: &Session,
     tool_schemas: &[ToolSchema],
     config: &AgentLoopConfig,
-    loading_mode: CapabilityLoadingMode,
 ) -> Option<ContextBlock> {
     let flags = ToolExecutionSessionFlags::from_session_and_configured_mode(
         session,
@@ -984,49 +983,7 @@ pub(super) fn build_exec_session_continuation_context_block(
     if ids.is_empty() {
         return None;
     }
-    let mut guidance =
-        "Use write_stdin with an exact session_id below for interactive input, unread output, or a short wait for an exit status you still need. Reuse terminal evidence already returned for that session_id."
-            .to_owned();
-    if bamboo_domain::SessionCallerReference::from(session).is_ordinary_root()
-        && session.allows_model_tool_execution("SubAgent")
-        && !crate::runtime::loop_control::suspension::active(config)
-        && bamboo_agent_core::tools::suspension_allowed()
-        && schemas.iter().any(|schema| {
-            schema.function.name == "SubAgent"
-                && schema
-                    .function
-                    .parameters
-                    .pointer("/properties/intent/enum")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(|intents| intents.iter().any(|intent| intent == "wait"))
-                && schema
-                    .function
-                    .parameters
-                    .pointer("/properties/target/type")
-                    .and_then(serde_json::Value::as_str)
-                    == Some("string")
-        })
-        && (loading_mode != CapabilityLoadingMode::Progressive
-            || crate::runtime::runner::loop_execution::effective_callable_set_for_round(
-                session,
-                &schemas,
-                loading_mode,
-            )
-            .contains_execution_name("SubAgent"))
-    {
-        let wait_targets: Vec<_> = ids
-            .iter()
-            .filter(|id| {
-                bamboo_tools::tools::exec_command::exec_wait_target_is_ready(&session.id, id)
-            })
-            .collect();
-        if !wait_targets.is_empty() {
-            guidance = format!(
-                "{guidance} Advance independent work while commands run. When you need to wait for a non-interactive command to exit, use SubAgent with intent=wait and target set to its exact session_id from the exit-wait list.\nExit-wait session IDs: {}",
-                serde_json::to_string(&wait_targets).expect("shell session IDs are serializable"),
-            );
-        }
-    }
+    let guidance = "Use write_stdin with an exact session_id below for interactive input, unread output, or a bounded wait for exit status. Choose yield_time_ms based on expected progress. Advance independent work while commands run and reassess recurring errors before waiting again. Reuse terminal evidence already returned for that session_id.";
     Some(ContextBlock::new(
         ContextBlockType::RecoverySnapshot,
         ContextBlockPriority::Critical,
@@ -1829,12 +1786,9 @@ fn build_request_envelope_with_context_hashes<'a>(
             remaining.as_secs()
         )));
     }
-    if let Some(block) = build_exec_session_continuation_context_block(
-        session,
-        wire_tool_schemas,
-        config,
-        loading_mode,
-    ) {
+    if let Some(block) =
+        build_exec_session_continuation_context_block(session, wire_tool_schemas, config)
+    {
         // This snapshot is current request context, never a second durable
         // handle inventory. Keeping it outside the ledger also removes every
         // stale ID from the next request as soon as its terminal poll consumes it.
@@ -2990,6 +2944,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let measurement_scope = bamboo_tools::tools::exec_command::ExecCommandScope::current()
         .filter(|s| s.measures_chat_input(session_id));
     let completion = CompletionDiagnostics::for_agent_round(recovery)
+        .with_masking_conversation(session)
         .with_chat_input_measurement(measurement_scope.is_some())
         .with_private_stream_retry(
             disconnect.is_some() && !resuming && previous_response_id.is_none(),
@@ -3022,6 +2977,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     round
                         .deadline
                         .finish(crate::runtime::context_compaction::recovery::Dispatch::Continuing);
+                    super::image_request::chat(&completion);
                     let request = llm.chat_stream_ir(
                         &prepared_envelope.ir,
                         tool_schemas,

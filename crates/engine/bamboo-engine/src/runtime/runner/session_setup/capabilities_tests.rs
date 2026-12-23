@@ -522,7 +522,7 @@ fn supervised_worker_observation_ends_with_its_own_run() {
 }
 
 #[test]
-fn task_replanning_and_process_checks_follow_the_current_surface() {
+fn task_replanning_does_not_advertise_managed_command_waits() {
     let now = chrono::Utc::now();
     let mut session = Session::new("PRIVATE_ROOT", "test");
     session.set_task_list(bamboo_domain::TaskList {
@@ -561,10 +561,8 @@ fn task_replanning_and_process_checks_follow_the_current_surface() {
     );
     assert_eq!(facts(&task_only)["Task"]["expected_version"], 41);
     assert_eq!(plan["Task"]["ready_count"], 1);
-    assert!(plan["Task"]["observation"]
-        .as_str()
-        .unwrap()
-        .contains("process_succeeded"));
+    assert!(plan["Task"]["observation"].is_null());
+    assert!(!plan["wait_targets"].to_string().contains("own_process"));
     assert!(observe(&session, &tools[..2])["Task"]["observation"].is_null());
     assert!(observe(&session, &tools[1..])["Task"].is_null());
     session.task_list.as_mut().unwrap().session_id = "peer".into();

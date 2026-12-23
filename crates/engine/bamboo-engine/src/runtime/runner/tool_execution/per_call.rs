@@ -82,9 +82,6 @@ fn tool_start_name_for_display(tool_name: &str) -> String {
 }
 
 pub(super) struct ToolExecutionOnlyContext<'a> {
-    /// Continue an empty poll within the active runner when the model has
-    /// requested only that poll and there is no interactive approver.
-    pub await_quiet_exec: bool,
     pub vision_support: bool,
     pub session_behavior_version: Option<u32>,
     pub tool_call: &'a ToolCall,
@@ -1150,7 +1147,6 @@ async fn execute_tool_call_only_with_execution_name_inner(
         &ctx.tool_call.id,
         dispatch,
     );
-    let await_quiet_exec = ctx.await_quiet_exec && execution_name == "write_stdin";
     let mcp_task_permit = if execution_name.starts_with("mcp__")
         && !ctx
             .config
@@ -1163,32 +1159,10 @@ async fn execute_tool_call_only_with_execution_name_inner(
     };
     let observed_dispatch = if mcp_task_permit.is_some() {
         bamboo_agent_core::tools::with_mcp_task_handoff(&ctx.tool_call.id, dispatch).await
-    } else if await_quiet_exec {
-        bamboo_tools::tools::write_stdin::defer_empty_poll_advisory(dispatch).await
     } else {
         dispatch.await
     }
     .map(ToolOutcome::enforce_suspension_restriction);
-    // Await the same admitted command before completing the tool lifecycle.
-    // The outer runner's cancellation still covers this tool future.
-    let observed_dispatch = match observed_dispatch {
-        Ok(ToolOutcome::Completed(previous)) if await_quiet_exec => {
-            let elapsed = tool_timer.elapsed();
-            let remaining = std::time::Duration::from_secs(ctx.config.per_tool_timeout_secs)
-                .saturating_sub(elapsed);
-            let result = bamboo_tools::tools::write_stdin::continue_empty_poll(
-                ctx.session_id,
-                &ctx.tool_call.id,
-                &args,
-                previous,
-                elapsed,
-                remaining,
-            )
-            .await;
-            Ok(result)
-        }
-        outcome => outcome,
-    };
     use bamboo_infrastructure::telemetry::Outcome as TraceOutcome;
     let trace_outcome = match &observed_dispatch {
         Ok(ToolOutcome::Completed(result)) if !result.success => TraceOutcome::ToolError,
@@ -1890,6 +1864,19 @@ async fn apply_completed_tool_execution_outcome(
             )?;
         }
     }
+    if matches!(
+        ctx.admitted_execution_name,
+        Some("work_update" | "work_dispatch")
+    ) && ctx.session.supervisor_incarnation_id().is_some()
+        && serde_json::from_str::<serde_json::Value>(&ctx.tool_call.function.arguments)
+            .is_ok_and(|args| args["follow_progress"] == true)
+    {
+        if let Ok(receipt) = &outcome.result {
+            if receipt.success {
+                bamboo_orchestration::autonomy::enroll(ctx.session, &receipt.result);
+            }
+        }
+    }
     if ctx.admitted_execution_name == Some("project_manager_work")
         && ctx.session.is_project_manager_session()
     {
@@ -1934,7 +1921,7 @@ async fn apply_completed_tool_execution_outcome(
             .unwrap_or_default();
         let until = serde_json::from_value::<bamboo_domain::ConditionWait>(args["until"].clone())
             .ok()
-            .filter(|w| bamboo_orchestration::conditions::validate(w).is_ok());
+            .filter(|w| bamboo_orchestration::conditions::validate_model_wait(w).is_ok());
         if let Some(w) = until
             .as_ref()
             .filter(|w| w.delivery_v3.as_ref().is_some_and(|s| s.background))
@@ -1999,30 +1986,6 @@ async fn apply_completed_tool_execution_outcome(
             } else {
                 ctx.state.condition_wait = until;
             }
-        }
-    }
-    // The tool has validated the exact target. Recover it from the call so a
-    // small tool-output budget cannot erase the runtime's wait request.
-    if ctx.admitted_execution_name == Some("SubAgent")
-        && outcome.result.as_ref().is_ok_and(|result| {
-            result.success
-                && result.display_preference.as_deref()
-                    == Some(bamboo_tools::tools::exec_command::WAIT_FOR_EXEC_DISPLAY)
-        })
-    {
-        let arguments =
-            serde_json::from_str::<serde_json::Value>(&ctx.tool_call.function.arguments);
-        let handle = arguments
-            .as_ref()
-            .ok()
-            .and_then(|value| value["target"].as_str());
-        if let Some(handle) = handle.filter(|handle| {
-            !ctx.state
-                .explicit_exec_waits
-                .iter()
-                .any(|id| id.as_str() == *handle)
-        }) {
-            ctx.state.explicit_exec_waits.push(handle.to_owned());
         }
     }
     // A successful broad wait consumes the scheduling decision for the
@@ -2600,7 +2563,6 @@ mod task_progress_tests {
                     execution_name,
                     ToolExecutionOnlyContext {
                         tool_start_emitted: None,
-                        await_quiet_exec: false,
                         session_behavior_version: None,
                         vision_support: true,
                         output_cap: None,
@@ -3765,7 +3727,6 @@ mod hook_tests {
             callable,
             ToolExecutionOnlyContext {
                 tool_start_emitted: None,
-                await_quiet_exec: false,
                 session_behavior_version: None,
                 vision_support: true,
                 output_cap: None,
@@ -3955,7 +3916,6 @@ mod hook_tests {
                 &callable,
                 ToolExecutionOnlyContext {
                     tool_start_emitted: None,
-                    await_quiet_exec: false,
                     session_behavior_version: None,
                     vision_support: true,
                     output_cap: cap,
@@ -4086,7 +4046,6 @@ mod hook_tests {
             effective_callable_set,
             ToolExecutionOnlyContext {
                 tool_start_emitted: None,
-                await_quiet_exec: false,
                 session_behavior_version: None,
                 vision_support: true,
                 output_cap: None,
@@ -4236,7 +4195,6 @@ mod hook_tests {
                     &callable,
                     ToolExecutionOnlyContext {
                         tool_start_emitted: None,
-                        await_quiet_exec: false,
                         session_behavior_version: None,
                         vision_support: true,
                         output_cap: None,
@@ -4312,7 +4270,6 @@ mod hook_tests {
                     &callable,
                     ToolExecutionOnlyContext {
                         tool_start_emitted: None,
-                        await_quiet_exec: false,
                         session_behavior_version: None,
                         vision_support: true,
                         output_cap: None,
@@ -4401,7 +4358,6 @@ mod hook_tests {
                         &callable,
                         ToolExecutionOnlyContext {
                             tool_start_emitted: None,
-                            await_quiet_exec: false,
                             session_behavior_version: None,
                             vision_support: true,
                             output_cap: None,
@@ -4557,7 +4513,6 @@ mod hook_tests {
                 &callable,
                 ToolExecutionOnlyContext {
                     tool_start_emitted: None,
-                    await_quiet_exec: false,
                     session_behavior_version: None,
                     vision_support: false,
                     output_cap: None,
@@ -4663,7 +4618,6 @@ mod hook_tests {
             &effective_callable_set,
             ToolExecutionOnlyContext {
                 tool_start_emitted: None,
-                await_quiet_exec: false,
                 session_behavior_version: None,
                 vision_support: true,
                 output_cap: None,
@@ -5329,7 +5283,6 @@ mod hook_tests {
         let outcome = trace
             .scope(execute_tool_call_only(ToolExecutionOnlyContext {
                 tool_start_emitted: None,
-                await_quiet_exec: false,
                 session_behavior_version: None,
                 vision_support: true,
                 output_cap: None,
@@ -5399,7 +5352,6 @@ mod hook_tests {
 
         let outcome = execute_tool_call_only(ToolExecutionOnlyContext {
             tool_start_emitted: None,
-            await_quiet_exec: false,
             session_behavior_version: None,
             vision_support: true,
             output_cap: None,
@@ -5484,7 +5436,6 @@ mod hook_tests {
 
         let outcome = execute_tool_call_only(ToolExecutionOnlyContext {
             tool_start_emitted: None,
-            await_quiet_exec: false,
             session_behavior_version: None,
             vision_support: true,
             output_cap: None,
@@ -5544,7 +5495,6 @@ mod hook_tests {
             reviewer,
             execute_tool_call_only(ToolExecutionOnlyContext {
                 tool_start_emitted: None,
-                await_quiet_exec: false,
                 session_behavior_version: None,
                 vision_support: true,
                 output_cap: None,
@@ -6173,7 +6123,6 @@ mod hook_tests {
                         &callable,
                         ToolExecutionOnlyContext {
                             tool_start_emitted: None,
-                            await_quiet_exec: false,
                             session_behavior_version: Some(2),
                             vision_support: true,
                             output_cap: None,
@@ -6404,7 +6353,6 @@ mod hook_tests {
             let session_flags = ToolExecutionSessionFlags::from_session(&session);
             let outcome = execute_tool_call_only(ToolExecutionOnlyContext {
                 tool_start_emitted: None,
-                await_quiet_exec: false,
                 session_behavior_version: None,
                 vision_support: true,
                 output_cap: Some(97),
@@ -6470,7 +6418,6 @@ mod hook_tests {
 
         let outcome = execute_tool_call_only(ToolExecutionOnlyContext {
             tool_start_emitted: None,
-            await_quiet_exec: false,
             session_behavior_version: None,
             vision_support: true,
             output_cap: None,
@@ -6560,7 +6507,6 @@ mod hook_tests {
             &callable,
             ToolExecutionOnlyContext {
                 tool_start_emitted: None,
-                await_quiet_exec: false,
                 session_behavior_version: None,
                 vision_support: true,
                 output_cap: None,
@@ -6842,7 +6788,6 @@ mod hook_tests {
                             &callable,
                             ToolExecutionOnlyContext {
                                 tool_start_emitted: None,
-                                await_quiet_exec: false,
                                 session_behavior_version: version,
                                 vision_support: true,
                                 output_cap: None,
@@ -6925,7 +6870,6 @@ mod hook_tests {
                     &callable,
                     ToolExecutionOnlyContext {
                         tool_start_emitted: None,
-                        await_quiet_exec: false,
                         session_behavior_version: None,
                         vision_support: true,
                         output_cap: None,
@@ -7006,7 +6950,6 @@ mod hook_tests {
                 &callable,
                 ToolExecutionOnlyContext {
                     tool_start_emitted: None,
-                    await_quiet_exec: false,
                     session_behavior_version: Some(2),
                     vision_support: true,
                     output_cap: None,

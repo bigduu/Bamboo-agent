@@ -916,3 +916,157 @@ async fn ticket_tools_hot_after_scope_initialization_preserve_ordinary_root_deni
         stored_before,
     );
 }
+
+#[tokio::test]
+async fn capability_checks_cannot_start_or_escalate_a_ticket() {
+    let f = Fixture::new().await;
+    let create = f.mutation(
+        "create-check",
+        json!([{"op":"create","temp_id":"work","kind":"work","parent":null,"depends_on":[],
+            "contract":{"title":"Check","objective":"One result","constraints":[],
+                "acceptance":["Recorded evidence"],"user_acceptance_required":true,"allowed_tools":["Task"]}
+        }, {"op":"ready","work_id":"work"}]),
+    );
+    let created = f.tool("work_update").call(create, &f.ctx()).await.unwrap();
+    let work = &created["receipt"]["ids"]["work"];
+    let mut start = f.mutation(
+        "check",
+        json!([{"op":"start","work_id":work,"temp_id":"assignment","workspace":null}]),
+    );
+    let service = f.app.service().unwrap();
+    let before = service.published().unwrap().0;
+    let tool = f.tool("work_dispatch");
+    let mut current = f.ctx();
+    current.executing_caller = Some(Arc::new(bamboo_domain::SessionCallerReference::from(
+        &f.session,
+    )));
+    for (execute, verify, expected) in [
+        ("edit_existing", "handoff", "cannot edit"),
+        ("task", "run_tests", "cannot run tests"),
+        ("create_files", "handoff", "owner-declared"),
+        ("task", "read_sources", "requires Read"),
+        ("task", "artifact", "expected digest"),
+        ("task", "handoff", "adapter unavailable"),
+    ] {
+        start["preflight"] = json!({"execute":[execute],"verify":[verify],"minimum_tokens":1});
+        let (ok, result) = invoke(&tool, start.clone(), current.clone()).await;
+        assert!(
+            !ok && result["error"].as_str().unwrap().contains(expected),
+            "{result}"
+        );
+    }
+    for bad in [
+        Value::Null,
+        json!({}),
+        json!({"execute":["task"],"verify":["handoff"],"minimum_tokens":0}),
+        json!({"execute":["task"],"verify":["handoff"],"minimum_tokens":1,"authorized":true}),
+    ] {
+        start["preflight"] = bad;
+        assert_eq!(
+            invoke(&tool, start.clone(), f.ctx()).await.1["status_code"],
+            422
+        );
+    }
+    start["preflight"] = json!({"execute":["task"],"verify":["handoff"],"minimum_tokens":1});
+    let mut old = f.session.clone();
+    old.created_at -= chrono::Duration::seconds(1);
+    let mut stale = f.ctx();
+    stale.executing_caller = Some(Arc::new(bamboo_domain::SessionCallerReference::from(&old)));
+    let denied = invoke(&tool, start.clone(), stale).await.1;
+    assert_eq!(denied["status_code"], 403);
+    assert!(denied["error"].as_str().unwrap().contains("caller changed"));
+    assert_eq!(
+        invoke(&tool, start.clone(), f.ctx()).await.1["status_code"],
+        403
+    );
+    start["expected_seq"] = json!(0);
+    assert_eq!(
+        invoke(&tool, start.clone(), f.ctx()).await.1["status_code"],
+        409
+    );
+    start["operations"] = json!([{"op":"cancel","work_id":work}]);
+    assert_eq!(invoke(&tool, start, f.ctx()).await.1["status_code"], 422);
+    assert_eq!(service.published().unwrap().0, before);
+}
+
+#[tokio::test]
+async fn objective_world_is_read_only_and_bound_to_the_executing_supervisor() {
+    let f = Fixture::new().await;
+    let overview = f.tool("work_overview");
+    let args = json!({"world":{"view":"global"}});
+    let (ok, world) = invoke(&overview, args.clone(), f.ctx()).await;
+    assert!(ok, "{world}");
+    assert_eq!(world["data"]["view"], "global");
+    assert_eq!(world["data"]["total"], 0);
+    assert!(world.get("pending_message").is_none());
+    assert_eq!(
+        invoke(&overview, args.clone(), ToolCtx::none("worker"))
+            .await
+            .1["status_code"],
+        403
+    );
+    let mixed = json!({"world":args["world"],"message_id":"input"});
+    assert_eq!(
+        invoke(&overview, mixed, f.ctx()).await.1["status_code"],
+        422
+    );
+    let stale = json!({"world":{"view":"global","fixed_commit":"different"}});
+    assert_eq!(
+        invoke(&overview, stale, f.ctx()).await.1["status_code"],
+        410
+    );
+    let service = f.app.service().unwrap();
+    assert_eq!(world["snapshot"]["commit"], service.published().unwrap().0);
+}
+
+#[tokio::test]
+async fn objective_host_excludes_late_turns_and_replays_the_current_receipt_once() {
+    use bamboo_domain::{AgentRuntimeState, HumanInputMark};
+    use bamboo_engine::session_app::child_completion_coordinator::HostConditions;
+    use bamboo_orchestration::autonomy::{enroll, Decision};
+
+    let f = Fixture::new().await;
+    let mut args = f.mutation("goal",json!([
+        {"op":"create","temp_id":"work","kind":"work","parent":null,"depends_on":[],"contract":{
+            "title":"Review","objective":"Verify the result","constraints":[],
+            "acceptance":["Exact output"],"user_acceptance_required":true,"allowed_tools":["Task"]}},
+        {"op":"ready","work_id":"work"}
+    ]));
+    args["follow_progress"] = json!(true);
+    let (ok, reply) = invoke(&f.tool("work_update"), args, f.ctx()).await;
+    assert!(ok, "{reply}");
+    let work = reply["receipt"]["ids"]["work"].as_str().unwrap();
+    let service = f.app.service().unwrap();
+    let before = service.published().unwrap().0;
+    let now = chrono::Utc::now();
+    let turn = |time| {
+        let mut session = f.session.clone();
+        let mut runtime = AgentRuntimeState::new("objective");
+        runtime.set_last_human_input(HumanInputMark::user(time));
+        session.agent_runtime_state = Some(runtime);
+        enroll(&mut session, &reply.to_string());
+        session
+    };
+    let mut current = turn(now);
+    f.storage.save_session(&current).await.unwrap();
+    let mut stale = turn(now - chrono::Duration::seconds(1));
+    assert!(matches!(
+        f.app.objective_decision(&mut stale).await,
+        Decision::Stop
+    ));
+    let mut revoked = current.clone();
+    revoked.root_tool_authority_revision += 1;
+    enroll(&mut revoked, &reply.to_string());
+    assert!(matches!(
+        f.app.objective_decision(&mut revoked).await,
+        Decision::Stop
+    ));
+    assert!(
+        matches!(f.app.objective_decision(&mut current).await,Decision::Reconsider(text) if text.contains(work))
+    );
+    assert!(matches!(
+        f.app.objective_decision(&mut current).await,
+        Decision::Stop
+    ));
+    assert_eq!(service.published().unwrap().0, before);
+}

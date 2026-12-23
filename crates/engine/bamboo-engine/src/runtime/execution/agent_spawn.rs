@@ -2016,6 +2016,11 @@ pub fn spawn_session_execution_with_title_generation(
                 let _ = mpsc_tx.send(error_event).await;
             }
 
+            #[cfg(feature = "test-utils")]
+            if result.is_ok() {
+                crate::test_utils::apply_checkpoint_fixture(&mut session, &activation_run_id).await;
+            }
+
             // Record the terminal run status on the session BEFORE persisting so
             // the session summary reports a real `last_run_status`. Top-level
             // sessions otherwise never set it, so summaries show

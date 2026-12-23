@@ -1492,12 +1492,19 @@ async fn provider_credential_full_payload_allows_unchanged_sidecars() {
         .expect("app state should initialize");
     let data_dir = state.app_data_dir.clone();
     let app_state = web::Data::new(state);
-    let mut payload = app_state
-        .config
-        .read()
-        .await
-        .to_compatibility_value()
-        .unwrap();
+    // Round-trip the public settings document that full-payload clients receive.
+    // The internal compatibility value also contains owner-only masking terms.
+    let app = test::init_service(
+        App::new()
+            .app_data(app_state.clone())
+            .route("/bamboo/config", web::get().to(super::get_bamboo_config))
+            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
+    )
+    .await;
+    let request = test::TestRequest::get().uri("/bamboo/config").to_request();
+    let mut payload: serde_json::Value = test::call_and_read_body_json(&app, request).await;
+    assert!(payload.get("keyword_masking").is_none());
+    assert!(payload.get("model_limits").is_some());
     let object = payload.as_object_mut().unwrap();
     object.insert("provider".to_string(), serde_json::json!("openai"));
     object.insert(
@@ -1507,12 +1514,6 @@ async fn provider_credential_full_payload_allows_unchanged_sidecars() {
         }}),
     );
 
-    let app = test::init_service(
-        App::new()
-            .app_data(app_state.clone())
-            .route("/bamboo/config", web::post().to(super::set_bamboo_config)),
-    )
-    .await;
     let request = test::TestRequest::post()
         .uri("/bamboo/config")
         .set_json(payload)

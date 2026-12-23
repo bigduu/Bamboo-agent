@@ -243,7 +243,7 @@ pub struct AnthropicProvider {
     summary_reasoning: crate::summary_reasoning::SummaryReasoning,
     default_reasoning_effort: Option<ReasoningEffort>,
     request_overrides: Option<RequestOverridesConfig>,
-    masking_config: KeywordMaskingConfig,
+    masking_config: crate::masking::ProviderMasking,
     /// Whether to replay a prior turn's `reasoning` text as a `thinking` content
     /// block unconditionally (issue #520).
     ///
@@ -277,7 +277,7 @@ impl AnthropicProvider {
             summary_reasoning: Default::default(),
             default_reasoning_effort: None,
             request_overrides: None,
-            masking_config: KeywordMaskingConfig::default(),
+            masking_config: Default::default(),
             thinking_replay_always: false,
         }
     }
@@ -285,7 +285,7 @@ impl AnthropicProvider {
     /// Configure keyword masking applied as a last-moment scan of every outbound
     /// request body (see [`crate::masking`]).
     pub fn with_masking(mut self, masking_config: KeywordMaskingConfig) -> Self {
-        self.masking_config = masking_config;
+        self.masking_config = masking_config.into();
         self
     }
 
@@ -378,6 +378,14 @@ impl AnthropicProvider {
 
 #[async_trait]
 impl LLMProvider for AnthropicProvider {
+    fn holds_unchecked_media(&self) -> bool {
+        self.masking_config
+            .config
+            .presets_v2
+            .as_ref()
+            .is_some_and(|p| p.strict)
+    }
+
     async fn capability_loading_mode(
         &self,
         model: &str,
@@ -650,9 +658,10 @@ impl AnthropicProvider {
                 self.request_overrides.as_ref(),
                 model,
             )
-            && self.masking_config.apply_masking("adaptive") == "adaptive"
+            && self.masking_config.config.apply_masking("adaptive") == "adaptive"
             && self
                 .masking_config
+                .config
                 .apply_masking(DEFAULT_REASONING_EFFORT.as_str())
                 == DEFAULT_REASONING_EFFORT.as_str()
         {
@@ -8201,8 +8210,13 @@ mod anthropic_provider_tests {
                 }
             }))
             .unwrap();
+            let mut config = bamboo_config::Config::default();
+            config.keyword_masking = serde_json::from_value(json!({"presets_v2":{
+                "actions":{"username":"mask"},"accounts":["1h"]
+            }}))
+            .unwrap();
             let provider = crate::provider_factory::create_provider_from_instance(
-                &bamboo_config::Config::default(),
+                &config,
                 &instance,
                 std::env::temp_dir(),
             )
@@ -8210,7 +8224,7 @@ mod anthropic_provider_tests {
             .unwrap();
             let _stream = provider
                 .chat_stream_with_options(
-                    &[Message::user("hello")],
+                    &[Message::user("hello 1h")],
                     &[load_skill_tool()],
                     Some(64),
                     "claude-test",
@@ -8242,6 +8256,7 @@ mod anthropic_provider_tests {
             assert!(!other_model.headers.contains_key("anthropic-beta"));
             let body: Value = serde_json::from_slice(&configured.body).unwrap();
             assert_eq!(body["tools"][0]["cache_control"]["ttl"], "1h");
+            assert!(body["messages"].to_string().contains("[USER_"));
             match provider_type {
                 "anthropic" => {
                     assert_eq!(configured.headers["x-api-key"], "fixture-key");

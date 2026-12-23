@@ -311,6 +311,7 @@ pub struct ResponsesRequestOptions {
 /// untrusted: only recognized reason codes are retained, never arbitrary text.
 #[derive(Debug, Clone, Default)]
 pub struct CompletionDiagnostics {
+    pub(crate) masking_conversation: Option<crate::masking::Conversation>,
     state: Arc<Mutex<CompletionDiagnosticState>>,
     agent_round: bool,
     recovery: Option<OutputLimitRecovery>,
@@ -405,6 +406,8 @@ impl OutputLimitRecovery {
 
 #[derive(Debug, Default)]
 struct CompletionDiagnosticState {
+    transport_started: bool,
+    privacy_held: bool,
     chat_input: Option<ChatInput>,
     gemini_decode_counts: Option<(u64, u64)>,
     finish_reason: Option<&'static str>,
@@ -628,6 +631,33 @@ pub fn is_output_token_limit(finish_reason: &str) -> bool {
 }
 
 impl CompletionDiagnostics {
+    /// An observed transport attempt takes precedence over a later local hold.
+    /// A provider without managed transport evidence remains unknown.
+    pub fn transport_attempted(&self) -> Option<bool> {
+        let state = self.state.lock().unwrap_or_else(|error| error.into_inner());
+        if state.transport_started {
+            Some(true)
+        } else if state.privacy_held {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn mark_transport_started(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .transport_started = true;
+    }
+
+    pub(crate) fn mark_privacy_held(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .privacy_held = true;
+    }
+
     pub(crate) fn for_single_answer() -> Self {
         Self {
             single_answer: true,
@@ -652,6 +682,13 @@ impl CompletionDiagnostics {
             recovery,
             ..Self::default()
         }
+    }
+
+    /// Bind placeholders to the authorized engine session, including its
+    /// creation time so a recreated session cannot recover an earlier scope.
+    pub fn with_masking_conversation(mut self, session: &bamboo_domain::Session) -> Self {
+        self.masking_conversation = Some(crate::masking::Conversation::new(session));
+        self
     }
 
     pub fn with_model_window_limit(mut self, limit: Option<u32>) -> Self {
@@ -1406,6 +1443,12 @@ impl RequestToolSelection {
 /// ```
 #[async_trait]
 pub trait LLMProvider: Send + Sync {
+    /// Check before any image conversion, including dispatch to an auxiliary
+    /// provider. The final request is also checked independently.
+    fn holds_unchecked_media(&self) -> bool {
+        false
+    }
+
     /// Opt-in provider-native history used by the exact dispatch target.
     fn native_transcript_protocol(&self, _model: &str) -> Option<bamboo_domain::ProviderProtocol> {
         None
@@ -1810,6 +1853,10 @@ struct QueuedBudgetProvider {
 
 #[async_trait]
 impl LLMProvider for QueuedBudgetProvider {
+    fn holds_unchecked_media(&self) -> bool {
+        self.inner.holds_unchecked_media()
+    }
+
     fn fixed_gold_policy_delegate(&self) -> Option<Arc<dyn LLMProvider>> {
         Some(self.inner.clone())
     }

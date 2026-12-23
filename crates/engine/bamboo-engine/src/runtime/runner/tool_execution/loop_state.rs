@@ -10,8 +10,6 @@ pub(super) struct RoundExecutionState {
     pub single_tool_call: bool,
     /// Finish pairing a multi-call turn before checkpointing and publishing its question.
     pub defer_question: bool,
-    pub quiet_exec_handle: Option<String>,
-    pub explicit_exec_waits: Vec<String>,
     pub condition_wait: Option<bamboo_domain::ConditionWait>,
     pub awaiting_clarification: bool,
     pub waiting_for_children: bool,
@@ -26,8 +24,6 @@ impl Default for RoundExecutionState {
             checkpointed_failed_arguments: Default::default(),
             single_tool_call: false,
             defer_question: false,
-            quiet_exec_handle: None,
-            explicit_exec_waits: Vec::new(),
             condition_wait: None,
             awaiting_clarification: false,
             waiting_for_children: false,
@@ -64,8 +60,6 @@ impl RoundExecutionState {
 
     pub(super) fn into_result(self) -> RoundToolExecutionResult {
         RoundToolExecutionResult {
-            quiet_exec_handle: self.quiet_exec_handle,
-            explicit_exec_waits: self.explicit_exec_waits,
             condition_wait: self.condition_wait,
             awaiting_clarification: self.awaiting_clarification,
             waiting_for_children: self.waiting_for_children,

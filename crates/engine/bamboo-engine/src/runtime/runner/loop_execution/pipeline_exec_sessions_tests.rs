@@ -270,7 +270,10 @@ async fn quiet_feedback_fixture(finish_after_feedback: bool) {
         );
         state.metrics_collector = Some(collector);
     }
-    // Let the fixture model decide when to finish.
+    // Even a Host capable of recovering old waits must let the model
+    // decide when to check a new handle and when to finish.
+    let hook = Arc::new(background_exec_tests::BackgroundHook::default());
+    config.bash_resume_hook = Some(hook.clone());
     config.run_budget.max_rounds = None;
     let executor = Arc::new(yielding_executor());
     let mut side_ctx = ToolCtx::none("side-start");
@@ -319,6 +322,13 @@ async fn quiet_feedback_fixture(finish_after_feedback: bool) {
             OLD_QUIET_RECOVERY_STOP + 2
         }
     );
+    assert!(hook.jobs.lock().unwrap().is_empty());
+    assert!(state.runtime_state.waiting_for_bash.is_none());
+    assert!(!session.metadata.contains_key("runtime.background_exec_id"));
+    assert!(!session.messages.iter().any(|m| m
+        .metadata
+        .as_ref()
+        .is_some_and(|meta| meta["runtime_kind"] == "background_exec_wait")));
     assert!(session.pending_question.is_none());
     assert_ne!(
         state.runtime_state.status,

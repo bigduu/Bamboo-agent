@@ -11,6 +11,22 @@ pub const DELIVERY: &str = "runtime.delivery_v1";
 pub const LAST_WAIT: &str = "runtime.wait_receipt_v1";
 pub const PROGRESS: &str = "runtime.progress_v1";
 
+/// Admission for new model requests, shared by the facade and round dispatch.
+/// Previously persisted process waits still use `validate` during recovery.
+pub fn validate_model_wait(wait: &ConditionWait) -> Result<usize, &'static str> {
+    if wait
+        .conditions
+        .iter()
+        .any(|c| matches!(c.kind, Kind::ProcessExited | Kind::ProcessSucceeded))
+        || matches!(wait.source(), Some(bamboo_domain::DeliverySource::Host {}))
+    {
+        return Err(
+            "For commands, use write_stdin with the session_id from exec_command to check output, wait or stop.",
+        );
+    }
+    validate(wait)
+}
+
 pub fn validate(w: &ConditionWait) -> Result<usize, &'static str> {
     let n = w.conditions.len();
     if !(1..=8).contains(&n) || !(1000..=21_600_000).contains(&w.deadline_ms) {
