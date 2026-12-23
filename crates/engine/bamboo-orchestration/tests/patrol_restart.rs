@@ -982,6 +982,37 @@ fn completed_receipt_reconciliation_changes_no_effective_progress_or_patrol_iden
     )
     .unwrap();
     assert_eq!(actual, fixture.scope);
+    let owner = fixture.authority(Principal::User {
+        user_id: "owner".into(),
+    });
+    let commit = fixture.service().published().unwrap().0;
+    let inspect = |sections| {
+        fixture
+            .service()
+            .work_inspect_sections(
+                &owner,
+                std::slice::from_ref(&actual.work_id),
+                &bamboo_tickets::InspectOptions {
+                    sections,
+                    depth: 0,
+                    budget_bytes: 65536,
+                    fixed_commit: Some(commit.clone()),
+                },
+            )
+            .unwrap()
+            .data
+            .remove(0)
+    };
+    let row = inspect(BTreeSet::from([
+        bamboo_tickets::InspectSection::Assignments,
+    ]));
+    assert_eq!(
+        row.dispatch_authority_epochs,
+        BTreeMap::from([(actual.assignment_id.clone(), actual.authority_epoch)])
+    );
+    assert!(inspect(BTreeSet::new())
+        .dispatch_authority_epochs
+        .is_empty());
     let (report, mut probe, provider) = pass(&fixture, probe.journal, 101);
     assert_eq!(report.incident, first.incident);
     assert_ne!(report.status, Status::Resolved);
