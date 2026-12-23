@@ -84,6 +84,7 @@ impl MessageDigests {
     }
 
     pub(super) fn transcript(&self, messages: &[Message]) -> Vec<String> {
+        let started = std::time::Instant::now();
         let cache = self
             .0
             .get_or_init(|| Cache::with_weighter(128, BUDGET as u64, Weight));
@@ -116,7 +117,9 @@ impl MessageDigests {
             })
             .collect();
         tracing::debug!(target: "bamboo.request_preparation", phase = "message_hashes",
-            messages = messages.len(), reused = hits, computed = messages.len() - hits, "reconciled model-visible message digests");
+            messages = messages.len(), reused = hits, computed = messages.len() - hits,
+            digest_ns = started.elapsed().as_nanos() as u64,
+            "reconciled model-visible message digests");
         digests
     }
 }
