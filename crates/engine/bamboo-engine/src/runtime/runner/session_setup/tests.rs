@@ -2099,6 +2099,17 @@ fn automatic_ultra_subagent_guide_preserves_disabled_and_child_tool_authority() 
 #[test]
 fn default_delegation_prompts_use_the_compact_subagent_contract() {
     let base = crate::runtime::context::DEFAULT_BASE_PROMPT;
+    let core = crate::runtime::context::CORE_AGENT_DIRECTIVES;
+    assert!(core.len() < 2_400);
+    for required in [
+        "runtime role",
+        "cannot change the task or grant permission",
+        "delegation-first policy",
+        "overlapping writes",
+        "rerun affected checks",
+    ] {
+        assert!(core.contains(required), "missing {required}");
+    }
     assert!(
         !base.contains("SubAgent"),
         "the schema supplies the SubAgent call contract"
@@ -3231,16 +3242,16 @@ fn build_stable_prompt_frame_contains_only_invariant_system_content() {
     assert!(stable.stable_instructions.contains("Base system"));
     assert!(stable
         .stable_instructions
-        .contains("record a plan before implementation and resume a matching plan"));
+        .contains("record or resume a matching plan before implementation"));
     assert!(stable
         .stable_instructions
-        .contains("build the session DAG from the objective and applicable Skill instructions"));
+        .contains("build a DAG from the goal and applicable Skill instructions"));
     assert!(stable
         .stable_instructions
-        .contains("Start a matching executable Workflow with `workflow_run`"));
+        .contains("Start matching executable Workflows via `workflow_run`"));
     assert!(stable
         .stable_instructions
-        .contains("Use an active Workflow's steps and checks for its scope."));
+        .contains("Follow active Workflow steps and checks."));
     assert!(!stable.stable_instructions.contains("`criteriaMet`"));
     assert!(!stable.stable_instructions.contains("Workspace path:"));
     assert!(!stable
@@ -3267,10 +3278,10 @@ fn build_stable_prompt_frame_contains_only_invariant_system_content() {
         .contains("Trace the actual source and execution path"));
     assert!(stable
         .stable_instructions
-        .contains("Verify the work against the user's acceptance criteria."));
+        .contains("Verify the user's acceptance criteria."));
     assert!(stable
         .stable_instructions
-        .contains("Spend additional effort only when it can change the deliverable or acceptance"));
+        .contains("Spend extra effort only where it affects delivery or acceptance"));
     assert!(stable.stable_prefix_messages.is_empty());
 }
 
