@@ -84,6 +84,13 @@ impl CompositeExternalChildRunner {
 
 #[async_trait]
 impl ExternalChildRunner for CompositeExternalChildRunner {
+    fn last_pool_decision(&self) -> Option<super::pool_decision::PoolDecision> {
+        self.runners
+            .iter()
+            .filter_map(|runner| runner.last_pool_decision())
+            .max_by_key(|d| d.observed_at)
+    }
+
     async fn cancel_native_root_wait(&self, child: &bamboo_domain::Session) {
         if let Some(runner) = self.runners.first() {
             runner.cancel_native_root_wait(child).await;
@@ -821,7 +828,7 @@ fn build_local_actor_runner(
     Ok(Arc::new(runner))
 }
 
-fn valid_placement_identifier(value: &str) -> bool {
+pub(super) fn valid_placement_identifier(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value
@@ -870,7 +877,7 @@ fn resolved_broker_token(name: Option<&str>) -> Option<String> {
 /// scheduled role must never silently fall through to Local.
 fn resolve_schedulable_placements(
     placements: &[bamboo_config::SchedulablePlacement],
-    nodes: &[bamboo_config::cluster_fabric::Node],
+    _nodes: &[bamboo_config::cluster_fabric::Node],
 ) -> std::collections::HashMap<String, super::actor_adapter::ResolvedSchedulablePlacement> {
     let mut out = std::collections::HashMap::new();
     for p in placements {
@@ -891,7 +898,7 @@ fn resolve_schedulable_placements(
                 .is_some_and(valid_placement_requirements);
         let resolved = super::actor_adapter::ResolvedSchedulablePlacement {
             pool: p.pool.clone(),
-            host_label: node_label_for_role(nodes, &p.pool),
+            host_label: None,
             endpoint: p.registry_url.clone(),
             token: if valid { token } else { None },
             ca_cert_file: p.ca_cert_file.as_ref().map(std::path::PathBuf::from),
@@ -910,19 +917,6 @@ fn resolve_schedulable_placements(
         }
     }
     out
-}
-
-/// Friendly display name for a cluster node whose worker serves `role`
-/// (`deploy.default_role`) — the operator `label`, else its ssh host. Used to
-/// stamp the UI placement badge from the node's own metadata.
-fn node_label_for_role(
-    nodes: &[bamboo_config::cluster_fabric::Node],
-    role: &str,
-) -> Option<String> {
-    nodes
-        .iter()
-        .find(|n| n.deploy.default_role.as_deref() == Some(role))
-        .map(node_display_name)
 }
 
 /// Friendly display name for a cluster node whose ssh host matches `endpoint`'s
@@ -1532,7 +1526,7 @@ mod placement_resolver_tests {
     }
 
     #[test]
-    fn schedulable_placement_takes_host_label_from_node_by_default_role() {
+    fn schedulable_placement_never_guesses_a_host_from_a_default_role() {
         let nodes = vec![ssh_node(
             "n1",
             "mini",
@@ -1547,7 +1541,7 @@ mod placement_resolver_tests {
         let out = resolve_schedulable_placements(&placements, &nodes);
         let r = out.get("mac-mini-monitor").expect("role resolved");
         assert_eq!(r.pool, "mac-mini-monitor");
-        assert_eq!(r.host_label.as_deref(), Some("mini"));
+        assert_eq!(r.host_label, None);
     }
 
     #[test]

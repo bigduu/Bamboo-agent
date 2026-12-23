@@ -276,39 +276,72 @@ impl HostPlacementRequest {
     }
 
     pub fn eligible(&self, host: &RegisteredWorkerHost) -> bool {
-        if !host.is_live(self.now)
-            || host.first_free_slot(self.now).is_none()
-            || host.capabilities.trust_zone != self.trust_zone
-            || !host.capabilities.executors.contains(&self.executor)
-            || !self.required_tools.is_subset(&host.capabilities.tools)
-            || !self
-                .project_id
-                .as_ref()
-                .map_or(host.capabilities.allow_unscoped_project, |id| {
-                    host.capabilities.project_ids.contains(id)
-                })
-            || self
-                .workspace_label
-                .as_ref()
-                .is_some_and(|label| !host.capabilities.workspace_labels.contains(label))
-            || self
-                .network_zone
-                .as_ref()
-                .is_some_and(|zone| !host.capabilities.network_zones.contains(zone))
-            || (self.require_network_isolation && !host.capabilities.network_isolation)
-        {
-            return false;
+        self.blocker(host).is_none()
+    }
+
+    /// The dispatch predicate and its operator explanation share one decision.
+    pub fn blocker(&self, host: &RegisteredWorkerHost) -> Option<PlacementBlocker> {
+        use PlacementBlocker::*;
+        let capabilities = &host.capabilities;
+        if !host.is_live(self.now) {
+            return Some(RouteUnavailable);
         }
-        match &self.intent {
+        let matches = match &self.intent {
             HostPlacementIntent::Auto => true,
             HostPlacementIntent::Local { host_ref } => {
                 host.host_ref == *host_ref
-                    && host.capabilities.placement_class == ActorPlacementClass::Local
+                    && capabilities.placement_class == ActorPlacementClass::Local
             }
             HostPlacementIntent::PinnedHost { host_ref } => host.host_ref == *host_ref,
             HostPlacementIntent::Pool { pool_id } => host.role.as_deref() == Some(pool_id),
+        };
+        if !matches {
+            return Some(NoMatchingRole);
         }
+        if host.first_free_slot(self.now).is_none() {
+            return Some(AtCapacity);
+        }
+        if capabilities.trust_zone != self.trust_zone
+            || !self
+                .project_id
+                .as_ref()
+                .map_or(capabilities.allow_unscoped_project, |id| {
+                    capabilities.project_ids.contains(id)
+                })
+        {
+            return Some(Trust);
+        }
+        if self
+            .workspace_label
+            .as_ref()
+            .is_some_and(|label| !capabilities.workspace_labels.contains(label))
+        {
+            return Some(Workspace);
+        }
+        if !capabilities.executors.contains(&self.executor)
+            || self
+                .network_zone
+                .as_ref()
+                .is_some_and(|zone| !capabilities.network_zones.contains(zone))
+            || (self.require_network_isolation && !capabilities.network_isolation)
+        {
+            return Some(Environment);
+        }
+        (!self.required_tools.is_subset(&capabilities.tools)).then_some(MissingTools)
     }
+}
+
+/// Closed vocabulary for placement failures. No remote diagnostic text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlacementBlocker {
+    NoMatchingRole,
+    RouteUnavailable,
+    AtCapacity,
+    Trust,
+    Workspace,
+    Environment,
+    MissingTools,
 }
 
 /// Pure, deterministic hard-filter-then-score selection. The storage layer
