@@ -23346,13 +23346,6 @@ mod question_tests {
     }
 
     #[tokio::test]
-    async fn esc_in_option_mode_dismisses() {
-        let mut app = app_with_question(vec!["Approve", "Deny"]);
-        app.handle_question_key(key(KeyCode::Esc)).await.unwrap();
-        assert!(app.pending_question.is_none());
-    }
-
-    #[tokio::test]
     async fn submitting_without_matching_session_keeps_the_question() {
         // The modal is bound to sess-1. If the active chat no longer matches,
         // keep the draft/question and refuse to send it anywhere.
@@ -23366,12 +23359,6 @@ mod question_tests {
             .notifications
             .last()
             .is_some_and(|notice| notice.text.contains("different session")));
-    }
-
-    #[tokio::test]
-    async fn no_options_opens_in_free_text_mode() {
-        let app = app_with_question(vec![]);
-        assert!(app.pending_question.as_ref().unwrap().custom.is_some());
     }
 
     #[tokio::test]
@@ -23722,6 +23709,7 @@ mod question_tests {
     async fn replay_of_a_dismissed_question_keeps_it_dismissed() {
         let mut app = app_with_question(vec!["A", "B"]);
         app.handle_question_key(key(KeyCode::Esc)).await.unwrap();
+        assert!(app.pending_question.is_none());
 
         app.handle_sse_event(AgentEvent::NeedClarification {
             question: "Run this command?".to_string(),
@@ -24239,7 +24227,9 @@ mod question_tests {
         use ratatui::Terminal;
 
         let mut app = app_with_question(vec![]);
-        app.pending_question.as_mut().unwrap().custom = Some(format!(
+        let question = app.pending_question.as_mut().unwrap();
+        assert!(question.custom.is_some());
+        question.custom = Some(format!(
             "{}CUSTOM_TAIL_终点🧭e\u{301}",
             "long-unbroken-".repeat(20)
         ));
@@ -33813,10 +33803,8 @@ mod question_tests {
         assert!(last.text.contains("No pending question"));
     }
 
-    /// `PendingQuestionChecked` (Ctrl+Q's server round-trip when nothing was
-    /// cached) opens the modal when the server reports one waiting.
     #[tokio::test]
-    async fn pending_question_checked_opens_when_present() {
+    async fn ctrl_c_after_server_question_recovery_stops_instead_of_quitting() {
         let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
         app.chat.session_id = Some("sess-1".to_string());
         app.handle_event(AppEvent::PendingQuestionChecked {
@@ -33840,27 +33828,7 @@ mod question_tests {
         );
         assert!(app.chat.streaming);
         assert!(app.sse_task.is_some());
-    }
 
-    #[tokio::test]
-    async fn ctrl_c_after_server_question_recovery_stops_instead_of_quitting() {
-        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
-        app.chat.session_id = Some("sess-1".to_string());
-        app.handle_event(AppEvent::PendingQuestionChecked {
-            session_id: "sess-1".to_string(),
-            epoch: app.answer_epoch,
-            result: Ok(PendingQuestion {
-                has_pending_question: true,
-                question: "Still there?".to_string(),
-                options: Some(vec!["Yes".to_string()]),
-                allow_custom: false,
-                tool_call_id: Some("tool-1".to_string()),
-                interaction_kind: Some(PendingInteractionKind::Clarification),
-                ..Default::default()
-            }),
-        })
-        .await
-        .unwrap();
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
         app.event_tx = Some(event_tx);
 
@@ -33872,7 +33840,6 @@ mod question_tests {
         assert_eq!(app.status_message, "Stopping...");
     }
 
-    /// ...and reports there's nothing to reopen when the server agrees.
     #[tokio::test]
     async fn pending_question_checked_notifies_when_absent() {
         let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));

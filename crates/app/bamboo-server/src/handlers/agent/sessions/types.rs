@@ -825,27 +825,6 @@ mod tests {
     }
 
     #[test]
-    fn test_create_session_request_debug() {
-        let req = CreateSessionRequest {
-            project_id: None,
-            title: Some("Test".to_string()),
-            title_generated: None,
-            system_prompt: None,
-            model: None,
-            provider: None,
-            model_ref: None,
-            reasoning_effort: None,
-            gold_config: None,
-            workspace_path: None,
-            permission_mode: None,
-            category: None,
-        };
-
-        let debug_str = format!("{:?}", req);
-        assert!(debug_str.contains("CreateSessionRequest"));
-    }
-
-    #[test]
     fn test_patch_session_request_partial() {
         let json = r#"{"title":"New Title"}"#;
         let req: PatchSessionRequest = serde_json::from_str(json).unwrap();
@@ -1169,81 +1148,5 @@ mod tests {
         assert!(json.contains("\"project_dream\""));
         assert!(json.contains("\"global_dream_fallback\""));
         assert!(json.contains("\"prompt_memory_observability\""));
-    }
-
-    #[test]
-    fn test_session_summary_debug() {
-        let summary = SessionSummary {
-            execution_compatibility: None,
-            resume_interrupted: None,
-            live_model_selection: None,
-            chat_transport: None,
-            id: "test".to_string(),
-            project_id: None,
-            category: None,
-            bypass_permissions: false,
-            permission_mode: bamboo_domain::SessionPermissionMode::Default,
-            supervisor_dispatch_inherits_permission_mode: None,
-            supervisor_permission_etag: None,
-            placement: local_placement(),
-            kind: bamboo_agent_core::SessionKind::Root,
-            title: "Test".to_string(),
-            title_version: 0,
-            title_generated: true,
-            pinned: false,
-            parent_session_id: None,
-            root_session_id: "root".to_string(),
-            spawn_depth: 0,
-            model: "gpt-4o".to_string(),
-            model_ref: None,
-            provider: None,
-            reasoning_effort: Some(ReasoningEffort::Low),
-            workspace_path: None,
-            created_by_schedule_id: None,
-            schedule_run_id: None,
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-            last_activity_at: Utc::now(),
-            message_count: 0,
-            has_attachments: false,
-            is_running: false,
-            last_run_status: None,
-            last_run_error: None,
-            last_run_diagnostic: None,
-            token_usage: None,
-            worker_origin: None,
-            subagent_type: None,
-            lifecycle: None,
-            resident_name: None,
-            has_pending_question: false,
-            plan_mode: None,
-            active_workflow: None,
-            root_orchestration_only: None,
-            thinking_mode: None,
-            root_mode_transition_epoch: None,
-            root_mode_birth_token: None,
-            root_tool_authority_revision: None,
-            running_child_count: 0,
-            activity: SessionActivity::Idle,
-            wait_for_children: false,
-            wait_for_bash: false,
-            subagent_count: 0,
-            gold_config: None,
-        };
-
-        let debug_str = format!("{:?}", summary);
-        assert!(debug_str.contains("SessionSummary"));
-        assert!(debug_str.contains("test"));
-    }
-
-    #[test]
-    fn test_cleanup_request_debug() {
-        let req = CleanupRequest {
-            mode: "all".to_string(),
-            keep_pinned: true,
-        };
-
-        let debug_str = format!("{:?}", req);
-        assert!(debug_str.contains("CleanupRequest"));
     }
 }

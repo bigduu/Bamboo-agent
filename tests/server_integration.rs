@@ -19,16 +19,6 @@ mod tests {
     }
 
     #[test]
-    fn test_bamboo_config_custom_port() {
-        let mut config = Config::default();
-        config.server.port = 9090;
-        config.server.bind = "127.0.0.1".to_string();
-
-        assert_eq!(config.server.port, 9090);
-        assert_eq!(config.server.bind, "127.0.0.1");
-    }
-
-    #[test]
     fn test_bamboo_server_creation() {
         let config = Config::default();
         let server = BambooServer::new(config);

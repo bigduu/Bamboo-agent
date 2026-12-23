@@ -341,8 +341,9 @@ mod tests {
 
     #[test]
     fn window_only_model_limit_has_no_output_ceiling() {
-        let limit = ModelLimit::new("test", 100_000);
-        assert_eq!(limit.max_output_tokens, None);
+        for window in [8_192, 100_000] {
+            assert_eq!(ModelLimit::new("test", window).max_output_tokens, None);
+        }
     }
 
     #[test]
@@ -360,19 +361,6 @@ mod tests {
             .get("gpt-4o-mini-2024")
             .expect("model id contains the pattern");
         assert_eq!(mini.max_context_tokens, 128_000);
-    }
-
-    #[test]
-    fn model_limit_uses_custom_output_tokens() {
-        let mut limit = ModelLimit::new("test", 100_000);
-        limit.max_output_tokens = Some(8192);
-        assert_eq!(limit.max_output_tokens, Some(8192));
-    }
-
-    #[test]
-    fn small_context_only_override_leaves_output_unset() {
-        let limit = ModelLimit::new("test", 8_192);
-        assert_eq!(limit.max_output_tokens, None);
     }
 
     #[test]
@@ -627,10 +615,14 @@ mod tests {
         // Issue #20 bug 2: the budget must reflect the user override carried by
         // the registry, not silently fall back to the global default.
         let mut registry = ModelLimitsRegistry::new();
-        registry.add_limit(ModelLimit::new("gpt-4o", 128_000));
-
-        let budget = create_budget_for_model("gpt-4o", crate::BudgetStrategy::default(), &registry);
-        assert_eq!(budget.max_context_tokens, 128_000);
-        assert_eq!(budget.output_token_limit(), None);
+        for ceiling in [None, Some(8_192)] {
+            let mut limit = ModelLimit::new("gpt-4o", 128_000);
+            limit.max_output_tokens = ceiling;
+            registry.add_limit(limit);
+            let budget =
+                create_budget_for_model("gpt-4o", crate::BudgetStrategy::default(), &registry);
+            assert_eq!(budget.max_context_tokens, 128_000);
+            assert_eq!(budget.output_token_limit(), ceiling);
+        }
     }
 }

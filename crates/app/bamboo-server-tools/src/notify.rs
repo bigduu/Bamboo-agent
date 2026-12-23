@@ -235,34 +235,17 @@ mod tests {
     }
 
     #[test]
-    fn tool_name_is_notify() {
-        let dispatcher = Arc::new(MockDispatcher::default());
-        let tool = NotifyTool::new(dispatcher);
-        assert_eq!(tool.name(), "notify");
-    }
-
-    #[test]
     fn schema_requires_title_and_message() {
         let dispatcher = Arc::new(MockDispatcher::default());
         let tool = NotifyTool::new(dispatcher);
-        let schema = tool.parameters_schema();
-        let required: Vec<&str> = schema["required"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert!(required.contains(&"title"));
-        assert!(required.contains(&"message"));
-        assert!(!required.contains(&"priority"));
-        assert!(!required.contains(&"url"));
-    }
-
-    #[test]
-    fn classify_is_readonly_parallel() {
-        let dispatcher = Arc::new(MockDispatcher::default());
-        let tool = NotifyTool::new(dispatcher);
+        assert_eq!(tool.name(), "notify");
         assert_eq!(tool.classify(&json!({})), ToolClass::READONLY_PARALLEL);
+        let schema = tool.parameters_schema();
+        let required = schema["required"].as_array().unwrap();
+        assert_eq!(required.len(), 2);
+        for key in ["title", "message"] {
+            assert!(required.contains(&json!(key)));
+        }
     }
 
     #[tokio::test]
@@ -313,64 +296,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn invoke_rejects_missing_title() {
+    async fn invalid_notifications_never_reach_the_dispatcher() {
         let dispatcher = Arc::new(MockDispatcher::default());
-        let tool = NotifyTool::new(dispatcher);
-        let result = tool.invoke(json!({"message": "hi"}), ctx()).await;
-        assert!(matches!(result, Err(ToolError::InvalidArguments(_))));
-    }
-
-    #[tokio::test]
-    async fn invoke_rejects_missing_message() {
-        let dispatcher = Arc::new(MockDispatcher::default());
-        let tool = NotifyTool::new(dispatcher);
-        let result = tool.invoke(json!({"title": "hi"}), ctx()).await;
-        assert!(matches!(result, Err(ToolError::InvalidArguments(_))));
-    }
-
-    #[tokio::test]
-    async fn invoke_rejects_oversize_title() {
-        let dispatcher = Arc::new(MockDispatcher::default());
-        let tool = NotifyTool::new(dispatcher);
-        let long_title = "x".repeat(MAX_TITLE_CHARS + 1);
-        let result = tool
-            .invoke(json!({"title": long_title, "message": "hi"}), ctx())
-            .await;
-        assert!(matches!(result, Err(ToolError::InvalidArguments(_))));
-    }
-
-    #[tokio::test]
-    async fn invoke_rejects_oversize_message() {
-        let dispatcher = Arc::new(MockDispatcher::default());
-        let tool = NotifyTool::new(dispatcher);
-        let long_message = "x".repeat(MAX_MESSAGE_CHARS + 1);
-        let result = tool
-            .invoke(json!({"title": "hi", "message": long_message}), ctx())
-            .await;
-        assert!(matches!(result, Err(ToolError::InvalidArguments(_))));
-    }
-
-    #[tokio::test]
-    async fn invoke_rejects_empty_title_after_trim() {
-        let dispatcher = Arc::new(MockDispatcher::default());
-        let tool = NotifyTool::new(dispatcher);
-        let result = tool
-            .invoke(json!({"title": "   ", "message": "hi"}), ctx())
-            .await;
-        assert!(matches!(result, Err(ToolError::InvalidArguments(_))));
-    }
-
-    #[tokio::test]
-    async fn invoke_rejects_invalid_priority() {
-        let dispatcher = Arc::new(MockDispatcher::default());
-        let tool = NotifyTool::new(dispatcher);
-        let result = tool
-            .invoke(
-                json!({"title": "hi", "message": "hi", "priority": "urgent"}),
-                ctx(),
-            )
-            .await;
-        assert!(matches!(result, Err(ToolError::InvalidArguments(_))));
+        let tool = NotifyTool::new(dispatcher.clone());
+        for args in [
+            json!({"message":"hi"}),
+            json!({"title":"hi"}),
+            json!({"title":"  ","message":"hi"}),
+            json!({"title":"hi","message":"  "}),
+            json!({"title":"x".repeat(101),"message":"hi"}),
+            json!({"title":"hi","message":"x".repeat(501)}),
+            json!({"title":"hi","message":"hi","priority":"urgent"}),
+        ] {
+            let result = tool.invoke(args.clone(), ctx()).await;
+            assert!(
+                matches!(result, Err(ToolError::InvalidArguments(_))),
+                "{args}"
+            );
+            assert!(dispatcher.calls.lock().unwrap().is_empty(), "{args}");
+        }
     }
 
     #[tokio::test]
@@ -390,10 +334,18 @@ mod tests {
     async fn invoke_treats_blank_url_as_absent() {
         let dispatcher = Arc::new(MockDispatcher::default());
         let tool = NotifyTool::new(dispatcher.clone());
-        tool.invoke(json!({"title": "hi", "message": "hi", "url": "   "}), ctx())
-            .await
-            .expect("invoke should succeed");
+        let title = "字".repeat(100);
+        let message = "文".repeat(500);
+        tool.invoke(
+            json!({"title": title, "message": message, "url": "   "}),
+            ctx(),
+        )
+        .await
+        .expect("invoke should succeed");
         let calls = dispatcher.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].title, title);
+        assert_eq!(calls[0].body, message);
         assert_eq!(calls[0].url, None);
     }
 }

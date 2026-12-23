@@ -190,55 +190,32 @@ impl ExecuteRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn test_execute_response_serialization() {
-        let response = ExecuteResponse {
-            session_id: "session-123".to_string(),
-            status: "started".to_string(),
-            events_url: "/api/v1/execute/session-123/events".to_string(),
-            sync: None,
-            run_id: Some("run-456".to_string()),
-        };
-
-        let json = serde_json::to_string(&response).unwrap();
-        assert!(json.contains("session-123"));
-        assert!(json.contains("started"));
-        assert!(json.contains("events"));
-        assert!(json.contains("run-456"));
-    }
-
-    #[test]
-    fn test_execute_response_completed() {
-        let response = ExecuteResponse {
-            session_id: "sess-456".to_string(),
-            status: "completed".to_string(),
-            events_url: "/events/sess-456".to_string(),
-            sync: Some(ExecuteSyncInfo {
-                need_sync: false,
-                reason: None,
-                server_message_count: 3,
-                server_last_message_id: Some("msg-3".to_string()),
-                has_pending_question: false,
-                pending_question_tool_call_id: None,
-                has_pending_user_message: false,
-            }),
-            run_id: None,
-        };
-
-        let json = serde_json::to_string(&response).unwrap();
-        assert!(json.contains("completed"));
-        assert!(json.contains("server_message_count"));
-        // run_id should be absent when None (skip_serializing_if)
-        assert!(!json.contains("run_id"));
+        for wire in [
+            json!({"session_id": "session-123", "status": "started",
+                   "events_url": "/api/v1/execute/session-123/events", "run_id": "run-456"}),
+            json!({"session_id": "sess-456", "status": "completed", "events_url": "/events/sess-456",
+                   "sync": {"need_sync": false, "server_message_count": 3, "server_last_message_id": "msg-3",
+                            "has_pending_question": false, "has_pending_user_message": false}}),
+        ] {
+            let response: ExecuteResponse = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(response.session_id, wire["session_id"].as_str().unwrap());
+            assert_eq!(response.run_id.as_deref(), wire["run_id"].as_str());
+            assert_eq!(serde_json::to_value(response).unwrap(), wire);
+        }
     }
 
     #[test]
     fn test_execute_request_deserialization() {
-        let json = r#"{"model":"claude-3-opus"}"#;
-        let req: ExecuteRequest = serde_json::from_str(json).unwrap();
-
-        assert_eq!(req.model.as_deref(), Some("claude-3-opus"));
+        for model in ["gpt-4", "claude-3-opus-20240229", "", "kimi-for-coding"] {
+            let req: ExecuteRequest = serde_json::from_value(json!({"model": model})).unwrap();
+            assert_eq!(req.model.as_deref(), Some(model));
+        }
+        let req: ExecuteRequest = serde_json::from_str("{}").unwrap();
+        assert!(req.model.is_none());
         assert!(req.skill_mode.is_none());
         assert!(req.reasoning_effort.is_none());
         assert!(req.client_sync.is_none());
@@ -284,13 +261,23 @@ mod tests {
 
     #[test]
     fn test_execute_request_with_reasoning_effort() {
-        let json = r#"{"model":"claude-3-opus","reasoning_effort":"high"}"#;
-        let req: ExecuteRequest = serde_json::from_str(json).unwrap();
-
-        assert_eq!(req.model.as_deref(), Some("claude-3-opus"));
-        assert!(req.skill_mode.is_none());
-        assert!(req.reasoning_effort.is_some());
-        assert!(req.client_sync.is_none());
+        for (value, expected) in [
+            ("high", ReasoningEffort::High),
+            ("xhigh", ReasoningEffort::Xhigh),
+        ] {
+            let req: ExecuteRequest = serde_json::from_value(json!({
+                "model": "claude-3-opus", "reasoning_effort": value
+            }))
+            .unwrap();
+            assert_eq!(req.reasoning_effort, Some(expected));
+            assert_eq!(req.model.as_deref(), Some("claude-3-opus"));
+            assert!(req.skill_mode.is_none());
+            assert!(req.client_sync.is_none());
+        }
+        assert!(serde_json::from_value::<ExecuteRequest>(json!({
+            "model": "gpt-4o-mini", "reasoning_effort": "extreme"
+        }))
+        .is_err());
     }
 
     #[test]
@@ -326,30 +313,6 @@ mod tests {
             client_sync.client_pending_question_tool_call_id.as_deref(),
             Some("toolu_123")
         );
-    }
-
-    #[test]
-    fn test_execute_request_gpt4() {
-        let json = r#"{"model":"gpt-4"}"#;
-        let req: ExecuteRequest = serde_json::from_str(json).unwrap();
-
-        assert_eq!(req.model.as_deref(), Some("gpt-4"));
-    }
-
-    #[test]
-    fn test_execute_request_empty_model() {
-        let json = r#"{"model":""}"#;
-        let req: ExecuteRequest = serde_json::from_str(json).unwrap();
-
-        assert_eq!(req.model.as_deref(), Some(""));
-    }
-
-    #[test]
-    fn test_execute_request_special_characters_in_model() {
-        let json = r#"{"model":"claude-3-opus-20240229"}"#;
-        let req: ExecuteRequest = serde_json::from_str(json).unwrap();
-
-        assert_eq!(req.model.as_deref(), Some("claude-3-opus-20240229"));
     }
 
     #[test]

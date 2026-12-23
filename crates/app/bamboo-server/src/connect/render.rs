@@ -563,7 +563,7 @@ async fn stream_execution_streaming(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connect::platform::{Capabilities, InboundMessage};
+    use crate::connect::platform::Capabilities;
 
     #[test]
     fn chunk_message_splits_on_char_boundaries_not_bytes() {
@@ -1059,21 +1059,5 @@ mod tests {
         assert!(platform.edits.lock().await.is_empty());
         // Initial status + degraded final send.
         assert_eq!(platform.sent.lock().await.len(), 2);
-    }
-
-    // Sanity: `InboundMessage` remains constructible with the same shape used
-    // elsewhere in the module (guards against an accidental field drift when
-    // `Inbound`/`CallbackQuery` were added alongside it).
-    #[test]
-    fn inbound_message_is_still_constructible() {
-        let _ = InboundMessage {
-            platform: "telegram".to_string(),
-            chat_id: "1".to_string(),
-            user_id: "1".to_string(),
-            message_id: "1".to_string(),
-            sent_at: chrono::Utc::now(),
-            text: "hi".to_string(),
-            reply_ctx: ReplyCtx(serde_json::Value::Null),
-        };
     }
 }
