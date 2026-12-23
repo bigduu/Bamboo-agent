@@ -1875,6 +1875,7 @@ async fn masking_withheld_text_advances_semantic_clock_but_pings_do_not() {
             "masking",
             &context,
             None,
+            None,
         )
         .await;
         if text {
