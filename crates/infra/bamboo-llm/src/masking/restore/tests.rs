@@ -141,3 +141,45 @@ async fn signed_reasoning_and_protocol_events_are_opaque() {
     assert!(matches!(s.next().await, Some(Ok(LLMChunk::Done))));
     assert_eq!(p.activity.snapshot().restored_text, 0);
 }
+
+#[tokio::test]
+async fn removed_tools_do_not_issue_aliases_or_inflate_counts() {
+    use crate::providers::common::request_overrides::{
+        mask_and_prepare_agent_request, ENDPOINT_CHAT_COMPLETIONS,
+    };
+    let p = policy();
+    let session = Session::new("session", "demo");
+    let request = |disabled| {
+        CompletionDiagnostics::for_agent_round(None)
+            .with_masking_conversation(&session)
+            .with_tools_disabled(disabled)
+    };
+    let mut alias = String::new();
+    for disabled in [false, true] {
+        let d = request(disabled);
+        let mut body = json!({
+            "messages":[{"role":"user","content":"hello"}],
+            "tools":[{"type":"function","function":{"name":"lookup","description":"demo@example.invalid"}}]
+        });
+        scope_completion_diagnostics(d.clone(), async {
+            mask_and_prepare_agent_request(&mut body, &p, None, ENDPOINT_CHAT_COMPLETIONS, "demo")
+                .unwrap()
+        })
+        .await;
+        if disabled {
+            assert!(body.get("tools").is_none());
+            assert_eq!(echo(&d, &alias).await, alias);
+        } else {
+            alias = body["tools"][0]["function"]["description"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert!(alias.starts_with("[EMAIL_"));
+            assert_eq!(echo(&d, &alias).await, "demo@example.invalid");
+        }
+    }
+    let counts = p.activity.snapshot();
+    assert_eq!(counts.requests, 1);
+    assert_eq!(counts.replacements, 1);
+    assert_eq!(counts.restored_text, 1);
+}
