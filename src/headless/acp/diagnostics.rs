@@ -6,7 +6,7 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::sync::Arc;
 
-use agent_client_protocol::schema::SessionId;
+use agent_client_protocol::v1::schema::SessionId;
 use chrono::Utc;
 use parking_lot::Mutex;
 use serde::Serialize;
