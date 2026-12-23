@@ -540,6 +540,115 @@ mod background_outcomes {
     }
 
     #[tokio::test]
+    async fn sibling_ack_between_parent_snapshot_and_inbox_lookup_joins_the_live_root() {
+        for rearmed in [false, true] {
+            let (_home, store, inbox, mut coordinator, _, launches) =
+                completion_inbox_fixture().await;
+            let id = "sibling-ack-race";
+            save_waiting_test_parent(
+                &store,
+                id,
+                vec!["first".into(), "second".into()],
+                ChildWaitPolicy::All,
+            )
+            .await;
+            let mut parent = store.load_session(id).await.unwrap().unwrap();
+            let storage = Arc::new(CountingCompletionStorage::new(store.clone()));
+            Arc::get_mut(&mut coordinator).unwrap().storage = storage.clone();
+            let router = coordinator.agent.activation_router().unwrap();
+            router.set_inbox(inbox.clone());
+            let mut owner = router
+                .register_session_run(&parent, "root-turn")
+                .await
+                .unwrap();
+            save_completion_test_child(&store, id, "second", "running").await;
+            let first = save_completion_test_child(&store, id, "first", "completed").await;
+            coordinator.on_child_completed(first).await;
+            let before_ack = store.load_session(id).await.unwrap().unwrap();
+            let mut generation =
+                admit_at_safe_point(&coordinator, &inbox, &mut parent, "root-turn").await;
+            if rearmed {
+                let mut current = store.load_session(id).await.unwrap().unwrap();
+                let mut state = read_runtime_state(&current);
+                state.waiting_for_children.as_mut().unwrap().registered_at = Utc::now();
+                write_runtime_state(&mut current, &state);
+                store.save_session(&current).await.unwrap();
+            }
+
+            // The second callback's first read missed the first sibling's ACK.
+            // Later reads see both the durable message and its permanent receipt.
+            let second = save_completion_test_child(&store, id, "second", "completed").await;
+            storage.return_once(before_ack, true);
+            coordinator.on_child_completed(second).await;
+            let pending = inbox.pending_child_outcomes(id, "second").await.unwrap();
+            assert_eq!(pending.len(), 1);
+            assert_eq!(pending[0].child_outcome_waits_for_run("root-turn"), rearmed);
+            if !rearmed {
+                generation =
+                    admit_at_safe_point(&coordinator, &inbox, &mut parent, "root-turn").await;
+            }
+            owner.begin_finalization().await;
+            owner.finish(generation).await.unwrap();
+            assert_eq!(launches.load(Ordering::SeqCst), usize::from(rearmed));
+            if rearmed {
+                let next = router.current_run_id(id).await.unwrap();
+                admit_at_safe_point(&coordinator, &inbox, &mut parent, &next).await;
+            }
+            assert_eq!(inbox.inspect(id).await.unwrap().pending, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn sibling_committed_during_partial_delivery_joins_before_activation() {
+        for relaunched in [false, true] {
+            let (_home, store, inbox, mut coordinator, _, launches) =
+                completion_inbox_fixture().await;
+            let id = "sibling-commit-race";
+            save_waiting_test_parent(
+                &store,
+                id,
+                vec!["first".into(), "second".into()],
+                ChildWaitPolicy::All,
+            )
+            .await;
+            save_completion_test_child(&store, id, "second", "running").await;
+            let storage = Arc::new(CountingCompletionStorage::new(store.clone()));
+            storage.return_once(store.load_session("second").await.unwrap().unwrap(), false);
+            Arc::get_mut(&mut coordinator).unwrap().storage = storage.clone();
+            let first = save_completion_test_child(&store, id, "first", "completed").await;
+            let second = save_completion_test_child(&store, id, "second", "completed").await;
+            if relaunched {
+                // The callback initially sees its sealed generation. A retry must
+                // re-read the same ID and reject that source after a relaunch.
+                let mut new_run = store.load_session("first").await.unwrap().unwrap();
+                storage.return_once(new_run.clone(), false);
+                storage.return_once(new_run.clone(), true);
+                new_run.advance_child_launch_generation().unwrap();
+                new_run.set_last_run_status("running");
+                store.save_session(&new_run).await.unwrap();
+            }
+            coordinator.on_child_completed(first).await;
+            let parent = store.load_session(id).await.unwrap().unwrap();
+            if relaunched {
+                assert!(read_runtime_state(&parent).waiting_for_children.is_some());
+                assert_eq!(inbox.inspect(id).await.unwrap().pending, 0);
+                assert_eq!(launches.load(Ordering::SeqCst), 0);
+                continue;
+            }
+            assert!(read_runtime_state(&parent).waiting_for_children.is_none());
+            assert_eq!(inbox.inspect(id).await.unwrap().pending, 2);
+            coordinator.on_child_completed(second).await;
+            for child in ["first", "second"] {
+                let pending = inbox.pending_child_outcomes(id, child).await.unwrap();
+                assert_eq!(pending.len(), 1);
+                let message = pending[0].to_provider_message().unwrap();
+                assert!(message.content.contains("Remaining child sessions: 0."));
+            }
+            assert_eq!(launches.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
     async fn last_sibling_keeps_a_successor_for_pending_siblings_or_cancellation() {
         for (admit_first, status) in [(false, "completed"), (true, "cancelled")] {
             let (_home, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
