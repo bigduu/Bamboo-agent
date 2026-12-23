@@ -1653,6 +1653,7 @@ fn build_request_envelope_with_context_hashes<'a>(
     let ledger_context = build_external_memory_context_block(session);
     let has_ledger_context = ledger_context.is_some();
     let mut current_context = ledger_context.into_iter().collect::<Vec<_>>();
+    let mut catalog_guidance = Vec::new();
     let mut tool_guidance = Vec::new();
     let mut trimmed_history_reference = None;
     let mut live_routes = None;
@@ -1675,26 +1676,49 @@ fn build_request_envelope_with_context_hashes<'a>(
         }
         trimmed_history_reference =
             build_trimmed_history_reference(session, prepared_context, wire_tool_schemas);
-        tool_guidance.extend(build_memory_usage_context_block(
+        // Chat requests with the same tool surface can share these instructions
+        // across siblings and wakes, before the first Session-specific event ID.
+        // Keep them live: a lookup or permission change can alter either guide.
+        let share_catalog_guidance = requested_family == Some(ProviderFamily::OpenAi)
+            && native_protocol.is_none()
+            && super::uses_sticky_fallback(loading_mode)
+            && session.authority_identity.is_ordinary();
+        let memory = build_memory_usage_context_block(
             session,
             tool_schemas,
             wire_tool_schemas,
             loading_mode,
             permission_mode,
-        ));
-        tool_guidance.extend(build_session_coordination_context_block(
+        );
+        let coordination = build_session_coordination_context_block(
             session,
             tool_schemas,
             wire_tool_schemas,
             loading_mode,
             permission_mode,
-        ));
+        );
+        // Memory can embed Project or Session data. Keep that content with
+        // the other Session guidance, after the identity and workspace.
+        if share_catalog_guidance
+            && session.project_dream_context.is_none()
+            && session.lesson_context.is_none()
+        {
+            catalog_guidance.extend(memory);
+        } else {
+            tool_guidance.extend(memory);
+        }
+        if share_catalog_guidance {
+            catalog_guidance.extend(coordination);
+        } else {
+            tool_guidance.extend(coordination);
+        }
         tool_guidance.extend(guidance.project);
     }
     if let Some(hashes) = context_hashes.as_deref_mut() {
         if let Some(fixed) = hashes.fixed.as_mut() {
             hash_projection_context_blocks(fixed, &trimmed_history_reference);
         }
+        hash_projection_context_blocks(&mut hashes.live, &catalog_guidance);
         hash_projection_context_blocks(
             &mut hashes.live,
             current_context.iter().chain(&tool_guidance),
@@ -1770,6 +1794,14 @@ fn build_request_envelope_with_context_hashes<'a>(
         // guidance with the context preceding the current User request.
         has_ledger_context.then(|| model_transcript[index].id.clone())
     };
+    if !catalog_guidance.is_empty() {
+        model_transcript.splice(
+            ..0,
+            catalog_guidance
+                .into_iter()
+                .map(|block| block.render_runtime_context_message()),
+        );
+    }
     cache_plan.anthropic_history = real_transcript.last().map(|newest| {
         let previous_message_id = ledger
             .prior_message_count
