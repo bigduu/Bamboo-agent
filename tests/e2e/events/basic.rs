@@ -1,71 +1,50 @@
 use super::*;
+use crate::e2e::common::create_test_app;
 
 #[actix_web::test]
 async fn test_events_endpoint_exists() {
-    let state = crate::e2e::common::create_test_app().await;
-    let session_id = uuid::Uuid::new_v4().to_string();
-
-    let app = test::init_service(App::new().app_data(state).route(
-        "/api/v1/events/{session_id}",
-        web::get().to(handlers::events::handler),
-    ))
-    .await;
-
-    let uri = format!("/api/v1/events/{}", session_id);
-    let req = test::TestRequest::get().uri(&uri).to_request();
-
-    let resp = test::call_service(&app, req).await;
-
-    // The endpoint should respond (even if the session doesn't exist)
-    assert!(resp.status().is_success() || resp.status().is_client_error());
+    let state = create_test_app().await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let req = test::TestRequest::get().uri(&format!("/api/v1/events/{id}"));
+    let body = crate::e2e::common::expect_missing_session(state.clone(), req).await;
+    assert_eq!(body["session_id"], id);
 }
 
 #[actix_web::test]
 async fn test_events_content_type() {
-    let state = crate::e2e::common::create_test_app().await;
-    let session_id = uuid::Uuid::new_v4().to_string();
-
-    let app = test::init_service(App::new().app_data(state).route(
-        "/api/v1/events/{session_id}",
-        web::get().to(handlers::events::handler),
-    ))
+    let state = create_test_app().await;
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut session = Session::new(id.clone(), "test-model");
+    session.add_message(Message::user("hi"));
+    session.add_message(Message::assistant("hello", None));
+    state.storage.save_session(&session).await.unwrap();
+    let app = test::init_service(
+        App::new()
+            .app_data(state)
+            .configure(bamboo_agent::server::configure_routes),
+    )
     .await;
-
-    let uri = format!("/api/v1/events/{}", session_id);
-    let req = test::TestRequest::get().uri(&uri).to_request();
-
+    let req = test::TestRequest::get()
+        .uri(&format!("/api/v1/events/{id}"))
+        .to_request();
     let resp = test::call_service(&app, req).await;
-
-    // Should return proper content type for SSE or an error
-    if resp.status().is_success() {
-        let content_type = resp
-            .headers()
-            .get(actix_web::http::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok());
-
-        // SSE should have text/event-stream content type
-        assert!(content_type.is_some());
-    }
+    assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+    assert!(resp
+        .headers()
+        .get(actix_web::http::header::CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("text/event-stream"));
 }
 
 #[actix_web::test]
 async fn test_events_with_different_sessions() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(App::new().app_data(state).route(
-        "/api/v1/events/{session_id}",
-        web::get().to(handlers::events::handler),
-    ))
-    .await;
-
-    // Test with multiple different session IDs
+    let state = create_test_app().await;
     for _ in 0..3 {
-        let session_id = uuid::Uuid::new_v4().to_string();
-        let uri = format!("/api/v1/events/{}", session_id);
-
-        let req = test::TestRequest::get().uri(&uri).to_request();
-        let resp = test::call_service(&app, req).await;
-
-        assert!(resp.status().is_success() || resp.status().is_client_error());
+        let id = uuid::Uuid::new_v4().to_string();
+        let req = test::TestRequest::get().uri(&format!("/api/v1/events/{id}"));
+        let body = crate::e2e::common::expect_missing_session(state.clone(), req).await;
+        assert_eq!(body["session_id"], id);
     }
 }

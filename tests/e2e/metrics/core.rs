@@ -73,8 +73,10 @@ async fn test_metrics_session_detail_endpoint() {
 
     let resp = test::call_service(&app, req).await;
 
-    // Should return metrics or appropriate error
-    assert!(resp.status().is_success() || resp.status().is_client_error());
+    assert_eq!(resp.status(), actix_web::http::StatusCode::NOT_FOUND);
+    let body: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(body["error"]["message"], "Metrics for session not found");
+    assert_eq!(body["session_id"], session_id);
 }
 
 #[actix_web::test]

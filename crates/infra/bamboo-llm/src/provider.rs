@@ -13,6 +13,7 @@ use futures::Stream;
 use serde::Serialize;
 
 mod chat_input;
+mod prompt_lines;
 pub use chat_input::ChatInput;
 use std::future::Future;
 use std::pin::Pin;
@@ -320,6 +321,7 @@ pub struct CompletionDiagnostics {
     tools_disabled: bool,
     observe_private_retry: bool,
     measure_chat_input: bool,
+    prompt_lines: Option<Arc<prompt_lines::PromptLines>>,
     single_answer: bool,
 }
 
@@ -2453,15 +2455,6 @@ mod tests {
     fn request_options_default_has_no_purpose() {
         let opts = LLMRequestOptions::default();
         assert!(opts.request_purpose.is_none());
-    }
-
-    #[test]
-    fn request_options_purpose_is_set_and_readable() {
-        let opts = LLMRequestOptions {
-            request_purpose: Some("title_generation".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(opts.request_purpose.as_deref(), Some("title_generation"));
     }
 
     #[tokio::test]

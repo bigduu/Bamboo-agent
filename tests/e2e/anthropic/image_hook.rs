@@ -3,7 +3,7 @@ use bamboo_domain::MessagePart;
 
 #[actix_web::test]
 async fn test_anthropic_messages_passes_image_parts_through_when_hook_disabled() {
-    let recording_provider = RecordingProvider::default();
+    let recording_provider = RecordingProvider::new("claude-3-5-sonnet-20241022");
     let state = create_anthropic_state(&recording_provider, false).await;
 
     let app = test::init_service(App::new().app_data(state).route(
@@ -73,7 +73,7 @@ async fn test_anthropic_messages_passes_image_parts_through_when_hook_disabled()
 
 #[actix_web::test]
 async fn test_anthropic_messages_placeholder_hook_rewrites_image_parts() {
-    let recording_provider = RecordingProvider::default();
+    let recording_provider = RecordingProvider::new("claude-3-5-sonnet-20241022");
     let state = create_anthropic_state(&recording_provider, true).await;
 
     let app = test::init_service(App::new().app_data(state).route(

@@ -199,20 +199,16 @@ impl MessageSegmenter {
         &self,
         messages: Vec<Message>,
     ) -> (Vec<Message>, Vec<MessageSegment>) {
-        let system_messages: Vec<Message> = messages
-            .iter()
-            .filter(|m| m.role == Role::System)
-            .cloned()
-            .collect();
-
-        let non_system: Vec<Message> = messages
-            .into_iter()
-            .filter(|m| m.role != Role::System)
-            .collect();
-
+        let (system_messages, non_system) = split_system_messages(messages);
         let segments = self.segment(non_system);
         (system_messages, segments)
     }
+}
+
+pub(super) fn split_system_messages(messages: Vec<Message>) -> (Vec<Message>, Vec<Message>) {
+    messages
+        .into_iter()
+        .partition(|message| message.role == Role::System)
 }
 
 impl Default for MessageSegmenter {

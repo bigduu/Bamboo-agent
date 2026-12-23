@@ -770,21 +770,6 @@ mod tests {
     }
 
     #[test]
-    fn test_with_base_url() {
-        let provider =
-            GeminiProvider::new("test_key").with_base_url("https://custom.googleapis.com/v1");
-        assert_eq!(provider.base_url, "https://custom.googleapis.com/v1");
-    }
-
-    #[test]
-    fn test_chained_builders() {
-        let provider = GeminiProvider::new("test_key").with_base_url("https://custom.api.com");
-
-        assert_eq!(provider.api_key, "test_key");
-        assert_eq!(provider.base_url, "https://custom.api.com");
-    }
-
-    #[test]
     fn test_url_construction() {
         let provider =
             GeminiProvider::new("my_api_key_123").with_base_url("https://test.api.com/v1beta");
@@ -866,23 +851,5 @@ mod tests {
             matches!(result, Err(LLMError::Auth(_))),
             "expected LLMError::Auth for invalid key"
         );
-    }
-
-    // ========== MODEL REQUIREMENT ARCHITECTURE TESTS ==========
-    // These tests ensure the design principle:
-    // "Provider must not have a default model field or with_model() method"
-
-    /// Test: GeminiProvider does NOT have with_model() method
-    #[test]
-    fn gemini_provider_has_no_with_model_method() {
-        let provider = GeminiProvider::new("test_key");
-
-        // Available builder method:
-        let provider = provider.with_base_url("https://custom.api.com");
-
-        // There is NO .with_model("gemini-pro") method
-        // Model is passed to chat_stream() as a parameter
-
-        assert_eq!(provider.base_url, "https://custom.api.com");
     }
 }

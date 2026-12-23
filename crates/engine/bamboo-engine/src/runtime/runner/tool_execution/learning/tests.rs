@@ -126,16 +126,16 @@ fn exit(code: i32) -> Value {
     json!({"status":"completed","output":"confidential transcript","exit_code":code})
 }
 
-struct Fixture {
+pub(in crate::runtime::runner) struct Fixture {
     _tmp: tempfile::TempDir,
     source: Arc<Source>,
-    config: AgentLoopConfig,
-    store: MemoryStore,
-    project: ProjectId,
+    pub(in crate::runtime::runner) config: AgentLoopConfig,
+    pub(in crate::runtime::runner) store: MemoryStore,
+    pub(in crate::runtime::runner) project: ProjectId,
 }
 
 impl Fixture {
-    fn new(section: Option<&'static str>) -> Self {
+    pub(in crate::runtime::runner) fn new(section: Option<&'static str>) -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let source = Arc::new(Source(
             tmp.path().canonicalize().unwrap(),
@@ -156,7 +156,7 @@ impl Fixture {
             project: ProjectId::parse("amber").unwrap(),
         }
     }
-    async fn root(&self) -> Session {
+    pub(in crate::runtime::runner) async fn root(&self) -> Session {
         let mut session = Session::new(uuid::Uuid::new_v4().to_string(), "test");
         session.set_project_id_meta(self.project.to_string());
         session.set_workspace_path_meta(self.source.0.to_string_lossy().into_owned());

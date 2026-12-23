@@ -1091,18 +1091,9 @@ mod tests {
         .await
         .unwrap();
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("session_1"),
-            root_session_id: None,
-            tool_call_id: "call_1",
             event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("call_1")
         };
 
         tokio::time::timeout(
@@ -1123,37 +1114,34 @@ mod tests {
 
     #[tokio::test]
     async fn emit_converts_token_to_tool_token() {
-        let (tx, mut rx) = mpsc::channel(10);
-        let ctx = ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some("session_1"),
-            root_session_id: None,
-            tool_call_id: "call_123",
-            event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        };
+        for (session_id, id, input) in [
+            (Some("session_1"), "call_123", "test content"),
+            (None, "", "test"),
+            (Some("会话"), "调用_123", "测试内容 🎯"),
+            (None, "call-with_special.chars:123", "test"),
+        ] {
+            let (tx, mut rx) = mpsc::channel(1);
+            let ctx = ToolExecutionContext {
+                session_id,
+                event_tx: Some(&tx),
+                ..ToolExecutionContext::none(id)
+            };
 
-        ctx.emit(AgentEvent::Token {
-            content: "test content".to_string(),
-        })
-        .await;
+            ctx.emit(AgentEvent::Token {
+                content: input.to_string(),
+            })
+            .await;
 
-        let event = rx.recv().await.unwrap();
-        match event {
-            AgentEvent::ToolToken {
-                tool_call_id,
-                content,
-            } => {
-                assert_eq!(tool_call_id, "call_123");
-                assert_eq!(content, "test content");
+            match rx.try_recv().unwrap() {
+                AgentEvent::ToolToken {
+                    tool_call_id,
+                    content,
+                } => {
+                    assert_eq!(tool_call_id, id);
+                    assert_eq!(content, input);
+                }
+                other => panic!("Expected ToolToken, got: {other:?}"),
             }
-            other => panic!("Expected ToolToken, got: {other:?}"),
         }
     }
 
@@ -1161,18 +1149,9 @@ mod tests {
     async fn emit_passes_through_non_token_events() {
         let (tx, mut rx) = mpsc::channel(10);
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("session_1"),
-            root_session_id: None,
-            tool_call_id: "call_456",
             event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("call_456")
         };
 
         // Test with various non-Token events
@@ -1201,50 +1180,32 @@ mod tests {
         })
         .await;
 
-        // Success if we get here
+        ctx.emit_tool_token("test").await;
     }
 
     #[tokio::test]
     async fn emit_tool_token_convenience_method() {
         let (tx, mut rx) = mpsc::channel(10);
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: None,
-            root_session_id: None,
-            tool_call_id: "call_abc",
             event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("call_abc")
         };
 
         ctx.emit_tool_token("convenient output").await;
+        ctx.emit_tool_token(String::from("owned string")).await;
 
-        let event = rx.recv().await.unwrap();
-        match event {
-            AgentEvent::ToolToken {
-                tool_call_id,
-                content,
-            } => {
-                assert_eq!(tool_call_id, "call_abc");
-                assert_eq!(content, "convenient output");
+        for expected in ["convenient output", "owned string"] {
+            match rx.try_recv().unwrap() {
+                AgentEvent::ToolToken {
+                    tool_call_id,
+                    content,
+                } => {
+                    assert_eq!(tool_call_id, "call_abc");
+                    assert_eq!(content, expected);
+                }
+                other => panic!("Expected ToolToken, got: {other:?}"),
             }
-            other => panic!("Expected ToolToken, got: {other:?}"),
         }
-    }
-
-    #[tokio::test]
-    async fn emit_tool_token_with_no_sender_does_nothing() {
-        let ctx = ToolExecutionContext::none("call_def");
-
-        // Should not panic or block
-        ctx.emit_tool_token("test").await;
-
-        // Success if we get here
     }
 
     #[test]
@@ -1254,11 +1215,6 @@ mod tests {
         assert_eq!(ctx.session_id, None);
         assert_eq!(ctx.tool_call_id, "call_xyz");
         assert!(ctx.event_tx.is_none());
-    }
-
-    #[test]
-    fn cloned_sender_returns_none_when_no_sender() {
-        let ctx = ToolExecutionContext::none("call_test");
         assert!(ctx.cloned_sender().is_none());
     }
 
@@ -1266,18 +1222,8 @@ mod tests {
     async fn cloned_sender_returns_clone_when_sender_present() {
         let (tx, _rx) = mpsc::channel(10);
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: None,
-            root_session_id: None,
-            tool_call_id: "call_clone",
             event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("call_clone")
         };
 
         let cloned = ctx.cloned_sender();
@@ -1297,18 +1243,9 @@ mod tests {
     async fn emit_handles_multiple_sequential_calls() {
         let (tx, mut rx) = mpsc::channel(10);
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("session_multi"),
-            root_session_id: None,
-            tool_call_id: "call_multi",
             event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("call_multi")
         };
 
         for i in 0..5 {
@@ -1333,18 +1270,9 @@ mod tests {
     fn context_is_clone_and_copy() {
         let (tx, _rx) = mpsc::channel(10);
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("session_copy"),
-            root_session_id: None,
-            tool_call_id: "call_copy",
             event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("call_copy")
         };
 
         // Can clone (Copy implies Clone)
@@ -1362,165 +1290,6 @@ mod tests {
         let ctx = ToolExecutionContext::none("call_debug");
         let debug_str = format!("{:?}", ctx);
         assert!(debug_str.contains("call_debug"));
-    }
-
-    #[tokio::test]
-    async fn emit_with_empty_tool_call_id() {
-        let (tx, mut rx) = mpsc::channel(10);
-        let ctx = ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: None,
-            root_session_id: None,
-            tool_call_id: "",
-            event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        };
-
-        ctx.emit(AgentEvent::Token {
-            content: "test".to_string(),
-        })
-        .await;
-
-        let event = rx.recv().await.unwrap();
-        match event {
-            AgentEvent::ToolToken { tool_call_id, .. } => {
-                assert_eq!(tool_call_id, "");
-            }
-            other => panic!("Expected ToolToken, got: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn emit_with_unicode_content() {
-        let (tx, mut rx) = mpsc::channel(10);
-        let ctx = ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: Some("会话"),
-            root_session_id: None,
-            tool_call_id: "调用_123",
-            event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        };
-
-        ctx.emit(AgentEvent::Token {
-            content: "测试内容 🎯".to_string(),
-        })
-        .await;
-
-        let event = rx.recv().await.unwrap();
-        match event {
-            AgentEvent::ToolToken {
-                tool_call_id,
-                content,
-            } => {
-                assert_eq!(tool_call_id, "调用_123");
-                assert_eq!(content, "测试内容 🎯");
-            }
-            other => panic!("Expected ToolToken, got: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn emit_with_special_characters_in_tool_call_id() {
-        let (tx, mut rx) = mpsc::channel(10);
-        let ctx = ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: None,
-            root_session_id: None,
-            tool_call_id: "call-with_special.chars:123",
-            event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        };
-
-        ctx.emit(AgentEvent::Token {
-            content: "test".to_string(),
-        })
-        .await;
-
-        let event = rx.recv().await.unwrap();
-        match event {
-            AgentEvent::ToolToken { tool_call_id, .. } => {
-                assert_eq!(tool_call_id, "call-with_special.chars:123");
-            }
-            other => panic!("Expected ToolToken, got: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn emit_tool_token_with_string_content() {
-        let (tx, mut rx) = mpsc::channel(10);
-        let ctx = ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: None,
-            root_session_id: None,
-            tool_call_id: "call_string",
-            event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        };
-
-        let content = String::from("owned string");
-        ctx.emit_tool_token(content).await;
-
-        let event = rx.recv().await.unwrap();
-        match event {
-            AgentEvent::ToolToken { content, .. } => {
-                assert_eq!(content, "owned string");
-            }
-            other => panic!("Expected ToolToken, got: {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn emit_tool_token_with_str_content() {
-        let (tx, mut rx) = mpsc::channel(10);
-        let ctx = ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: None,
-            root_session_id: None,
-            tool_call_id: "call_str",
-            event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
-        };
-
-        ctx.emit_tool_token("string slice").await;
-
-        let event = rx.recv().await.unwrap();
-        match event {
-            AgentEvent::ToolToken { content, .. } => {
-                assert_eq!(content, "string slice");
-            }
-            other => panic!("Expected ToolToken, got: {other:?}"),
-        }
     }
 }
 

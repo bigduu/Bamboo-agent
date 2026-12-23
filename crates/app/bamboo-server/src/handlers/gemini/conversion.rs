@@ -1,22 +1,6 @@
 use crate::error::AppError;
 use bamboo_agent_core::tools::ToolSchema;
-use bamboo_agent_core::Message;
-use bamboo_llm::protocol::gemini::{GeminiContent, GeminiTool};
-use bamboo_llm::protocol::FromProvider;
-
-/// Convert Gemini contents to internal messages.
-pub(super) fn convert_gemini_to_messages(
-    contents: &[GeminiContent],
-) -> Result<Vec<Message>, AppError> {
-    contents
-        .iter()
-        .map(|content| {
-            Message::from_provider(content.clone()).map_err(|error| {
-                AppError::ToolExecutionError(format!("Failed to convert message: {error}"))
-            })
-        })
-        .collect()
-}
+use bamboo_llm::protocol::gemini::GeminiTool;
 
 /// Convert Gemini tools to internal tool schemas.
 pub(super) fn convert_gemini_tools(

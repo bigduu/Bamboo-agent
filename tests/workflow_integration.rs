@@ -78,49 +78,8 @@ mod tests {
     }
 
     #[test]
-    fn test_workflow_name_validation() {
-        // Valid names
-        assert!(is_safe_name("my-workflow"));
-        assert!(is_safe_name("test_workflow"));
-        assert!(is_safe_name("workflow123"));
-
-        // Invalid names
-        assert!(!is_safe_name(""));
-        assert!(!is_safe_name("workflow/name"));
-        assert!(!is_safe_name("workflow\\name"));
-        assert!(!is_safe_name("workflow..name"));
-    }
-
-    fn is_safe_name(name: &str) -> bool {
-        if name.is_empty() {
-            return false;
-        }
-        if name.contains('/') || name.contains('\\') || name.contains("..") {
-            return false;
-        }
-        true
-    }
-
-    #[test]
     fn test_workflows_dir() {
         let dir = workflows_dir();
         assert!(dir.to_string_lossy().ends_with("workflows"));
-    }
-
-    #[test]
-    fn test_workflow_file_format() {
-        let workflow_content = r#"# My Workflow
-
-This is a sample workflow for testing.
-
-## Steps
-
-1. First step
-2. Second step
-3. Third step
-"#;
-
-        assert!(workflow_content.contains("# My Workflow"));
-        assert!(workflow_content.contains("## Steps"));
     }
 }

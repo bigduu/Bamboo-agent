@@ -221,4 +221,4 @@ impl Learning {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

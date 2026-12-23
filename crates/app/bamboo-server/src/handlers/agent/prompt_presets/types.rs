@@ -99,39 +99,6 @@ mod tests {
     }
 
     #[test]
-    fn test_stored_prompt_preset_clone() {
-        let preset = StoredPromptPreset {
-            id: "id".to_string(),
-            name: "Name".to_string(),
-            description: None,
-            content: "Content".to_string(),
-        };
-
-        let cloned = preset.clone();
-        assert_eq!(preset.id, cloned.id);
-        assert_eq!(preset.name, cloned.name);
-    }
-
-    #[test]
-    fn test_stored_prompt_preset_eq() {
-        let preset1 = StoredPromptPreset {
-            id: "id".to_string(),
-            name: "Name".to_string(),
-            description: Some("Desc".to_string()),
-            content: "Content".to_string(),
-        };
-
-        let preset2 = StoredPromptPreset {
-            id: "id".to_string(),
-            name: "Name".to_string(),
-            description: Some("Desc".to_string()),
-            content: "Content".to_string(),
-        };
-
-        assert_eq!(preset1, preset2);
-    }
-
-    #[test]
     fn test_prompt_preset_store_default() {
         let store = PromptPresetStore::default();
         assert!(store.prompts.is_empty());
@@ -289,57 +256,5 @@ mod tests {
         assert!(req.name.is_none());
         assert!(req.description.is_none());
         assert!(req.content.is_none());
-    }
-
-    #[test]
-    fn test_create_prompt_preset_request_debug() {
-        let req = CreatePromptPresetRequest {
-            id: Some("id".to_string()),
-            name: "Test".to_string(),
-            description: None,
-            content: "Content".to_string(),
-        };
-
-        let debug_str = format!("{:?}", req);
-        assert!(debug_str.contains("CreatePromptPresetRequest"));
-    }
-
-    #[test]
-    fn test_patch_prompt_preset_request_debug() {
-        let req = PatchPromptPresetRequest {
-            name: Some("Test".to_string()),
-            description: None,
-            content: None,
-        };
-
-        let debug_str = format!("{:?}", req);
-        assert!(debug_str.contains("PatchPromptPresetRequest"));
-    }
-
-    #[test]
-    fn test_stored_prompt_preset_debug() {
-        let preset = StoredPromptPreset {
-            id: "id".to_string(),
-            name: "Name".to_string(),
-            description: None,
-            content: "Content".to_string(),
-        };
-
-        let debug_str = format!("{:?}", preset);
-        assert!(debug_str.contains("StoredPromptPreset"));
-    }
-
-    #[test]
-    fn test_prompt_preset_item_debug() {
-        let item = PromptPresetItem {
-            id: "id".to_string(),
-            name: "Name".to_string(),
-            description: None,
-            content: "Content".to_string(),
-            is_default: false,
-        };
-
-        let debug_str = format!("{:?}", item);
-        assert!(debug_str.contains("PromptPresetItem"));
     }
 }

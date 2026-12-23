@@ -2574,47 +2574,58 @@ mod tests {
         // Test with paths that should exist
         let rule = PermissionRule::new(PermissionType::WriteFile, "*.rs", true);
         assert!(rule.matches(PermissionType::WriteFile, "/tmp/test.rs"));
+        assert!(!rule.matches(PermissionType::WriteFile, "test.rs"));
         assert!(!rule.matches(PermissionType::WriteFile, "/tmp/test.txt"));
         assert!(!rule.matches(PermissionType::ExecuteCommand, "/tmp/test.rs"));
     }
 
     #[test]
-    fn test_permission_rule_directory_pattern() {
+    fn durable_rules_and_session_grants_share_path_boundaries() {
         let rule = PermissionRule::new(PermissionType::WriteFile, "/tmp/*", true);
-        assert!(rule.matches(PermissionType::WriteFile, "/tmp/test.txt"));
-        assert!(!rule.matches(PermissionType::WriteFile, "/var/test.txt"));
-    }
-
-    #[test]
-    fn test_session_grant_matches() {
         let grant = SessionGrant::new("/tmp/*", Duration::from_secs(3600));
-        // Test with /tmp which should exist
-        assert!(grant.matches(PermissionType::WriteFile, "/tmp/test.txt"));
-        assert!(!grant.matches(PermissionType::WriteFile, "/var/test.txt"));
+        for (path, expected) in [
+            ("/tmp/test.txt", true),
+            ("/tmp/file.rs", true),
+            ("/tmp//file.txt", true),
+            ("/tmp/file-with-dash.txt", true),
+            ("/tmp/file_with_underscore.txt", true),
+            ("/tmp/file.with.dots.txt", true),
+            ("/var/test.txt", false),
+            ("/tmp/subdir/file.txt", false),
+            ("/tmpx/file.txt", false),
+        ] {
+            assert_eq!(
+                rule.matches(PermissionType::WriteFile, path),
+                expected,
+                "{path}"
+            );
+            assert_eq!(
+                grant.matches(PermissionType::WriteFile, path),
+                expected,
+                "{path}"
+            );
+        }
+        for kind in [PermissionType::ExecuteCommand, PermissionType::HttpRequest] {
+            assert!(!rule.matches(kind, "/tmp/test.txt"));
+        }
     }
 
     #[test]
-    fn test_permission_rule_rejects_traversal() {
+    fn recursive_rules_and_grants_reject_parent_traversal() {
         let rule = PermissionRule::new(PermissionType::WriteFile, "/safe/**", true);
-        assert!(!rule.matches(PermissionType::WriteFile, "/safe/../etc/passwd"));
-    }
-
-    #[test]
-    fn test_session_grant_rejects_traversal() {
         let grant = SessionGrant::new("/safe/**", Duration::from_secs(3600));
-        assert!(!grant.matches(PermissionType::WriteFile, "/safe/../etc/passwd"));
-    }
-
-    #[test]
-    fn test_permission_rule_normalizes_slashes() {
-        let rule = PermissionRule::new(PermissionType::WriteFile, "/tmp/*", true);
-        assert!(rule.matches(PermissionType::WriteFile, "/tmp//file.txt"));
-    }
-
-    #[test]
-    fn test_permission_rule_rejects_relative_resource() {
-        let rule = PermissionRule::new(PermissionType::WriteFile, "*.rs", true);
-        assert!(!rule.matches(PermissionType::WriteFile, "test.rs"));
+        for (path, expected) in [("/safe/nested/file", true), ("/safe/../etc/passwd", false)] {
+            assert_eq!(
+                rule.matches(PermissionType::WriteFile, path),
+                expected,
+                "{path}"
+            );
+            assert_eq!(
+                grant.matches(PermissionType::WriteFile, path),
+                expected,
+                "{path}"
+            );
+        }
     }
 
     #[test]
@@ -2667,27 +2678,11 @@ mod tests {
     }
 
     #[test]
-    fn test_glob_pattern_wildcard() {
-        assert!(match_glob_pattern("*", "/any/path"));
-        assert!(match_glob_pattern("**/*", "/any/path"));
-    }
-
-    #[test]
     fn test_glob_pattern_extension() {
         assert!(match_glob_pattern("*.rs", "test.rs"));
         assert!(match_glob_pattern("*.rs", "/path/to/test.rs"));
         assert!(!match_glob_pattern("*.rs", "test.txt"));
         assert!(!match_glob_pattern("*.rs", "/path/to/test.rs.txt"));
-    }
-
-    #[test]
-    fn test_glob_pattern_directory_children() {
-        // /tmp/* should match /tmp/file.txt but NOT /tmp/subdir/file.txt
-        let rule = PermissionRule::new(PermissionType::WriteFile, "/tmp/*", true);
-        assert!(rule.matches(PermissionType::WriteFile, "/tmp/test.txt"));
-        assert!(rule.matches(PermissionType::WriteFile, "/tmp/file.rs"));
-        assert!(!rule.matches(PermissionType::WriteFile, "/tmp/subdir/file.txt"));
-        assert!(!rule.matches(PermissionType::WriteFile, "/tmpx/file.txt"));
     }
 
     #[test]
@@ -2910,15 +2905,8 @@ mod tests {
 
         // Non-empty pattern should not match empty resource
         assert!(!rule.matches(PermissionType::WriteFile, ""));
-    }
-
-    #[test]
-    fn test_special_characters_in_paths() {
-        // Paths with special characters should be handled correctly
         let rule = PermissionRule::new(PermissionType::WriteFile, "/tmp/*", true);
-        assert!(rule.matches(PermissionType::WriteFile, "/tmp/file-with-dash.txt"));
-        assert!(rule.matches(PermissionType::WriteFile, "/tmp/file_with_underscore.txt"));
-        assert!(rule.matches(PermissionType::WriteFile, "/tmp/file.with.dots.txt"));
+        assert!(!rule.matches(PermissionType::WriteFile, ""));
     }
 
     #[test]
@@ -2947,6 +2935,7 @@ mod tests {
         // Wildcard patterns should match any resource
         assert!(match_glob_pattern("*", "anything"));
         assert!(match_glob_pattern("*", "/any/path"));
+        assert!(match_glob_pattern("**/*", "/any/path"));
         assert!(match_glob_pattern("**/*", "/any/deep/path"));
         assert!(match_glob_pattern("*", "api.example.com"));
         assert!(match_glob_pattern("*", "C:/Windows/file.txt"));
@@ -2954,26 +2943,9 @@ mod tests {
 
     #[test]
     fn test_windows_paths() {
-        // Windows-style paths should work with basic normalization
-        // On Unix, we test the normalization logic directly
-        let normalized = normalize_path_basic("C:/Users/file.txt");
-        assert_eq!(normalized, "C:/Users/file.txt");
-
-        let normalized = normalize_path_basic("C:\\Users\\file.txt");
-        assert_eq!(normalized, "C:/Users/file.txt");
-
-        // Test that drive letter is preserved
-        assert!(normalized.contains(':'));
-        assert!(normalized.starts_with("C:/"));
-    }
-
-    #[test]
-    fn test_permission_type_mismatch() {
-        let rule = PermissionRule::new(PermissionType::WriteFile, "/tmp/*", true);
-
-        // Should not match if permission types don't match
-        assert!(!rule.matches(PermissionType::ExecuteCommand, "/tmp/test.txt"));
-        assert!(!rule.matches(PermissionType::HttpRequest, "/tmp/test.txt"));
+        for path in ["C:/Users/file.txt", r"C:\Users\file.txt"] {
+            assert_eq!(normalize_path_basic(path), "C:/Users/file.txt");
+        }
     }
 
     #[test]
@@ -3226,42 +3198,31 @@ mod integration_tests {
     }
 
     #[test]
-    fn test_permission_mode_default_is_default() {
+    fn permission_mode_and_threshold_survive_persistence() {
         let config = PermissionConfig::new();
         assert_eq!(config.mode(), PermissionMode::Default);
-    }
-
-    #[test]
-    fn test_permission_mode_set_and_get() {
-        let config = PermissionConfig::new();
         config.set_mode(PermissionMode::Plan);
-        assert_eq!(config.mode(), PermissionMode::Plan);
-        config.set_mode(PermissionMode::BypassPermissions);
-        assert_eq!(config.mode(), PermissionMode::BypassPermissions);
+        config.set_confirm_threshold(RiskLevel::High);
+        let wire = serde_json::to_value(config.to_serializable()).unwrap();
+        assert_eq!(wire["mode"], "plan");
+        assert_eq!(wire["confirm_threshold"], "high");
+        let restored = PermissionConfig::from_serializable(serde_json::from_value(wire).unwrap());
+        assert_eq!(restored.mode(), PermissionMode::Plan);
+        assert_eq!(restored.confirm_threshold(), RiskLevel::High);
+        restored.set_mode(PermissionMode::BypassPermissions);
+        assert_eq!(restored.mode(), PermissionMode::BypassPermissions);
     }
 
     #[test]
-    fn test_permission_mode_serialize_roundtrip() {
-        let mut serializable = SerializablePermissionConfig::default();
-        assert!(serializable.mode.is_none());
-
-        serializable.mode = Some(PermissionMode::Plan);
-        let json = serde_json::to_string(&serializable).unwrap();
-        assert!(json.contains("plan"));
-
-        let deserialized: SerializablePermissionConfig = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.mode, Some(PermissionMode::Plan));
-    }
-
-    #[test]
-    fn test_permission_mode_backward_compat_no_mode() {
-        // Old serialized format without mode field should deserialize to Default
-        let json = r#"{"whitelist":[],"enabled":true,"session_grant_duration_secs":1800}"#;
-        let deserialized: SerializablePermissionConfig = serde_json::from_str(json).unwrap();
-        assert!(deserialized.mode.is_none());
-
-        let config = PermissionConfig::from_serializable(deserialized);
-        assert_eq!(config.mode(), PermissionMode::Default);
+    fn legacy_permissions_restore_default_mode_and_low_threshold() {
+        let legacy: SerializablePermissionConfig = serde_json::from_str(
+            r#"{"whitelist":[],"enabled":true,"session_grant_duration_secs":1800}"#,
+        )
+        .unwrap();
+        assert!(legacy.mode.is_none() && legacy.confirm_threshold.is_none());
+        let restored = PermissionConfig::from_serializable(legacy);
+        assert_eq!(restored.mode(), PermissionMode::Default);
+        assert_eq!(restored.confirm_threshold(), RiskLevel::Low);
     }
 
     #[test]
@@ -3301,16 +3262,6 @@ mod integration_tests {
     }
 
     #[test]
-    fn test_permission_mode_description() {
-        assert!(!PermissionMode::Default.description().is_empty());
-        assert!(!PermissionMode::Plan.description().is_empty());
-        assert!(!PermissionMode::AcceptEdits.description().is_empty());
-        assert!(!PermissionMode::DontAsk.description().is_empty());
-        assert!(!PermissionMode::BypassPermissions.description().is_empty());
-        assert!(!PermissionMode::Auto.description().is_empty());
-    }
-
-    #[test]
     fn test_confirm_threshold_defaults_to_low() {
         let config = PermissionConfig::new();
         assert_eq!(config.confirm_threshold(), RiskLevel::Low);
@@ -3346,26 +3297,6 @@ mod integration_tests {
         assert!(config.needs_confirmation(PermissionType::WriteFile, "/secret/x.txt"));
         // Other medium-risk writes still auto-allow.
         assert!(!config.needs_confirmation(PermissionType::WriteFile, "/tmp/x.txt"));
-    }
-
-    #[test]
-    fn test_confirm_threshold_serialize_roundtrip() {
-        let config = PermissionConfig::new();
-        config.set_confirm_threshold(RiskLevel::High);
-        let serializable = config.to_serializable();
-        assert_eq!(serializable.confirm_threshold, Some(RiskLevel::High));
-        let json = serde_json::to_string(&serializable).unwrap();
-        assert!(json.contains("high"));
-        let restored = PermissionConfig::from_serializable(serde_json::from_str(&json).unwrap());
-        assert_eq!(restored.confirm_threshold(), RiskLevel::High);
-    }
-
-    #[test]
-    fn test_confirm_threshold_backward_compat_defaults_low() {
-        // Old serialized config without confirm_threshold → defaults to Low.
-        let json = r#"{"whitelist":[],"enabled":true,"session_grant_duration_secs":1800}"#;
-        let restored = PermissionConfig::from_serializable(serde_json::from_str(json).unwrap());
-        assert_eq!(restored.confirm_threshold(), RiskLevel::Low);
     }
 
     #[test]

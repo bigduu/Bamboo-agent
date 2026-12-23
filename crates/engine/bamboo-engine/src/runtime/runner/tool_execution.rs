@@ -22,6 +22,8 @@ use bamboo_llm::LLMProvider;
 use bamboo_metrics::{MetricsCollector, RoundStatus as MetricsRoundStatus};
 
 pub(super) use learning::relevance::LessonQuery;
+#[cfg(test)]
+pub(super) use learning::tests::Fixture as LearningFixture;
 pub(super) use learning::with_repair_writer;
 pub(crate) use no_progress::quiet_poll_guard_active;
 pub(crate) use policy::{discovery_tool_fingerprint, ToolPolicyGuard};

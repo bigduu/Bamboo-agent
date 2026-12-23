@@ -459,52 +459,47 @@ mod tests {
     }
 
     #[test]
-    fn permission_prompt_is_needs_approval() {
-        let prefs = NotificationPreferences::default();
-        let event = clarification("**Permission required** to run `rm -rf`", Some("tc-2"));
-        let result = classify("sess", &event, &prefs).unwrap();
-        assert_eq!(result.category, NotificationCategory::NeedsApproval);
-        assert_eq!(result.title, "Approval needed");
+    fn approval_markers_preserve_the_tool_call_id_when_present() {
+        for (question, id, key) in [
+            (
+                "**Permission required** to run a command",
+                Some("tc-2"),
+                "clarification:sess:tc-2",
+            ),
+            (
+                "Permission Request: write to disk",
+                None,
+                "clarification:sess:",
+            ),
+        ] {
+            let event = clarification(question, id);
+            let result = classify("sess", &event, &NotificationPreferences::default()).unwrap();
+            assert_eq!(result.category, NotificationCategory::NeedsApproval);
+            assert_eq!(result.priority, NotificationPriority::High);
+            assert_eq!(result.title, "Approval needed");
+            assert_eq!(result.dedup_key, key);
+        }
     }
 
     #[test]
-    fn permission_request_marker_also_matches() {
-        let prefs = NotificationPreferences::default();
-        let event = clarification("Permission Request: write to disk", None);
-        let result = classify("sess", &event, &prefs).unwrap();
-        assert_eq!(result.category, NotificationCategory::NeedsApproval);
-        // No tool_call_id → empty trailing segment.
-        assert_eq!(result.dedup_key, "clarification:sess:");
-    }
-
-    #[test]
-    fn clarification_body_truncates_with_ellipsis() {
-        let prefs = NotificationPreferences::default();
-        let long = "x".repeat(200);
-        let event = clarification(&long, None);
-        let result = classify("sess", &event, &prefs).unwrap();
-        assert_eq!(result.body.chars().count(), CLARIFICATION_BODY_MAX + 1);
-        assert!(result.body.ends_with('…'));
-    }
-
-    #[test]
-    fn clarification_gated_by_on_clarification() {
-        let prefs = NotificationPreferences {
-            on_clarification: false,
-            ..NotificationPreferences::default()
-        };
-        let event = clarification("plain question", None);
-        assert!(classify("sess", &event, &prefs).is_none());
-    }
-
-    #[test]
-    fn approval_gated_by_on_tool_approval() {
-        let prefs = NotificationPreferences {
-            on_tool_approval: false,
-            ..NotificationPreferences::default()
-        };
-        let event = clarification("Permission required: do thing", None);
-        assert!(classify("sess", &event, &prefs).is_none());
+    fn long_messages_only_truncate_beyond_the_character_limit() {
+        for (limit, make) in [
+            (
+                CLARIFICATION_BODY_MAX,
+                (|s: &str| clarification(s, None)) as fn(&str) -> AgentEvent,
+            ),
+            (RUN_FAILED_BODY_MAX, error),
+        ] {
+            let text = "问".repeat(limit);
+            for (input, expected) in [
+                (text.clone(), text.clone()),
+                (format!("{text}a"), format!("{text}…")),
+            ] {
+                let result =
+                    classify("sess", &make(&input), &NotificationPreferences::default()).unwrap();
+                assert_eq!(result.body, expected);
+            }
+        }
     }
 
     #[test]
@@ -525,15 +520,6 @@ mod tests {
     }
 
     #[test]
-    fn context_gated_by_on_context_pressure() {
-        let prefs = NotificationPreferences {
-            on_context_pressure: false,
-            ..NotificationPreferences::default()
-        };
-        assert!(classify("sess", &context("critical"), &prefs).is_none());
-    }
-
-    #[test]
     fn subagent_completed_fires() {
         let prefs = NotificationPreferences::default();
         let result = classify("sess", &subagent("completed"), &prefs).unwrap();
@@ -551,39 +537,26 @@ mod tests {
     }
 
     #[test]
-    fn subagent_gated_by_on_subagent_complete() {
-        let prefs = NotificationPreferences {
-            on_subagent_complete: false,
-            ..NotificationPreferences::default()
-        };
-        assert!(classify("sess", &subagent("completed"), &prefs).is_none());
-    }
-
-    #[test]
-    fn bash_completed_fires_and_dedups_by_bash_id() {
-        let prefs = NotificationPreferences::default();
-        let result = classify("sess", &bash("sh-9", "completed", Some(0)), &prefs).unwrap();
-        assert_eq!(
-            result.category,
-            NotificationCategory::BackgroundTaskCompleted
-        );
-        assert_eq!(result.priority, NotificationPriority::Normal);
-        assert_eq!(result.title, "Background command finished");
-        assert!(result.body.contains("npm run build"));
-        assert!(result.body.contains("exit 0"));
-        // Keyed on bash_id (not session), so distinct shells each notify.
-        assert_eq!(result.dedup_key, "bash:sh-9");
-    }
-
-    #[test]
-    fn bash_error_status_still_fires() {
-        let prefs = NotificationPreferences::default();
-        let result = classify("sess", &bash("sh-e", "error", None), &prefs).unwrap();
-        assert_eq!(
-            result.category,
-            NotificationCategory::BackgroundTaskCompleted
-        );
-        assert!(result.body.contains("no exit code"));
+    fn bash_completion_uses_shell_id_and_reports_exit_status() {
+        for (id, status, code, exit) in [
+            ("sh-9", "completed", Some(0), "exit 0"),
+            ("sh-e", "error", None, "no exit code"),
+        ] {
+            let result = classify(
+                "sess",
+                &bash(id, status, code),
+                &NotificationPreferences::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                result.category,
+                NotificationCategory::BackgroundTaskCompleted
+            );
+            assert_eq!(result.priority, NotificationPriority::Normal);
+            assert_eq!(result.title, "Background command finished");
+            assert_eq!(result.body, format!("npm run build — {status}, {exit}"));
+            assert_eq!(result.dedup_key, format!("bash:{id}"));
+        }
     }
 
     #[test]
@@ -594,27 +567,39 @@ mod tests {
     }
 
     #[test]
-    fn bash_gated_by_on_background_task_complete() {
-        let prefs = NotificationPreferences {
-            on_background_task_complete: false,
-            ..NotificationPreferences::default()
-        };
-        assert!(classify("sess", &bash("sh-1", "completed", Some(0)), &prefs).is_none());
-    }
-
-    #[test]
-    fn master_switch_off_yields_none() {
-        let prefs = NotificationPreferences {
+    fn each_preference_suppresses_only_its_events() {
+        type Disable = fn(&mut NotificationPreferences);
+        let cases: [(AgentEvent, Disable); 7] = [
+            (clarification("question", None), |p| {
+                p.on_clarification = false
+            }),
+            (clarification("Permission required", None), |p| {
+                p.on_tool_approval = false
+            }),
+            (context("critical"), |p| p.on_context_pressure = false),
+            (subagent("completed"), |p| p.on_subagent_complete = false),
+            (bash("sh-1", "completed", Some(0)), |p| {
+                p.on_background_task_complete = false
+            }),
+            (complete(100), |p| p.on_run_complete = false),
+            (error("boom"), |p| p.on_run_failed = false),
+        ];
+        let off = NotificationPreferences {
             enabled: false,
-            ..NotificationPreferences::default()
+            ..Default::default()
         };
-        assert!(classify("sess", &context("critical"), &prefs).is_none());
-        assert!(classify("sess", &subagent("completed"), &prefs).is_none());
-        assert!(classify("sess", &clarification("q", None), &prefs).is_none());
-        assert!(classify("sess", &bash("sh-1", "completed", Some(0)), &prefs).is_none());
-        assert!(classify("sess", &complete(100), &prefs).is_none());
-        assert!(classify("sess", &error("boom"), &prefs).is_none());
-        assert!(classify_custom("sess", "t", "b", NotificationPriority::Low, &prefs).is_none());
+        for (event_index, (event, _)) in cases.iter().enumerate() {
+            assert!(classify("sess", event, &off).is_none());
+            for (disabled, (_, disable)) in cases.iter().enumerate() {
+                let mut prefs = NotificationPreferences::default();
+                disable(&mut prefs);
+                assert_eq!(
+                    classify("sess", event, &prefs).is_some(),
+                    event_index != disabled,
+                    "event {event_index}, disabled preference {disabled}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -639,15 +624,6 @@ mod tests {
     }
 
     #[test]
-    fn run_completed_gated_by_on_run_complete() {
-        let prefs = NotificationPreferences {
-            on_run_complete: false,
-            ..NotificationPreferences::default()
-        };
-        assert!(classify("sess", &complete(10), &prefs).is_none());
-    }
-
-    #[test]
     fn native_user_cancellation_does_not_publish_a_failure_notification() {
         let prefs = NotificationPreferences::default();
         assert!(classify("sess", &error(USER_CANCELLATION_MESSAGE), &prefs).is_none());
@@ -659,70 +635,20 @@ mod tests {
     }
 
     #[test]
-    fn run_failed_fires_with_truncated_message() {
+    fn run_failed_reports_message_and_session() {
         let prefs = NotificationPreferences::default();
-        let long_message = "x".repeat(300);
-        let result = classify("sess-2", &error(&long_message), &prefs).unwrap();
+        let message = "failed to read config";
+        let result = classify("sess-2", &error(message), &prefs).unwrap();
         assert_eq!(result.category, NotificationCategory::RunFailed);
         assert_eq!(result.priority, NotificationPriority::High);
         assert_eq!(result.title, "Run failed");
-        assert_eq!(result.body.chars().count(), RUN_FAILED_BODY_MAX + 1);
-        assert!(result.body.ends_with('…'));
+        assert_eq!(result.body, message);
         assert_eq!(result.dedup_key, "run:sess-2:failed");
     }
 
     #[test]
-    fn run_failed_gated_by_on_run_failed() {
-        let prefs = NotificationPreferences {
-            on_run_failed: false,
-            ..NotificationPreferences::default()
-        };
-        assert!(classify("sess", &error("boom"), &prefs).is_none());
-    }
-
-    #[test]
-    fn classify_custom_mints_custom_category_with_hashed_dedup_key() {
-        let prefs = NotificationPreferences::default();
-        let result =
-            classify_custom("sess-3", "Title", "Body", NotificationPriority::Low, &prefs).unwrap();
-        assert_eq!(result.category, NotificationCategory::Custom);
-        assert_eq!(result.priority, NotificationPriority::Low);
-        assert_eq!(result.title, "Title");
-        assert_eq!(result.body, "Body");
-        assert!(result.dedup_key.starts_with("custom:sess-3:"));
-    }
-
-    #[test]
-    fn classify_custom_dedup_key_is_stable_for_identical_content() {
-        let prefs = NotificationPreferences::default();
-        let a =
-            classify_custom("sess", "Title", "Body", NotificationPriority::Low, &prefs).unwrap();
-        let b =
-            classify_custom("sess", "Title", "Body", NotificationPriority::Low, &prefs).unwrap();
-        assert_eq!(a.dedup_key, b.dedup_key);
-    }
-
-    #[test]
-    fn classify_custom_dedup_key_differs_for_different_content() {
-        let prefs = NotificationPreferences::default();
-        let a =
-            classify_custom("sess", "Title", "Body", NotificationPriority::Low, &prefs).unwrap();
-        let b = classify_custom(
-            "sess",
-            "Title",
-            "Different body",
-            NotificationPriority::Low,
-            &prefs,
-        )
-        .unwrap();
-        assert_ne!(a.dedup_key, b.dedup_key);
-    }
-
-    #[test]
-    fn classify_custom_ignores_per_category_prefs() {
-        // classify_custom must not be gated by any per-category flag — only
-        // the master `enabled` switch applies.
-        let prefs = NotificationPreferences {
+    fn custom_notifications_only_use_the_master_switch() {
+        let mut prefs = NotificationPreferences {
             on_clarification: false,
             on_tool_approval: false,
             on_context_pressure: false,
@@ -730,88 +656,63 @@ mod tests {
             on_background_task_complete: false,
             on_run_complete: false,
             on_run_failed: false,
-            ..NotificationPreferences::default()
+            ..Default::default()
         };
-        assert!(classify_custom("sess", "t", "b", NotificationPriority::Low, &prefs).is_some());
-    }
-
-    #[test]
-    fn classify_schedule_run_success_shares_dedup_key_with_classify_complete() {
-        let prefs = NotificationPreferences::default();
-        let scheduled = classify_schedule_run(
-            "sess-1",
-            true,
-            "Schedule 'nightly' completed".to_string(),
-            "All done.".to_string(),
-            &prefs,
-        )
-        .unwrap();
-        let raw = classify("sess-1", &complete(10), &prefs).unwrap();
-        assert_eq!(scheduled.dedup_key, raw.dedup_key);
-        assert_eq!(scheduled.category, NotificationCategory::RunCompleted);
-        assert_eq!(scheduled.priority, NotificationPriority::Normal);
-        assert_eq!(scheduled.title, "Schedule 'nightly' completed");
-        assert_eq!(scheduled.body, "All done.");
-    }
-
-    #[test]
-    fn classify_schedule_run_failure_shares_dedup_key_with_classify_error() {
-        let prefs = NotificationPreferences::default();
-        let scheduled = classify_schedule_run(
-            "sess-2",
-            false,
-            "Schedule 'nightly' failed".to_string(),
-            "boom".to_string(),
-            &prefs,
-        )
-        .unwrap();
-        let raw = classify("sess-2", &error("boom"), &prefs).unwrap();
-        assert_eq!(scheduled.dedup_key, raw.dedup_key);
-        assert_eq!(scheduled.category, NotificationCategory::RunFailed);
-        assert_eq!(scheduled.priority, NotificationPriority::High);
-    }
-
-    #[test]
-    fn classify_schedule_run_gated_by_on_run_complete_and_on_run_failed() {
-        let complete_off = NotificationPreferences {
-            on_run_complete: false,
-            ..NotificationPreferences::default()
-        };
-        assert!(classify_schedule_run(
-            "sess",
-            true,
-            "t".to_string(),
-            "b".to_string(),
-            &complete_off
-        )
-        .is_none());
-
-        let failed_off = NotificationPreferences {
-            on_run_failed: false,
-            ..NotificationPreferences::default()
-        };
-        assert!(classify_schedule_run(
-            "sess",
-            false,
-            "t".to_string(),
-            "b".to_string(),
-            &failed_off
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn classify_schedule_run_master_switch_off_yields_none() {
-        let prefs = NotificationPreferences {
-            enabled: false,
-            ..NotificationPreferences::default()
-        };
+        let result =
+            classify_custom("sess", "Title", "Body", NotificationPriority::Low, &prefs).unwrap();
+        assert_eq!(result.category, NotificationCategory::Custom);
+        assert_eq!(result.priority, NotificationPriority::Low);
+        assert_eq!(result.title, "Title");
+        assert_eq!(result.body, "Body");
+        prefs.enabled = false;
         assert!(
-            classify_schedule_run("sess", true, "t".to_string(), "b".to_string(), &prefs).is_none()
+            classify_custom("sess", "Title", "Body", NotificationPriority::Low, &prefs).is_none()
         );
-        assert!(
-            classify_schedule_run("sess", false, "t".to_string(), "b".to_string(), &prefs)
-                .is_none()
-        );
+    }
+
+    #[test]
+    fn custom_dedup_key_depends_on_session_title_and_body() {
+        let key = |session: &str, title: &str, body: &str| {
+            classify_custom(
+                session,
+                title,
+                body,
+                NotificationPriority::Low,
+                &NotificationPreferences::default(),
+            )
+            .unwrap()
+            .dedup_key
+        };
+        let first = key("sess", "Title", "Body");
+        assert!(first.starts_with("custom:sess:"));
+        assert_eq!(first, key("sess", "Title", "Body"));
+        assert_ne!(first, key("other", "Title", "Body"));
+        assert_ne!(first, key("sess", "Other", "Body"));
+        assert_ne!(first, key("sess", "Title", "Other"));
+    }
+
+    #[test]
+    fn scheduled_runs_share_event_keys_priorities_and_preferences() {
+        for (success, event) in [(true, complete(10)), (false, error("boom"))] {
+            let scheduled = |prefs: &NotificationPreferences| {
+                classify_schedule_run("sess", success, "Nightly".into(), "Result".into(), prefs)
+            };
+            let mut prefs = NotificationPreferences::default();
+            let raw = classify("sess", &event, &prefs).unwrap();
+            let result = scheduled(&prefs).unwrap();
+            assert_eq!(result.dedup_key, raw.dedup_key);
+            assert_eq!(result.category, raw.category);
+            assert_eq!(result.priority, raw.priority);
+            assert_eq!(result.title, "Nightly");
+            assert_eq!(result.body, "Result");
+            prefs.enabled = false;
+            assert!(scheduled(&prefs).is_none());
+            prefs.enabled = true;
+            for complete_enabled in [false, true] {
+                prefs.on_run_complete = complete_enabled;
+                prefs.on_run_failed = !complete_enabled;
+                assert_eq!(scheduled(&prefs).is_some(), success == complete_enabled);
+            }
+        }
     }
 }

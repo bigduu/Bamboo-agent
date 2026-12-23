@@ -5037,6 +5037,14 @@ impl SessionInboxPort for FileSessionInbox {
         .await
     }
 
+    async fn has_ready_discussion_mention(
+        &self,
+        session: &bamboo_domain::Session,
+        limit: usize,
+    ) -> Result<bool, SessionInboxError> {
+        self.ready_discussion_mention(session, limit).await
+    }
+
     async fn claim_root_input(
         &self,
         target: &str,
