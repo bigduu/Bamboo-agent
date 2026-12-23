@@ -66,13 +66,25 @@ pub struct Reflection {
     pub expires_at: Option<DateTime<Utc>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Lesson {
     pub id: String,
+    /// Opaque Jiandu revision for host feedback. Legacy reads have no revision.
+    /// Never serialize it into the model-facing lessons tool result.
+    #[serde(default, skip_serializing)]
+    pub generation: Option<String>,
     pub scope: MemoryScope,
     pub title: String,
     pub content: String,
     pub score: f64,
+}
+
+impl std::fmt::Debug for Lesson {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Lesson")
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
