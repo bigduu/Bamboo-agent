@@ -409,6 +409,7 @@ pub(crate) fn build_tool_guide_context(
 ) -> String {
     let guide_started = std::time::Instant::now();
     let shared = EnhancedPromptBuilder::shared_rules(&config.tool_registry, tool_schemas);
+    let selected = std::time::Instant::now();
     let mut tool_guide_context = if let Some(rules) = shared {
         rules.to_owned()
     } else {
@@ -437,10 +438,15 @@ pub(crate) fn build_tool_guide_context(
             tool_guide_context.push_str(guidance);
         }
     }
+    let finished = std::time::Instant::now();
+    // The rule check reads the live registry. Rendering includes any custom
+    // notes and the current MCP instructions, even on a shared-rules hit.
     tracing::debug!(
         phase = "tool_guide",
         shared_rules = shared.is_some(),
-        guide_us = guide_started.elapsed().as_micros() as u64,
+        guide_us = finished.duration_since(guide_started).as_micros() as u64,
+        rule_check_ns = selected.duration_since(guide_started).as_nanos() as u64,
+        render_ns = finished.duration_since(selected).as_nanos() as u64,
         "[{}] Tool guide context built, length: {} chars",
         session_id,
         tool_guide_context.len()
