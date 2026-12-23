@@ -111,6 +111,8 @@ impl RootInputSelection<'_> {
 }
 
 impl SessionRepository {
+    pub(crate) const ROOT_INBOX_BATCH: usize = 128;
+
     pub(super) async fn admit_owned_root_inbox(
         &self,
         session: &mut Session,
@@ -168,7 +170,11 @@ impl SessionRepository {
         let mut outcome_budget =
             admits_batch.then(|| ChildOutcomeBudget::from_inbox(inbox.as_ref()));
         let mut confirmed_input = false;
-        let limit = if admits_batch { 128 } else { 1 };
+        let limit = if admits_batch {
+            Self::ROOT_INBOX_BATCH
+        } else {
+            1
+        };
         for _ in 0..limit {
             match self
                 .admit_one_root_input(

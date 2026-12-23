@@ -2750,6 +2750,7 @@ async fn handle_no_tool_calls_with_native(
     provider_transcript_items: Vec<ProviderTranscriptItem>,
     evidence_llm: Arc<dyn LLMProvider>,
     cancel_token: &CancellationToken,
+    mention_continuation: Option<&mut bool>,
     goal_no_progress_limit: bool,
     deferred_usage: Option<&mut Option<TokenUsage>>,
     final_reply_id: &mut Option<String>,
@@ -3145,6 +3146,32 @@ async fn handle_no_tool_calls_with_native(
     if let Some(message) = deferred_assistant_message.take() {
         commit_assistant_message(session, message, &mut native_items)?;
     }
+    // A wake can arrive during the last provider request. Keep the answer and
+    // its native transcript, but let the ordinary next prelude admit the batch
+    // before publishing any final candidate or Complete. At most once per run.
+    if let Some(available) = mention_continuation {
+        if *available && !private_delivery && !add_message_before_gold && !goal_no_progress_limit {
+            let ready = tokio::select! {
+                biased;
+                _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                ready = should_continue_for_mention(session, runtime_state, config, iteration) => ready,
+            };
+            if ready {
+                *available = false;
+                record_no_tool_calls_round_completed(
+                    metrics_collector,
+                    round_id,
+                    session_id,
+                    session,
+                    round_usage,
+                );
+                return Ok(TurnOutcome {
+                    should_break: false,
+                    sent_complete: false,
+                });
+            }
+        }
+    }
     if !private_delivery {
         record_root_final_message_candidate(session, config, &answer_id);
         *final_reply_id = Some(answer_id);
@@ -3174,6 +3201,66 @@ async fn handle_no_tool_calls_with_native(
         should_break: true,
         sent_complete: !defer_complete,
     })
+}
+
+async fn should_continue_for_mention(
+    session: &Session,
+    runtime: &AgentRuntimeState,
+    config: &AgentLoopConfig,
+    iteration: u32,
+) -> bool {
+    if config.paced_loop_turn.is_some()
+        || config
+            .run_budget
+            .max_rounds
+            .is_some_and(|cap| iteration >= cap)
+        || check_run_budget_exceeded(&runtime.round, &config.run_budget).is_some()
+        || config
+            .run_deadline
+            .is_some_and(|d| d.remaining() <= d.delivery_reserve())
+        || session.has_runtime_wait()
+        || session.has_pending_question()
+        || runtime.suspension.is_some()
+        || runtime.waiting_for_children.is_some()
+        || runtime.has_background_wait()
+        || runtime
+            .plan_mode
+            .as_ref()
+            .is_some_and(|plan| plan.status == bamboo_domain::PlanModeStatus::AwaitingApproval)
+        || crate::ticket_runtime::is_managed_work_root(session)
+    {
+        return false;
+    }
+    let (Some(persistence), Some(storage), Some(inbox)) =
+        (&config.persistence, &config.storage, &config.session_inbox)
+    else {
+        return false;
+    };
+    let Some(owner) = persistence.root_actor_writer() else {
+        return false;
+    };
+    // An exact-receipt run cannot admit ordinary inputs in its next prelude.
+    if persistence.root_inbox_receipt().is_some()
+        || config
+            .guidance_active_run_id
+            .as_deref()
+            .is_some_and(|id| id != owner.fence.run_id)
+    {
+        return false;
+    }
+    let Ok(bound) = storage.bind_root_actor_inbox(&owner, inbox.clone()) else {
+        return false;
+    };
+    match bound
+        .has_ready_discussion_mention(session, crate::SessionRepository::ROOT_INBOX_BATCH)
+        .await
+    {
+        Ok(ready) => ready,
+        Err(error) => {
+            tracing::debug!(session_id = %session.id, %error, "Deferring discussion Inbox check to normal recovery");
+            false
+        }
+    }
 }
 
 fn record_root_final_message_candidate(
@@ -3269,6 +3356,7 @@ async fn handle_no_tool_calls(
         Vec::new(),
         llm,
         &CancellationToken::new(),
+        None,
         false,
         None,
         &mut None,
@@ -4028,6 +4116,7 @@ async fn run_pipeline_inner(
     // across rounds, so resetting it per iteration would make the guard unable
     // to ever fire (#2425).
     let mut no_tool_call_continuation_streak: u32 = 0;
+    let mut mention_continuation_available = true;
     // One runner-local handoff. No detached saves can outlive this owner.
     let mut pending_observation = None;
     let mut split_recovery: Option<SplitRecovery> = None;
@@ -5298,6 +5387,8 @@ async fn run_pipeline_inner(
                         .clone()
                         .unwrap_or_else(|| llm.clone()),
                     cancel_token,
+                    (ordinary_root && !budget_summary_used && !delivery.pending() && split_request.is_none())
+                        .then_some(&mut mention_continuation_available),
                     no_tool_call_continuation_streak
                         >= MAX_NO_TOOL_CALL_CONTINUATIONS - 1,
                     (delivery.pending() || (ordinary_root && state.task_context.is_some()))

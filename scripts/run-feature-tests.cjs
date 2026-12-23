@@ -655,7 +655,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4742 keeps lesson exposure and wire regressions in default Engine
 // (packages-3), LLM (packages-2) and Memory (packages-0). Metrics stays
 // in packages-0. No feature gates or additive cases change.
-const FEATURE_SOURCE_SHA256 = "9cfc1bd41196b17d3564eb418651381b3a2ed5aba5ec580a656867f0e6b42df5";
+// #3800 checks directed mentions in the owned Inbox. The Storage feature
+// gates and additive cases are unchanged. Storage and Server cover the
+// ordered prefix and the held-provider boundary in default tests.
+const FEATURE_SOURCE_SHA256 = "5d35337dd4191bef04e5fd876e276a566216af84eb00f1feb31ecf9e7fc1d41b";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
