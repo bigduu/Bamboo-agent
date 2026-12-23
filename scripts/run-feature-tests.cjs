@@ -650,7 +650,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3914 changes compact chat routing in packages-4. The test-utils gates
 // stay unchanged. server-settings checks target privacy and server-app-state
 // checks live Child corrections. No additive cases change.
-const FEATURE_SOURCE_SHA256 = "746135303b339a8a4941c05c66181fb08c599f1ba914334c9ac935b4a56e4750";
+// #3800 checks directed mentions in the owned Inbox. The Storage feature
+// gates and additive cases are unchanged. Storage and Server cover the
+// ordered prefix and the held-provider boundary in default tests.
+const FEATURE_SOURCE_SHA256 = "e08693760bfe20529a01f41fc6bb3581d984bd946b8a8e9824a426110fe4f426";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
