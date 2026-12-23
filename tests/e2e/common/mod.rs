@@ -89,6 +89,7 @@ pub(crate) struct RecordedChatCall {
 #[derive(Clone)]
 pub(crate) struct RecordingProvider {
     listed_model: &'static str,
+    pub(crate) reply: LLMChunk,
     calls: Arc<Mutex<Vec<RecordedChatCall>>>,
 }
 
@@ -96,6 +97,7 @@ impl RecordingProvider {
     pub(crate) fn new(listed_model: &'static str) -> Self {
         Self {
             listed_model,
+            reply: LLMChunk::Token("ok".to_string()),
             calls: Default::default(),
         }
     }
@@ -128,7 +130,7 @@ impl LLMProvider for RecordingProvider {
             });
 
         Ok(Box::pin(stream::iter(vec![
-            Ok(LLMChunk::Token("ok".to_string())),
+            Ok(self.reply.clone()),
             Ok(LLMChunk::Done),
         ])))
     }

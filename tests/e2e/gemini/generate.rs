@@ -42,36 +42,52 @@ async fn test_gemini_generate_content_requires_json_body() {
 
 #[actix_web::test]
 async fn test_gemini_generate_content_with_system_instruction() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(App::new().app_data(state).route(
-        "/gemini/v1beta/models/{model}:generateContent",
-        web::post().to(gemini::generate_content),
-    ))
-    .await;
-
-    let req = test::TestRequest::post()
-        .uri("/gemini/v1beta/models/gemini-2.0-flash-exp:generateContent")
-        .set_json(json!({
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [{ "text": "Hello" }]
-                }
-            ],
-            "systemInstruction": {
-                "parts": [{ "text": "You are a helpful assistant" }]
+    let payload = json!({
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{ "text": "Hello" }]
             }
-        }))
-        .to_request();
+        ],
+        "systemInstruction": {
+            "parts": [{ "text": "You are a helpful assistant" }]
+        }
+    });
+    assert_system_instruction(payload, false).await;
+}
 
-    let resp = test::call_service(&app, req).await;
+async fn assert_system_instruction(payload: Value, stream: bool) {
+    let call = generate(payload, MODEL, stream).await;
+    assert_eq!(call.messages[0].role, Role::System);
+    assert_eq!(call.messages[0].content, "You are a helpful assistant");
+    assert_eq!(call.messages[1].content, "Hello");
+}
 
-    assert!(
-        resp.status().is_client_error()
-            || resp.status().is_server_error()
-            || resp.status().is_success()
-    );
+fn explicit_system_instruction() -> Value {
+    json!({
+        "contents": [{"role":"user","parts":[{"text":"Hello"}]}],
+        "systemInstruction": {"role":"system","parts":[{"text":"You are a helpful assistant"}]}
+    })
+}
+
+#[actix_web::test]
+async fn gemini_explicit_system_instruction_is_forwarded() {
+    assert_system_instruction(explicit_system_instruction(), false).await;
+}
+
+#[actix_web::test]
+async fn gemini_stream_explicit_system_instruction_is_forwarded() {
+    assert_system_instruction(explicit_system_instruction(), true).await;
+}
+
+#[actix_web::test]
+async fn gemini_stream_system_instruction_without_role() {
+    let mut payload = explicit_system_instruction();
+    payload["systemInstruction"]
+        .as_object_mut()
+        .unwrap()
+        .remove("role");
+    assert_system_instruction(payload, true).await;
 }
 
 #[actix_web::test]
@@ -208,17 +224,15 @@ async fn test_gemini_generate_content_with_different_models() {
 
 #[actix_web::test]
 async fn test_gemini_generate_content_with_function_response() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(App::new().app_data(state).route(
-        "/gemini/v1beta/models/{model}:generateContent",
-        web::post().to(gemini::generate_content),
-    ))
-    .await;
-
-    let req = test::TestRequest::post()
-        .uri("/gemini/v1beta/models/gemini-2.0-flash-exp:generateContent")
-        .set_json(json!({
+    assert_function_exchange(false).await;
+}
+#[actix_web::test]
+async fn gemini_stream_function_response_matches_call() {
+    assert_function_exchange(true).await;
+}
+async fn assert_function_exchange(stream: bool) {
+    let call = generate(
+        json!({
             "contents": [
                 {
                     "role": "user",
@@ -252,14 +266,71 @@ async fn test_gemini_generate_content_with_function_response() {
                     ]
                 }
             ]
-        }))
-        .to_request();
-
-    let resp = test::call_service(&app, req).await;
-
-    assert!(
-        resp.status().is_client_error()
-            || resp.status().is_server_error()
-            || resp.status().is_success()
+        }),
+        MODEL,
+        stream,
+    )
+    .await;
+    let [_, assistant, tool] = call.messages.as_slice() else {
+        panic!("missing function exchange")
+    };
+    let invoked = &assistant.tool_calls.as_ref().unwrap()[0];
+    assert_eq!(invoked.function.name, "get_weather");
+    assert_eq!(tool.role, Role::Tool);
+    assert_eq!(tool.tool_call_id.as_deref(), Some(invoked.id.as_str()));
+    assert_eq!(
+        serde_json::from_str::<Value>(&tool.content).unwrap(),
+        json!({"temperature":"72F","condition":"Sunny"})
     );
+}
+
+#[actix_web::test]
+async fn mismatched_function_response_is_rejected_before_provider_dispatch() {
+    let provider = RecordingProvider::new(MODEL);
+    let state = create_gemini_state(&provider, false).await;
+    let body = json!({"contents":[
+        {"role":"model","parts":[{"functionCall":{"name":"lookup","id":"a","args":{}}}]},
+        {"role":"user","parts":[{"functionResponse":{"name":"lookup","id":"b","response":{}}}]}
+    ]});
+    for method in ["generateContent", "streamGenerateContent"] {
+        let uri = format!("/gemini/v1beta/models/{MODEL}:{method}");
+        let error = request_json(
+            state.clone(),
+            test::TestRequest::post().uri(&uri).set_json(&body),
+            StatusCode::BAD_REQUEST,
+        )
+        .await;
+        assert!(error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("unmatched functionResponse"));
+    }
+    assert!(provider.calls().is_empty());
+}
+
+#[actix_web::test]
+async fn generated_function_call_keeps_its_id_on_both_transports() {
+    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    let mut provider = RecordingProvider::new(MODEL);
+    provider.reply = bamboo_llm::LLMChunk::ToolCalls(vec![ToolCall {
+        id: "call-42".into(),
+        tool_type: "function".into(),
+        function: FunctionCall {
+            name: "lookup".into(),
+            arguments: r#"{"q":"rust"}"#.into(),
+        },
+    }]);
+    let state = create_gemini_state(&provider, false).await;
+    for (method, stream) in [("generateContent", false), ("streamGenerateContent", true)] {
+        let uri = format!("/gemini/v1beta/models/{MODEL}:{method}");
+        let req = test::TestRequest::post().uri(&uri).set_json(json!({
+            "contents":[{"role":"user","parts":[{"text":"Find rust"}]}]
+        }));
+        let frames = provider_response(state.clone(), req, stream).await;
+        assert_eq!(
+            frames[0]["candidates"][0]["content"]["parts"][0]["functionCall"],
+            json!({"name":"lookup","id":"call-42","args":{"q":"rust"}})
+        );
+    }
+    assert_eq!(provider.calls().len(), 2);
 }
