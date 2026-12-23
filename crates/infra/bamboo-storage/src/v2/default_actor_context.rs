@@ -1176,6 +1176,11 @@ impl SessionStoreV2 {
                     tracing::warn!(%error, "could not remove invalidated summary segments");
                 }
             }
+            if let Err(error) = std::fs::remove_file(directory.join(super::repair_cases::FILE)) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    tracing::warn!(%error, "could not remove invalidated repair cases");
+                }
+            }
             // Main already carries the new epoch. The previous side chat is
             // unreachable even if a crash or cleanup error leaves its file.
             if let Err(error) =
