@@ -652,6 +652,8 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // checks live Child corrections. No additive cases change.
 // #4724 covers compact terminal waits in the default Engine and Server Tools
 // suites. The SubAgent test-utils gates and additive cases are unchanged.
+// #4741 covers lesson corrections under existing default Engine, Tools,
+// Memory and Server tests. Feature gates and additive contexts are unchanged.
 // #4744 changes v2.rs under its existing test-utils fingerprint. The new
 // case belongs to default storage, native observation tests to default tools
 // and engine. No feature-only cases or additive shard changes.

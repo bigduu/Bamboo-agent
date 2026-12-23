@@ -235,9 +235,14 @@ pub(crate) async fn refresh_external_memory_context(
                 (&session.id, input_id, query, &project_id, &section),
                 bamboo_domain::future::boxed_for_debug(|| async {
                     outcome = "timeout";
-                    let result =
-                        applicable_lessons(store, project_id.as_ref(), section.as_ref(), query)
-                            .await;
+                    let result = applicable_lessons(
+                        store,
+                        project_id.as_ref(),
+                        section.as_ref(),
+                        session,
+                        query,
+                    )
+                    .await;
                     outcome = match &result {
                         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => "busy",
                         Err(_) => "unavailable",
@@ -321,6 +326,7 @@ async fn applicable_lessons(
     store: &MemoryStore,
     project: Option<&ProjectId>,
     section: Option<&SectionId>,
+    session: &Session,
     query: &str,
 ) -> std::io::Result<Option<(String, Vec<ExposedLesson>)>> {
     let query = LessonQuery::new(query);
@@ -346,6 +352,7 @@ async fn applicable_lessons(
             _ => continue,
         };
         items = query.recall(source, scope).await?;
+        source.filter_once(session, &mut items)?;
         if items.iter().any(|item| item.scope != scope) {
             return Err(std::io::ErrorKind::InvalidData.into());
         }

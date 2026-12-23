@@ -22,6 +22,7 @@ use bamboo_tools::tools::session_memory::{
 mod args;
 mod parsing;
 mod section;
+mod visibility;
 
 #[cfg(test)]
 mod tests;
@@ -39,6 +40,7 @@ pub struct MemoryTool {
 }
 
 struct ResolvedMemoryAccess {
+    session: Option<Box<Session>>,
     store: MemoryStore,
     project_key: Option<String>,
 }
@@ -128,8 +130,25 @@ impl MemoryTool {
         self
     }
 
-    async fn session_for_context(&self, session_id: Option<&str>) -> Option<Session> {
-        self.session_repo.load(session_id?).await
+    async fn session_for_context(&self, ctx: &ToolCtx) -> Result<Option<Box<Session>>, ToolError> {
+        let unavailable = || ToolError::Execution("Memory caller is no longer current".into());
+        let id = ctx.session_id().ok_or_else(unavailable)?;
+        if let Some(caller) = ctx.executing_caller.as_deref() {
+            // Never let a stale cache entry or a reused session id select a
+            // different input, Project or Section for this operation.
+            let session = self
+                .session_repo
+                .storage()
+                .load_session(id)
+                .await
+                .map_err(|_| unavailable())?
+                .ok_or_else(unavailable)?;
+            if session.id != id || !caller.matches_session(&session) {
+                return Err(unavailable());
+            }
+            return Ok(Some(Box::new(session)));
+        }
+        Ok(self.session_repo.load(id).await.map(Box::new))
     }
 
     async fn resolve_memory_access(
@@ -142,9 +161,9 @@ impl MemoryTool {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(ToString::to_string);
-        let session = self.session_for_context(ctx.session_id()).await;
+        let session = self.session_for_context(ctx).await?;
         let project = match session
-            .as_ref()
+            .as_deref()
             .map(ProjectContextResolver::session_project_identity)
         {
             Some(SessionProjectIdentity::Assigned(project_id)) => Some(project_id),
@@ -177,6 +196,7 @@ impl MemoryTool {
                 None => self.memory_store.for_project(&project_id),
             };
             return Ok(ResolvedMemoryAccess {
+                session,
                 store,
                 project_key: Some(project_id.to_string()),
             });
@@ -196,6 +216,7 @@ impl MemoryTool {
             ));
         }
         Ok(ResolvedMemoryAccess {
+            session,
             store: self.memory_store.clone(),
             project_key: None,
         })
@@ -487,16 +508,26 @@ impl Tool for MemoryTool {
                     .reflect(scope, session_id, exp)
                     .await
                     .map_err(|err| ToolError::Execution(err.to_string()))?;
+                access
+                    .visibility()
+                    .await?
+                    .require(scope, &data.id, data.status)?;
                 Ok(learning_result("reflect", data))
             }
             MemoryArgs::Lessons { scope, query } => {
                 let scope = Self::parse_scope(Some(&scope))?;
                 let access = self.resolve_memory_access(None, &ctx, Some(scope)).await?;
-                let data = access
+                let mut data = access
                     .store
                     .recall_lessons(scope, &query)
                     .await
                     .map_err(|err| ToolError::Execution(err.to_string()))?;
+                if let Some(session) = access.session.as_deref() {
+                    access
+                        .store
+                        .filter_once(session, &mut data)
+                        .map_err(|err| ToolError::Execution(err.to_string()))?;
+                }
                 Ok(learning_result("lessons", data))
             }
             MemoryArgs::SessionRead { topic, options } => {
@@ -596,7 +627,7 @@ impl Tool for MemoryTool {
                 };
                 let (filter_types, filter_statuses, filter_granularity) =
                     Self::parse_query_filters(filters.as_ref())?;
-                let result = memory_access
+                let mut result = memory_access
                     .store
                     .query_scope(
                         scope,
@@ -611,6 +642,7 @@ impl Tool for MemoryTool {
                     .map_err(|error| {
                         ToolError::Execution(format!("Failed to query memory: {error}"))
                     })?;
+                memory_access.visibility().await?.query(&mut result);
                 Ok(ToolResult {
                     success: true,
                     result: json!({
@@ -649,6 +681,7 @@ impl Tool for MemoryTool {
                         id.trim()
                     )));
                 };
+                memory_access.visibility().await?.document(&mut doc)?;
                 let (body, truncated) =
                     bamboo_memory::memory_store::truncate_chars(&doc.body, max_chars);
                 doc.body = body;
@@ -726,6 +759,11 @@ impl Tool for MemoryTool {
                     .map_err(|error| {
                         ToolError::Execution(format!("Failed to write memory: {error}"))
                     })?;
+                memory_access.visibility().await?.require(
+                    scope,
+                    &doc.frontmatter.id,
+                    Some(doc.frontmatter.status),
+                )?;
                 let mut result = json!({
                     "action": "write",
                     "memory": {
@@ -762,6 +800,10 @@ impl Tool for MemoryTool {
                 let memory_access = self
                     .resolve_memory_access(project_key.as_deref(), &ctx, None)
                     .await?;
+                memory_access.visibility().await?.require_ids(
+                    std::iter::once(id.as_str())
+                        .chain(source_memory_ids.iter().map(String::as_str)),
+                )?;
                 let mode = Self::parse_merge_mode(mode.as_deref())?;
                 if matches!(mode.as_deref(), Some("contradict")) {
                     let Some(result) = memory_access
@@ -859,7 +901,7 @@ impl Tool for MemoryTool {
                     .and_then(|value| value.limit)
                     .unwrap_or(5)
                     .clamp(1, MAX_QUERY_LIMIT);
-                let candidates = memory_access
+                let mut candidates = memory_access
                     .store
                     .find_duplicate_candidates_with_retrieval(
                         scope,
@@ -875,6 +917,8 @@ impl Tool for MemoryTool {
                     .map_err(|error| {
                         ToolError::Execution(format!("Failed to find duplicates: {error}"))
                     })?;
+                let visibility = memory_access.visibility().await?;
+                candidates.retain(|item| visibility.allows(item.scope, &item.id));
                 Ok(ToolResult {
                     success: true,
                     result: json!({
@@ -899,6 +943,10 @@ impl Tool for MemoryTool {
                 let memory_access = self
                     .resolve_memory_access(project_key.as_deref(), &ctx, None)
                     .await?;
+                memory_access
+                    .visibility()
+                    .await?
+                    .require_ids(std::iter::once(id.as_str()))?;
                 let mut split_pieces = Vec::with_capacity(pieces.len());
                 let mut retrieval = Vec::with_capacity(pieces.len());
                 for piece in pieces {
@@ -978,7 +1026,7 @@ impl Tool for MemoryTool {
                     .and_then(|value| value.limit)
                     .unwrap_or(20)
                     .clamp(1, 200);
-                let report = memory_access
+                let mut report = memory_access
                     .store
                     .scan_blob_candidates(
                         scope,
@@ -990,6 +1038,7 @@ impl Tool for MemoryTool {
                     .map_err(|error| {
                         ToolError::Execution(format!("Failed to scan blobs: {error}"))
                     })?;
+                memory_access.visibility().await?.blobs(&mut report);
                 Ok(ToolResult {
                     success: true,
                     result: json!({
@@ -1021,7 +1070,7 @@ impl Tool for MemoryTool {
                     .and_then(|value| value.limit)
                     .unwrap_or(20)
                     .clamp(1, 200);
-                let report = memory_access
+                let mut report = memory_access
                     .store
                     .scan_duplicate_clusters(
                         scope,
@@ -1034,6 +1083,7 @@ impl Tool for MemoryTool {
                     .map_err(|error| {
                         ToolError::Execution(format!("Failed to scan duplicates: {error}"))
                     })?;
+                memory_access.visibility().await?.duplicates(&mut report);
                 Ok(ToolResult {
                     success: true,
                     result: json!({
@@ -1067,6 +1117,10 @@ impl Tool for MemoryTool {
                 let memory_access = self
                     .resolve_memory_access(project_key.as_deref(), &ctx, None)
                     .await?;
+                memory_access
+                    .visibility()
+                    .await?
+                    .require_ids(ids.iter().map(String::as_str))?;
                 let ids: Vec<String> = ids.iter().map(|id| id.trim().to_string()).collect();
                 let missing =
                     || ToolError::Execution("one or more source memories not found".to_string());
@@ -1158,6 +1212,10 @@ impl Tool for MemoryTool {
                     .await?;
 
                 if let Some(id) = id {
+                    memory_access
+                        .visibility()
+                        .await?
+                        .require_ids(std::iter::once(id))?;
                     let archived = if requested_scope == Some(MemoryScope::Section) {
                         memory_access
                             .store
@@ -1193,6 +1251,7 @@ impl Tool for MemoryTool {
                     })
                 } else {
                     let scope = requested_scope.expect("batch purge scope was parsed");
+                    memory_access.visibility().await?.require_bulk(scope)?;
                     let (filter_types, filter_statuses, filter_granularity) =
                         Self::parse_query_filters(filters.as_ref())?;
                     let result = memory_access
@@ -1232,13 +1291,14 @@ impl Tool for MemoryTool {
                 let memory_access = self
                     .resolve_memory_access(project_key.as_deref(), &ctx, Some(scope))
                     .await?;
-                let result = memory_access
+                let mut result = memory_access
                     .store
                     .inspect_scope(scope, memory_access.project_key.as_deref())
                     .await
                     .map_err(|error| {
                         ToolError::Execution(format!("Failed to inspect memory: {error}"))
                     })?;
+                memory_access.visibility().await?.inspect(&mut result);
                 Ok(ToolResult {
                     success: true,
                     result: json!({
@@ -1267,13 +1327,14 @@ impl Tool for MemoryTool {
                     .map_err(|error| {
                         ToolError::Execution(format!("Failed to rebuild memory artifacts: {error}"))
                     })?;
-                let inspect = memory_access
+                let mut inspect = memory_access
                     .store
                     .inspect_scope(scope, memory_access.project_key.as_deref())
                     .await
                     .map_err(|error| {
                         ToolError::Execution(format!("Failed to inspect rebuilt memory: {error}"))
                     })?;
+                memory_access.visibility().await?.inspect(&mut inspect);
                 Ok(ToolResult {
                     success: true,
                     result: json!({

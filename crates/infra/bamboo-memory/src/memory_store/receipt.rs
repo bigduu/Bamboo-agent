@@ -59,7 +59,7 @@ pub fn valid_provenance(entry: &InstalledPlugin, release: &Release) -> bool {
             .is_some_and(|hash| hash.eq_ignore_ascii_case(&release.sha256))
 }
 
-fn plain(metadata: &std::fs::Metadata) -> bool {
+pub(super) fn plain(metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
