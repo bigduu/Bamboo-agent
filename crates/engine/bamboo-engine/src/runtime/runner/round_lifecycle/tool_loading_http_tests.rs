@@ -705,7 +705,8 @@ async fn native_search_accounts_for_running_coordination_as_deferred() {
         ),
     ];
     let catalog = [schema("Read"), coordination_schema()];
-    for (provider, model) in providers {
+    for ((provider, model), client) in providers.into_iter().zip([true, false, false]) {
+        assert_eq!(provider.uses_client_tool_search().await, client);
         let mode = provider.capability_loading_mode(model, None).await;
         assert_eq!(mode, CapabilityLoadingMode::Progressive);
         let footprint = provider

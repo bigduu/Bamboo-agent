@@ -1266,12 +1266,9 @@ pub struct AgentLoopConfig {
     /// Re-resolved each round at the tool-schema filter, so disabling/re-enabling a
     /// tool mid-run takes effect on the next round. #136.
     pub(crate) disabled_filter_resolver: Option<DisabledFilterResolver>,
-    /// Server-level usage guidance contributed by the run's tool executor —
-    /// chiefly the `instructions` connected MCP servers return from `initialize`.
-    /// Captured once at config construction (from `ToolExecutor::tool_guidance`)
-    /// and appended to the tool-guide section of the system prompt, so a server's
-    /// own how-to-use notes appear only while that server is loaded for the run.
-    pub(crate) mcp_tool_guidance: Option<String>,
+    /// Resolve usage guidance against the current session and final request
+    /// surface, including changes made by capability discovery or fallback.
+    pub(crate) guidance_executor: Option<Arc<dyn bamboo_agent_core::ToolExecutor>>,
     /// Per-run resource guardrails (issue #221): already resolved — the
     /// per-request override merged over the config-level default (see
     /// [`AgentRuntime::execute`](crate::runtime::runtime::AgentRuntime::execute)).
@@ -1391,7 +1388,7 @@ impl Default for AgentLoopConfig {
             background_model_resolver: None,
             resume_auxiliary_resolver: None,
             disabled_filter_resolver: None,
-            mcp_tool_guidance: None,
+            guidance_executor: None,
             run_budget: bamboo_config::RunBudgetConfig::default(),
             run_deadline: None,
             counted_loop: None,

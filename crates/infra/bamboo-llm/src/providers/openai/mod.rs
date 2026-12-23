@@ -810,6 +810,10 @@ impl LLMProvider for OpenAIProvider {
         )
     }
 
+    async fn uses_client_tool_search(&self) -> bool {
+        self.tool_search_execution == Some(ResponsesToolSearchExecution::Client)
+    }
+
     async fn capability_loading_mode(
         &self,
         model: &str,
