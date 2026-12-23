@@ -520,16 +520,19 @@ fn add_unfinished_targets(
         "\n\nUnfinished direct Child targets observed at completion (up to 8): {}. Use the available results now. Wait only for dependencies that are still needed.",
         serde_json::json!(targets)
     ));
-    if serde_json::to_vec(&progress).is_ok_and(|bytes| {
+    if fits_delivery_budget(&progress, max_payload_bytes) {
+        *envelope = progress;
+    }
+}
+
+fn fits_delivery_budget(progress: &SessionMessageEnvelope, max_payload_bytes: usize) -> bool {
+    serde_json::to_vec(progress).is_ok_and(|bytes| {
         bytes.len()
             <= max_payload_bytes
                 .min(crate::session_app::child_session::result_projection::MAX_CHILD_RESULT_BYTES)
     }) && progress
         .to_provider_message()
         .is_ok_and(|actual| fits_child_result_budget(&actual))
-    {
-        *envelope = progress;
-    }
 }
 
 fn session_provider_message(message: &Message) -> SessionProviderMessage {
@@ -2498,7 +2501,7 @@ impl ChildCompletionCoordinator {
             // waited-for terminal siblings first, using the same wait identity and
             // Inbox protocol. Any/FirstError still do not wait for running siblings.
             if should_resume {
-                if let (Some(wait), Some(_)) = (active_wait.as_ref(), messenger.as_ref()) {
+                if let (Some(wait), Some(sender)) = (active_wait.as_ref(), messenger.as_ref()) {
                     let mut parent_run_id = None;
                     for child_id in &wait.child_session_ids {
                         if child_id == &completion.child_session_id
@@ -2641,6 +2644,17 @@ impl ChildCompletionCoordinator {
                                 return;
                             }
                         }
+                        if previous_delivery.is_none() {
+                            let budget = bamboo_storage::ChildOutcomeBudget::from_inbox(
+                                sender.inbox().as_ref(),
+                            );
+                            child_completion_recovery::bind_child_launch(
+                                &mut envelope,
+                                &sibling,
+                                &sibling_completion,
+                                budget.max_payload_bytes(),
+                            );
+                        }
                         if let Some((previous, _)) = previous_delivery {
                             envelope = previous;
                         } else if let Err(error) = self
@@ -2729,6 +2743,16 @@ impl ChildCompletionCoordinator {
                     add_unfinished_targets(
                         &mut envelope,
                         &unfinished_targets,
+                        budget.max_payload_bytes(),
+                    );
+                }
+                if let (None, Some(child)) = (&previous_delivery, loaded_child.as_ref()) {
+                    let budget =
+                        bamboo_storage::ChildOutcomeBudget::from_inbox(messenger.inbox().as_ref());
+                    child_completion_recovery::bind_child_launch(
+                        &mut envelope,
+                        child,
+                        &completion,
                         budget.max_payload_bytes(),
                     );
                 }
@@ -3604,6 +3628,13 @@ impl ChildCompletionCoordinator {
             .await
             .map_err(|error| bamboo_domain::SessionActivationError::Internal(error.to_string()))?;
         if !backlog.activation_pending() {
+            return Ok(SessionActivationReserveOutcome::NoWork);
+        }
+        if runtime_startup.is_none()
+            && self
+                .defer_prior_child_interrupt(inbox.as_ref(), target_session_id, backlog)
+                .await
+        {
             return Ok(SessionActivationReserveOutcome::NoWork);
         }
         // Load and mutate under the persistence lock. A coordinator that armed
