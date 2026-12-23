@@ -215,7 +215,10 @@ pub(crate) fn authorized_catalog(
     tool_schemas.retain(|schema| {
         let name = schema.function.name.as_str();
         !framework.contains_key(name)
-            && !matches!(name, "spawn_session" | SESSION_COORDINATION_TOOL_NAME)
+            && !matches!(
+                name,
+                "spawn_session" | SESSION_COORDINATION_TOOL_NAME | "team_board"
+            )
             && !((session.model_orchestration_only_enabled() || session.kind == SessionKind::Child)
                 && SessionToolKind::from_execution_name(name).is_some())
     });
@@ -228,10 +231,11 @@ pub(crate) fn authorized_catalog(
         // ambient Builtin Read/Write schema. Keep catalog and executor identical.
         tool_schemas = tools.list_tools();
         tool_schemas.retain_mut(|schema| {
-            if schema.function.name != SESSION_COORDINATION_TOOL_NAME {
+            let name = schema.function.name.as_str();
+            if !matches!(name, SESSION_COORDINATION_TOOL_NAME | "team_board") {
                 return true;
             }
-            let Some(proof) = framework.get(SESSION_COORDINATION_TOOL_NAME) else {
+            let Some(proof) = framework.get(name) else {
                 return false;
             };
             *schema = proof.schema();
