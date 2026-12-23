@@ -209,3 +209,82 @@ async fn docker_deploy_gated() {
 
     agent.shutdown().await;
 }
+
+/// Exercise the account-shell boundary without a daemon or SSH credentials.
+/// Only transport is local. The shell, staging, broker and echo worker are real.
+#[cfg(unix)]
+#[tokio::test]
+async fn system_ssh_first_echo_survives_login_shell_parsing() {
+    use bamboo_broker::SshDeployer;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    for shell in ["/bin/sh", "fish --no-config"] {
+        if shell.starts_with("fish")
+            && std::process::Command::new("fish")
+                .arg("--version")
+                .output()
+                .is_err()
+        {
+            continue;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let script = |name: &str, body: &str| {
+            let path = dir.path().join(name);
+            std::fs::write(&path, format!("#!/bin/sh\nset -eu\n{body}\n")).unwrap();
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+            path.to_string_lossy().into_owned()
+        };
+        let worker = dir.path().join(r"worker's \\ copy");
+        symlink(env!("CARGO_BIN_EXE_bamboo"), &worker).unwrap();
+        let deployer = SshDeployer {
+            ssh_bin: script(
+                "ssh",
+                &format!("while [ $# -gt 1 ]; do shift; done\nexec {shell} -c \"$1\""),
+            ),
+            scp_bin: script(
+                "scp",
+                "while [ $# -gt 2 ]; do shift; done\ncat \"$1\" > \"${2#localhost:}\"",
+            ),
+            bamboo_on_remote: worker.to_string_lossy().into_owned(),
+            ..SshDeployer::new("localhost")
+        };
+        let (endpoint, _broker) = start_broker().await;
+        let id = format!("ssh-{}", uuid::Uuid::new_v4());
+        let deployment = AgentDeployment {
+            id: id.clone(),
+            role: Some("echo".into()),
+            broker_endpoint: endpoint.clone(),
+            token: TOKEN.into(),
+            model: None,
+            workspace: None,
+            echo: true,
+            mcp_proxy: None,
+            log_path: Some(
+                dir.path()
+                    .join("worker's log")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            spec_json: None,
+            tls_ca_cert: None,
+        };
+        deployer.preflight().await.expect("uname preflight");
+        let agent = deployer
+            .deploy(&deployment)
+            .await
+            .expect("stage and launch");
+        let answer = ask_agent(
+            &endpoint,
+            orchestrator(),
+            TOKEN,
+            &id,
+            "first ping",
+            AskMode::Query,
+            Duration::from_secs(30),
+        )
+        .await;
+        agent.shutdown().await;
+        assert_eq!(answer.unwrap(), "echo: first ping", "{shell}");
+        assert!(!std::path::Path::new(&format!("/tmp/bamboo-deploy-{id}")).exists());
+    }
+}
