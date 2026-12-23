@@ -3008,15 +3008,15 @@ impl ExternalChildRunner for ActorChildRunner {
             .map(|binding| binding.payload.required_assignment.clone())
             .unwrap_or_else(|| extract_assignment(session));
         let mut spec = self.build_live_spec(session, job).await;
+        // Reject before remote routing, Actor claims, provisioning or Ticket
+        // Run admission: resident workers cannot produce local owned stop proof.
+        ensure_ticket_placement_is_enforceable(session, &spec)?;
         let mut decision = if let Placement::Schedulable { pool } = &spec.placement {
             super::pool_decision::requested(session, pool);
             Some(self.pool_decisions.begin(&spec.identity.role, pool))
         } else {
             None
         };
-        // Reject before remote routing, Actor claims, provisioning or Ticket
-        // Run admission: resident workers cannot produce local owned stop proof.
-        ensure_ticket_placement_is_enforceable(session, &spec)?;
         let scoped_route = self.scoped_placement_route(&spec)?;
         let strict_remote = scoped_route.as_ref();
         if strict_remote.is_some() && !matches!(spec.executor, ExecutorSpec::BambooRuntime) {
@@ -19593,6 +19593,7 @@ mod tests {
                     "{error}"
                 );
                 assert_eq!(serde_json::to_value(&session).unwrap(), before);
+                assert!(runner.last_pool_decision().is_none());
                 assert!(observations.try_recv().is_err());
             }
         }
