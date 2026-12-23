@@ -17,18 +17,7 @@ pub async fn set_bamboo_config(
     app_state: web::Data<AppState>,
     payload: web::Json<Value>,
 ) -> Result<HttpResponse, AppError> {
-    let patch = payload.into_inner();
-    let mut patch_obj = config_manager::assert_json_object(patch)?;
-    if patch_obj.contains_key("keyword_masking") {
-        return Err(AppError::BadRequest(
-            "Use the owner-only masking or model-policy endpoint".into(),
-        ));
-    }
-    if patch_obj.contains_key("env_vars") {
-        return Err(AppError::BadRequest(
-            "env_vars must be changed through the dedicated revisioned env-vars API".to_string(),
-        ));
-    }
+    let mut patch_obj = config_manager::root_config_patch(payload.into_inner())?;
     remove_unchanged_cluster_fabric_echo(&app_state, &mut patch_obj).await?;
     if patch_obj.contains_key("notifications") {
         let has_other_domain = patch_obj

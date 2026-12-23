@@ -232,14 +232,17 @@ async fn keyword_masking_model_policy_and_legacy_routes_require_owner() {
         );
         assert!(!String::from_utf8_lossy(&test::read_body(response).await).contains(marker));
     }
-    let rejected = test::call_service(
-        &app,
-        local(Method::POST, config)
-            .set_json(json!({"keyword_masking":{}}))
-            .to_request(),
-    )
-    .await;
-    assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+    for endpoint in [config, "/api/v1/bamboo/config/validate"] {
+        let rejected = test::call_service(
+            &app,
+            local(Method::POST, endpoint)
+                .set_json(json!({"keyword_masking":policy}))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        assert!(!String::from_utf8_lossy(&test::read_body(rejected).await).contains(marker));
+    }
     let current: serde_json::Value =
         test::call_and_read_body_json(&app, local(Method::GET, path).to_request()).await;
     assert_eq!(current["revision"], *rev);
