@@ -355,7 +355,7 @@ async fn seed(root: &Path) {
         .patrol_scope(project.id.as_str(), &work, &submitted.assignment_id)
         .await
         .unwrap();
-    exercise(&state, &provider, root, &scope, true).await;
+    exercise(&state, &provider, root, &scope, None).await;
     std::fs::write(
         root.join("status-seed.json"),
         serde_json::to_vec(&scope).unwrap(),
@@ -368,7 +368,7 @@ async fn exercise(
     provider: &Provider,
     root: &Path,
     scope: &Scope,
-    seed: bool,
+    decision: Option<WorkState>,
 ) {
     let app = actix_web::test::init_service(
         actix_web::App::new()
@@ -409,7 +409,7 @@ async fn exercise(
         before,
         "live observations must not initialize or touch journal, Ticket or Actor files"
     );
-    if seed {
+    if decision.is_none() {
         assert_eq!(
             query!(app, &request, StatusCode::OK)["state"],
             "not_checked"
@@ -492,6 +492,43 @@ async fn exercise(
     );
     assert_eq!(service.published().unwrap().0, ticket.0);
     assert_eq!(provider.calls.load(Ordering::SeqCst), calls);
+    if let Some(outcome) = decision {
+        // A stopped submission alone was not terminal. Only the owner changes
+        // the Ticket here, without another patrol pass or model call.
+        let work_id = scope.work_id.clone();
+        let operation = match outcome {
+            WorkState::Accepted => Operation::Accept {
+                submission_id: ticket.1.tickets[&work_id]
+                    .current_submission
+                    .clone()
+                    .unwrap(),
+                work_id,
+                evidence: vec!["owner review".into()],
+            },
+            WorkState::Cancelled => Operation::Cancel { work_id },
+            _ => unreachable!(),
+        };
+        let (_, authority) = state.tickets.authority(owner()).await.unwrap();
+        let command = service
+            .prepare_command(&authority, "decision-after-restart", vec![operation])
+            .unwrap();
+        state.tickets.update(owner(), &command).await.unwrap();
+        let (commit, decided) = service.published().unwrap();
+        assert_eq!(decided.tickets[&scope.work_id].state, outcome);
+        let after = files(root);
+        let mut expected = unknown;
+        expected["ticket_commit"] = json!(commit);
+        expected["state"] = json!("observed");
+        expected["terminal_outcome"] = json!(outcome);
+        for _ in 0..2 {
+            assert_eq!(query!(app, live_route, &request, StatusCode::OK), expected);
+            let status = query!(app, &request, StatusCode::OK);
+            assert_eq!(status["checkpoint"]["incident"], *incident);
+        }
+        assert_eq!(files(root), after);
+        assert_eq!(service.published().unwrap().0, commit);
+        assert_eq!(provider.calls.load(Ordering::SeqCst), calls);
+    }
 }
 
 #[test]
@@ -500,6 +537,12 @@ fn owner_http_status_repeats_and_cold_reopens_without_writes_or_model_calls() {
         actix_web::rt::System::new().block_on(seed(Path::new(&root)));
         return;
     }
+    for decision in [WorkState::Accepted, WorkState::Cancelled] {
+        reopen_and_decide(decision);
+    }
+}
+
+fn reopen_and_decide(decision: WorkState) {
     let root = tempfile::tempdir().unwrap();
     let root = root.path().canonicalize().unwrap();
     let home = root.join("home");
@@ -535,7 +578,7 @@ fn owner_http_status_repeats_and_cold_reopens_without_writes_or_model_calls() {
         serde_json::from_slice(&std::fs::read(root.join("status-seed.json")).unwrap()).unwrap();
     actix_web::rt::System::new().block_on(async {
         let (state, provider) = host(&root, 0).await;
-        exercise(&state, &provider, &root, &scope, false).await;
+        exercise(&state, &provider, &root, &scope, Some(decision)).await;
         state.shutdown().await;
     });
 }
