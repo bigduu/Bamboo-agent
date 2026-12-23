@@ -166,7 +166,7 @@ function assertActorManifest(manifest, root, target, source) {
   assert.deepEqual(Object.keys(manifest.packages).sort(), ["bamboo-server", "bamboo-storage", "bamboo-tools"]);
   assert.equal(manifest.scopes.length, 5);
   const names = manifest.scopes.flatMap(scope => scope.names.map(name => scope.package + "/" + name));
-  assert.equal(names.length, 46); assert.equal(new Set(names).size, 46);
+  assert.equal(names.length, 47); assert.equal(new Set(names).size, 47);
   for (const record of Object.values(manifest.packages)) {
     assert.equal(fileIdentity(record.snapshot, target).sha256.toUpperCase(), record.sha256);
     assert.ok(record.profile.test && record.profile.opt_level === "0", "Actor must retain its ordinary test profile");

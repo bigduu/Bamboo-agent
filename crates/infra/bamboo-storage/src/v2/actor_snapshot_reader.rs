@@ -30,6 +30,12 @@ impl ReadBudget {
 
 pub(super) struct Directory(File);
 
+pub(super) enum SourceRead {
+    Missing,
+    Bytes(Vec<u8>),
+    FileLimit { observed: u64, limit: usize },
+}
+
 impl Directory {
     pub fn open_absolute(path: &Path) -> Result<Self, Error> {
         if !path.is_absolute()
@@ -175,19 +181,41 @@ impl Directory {
         file_limit: usize,
         budget: &mut ReadBudget,
     ) -> Result<Option<Vec<u8>>, Error> {
+        match self.read_source(name, file_limit, budget)? {
+            SourceRead::Missing => Ok(None),
+            SourceRead::Bytes(bytes) => Ok(Some(bytes)),
+            SourceRead::FileLimit { .. } => Err(Error::BudgetExceeded),
+        }
+    }
+
+    /// Distinguish a proven per-file limit before reading content. Callers may
+    /// report an unavailable diagnostic source, but receive no partial bytes.
+    pub fn read_source(
+        &self,
+        name: &str,
+        file_limit: usize,
+        budget: &mut ReadBudget,
+    ) -> Result<SourceRead, Error> {
         // Bound attempted opens too, including absent optional evidence.
         budget.reads += 1;
         if budget.reads > budget.limits.file_reads {
             return Err(Error::BudgetExceeded);
         }
         let Some(file) = open_relative(&self.0, OsStr::new(name), false)? else {
-            return Ok(None);
+            return Ok(SourceRead::Missing);
         };
         let metadata = file.metadata().map_err(|_| Error::StorageUnavailable)?;
         if !metadata.is_file() {
             return Err(Error::InconsistentAuthority);
         }
-        let max = file_limit.min(budget.limits.file_bytes).min(
+        let file_max = file_limit.min(budget.limits.file_bytes);
+        if metadata.len() > file_max as u64 {
+            return Ok(SourceRead::FileLimit {
+                observed: metadata.len(),
+                limit: file_max,
+            });
+        }
+        let max = file_max.min(
             budget
                 .limits
                 .aggregate_read_bytes
@@ -196,7 +224,7 @@ impl Directory {
         if metadata.len() > max as u64 {
             return Err(Error::BudgetExceeded);
         }
-        read_content(file, max, budget).map(Some)
+        read_content(file, max, budget).map(SourceRead::Bytes)
     }
 }
 

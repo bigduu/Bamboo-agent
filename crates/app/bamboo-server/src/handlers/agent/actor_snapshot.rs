@@ -162,7 +162,18 @@ pub async fn handler(
             )
             .await
         {
-            Ok(snapshot) => snapshot_response(&req, &snapshot.snapshot_id, &snapshot, version),
+            Ok(snapshot) => {
+                let mut response =
+                    snapshot_response(&req, &snapshot.snapshot_id, &snapshot, version);
+                if let Some(unavailable) = snapshot
+                    .nodes
+                    .iter()
+                    .find_map(|node| node.runtime_unavailable.as_ref())
+                {
+                    runtime_unavailable_headers(&mut response, unavailable);
+                }
+                response
+            }
             Err(error) => failure(error, version),
         };
     }
@@ -178,6 +189,37 @@ pub async fn handler(
     {
         Ok(snapshot) => snapshot_response(&req, &snapshot.snapshot_id, &snapshot, version),
         Err(error) => failure(error, version),
+    }
+}
+
+fn runtime_unavailable_headers(
+    response: &mut HttpResponse,
+    unavailable: &bamboo_domain::PublicActorRuntimeUnavailable,
+) {
+    // One Root source, at most 256 UTF-8 bytes. Encode it before using a header;
+    // these fixed-count diagnostics also apply to conditional 304 responses.
+    let source = url::form_urlencoded::byte_serialize(unavailable.source_actor_id.as_bytes())
+        .collect::<String>();
+    let reason = match unavailable.reason {
+        bamboo_domain::PublicActorRuntimeUnavailableReason::SourceFileLimit => "source_file_limit",
+    };
+    for (name, value) in [
+        ("bamboo-actor-runtime-status", "unavailable".to_string()),
+        ("bamboo-actor-runtime-reason", reason.to_string()),
+        ("bamboo-actor-runtime-source", source),
+        (
+            "bamboo-actor-runtime-file-limit",
+            unavailable.limit_bytes.to_string(),
+        ),
+        (
+            "bamboo-actor-runtime-observed-bytes",
+            unavailable.observed_bytes.to_string(),
+        ),
+    ] {
+        response.headers_mut().insert(
+            header::HeaderName::from_static(name),
+            header::HeaderValue::from_str(&value).expect("bounded ASCII diagnostic"),
+        );
     }
 }
 
@@ -215,7 +257,7 @@ mod tests {
     use crate::handlers::settings::issue_device_token;
     use actix_web::{http::StatusCode, test, App};
     use bamboo_config::AccessControlConfig;
-    use bamboo_domain::{Session, Storage};
+    use bamboo_domain::{ActorActivationClaim, ActorDirectoryPort, Session, Storage};
     use bamboo_engine::external_agents::actor_adapter::CodexRunTokenAuthority;
 
     #[actix_web::test]
@@ -373,7 +415,223 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn snapshot_reads_runtime_sidecars_up_to_one_mib() {
+    async fn host_v2_snapshot_keeps_topology_with_explicit_unavailable_root_runtime() {
+        let _key = bamboo_config::encryption::set_test_encryption_key([0x37; 32]);
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let state = web::Data::new(AppState::new(home.clone()).await.unwrap());
+        let mut root = Session::new("sidecar-boundary-root", "model");
+        let child = Session::new_child_of("small-child", &root, "model", "Child");
+        state.session_store.save_session(&root).await.unwrap();
+        state.session_store.save_session(&child).await.unwrap();
+        for id in [&root.id, &child.id] {
+            let now = chrono::Utc::now();
+            let activation = state
+                .session_store
+                .claim_activation(&ActorActivationClaim {
+                    actor_id: id.clone(),
+                    run_id: format!("private-fixture-run-{id}"),
+                    lease_owner: "private-fixture-host".into(),
+                    lease_expires_at: now + chrono::Duration::minutes(5),
+                    inbox_generation: 0,
+                    placement_ref: None,
+                    now,
+                })
+                .await
+                .unwrap();
+            state
+                .session_store
+                .start_activation(&activation.fence(), now)
+                .await
+                .unwrap();
+        }
+        let child_runtime = home
+            .join("sessions")
+            .join(&root.id)
+            .join("children")
+            .join(&child.id)
+            .join("runtime.json");
+        let child_before = std::fs::read(&child_runtime).unwrap();
+        assert!(child_before.len() < 64 * 1024);
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(crate::agent_routes),
+        )
+        .await;
+        let limits = ActorSnapshotLimits::default();
+        for (private_bytes, oversized) in [
+            (limits.file_bytes - 64 * 1024, false),
+            (limits.file_bytes + 64 * 1024, true),
+            (32 * 1024 * 1024, true),
+            (limits.file_bytes - 64 * 1024, false),
+        ] {
+            root.metadata
+                .insert("test-private-context".into(), "x".repeat(private_bytes));
+            state.session_store.save_session(&root).await.unwrap();
+            let runtime_path = home.join("sessions").join(&root.id).join("runtime.json");
+            let runtime = std::fs::read(&runtime_path).unwrap();
+            // A real saved Session sidecar, not padding, truncated JSON or a
+            // lowered test-only ceiling. No other source is oversized.
+            let _: serde_json::Value = serde_json::from_slice(&runtime).unwrap();
+            assert_eq!(runtime.len() > limits.file_bytes, oversized);
+            for subtree in [&root.id, &child.id] {
+                let uri = format!("/api/v1/actors/{}/snapshot?subtree_id={subtree}", root.id);
+                let response = test::call_service(
+                    &app,
+                    test::TestRequest::get()
+                        .uri(&uri)
+                        .peer_addr("127.0.0.1:1234".parse().unwrap())
+                        .insert_header((header::HOST, "localhost"))
+                        .insert_header((header::ACCEPT, ACTOR_SNAPSHOT_V2_MEDIA_TYPE))
+                        .to_request(),
+                )
+                .await;
+                let status = response.status();
+                let diagnostic_headers = response.headers().clone();
+                let body: serde_json::Value = test::read_body_json(response).await;
+                eprintln!(
+                    "4495 runtime_bytes={} file_bytes={} subtree={} status={} body={body}",
+                    runtime.len(),
+                    limits.file_bytes,
+                    subtree,
+                    status
+                );
+                assert_eq!(status, StatusCode::OK);
+                let nodes = body["nodes"].as_array().unwrap();
+                assert_eq!(nodes.len(), if subtree == &root.id { 2 } else { 1 });
+                if oversized {
+                    assert_eq!(
+                        diagnostic_headers
+                            .get("bamboo-actor-runtime-status")
+                            .unwrap(),
+                        "unavailable"
+                    );
+                    assert_eq!(
+                        diagnostic_headers
+                            .get("bamboo-actor-runtime-reason")
+                            .unwrap(),
+                        "source_file_limit"
+                    );
+                    assert_eq!(
+                        diagnostic_headers
+                            .get("bamboo-actor-runtime-source")
+                            .unwrap()
+                            .to_str()
+                            .unwrap(),
+                        root.id.as_str()
+                    );
+                    assert_eq!(
+                        diagnostic_headers
+                            .get("bamboo-actor-runtime-file-limit")
+                            .unwrap()
+                            .to_str()
+                            .unwrap(),
+                        limits.file_bytes.to_string()
+                    );
+                    assert_eq!(
+                        diagnostic_headers
+                            .get("bamboo-actor-runtime-observed-bytes")
+                            .unwrap()
+                            .to_str()
+                            .unwrap(),
+                        runtime.len().to_string()
+                    );
+                } else {
+                    assert!(!diagnostic_headers.contains_key("bamboo-actor-runtime-status"));
+                }
+                let expected_top = [
+                    "schema_version",
+                    "root_actor_id",
+                    "subtree_actor_id",
+                    "snapshot_id",
+                    "stream_cursor",
+                    "refresh_after_ms",
+                    "nodes",
+                ];
+                assert_eq!(body.as_object().unwrap().len(), expected_top.len());
+                assert!(expected_top.iter().all(|key| body.get(*key).is_some()));
+                for node in nodes {
+                    if oversized {
+                        for field in [
+                            "logical_state",
+                            "placement_class",
+                            "activation",
+                            "local_task",
+                        ] {
+                            assert!(node[field].is_null(), "{node}");
+                        }
+                    } else {
+                        assert_eq!(node["logical_state"], "active", "{node}");
+                        assert_eq!(node["activation"]["status"], "running", "{node}");
+                    }
+                    // The actual embedded client rejects ANY extra v2 key.
+                    let expected = [
+                        "actor_id",
+                        "parent_actor_id",
+                        "root_actor_id",
+                        "depth",
+                        "title",
+                        "role",
+                        "logical_state",
+                        "placement_class",
+                        "revision",
+                        "activation",
+                        "local_task",
+                    ];
+                    assert_eq!(node.as_object().unwrap().len(), expected.len());
+                    assert!(expected.iter().all(|key| node.get(*key).is_some()));
+                }
+                let refresh = test::call_service(
+                    &app,
+                    test::TestRequest::get()
+                        .uri(&uri)
+                        .peer_addr("127.0.0.1:1234".parse().unwrap())
+                        .insert_header((header::HOST, "localhost"))
+                        .insert_header((header::ACCEPT, ACTOR_SNAPSHOT_V2_MEDIA_TYPE))
+                        .insert_header((
+                            header::IF_NONE_MATCH,
+                            diagnostic_headers.get(header::ETAG).unwrap().clone(),
+                        ))
+                        .to_request(),
+                )
+                .await;
+                assert_eq!(refresh.status(), StatusCode::NOT_MODIFIED);
+                assert_eq!(
+                    refresh.headers().get("bamboo-actor-runtime-status"),
+                    diagnostic_headers.get("bamboo-actor-runtime-status")
+                );
+                assert_eq!(
+                    refresh.headers().get("bamboo-actor-runtime-observed-bytes"),
+                    diagnostic_headers.get("bamboo-actor-runtime-observed-bytes")
+                );
+                let legacy = test::call_service(
+                    &app,
+                    test::TestRequest::get()
+                        .uri(&uri)
+                        .peer_addr("127.0.0.1:1234".parse().unwrap())
+                        .insert_header((header::HOST, "localhost"))
+                        .insert_header((header::ACCEPT, "application/json"))
+                        .to_request(),
+                )
+                .await;
+                assert_eq!(
+                    legacy.status(),
+                    if oversized {
+                        StatusCode::PAYLOAD_TOO_LARGE
+                    } else {
+                        StatusCode::OK
+                    }
+                );
+            }
+            assert_eq!(std::fs::read(&runtime_path).unwrap(), runtime);
+            assert_eq!(std::fs::read(&child_runtime).unwrap(), child_before);
+        }
+        state.shutdown().await;
+    }
+
+    #[actix_web::test]
+    async fn v1_runtime_budget_and_v2_unavailable_diagnostics_remain_distinct() {
         let _key = bamboo_config::encryption::set_test_encryption_key([0x37; 32]);
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().canonicalize().unwrap();
@@ -407,6 +665,11 @@ mod tests {
             );
             let uri = format!("/api/v1/actors/{actor_id}/snapshot");
             for version in [Version::V1, Version::V2] {
+                let expected_status = if version == Version::V2 {
+                    StatusCode::OK
+                } else {
+                    expected_status
+                };
                 let response = test::call_service(
                     &app,
                     test::TestRequest::get()
