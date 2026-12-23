@@ -122,6 +122,60 @@ fn reply(name: &str, input: Value, result: Value) -> ToolExecutionOutcome {
     }
 }
 
+impl Learning {
+    // Simulate the approved native start separately from the terminal
+    // receipt. Production supplies this observer only inside ExecCommandTool.
+    async fn simulate(
+        &mut self,
+        session: &Session,
+        config: &AgentLoopConfig,
+        tools: &dyn ToolExecutor,
+        plan: bool,
+        outcome: &ToolExecutionOutcome,
+    ) {
+        use bamboo_tools::tools::exec_command::StartObserver;
+        let tool = outcome.portable_tool.as_ref().unwrap();
+        let start = Start::prepare(
+            Some(session),
+            config,
+            tools,
+            plan,
+            tool.execution_name(),
+            tool.input(),
+            "call",
+        );
+        let mut attempt = None;
+        if let Some(start) = start {
+            let mut ctx = bamboo_agent_core::ToolCtx::none("call");
+            ctx.session_id = Some(Arc::from(session.id.as_str()));
+            ctx.executing_caller = Some(Arc::new(SessionCallerReference::from(session)));
+            let receipt = capture_native_shell(
+                &session.id,
+                tool.execution_name(),
+                tool.input(),
+                tools,
+                None,
+            )
+            .unwrap();
+            if let ShellInvocation::Start {
+                directory: Some(cwd),
+            } = receipt.invocation
+            {
+                start
+                    .before_spawn(
+                        &ctx,
+                        tool.input()["cmd"].as_str().unwrap(),
+                        std::path::Path::new(&cwd),
+                    )
+                    .await;
+                attempt = start.attempt.get().cloned();
+            }
+        }
+        self.finish(session, config, tools, plan, outcome, attempt)
+            .await;
+    }
+}
+
 fn exit(code: i32) -> Value {
     json!({"status":"completed","output":"confidential transcript","exit_code":code})
 }
@@ -237,12 +291,12 @@ async fn independent_successes_promote_and_nonzero_exit_suspends() {
     let success = reply("exec_command", json!({"cmd":"cargo test"}), exit(0));
     for _ in 0..3 {
         learning
-            .observe(&first, &f.config, &Owner(true), false, &success)
+            .simulate(&first, &f.config, &Owner(true), false, &success)
             .await;
     }
     assert!(f.prompt(&mut first).await.is_empty());
     learning
-        .observe(&second, &f.config, &Owner(true), false, &success)
+        .simulate(&second, &f.config, &Owner(true), false, &success)
         .await;
     let text = f.prompt(&mut second).await;
     if !scoped.supports_guarded_feedback().await.unwrap() {
@@ -272,11 +326,11 @@ async fn independent_successes_promote_and_nonzero_exit_suspends() {
         .contains("cargo test"));
     let failure = reply("exec_command", json!({"cmd":"cargo test"}), exit(101));
     learning
-        .observe(&second, &f.config, &Owner(true), false, &failure)
+        .simulate(&second, &f.config, &Owner(true), false, &failure)
         .await;
     assert!(f.prompt(&mut first).await.is_empty());
     learning
-        .observe(&second, &f.config, &Owner(true), false, &success)
+        .simulate(&second, &f.config, &Owner(true), false, &success)
         .await;
     assert!(f.prompt(&mut first).await.is_empty());
 }
@@ -284,6 +338,8 @@ async fn independent_successes_promote_and_nonzero_exit_suspends() {
 #[tokio::test]
 async fn explicit_project_root_counts_but_a_subdirectory_cannot_change_guidance() {
     let f = Fixture::new(None);
+    // Warm the authenticated connection separately from the bounded observer.
+    f.store.supports_guarded_feedback().await.unwrap();
     let mut first = f.root().await;
     let second = f.root().await;
     let mut learning = Learning::default();
@@ -298,7 +354,7 @@ async fn explicit_project_root_counts_but_a_subdirectory_cannot_change_guidance(
     };
     for session in [&first, &second] {
         learning
-            .observe(
+            .simulate(
                 session,
                 &f.config,
                 &Owner(true),
@@ -320,11 +376,11 @@ async fn explicit_project_root_counts_but_a_subdirectory_cannot_change_guidance(
     }
     assert!(f.prompt(&mut first).await.contains("cargo test"));
     learning
-        .observe(&second, &f.config, &Owner(true), false, &check(&subdir, 1))
+        .simulate(&second, &f.config, &Owner(true), false, &check(&subdir, 1))
         .await;
     assert!(f.prompt(&mut first).await.contains("cargo test"));
     learning
-        .observe(
+        .simulate(
             &second,
             &f.config,
             &Owner(true),
@@ -343,13 +399,13 @@ async fn only_native_terminal_receipts_in_the_authorized_workspace_count() {
     let mut learning = Learning::default();
     let success = reply("exec_command", json!({"cmd":"cargo test"}), exit(0));
     learning
-        .observe(&first, &f.config, &Owner(true), false, &success)
+        .simulate(&first, &f.config, &Owner(true), false, &success)
         .await;
     learning
-        .observe(&second, &f.config, &Owner(false), false, &success)
+        .simulate(&second, &f.config, &Owner(false), false, &success)
         .await;
     learning
-        .observe(&second, &f.config, &Owner(true), true, &success)
+        .simulate(&second, &f.config, &Owner(true), true, &success)
         .await;
     for input in [
         json!({"cmd":"cargo test && echo secret"}),
@@ -357,7 +413,7 @@ async fn only_native_terminal_receipts_in_the_authorized_workspace_count() {
         json!({"cmd":"cargo test","workdir":"other"}),
     ] {
         learning
-            .observe(
+            .simulate(
                 &second,
                 &f.config,
                 &Owner(true),
@@ -372,7 +428,7 @@ async fn only_native_terminal_receipts_in_the_authorized_workspace_count() {
         json!({"output":"passed"}),
     ] {
         learning
-            .observe(
+            .simulate(
                 &second,
                 &f.config,
                 &Owner(true),
@@ -386,7 +442,7 @@ async fn only_native_terminal_receipts_in_the_authorized_workspace_count() {
         f.source.0.join("other"),
     );
     learning
-        .observe(&second, &f.config, &Owner(true), false, &success)
+        .simulate(&second, &f.config, &Owner(true), false, &success)
         .await;
     assert!(f.prompt(&mut second).await.is_empty());
 }
@@ -394,6 +450,8 @@ async fn only_native_terminal_receipts_in_the_authorized_workspace_count() {
 #[tokio::test]
 async fn polls_and_child_recall_follow_live_section_and_root_lifetime() {
     let f = Fixture::new(Some("docs"));
+    // Warm the authenticated connection separately from the bounded observer.
+    f.store.supports_guarded_feedback().await.unwrap();
     let mut first = f.root().await;
     let mut second = f.root().await;
     let mut learning = Learning::default();
@@ -409,26 +467,26 @@ async fn polls_and_child_recall_follow_live_section_and_root_lifetime() {
     );
     let direct = reply("exec_command", json!({"cmd":"cargo test"}), exit(0));
     learning
-        .observe(&first, &f.config, &Owner(true), false, &direct)
+        .simulate(&first, &f.config, &Owner(true), false, &direct)
         .await;
     learning
-        .observe(&second, &f.config, &Owner(true), false, &start)
+        .simulate(&second, &f.config, &Owner(true), false, &start)
         .await;
     *f.source.1.lock().unwrap() = Some("other");
     learning
-        .observe(&second, &f.config, &Owner(true), false, &poll)
+        .simulate(&second, &f.config, &Owner(true), false, &poll)
         .await;
     *f.source.1.lock().unwrap() = Some("docs");
     learning
-        .observe(&second, &f.config, &Owner(true), false, &poll)
+        .simulate(&second, &f.config, &Owner(true), false, &poll)
         .await;
     assert!(f.prompt(&mut first).await.is_empty());
     learning
-        .observe(&second, &f.config, &Owner(true), false, &start)
+        .simulate(&second, &f.config, &Owner(true), false, &start)
         .await;
     assert!(f.prompt(&mut first).await.is_empty());
     learning
-        .observe(&second, &f.config, &Owner(true), false, &poll)
+        .simulate(&second, &f.config, &Owner(true), false, &poll)
         .await;
     if !f.store.supports_guarded_feedback().await.unwrap() {
         assert!(f.prompt(&mut first).await.is_empty());
@@ -511,7 +569,7 @@ impl Fixture {
         for _ in 0..2 {
             let session = self.root().await;
             Learning::default()
-                .observe(&session, &self.config, &Owner(true), false, &success)
+                .simulate(&session, &self.config, &Owner(true), false, &success)
                 .await;
         }
     }
@@ -667,4 +725,76 @@ async fn partial_hits_recall_only_the_remaining_project_checks() {
     assert!(format.contains("cargo fmt --check"));
     assert!(!format.contains("cargo test"));
     assert!(f.prompt_for("run yarn test").await.is_empty());
+}
+
+#[tokio::test]
+async fn native_pending_check_never_borrows_a_reconfirmed_generation() {
+    let f = Fixture::new(None);
+    let session = f.root().await;
+    let store = f.store.for_project(&f.project);
+    let scope = MemoryScope::Project;
+    let id = seed(&store, scope, procedure(CHECKS[0]), Feedback::Confirmed).await;
+    let mut learning = Learning::default();
+    let pending = reply(
+        "exec_command",
+        json!({"cmd":"cargo test"}),
+        json!({"status":"running","session_id":"slow"}),
+    );
+    // Even a plausible terminal result from the exact tool owner cannot
+    // replace the missing authorization-time observation.
+    learning
+        .observe(&session, &f.config, &Owner(true), false, &pending)
+        .await;
+    assert!(learning.pending.is_empty());
+    learning
+        .simulate(&session, &f.config, &Owner(true), false, &pending)
+        .await;
+    if !store.supports_guarded_feedback().await.unwrap() {
+        assert!(learning.pending.is_empty());
+        return;
+    }
+    let started = learning.pending.get("slow").unwrap();
+    let withdrawn = store
+        .record_feedback_guarded(
+            scope,
+            &id,
+            &started.generation,
+            "withdraw",
+            Feedback::Corrected,
+        )
+        .await
+        .unwrap();
+    let current = store.read_lesson(scope, &id).await.unwrap();
+    assert_eq!(withdrawn.generation, current.generation);
+    let restored = store
+        .record_feedback_guarded(
+            scope,
+            &id,
+            &current.generation,
+            "restore",
+            Feedback::Confirmed,
+        )
+        .await
+        .unwrap();
+    assert_ne!(restored.generation, started.generation);
+    let failed = reply(
+        "write_stdin",
+        json!({"session_id":"slow","chars":""}),
+        exit(101),
+    );
+    learning
+        .observe(&session, &f.config, &Owner(true), false, &failed)
+        .await;
+    assert!(learning.pending.is_empty());
+    let after = store.read_lesson(scope, &id).await.unwrap();
+    assert_eq!(after.generation, restored.generation);
+    assert_eq!(after.reflection.failures, restored.reflection.failures);
+    assert_eq!(
+        store
+            .recall_lessons(scope, "cargo test")
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
 }
