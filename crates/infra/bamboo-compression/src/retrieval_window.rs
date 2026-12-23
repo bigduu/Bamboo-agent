@@ -1707,9 +1707,13 @@ fn group_rows<'a>(
 }
 
 fn mark_protocol_safety(groups: &mut [LogicalGroup<'_>]) {
-    let mut calls_by_id: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
-    let mut results_by_id: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    #[derive(Default)]
+    struct ToolOccurrences {
+        calls: Vec<(usize, usize)>,
+        results: Vec<(usize, usize)>,
+    }
 
+    let mut occurrences: HashMap<&str, ToolOccurrences> = HashMap::new();
     for (group_index, group) in groups.iter_mut().enumerate() {
         let mut pending_call_ids = HashSet::new();
 
@@ -1717,36 +1721,19 @@ fn mark_protocol_safety(groups: &mut [LogicalGroup<'_>]) {
             let message = indexed.message;
             match message.role {
                 Role::Assistant => {
-                    if message.tool_call_id.is_some() {
+                    if message.tool_call_id.is_some() || !pending_call_ids.is_empty() {
                         group.protocol_safe = false;
                     }
-                    let calls = message
-                        .tool_calls
-                        .as_ref()
-                        .filter(|calls| !calls.is_empty());
-                    match calls {
-                        Some(calls) => {
-                            if !pending_call_ids.is_empty() {
-                                group.protocol_safe = false;
-                                pending_call_ids.clear();
-                            }
-                            let mut local_call_ids = HashSet::new();
-                            for call in calls {
-                                if call.id.is_empty() || !local_call_ids.insert(call.id.clone()) {
-                                    group.protocol_safe = false;
-                                }
-                                pending_call_ids.insert(call.id.clone());
-                                calls_by_id
-                                    .entry(call.id.clone())
-                                    .or_default()
-                                    .push((group_index, indexed.session_index));
-                            }
-                        }
-                        None if !pending_call_ids.is_empty() => {
+                    pending_call_ids.clear();
+                    for call in message.tool_calls.iter().flatten() {
+                        if !pending_call_ids.insert(call.id.as_str()) || call.id.is_empty() {
                             group.protocol_safe = false;
-                            pending_call_ids.clear();
                         }
-                        None => {}
+                        occurrences
+                            .entry(&call.id)
+                            .or_default()
+                            .calls
+                            .push((group_index, indexed.session_index));
                     }
                 }
                 Role::Tool => {
@@ -1759,9 +1746,10 @@ fn mark_protocol_safety(groups: &mut [LogicalGroup<'_>]) {
                     }
                     match message.tool_call_id.as_deref() {
                         Some(call_id) if !call_id.is_empty() => {
-                            results_by_id
-                                .entry(call_id.to_string())
+                            occurrences
+                                .entry(call_id)
                                 .or_default()
+                                .results
                                 .push((group_index, indexed.session_index));
                             if !pending_call_ids.remove(call_id) {
                                 group.protocol_safe = false;
@@ -1791,17 +1779,7 @@ fn mark_protocol_safety(groups: &mut [LogicalGroup<'_>]) {
         }
     }
 
-    let call_ids = calls_by_id
-        .keys()
-        .chain(results_by_id.keys())
-        .cloned()
-        .collect::<HashSet<_>>();
-    for call_id in call_ids {
-        let calls = calls_by_id.get(&call_id).map(Vec::as_slice).unwrap_or(&[]);
-        let results = results_by_id
-            .get(&call_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+    for ToolOccurrences { calls, results } in occurrences.values() {
         let valid = calls.len() == 1
             && results.len() == 1
             && calls[0].0 == results[0].0
@@ -1810,9 +1788,7 @@ fn mark_protocol_safety(groups: &mut [LogicalGroup<'_>]) {
             continue;
         }
         for (group_index, _) in calls.iter().chain(results.iter()) {
-            if let Some(group) = groups.get_mut(*group_index) {
-                group.protocol_safe = false;
-            }
+            groups[*group_index].protocol_safe = false;
         }
     }
 }
@@ -2388,6 +2364,26 @@ mod tests {
                 incomplete_protocol_group_count: 1,
             }
         );
+    }
+
+    #[test]
+    fn reused_call_id_protects_both_complete_turns() {
+        let mut session = Session::new("reused-call", "test-model");
+        session.messages = vec![
+            user("first", 5),
+            tool_call("read", "shared", 5, "Read"),
+            tool_result("one", "shared", 5),
+            user("second", 5),
+            tool_call("retry", "shared", 5, "Read"),
+            tool_result("two", "shared", 5),
+            user("eligible", 30),
+            user("request", 10),
+        ];
+
+        let plan = plan_with_counter(&session, 50, 1, 0).unwrap();
+        assert_eq!(plan.message_ids_to_archive, ["eligible"]);
+        assert_eq!(plan.incomplete_protocol_group_count, 2);
+        assert_eq!(plan.protected_active_tokens, 40);
     }
 
     #[test]
