@@ -111,22 +111,19 @@ fn failure(error: ActorSnapshotError, version: Version) -> HttpResponse {
 /// The same HostOwner gate is used by snapshot REST and lazy Actor WS channels.
 /// Open-policy access and Codex run tokens do not confer subtree visibility.
 pub(crate) async fn host_owner_authorized(state: &web::Data<AppState>, req: &HttpRequest) -> bool {
-    let codex_token = req
-        .headers()
-        .get(header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|h| {
-            h.strip_prefix("Bearer ")
-                .or_else(|| h.strip_prefix("bearer "))
-        })
-        .map(str::trim)
+    let config = state.config.read().await;
+    host_owner_for_config(&config, req)
+}
+
+/// Check ownership against the very same generation as a protected read.
+pub(crate) fn host_owner_for_config(config: &bamboo_config::Config, req: &HttpRequest) -> bool {
+    let codex_token = crate::handlers::settings::presented_bearer_token(req)
         .is_some_and(|token| token.starts_with("bcx1_"));
     if codex_token {
         return false;
     }
-    let config = state.config.read().await;
     matches!(
-        bootstrap_access_snapshot(&config, req).request_state,
+        bootstrap_access_snapshot(config, req).request_state,
         BootstrapRequestState::LocalBypass | BootstrapRequestState::Authenticated
     )
 }
@@ -375,7 +372,7 @@ mod tests {
                 .route("/api/v1/actors/{root_id}/snapshot", web::get().to(handler)),
         )
         .await;
-        for prefix in ["Bearer ", "bearer ", "Bearer   "] {
+        for prefix in ["Bearer ", "bearer ", "Bearer   ", "BEARER "] {
             let request = || {
                 test::TestRequest::get()
                     .uri(uri)

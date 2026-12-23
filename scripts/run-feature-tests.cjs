@@ -610,13 +610,24 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // attributes and their test ownership in v2.rs are unchanged.
 
 // The notify 9 stale unwatch regression runs in default bamboo-storage (packages-0).
+// #4659 shares Start projection with preflight in bamboo-tickets. Default
+// admission_validation covers preview. Publication feature gates and
+// additive test ownership are unchanged.
+// #4665 retires exec waits in SubAgent. Engine test-utils seeds legacy checkpoints.
+// Default Tools, Engine, Server Tools and Server suites cover command polling.
 // #4495 keeps Actor snapshot and Task publication regressions in default
 // Storage (packages-0), and HTTP / tree subscriptions in server-handlers.
 // No feature gate or additive case selection changes.
 // #4647 registers a V2 module, with board tests under the default Storage,
 // Permission and Server owners. Feature gates and additive cases are unchanged.
 // #4655 runs in default Ticket service_contract and accept_stop_guard. Publication test-utils cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "c5fe1594d4a5bfd04518df467ff8bb9966d19d6d2df461f2f55ecacee59caa0a";
+// #4657 shares workspace overlap checks with default ready_work and native_work_acceptance. No additive feature change.
+// #4660 reuses the Ticket service dependency fence. Default patrol_restart covers verification. The test-utils gates are unchanged.
+// #4649 adds Root admission cases under the default Config, Storage and Engine
+// owners. Existing feature gates and additive case ownership remain unchanged.
+// #3817 changes provider masking on ordinary request paths. Existing
+// litellm-wire-types gates and additive test ownership are unchanged.
+const FEATURE_SOURCE_SHA256 = "e0bc5a3f728433bf4c09f7bdf9bfef78b554d8421e9d4a7edbd8b05b31a153d4";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

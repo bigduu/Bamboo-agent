@@ -17,6 +17,44 @@ impl HostConditions for TicketApplication {
         Some(self.ticket_changes.subscribe())
     }
 
+    async fn objective_decision(
+        &self,
+        session: &mut Session,
+    ) -> bamboo_orchestration::autonomy::Decision {
+        use bamboo_orchestration::autonomy::{self, Decision};
+        let Some(incarnation) = session.supervisor_incarnation_id() else {
+            return Decision::Stop;
+        };
+        let Ok((service, _)) = self.authority(coordinator()).await else {
+            return Decision::Stop;
+        };
+        let config = self.config.read().await;
+        if !config.features.ticket_mutation || !config.features.ticket_dispatch {
+            return Decision::Stop;
+        }
+        let capacity = config
+            .features
+            .work_execution
+            .max_parallel
+            .map_or(usize::MAX, |n| n.get() as usize);
+        drop(config);
+        let Ok(Some(current)) = self.storage.load_root_authority(&session.id).await else {
+            return Decision::Stop;
+        };
+        if !SessionCallerReference::from(&*session).matches_session(&current)
+            || !autonomy::same_objective(session, &current)
+        {
+            return Decision::Stop;
+        }
+        let Ok((_, board)) = service.published() else {
+            return Decision::Stop;
+        };
+        if board.binding.scope_id != format!("supervisor/{incarnation}") {
+            return Decision::Stop;
+        }
+        autonomy::reconcile(session, &board, capacity)
+    }
+
     async fn observe(
         &self,
         session: &Session,

@@ -172,7 +172,8 @@ impl SessionStoreV2 {
                     } else {
                         None
                     };
-                    self.check_child_birth(child).await?;
+                    let ownership = Arc::new((tree, guards.clone()));
+                    self.check_child_birth(child, &ownership).await?;
                     let children = root_dir.join("children");
                     match fs::symlink_metadata(&children).await {
                         Ok(metadata) if metadata.is_dir() => {}
@@ -188,7 +189,6 @@ impl SessionStoreV2 {
                     // leave a gap, while readers never miss a Child birth.
                     self.bump_actor_tree_revision(root.as_ref().unwrap_or(&parent))
                         .await?;
-                    let ownership = Arc::new((tree, guards.clone()));
                     let from = staging.clone();
                     let to = directory.clone();
                     let gate = admission.clone();

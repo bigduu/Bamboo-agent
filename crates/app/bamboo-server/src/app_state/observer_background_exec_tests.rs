@@ -1,5 +1,6 @@
 use super::*;
 use bamboo_domain::{SessionMessageEnvelope, SupervisedRootOutcomeResult};
+use bamboo_engine::BashResumeHook;
 
 pub(super) const INPUT: &str = "Verify the held background command and report its result.";
 const SNAPSHOT_SOURCE: &str = "subscription-background-snapshot-source";
@@ -10,7 +11,6 @@ const EARLY_OUTPUT: &str = "building-artifact";
 const FAILED_OUTPUT: &str = "build-step-failed";
 const STOP_OUTPUT: &str = "waiting-for-artifact";
 const COMMAND: &str = "start-managed-background-exec";
-const COMMAND_WAIT: &str = "wait-for-managed-background-exec";
 const WRITE_SCRIPT: &str = "write-managed-background-script";
 const SCRIPT_NAME: &str = "check artifact.sh";
 const SCRIPT_COMMAND: &str = "bash './check artifact.sh'";
@@ -113,10 +113,10 @@ pub(super) async fn stream(probe: &Probe, messages: &[Message]) -> Result<LLMStr
         assert_eq!(data["exit_code"], if snapshot_failure { 7 } else { 0 });
         let receipt = messages
             .iter()
-            .find(|message| message.tool_call_id.as_deref() == Some(COMMAND_WAIT))
+            .find(|message| message.tool_call_id.as_deref() == Some(COMMAND))
             .unwrap();
         let receipt: Value = serde_json::from_str(&receipt.content).unwrap();
-        assert_eq!(receipt["status"], "wait_requested");
+        assert_eq!(receipt["status"], "running");
         let result: Value = serde_json::from_str(data["result"].as_str().unwrap()).unwrap();
         if snapshot_failure {
             let output = result["output"].as_str().unwrap();
@@ -144,22 +144,15 @@ pub(super) async fn stream(probe: &Probe, messages: &[Message]) -> Result<LLMStr
             .as_ref()
             .filter(|receipt| receipt["status"] == "running")
             .and_then(|receipt| receipt["session_id"].as_str());
-        let Some(handle) = handle else {
+        if handle.is_none() {
             return Err(startup_failure(
                 probe,
                 "exec_command",
                 result,
                 started.as_ref(),
             ));
-        };
-        assert!(!messages
-            .iter()
-            .any(|message| message.tool_call_id.as_deref() == Some(COMMAND_WAIT)));
-        LLMChunk::ToolCalls(vec![tool(
-            COMMAND_WAIT.into(),
-            "SubAgent",
-            json!({"intent":"wait","target":handle}),
-        )])
+        }
+        LLMChunk::Token("Command started.".into())
     } else {
         let home = probe.diagnostic_home.lock().unwrap();
         let home = home.as_ref().unwrap();
@@ -204,6 +197,16 @@ pub(super) async fn stream(probe: &Probe, messages: &[Message]) -> Result<LLMStr
     ])))
 }
 
+fn command_handle(session: &bamboo_domain::Session) -> String {
+    let command = session
+        .messages
+        .iter()
+        .find(|message| message.tool_call_id.as_deref() == Some(COMMAND))
+        .unwrap();
+    let result: Value = serde_json::from_str(&command.content).unwrap();
+    result["session_id"].as_str().unwrap().to_owned()
+}
+
 async fn park_background_command(
     f: &Fixture,
     source_id: &str,
@@ -215,6 +218,17 @@ async fn park_background_command(
         .get_or_insert_with(Default::default)
         .set_permission_mode(SessionPermissionMode::Bypass);
     f.state.storage.save_session(&source).await.unwrap();
+    let coordinator = f.state.child_completion_coordinator.clone();
+    bamboo_engine::test_utils::register_checkpoint_fixture(
+        &source,
+        Box::new(move |session, run| {
+            Box::pin(async move {
+                let handle = command_handle(session);
+                let job = crate::legacy_exec_tests::seed_wait(session, run, &handle).await;
+                coordinator.arrange_bound_exec_self_resume(job, session);
+            })
+        }),
+    );
     let target = managed_target(&f.state, &f.reference, source_id).await;
     let admitted = invoke_managed_control(
         &f.state,

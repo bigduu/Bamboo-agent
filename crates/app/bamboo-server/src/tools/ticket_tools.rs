@@ -91,6 +91,7 @@ struct SemanticMutation {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct OverviewRequest {
+    world: Option<bamboo_orchestration::world::WorldRequest>,
     message_id: Option<String>,
 }
 
@@ -119,7 +120,7 @@ impl TicketTool {
             Error::AuthorityUnavailable("Ticket application is no longer available".into())
         })?;
         let (service, authority) = app.authority(principal.clone()).await?;
-        let binding = service.published()?.1.binding;
+        let binding = service.published_binding()?;
         if binding.scope_id != format!("supervisor/{}", reference.incarnation_id)
             || binding.supervisor_session_id != reference.session_id
         {
@@ -130,6 +131,16 @@ impl TicketTool {
         match self.name {
             "work_overview" => {
                 let request: OverviewRequest = decode(args)?;
+                if let Some(world) = request.world {
+                    if request.message_id.is_some() {
+                        return Err(Error::InvalidTransition(
+                            "choose a world view or a message_id".into(),
+                        ));
+                    }
+                    return Ok(serde_json::to_value(bamboo_orchestration::world::read(
+                        &service, &authority, &world,
+                    )?)?);
+                }
                 let pending = app
                     .pending_message(request.message_id, ctx.plan_read_only)
                     .await?;
@@ -177,12 +188,33 @@ impl TicketTool {
                 .await
             }
             "work_update" | "work_dispatch" => {
+                let mut args = args;
+                // Runtime-only observation preference, outside the canonical mutation.
+                if let Some(value) = args
+                    .as_object_mut()
+                    .and_then(|args| args.remove("follow_progress"))
+                {
+                    if !value.is_boolean() {
+                        return Err(Error::InvalidTransition(
+                            "follow_progress must be boolean".into(),
+                        ));
+                    }
+                }
                 if self.name == "work_update" && args.get("message_id").is_some() {
                     let request: SemanticMutation = decode(args)?;
                     return app
                         .resolve_message(&request.message_id, &request.proposal)
                         .await;
                 }
+                // Explicit null or malformed preflight must never fall through to a write.
+                let preflight = if self.name == "work_dispatch" {
+                    args.as_object_mut()
+                        .and_then(|args| args.remove("preflight"))
+                        .map(decode)
+                        .transpose()?
+                } else {
+                    None
+                };
                 let request: Mutation = decode(args)?;
                 if request.operations.iter().any(|op| {
                     matches!(op, Operation::Create { contract, .. }
@@ -225,6 +257,7 @@ impl TicketTool {
                         principal,
                         &command,
                         ctx.executing_caller_for(caller),
+                        preflight,
                     )
                     .await
                 } else {
@@ -250,13 +283,13 @@ impl Tool for TicketTool {
     }
     fn description(&self) -> &str {
         match self.name {
-            "work_overview" => "Read the current Ticket snapshot, pending ingress count and any unresolved canonical Human input from the latest admitted chat turn. Use message_id to inspect an exact earlier Human input when asked to resume it. Use the fixed candidate Ticket and request versions for semantic updates. Replay a saved proposal verbatim when retrying it. Pending Human inputs do not block independent Supervisor mutations. Partial coverage cannot establish that a matching Ticket is absent.",
+            "work_overview" => "Read the current Ticket snapshot, pending ingress count and any unresolved canonical Human input from the latest admitted chat turn. Use message_id to inspect an exact earlier Human input when asked to resume it. Use the fixed candidate Ticket and request versions for semantic updates. Replay a saved proposal verbatim when retrying it. Pending Human inputs do not block independent Supervisor mutations. Partial coverage cannot establish that a matching Ticket is absent. Alternatively use world to read global roots, an objective with descendants, or a focus Ticket and direct dependencies. Follow next_cursor and restart on resync_required. Preview text and check counts do not verify delivery or grant authority.",
             "work_search" => "Search authoritative Ticket summaries by lexical text/ID, kind, state, updated seq or archive status. Reuse the fixed commit/cursor across pages; report coverage/truncation.",
             "work_inspect" => "Inspect up to 32 scope IDs and selected sections within a byte budget. Use ticket_link.ticket_id in ids. The assignments section records the admitted Session and Run for each attempt. Only ticket.active_assignment identifies the current one. Before reviewing an exact handoff, pass its submission_id with one Ticket ID, depth 0, and empty sections. This reads the matching committed plan, artifact digests and exact terminal message reference. Add source_path for recorded Read digests and byte ranges for one Ticket file. A source digest identifies the full file even when a recorded page covers only part of it. Match each acceptance item to a performed check and evidence for this submission. For code changes, verify the cited commit, diff and check run where available. Report which checks were unavailable. A Task status is descriptive progress; judge the actual delivery against the Ticket contract.",
             "work_changes" => "Read stable published changes after since_seq. Retain the cursor high watermark; resync_required requires a fresh overview/snapshot.",
             "work_review" => "For a submission use mode auto to request a metered independent opinion only for gaps in recorded checks or progress. Inspect evidence.routing for the decision. Auto deduplicates per submission. Manual (default) reviews any current attempt using a stable operation UUID for retries. Work Review or Fast provides advice only. Verify the actual delivery before owner acceptance.",
             "work_update" => semantic_schema::work_update_guidance(),
-            _ => "Start a Task Ticket with optional Read and create-only Write for explicit required_new_files in an independent Session with its explicit isolated worktree. The receipt records the dispatch. Use Ticket inspection and exact Session progress to verify its delivery before owner acceptance. Pause stays blocked after stop and ready resumes a stopped pause. Reopen/start requires confirmed stop and reconciled effects.",
+            _ => "For a single Start first supply preflight to check execution, verification, workspace and budget without committing. On a fit repeat the same Start without preflight to dispatch. Start a Task Ticket with optional Read and create-only Write for explicit required_new_files in an independent Session with its explicit isolated worktree. The receipt records the dispatch. Use Ticket inspection and exact Session progress to verify its delivery before owner acceptance. Pause stays blocked after stop and ready resumes a stopped pause. Reopen/start requires confirmed stop and reconciled effects.",
         }
     }
     fn parameters_schema(&self) -> Value {

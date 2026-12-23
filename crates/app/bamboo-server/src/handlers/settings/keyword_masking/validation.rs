@@ -11,7 +11,10 @@ pub(super) fn build_validated_config(
 ) -> Result<KeywordMaskingConfig, AppError> {
     validate_entry_limits(&entries)?;
 
-    let config = KeywordMaskingConfig { entries };
+    let config = KeywordMaskingConfig {
+        entries,
+        presets_v2: None,
+    };
     if let Err(errors) = config.validate() {
         return Err(AppError::BadRequest(format!(
             "Validation failed: {:?}",
@@ -25,11 +28,14 @@ pub(super) fn build_validated_config(
 pub(super) fn validate_entries_only(
     entries: Vec<KeywordEntry>,
 ) -> Result<(), Vec<ValidationError>> {
-    let config = KeywordMaskingConfig { entries };
+    let config = KeywordMaskingConfig {
+        entries,
+        presets_v2: None,
+    };
     config.validate().map_err(map_validation_errors)
 }
 
-fn validate_entry_limits(entries: &[KeywordEntry]) -> Result<(), AppError> {
+pub(super) fn validate_entry_limits(entries: &[KeywordEntry]) -> Result<(), AppError> {
     if entries.len() > MAX_ENTRIES {
         return Err(AppError::BadRequest(format!(
             "Too many entries: {} (max {})",

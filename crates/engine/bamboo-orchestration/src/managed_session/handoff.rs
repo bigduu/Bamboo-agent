@@ -23,7 +23,8 @@ pub const DISPATCH_CONFIRMATION: &str = concat!(
 
 pub const SUPERVISOR_HANDOFF_GUIDANCE: &str = concat!(
     "Dispatch directly with a short task title in the user's language or the exact title they supplied. Subscribe on supported dispatches and followups. ",
-    "Confirm ready dispatches once by task name and end the turn. Resume on Inbox delivery, actionable blockers, or a new request. ",
+    "For a requested end result, set follow_progress=true on work_update or work_dispatch that readies or starts a Ticket. Omit it when asked only to start, draft, or return immediately. ",
+    "After dispatching all authorized independent work, confirm ready dispatches once by task name and end the turn. Resume on Inbox delivery, material Ticket changes, actionable blockers, or a new request. ",
     "For active Sessions and Work, rely on material Inbox notifications when subscribed. If a result is needed without a subscription, use a supported bounded wait for the exact Run. ",
     "Do not poll the same assignment across tool rounds or turns by repeating or alternating inspect, read_messages, observe_run, directory or status views, or wait calls. ",
     "Use one bounded, targeted check to confirm initial startup, answer an explicit status request, or resolve a specific verification or recovery gap backed by fresh Run evidence. If the check shows no material change, stop checking until a new material event or explicit status request. ",

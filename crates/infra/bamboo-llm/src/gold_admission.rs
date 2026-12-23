@@ -126,6 +126,10 @@ impl GuardedGoldProvider {
 
 #[async_trait]
 impl LLMProvider for GuardedGoldProvider {
+    fn holds_unchecked_media(&self) -> bool {
+        self.delegate.holds_unchecked_media()
+    }
+
     fn fixed_gold_policy_delegate(&self) -> Option<Arc<dyn LLMProvider>> {
         Some(self.delegate.clone())
     }

@@ -75,6 +75,10 @@ impl RoleReasoningProvider {
 
 #[async_trait]
 impl LLMProvider for RoleReasoningProvider {
+    fn holds_unchecked_media(&self) -> bool {
+        self.inner.holds_unchecked_media()
+    }
+
     fn default_compression_reasoning_effort(&self, _model: &str) -> Option<ReasoningEffort> {
         Some(self.reasoning_effort)
     }

@@ -1,24 +1,13 @@
-use std::{future::Future, time::Duration};
-
 use async_trait::async_trait;
-use bamboo_agent_core::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
+use bamboo_agent_core::{Tool, ToolCtx, ToolError, ToolOutcome};
 use serde::Deserialize;
-use serde_json::{json, Value};
+use serde_json::json;
 
 use super::exec_command::{
-    owned_exec, owner_session, poll_result, read_retained_output, yield_duration, EmptyPoll,
+    owned_exec, owner_session, poll_result, read_retained_output, yield_duration,
 };
 
 const MAX_INPUT_BYTES: usize = 64 * 1024;
-
-tokio::task_local! {
-    static DEFER_EMPTY_POLL_ADVISORY: ();
-}
-
-/// The runner will resolve the logical result through [`continue_empty_poll`].
-pub async fn defer_empty_poll_advisory<F: Future>(dispatch: F) -> F::Output {
-    DEFER_EMPTY_POLL_ADVISORY.scope((), dispatch).await
-}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,92 +23,8 @@ struct WriteStdinArgs {
     eof: bool,
 }
 
-/// Honor a longer empty poll or continue a quiet one within the runner's
-/// tool deadline. A deferred poll counts only when this call delivers a result.
-pub async fn continue_empty_poll(
-    owner: &str,
-    tool_call_id: &str,
-    arguments: &Value,
-    mut previous: ToolResult,
-    elapsed: Duration,
-    remaining: Duration,
-) -> ToolOutcome {
-    if !previous.success || !previous.images.is_empty() {
-        return ToolOutcome::Completed(previous);
-    }
-    let (Ok(args), Ok(mut result)) = (
-        WriteStdinArgs::deserialize(arguments),
-        serde_json::from_str::<Value>(&previous.result),
-    ) else {
-        return ToolOutcome::Completed(previous);
-    };
-    if args.output_offset.is_some()
-        || !args.chars.is_empty()
-        || args.eof
-        || result["session_id"].as_str() != Some(args.session_id.as_str())
-        || result["status"] != "running"
-        || result["output"] != ""
-        || result.get("output_omitted_bytes").is_some()
-        || result.get("error").is_some()
-        || result["polling"]["exit_observed"] != false
-    {
-        return ToolOutcome::Completed(previous);
-    }
-    let Some(shell) = owned_exec(owner, &args.session_id) else {
-        return ToolOutcome::Completed(previous);
-    };
-    let state = shell.polled.as_ref().expect("validated exec session");
-    let wait = match args
-        .yield_time_ms
-        .filter(|requested| *requested > yield_duration(Some(*requested)))
-    {
-        Some(requested) => remaining.min(Duration::from_millis(requested).saturating_sub(elapsed)),
-        None => Duration::ZERO,
-    };
-    let deadline = if wait.is_zero() {
-        None
-    } else {
-        tokio::time::Instant::now().checked_add(wait)
-    };
-    if let Some(deadline) = deadline {
-        if let Ok(Some(_interaction)) = tokio::time::timeout_at(deadline, async {
-            let guard = state.interaction.lock().await;
-            // An interactive command may need the next model turn to send input.
-            if shell.stdin_is_open().await {
-                return None;
-            }
-            owned_exec(owner, &args.session_id).map(|_| guard)
-        })
-        .await
-        {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if let Ok(wait_ms) = u64::try_from(remaining.as_millis()) {
-                return poll_result(
-                    &shell,
-                    wait_ms,
-                    args.max_output_tokens,
-                    Some(EmptyPoll::Continue(tool_call_id)),
-                )
-                .await;
-            }
-        }
-    }
-    if let Some(advisory) = state.finish_empty_poll(tool_call_id).await {
-        result["polling"]["advisory"] = json!(advisory);
-        previous.result = result.to_string();
-    }
-    ToolOutcome::Completed(previous)
-}
-
 /// Send input to an owned exec session or read from its output cursor.
-///
-/// An ordinary Root waiting for a non-interactive command to exit should prefer
-/// `SubAgent` with `intent=wait` and `target` set to the `session_id` returned by
-/// `exec_command`. The wait reports the exit code and a bounded output snapshot,
-/// preserving the unread output cursor for this tool.
-///
-/// Use this tool for interactive input, EOF, interrupts, or unread output.
-/// Callers without the Host wait route can poll for exit status with empty `chars`.
+/// Empty input waits once for the requested bounded interval.
 #[derive(Default)]
 pub struct WriteStdinTool;
 
@@ -136,14 +41,14 @@ impl Tool for WriteStdinTool {
     }
 
     fn description(&self) -> &str {
-        "Continue a process started by this session's exec_command using its returned session_id. Empty chars waits for output and exit status. Silence and exit_observed are advisory. Use terminal status and exit code to verify completion. After three empty polls, reassess the command. A sole empty poll with closed stdin can wait longer. Nonempty chars sends exact bytes to the interactive pipe, eof=true closes it, and a lone Ctrl-C (\\u0003) stops the process. When exec_command returns output_log, use output_offset with its session_id to read the retained log without advancing the regular output cursor."
+        "Continue a process started by this session's exec_command using its returned session_id. Omit chars or pass an empty string to wait up to yield_time_ms and read new output and status. Silence and exit_observed are advisory. Use terminal status and exit code to verify completion. If still running, decide whether to wait again, investigate, or stop it. Nonempty chars sends exact bytes to the interactive pipe, eof=true closes it, and a lone Ctrl-C (\\u0003) stops the process. When exec_command returns output_log, use output_offset with its session_id to read the retained log without advancing the regular output cursor."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
         json!({"type":"object","properties":{
             "session_id":{"type":"string","description":"Handle returned by exec_command in this same session"},
             "chars":{"type":"string","description":"Exact stdin bytes; empty or omitted waits/polls. A lone Ctrl-C stops the process"},
-            "yield_time_ms":{"type":"integer","description":"Wait before yielding again, in milliseconds. Default 10000. An unattended empty poll can wait longer than 30000 within the runner's tool deadline."},
+            "yield_time_ms":{"type":"integer","description":"Wait before yielding again, default 10000, clamped to 250..30000 ms"},
             "max_output_tokens":{"type":"integer","description":"Output string budget, default 2000, capped at 8192; four JSON-encoded bytes per token including quotes and escapes. Status/session/exit metadata is additional"},
             "eof":{"type":"boolean","description":"Close the stdin pipe after sending chars"},
             "output_offset":{"type":"integer","minimum":0,"description":"Immediately read a retained log page at this normalized UTF-8 byte offset, starting at output_log.start_offset. Use output_log.next_offset for the next page while it is below output_log.end_offset. If a page cannot advance, increase the page or session output budget. Omit stdin, EOF and yield arguments for log reads."}
@@ -188,16 +93,10 @@ impl Tool for WriteStdinTool {
         // that already obtained an Arc while another poll was completing.
         let _interaction = state.interaction.lock().await;
         state.check_command(owner, parsed.command_id, false)?;
-        let empty_poll = if parsed.chars.is_empty() && !parsed.eof {
-            Some(if DEFER_EMPTY_POLL_ADVISORY.try_with(|_| ()).is_ok() {
-                EmptyPoll::Defer(&ctx.tool_call_id)
-            } else {
-                EmptyPoll::Deliver
-            })
-        } else {
+        let empty_poll = parsed.chars.is_empty() && !parsed.eof;
+        if !empty_poll {
             state.reset_poll_advisory().await;
-            None
-        };
+        }
         let mut wait_ms = yield_duration(parsed.yield_time_ms);
         if parsed.chars == "\u{3}" {
             if state.is_headless() {

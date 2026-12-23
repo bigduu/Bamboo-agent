@@ -365,6 +365,10 @@ impl AgentRunner {
             self.last_critical_events
                 .retain(|existing| subagent_lifecycle_key(existing) != Some(key));
         }
+        if matches!(&event, AgentEvent::ImageRequestStatus { .. }) {
+            self.last_critical_events
+                .retain(|existing| !matches!(existing, AgentEvent::ImageRequestStatus { .. }));
+        }
         if matches!(&event, AgentEvent::UpstreamConnectionRetry { .. }) {
             self.last_critical_events
                 .retain(|existing| !matches!(existing, AgentEvent::UpstreamConnectionRetry { .. }));
@@ -386,6 +390,28 @@ impl AgentRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn image_request_status_replaces_only_the_previous_image_observation() {
+        use bamboo_agent_core::agent::events::ImageDispatch;
+        let mut runner = AgentRunner::new();
+        runner.push_critical_event(started("child-1", "child"));
+        for chat in [ImageDispatch::Held, ImageDispatch::Attempted] {
+            let event = AgentEvent::ImageRequestStatus {
+                session_id: "fixture".to_owned(),
+                run_id: None,
+                chat,
+                vision: ImageDispatch::NotAttempted,
+            }
+            .bind_connection_retry_run(&runner.run_id);
+            assert_eq!(event.session_id(), Some("fixture"));
+            runner.push_critical_event(event);
+        }
+        assert!(matches!(runner.last_critical_events.as_slice(), [
+            AgentEvent::SubAgentStarted {..},
+            AgentEvent::ImageRequestStatus {chat: ImageDispatch::Attempted,run_id: Some(id), ..}
+        ] if id == &runner.run_id));
+    }
 
     #[test]
     fn connection_retry_replays_only_the_latest_observation() {

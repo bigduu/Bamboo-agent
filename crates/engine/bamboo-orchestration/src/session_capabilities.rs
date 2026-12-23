@@ -193,7 +193,6 @@ impl SessionCapabilities {
             ],
             ProjectManager if self.host.manager_scope == Some(ManagerScope::Workspace) => &[
                 "direct_child",
-                "own_process",
                 "ticket_changed",
                 "ticket_accepted",
                 "approval_resolved",
@@ -207,12 +206,7 @@ impl SessionCapabilities {
                 "approval_resolved",
                 "question_answered",
             ],
-            Root | Worker => &[
-                "direct_child",
-                "own_task",
-                "own_process",
-                "workspace_delivery",
-            ],
+            Root | Worker => &["direct_child", "own_task", "workspace_delivery"],
             Child => &["direct_child"],
             TicketWorker | RestrictedChild => &[],
         }

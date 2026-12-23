@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use crate::runtime::config::{AgentLoopConfig, ImageFallbackConfig, ImageFallbackMode};
 use crate::runtime::runner::round_lifecycle::{
-    auxiliary_output_limits, resolve_auxiliary_token_budget,
+    auxiliary_output_limits, image_request, resolve_auxiliary_token_budget,
 };
 use bamboo_agent_core::storage::AttachmentReader;
 use bamboo_agent_core::MessagePart;
@@ -38,6 +38,15 @@ pub(super) async fn apply_image_fallback_to_llm_messages(
 ) -> std::result::Result<(), AgentError> {
     #[cfg(not(windows))]
     let _ = attachment_reader;
+
+    if messages.iter().any(has_image_parts)
+        && llm.is_some_and(|provider| provider.holds_unchecked_media())
+    {
+        image_request::hold_vision();
+        return Err(AgentError::LLMNonRetryable(
+            bamboo_llm::masking::MEDIA_HOLD.into(),
+        ));
+    }
 
     // Reject missing targets and explicit opt-outs before dispatch or mutation.
     // The enclosing helper bounds provider resolution and the complete stream.
@@ -231,6 +240,9 @@ async fn rewrite_parts_via_vision(
                 };
                 let description = match description {
                     Ok(description) => description,
+                    Err(error) if error == bamboo_llm::masking::VISION_HOLD => {
+                        return Err(AgentError::LLMNonRetryable(error))
+                    }
                     Err(_) if options.failure_policy == VisionFailurePolicy::OmitImage => {
                         // Retain the legacy per-image degradation without
                         // echoing provider errors, partial text or source URLs.
@@ -262,15 +274,15 @@ async fn describe_image_via_llm(
     messages: &[Message],
     budget: Option<&TokenBudget>,
 ) -> std::result::Result<String, String> {
-    use bamboo_llm::provider::{
-        scope_completion_diagnostics, CompletionDiagnostics, LLMRequestOptions,
-    };
+    use bamboo_llm::provider::{scope_completion_diagnostics, LLMRequestOptions};
     let (max_output_tokens, window_room) = match budget {
         Some(budget) => auxiliary_output_limits(budget, messages)
             .ok_or("The image description request exceeds the configured Vision model window.")?,
         None => (None, None),
     };
-    let diagnostics = CompletionDiagnostics::default().with_model_window_limit(window_room);
+    let diagnostics =
+        bamboo_llm::provider::CompletionDiagnostics::default().with_model_window_limit(window_room);
+    let attempt = image_request::VisionAttempt::begin(diagnostics.clone());
     let options = LLMRequestOptions {
         request_purpose: Some("vision_description".into()),
         ..Default::default()
@@ -280,7 +292,11 @@ async fn describe_image_via_llm(
         llm.chat_stream_with_options(messages, &[], max_output_tokens, vision_model, Some(&options)),
     )
         .await
-        .map_err(|_| "Vision model request failed. Check the configured Vision provider; no image or partial description was sent to the main model.".to_string())?;
+        .map_err(|err| if bamboo_llm::masking::is_hold(&err){
+            bamboo_llm::masking::VISION_HOLD.to_owned()
+        }else{
+            "Vision model request failed. Check the configured Vision provider; no image or partial description was sent to the main model.".to_owned()
+        })?;
 
     use bamboo_llm::types::LLMChunk;
 
@@ -324,5 +340,67 @@ async fn describe_image_via_llm(
         );
         return Err(format!("Vision model returned an empty description (finish reason: {reason}); no image was sent to the main model."));
     }
+    attempt.complete();
     Ok(description)
+}
+
+#[tokio::test]
+async fn image_request_status_distinguishes_window_rejection_from_interruption() {
+    use bamboo_agent_core::{agent::events::ImageDispatch, AgentEvent};
+    use bamboo_llm::providers::OpenAIProvider;
+    use std::time::Duration;
+    use tokio_util::sync::CancellationToken;
+    use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_delay(Duration::from_secs(90)))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider: Arc<dyn LLMProvider> = Arc::new(
+        OpenAIProvider::new("fixture-key")
+            .with_base_url(server.uri())
+            .with_client(reqwest::Client::builder().no_proxy().build().unwrap()),
+    );
+    let messages = [Message::user("Describe this synthetic image")];
+    let mut small = TokenBudget::for_model(128_000);
+    small.max_input_tokens = Some(1);
+    let (events, mut rx) = tokio::sync::mpsc::channel(4);
+    let cancel = CancellationToken::new();
+    image_request::observe("small", &events, &cancel, async {
+        image_request::images(false);
+        let error = describe_image_via_llm(&provider, "test-model", &messages, Some(&small))
+            .await
+            .unwrap_err();
+        assert!(error.contains("window"));
+    })
+    .await;
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        AgentEvent::ImageRequestStatus {
+            vision: ImageDispatch::NotAttempted,
+            ..
+        }
+    ));
+    image_request::observe("interrupted", &events, &cancel, async {
+        image_request::images(false);
+        // Drop the in-flight description as an enclosing preparation deadline would.
+        tokio::select! {
+            result = describe_image_via_llm(&provider,"test-model",&messages,None) => panic!("unexpected completion: {result:?}"),
+            result = tokio::time::timeout(Duration::from_secs(30), async {
+                while !server.received_requests().await.unwrap().iter().any(|r| r.method.as_str()=="POST") {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }) => result.unwrap()
+        }
+    }).await;
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        AgentEvent::ImageRequestStatus {
+            chat: ImageDispatch::NotAttempted,
+            vision: ImageDispatch::Failed,
+            ..
+        }
+    ));
 }

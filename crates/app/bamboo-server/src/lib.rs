@@ -106,6 +106,8 @@
 
 #[cfg(test)]
 mod background_live_consumer_tests;
+#[cfg(all(test, unix))]
+mod legacy_exec_tests;
 
 pub mod acp_runtime;
 pub mod app_state;

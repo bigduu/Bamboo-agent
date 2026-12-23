@@ -60,11 +60,8 @@ struct CapturedOutput {
     preview_truncated: bool,
     background_observer: Option<(DateTime<Utc>, String)>,
     consecutive_empty_readouts: usize,
-    // Raw readouts still drive diagnostics. A write_stdin call can take two
-    // readouts before delivering its single result.
+    // Only empty write_stdin requests count toward the advisory.
     consecutive_empty_polls: usize,
-    pending_empty_poll: Option<Arc<str>>,
-    last_quiet_wait_poll_count: usize,
 }
 
 impl Default for CapturedOutput {
@@ -85,8 +82,6 @@ impl Default for CapturedOutput {
             background_observer: None,
             consecutive_empty_readouts: 0,
             consecutive_empty_polls: 0,
-            pending_empty_poll: None,
-            last_quiet_wait_poll_count: 0,
         }
     }
 }
@@ -113,38 +108,11 @@ impl CapturedOutput {
 
     fn reset_poll_advisory(&mut self) {
         self.consecutive_empty_polls = 0;
-        self.pending_empty_poll = None;
-        self.last_quiet_wait_poll_count = 0;
     }
 
     fn record_empty_poll(&mut self) -> Option<&'static str> {
         self.consecutive_empty_polls = self.consecutive_empty_polls.saturating_add(1);
         (self.consecutive_empty_polls == QUIET_POLL_ADVISORY_POLLS).then_some(QUIET_POLL_ADVISORY)
-    }
-
-    fn finish_pending_empty_poll(&mut self, call_id: &str) -> Option<&'static str> {
-        if self.pending_empty_poll.as_deref() == Some(call_id) {
-            self.pending_empty_poll = None;
-            self.record_empty_poll()
-        } else {
-            None
-        }
-    }
-
-    fn poll_advisory(&mut self, poll: EmptyPoll<'_>) -> Option<&'static str> {
-        match poll {
-            EmptyPoll::Deliver => {
-                self.pending_empty_poll = None;
-                self.record_empty_poll()
-            }
-            // A displaced or canceled call may have taken an internal
-            // readout but cannot claim the newer call's result.
-            EmptyPoll::Defer(call_id) => {
-                self.pending_empty_poll = Some(Arc::clone(call_id));
-                None
-            }
-            EmptyPoll::Continue(call_id) => self.finish_pending_empty_poll(call_id),
-        }
     }
 }
 
@@ -237,13 +205,6 @@ fn capture_range(buffer: &VecDeque<u8>, range: Range<usize>) -> Cow<'_, [u8]> {
         bytes.extend_from_slice(&tail[..range.end - head.len()]);
         Cow::Owned(bytes)
     }
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum EmptyPoll<'a> {
-    Deliver,
-    Defer(&'a Arc<str>),
-    Continue(&'a str),
 }
 
 /// Owner-checked completion without the shell, its permits, or its output.
@@ -486,28 +447,19 @@ impl PolledShellState {
         self.output.lock().await.reset_poll_advisory();
     }
 
-    pub(super) async fn finish_empty_poll(&self, call_id: &str) -> Option<&'static str> {
-        let mut output = self.output.lock().await;
-        if self.process_exited() || output.error.is_some() || output.completion.is_some() {
-            output.reset_poll_advisory();
-            return None;
-        }
-        output.finish_pending_empty_poll(call_id)
-    }
-
     #[cfg(test)]
     async fn take(&self, shell_id: &str, max_output_tokens: Option<usize>) -> ExecSessionResult {
-        self.take_poll(shell_id, max_output_tokens, None).await
+        self.take_poll(shell_id, max_output_tokens, false).await
     }
 
     async fn take_poll(
         &self,
         shell_id: &str,
         max_output_tokens: Option<usize>,
-        poll: Option<EmptyPoll<'_>>,
+        empty_poll: bool,
     ) -> ExecSessionResult {
         let mut output = self.output.lock().await;
-        self.take_locked(&mut output, shell_id, max_output_tokens, poll)
+        self.take_locked(&mut output, shell_id, max_output_tokens, empty_poll)
     }
 
     fn take_locked(
@@ -515,7 +467,7 @@ impl PolledShellState {
         output: &mut CapturedOutput,
         shell_id: &str,
         max_output_tokens: Option<usize>,
-        poll: Option<EmptyPoll<'_>>,
+        empty_poll: bool,
     ) -> ExecSessionResult {
         let exit_observed = self.process_exited();
         // Count captured bytes, including bytes omitted by either cap, rather
@@ -526,8 +478,10 @@ impl PolledShellState {
             {
                 output.reset_poll_advisory();
                 None
+            } else if empty_poll {
+                output.record_empty_poll()
             } else {
-                poll.and_then(|poll| output.poll_advisory(poll))
+                None
             };
         let polling = output.completion.is_none().then(|| {
             output.consecutive_empty_readouts = if had_output {
@@ -592,8 +546,6 @@ fn encoded_output_budget(max_output_tokens: Option<usize>) -> usize {
 pub struct BackgroundExecJob {
     shell: Arc<bash_runtime::ShellSession>,
 }
-
-pub const WAIT_FOR_EXEC_DISPLAY: &str = "runtime_control:waiting_for_exec";
 
 pub(super) fn owned_exec(owner: &str, handle: &str) -> Option<Arc<bash_runtime::ShellSession>> {
     owned_shell(owner, handle).filter(|shell| {
@@ -725,23 +677,6 @@ pub async fn exec_wait_target(owner: &str, handle: &str) -> Option<bool> {
     Some(!shell.stdin_is_open().await)
 }
 
-/// Recommend a wait only while an owned command is still running. Unread
-/// terminal output remains available through the normal pull-session cursor.
-pub fn exec_wait_target_is_ready(owner: &str, handle: &str) -> bool {
-    owned_exec(owner, handle).is_some_and(|shell| {
-        shell.status() == "running"
-            && shell.stdin_is_known_closed()
-            && shell.polled.as_ref().is_some_and(|capture| {
-                !capture.process_exited()
-                    && !capture.background_monitor.load(Ordering::Acquire)
-                    && capture
-                        .output
-                        .try_lock()
-                        .is_ok_and(|output| output.completion.is_none())
-            })
-    })
-}
-
 /// Reading the preview does not advance the tool's ordinary output cursor.
 #[derive(Debug)]
 pub struct BackgroundExecObservation {
@@ -827,7 +762,7 @@ impl BackgroundExecJob {
             }
             let mut snapshot = output.clone();
             drop(output);
-            let result = state.take_locked(&mut snapshot, &self.shell.id, Some(1024), None);
+            let result = state.take_locked(&mut snapshot, &self.shell.id, Some(1024), false);
             return bamboo_agent_core::BashCompletionInfo {
                 session_id: self.session_id().to_owned(),
                 bash_id: self.id().to_owned(),
@@ -862,29 +797,6 @@ pub fn reserve_background_job(owner: &str, handle: &str) -> Option<BackgroundExe
         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
         .ok()?;
     Some(BackgroundExecJob { shell })
-}
-
-/// Reserve a same-run wait only after the model has received the quiet
-/// advisory and followed it with another empty poll of this owned command.
-/// Each wait needs a newly delivered empty poll, including after a wait ceiling.
-pub async fn reserve_quiet_exec_job(owner: &str, handle: &str) -> Option<BackgroundExecJob> {
-    let job = reserve_background_job(owner, handle)?;
-    if job.shell.stdin_is_open().await {
-        return None;
-    }
-    let state = job.shell.polled.as_ref().expect("validated exec capture");
-    let mut output = state.output.lock().await;
-    let poll_count = output.consecutive_empty_polls;
-    let new_output = !output.bytes.is_empty() || output.omitted_bytes > 0;
-    if poll_count <= QUIET_POLL_ADVISORY_POLLS
-        || poll_count <= output.last_quiet_wait_poll_count
-        || (output.completion.is_none() && new_output)
-    {
-        return None;
-    }
-    output.last_quiet_wait_poll_count = poll_count;
-    drop(output);
-    Some(job)
 }
 
 /// Bound the serialized `output` string, including its JSON quotes and escapes.
@@ -1048,7 +960,7 @@ pub(super) async fn poll_result(
     shell: &bash_runtime::ShellSession,
     yield_time_ms: u64,
     max_output_tokens: Option<usize>,
-    empty_poll: Option<EmptyPoll<'_>>,
+    empty_poll: bool,
 ) -> ToolOutcome {
     let state = shell.polled.as_ref().expect("validated exec session");
     shell.wait_for_polled_output(yield_time_ms).await;
@@ -1131,7 +1043,7 @@ async fn take_initial_result(
     before_commit();
     // Delivery errors must leave the output cursor untouched for cleanup.
     let terminal = shell.deliver_initial().map_err(ToolError::Execution)?;
-    let mut result = state.take_locked(&mut output, &shell.id, max_output_tokens, None);
+    let mut result = state.take_locked(&mut output, &shell.id, max_output_tokens, false);
     if let Some(status) = terminal {
         result.session_id = None;
         result.polling = None;
@@ -1244,7 +1156,7 @@ impl Tool for ExecCommandTool {
          Send independent checks as separate tool calls in the same response. \
          Inspect a result before choosing any command that depends on it. \
          Keep builds and tests you need to verify attached to this call. \
-         A running command returns a session_id. An ordinary Root with SubAgent can wait for a non-interactive command using intent=wait and that exact session_id. Use write_stdin for interactive input or output and exit status when needed. After an admitted background wait the Host returns the result automatically. Do not poll a quiet handle repeatedly. \
+         A running command returns a session_id. Use write_stdin with that session_id to check progress, wait for exit, send input, or stop the command. Inspect the output and decide whether to keep waiting or investigate. \
          Preserve the command's own exit status when piping test output. \
          interactive=true keeps a stdin pipe open for input. Output is bounded and reports omitted bytes. Set retain_output=true when you need to inspect a long log after the run."
     }

@@ -39,11 +39,13 @@ fn apply(current: &mut Value, base: &Value, changes: &Value) -> Result<(), ()> {
 }
 
 pub async fn patch_typed_section(
+    req: actix_web::HttpRequest,
     state: web::Data<AppState>,
     path: web::Path<String>,
     edit: web::Json<SectionEdit>,
 ) -> Result<HttpResponse, AppError> {
     let id = section_id(&path)?;
+    super::sections::require_policy_owner(&state, &req, id).await?;
     if !id.allows_generic_edit() {
         return Err(AppError::BadRequest(
             "use the dedicated settings endpoint".into(),
@@ -53,6 +55,7 @@ pub async fn patch_typed_section(
         .refresh_for_edit(id)
         .await
         .map_err(map_mutation_error)?;
+    super::sections::require_policy_owner(&state, &req, id).await?;
     if current.status != SectionStatus::Healthy {
         return Err(AppError::BadRequest(
             "repair the settings file before editing".into(),
@@ -67,10 +70,9 @@ pub async fn patch_typed_section(
     }
     // The typed writer compares the disk contents again under its file lock,
     // including edits made before the watcher has delivered a change event.
-    let committed = state
-        .put_ordinary_section(id, current.revision, candidate)
-        .await
-        .map_err(map_mutation_error)?;
+    let committed =
+        super::sections::commit_ordinary_section(&state, &req, id, current.revision, candidate)
+            .await?;
     Ok(HttpResponse::Ok().json(committed))
 }
 

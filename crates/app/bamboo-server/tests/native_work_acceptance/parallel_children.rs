@@ -220,6 +220,33 @@ async fn exercise_parent(queued_and_batched: bool) {
     assert!(armed.child_session_ids.contains(&three));
     wait_for_idle_child(&state, &one).await;
     wait_for_idle_child(&state, &two).await;
+    // An exact contribution outranks work on a prerequisite, unless the
+    // author has a queued assignment. A claim alone carries no weight.
+    use bamboo_storage::v2::team_board::{Action, Kind};
+    let (direct, prior) = if queued_and_batched {
+        (&two, &one)
+    } else {
+        (&one, &two)
+    };
+    for (id, key, kind) in [
+        (prior, "apply/claim", Kind::Claim),
+        (prior, "one", Kind::Contract),
+        (direct, "apply/tests", Kind::Evidence),
+    ] {
+        let child = state.storage.load_session(id).await.unwrap().unwrap();
+        state
+            .session_store
+            .team_board(
+                &(&child).into(),
+                Action::Post {
+                    key: key.into(),
+                    kind,
+                    text: "private-team-text".into(),
+                },
+            )
+            .await
+            .unwrap();
+    }
     if queued_and_batched {
         // Stage an assignment without activating it. The previous run still
         // says completed, but its Child is already spoken for.
@@ -245,6 +272,9 @@ async fn exercise_parent(queued_and_batched: bool) {
     assert_eq!(work["ready_task_ids"], json!(["apply"]));
     assert_eq!(work["blocked_task_ids"], json!(["combine"]));
     assert_eq!(work["assignments"][0]["task_id"], "apply");
+    assert_eq!(work["assignments"][0]["target"], one, "{work}");
+    assert_eq!(work["reusable_targets"][0], one, "{work}");
+    assert!(!work.to_string().contains("private-team-text"));
     assert!(work["reusable_targets"]
         .as_array()
         .unwrap()
@@ -266,6 +296,15 @@ async fn exercise_parent(queued_and_batched: bool) {
     assert_eq!(matches.len(), 2);
     let selected = matches.iter().find(|row| row["target"] == one).unwrap();
     assert_eq!(selected["match"]["route"], "continue_assignment");
+    assert_eq!(
+        selected["match"]["contribution"],
+        if queued_and_batched {
+            "dependency"
+        } else {
+            "task"
+        },
+        "{work}"
+    );
     let target = targets.iter().find(|id| *id == &one).unwrap();
     let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
     assert_eq!(
@@ -632,7 +671,11 @@ async fn open_parent(
         Box::pin(native_work::host_with_limits(
             &path,
             provider.clone(),
-            20,
+            if std::env::var("BAMBOO_TEST_TEN_MINUTE_COMMAND").as_deref() == Ok("1") {
+                24
+            } else {
+                20
+            },
             3,
         ))
         .await,
@@ -662,8 +705,6 @@ async fn open_parent(
     (state, root, requests, parent)
 }
 
-// Built-in instructions travel with the callable schema. Check the actual
-// provider request so a missing or shortened description cannot hide the wait.
 fn assert_command_wait_guidance(request: &native_work::ModelRequest) {
     let command = request
         .tools
@@ -671,27 +712,19 @@ fn assert_command_wait_guidance(request: &native_work::ModelRequest) {
         .find(|tool| tool.function.name == "exec_command")
         .expect("exec_command offered to the Root");
     let description = &command.function.description;
-    let no_poll = "Do not poll a quiet handle repeatedly";
-    for instruction in [
-        "intent=wait",
-        "the Host returns the result automatically",
-        no_poll,
-    ] {
-        assert!(description.contains(instruction), "missing {instruction}");
-    }
-    assert!(
-        !request
-            .messages
-            .iter()
-            .any(|message| message.role == Role::System && message.content.contains(no_poll)),
-        "command guidance duplicated in the system prompt"
-    );
+    assert!(description.contains("write_stdin"));
+    assert!(!description.contains("intent=wait"));
+    assert!(!description.contains("returns the result automatically"));
+    assert!(!request
+        .messages
+        .iter()
+        .any(|message| message.content.contains("Exit-wait session IDs:")));
 }
 
 // Set BAMBOO_TEST_TEN_MINUTE_COMMAND=1 to run the same Host path with
 // the original ten-minute duration. The ordinary suite uses a short sleep.
 #[actix_web::test]
-async fn quiet_command_resumes_after_one_wait_without_model_polls() {
+async fn quiet_command_stays_with_the_model_until_write_stdin_collects_exit() {
     let home = tempfile::tempdir().unwrap();
     let (state, root, mut requests, parent) = open_parent(home.path()).await;
     assert_command_wait_guidance(&parent);
@@ -724,18 +757,38 @@ async fn quiet_command_resumes_after_one_wait_without_model_polls() {
         }}),
     );
 
-    // Inspect the very next provider request. A polling or intermediate
-    // turn must fail here, even if the command would eventually succeed.
-    let resumed = tokio::time::timeout(duration + WAIT + WAIT, requests.recv())
-        .await
-        .expect("command did not resume the Root")
-        .expect("provider stream closed");
+    let mut current = next_turn(&mut requests).await;
     assert!(
-        resumed.messages.iter().any(|message| {
-            message.content.contains("Host condition result") && message.content.contains(handle)
+        current.messages.iter().any(|message| {
+            message.tool_call_id.as_deref() == Some("quiet-wait")
+                && message.tool_success == Some(false)
         }),
-        "expected the command receipt on the first resumed turn"
+        "a live process cannot be used to suspend a new turn"
     );
+    let mut calls = vec!["exec_command", "SubAgent"];
+    let resumed = loop {
+        let id = format!("collect-{}", calls.len());
+        calls.push("write_stdin");
+        model_tool(
+            current,
+            &id,
+            "write_stdin",
+            json!({
+                "session_id":handle,"chars":"","yield_time_ms":30_000
+            }),
+        );
+        current = tokio::time::timeout(Duration::from_secs(30) + WAIT, requests.recv())
+            .await
+            .expect("write_stdin did not yield")
+            .expect("provider stream closed");
+        let result = model_tool_result(&current, &id);
+        if result["status"] != "running" {
+            assert_eq!(result["exit_code"], 0);
+            break current;
+        }
+        assert_eq!(result["session_id"], handle);
+        assert!(started.elapsed() < duration + WAIT);
+    };
     assert!(started.elapsed() >= duration);
     resumed
         .reply
@@ -744,72 +797,26 @@ async fn quiet_command_resumes_after_one_wait_without_model_polls() {
     wait_for_idle_child(&state, &root.id).await;
 
     let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
-    let calls: Vec<_> = saved
+    let actual: Vec<_> = saved
         .messages
         .iter()
         .filter_map(|message| message.tool_calls.as_ref())
         .flatten()
         .map(|call| call.function.name.as_str())
         .collect();
-    assert_eq!(calls, ["exec_command", "SubAgent"]);
-    let receipts: Vec<_> = saved
-        .messages
-        .iter()
-        .filter_map(|message| message.metadata.as_ref()?.get("condition_receipt"))
-        .collect();
-    assert_eq!(receipts.len(), 1);
-    let receipt = receipts[0];
-    assert_eq!(receipt["request"]["conditions"][0]["target"], handle);
-    assert_eq!(receipt["observations"], json!(["satisfied"]));
-    assert_eq!(receipt["timed_out"], false);
-    assert_eq!(receipt["satisfied"], true);
+    assert_eq!(actual, calls);
+    assert!(saved.messages.iter().all(|message| {
+        message.metadata.as_ref().is_none_or(|meta| {
+            meta["condition_receipt"].is_null() && meta["runtime_kind"] != "background_exec_wait"
+        })
+    }));
     assert_eq!(saved.last_run_status().as_deref(), Some("completed"));
     assert!(requests.try_recv().is_err());
     state.shutdown().await;
 }
 
-// Keep the check independent of the model's own Task status. The Host
-// observes a real command in this Root, with no seeded receipt.
-async fn start_report_check(root: &Session) -> String {
-    use bamboo_agent_core::{Tool, ToolCtx};
-    let mut context = ToolCtx::none("report-check");
-    context.session_id = Some(Arc::from(root.id.as_str()));
-    let ToolOutcome::Completed(command) = bamboo_tools::tools::ExecCommandTool::new()
-        .invoke(json!({"cmd":"sleep 1","yield_time_ms":100}), context)
-        .await
-        .unwrap()
-    else {
-        panic!("Expected a non-interactive command")
-    };
-    let output: Value = serde_json::from_str(&command.result).unwrap();
-    output["session_id"]
-        .as_str()
-        .expect("process handle")
-        .to_owned()
-}
-
-async fn collect_report_check(root: &Session, handle: &str) {
-    use bamboo_agent_core::{Tool, ToolCtx};
-    let mut context = ToolCtx::none("report-output");
-    context.session_id = Some(Arc::from(root.id.as_str()));
-    let ToolOutcome::Completed(output) = bamboo_tools::tools::WriteStdinTool::new()
-        .invoke(
-            json!({"session_id":handle,"chars":"","yield_time_ms":5000}),
-            context,
-        )
-        .await
-        .unwrap()
-    else {
-        panic!("Expected a final process outcome")
-    };
-    assert_eq!(
-        serde_json::from_str::<Value>(&output.result).unwrap()["exit_code"],
-        0
-    );
-}
-
 #[actix_web::test]
-async fn condition_wait_survives_the_tool_boundary_and_exposes_delivery_without_polling() {
+async fn task_wait_survives_the_tool_boundary_without_claiming_verified_delivery() {
     let home = tempfile::tempdir().unwrap();
     let (state, root, mut requests, parent) = open_parent(home.path()).await;
     model_tool(
@@ -832,28 +839,25 @@ async fn condition_wait_survives_the_tool_boundary_and_exposes_delivery_without_
             && m.tool_success == Some(false)
             && m.content.contains("independent delivery observation")
     }));
-    let check = start_report_check(&root).await;
     model_tool(
         rejected,
         "wait-for-proof",
         "SubAgent",
         json!({"intent":"wait","until":{
-        "deadline_ms":15000,"delivery":true,"conditions":[
-            {"kind":"task_completed","target":"proof"},
-            {"kind":"process_succeeded","target":check}
+        "deadline_ms":15000,"conditions":[
+            {"kind":"task_completed","target":"proof"}
         ]}}),
     );
     let resumed = next_turn(&mut requests).await;
-    collect_report_check(&root, &check).await;
     assert!(resumed.messages.iter().any(|m|m.content.contains("Host condition result")&&m.content.contains("satisfied")), "wait receipt {:?}",resumed.messages.iter().filter(|m|m.tool_call_id.as_deref()==Some("wait-for-proof")).map(|m|&m.content).collect::<Vec<_>>());
     resumed
         .reply
-        .send(LLMChunk::Token("Report verified".into()))
+        .send(LLMChunk::Token("Task completed.".into()))
         .unwrap();
     wait_for_idle_child(&state, &root.id).await;
     let session = state.storage.load_session(&root.id).await.unwrap().unwrap();
     let snapshot = bamboo_orchestration::status::snapshot(&session, chrono::Utc::now());
-    assert_eq!(snapshot["delivery_status"], "verified", "{snapshot}");
+    assert_eq!(snapshot["delivery_status"], "untracked", "{snapshot}");
     assert!(snapshot["wait"].is_null());
     assert_eq!(
         session
@@ -1012,17 +1016,16 @@ async fn condition_wait_exposes_its_deadline_and_duplicate_boot_recovery_resumes
         parent,
         "plan",
         "Task",
-        json!({"tasks":[{"id":"proof","content":"Verify report","status":"pending"}]}),
+        json!({"tasks":[{"id":"proof","content":"Verify report","status":"pending"},{"id":"draft","content":"Draft report","status":"completed"}]}),
     );
-    let check = start_report_check(&root).await;
     model_tool(
         next_turn(&mut requests).await,
         "waiting",
         "SubAgent",
         json!({"intent":"wait","until":{
-        "deadline_ms":4500,"delivery":true,"conditions":[
+        "deadline_ms":4500,"conditions":[
             {"kind":"task_completed","target":"proof"},
-            {"kind":"process_succeeded","target":check}
+            {"kind":"task_completed","target":"draft"}
         ]}}),
     );
     let uri = format!("/api/v1/sessions/{}/orchestration", root.id);
@@ -1044,7 +1047,7 @@ async fn condition_wait_exposes_its_deadline_and_duplicate_boot_recovery_resumes
     .await
     .unwrap();
     assert_eq!(snapshot["wait"]["reason"], "conditions");
-    assert_eq!(snapshot["wait"]["waited_on"], json!(["proof", check]));
+    assert_eq!(snapshot["wait"]["waited_on"], json!(["proof", "draft"]));
     let saved = state.storage.load_session(&root.id).await.unwrap().unwrap();
     let summary = bamboo_orchestration::status::bounded_wait(&saved, chrono::Utc::now()).unwrap();
     assert_eq!(summary["wait"]["reason"], "conditions");
@@ -1055,7 +1058,7 @@ async fn condition_wait_exposes_its_deadline_and_duplicate_boot_recovery_resumes
     assert!(!summary.to_string().contains("proof"));
     assert!(summary["wait"].get("until").is_none());
     assert!(snapshot["wait"]["next_deadline"].is_string());
-    assert_eq!(snapshot["delivery_status"], "awaiting_evidence");
+    assert_eq!(snapshot["delivery_status"], "untracked");
     let stop = tokio_util::sync::CancellationToken::new();
     state
         .child_completion_coordinator
@@ -1072,13 +1075,12 @@ async fn condition_wait_exposes_its_deadline_and_duplicate_boot_recovery_resumes
         .unwrap();
     wait_for_idle_child(&state, &root.id).await;
     let snapshot: Value = test::call_and_read_body_json(&app, observe()).await;
-    collect_report_check(&root, &check).await;
     assert_eq!(snapshot["last_wait"]["timed_out"], true, "{snapshot}");
     assert_eq!(
         snapshot["last_wait"]["observations"],
         json!(["pending", "satisfied"])
     );
-    assert_eq!(snapshot["delivery_status"], "completed_with_open_loops");
+    assert_eq!(snapshot["delivery_status"], "untracked");
     let session = state.storage.load_session(&root.id).await.unwrap().unwrap();
     assert_eq!(
         session
