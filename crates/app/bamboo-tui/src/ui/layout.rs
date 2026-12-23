@@ -3938,7 +3938,7 @@ mod tests {
         description: impl Into<String>,
     ) -> CommandPaletteEntry {
         let name = name.into();
-        CommandPaletteEntry::Server(CommandItem {
+        CommandPaletteEntry::Server(Box::new(CommandItem {
             id: format!("{command_type}:{name}"),
             display_name: name.clone(),
             name,
@@ -3947,7 +3947,7 @@ mod tests {
             category: None,
             tags: None,
             metadata: serde_json::json!({ "source": source }),
-        })
+        }))
     }
 
     fn line_text(line: &Line<'_>) -> String {

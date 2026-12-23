@@ -152,9 +152,11 @@ impl McpToolExecutor {
         mut text: String,
         structured_content: &McpStructuredContent,
     ) -> String {
-        let Some(value) = structured_content.to_json_value() else {
+        let Some(mut value) = structured_content.to_json_value() else {
             return text;
         };
+        // Keep the text fallback stable when Cargo unifies serde_json/preserve_order.
+        value.sort_all_objects();
         let encoded = serde_json::to_string(&value)
             .unwrap_or_else(|error| format!("[unserializable structured content: {error}]"));
         if text.trim() == encoded {

@@ -748,7 +748,10 @@ impl AgentBuilder {
                 mcp_manager
                     .start_server(server_config.clone())
                     .await
-                    .map_err(|source| SdkError::McpServerStart { server_id, source })?;
+                    .map_err(|source| SdkError::McpServerStart {
+                        server_id: server_id.into_boxed_str(),
+                        source,
+                    })?;
             }
             Some(Arc::new(McpToolExecutor::new(
                 mcp_manager.clone(),
