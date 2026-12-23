@@ -9520,19 +9520,14 @@ async fn compact_owned_inspection_correction_and_control_keep_one_logical_child(
             assert_eq!(payload["permission"]["status"], "none");
         }
         if query == "messages" {
-            assert_eq!(payload["messages"].as_array().unwrap().len(), 1);
-            let cursor = payload["next_cursor"].as_str().unwrap();
-            let page = invoke_completed(
-                &h.tool,
-                json!({"intent":"inspect", "target":h.child_session_id,
-                "message":json!({"view":"messages", "cursor":cursor}).to_string()}),
-                subagent_test_ctx(&h.parent_session_id, "compact-page"),
-            )
-            .await
-            .unwrap();
-            let page: serde_json::Value = serde_json::from_str(&page.result).unwrap();
-            assert_eq!(page["messages"][0]["index"], 1);
-            assert_eq!(page["messages"][0]["content_preview"], "initial assignment");
+            assert_eq!(payload["messages"].as_array().unwrap().len(), 3);
+            assert_eq!(payload["messages"][1]["index"], 1);
+            assert_eq!(
+                payload["messages"][1]["content_preview"],
+                "initial assignment"
+            );
+            assert_eq!(payload["messages"][2]["content_preview"], "initial answer");
+            assert!(payload["next_cursor"].is_null());
         }
         if query == "result" {
             assert_eq!(payload["text"], "initial answer");
@@ -9770,6 +9765,85 @@ async fn compact_result_adapts_page_size_and_keeps_cursor_snapshot_checks() {
     )
     .await;
     assert!(error.is_err());
+}
+
+#[tokio::test]
+async fn compact_messages_pack_snapshot_pages_within_wire_and_token_limits() {
+    use bamboo_compression::TokenCounter;
+    let h = build_test_harness_with_storage(None, None, true).await;
+    let mut child = h
+        .storage
+        .load_session(&h.child_session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..18 {
+        child.add_message(Message::assistant("\\".repeat(600), None));
+    }
+    child.metadata_version += 1;
+    h.storage.save_session(&child).await.unwrap();
+    let counter = bamboo_compression::TiktokenTokenCounter::default();
+    let mut sizes = vec![];
+    for cap in [None, Some(512), Some(1)] {
+        let total = child.messages.len();
+        let mut index = 0;
+        let mut cursor: Option<String> = None;
+        loop {
+            let query = cursor.as_ref().map_or_else(
+                || "messages".to_string(),
+                |cursor| json!({"view":"messages","cursor":cursor}).to_string(),
+            );
+            let id = "compact-snapshot";
+            let result = bamboo_agent_core::tools::scope_tool_output_cap(
+                &h.parent_session_id,
+                id,
+                cap,
+                invoke_completed(
+                    &h.tool,
+                    json!({"intent":"inspect","target":h.child_session_id,"message":query}),
+                    subagent_test_ctx(&h.parent_session_id, id),
+                ),
+            )
+            .await;
+            if cap == Some(1) {
+                assert!(result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("max_tool_output_tokens"));
+                break;
+            }
+            let result = result.unwrap();
+            assert!(serde_json::to_vec(&result).unwrap().len() <= 8192);
+            assert!(cap.is_none_or(|limit| counter.count_text(&result.result) <= limit));
+            let page: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+            assert_eq!(page["snapshot_message_count"], total);
+            let messages = page["messages"].as_array().unwrap();
+            assert!(!messages.is_empty());
+            if cursor.is_none() {
+                sizes.push(messages.len());
+                child.add_message(Message::assistant("late completion", None));
+                child.metadata_version += 1;
+                h.storage.save_session(&child).await.unwrap();
+            }
+            for preview in messages {
+                assert_eq!(preview["index"], index);
+                assert_eq!(preview["message_id"], child.messages[index].id);
+                assert!(child.messages[index]
+                    .content
+                    .starts_with(preview["content_preview"].as_str().unwrap()));
+                assert!(preview.get("tool_call_previews").is_none());
+                index += 1;
+            }
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+            if cursor.is_none() {
+                assert_eq!(index, total);
+                break;
+            }
+            assert!(index < total);
+        }
+    }
+    assert!(sizes[0] > 3 && sizes[0] < 16, "{sizes:?}");
+    assert!(sizes[1] >= 2 && sizes[1] < sizes[0], "{sizes:?}");
 }
 
 #[tokio::test]

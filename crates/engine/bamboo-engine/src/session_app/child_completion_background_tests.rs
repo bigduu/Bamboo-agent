@@ -281,6 +281,198 @@ mod background_outcomes {
     }
 
     #[tokio::test]
+    async fn followup_wait_retains_old_delivery_until_the_same_child_finishes_again() {
+        for mode in [
+            "completed",
+            "cancelled",
+            "steering",
+            "expired",
+            "terminal",
+            "next",
+            "unchanged",
+            "different",
+            "approval",
+            "legacy",
+        ] {
+            let (_home, store, inbox, coordinator, _, _) = completion_inbox_fixture().await;
+            let id = "followup-parent";
+            let target = "reused-child";
+            save_waiting_test_parent(&store, id, vec![target.into()], ChildWaitPolicy::All).await;
+            let mut parent = store.load_session(id).await.unwrap().unwrap();
+            parent.add_message(Message::user("First assignment"));
+            store.save_session(&parent).await.unwrap();
+            let router = coordinator.agent.activation_router().unwrap();
+            router.set_inbox(inbox.clone());
+            let mut owner = router
+                .register_session_run(&parent, "root-turn")
+                .await
+                .unwrap();
+            let mut child = typed_test_child(&parent, target, "First report");
+            child.parent_created_at = Some(parent.created_at);
+            if mode != "legacy" {
+                child.advance_child_launch_generation().unwrap();
+            }
+            ChildCompletionSource::prepare(&mut child, "first-run", &Default::default());
+            store.save_session(&child).await.unwrap();
+            coordinator
+                .on_child_completed(typed_test_completion(&child))
+                .await;
+            let prior = inbox.pending_child_outcomes(id, target).await.unwrap();
+            assert_eq!(prior.len(), 1);
+            assert!(prior[0].child_outcome_waits_for_run("root-turn"));
+            assert!(inbox
+                .claim_for_turn(id, 8, Some("root-turn"))
+                .await
+                .unwrap()
+                .is_empty());
+
+            // The previous answer was available via inspect before the turn
+            // yielded. Reuse the original member and explicitly wait again.
+            let mut peer = SessionMessageEnvelope::user_input(target, "Second assignment");
+            peer.kind = SessionMessageKind::PeerMessage;
+            peer.source = SessionMessageSource::Session {
+                session_id: id.into(),
+            };
+            if mode != "next" {
+                child.add_message(peer.to_provider_message().unwrap());
+            }
+            if mode == "legacy" {
+                child.advance_child_launch_generation().unwrap();
+            }
+            if mode != "unchanged" {
+                child.advance_child_launch_generation().unwrap();
+            }
+            child.set_last_run_status(if mode == "next" { "pending" } else { "running" });
+            store.save_session(&child).await.unwrap();
+            let mut parent = store.load_session(id).await.unwrap().unwrap();
+            let mut runtime = read_runtime_state(&parent);
+            assert!(runtime.waiting_for_children.is_none());
+            let mut wait = WaitingForChildrenState::for_children(
+                vec![target.into()],
+                ChildWaitPolicy::All,
+                Utc::now(),
+            );
+            if mode == "different" {
+                wait.child_session_ids = vec!["another-child".into()];
+            }
+            wait.registered_by_tool_call_id = Some("second-wait".into());
+            if mode == "expired" {
+                wait.timeout_at = Some(Utc::now());
+            }
+            runtime.status = AgentStatusState::Suspended;
+            runtime.suspension = Some(SuspensionState {
+                reason: if mode == "approval" {
+                    "awaiting_parent_approval"
+                } else {
+                    "waiting_for_children"
+                }
+                .into(),
+                suspended_at: Utc::now(),
+                resumable: true,
+                hook_point: Some("AfterToolExecution".into()),
+            });
+            runtime.waiting_for_children = Some(wait.clone());
+            write_runtime_state(&mut parent, &runtime);
+            parent.metadata.insert(
+                "runtime.suspend_reason".into(),
+                "waiting_for_children".into(),
+            );
+            store.save_session(&parent).await.unwrap();
+            if mode == "steering" {
+                let user = SessionMessageEnvelope::user_input(id, "Human steering");
+                inbox
+                    .deliver_with_activation_intent(
+                        &user,
+                        SessionActivationPolicy::InterruptSpecificWait,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+            if mode == "terminal" {
+                child.set_last_run_status("cancelled");
+                store.save_session(&child).await.unwrap();
+            }
+            let backlog = inbox.inspect(id).await.unwrap();
+            assert!(backlog.interrupt_pending());
+            assert_eq!(
+                coordinator
+                    .defer_prior_child_interrupt(inbox.as_ref(), id, backlog)
+                    .await,
+                matches!(mode, "completed" | "cancelled" | "next"),
+                "{mode}",
+            );
+            if !matches!(mode, "completed" | "cancelled") {
+                continue;
+            }
+            router.set_spawner(coordinator.clone()).await;
+            owner.begin_finalization().await;
+            owner.finish(0).await.unwrap();
+            assert!(router.current_run_id(id).await.is_none());
+            assert_eq!(inbox.inspect(id).await.unwrap(), backlog);
+            assert_eq!(
+                read_runtime_state(&store.load_session(id).await.unwrap().unwrap())
+                    .waiting_for_children,
+                Some(wait)
+            );
+
+            // Use the fixture's non-executing spawner for the new grant, then
+            // admit both actual inbox messages at its first safe boundary.
+            let launches = Arc::new(AtomicUsize::new(0));
+            router
+                .set_spawner(Arc::new(CountingActivationSpawner {
+                    reservations: Arc::new(AtomicUsize::new(0)),
+                    launches: launches.clone(),
+                }))
+                .await;
+            child.add_message(Message::assistant("Second report", None));
+            child.set_last_run_status(mode);
+            ChildCompletionSource::prepare(&mut child, "second-run", &Default::default());
+            store.save_session(&child).await.unwrap();
+            let current = typed_test_completion(&child);
+            coordinator.on_child_completed(current.clone()).await;
+            coordinator.on_child_completed(current).await;
+            assert_eq!(launches.load(Ordering::SeqCst), 1);
+            let pending = inbox.pending_child_outcomes(id, target).await.unwrap();
+            assert_eq!(pending.len(), 2);
+            assert_eq!(pending[0].id, prior[0].id);
+            assert_ne!(pending[1].id, prior[0].id);
+            let mut resumed = store.load_session(id).await.unwrap().unwrap();
+            assert!(read_runtime_state(&resumed).waiting_for_children.is_none());
+            let successor = router.current_run_id(id).await.unwrap();
+            let refresh = refresh_turn_boundary_with_inbox_for_run(
+                &mut resumed,
+                Some(coordinator.agent.storage()),
+                Some(coordinator.agent.persistence()),
+                Some(&inbox),
+                Some(&successor),
+            )
+            .await;
+            assert!(refresh.admission_error.is_none(), "{refresh:?}");
+            assert_eq!(refresh.merged, 2);
+            assert_eq!(inbox.inspect(id).await.unwrap().pending, 0);
+            for envelope in pending {
+                assert_eq!(
+                    resumed
+                        .messages
+                        .iter()
+                        .filter(|m| bamboo_domain::is_matching_session_message(m, &envelope))
+                        .count(),
+                    1
+                );
+            }
+            if mode == "completed" {
+                assert!(resumed
+                    .messages
+                    .last()
+                    .unwrap()
+                    .content
+                    .contains("Second report"));
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn last_sibling_joins_a_live_root_only_when_admitted_before_its_last_safe_point() {
         for consume in [true, false] {
             let (_home, store, inbox, coordinator, reservations, launches) =
