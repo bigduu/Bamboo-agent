@@ -393,7 +393,15 @@ impl ChildSessionAdapter {
         steering: Option<&ChildSteeringRecord>,
     ) -> Result<(), ChildSessionError> {
         let scheduler = self.scheduler()?;
-        let launch_guard = scheduler.lock_child_launch(child_session_id).await;
+        let launch_guard = if steering.is_none() && admission.is_none() {
+            scheduler
+                .lock_child_launch_for_cancel(child_session_id)
+                .await
+        } else {
+            // Steering must first prove its predecessor. Workflow cancellation
+            // retains its own admission gate.
+            scheduler.lock_child_launch(child_session_id).await
+        };
         if let Some(expected) = steering.and_then(|record| record.predecessor_actor.as_ref()) {
             let compatible = bamboo_domain::ActorDirectoryPort::inspect_actor(
                 self.session_store.as_ref(),

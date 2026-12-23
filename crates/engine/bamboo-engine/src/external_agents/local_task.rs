@@ -229,12 +229,57 @@ struct ChildAdmission {
 }
 
 struct RootChildAdmissions {
+    waits: watch::Sender<HashMap<RootWaitKey, CancellationToken>>,
     limit: usize,
     wait: Option<Duration>,
     gates: Mutex<HashMap<String, Weak<Semaphore>>>,
 }
 
+type RootWaitKey = (String, chrono::DateTime<chrono::Utc>, u64);
+
+fn root_wait_key(child: &Session) -> RootWaitKey {
+    (
+        child.id.clone(),
+        child.created_at,
+        child.child_launch_generation(),
+    )
+}
+
+struct RegisteredRootWait<'a> {
+    admissions: &'a RootChildAdmissions,
+    key: RootWaitKey,
+}
+
+impl Drop for RegisteredRootWait<'_> {
+    fn drop(&mut self) {
+        self.admissions.waits.send_modify(|waits| {
+            waits.remove(&self.key);
+        });
+    }
+}
+
 impl RootChildAdmissions {
+    async fn acquire_for_child(
+        &self,
+        child: &Session,
+        cancel: &CancellationToken,
+    ) -> Result<OwnedSemaphorePermit, ChildPreparationError> {
+        if self.wait.is_none() || child.recoverable_child_launch_generation().is_none() {
+            return self.acquire(&child.root_session_id, cancel).await;
+        }
+        // The router already owns this Child exclusively. A child token
+        // propagates shutdown but cannot cancel an admitted or running task.
+        let wait = cancel.child_token();
+        let registration = RegisteredRootWait {
+            admissions: self,
+            key: root_wait_key(child),
+        };
+        self.waits.send_modify(|waits| {
+            waits.insert(registration.key.clone(), wait.clone());
+        });
+        self.acquire(&child.root_session_id, &wait).await
+    }
+
     fn gate(&self, root_session_id: &str) -> Arc<Semaphore> {
         let mut gates = lock(&self.gates);
         // A permit keeps its gate alive. Discard idle Root identities on reuse.
@@ -511,12 +556,12 @@ impl LocalTaskChildRunner {
             )),
             root_admissions: config.subagents().max_admitted_per_root.map(|limit| {
                 RootChildAdmissions {
+                    waits: watch::channel(HashMap::new()).0,
                     limit: (limit.get() as usize).min(Semaphore::MAX_PERMITS),
-                    wait: config
-                        .subagents()
-                        .root_admission_wait_ms
-                        // Stay below the Host's delayed-start notification.
-                        .map(|ms| Duration::from_millis(u64::from(ms.get()).min(30_000))),
+                    wait: match config.subagents().effective_root_admission_wait_ms() {
+                        0 => None,
+                        ms => Some(Duration::from_millis(u64::from(ms))),
+                    },
                     gates: Mutex::new(HashMap::new()),
                 }
             }),
@@ -810,6 +855,25 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         self.supports_native_child_startup(session)
     }
 
+    async fn cancel_native_root_wait(&self, child: &Session) {
+        let Some(gates) = &self.root_admissions else {
+            return;
+        };
+        let key = root_wait_key(child);
+        let mut waits = gates.waits.subscribe();
+        // The caller races this wait against acquiring the launch guard, so
+        // cancellation cannot follow an old request into a newer generation.
+        if let Ok(registered) = waits.wait_for(|active| active.contains_key(&key)).await {
+            registered[&key].cancel();
+        };
+    }
+
+    fn queues_native_root_admission(&self) -> bool {
+        self.root_admissions
+            .as_ref()
+            .is_some_and(|admissions| admissions.wait.is_some())
+    }
+
     fn supports_native_child_startup(&self, session: &Session) -> bool {
         session.kind == SessionKind::Child
             && !session
@@ -879,7 +943,7 @@ impl ExternalChildRunner for LocalTaskChildRunner {
         // Do not hold a Host slot while queued for a Root. The durable
         // lineage and Actor budget are still checked after both permits.
         let root_admission = match &self.root_admissions {
-            Some(gates) => Some(gates.acquire(&session.root_session_id, &cancel).await?),
+            Some(gates) => Some(gates.acquire_for_child(session, &cancel).await?),
             None => None,
         };
         // Keep scheduler backpressure: an accepted setup waits for bounded

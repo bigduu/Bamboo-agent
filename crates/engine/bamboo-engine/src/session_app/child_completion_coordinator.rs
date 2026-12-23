@@ -2472,6 +2472,25 @@ impl ChildCompletionCoordinator {
                 return;
             }
             let mut sibling_envelopes = Vec::new();
+            // A Root already reasoning on this All wait may consume the last
+            // sealed result at a safe point. Require the exact durable receipt
+            // of every other sibling below; terminal status alone is not proof.
+            let mut join_siblings = should_resume
+                && !guardian_control_changed
+                && parent.kind == SessionKind::Root
+                && parent.authority_identity.is_ordinary()
+                && !parent.has_pending_question()
+                && !runtime_state.has_background_wait()
+                && completion.status == "completed"
+                && completion.source.is_some()
+                && loaded_child
+                    .as_ref()
+                    .is_some_and(ordinary_child_replay_candidate)
+                && active_wait.as_ref().is_some_and(|wait| {
+                    wait.wait_for == ChildWaitPolicy::All
+                        && wait.child_session_ids.len() > 1
+                        && wait.provisional_deliveries.is_empty()
+                });
             // A waited sibling can commit its terminal state before its
             // completion callback acquires this parent lock. Clearing an already
             // satisfied wait after staging only the current callback would drop
@@ -2480,17 +2499,7 @@ impl ChildCompletionCoordinator {
             // Inbox protocol. Any/FirstError still do not wait for running siblings.
             if should_resume {
                 if let (Some(wait), Some(_)) = (active_wait.as_ref(), messenger.as_ref()) {
-                    let parent_run_id = if let Some(router) = self.agent.activation_router() {
-                        router
-                            .child_completion_successor_run(
-                                &completion.parent_session_id,
-                                ChildCompletionBoundary::ControlTransition,
-                                None,
-                            )
-                            .await
-                    } else {
-                        None
-                    };
+                    let mut parent_run_id = None;
                     for child_id in &wait.child_session_ids {
                         if child_id == &completion.child_session_id
                             || !completed_child_ids.contains(child_id)
@@ -2584,6 +2593,32 @@ impl ChildCompletionCoordinator {
                                 result.as_deref(),
                             )
                         };
+                        let previous_delivery = match self
+                            .legacy_child_delivery(&parent, &sibling_completion)
+                            .await
+                        {
+                            Ok(delivery) => delivery,
+                            Err(error) => {
+                                tracing::warn!(%child_id, %error,
+                                    "cannot verify historical sibling delivery; leaving wait armed");
+                                return;
+                            }
+                        };
+                        join_siblings &= matches!(&previous_delivery, Some((envelope, true))
+                            if envelope.created_at >= wait.registered_at)
+                            && sibling_completion.status == "completed"
+                            && ordinary_child_replay_candidate(&sibling);
+                        if !join_siblings && parent_run_id.is_none() {
+                            if let Some(router) = self.agent.activation_router() {
+                                parent_run_id = router
+                                    .child_completion_successor_run(
+                                        &completion.parent_session_id,
+                                        ChildCompletionBoundary::ControlTransition,
+                                        None,
+                                    )
+                                    .await;
+                            }
+                        }
                         let mut envelope = child_completion_envelope(
                             &sibling_completion,
                             wait.registered_at,
@@ -2606,17 +2641,6 @@ impl ChildCompletionCoordinator {
                                 return;
                             }
                         }
-                        let previous_delivery = match self
-                            .legacy_child_delivery(&parent, &sibling_completion)
-                            .await
-                        {
-                            Ok(delivery) => delivery,
-                            Err(error) => {
-                                tracing::warn!(%child_id, %error,
-                                    "cannot verify historical sibling delivery; leaving wait armed");
-                                return;
-                            }
-                        };
                         if let Some((previous, _)) = previous_delivery {
                             envelope = previous;
                         } else if let Err(error) = self
@@ -2652,11 +2676,11 @@ impl ChildCompletionCoordinator {
                         .as_ref()
                         .and_then(|(envelope, _)| envelope.correlation_id.as_deref())
                         .and_then(|value| value.strip_prefix("child_completion_after_run:"));
-                    // A sealed sibling result can join the current model turn
-                    // while the durable All wait still owns the unfinished work.
-                    // Clearing a wait or committing a Guardian verdict must
-                    // still cross the original successor boundary.
-                    let boundary = if guardian_control_changed || should_resume {
+                    // Keep control fences unless this is the last result of
+                    // an already admitted sibling set. Finalizing owners and
+                    // owners without a matching lifetime still get successors.
+                    let boundary = if guardian_control_changed || (should_resume && !join_siblings)
+                    {
                         ChildCompletionBoundary::ControlTransition
                     } else if tracked_wait
                         && completion.source.is_some()
@@ -2664,7 +2688,7 @@ impl ChildCompletionCoordinator {
                             .as_ref()
                             .is_some_and(|wait| wait.wait_for == ChildWaitPolicy::All)
                     {
-                        ChildCompletionBoundary::PartialWait(parent.created_at)
+                        ChildCompletionBoundary::SiblingResult(parent.created_at)
                     } else if active_wait.is_some() {
                         ChildCompletionBoundary::ControlTransition
                     } else {

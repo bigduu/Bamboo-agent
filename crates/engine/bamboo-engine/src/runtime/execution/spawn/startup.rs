@@ -31,6 +31,7 @@ pub(crate) struct ChildStartup(Arc<Launch>);
 
 struct Launch {
     child_id: String,
+    root_id: String,
     birth: DateTime<Utc>,
     generation: u64,
     progress: watch::Sender<Progress>,
@@ -51,6 +52,7 @@ impl ChildStartup {
         }
         Some(Self(Arc::new(Launch {
             child_id: child.id.clone(),
+            root_id: child.root_session_id.clone(),
             birth: child.created_at,
             generation,
             progress: watch::channel(Progress::Queued).0,
@@ -61,11 +63,76 @@ impl ChildStartup {
         })))
     }
 
+    pub(super) fn root_id(&self) -> &str {
+        &self.0.root_id
+    }
+
     pub(crate) fn matches_child(&self, child: &Session) -> bool {
         child.id == self.0.child_id
+            && child.root_session_id == self.0.root_id
             && child.created_at == self.0.birth
             && child.child_launch_generation() == self.0.generation
             && !child.is_child_launch_cancelled(self.0.generation)
+    }
+
+    fn can_close_refused_launch(
+        &self,
+        job: &SpawnJob,
+        expected: &Session,
+        child: &Session,
+    ) -> bool {
+        self.matches_child(child)
+            && child.recoverable_child_launch_generation() == Some(self.0.generation)
+            && child.parent_session_id.as_deref() == Some(job.parent_session_id.as_str())
+            && child.parent_created_at == expected.parent_created_at
+            && child.root_session_id == expected.root_session_id
+            && child.host_run_id() == expected.host_run_id()
+            && (child.host_run_id().is_none() || !child.host_run_matches_launch())
+            && !child
+                .metadata
+                .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
+            && child
+                .metadata
+                .get("runtime.local_task.state")
+                .is_none_or(|state| state == "stopped")
+    }
+
+    /// Close only the pending automatic launch that the scheduler announced.
+    /// The caller still holds its launch fence and router reservation. No Actor
+    /// started, so preserve any previous Host run and its seal.
+    pub(crate) async fn close_refused_launch(
+        &self,
+        ctx: &SpawnContext,
+        job: &SpawnJob,
+        expected: &Session,
+        status: &str,
+        reason: &str,
+    ) -> io::Result<bool> {
+        // The parent's end-of-turn orphan check reads the Child status
+        // index. A sidecar-only write would leave it pending and re-arm the
+        // wait immediately after a successful resume. Reload the full Child
+        // under its launch guard so the indexed save retains the transcript.
+        let Some(mut child) = ctx
+            .agent
+            .storage()
+            .load_session(&job.child_session_id)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if !self.can_close_refused_launch(job, expected, &child) {
+            return Ok(false);
+        }
+        child.cancel_child_launch_generation();
+        child.set_last_run_status(status);
+        child.set_last_run_error(reason);
+        child.synchronize_terminal_runtime_status();
+        child.updated_at = Utc::now();
+        ctx.agent
+            .persistence()
+            .save_runtime_session(&mut child)
+            .await?;
+        Ok(true)
     }
 
     pub(super) fn preparing(&self) {
@@ -304,6 +371,39 @@ mod tests {
         child.advance_child_launch_generation().unwrap();
         child.mark_child_auto_run_launch_intent();
         ChildStartup::new(&child).unwrap()
+    }
+
+    #[test]
+    fn admission_refusal_only_closes_the_original_unstarted_generation() {
+        let job = SpawnJob {
+            parent_session_id: "parent".into(),
+            child_session_id: "child".into(),
+            model: "model".into(),
+            disabled_tools: None,
+        };
+        let mut original = Session::new_child("child", "parent", "model", "Title");
+        original.set_host_run_id("previous");
+        original.set_last_run_status("pending");
+        original.advance_child_launch_generation().unwrap();
+        original.mark_child_auto_run_launch_intent();
+        let startup = ChildStartup::new(&original).unwrap();
+        let eligible =
+            |current: &Session| startup.can_close_refused_launch(&job, &original, current);
+        assert!(eligible(&original));
+
+        let mut current = original.clone();
+        current.set_last_run_status("completed");
+        assert!(!eligible(&current));
+        current.set_last_run_status("pending");
+        current.advance_child_launch_generation().unwrap();
+        current.mark_child_auto_run_launch_intent();
+        assert!(!eligible(&current));
+        let mut current = original.clone();
+        current.set_host_run_id("new-owner");
+        assert!(!eligible(&current));
+        let mut current = original.clone();
+        current.cancel_child_launch_generation();
+        assert!(!eligible(&current));
     }
 
     #[test]
