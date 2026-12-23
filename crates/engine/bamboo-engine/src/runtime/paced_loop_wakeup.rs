@@ -74,26 +74,43 @@ pub(crate) fn paced_loop_wakeup_writer(
     }
     let writer = ordinary_root_writer(config, session)?;
     let receipt = config.persistence.as_ref()?.root_inbox_receipt()?;
+    admitted_paced_loop(session, receipt, &writer.fence.run_id).then_some(writer)
+}
+
+/// Both scheduled tools and mid-run guidance require the exact iteration
+/// checkpoint, including its typed transcript and current execution ID.
+pub(crate) fn admitted_paced_loop(
+    session: &Session,
+    receipt: &bamboo_domain::SessionInboxReceipt,
+    run_id: &str,
+) -> bool {
     if session
-        .session_inbox_admission()?
-        .receipt_for(receipt.id.as_str())
+        .session_inbox_admission()
+        .and_then(|state| state.receipt_for(receipt.id.as_str()))
         .as_ref()
         != Some(receipt)
     {
-        return None;
+        return false;
     }
-    let message = session
+    let Some(message) = session
         .messages
         .iter()
         .rev()
-        .find(|message| message.id == receipt.id.as_str())?;
-    let marker = message.metadata.as_ref()?.get("session_message")?;
-    let envelope = SessionMessageEnvelope::deserialize(marker).ok()?;
-    if envelope.target_session_id != session.id
-        || envelope.paced_loop_run_id() != Some(writer.fence.run_id.as_str())
-        || !bamboo_domain::is_matching_session_message(message, &envelope)
-    {
-        return None;
-    }
-    Some(writer)
+        .find(|message| message.id == receipt.id.as_str())
+    else {
+        return false;
+    };
+    let Some(marker) = message
+        .metadata
+        .as_ref()
+        .and_then(|meta| meta.get("session_message"))
+    else {
+        return false;
+    };
+    let Ok(envelope) = SessionMessageEnvelope::deserialize(marker) else {
+        return false;
+    };
+    envelope.target_session_id == session.id
+        && envelope.paced_loop_run_id() == Some(run_id)
+        && bamboo_domain::is_matching_session_message(message, &envelope)
 }
