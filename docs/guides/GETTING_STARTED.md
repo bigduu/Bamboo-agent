@@ -292,9 +292,12 @@ compute its answer from the same assumptions as the implementation.
 Inspect aggregate counts under `settings.assumption_checks` in `run.json`.
 A submitted forecast alone establishes no result.
 
-If no forecast has been submitted, the second successful foreground
-command can carry an optional `assumption_request`. A separate reminder
-can flag a shared numeric premise across successful command batches.
+Submit a forecast with the command that will test it. Headless command
+results no longer include an automatic `assumption_request` after the
+second success. The `prompted` field remains false in new runs.
+
+A separate reminder can flag a shared numeric premise across successful
+command batches.
 Check that the expected value has an independent source. A repeated
 constant can also be legitimate.
 
