@@ -1091,18 +1091,9 @@ mod tests {
         .await
         .unwrap();
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("session_1"),
-            root_session_id: None,
-            tool_call_id: "call_1",
             event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("call_1")
         };
 
         tokio::time::timeout(
@@ -1125,18 +1116,9 @@ mod tests {
     async fn emit_converts_token_to_tool_token() {
         let (tx, mut rx) = mpsc::channel(10);
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("session_1"),
-            root_session_id: None,
-            tool_call_id: "call_123",
             event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("call_123")
         };
 
         ctx.emit(AgentEvent::Token {
@@ -1161,18 +1143,9 @@ mod tests {
     async fn emit_passes_through_non_token_events() {
         let (tx, mut rx) = mpsc::channel(10);
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("session_1"),
-            root_session_id: None,
-            tool_call_id: "call_456",
             event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("call_456")
         };
 
         // Test with various non-Token events
@@ -1208,18 +1181,8 @@ mod tests {
     async fn emit_tool_token_convenience_method() {
         let (tx, mut rx) = mpsc::channel(10);
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: None,
-            root_session_id: None,
-            tool_call_id: "call_abc",
             event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("call_abc")
         };
 
         ctx.emit_tool_token("convenient output").await;
@@ -1266,18 +1229,8 @@ mod tests {
     async fn cloned_sender_returns_clone_when_sender_present() {
         let (tx, _rx) = mpsc::channel(10);
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: None,
-            root_session_id: None,
-            tool_call_id: "call_clone",
             event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("call_clone")
         };
 
         let cloned = ctx.cloned_sender();
@@ -1297,18 +1250,9 @@ mod tests {
     async fn emit_handles_multiple_sequential_calls() {
         let (tx, mut rx) = mpsc::channel(10);
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("session_multi"),
-            root_session_id: None,
-            tool_call_id: "call_multi",
             event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("call_multi")
         };
 
         for i in 0..5 {
@@ -1333,18 +1277,9 @@ mod tests {
     fn context_is_clone_and_copy() {
         let (tx, _rx) = mpsc::channel(10);
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("session_copy"),
-            root_session_id: None,
-            tool_call_id: "call_copy",
             event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("call_copy")
         };
 
         // Can clone (Copy implies Clone)
@@ -1368,18 +1303,8 @@ mod tests {
     async fn emit_with_empty_tool_call_id() {
         let (tx, mut rx) = mpsc::channel(10);
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: None,
-            root_session_id: None,
-            tool_call_id: "",
             event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("")
         };
 
         ctx.emit(AgentEvent::Token {
@@ -1400,18 +1325,9 @@ mod tests {
     async fn emit_with_unicode_content() {
         let (tx, mut rx) = mpsc::channel(10);
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
             session_id: Some("会话"),
-            root_session_id: None,
-            tool_call_id: "调用_123",
             event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("调用_123")
         };
 
         ctx.emit(AgentEvent::Token {
@@ -1436,18 +1352,8 @@ mod tests {
     async fn emit_with_special_characters_in_tool_call_id() {
         let (tx, mut rx) = mpsc::channel(10);
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: None,
-            root_session_id: None,
-            tool_call_id: "call-with_special.chars:123",
             event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("call-with_special.chars:123")
         };
 
         ctx.emit(AgentEvent::Token {
@@ -1468,18 +1374,8 @@ mod tests {
     async fn emit_tool_token_with_string_content() {
         let (tx, mut rx) = mpsc::channel(10);
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: None,
-            root_session_id: None,
-            tool_call_id: "call_string",
             event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("call_string")
         };
 
         let content = String::from("owned string");
@@ -1498,18 +1394,8 @@ mod tests {
     async fn emit_tool_token_with_str_content() {
         let (tx, mut rx) = mpsc::channel(10);
         let ctx = ToolExecutionContext {
-            executing_supervisor: None,
-            session_id: None,
-            root_session_id: None,
-            tool_call_id: "call_str",
             event_tx: Some(&tx),
-            available_tool_schemas: None,
-            bypass_permissions: false,
-            auto_approve_permissions: false,
-            plan_read_only: false,
-            can_async_resume: false,
-            bash_completion_sink: None,
-            pre_parsed_args: None,
+            ..ToolExecutionContext::none("call_str")
         };
 
         ctx.emit_tool_token("string slice").await;

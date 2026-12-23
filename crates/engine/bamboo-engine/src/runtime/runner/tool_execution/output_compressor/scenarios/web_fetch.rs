@@ -204,9 +204,16 @@ mod tests {
 
     #[test]
     fn short_output_not_compressed() {
-        let input = "Hello World\nSome content\n";
-        let result = compress(input, CompressionTier::Standard);
-        assert!(!result.was_compressed);
+        for input in [
+            "Hello World\nSome content\n",
+            "Some short web page content\n",
+        ] {
+            let result = compress(input, CompressionTier::Standard);
+            assert!(
+                !result.was_compressed,
+                "unexpected compression for {input:?}"
+            );
+        }
     }
 
     #[test]
@@ -316,13 +323,6 @@ mod tests {
     #[test]
     fn empty_input_not_compressed() {
         let result = compress("", CompressionTier::Standard);
-        assert!(!result.was_compressed);
-    }
-
-    #[test]
-    fn short_content_not_compressed() {
-        let input = "Some short web page content\n";
-        let result = compress(input, CompressionTier::Standard);
         assert!(!result.was_compressed);
     }
 

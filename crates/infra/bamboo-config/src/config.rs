@@ -9935,8 +9935,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn config_decrypts_proxy_auth_from_encrypted_field() {
+    fn assert_proxy_auth_loaded(config_json: impl FnOnce(&str) -> String) {
         let _lock = env_lock_acquire();
         let temp_home = TempHome::new();
 
@@ -9954,12 +9953,7 @@ mod tests {
         let auth_str = serde_json::to_string(&auth).expect("serialize proxy auth");
         let encrypted = crate::encryption::encrypt(&auth_str).expect("encrypt proxy auth");
 
-        temp_home.set_config_json(&format!(
-            r#"{{
-  "http_proxy": "http://proxy.example.com:8080",
-  "proxy_auth_encrypted": "{encrypted}"
-}}"#
-        ));
+        temp_home.set_config_json(&config_json(&encrypted));
         let config = Config::from_data_dir(Some(temp_home.path.clone()));
         let loaded_auth = config
             .proxy_auth
@@ -9971,41 +9965,29 @@ mod tests {
     }
 
     #[test]
+    fn config_decrypts_proxy_auth_from_encrypted_field() {
+        assert_proxy_auth_loaded(|encrypted| {
+            format!(
+                r#"{{
+  "http_proxy": "http://proxy.example.com:8080",
+  "proxy_auth_encrypted": "{encrypted}"
+}}"#
+            )
+        });
+    }
+
+    #[test]
     fn config_decrypts_proxy_auth_from_legacy_scheme_encrypted_fields() {
-        let _lock = env_lock_acquire();
-        let temp_home = TempHome::new();
-
-        // Use a stable encryption key so this test doesn't depend on host identifiers.
-        let key_guard = crate::encryption::set_test_encryption_key([
-            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d,
-            0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14, 0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b,
-            0x1c, 0x1d, 0x1e, 0x1f,
-        ]);
-
-        let auth = ProxyAuth {
-            username: "user".to_string(),
-            password: "pass".to_string(),
-        };
-        let auth_str = serde_json::to_string(&auth).expect("serialize proxy auth");
-        let encrypted = crate::encryption::encrypt(&auth_str).expect("encrypt proxy auth");
-
-        // Simulate older Bodhi/Tauri persisted config keys.
-        temp_home.set_config_json(&format!(
-            r#"{{
+        // Older clients stored separate HTTP and HTTPS keys.
+        assert_proxy_auth_loaded(|encrypted| {
+            format!(
+                r#"{{
   "http_proxy": "http://proxy.example.com:8080",
   "http_proxy_auth_encrypted": "{encrypted}",
   "https_proxy_auth_encrypted": "{encrypted}"
 }}"#
-        ));
-
-        let config = Config::from_data_dir(Some(temp_home.path.clone()));
-        let loaded_auth = config
-            .proxy_auth
-            .as_ref()
-            .expect("proxy auth should be hydrated");
-        assert_eq!(loaded_auth.username, "user");
-        assert_eq!(loaded_auth.password, "pass");
-        drop(key_guard);
+            )
+        });
     }
 
     #[test]
@@ -11007,29 +10989,9 @@ mod tests {
 
     // ---- defaults.* model resolution tests ----
 
-    #[test]
-    // fields set conditionally below
-    #[allow(clippy::field_reassign_with_default)]
-    fn get_model_prefers_defaults_chat_when_provider_model_ref_enabled() {
-        let mut config = Config::default();
-        config.provider = "openai".to_string();
-        config.providers.openai = Some(OpenAIConfig {
-            api_key: "test".to_string(),
-            api_key_encrypted: None,
-            credential_ref: None,
-            base_url: None,
-            model: Some("legacy-gpt-4o".to_string()),
-            fast_model: None,
-            vision_model: None,
-            reasoning_effort: None,
-            responses_only_models: vec![],
-            request_overrides: None,
-            extra: Default::default(),
-            api_key_from_env: false,
-        });
-        config.features.provider_model_ref = true;
-        config.defaults = Some(DefaultsConfig {
-            chat: bamboo_domain::ProviderModelRef::new("anthropic", "claude-3-7-sonnet"),
+    fn model_defaults(chat: bamboo_domain::ProviderModelRef) -> DefaultsConfig {
+        DefaultsConfig {
+            chat,
             fast: None,
             task_summary: None,
             vision: None,
@@ -11040,87 +11002,72 @@ mod tests {
             work_review: None,
             sub_agent: None,
             subagent_models: Default::default(),
-        });
+        }
+    }
 
+    fn legacy_openai_model(model: &str, fast_model: Option<&str>) -> OpenAIConfig {
+        OpenAIConfig {
+            api_key: "test".to_string(),
+            model: Some(model.to_string()),
+            fast_model: fast_model.map(str::to_owned),
+            ..Default::default()
+        }
+    }
+
+    fn model_resolution_config(
+        provider_model_ref: bool,
+        legacy: Option<OpenAIConfig>,
+        defaults: DefaultsConfig,
+    ) -> Config {
+        let mut config = Config::default();
+        config.provider = "openai".to_string();
+        config.defaults = Some(defaults);
+        if let Some(legacy) = legacy {
+            config.providers.openai = Some(legacy);
+        }
+        config.features.provider_model_ref = provider_model_ref;
+        config
+    }
+
+    #[test]
+    fn get_model_prefers_defaults_chat_when_provider_model_ref_enabled() {
+        let config = model_resolution_config(
+            true,
+            Some(legacy_openai_model("legacy-gpt-4o", None)),
+            model_defaults(bamboo_domain::ProviderModelRef::new(
+                "anthropic",
+                "claude-3-7-sonnet",
+            )),
+        );
         assert_eq!(config.get_model(), Some("claude-3-7-sonnet".to_string()));
     }
 
     #[test]
-    // fields set conditionally below
-    #[allow(clippy::field_reassign_with_default)]
     fn get_model_ignores_defaults_chat_when_provider_model_ref_disabled() {
-        let mut config = Config::default();
-        config.provider = "openai".to_string();
-        config.providers.openai = Some(OpenAIConfig {
-            api_key: "test".to_string(),
-            api_key_encrypted: None,
-            credential_ref: None,
-            base_url: None,
-            model: Some("legacy-gpt-4o".to_string()),
-            fast_model: None,
-            vision_model: None,
-            reasoning_effort: None,
-            responses_only_models: vec![],
-            request_overrides: None,
-            extra: Default::default(),
-            api_key_from_env: false,
-        });
-        config.features.provider_model_ref = false;
-        config.defaults = Some(DefaultsConfig {
-            chat: bamboo_domain::ProviderModelRef::new("anthropic", "claude-3-7-sonnet"),
-            fast: None,
-            task_summary: None,
-            vision: None,
-            memory_background: None,
-            planning: None,
-            search: None,
-            code_review: None,
-            work_review: None,
-            sub_agent: None,
-            subagent_models: Default::default(),
-        });
-
+        let config = model_resolution_config(
+            false,
+            Some(legacy_openai_model("legacy-gpt-4o", None)),
+            model_defaults(bamboo_domain::ProviderModelRef::new(
+                "anthropic",
+                "claude-3-7-sonnet",
+            )),
+        );
         assert_eq!(config.get_model(), Some("legacy-gpt-4o".to_string()));
     }
 
     #[test]
-    // fields set conditionally below
-    #[allow(clippy::field_reassign_with_default)]
     fn get_fast_model_prefers_defaults_fast_when_provider_model_ref_enabled() {
-        let mut config = Config::default();
-        config.provider = "openai".to_string();
-        config.providers.openai = Some(OpenAIConfig {
-            api_key: "test".to_string(),
-            api_key_encrypted: None,
-            credential_ref: None,
-            base_url: None,
-            model: Some("gpt-4o".to_string()),
-            fast_model: Some("legacy-gpt-4o-mini".to_string()),
-            vision_model: None,
-            reasoning_effort: None,
-            responses_only_models: vec![],
-            request_overrides: None,
-            extra: Default::default(),
-            api_key_from_env: false,
-        });
-        config.features.provider_model_ref = true;
-        config.defaults = Some(DefaultsConfig {
-            chat: bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"),
-            fast: Some(bamboo_domain::ProviderModelRef::new(
-                "anthropic",
-                "claude-3-5-haiku",
-            )),
-            task_summary: None,
-            vision: None,
-            memory_background: None,
-            planning: None,
-            search: None,
-            code_review: None,
-            work_review: None,
-            sub_agent: None,
-            subagent_models: Default::default(),
-        });
-
+        let config = model_resolution_config(
+            true,
+            Some(legacy_openai_model("gpt-4o", Some("legacy-gpt-4o-mini"))),
+            DefaultsConfig {
+                fast: Some(bamboo_domain::ProviderModelRef::new(
+                    "anthropic",
+                    "claude-3-5-haiku",
+                )),
+                ..model_defaults(bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"))
+            },
+        );
         assert_eq!(
             config.get_fast_model(),
             Some("claude-3-5-haiku".to_string())
@@ -11128,43 +11075,18 @@ mod tests {
     }
 
     #[test]
-    // fields set conditionally below
-    #[allow(clippy::field_reassign_with_default)]
     fn get_fast_model_ignores_defaults_fast_when_provider_model_ref_disabled() {
-        let mut config = Config::default();
-        config.provider = "openai".to_string();
-        config.providers.openai = Some(OpenAIConfig {
-            api_key: "test".to_string(),
-            api_key_encrypted: None,
-            credential_ref: None,
-            base_url: None,
-            model: Some("gpt-4o".to_string()),
-            fast_model: Some("legacy-gpt-4o-mini".to_string()),
-            vision_model: None,
-            reasoning_effort: None,
-            responses_only_models: vec![],
-            request_overrides: None,
-            extra: Default::default(),
-            api_key_from_env: false,
-        });
-        config.features.provider_model_ref = false;
-        config.defaults = Some(DefaultsConfig {
-            chat: bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"),
-            fast: Some(bamboo_domain::ProviderModelRef::new(
-                "anthropic",
-                "claude-3-5-haiku",
-            )),
-            task_summary: None,
-            vision: None,
-            memory_background: None,
-            planning: None,
-            search: None,
-            code_review: None,
-            work_review: None,
-            sub_agent: None,
-            subagent_models: Default::default(),
-        });
-
+        let config = model_resolution_config(
+            false,
+            Some(legacy_openai_model("gpt-4o", Some("legacy-gpt-4o-mini"))),
+            DefaultsConfig {
+                fast: Some(bamboo_domain::ProviderModelRef::new(
+                    "anthropic",
+                    "claude-3-5-haiku",
+                )),
+                ..model_defaults(bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"))
+            },
+        );
         assert_eq!(
             config.get_fast_model(),
             Some("legacy-gpt-4o-mini".to_string())
@@ -11172,26 +11094,15 @@ mod tests {
     }
 
     #[test]
-    // fields set conditionally below
-    #[allow(clippy::field_reassign_with_default)]
     fn get_fast_model_falls_back_to_defaults_chat_when_fast_unset() {
-        let mut config = Config::default();
-        config.provider = "openai".to_string();
-        config.features.provider_model_ref = true;
-        config.defaults = Some(DefaultsConfig {
-            chat: bamboo_domain::ProviderModelRef::new("anthropic", "claude-3-7-sonnet"),
-            fast: None,
-            task_summary: None,
-            vision: None,
-            memory_background: None,
-            planning: None,
-            search: None,
-            code_review: None,
-            work_review: None,
-            sub_agent: None,
-            subagent_models: Default::default(),
-        });
-
+        let config = model_resolution_config(
+            true,
+            None,
+            model_defaults(bamboo_domain::ProviderModelRef::new(
+                "anthropic",
+                "claude-3-7-sonnet",
+            )),
+        );
         assert_eq!(
             config.get_fast_model(),
             Some("claude-3-7-sonnet".to_string())
@@ -11199,46 +11110,22 @@ mod tests {
     }
 
     #[test]
-    // fields set conditionally below
-    #[allow(clippy::field_reassign_with_default)]
     fn get_memory_background_model_prefers_defaults_memory_background() {
-        let mut config = Config::default();
-        config.provider = "openai".to_string();
-        config.providers.openai = Some(OpenAIConfig {
-            api_key: "test".to_string(),
-            api_key_encrypted: None,
-            credential_ref: None,
-            base_url: None,
-            model: Some("gpt-4o".to_string()),
-            fast_model: Some("gpt-4o-mini".to_string()),
-            vision_model: None,
-            reasoning_effort: None,
-            responses_only_models: vec![],
-            request_overrides: None,
-            extra: Default::default(),
-            api_key_from_env: false,
-        });
-        config.features.provider_model_ref = true;
-        config.defaults = Some(DefaultsConfig {
-            chat: bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"),
-            fast: Some(bamboo_domain::ProviderModelRef::new(
-                "openai",
-                "gpt-4o-mini",
-            )),
-            task_summary: None,
-            vision: None,
-            memory_background: Some(bamboo_domain::ProviderModelRef::new(
-                "anthropic",
-                "claude-3-5-haiku",
-            )),
-            planning: None,
-            search: None,
-            code_review: None,
-            work_review: None,
-            sub_agent: None,
-            subagent_models: Default::default(),
-        });
-
+        let config = model_resolution_config(
+            true,
+            Some(legacy_openai_model("gpt-4o", Some("gpt-4o-mini"))),
+            DefaultsConfig {
+                fast: Some(bamboo_domain::ProviderModelRef::new(
+                    "openai",
+                    "gpt-4o-mini",
+                )),
+                memory_background: Some(bamboo_domain::ProviderModelRef::new(
+                    "anthropic",
+                    "claude-3-5-haiku",
+                )),
+                ..model_defaults(bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"))
+            },
+        );
         assert_eq!(
             config.get_memory_background_model(),
             Some("claude-3-5-haiku".to_string())
@@ -11246,29 +11133,18 @@ mod tests {
     }
 
     #[test]
-    // fields set conditionally below
-    #[allow(clippy::field_reassign_with_default)]
     fn get_memory_background_model_falls_back_to_defaults_fast_when_memory_background_unset() {
-        let mut config = Config::default();
-        config.provider = "openai".to_string();
-        config.features.provider_model_ref = true;
-        config.defaults = Some(DefaultsConfig {
-            chat: bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"),
-            fast: Some(bamboo_domain::ProviderModelRef::new(
-                "anthropic",
-                "claude-3-5-haiku",
-            )),
-            task_summary: None,
-            vision: None,
-            memory_background: None,
-            planning: None,
-            search: None,
-            code_review: None,
-            work_review: None,
-            sub_agent: None,
-            subagent_models: Default::default(),
-        });
-
+        let config = model_resolution_config(
+            true,
+            None,
+            DefaultsConfig {
+                fast: Some(bamboo_domain::ProviderModelRef::new(
+                    "anthropic",
+                    "claude-3-5-haiku",
+                )),
+                ..model_defaults(bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"))
+            },
+        );
         assert_eq!(
             config.get_memory_background_model(),
             Some("claude-3-5-haiku".to_string())
@@ -11276,46 +11152,22 @@ mod tests {
     }
 
     #[test]
-    // fields set conditionally below
-    #[allow(clippy::field_reassign_with_default)]
     fn get_memory_background_model_ignores_defaults_when_provider_model_ref_disabled() {
-        let mut config = Config::default();
-        config.provider = "openai".to_string();
-        config.providers.openai = Some(OpenAIConfig {
-            api_key: "test".to_string(),
-            api_key_encrypted: None,
-            credential_ref: None,
-            base_url: None,
-            model: Some("gpt-4o".to_string()),
-            fast_model: Some("legacy-gpt-4o-mini".to_string()),
-            vision_model: None,
-            reasoning_effort: None,
-            responses_only_models: vec![],
-            request_overrides: None,
-            extra: Default::default(),
-            api_key_from_env: false,
-        });
-        config.features.provider_model_ref = false;
-        config.defaults = Some(DefaultsConfig {
-            chat: bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"),
-            fast: Some(bamboo_domain::ProviderModelRef::new(
-                "anthropic",
-                "claude-3-5-haiku",
-            )),
-            task_summary: None,
-            vision: None,
-            memory_background: Some(bamboo_domain::ProviderModelRef::new(
-                "anthropic",
-                "claude-3-5-haiku",
-            )),
-            planning: None,
-            search: None,
-            code_review: None,
-            work_review: None,
-            sub_agent: None,
-            subagent_models: Default::default(),
-        });
-
+        let config = model_resolution_config(
+            false,
+            Some(legacy_openai_model("gpt-4o", Some("legacy-gpt-4o-mini"))),
+            DefaultsConfig {
+                fast: Some(bamboo_domain::ProviderModelRef::new(
+                    "anthropic",
+                    "claude-3-5-haiku",
+                )),
+                memory_background: Some(bamboo_domain::ProviderModelRef::new(
+                    "anthropic",
+                    "claude-3-5-haiku",
+                )),
+                ..model_defaults(bamboo_domain::ProviderModelRef::new("openai", "gpt-4o"))
+            },
+        );
         assert_eq!(
             config.get_memory_background_model(),
             Some("legacy-gpt-4o-mini".to_string())

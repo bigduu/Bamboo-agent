@@ -1,18 +1,89 @@
 use super::*;
+use crate::e2e::common::{RecordedChatCall, RecordingProvider};
+use actix_web::http::{header::CONTENT_TYPE, StatusCode};
+use serde_json::Value;
+
+async fn completion(payload: Option<Value>, expected: StatusCode) -> Vec<RecordedChatCall> {
+    let state = crate::e2e::common::create_test_app().await;
+    let provider = RecordingProvider::new("gpt-4");
+    {
+        let mut config = state.config.write().await;
+        config.features.provider_model_ref = false;
+        config.hooks.image_fallback.enabled = false;
+    }
+    *state.provider.write().await = std::sync::Arc::new(provider.clone());
+    let app = test::init_service(
+        App::new()
+            .app_data(state)
+            .configure(bamboo_agent::server::configure_routes),
+    )
+    .await;
+
+    let req = test::TestRequest::post().uri("/openai/v1/chat/completions");
+    let req = match &payload {
+        Some(body) => req.set_json(body),
+        None => req,
+    };
+    let resp = test::call_service(&app, req.to_request()).await;
+    assert_eq!(resp.status(), expected);
+    if expected == StatusCode::OK {
+        let request = payload.as_ref().unwrap();
+        if request["stream"] == true {
+            assert!(resp
+                .headers()
+                .get(CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("text/event-stream"));
+            let bytes = test::read_body(resp).await;
+            let body = std::str::from_utf8(&bytes).unwrap();
+            let mut frames = body
+                .lines()
+                .filter_map(|line| line.strip_prefix("data: "))
+                .collect::<Vec<_>>();
+            assert_eq!(frames.pop(), Some("[DONE]"));
+            let mut text = String::new();
+            for frame in frames {
+                let event: Value = serde_json::from_str(frame).unwrap();
+                assert!(event.get("error").is_none(), "{event}");
+                if let Some(delta) = event["choices"][0]["delta"]["content"].as_str() {
+                    text.push_str(delta);
+                }
+            }
+            assert_eq!(text, "ok");
+        } else {
+            let body: Value = test::read_body_json(resp).await;
+            assert_eq!(body["model"], request["model"]);
+            assert_eq!(body["choices"][0]["message"]["content"], "ok");
+        }
+        let calls = provider.calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].model, request["model"].as_str().unwrap());
+        calls
+    } else {
+        assert!(
+            provider.calls().is_empty(),
+            "invalid request reached provider"
+        );
+        if payload
+            .as_ref()
+            .is_some_and(|body| body["model"] == "default")
+        {
+            let body: Value = test::read_body_json(resp).await;
+            assert!(body["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("model is required"));
+        }
+        Vec::new()
+    }
+}
 
 #[actix_web::test]
 async fn test_chat_completions_endpoint() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(App::new().app_data(state).route(
-        "/v1/chat/completions",
-        web::post().to(openai::chat_completions),
-    ))
-    .await;
-
-    let req = test::TestRequest::post()
-        .uri("/v1/chat/completions")
-        .set_json(json!({
+    let calls = completion(
+        Some(json!({
             "model": "gpt-4",
             "messages": [
                 {
@@ -20,32 +91,17 @@ async fn test_chat_completions_endpoint() {
                     "content": "Hello"
                 }
             ]
-        }))
-        .to_request();
-
-    let resp = test::call_service(&app, req).await;
-
-    // The endpoint should at least respond (even if with an error due to no real LLM provider)
-    assert!(
-        resp.status().is_client_error()
-            || resp.status().is_server_error()
-            || resp.status().is_success()
-    );
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(calls[0].messages[0].content, "Hello");
 }
 
 #[actix_web::test]
 async fn test_chat_completions_with_valid_request() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(App::new().app_data(state).route(
-        "/v1/chat/completions",
-        web::post().to(openai::chat_completions),
-    ))
-    .await;
-
-    let req = test::TestRequest::post()
-        .uri("/v1/chat/completions")
-        .set_json(json!({
+    let calls = completion(
+        Some(json!({
             "model": "gpt-4",
             "messages": [
                 {
@@ -59,32 +115,17 @@ async fn test_chat_completions_with_valid_request() {
             ],
             "temperature": 0.7,
             "max_tokens": 100
-        }))
-        .to_request();
-
-    let resp = test::call_service(&app, req).await;
-
-    // Endpoint should accept the request structure
-    assert!(
-        resp.status().is_client_error()
-            || resp.status().is_server_error()
-            || resp.status().is_success()
-    );
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(calls[0].max_output_tokens, Some(100));
 }
 
 #[actix_web::test]
 async fn test_chat_completions_with_stream() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(App::new().app_data(state).route(
-        "/v1/chat/completions",
-        web::post().to(openai::chat_completions),
-    ))
-    .await;
-
-    let req = test::TestRequest::post()
-        .uri("/v1/chat/completions")
-        .set_json(json!({
+    let calls = completion(
+        Some(json!({
             "model": "gpt-4",
             "messages": [
                 {
@@ -93,66 +134,22 @@ async fn test_chat_completions_with_stream() {
                 }
             ],
             "stream": true
-        }))
-        .to_request();
-
-    let resp = test::call_service(&app, req).await;
-
-    // Endpoint should accept streaming requests
-    assert!(
-        resp.status().is_client_error()
-            || resp.status().is_server_error()
-            || resp.status().is_success()
-    );
-
-    // If successful, check that the response is SSE stream
-    if resp.status().is_success() {
-        let content_type = resp.headers().get(actix_web::http::header::CONTENT_TYPE);
-        if let Some(ct) = content_type {
-            let ct_str = ct.to_str().unwrap_or("");
-            assert!(
-                ct_str.contains("text/event-stream") || ct_str.contains("application/json"),
-                "Expected SSE or JSON content type, got: {}",
-                ct_str
-            );
-        }
-    }
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(calls[0].messages[0].content, "Tell me a story");
 }
 
 #[actix_web::test]
 async fn test_chat_completions_requires_json_body() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(App::new().app_data(state).route(
-        "/v1/chat/completions",
-        web::post().to(openai::chat_completions),
-    ))
-    .await;
-
-    // Test without any body
-    let req = test::TestRequest::post()
-        .uri("/v1/chat/completions")
-        .to_request();
-
-    let resp = test::call_service(&app, req).await;
-
-    // Should reject requests without proper JSON body
-    assert!(resp.status().is_client_error());
+    completion(None, StatusCode::UNSUPPORTED_MEDIA_TYPE).await;
 }
 
 #[actix_web::test]
 async fn test_chat_completions_with_tools() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(App::new().app_data(state).route(
-        "/v1/chat/completions",
-        web::post().to(openai::chat_completions),
-    ))
-    .await;
-
-    let req = test::TestRequest::post()
-        .uri("/v1/chat/completions")
-        .set_json(json!({
+    let calls = completion(
+        Some(json!({
             "model": "gpt-4",
             "messages": [
                 {
@@ -179,107 +176,53 @@ async fn test_chat_completions_with_tools() {
                     }
                 }
             ]
-        }))
-        .to_request();
-
-    let resp = test::call_service(&app, req).await;
-
-    // Endpoint should accept requests with tools
-    assert!(
-        resp.status().is_client_error()
-            || resp.status().is_server_error()
-            || resp.status().is_success()
-    );
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(calls[0].tools, ["get_weather"]);
 }
 
 #[actix_web::test]
 async fn test_chat_completions_missing_required_fields() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(App::new().app_data(state).route(
-        "/v1/chat/completions",
-        web::post().to(openai::chat_completions),
-    ))
-    .await;
-
-    // Test without model field
-    let req = test::TestRequest::post()
-        .uri("/v1/chat/completions")
-        .set_json(json!({
+    completion(
+        Some(json!({
             "messages": [
                 {
                     "role": "user",
                     "content": "Hello"
                 }
             ]
-        }))
-        .to_request();
-
-    let resp = test::call_service(&app, req).await;
-    // Should reject or handle gracefully
-    assert!(
-        resp.status().is_client_error()
-            || resp.status().is_server_error()
-            || resp.status().is_success()
-    );
-
-    // Test without messages field
-    let req = test::TestRequest::post()
-        .uri("/v1/chat/completions")
-        .set_json(json!({
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
+    completion(
+        Some(json!({
             "model": "gpt-4"
-        }))
-        .to_request();
-
-    let resp = test::call_service(&app, req).await;
-    assert!(
-        resp.status().is_client_error()
-            || resp.status().is_server_error()
-            || resp.status().is_success()
-    );
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
 }
 
 #[actix_web::test]
 async fn test_chat_completions_with_empty_messages() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(App::new().app_data(state).route(
-        "/v1/chat/completions",
-        web::post().to(openai::chat_completions),
-    ))
-    .await;
-
-    let req = test::TestRequest::post()
-        .uri("/v1/chat/completions")
-        .set_json(json!({
+    let calls = completion(
+        Some(json!({
             "model": "gpt-4",
             "messages": []
-        }))
-        .to_request();
-
-    let resp = test::call_service(&app, req).await;
-
-    // Should handle empty messages array appropriately
-    assert!(
-        resp.status().is_client_error()
-            || resp.status().is_server_error()
-            || resp.status().is_success()
-    );
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(calls[0].messages.is_empty());
 }
 
 #[actix_web::test]
 async fn test_chat_completions_with_different_roles() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(App::new().app_data(state).route(
-        "/v1/chat/completions",
-        web::post().to(openai::chat_completions),
-    ))
-    .await;
-
-    let req = test::TestRequest::post()
-        .uri("/v1/chat/completions")
-        .set_json(json!({
+    let calls = completion(
+        Some(json!({
             "model": "gpt-4",
             "messages": [
                 {
@@ -299,32 +242,25 @@ async fn test_chat_completions_with_different_roles() {
                     "content": "How are you?"
                 }
             ]
-        }))
-        .to_request();
-
-    let resp = test::call_service(&app, req).await;
-
-    // Endpoint should accept conversation history
-    assert!(
-        resp.status().is_client_error()
-            || resp.status().is_server_error()
-            || resp.status().is_success()
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    use bamboo_agent::agent::Role;
+    assert_eq!(
+        calls[0]
+            .messages
+            .iter()
+            .map(|m| &m.role)
+            .collect::<Vec<_>>(),
+        [&Role::System, &Role::User, &Role::Assistant, &Role::User]
     );
 }
 
 #[actix_web::test]
 async fn test_chat_completions_with_multimodal_content() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(App::new().app_data(state).route(
-        "/v1/chat/completions",
-        web::post().to(openai::chat_completions),
-    ))
-    .await;
-
-    let req = test::TestRequest::post()
-        .uri("/v1/chat/completions")
-        .set_json(json!({
+    let calls = completion(
+        Some(json!({
             "model": "gpt-4-vision-preview",
             "messages": [
                 {
@@ -343,33 +279,17 @@ async fn test_chat_completions_with_multimodal_content() {
                     ]
                 }
             ]
-        }))
-        .to_request();
-
-    let resp = test::call_service(&app, req).await;
-
-    // Endpoint should accept multimodal content
-    assert!(
-        resp.status().is_client_error()
-            || resp.status().is_server_error()
-            || resp.status().is_success()
-    );
+        })),
+        StatusCode::OK,
+    )
+    .await;
+    assert!(calls[0].messages[0].content_parts.as_ref().unwrap().iter().any(|part| matches!(part, bamboo_domain::MessagePart::ImageUrl {image_url} if image_url.url == "https://example.com/image.jpg")));
 }
 
 #[actix_web::test]
 async fn test_chat_completions_with_default_model() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(App::new().app_data(state).route(
-        "/v1/chat/completions",
-        web::post().to(openai::chat_completions),
-    ))
-    .await;
-
-    // Test with "default" model which should be resolved from config
-    let req = test::TestRequest::post()
-        .uri("/v1/chat/completions")
-        .set_json(json!({
+    completion(
+        Some(json!({
             "model": "default",
             "messages": [
                 {
@@ -377,15 +297,8 @@ async fn test_chat_completions_with_default_model() {
                     "content": "Hello"
                 }
             ]
-        }))
-        .to_request();
-
-    let resp = test::call_service(&app, req).await;
-
-    // Endpoint should handle "default" model keyword
-    assert!(
-        resp.status().is_client_error()
-            || resp.status().is_server_error()
-            || resp.status().is_success()
-    );
+        })),
+        StatusCode::BAD_REQUEST,
+    )
+    .await;
 }

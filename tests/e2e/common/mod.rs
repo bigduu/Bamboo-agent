@@ -69,3 +69,153 @@ async fn create_test_app_inner(prepare_workflows: bool) -> actix_web::web::Data<
         .expect("Failed to create AppState for e2e test"),
     )
 }
+
+// Record the actual dispatch without contacting an external provider.
+use async_trait::async_trait;
+use bamboo_agent::agent::Message;
+use bamboo_agent_core::tools::ToolSchema;
+use bamboo_llm::{LLMChunk, LLMProvider, LLMStream};
+use futures::stream;
+use std::sync::{Arc, Mutex};
+
+#[derive(Debug, Clone)]
+pub(crate) struct RecordedChatCall {
+    pub(crate) tools: Vec<String>,
+    pub(crate) messages: Vec<Message>,
+    pub(crate) model: String,
+    pub(crate) max_output_tokens: Option<u32>,
+}
+
+#[derive(Clone)]
+pub(crate) struct RecordingProvider {
+    listed_model: &'static str,
+    calls: Arc<Mutex<Vec<RecordedChatCall>>>,
+}
+
+impl RecordingProvider {
+    pub(crate) fn new(listed_model: &'static str) -> Self {
+        Self {
+            listed_model,
+            calls: Default::default(),
+        }
+    }
+
+    pub(crate) fn calls(&self) -> Vec<RecordedChatCall> {
+        self.calls
+            .lock()
+            .expect("recording provider lock poisoned")
+            .clone()
+    }
+}
+
+#[async_trait]
+impl LLMProvider for RecordingProvider {
+    async fn chat_stream(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSchema],
+        max_output_tokens: Option<u32>,
+        model: &str,
+    ) -> bamboo_llm::provider::Result<LLMStream> {
+        self.calls
+            .lock()
+            .expect("recording provider lock poisoned")
+            .push(RecordedChatCall {
+                messages: messages.to_vec(),
+                tools: tools.iter().map(|t| t.function.name.clone()).collect(),
+                model: model.to_string(),
+                max_output_tokens,
+            });
+
+        Ok(Box::pin(stream::iter(vec![
+            Ok(LLMChunk::Token("ok".to_string())),
+            Ok(LLMChunk::Done),
+        ])))
+    }
+
+    async fn list_models(&self) -> bamboo_llm::provider::Result<Vec<String>> {
+        Ok(vec![self.listed_model.to_string()])
+    }
+}
+
+/// Submit to the production router. An unregistered path must never pass as a
+/// domain error just because both happen to return the same status.
+pub(crate) async fn request_body(
+    state: actix_web::web::Data<AppState>,
+    req: actix_web::test::TestRequest,
+    expected: actix_web::http::StatusCode,
+) -> actix_web::web::Bytes {
+    use actix_web::{test, App};
+    let app = test::init_service(
+        App::new()
+            .app_data(state)
+            .configure(bamboo_agent::server::configure_routes),
+    )
+    .await;
+    let resp = test::call_service(&app, req.to_request()).await;
+    let status = resp.status();
+    let body = test::read_body(resp).await;
+    assert_eq!(status, expected, "{}", String::from_utf8_lossy(&body));
+    body
+}
+
+pub(crate) async fn request_json(
+    state: actix_web::web::Data<AppState>,
+    req: actix_web::test::TestRequest,
+    expected: actix_web::http::StatusCode,
+) -> serde_json::Value {
+    let body = request_body(state, req, expected).await;
+    serde_json::from_slice(&body).expect("expected a JSON response")
+}
+
+pub(crate) async fn provider_response(
+    state: actix_web::web::Data<AppState>,
+    req: actix_web::test::TestRequest,
+    streaming: bool,
+) -> Vec<serde_json::Value> {
+    use actix_web::{
+        http::{header::CONTENT_TYPE, StatusCode},
+        test, App,
+    };
+    let app = test::init_service(
+        App::new()
+            .app_data(state)
+            .configure(bamboo_agent::server::configure_routes),
+    )
+    .await;
+    let resp = test::call_service(&app, req.to_request()).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    if !streaming {
+        return vec![test::read_body_json(resp).await];
+    }
+    assert!(resp
+        .headers()
+        .get(CONTENT_TYPE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .starts_with("text/event-stream"));
+    let bytes = test::read_body(resp).await;
+    let mut frames = vec![];
+    for line in std::str::from_utf8(&bytes).unwrap().lines() {
+        if let Some(data) = line.strip_prefix("data: ") {
+            if data == "[DONE]" {
+                continue;
+            }
+            let frame: serde_json::Value = serde_json::from_str(data).unwrap();
+            assert!(frame.get("error").is_none(), "{frame}");
+            frames.push(frame);
+        }
+    }
+    assert!(!frames.is_empty());
+    frames
+}
+
+pub(crate) async fn expect_missing_session(
+    state: actix_web::web::Data<AppState>,
+    req: actix_web::test::TestRequest,
+) -> serde_json::Value {
+    let body = request_json(state, req, actix_web::http::StatusCode::NOT_FOUND).await;
+    assert_eq!(body["error"]["message"], "Session not found");
+    body
+}

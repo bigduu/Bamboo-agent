@@ -8901,10 +8901,12 @@ mod anthropic_provider_tests {
 
     #[test]
     fn test_new_provider() {
-        let provider = AnthropicProvider::new("test_api_key");
-        assert_eq!(provider.api_key, "test_api_key");
-        assert_eq!(provider.base_url, "https://api.anthropic.com/v1");
-        assert_eq!(provider.max_tokens, None);
+        for key in ["test_api_key", "test_key", "key"] {
+            let provider = AnthropicProvider::new(key);
+            assert_eq!(provider.api_key, key);
+            assert_eq!(provider.base_url, "https://api.anthropic.com/v1");
+            assert_eq!(provider.max_tokens, None);
+        }
     }
 
     #[test]
@@ -8922,13 +8924,15 @@ mod anthropic_provider_tests {
 
     #[test]
     fn test_chained_builders() {
-        let provider = AnthropicProvider::new("test_key")
-            .with_base_url("https://custom.api.com")
-            .with_max_tokens(4096);
+        for limit in [2048, 4096] {
+            let provider = AnthropicProvider::new("test_key")
+                .with_base_url("https://custom.api.com")
+                .with_max_tokens(limit);
 
-        assert_eq!(provider.api_key, "test_key");
-        assert_eq!(provider.base_url, "https://custom.api.com");
-        assert_eq!(provider.max_tokens, Some(4096));
+            assert_eq!(provider.api_key, "test_key");
+            assert_eq!(provider.base_url, "https://custom.api.com");
+            assert_eq!(provider.max_tokens, Some(limit));
+        }
     }
 
     #[test]
@@ -8970,14 +8974,6 @@ mod anthropic_provider_tests {
     }
 
     #[test]
-    fn test_default_values() {
-        let provider = AnthropicProvider::new("key");
-
-        assert_eq!(provider.base_url, "https://api.anthropic.com/v1");
-        assert_eq!(provider.max_tokens, None);
-    }
-
-    #[test]
     fn test_error_response_handling() {
         // Test error event parsing
         let mut state = AnthropicStreamState::default();
@@ -8993,49 +8989,6 @@ mod anthropic_provider_tests {
             }
             _ => panic!("Expected LLMError::Api"),
         }
-    }
-
-    // ========== MODEL REQUIREMENT ARCHITECTURE TESTS ==========
-    // These tests ensure the design principle:
-    // "Provider must not have a default model field or with_model() method"
-
-    /// Test: AnthropicProvider does NOT have a model field
-    #[test]
-    fn anthropic_provider_has_no_model_field() {
-        // This test documents the provider structure:
-        // pub struct AnthropicProvider {
-        //     client: Client,
-        //     api_key: String,
-        //     base_url: String,
-        //     max_tokens: u32,
-        //     // NO model field!
-        // }
-        //
-        // If someone adds a model field, this test should be updated
-        // to reflect the architecture change.
-        let provider = AnthropicProvider::new("test_key");
-        // Verify we can access known fields
-        assert_eq!(provider.api_key, "test_key");
-        assert_eq!(provider.base_url, "https://api.anthropic.com/v1");
-        assert_eq!(provider.max_tokens, None);
-        // There is NO provider.model field to access
-    }
-
-    /// Test: AnthropicProvider does NOT have with_model() method
-    #[test]
-    fn anthropic_provider_has_no_with_model_method() {
-        let provider = AnthropicProvider::new("test_key");
-
-        // Available builder methods:
-        let provider = provider
-            .with_base_url("https://custom.api.com")
-            .with_max_tokens(2048);
-
-        // There is NO .with_model("gpt-4") method
-        // Model is passed to chat_stream() as a parameter
-
-        assert_eq!(provider.base_url, "https://custom.api.com");
-        assert_eq!(provider.max_tokens, Some(2048));
     }
 }
 

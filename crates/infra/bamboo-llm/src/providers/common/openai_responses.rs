@@ -3899,23 +3899,32 @@ mod tests {
         assert!(matches!(completed[1], LLMChunk::Done));
     }
 
+    fn assert_streamed_once(delta: (&str, &str), done: (&str, &str), expected: LLMChunk) {
+        let mut parser = ResponsesSseParser::new();
+        let first = parser.handle_event(delta.0, delta.1).unwrap();
+        match (first, expected) {
+            (Some(LLMChunk::Token(actual)), LLMChunk::Token(text))
+            | (Some(LLMChunk::ReasoningToken(actual)), LLMChunk::ReasoningToken(text)) => {
+                assert_eq!(actual, text)
+            }
+            (actual, expected) => panic!("expected {expected:?}, got {actual:?}"),
+        }
+        assert!(parser.handle_event(done.0, done.1).unwrap().is_none());
+    }
+
     #[test]
     fn parser_skips_output_text_done_after_streaming_delta_for_same_item() {
-        let mut p = ResponsesSseParser::new();
-        let _ = p
-            .handle_event(
+        assert_streamed_once(
+            (
                 "response.output_text.delta",
                 r#"{"type":"response.output_text.delta","item_id":"msg_1","delta":"hel"}"#,
-            )
-            .unwrap();
-
-        let out = p
-            .handle_event(
+            ),
+            (
                 "response.output_text.done",
                 r#"{"type":"response.output_text.done","item_id":"msg_1","text":"hello"}"#,
-            )
-            .unwrap();
-        assert!(out.is_none());
+            ),
+            LLMChunk::Token("hel".to_string()),
+        );
     }
 
     #[test]
@@ -3977,21 +3986,17 @@ mod tests {
 
     #[test]
     fn parser_skips_content_part_done_after_text_stream_for_same_item() {
-        let mut p = ResponsesSseParser::new();
-        let _ = p
-            .handle_event(
+        assert_streamed_once(
+            (
                 "response.output_text.delta",
                 r#"{"type":"response.output_text.delta","item_id":"msg_4","delta":"hello"}"#,
-            )
-            .unwrap();
-
-        let out = p
-            .handle_event(
+            ),
+            (
                 "response.content_part.done",
                 r#"{"type":"response.content_part.done","item_id":"msg_4","part":{"type":"output_text","text":"hello"}}"#,
-            )
-            .unwrap();
-        assert!(out.is_none());
+            ),
+            LLMChunk::Token("hello".to_string()),
+        );
     }
 
     #[test]
@@ -4412,38 +4417,32 @@ mod tests {
 
     #[test]
     fn parser_skips_duplicate_reasoning_done_after_reasoning_delta_for_same_item() {
-        let mut p = ResponsesSseParser::new();
-        let _ = p
-            .handle_event(
+        assert_streamed_once(
+            (
                 "response.reasoning_summary_text.delta",
                 r#"{"type":"response.reasoning_summary_text.delta","item_id":"rs_2","delta":"Planning now."}"#,
-            )
-            .unwrap();
-        let out = p
-            .handle_event(
+            ),
+            (
                 "response.reasoning_summary_text.done",
                 r#"{"type":"response.reasoning_summary_text.done","item_id":"rs_2","text":"Planning now."}"#,
-            )
-            .unwrap();
-        assert!(out.is_none());
+            ),
+            LLMChunk::ReasoningToken("Planning now.".to_string()),
+        );
     }
 
     #[test]
     fn parser_skips_duplicate_reasoning_output_item_done_after_reasoning_delta() {
-        let mut p = ResponsesSseParser::new();
-        let _ = p
-            .handle_event(
+        assert_streamed_once(
+            (
                 "response.reasoning_summary_text.delta",
                 r#"{"type":"response.reasoning_summary_text.delta","item_id":"rs_3","delta":"Planning now."}"#,
-            )
-            .unwrap();
-        let out = p
-            .handle_event(
+            ),
+            (
                 "response.output_item.done",
                 r#"{"type":"response.output_item.done","item":{"id":"rs_3","type":"reasoning","summary":[{"type":"summary_text","text":"Planning now."}]}}"#,
-            )
-            .unwrap();
-        assert!(out.is_none());
+            ),
+            LLMChunk::ReasoningToken("Planning now.".to_string()),
+        );
     }
 
     #[test]
@@ -4602,21 +4601,17 @@ mod tests {
 
     #[test]
     fn parser_skips_message_output_item_done_when_text_delta_already_streamed() {
-        let mut p = ResponsesSseParser::new();
-        let _ = p
-            .handle_event(
+        assert_streamed_once(
+            (
                 "response.output_text.delta",
                 r#"{"type":"response.output_text.delta","item_id":"msg_1","delta":"hello"}"#,
-            )
-            .unwrap();
-
-        let out = p
-            .handle_event(
+            ),
+            (
                 "response.output_item.done",
                 r#"{"type":"response.output_item.done","item":{"id":"msg_1","type":"message","content":[{"type":"output_text","text":"hello"}]}}"#,
-            )
-            .unwrap();
-        assert!(out.is_none());
+            ),
+            LLMChunk::Token("hello".to_string()),
+        );
     }
 
     #[test]
@@ -4769,21 +4764,17 @@ mod tests {
 
     #[test]
     fn parser_skips_reasoning_summary_done_for_same_summary_stream_when_item_ids_differ() {
-        let mut p = ResponsesSseParser::new();
-        let _ = p
-            .handle_event(
+        assert_streamed_once(
+            (
                 "response.reasoning_summary_text.delta",
                 r#"{"type":"response.reasoning_summary_text.delta","item_id":"rs_a","output_index":0,"summary_index":7,"delta":"Planning now."}"#,
-            )
-            .unwrap();
-
-        let out = p
-            .handle_event(
+            ),
+            (
                 "response.reasoning_summary_text.done",
                 r#"{"type":"response.reasoning_summary_text.done","item_id":"rs_b","output_index":0,"summary_index":7,"text":"Planning now."}"#,
-            )
-            .unwrap();
-        assert!(out.is_none());
+            ),
+            LLMChunk::ReasoningToken("Planning now.".to_string()),
+        );
     }
 
     #[test]

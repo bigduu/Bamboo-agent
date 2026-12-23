@@ -1426,8 +1426,9 @@ mod tests {
 
     #[test]
     fn test_render_command_line_empty_args() {
-        let result = render_command_line("program", Vec::<&str>::new());
-        assert_eq!(result, "program");
+        for program in ["program", "standalone"] {
+            assert_eq!(render_command_line(program, Vec::<&str>::new()), program);
+        }
     }
 
     #[test]
@@ -1446,12 +1447,6 @@ mod tests {
     fn test_render_command_line_program_with_spaces() {
         let result = render_command_line("my program", vec!["arg1"]);
         assert_eq!(result, r#""my program" arg1"#);
-    }
-
-    #[test]
-    fn test_render_command_line_no_args() {
-        let result = render_command_line("standalone", Vec::<&str>::new());
-        assert_eq!(result, "standalone");
     }
 
     #[test]
