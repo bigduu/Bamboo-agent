@@ -421,6 +421,7 @@ pub(crate) async fn request_tool_schemas_for_session(
 }
 
 pub(super) struct RoundToolDispatch {
+    pub reads: Vec<Arc<bamboo_tools::tools::read::PreparedRead>>,
     pub mode: CapabilityLoadingMode,
     pub catalog: Vec<ToolSchema>,
     pub fallback_discovery: bool,
@@ -505,8 +506,20 @@ pub(crate) struct DisconnectRetry {
     pub permit: Arc<bamboo_llm::retry::StreamRetryPermit>,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ObservationPlan<'a> {
+    pub tools: &'a Arc<dyn bamboo_agent_core::tools::ToolExecutor>,
+    pub policy: &'a super::tool_execution::ToolPolicyGuard,
+    pub receipt: &'a super::observation::ObservationReceipt,
+}
+
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RoundRecoveryPolicy<'a> {
+    /// Only normal requests can prepare private reads or relax usage accounting.
+    pub observation_tools: Option<ObservationPlan<'a>>,
+    /// In-memory start of the previous native observation, never reconstructed
+    /// from history. The next request must settle it before consuming a reply.
+    pub pending_observation: Option<super::observation::Observation>,
     pub acceptance: AcceptanceStage,
     /// Invocation-local handoff. Only an accepted, still-private stream can
     /// issue this receipt, never an error string or a historical message.
@@ -654,7 +667,28 @@ async fn execute_observed_round(
     // Scope prepared image descriptions to this request. A configuration reused
     // across rounds must never serve a description produced for another request.
     config.vision_description_reuse.clear();
-    let preparation = context_preparation::RoundPreparation::default();
+    // Archive triggering still measures the entire active history. When no
+    // evidence selector needs a preview, fit the transformed text against the
+    // final provider envelope directly, including any refit after a rebase.
+    let preparation = context_preparation::RoundPreparation::for_request(
+        config.context_management.strategy.archives_exact_history()
+            && !context_preparation::selects_archived_evidence(config)
+            && config.context_management.retrieval_window.fallback_strategy
+                == bamboo_config::ContextManagementFallbackStrategy::None
+            && config.model_name.as_deref() == Some(model_name)
+            && session.kind == SessionKind::Root
+            && session.authority_identity.is_ordinary()
+            && session.force_manual_compression.is_none()
+            && observation_progress_hint.is_none()
+            && output_limit_recovery.is_none_or(|p| {
+                p.retry.is_none()
+                    && p.task_split.is_none()
+                    && !p.standalone_discovery
+                    && !p.tools_disabled()
+                    && p.acceptance.advisory().is_none()
+                    && p.disconnect.is_none_or(|d| d.get().is_none())
+            }),
+    );
     let is_recovery = output_limit_recovery.is_some_and(|policy| policy.retry.is_some());
     let prepared = if is_recovery {
         boxed_for_debug(|| {
@@ -720,7 +754,7 @@ async fn execute_observed_round(
             session,
             config,
             llm,
-            &prepared.prepared_context,
+            prepared.prepared_context,
             prepared.evidence,
             tool_schemas,
             &frame,

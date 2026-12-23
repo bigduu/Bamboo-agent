@@ -689,12 +689,13 @@ pub async fn refresh_tool_boundary_authorities(
     session: &mut Session,
     runtime_state: &mut AgentRuntimeState,
     storage: Option<&Arc<dyn bamboo_agent_core::storage::Storage>>,
+    owner: Option<bamboo_domain::RootActorRuntimeWrite>,
 ) -> Result<(), AgentError> {
     let Some(storage) = storage else {
         return check_conversation_readback(session, None);
     };
     let latest = storage
-        .load_runtime_control_plane(&session.id)
+        .load_tool_control_plane(&session.id, owner.as_ref())
         .await
         .map_err(|error| {
             AgentError::Tool(format!(
@@ -1377,6 +1378,107 @@ pub(crate) async fn refresh_turn_boundary_with_inbox_for_run(
     .await
 }
 
+fn adopt_turn_controls(
+    session: &mut Session,
+    latest: Option<&Session>,
+) -> Option<bamboo_domain::SessionPermissionMode> {
+    // A disk copy with no runtime state carries no authoritative permission
+    // mode — report `None` (unknown) so the caller leaves the live posture
+    // untouched rather than force-disabling a legitimately permissive run.
+    // #540/#770.
+    let disk_permission_posture = latest
+        .and_then(|latest| {
+            latest
+                .agent_runtime_state
+                .as_ref()
+                .map(|state| (latest, state.effective_permission_mode()))
+        })
+        .and_then(|(latest, disk_mode)| {
+            let current_mode = session
+                .agent_runtime_state
+                .as_ref()
+                .map(|state| state.effective_permission_mode())
+                .unwrap_or_default();
+            bamboo_domain::fresher_disk_permission_audit(
+                current_mode,
+                &session.metadata,
+                disk_mode,
+                &latest.metadata,
+            )
+            .map(|audit| (disk_mode, audit))
+        });
+    let disk_permission_mode = disk_permission_posture
+        .as_ref()
+        .map(|(disk_mode, _)| *disk_mode);
+
+    if let Some(latest) = latest {
+        session.adopt_model_selection(latest);
+        // Keep the live snapshot's bounded audit record in the same revision as
+        // the typed mode returned below. Runtime persistence also adopts these
+        // keys under its session lock, so both the current round and any later
+        // checkpoint observe one coherent permission transition.
+        if let Some((_, audit)) = disk_permission_posture.as_ref() {
+            audit.write_to(&mut session.metadata);
+        }
+        // A previous activation may have checkpointed and acked the claim
+        // before this live snapshot was loaded/refreshed. Carry its durable
+        // cursor forward so finalization never mistakes an admitted duplicate
+        // for work requiring a successor activation.
+        bamboo_domain::merge_session_inbox_admission(session, latest);
+    }
+
+    disk_permission_mode
+}
+
+/// Only a continuing, ordinary Root with a proven empty queue can advance
+/// straight to prompt preparation. Never cache this read across turns.
+pub(super) async fn observe_empty_root_turn(
+    session: &mut Session,
+    config: &crate::runtime::config::AgentLoopConfig,
+    execution_id: &str,
+) -> Result<
+    Option<(
+        TurnBoundaryRefresh,
+        crate::runtime::managers::lifecycle::InputObservation,
+    )>,
+    AgentError,
+> {
+    let (Some(storage), Some(persistence), Some(inbox)) =
+        (&config.storage, &config.persistence, &config.session_inbox)
+    else {
+        return Ok(None);
+    };
+    if !ordinary_root_uses_tool_authority_proof(session) {
+        return Ok(None);
+    }
+    let Some(latest) = persistence
+        .observe_empty_root_turn(
+            session,
+            storage,
+            inbox.clone(),
+            config.guidance_active_run_id.as_deref(),
+        )
+        .await
+        .map_err(|error| AgentError::Tool(format!("Root turn observation failed: {error}")))?
+    else {
+        return Ok(None);
+    };
+    if latest.pending_injected_messages().is_some() {
+        return Ok(None);
+    }
+    // Includes conversation readback. Do not adopt any metadata if the
+    // conversation or the tool authority revision fails validation.
+    adopt_root_tool_authority(session, &latest)?;
+    let refresh = TurnBoundaryRefresh {
+        disk_permission_mode: adopt_turn_controls(session, Some(&latest)),
+        ..Default::default()
+    };
+    let observation = crate::runtime::managers::lifecycle::InputObservation::projected(
+        project_new_committed_inputs(&session.id, execution_id, &[]),
+    );
+    Ok(Some((refresh, observation)))
+}
+
 pub(crate) async fn refresh_turn_boundary_with_observation(
     session: &mut Session,
     storage: Option<&Arc<dyn bamboo_agent_core::storage::Storage>>,
@@ -1438,51 +1540,7 @@ async fn refresh_turn_boundary_inner(
         };
     }
 
-    // A disk copy with no runtime state carries no authoritative permission
-    // mode — report `None` (unknown) so the caller leaves the live posture
-    // untouched rather than force-disabling a legitimately permissive run.
-    // #540/#770.
-    let disk_permission_posture = latest
-        .as_ref()
-        .and_then(|latest| {
-            latest
-                .agent_runtime_state
-                .as_ref()
-                .map(|state| (latest, state.effective_permission_mode()))
-        })
-        .and_then(|(latest, disk_mode)| {
-            let current_mode = session
-                .agent_runtime_state
-                .as_ref()
-                .map(|state| state.effective_permission_mode())
-                .unwrap_or_default();
-            bamboo_domain::fresher_disk_permission_audit(
-                current_mode,
-                &session.metadata,
-                disk_mode,
-                &latest.metadata,
-            )
-            .map(|audit| (disk_mode, audit))
-        });
-    let disk_permission_mode = disk_permission_posture
-        .as_ref()
-        .map(|(disk_mode, _)| *disk_mode);
-
-    if let Some(latest) = latest.as_ref() {
-        session.adopt_model_selection(latest);
-        // Keep the live snapshot's bounded audit record in the same revision as
-        // the typed mode returned below. Runtime persistence also adopts these
-        // keys under its session lock, so both the current round and any later
-        // checkpoint observe one coherent permission transition.
-        if let Some((_, audit)) = disk_permission_posture.as_ref() {
-            audit.write_to(&mut session.metadata);
-        }
-        // A previous activation may have checkpointed and acked the claim
-        // before this live snapshot was loaded/refreshed. Carry its durable
-        // cursor forward so finalization never mistakes an admitted duplicate
-        // for work requiring a successor activation.
-        bamboo_domain::merge_session_inbox_admission(session, latest);
-    }
+    let disk_permission_mode = adopt_turn_controls(session, latest.as_ref());
 
     if let (Some(inbox), Some(messages)) = (
         inbox,
@@ -2202,6 +2260,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn empty_turn_uses_only_its_bound_store_run_and_current_input() {
+        use bamboo_domain::RuntimeSessionPersistence;
+        let (_home, store, locked, inbox, mut root) =
+            durable_inbox_fixture("turn-observation").await;
+        let repo = crate::SessionRepository::new(Arc::default(), store.clone(), locked)
+            .with_root_actor_directory(store.clone());
+        let run = "turn-owner";
+        let binding = repo
+            .bind_root_actor_execution(&root, run)
+            .await
+            .unwrap()
+            .unwrap();
+        let storage: Arc<dyn Storage> = store;
+        let mut config = crate::runtime::config::AgentLoopConfig {
+            storage: Some(storage.clone()),
+            persistence: Some(binding.persistence.clone()),
+            session_inbox: Some(inbox.clone()),
+            guidance_active_run_id: Some(run.into()),
+            ..Default::default()
+        };
+        let envelope = ql_envelope(&root.id, 0, Some(17))
+            .with_root_chat_prompt("Root system".into())
+            .unwrap();
+        deliver_interrupt_eligible(&inbox, &envelope).await;
+        assert!(observe_empty_root_turn(&mut root, &config, run)
+            .await
+            .unwrap()
+            .is_none());
+        let (refresh, input) = refresh_turn_boundary_with_observation(
+            &mut root,
+            Some(&storage),
+            Some(&binding.persistence),
+            Some(&inbox),
+            Some(run),
+            run,
+            InboxAdmissionBoundary::ProviderTurn,
+        )
+        .await;
+        assert_eq!(refresh.merged, 1);
+        assert!(input.new_inputs().is_some());
+        root.add_message(Message::assistant("live only", None));
+        let (refresh, empty) = observe_empty_root_turn(&mut root, &config, run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(refresh.committed_messages.is_empty());
+        assert!(empty.is_successful_no_new_input());
+        assert_eq!(root.messages.last().unwrap().content, "live only");
+        config.guidance_active_run_id = Some("other".into());
+        assert!(observe_empty_root_turn(&mut root, &config, run)
+            .await
+            .unwrap()
+            .is_none());
+        config.guidance_active_run_id = Some(run.into());
+        config.storage = Some(Arc::new(TestStorage::default()));
+        assert!(observe_empty_root_turn(&mut root, &config, run)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn ql_owned_root_new_and_recovered_are_distinguished_after_exact_ack() {
         use bamboo_domain::RuntimeSessionPersistence;
         for recovered in [false, true] {
@@ -2542,7 +2662,7 @@ mod tests {
         let mut running = persisted.clone();
         running.messages.clear();
         let mut runtime_state = AgentRuntimeState::new("run");
-        refresh_tool_boundary_authorities(&mut running, &mut runtime_state, Some(&storage))
+        refresh_tool_boundary_authorities(&mut running, &mut runtime_state, Some(&storage), None)
             .await
             .expect("same-mode legacy posture is not a transition to adopt");
 
@@ -2576,7 +2696,7 @@ mod tests {
             .is_some());
 
         let mut runtime_state = AgentRuntimeState::new("run");
-        refresh_tool_boundary_authorities(&mut fresh, &mut runtime_state, Some(&storage))
+        refresh_tool_boundary_authorities(&mut fresh, &mut runtime_state, Some(&storage), None)
             .await
             .expect("the saved control plane admits ordinary execution");
 
@@ -2662,10 +2782,14 @@ mod tests {
             "subsequent catalog refresh must reject the same stale lifetime"
         );
         let mut runtime_state = AgentRuntimeState::new("old-run");
-        let error =
-            refresh_tool_boundary_authorities(&mut running, &mut runtime_state, Some(&storage))
-                .await
-                .expect_err("pre-dispatch proof must reject the old SDK snapshot");
+        let error = refresh_tool_boundary_authorities(
+            &mut running,
+            &mut runtime_state,
+            Some(&storage),
+            None,
+        )
+        .await
+        .expect_err("pre-dispatch proof must reject the old SDK snapshot");
         assert!(error.to_string().contains("Root tool authority"));
         assert_eq!(running.created_at, old_birth);
         assert_eq!(runtime_state.run_id, "old-run");
@@ -3817,11 +3941,14 @@ mod tests {
         let before = serde_json::to_value(&original).unwrap();
         let mut runtime = AgentRuntimeState::new("original-operation");
         let before_runtime = serde_json::to_value(&runtime).unwrap();
-        assert!(
-            refresh_tool_boundary_authorities(&mut original, &mut runtime, Some(&storage))
-                .await
-                .is_err()
-        );
+        assert!(refresh_tool_boundary_authorities(
+            &mut original,
+            &mut runtime,
+            Some(&storage),
+            None
+        )
+        .await
+        .is_err());
         assert!(
             refresh_round_root_tool_authority(&mut original, Some(&storage))
                 .await

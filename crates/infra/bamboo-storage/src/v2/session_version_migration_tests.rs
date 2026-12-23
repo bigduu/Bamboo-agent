@@ -488,6 +488,22 @@ async fn version_migration_recovers_each_pair_publication_boundary_after_restart
 
 #[tokio::test]
 async fn version_migration_unpublished_staging_never_blocks_actor_views_after_restart_or_retry() {
+    const STAGING: &str = "BAMBOO_TEST_MIGRATION_CRASH_STAGING";
+    if let Some(path) = std::env::var_os(STAGING) {
+        durable_atomic_write_blocking(
+            Path::new(&path),
+            b"unpublished migration staging",
+            |phase| {
+                if phase == DurableWritePhase::BeforeReplace {
+                    // Unlike a panic, process exit does not run the stage destructor.
+                    std::process::exit(73);
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+        panic!("migration staging was unexpectedly published");
+    }
     use bamboo_domain::{
         ActorSnapshotError, ActorSnapshotLimits, ActorSnapshotPort, ActorSnapshotPrincipal,
     };
@@ -518,21 +534,20 @@ async fn version_migration_unpublished_staging_never_blocks_actor_views_after_re
     );
     let directory = home.join(super::session_version_migration::MIGRATION_DIR);
     let unpublished = directory.join(format!("{}.json", intent.operation_id));
-    // Interrupt the real durable primitive after its staging file is synced,
-    // before publication; unwinding simulates a process stop without cleanup.
-    assert!(tokio::task::spawn_blocking(move || {
-        durable_atomic_write_blocking(&unpublished, b"unpublished migration staging", |phase| {
-            assert_ne!(
-                phase,
-                DurableWritePhase::BeforeReplace,
-                "simulated process stop"
-            );
-            Ok(())
-        })
-    })
-    .await
-    .unwrap_err()
-    .is_panic());
+    // Stop a real writer after file sync and before the atomic rename.
+    let mut child = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("v2::session_version_migration_tests::version_migration_unpublished_staging_never_blocks_actor_views_after_restart_or_retry")
+        .env(STAGING, &unpublished)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let exit = tokio::time::timeout(std::time::Duration::from_secs(30), child.wait())
+        .await
+        .expect("migration writer did not reach publication")
+        .unwrap();
+    assert_eq!(exit.code(), Some(73));
+    assert!(!unpublished.exists());
     let orphan = fs::read_dir(&directory)
         .await
         .unwrap()

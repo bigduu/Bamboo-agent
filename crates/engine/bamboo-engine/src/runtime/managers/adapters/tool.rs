@@ -49,6 +49,7 @@ impl ToolManager for DefaultToolManager {
         tool_schemas: &[ToolSchema],
         cancel: &CancellationToken,
     ) -> Result<ToolRoundResult, AgentError> {
+        let model_name = config.model_name.as_ref().unwrap_or(&session.model).clone();
         let frame = crate::runtime::runner::round_frame::RoundFrame {
             session_id,
             round_id,
@@ -58,10 +59,7 @@ impl ToolManager for DefaultToolManager {
             metrics_collector,
             config,
             llm: &self.llm,
-            vision_support: self
-                .llm
-                .supports_vision(config.model_name.as_deref().unwrap_or(&session.model))
-                .await,
+            model_name: &model_name,
             tools: &self.tools,
         };
         let mut runtime_state = session

@@ -260,8 +260,7 @@ async fn self_control_pre_start_running_observation_survives_tool_and_batch_time
                 })
             })
             .collect::<Vec<_>>();
-        // A completed dispatch stays successful even when the runtime's existing
-        // batch handler later synthesizes timeout replies for the whole batch.
+        // The successful sibling must agree across trace, events and transcript.
         assert_eq!(control_spans.len(), 1);
         assert!(control_spans[0]
             .attributes
@@ -301,7 +300,7 @@ async fn self_control_pre_start_running_observation_survives_tool_and_batch_time
         assert_eq!(
             probe.control_invoked.load(Ordering::SeqCst),
             1,
-            "this was a true parallel batch, not the single-call direct path"
+            "the sibling must execute exactly once"
         );
         let pending = timeout_pair(&fixture.session, PENDING_CALL);
         assert_eq!(pending.tool_success, Some(false));
@@ -311,14 +310,15 @@ async fn self_control_pre_start_running_observation_survives_tool_and_batch_time
             "no synthetic ack for a plugin that never returned"
         );
         let ordinary = timeout_pair(&fixture.session, CONTROL_CALL);
-        // The existing batch-timeout handler synthesizes a timeout for every
-        // batch call, including a control that already returned. Preserve it.
-        assert_eq!(ordinary.tool_success, Some(!case.batch_timeout));
-        if case.batch_timeout {
-            assert!(ordinary.content.contains("Parallel batch timed out"));
-        } else {
-            assert_eq!(ordinary.content, CONTROL_RESULT);
-        }
+        assert_eq!(ordinary.tool_success, Some(true));
+        assert_eq!(ordinary.content, CONTROL_RESULT);
+        assert_eq!(events.iter().filter(|event| matches!(event,
+            AgentEvent::ToolComplete { tool_call_id, result }
+                if tool_call_id == CONTROL_CALL && result.success && result.result == CONTROL_RESULT
+        )).count(), 1);
+        assert!(!events.iter().any(|event| matches!(event,
+            AgentEvent::ToolError { tool_call_id, .. } if tool_call_id == CONTROL_CALL
+        )));
         let refused = timeout_pair(&fixture.session, "start");
         // Old 8da and the per-call-only preview both lose this observation and
         // return a true Start receipt. This is the intended actual RED; no

@@ -236,3 +236,77 @@ async fn jsonl_root_append_bytes() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn unpublished_main_rolls_back_staged_history_and_never_publishes_search_revision() -> io::Result<()>
+{
+    use crate::v2::StagedReplacement;
+    let dir = tempfile::tempdir()?;
+    let main = dir.path().join("session.json");
+    let revision = dir.path().join("search-revision");
+    let old = br#"{"messages":[{"n":1}]}"#;
+    let next = br#"{"messages":[{"n":1},{"n":2}]}"#;
+    durable_atomic_write_blocking(&main, old, |_| Ok(()))?;
+    fs::write(&revision, "old")?;
+    let log = stream(&main, Stream::Messages);
+    let initial = fs::read(&log)?;
+    let previous_main = fs::read(&main)?;
+    for reject in [false, true] {
+        let pending = prepare(&main, next)?;
+        let staged = StagedReplacement::prepare(&main, next, Some(pending))?;
+        let search = StagedReplacement::prepare(&revision, b"new", None)?;
+        assert!(fs::metadata(&log)?.len() > initial.len() as u64);
+        assert_eq!(fs::read(&main)?, previous_main);
+        assert_eq!(fs::read(&revision)?, b"old");
+        if reject {
+            let err = staged
+                .publish(|_| Err(io::Error::other("stale lease")))
+                .unwrap_err();
+            assert_eq!(err.to_string(), "stale lease");
+        } else {
+            drop(staged);
+        }
+        drop(search);
+        assert_eq!(fs::read(&log)?, initial);
+        assert_eq!(fs::read(&main)?, previous_main);
+        assert_eq!(fs::read(&revision)?, b"old");
+        assert!(!fs::read_dir(dir.path())?.any(|e| e
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains("durable.tmp")));
+    }
+    Ok(())
+}
+
+#[test]
+fn inline_tail_stays_atomic_and_drains_on_rollover() -> io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("session.json");
+    let mut session = Session::new("tail", "model");
+    session.add_message(Message::user("initial"));
+    let encode = |s: &Session| crate::v2::compact_main::serialize_main(s);
+    durable_atomic_write_blocking(&path, &encode(&session)?, |_| Ok(()))?;
+    let log = stream(&path, Stream::Messages);
+    let base = fs::read(&log)?;
+    session.add_message(Message::assistant("suffix", None));
+    let next = encode(&session)?;
+    let pending = prepare_transaction(&path, &next, None, true)?;
+    assert_eq!(fs::read(&log)?, base);
+    let mut corrupt = pending.main.clone();
+    corrupt[memchr::memmem::find(&pending.main, b"suffix").unwrap()] = b'X';
+    assert!(hydrate(&path, corrupt, usize::MAX).is_err());
+    assert!(hydrate(&path, pending.main.clone(), next.len() - 1).is_err());
+    crate::v2::replace_blocking(&path, &next, Some(pending), |_| Ok(()))?;
+    assert_eq!(cold_main::read_blocking(&path, usize::MAX)?, next);
+    session.add_message(Message::user("a".repeat(MAX_TAIL)));
+    let large = encode(&session)?;
+    let pending = prepare_transaction(&path, &large, None, true)?;
+    assert!(fs::metadata(&log)?.len() > base.len() as u64);
+    drop(pending);
+    assert_eq!(fs::read(&log)?, base);
+    assert_eq!(cold_main::read_blocking(&path, usize::MAX)?, next);
+    durable_atomic_write_blocking(&path, &large, |_| Ok(()))?;
+    assert_eq!(cold_main::read_blocking(&path, usize::MAX)?, large);
+    Ok(())
+}

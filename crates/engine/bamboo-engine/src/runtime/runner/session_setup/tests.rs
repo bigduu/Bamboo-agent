@@ -3663,3 +3663,29 @@ fn tool_guide_length_is_only_logged_at_debug() {
         );
     }
 }
+
+#[test]
+fn tool_guide_shared_rules_keep_mcp_instructions_scoped_to_each_request() {
+    let mut config = crate::runtime::config::AgentLoopConfig::default();
+    let tools = [schema("Read")];
+    let render = |config: &crate::runtime::config::AgentLoopConfig, prompt: &str| {
+        super::prompt_setup::build_tool_guide_context(
+            config,
+            &tools,
+            prompt,
+            "guide-scope",
+            &Default::default(),
+        )
+    };
+    let rules = render(&config, "English");
+    assert!(rules.contains("## Tool Guidance"));
+    config.mcp_tool_guidance = Some(" first server ".to_owned());
+    assert_eq!(render(&config, "中文"), format!("{rules}\n\nfirst server"));
+    config.mcp_tool_guidance = Some("second server".to_owned());
+    assert_eq!(
+        render(&config, "English"),
+        format!("{rules}\n\nsecond server")
+    );
+    config.mcp_tool_guidance = None;
+    assert_eq!(render(&config, "中文"), rules);
+}

@@ -1,5 +1,8 @@
 mod headless_receipts;
 mod prompt_frame;
+mod request_draft;
+
+use request_draft::{RequestChange, RequestDraft};
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -115,31 +118,36 @@ struct ModelUsageWriter<'a> {
 }
 
 impl ModelUsageGuard<'_> {
+    fn provider_call(
+        &self,
+        status: &bamboo_domain::ModelCallStatus,
+        usage: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
+        completion: &CompletionDiagnostics,
+    ) -> Option<(&dyn RuntimeSessionPersistence, ProviderModelCallUsage)> {
+        let writer = self.receipt.as_ref()?;
+        Some((
+            writer.persistence,
+            ProviderModelCallUsage {
+                call_id: self.call_id,
+                provider_id: writer.provider_id.and_then(usage_identifier),
+                model_id: usage_identifier(writer.model_id),
+                status: status.clone(),
+                usage: provider_usage_evidence(completion.observed_provider_usage().or(usage)),
+            },
+        ))
+    }
+
     async fn finish(
         &mut self,
         status: bamboo_domain::ModelCallStatus,
         usage: Option<crate::runtime::stream::handler::ProviderUsageSnapshot>,
         completion: &CompletionDiagnostics,
     ) -> Result<Option<bamboo_domain::ModelCallUsage>, AgentError> {
-        if let Some(writer) = &self.receipt {
-            let receipt_usage = completion.observed_provider_usage().or(usage);
-            let call = ProviderModelCallUsage {
-                call_id: self.call_id,
-                provider_id: writer.provider_id.and_then(usage_identifier),
-                model_id: usage_identifier(writer.model_id),
-                status: status.clone(),
-                usage: provider_usage_evidence(receipt_usage),
-            };
-            writer
-                .persistence
+        if let Some((persistence, call)) = self.provider_call(&status, usage, completion) {
+            persistence
                 .commit_model_call_usage(self.metrics_session_id, self.session_birth, call)
                 .await
-                .map_err(|error| {
-                    AgentError::LLMNonRetryable(format!(
-                        "could not commit provider usage for model call {}: {error}",
-                        self.call_id
-                    ))
-                })?;
+                .map_err(|error| usage_error(self.call_id, error))?;
         }
         Ok(self.publish(status, usage))
     }
@@ -194,6 +202,42 @@ impl Drop for ModelUsageGuard<'_> {
                 None,
             );
         }
+    }
+}
+
+fn usage_error(id: uuid::Uuid, error: std::io::Error) -> AgentError {
+    AgentError::LLMNonRetryable(format!(
+        "could not commit provider usage for model call {id}: {error}"
+    ))
+}
+
+async fn append_usage_log(
+    persistence: &dyn RuntimeSessionPersistence,
+    record: crate::token_usage_log::TokenUsageRecord,
+    model_call: Option<bamboo_domain::ModelCallUsage>,
+    frame: Option<Arc<bamboo_domain::prompt_frame::PromptFrame>>,
+) {
+    let session_id = &record.session_id;
+    let line = match record.to_json_line_with_model_call(model_call.as_ref(), frame.as_deref()) {
+        Ok(line) => line,
+        Err(error) => {
+            tracing::warn!(
+                "[{}] Failed to serialize token-usage record: {}",
+                session_id,
+                error
+            );
+            return;
+        }
+    };
+    if let Err(error) = persistence
+        .append_token_usage_record(session_id, &line)
+        .await
+    {
+        tracing::warn!(
+            "[{}] Failed to append token-usage record: {}",
+            session_id,
+            error
+        );
     }
 }
 
@@ -491,37 +535,41 @@ fn agent_loop_prompt_cache_key(
     Some(hex::encode(hasher.finalize()))
 }
 
-/// Domain separator for [`provider_relevant_source_digest`].
-const PROVIDER_SOURCE_DIGEST_DOMAIN: &[u8] = b"bamboo.final-request.provider-source.v1";
-
-/// Digest of the Session state an append-safe final-request checkpoint can adopt
-/// that also changes what the provider is asked: the durable message transcript
-/// and the provider-native transcript that anchors it.
-///
-/// A checkpoint that leaves this digest identical adopted nothing relevant, so
-/// the request already reconciled and validated against budget remains exactly
-/// right. Rebuilding it would only re-run nondeterministic request-only work —
-/// most importantly the paid Legacy Vision description, whose fresh text changes
-/// the model-context ledger and can stop the checkpoint loop from ever
-/// stabilizing. This digest is in-memory and request-scoped: it never persists a
-/// description and never becomes a durable image cache.
-fn provider_relevant_source_digest(session: &Session) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(PROVIDER_SOURCE_DIGEST_DOMAIN);
-    let mut absorb = |bytes: &[u8]| {
-        hasher.update((bytes.len() as u64).to_be_bytes());
-        hasher.update(bytes);
-    };
-    for message in &session.messages {
-        absorb(message.id.as_bytes());
-        // Serialize each message so an in-place edit that keeps the id is still
-        // observed as a source change.
-        let rendered = serde_json::to_vec(message).unwrap_or_default();
-        absorb(&rendered);
+// A transcript extension can advance the ledger revision without adding
+// events or changing any prompt blocks. Only then is the existing text fit
+// still a candidate. Recovery, vision, compaction and newly adopted input
+// retain their full preparation path.
+fn transcript_only_extension(
+    old: &bamboo_domain::ModelContextState,
+    new: &bamboo_domain::ModelContextState,
+) -> bool {
+    let mut expected = old.clone();
+    if new.transcript_item_sha256.len() <= old.transcript_item_sha256.len()
+        || !new
+            .transcript_item_sha256
+            .starts_with(&old.transcript_item_sha256)
+    {
+        return false;
     }
-    let transcript = serde_json::to_vec(&session.provider_transcript).unwrap_or_default();
-    absorb(&transcript);
-    hex::encode(hasher.finalize())
+    expected
+        .transcript_item_sha256
+        .clone_from(&new.transcript_item_sha256);
+    expected.state_revision = new.state_revision;
+    &expected == new
+}
+
+fn fit_inputs(session: &Session) -> Option<serde_json::Value> {
+    // The caller separately checks the full message and provider transcripts.
+    // Compare typed transient prompt inputs as well as persisted controls.
+    let mut control = session.clone_without_transcript();
+    control.updated_at = control.created_at;
+    serde_json::to_value((
+        &control,
+        &session.project_dream_context,
+        &session.lesson_context,
+        &session.force_manual_compression,
+    ))
+    .ok()
 }
 
 /// Whether the stateful Responses continuation (`previous_response_id`) may be
@@ -1162,6 +1210,7 @@ fn hash_projection_context_blocks<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[cfg(test)]
 fn build_request_envelope_reconciled_for_loading_mode<'a>(
     session: &mut Session,
     prepared_context: &PreparedContext,
@@ -1878,17 +1927,18 @@ fn build_request_envelope_with_context_hashes<'a>(
         .expect("provider request shape is serializable");
         hash_projection_part(hash, &wire_shape);
     }
+    // Project history against precisely the definitions used for this request.
+    // A discovery-only correction exposes no historical tools. A split may omit
+    // the synthetic gateway, which is not an eligible catalog definition.
     let history_catalog = if standalone_discovery {
         &[]
     } else {
         tool_schemas
     };
-    let wire_schemas =
-        request_tool_schemas_for_loading_mode(session, history_catalog, loading_mode, true);
     let mut results = crate::runtime::runner::loop_execution::projected_sticky_fallback_results(
         session,
         history_catalog,
-        wire_schemas.as_ref(),
+        wire_tool_schemas,
         loading_mode,
     );
     results.extend(history.results);
@@ -2256,7 +2306,7 @@ pub(super) async fn execute_llm_stream(
         session,
         config,
         llm,
-        prepared_context,
+        prepared_context.clone(),
         None,
         tool_schemas,
         frame,
@@ -2326,7 +2376,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     session: &mut Session,
     config: &AgentLoopConfig,
     llm: &Arc<dyn LLMProvider>,
-    prepared_context: &PreparedContext,
+    mut prepared_context: PreparedContext,
     mut evidence: Option<super::context_preparation::EvidenceCandidate>,
     tool_schemas: &[ToolSchema],
     frame: &LlmStreamFrame<'_>,
@@ -2344,7 +2394,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
 
     let llm_started_at = std::time::Instant::now();
     let base_tool_schemas = tool_schemas;
-    let mut prepared_context = prepared_context.clone();
+    let mut refit_pass = 0;
     let disconnect = frame
         .output_limit_recovery
         .and_then(|policy| policy.disconnect);
@@ -2375,6 +2425,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         && task_split.is_none()
         && !tools_disabled
         && responses_continuation_enabled(&responses_policy, provider_type);
+    let pending_observation = frame
+        .output_limit_recovery
+        .and_then(|policy| policy.pending_observation);
     let mut checkpoint_reprepares = 0usize;
     let mut observation_progress_hint = frame.observation_progress_hint;
     // Keep recovery advice out of durable history. The first request may
@@ -2396,7 +2449,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         final_usage,
         output_plan,
         required_tool,
-        tool_dispatch,
+        mut tool_dispatch,
+        projected_schemas,
+        mut draft,
+        observation_checkpoint,
     ) = loop {
         let (required_tool, loading_mode, selection) = if tools_disabled {
             (
@@ -2413,17 +2469,24 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         let effective_schemas =
             select_request_tool_schemas(session, base_tool_schemas, &selection, loading_mode)?;
         let tool_schemas = effective_schemas.as_ref();
-        let wire_schemas = request_tool_schemas_for_loading_mode(
+        // Keep only the winning projection across refits. A borrowed view
+        // means the dispatch catalog itself is the exact wire representation.
+        let projected = match request_tool_schemas_for_loading_mode(
             session,
             tool_schemas,
             loading_mode,
             task_split.is_none(),
-        );
-        let wire_schemas = if standalone_discovery {
-            discovery_correction_schemas(&wire_schemas)?
-        } else {
-            wire_schemas.as_ref()
+        ) {
+            Cow::Borrowed(_) => None,
+            Cow::Owned(schemas) => Some(schemas),
         };
+        let wire_schemas = projected.as_deref().unwrap_or(tool_schemas);
+        let projected = if standalone_discovery {
+            Some(discovery_correction_schemas(wire_schemas)?.to_vec())
+        } else {
+            projected
+        };
+        let wire_schemas = projected.as_deref().unwrap_or(tool_schemas);
         // Owned (not borrowed) so the immutable borrow of `session` ends here and
         // the drift diagnostic below can take `&mut session`.
         let previous_response_id = if continuation_enabled {
@@ -2445,9 +2508,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         let request_context = evidence
             .as_ref()
             .map_or(&prepared_context, |item| &item.context);
-        let previous_model_context_state = session.model_context_state.clone();
-        let previous_provider_transcript = session.provider_transcript.clone();
-        let prepared_envelope = build_request_envelope_reconciled_for_loading_mode(
+        let mut draft = RequestDraft::begin(session);
+        let session = &mut *draft.session;
+        let mut observation_checkpoint = None;
+        let (prepared_envelope, history) = build_request_envelope_with_context_hashes(
             session,
             request_context,
             config,
@@ -2462,6 +2526,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 .chain(convergence_hint)
                 .chain(resume_hint)
                 .chain(acceptance.advisory()),
+            None,
         );
         // `prepare_round_context` reserves the already-durable ledger history. The
         // reconciliation above can append a new host-state snapshot, so verify the
@@ -2479,8 +2544,6 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         {
             Ok(footprint) => footprint,
             Err(error) => {
-                session.model_context_state = previous_model_context_state;
-                session.provider_transcript = previous_provider_transcript;
                 if evidence.take().is_some() {
                     continue;
                 }
@@ -2489,7 +2552,42 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 )));
             }
         };
-        let final_usage = measure_request_usage(session, &prepared_envelope, &tool_footprint);
+        let mut final_usage = measure_request_usage(session, &prepared_envelope, &tool_footprint);
+        if round.fit_at_dispatch {
+            if final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES {
+                round
+                    .deadline
+                    .finish(crate::runtime::context_compaction::recovery::Dispatch::CannotFit);
+                return Err(AgentError::Budget(format!(
+                    "projected model-context ledger exceeds byte limit: ledger_bytes={}, ledger_byte_limit={MAX_MODEL_CONTEXT_RENDERED_BYTES}",
+                    final_usage.ledger_rendered_bytes
+                )));
+            }
+            if final_usage.input_tokens > budget.max_request_input_tokens() {
+                final_usage.prepared_message_input_tokens =
+                    history.message_tokens(&prepared_context.messages);
+                draft.restore();
+                prepared_context = super::context_preparation::refit_provider_request(
+                    draft.session,
+                    config,
+                    prepared_context,
+                    &budget,
+                    &final_usage,
+                    &mut refit_pass,
+                    &round.deadline,
+                )?;
+                super::context_preparation::verify_fitted_history(
+                    draft.session,
+                    &prepared_context,
+                    &round.deadline,
+                    &mut None,
+                )?;
+                continue;
+            }
+            tracing::debug!(target:"bamboo.request_preparation",phase="dispatch_fit",
+                refit_pass, "Budget checked against the outgoing request");
+        }
+        drop(history);
         let output_plan = super::token_budget::RoundOutputPlan::resolve(
             &budget,
             final_usage.input_tokens,
@@ -2535,8 +2633,6 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             || final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
             || retry_exceeds_run_budget
         {
-            session.model_context_state = previous_model_context_state;
-            session.provider_transcript = previous_provider_transcript;
             // Roll back the speculative envelope and try the intact baseline
             // once before dropping an advisory or reporting pressure.
             if evidence.take().is_some() {
@@ -2587,17 +2683,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 final_usage.ledger_rendered_bytes,
             )));
         }
-        // Reconciliation changes the next outbound model transcript. It must become
-        // durable before any provider request is attempted, otherwise a crash/retry
-        // could allocate a different event sequence. The append-safe checkpoint can
-        // itself merge a concurrent durable suffix into `session`; after every
-        // successful checkpoint, rebuild the bounded context and final envelope from
-        // that reconciled Session instead of dispatching the stale candidate.
-        if prepared_envelope.ledger_changed {
+        // Context events and provider-native changes must be durable before
+        // dispatch. Even an unchanged ledger must flush a pending observation.
+        let pending = pending_observation.filter(|_| checkpoint_reprepares == 0);
+        if prepared_envelope.ledger_changed || pending.is_some() {
             if let Some(persistence) = config.persistence.as_ref() {
                 if checkpoint_reprepares >= MAX_FINAL_REQUEST_CHECKPOINT_REPREPARES {
-                    session.model_context_state = previous_model_context_state;
-                    session.provider_transcript = previous_provider_transcript;
                     return Err(AgentError::LLM(format!(
                         "model-context request could not stabilize after {MAX_FINAL_REQUEST_CHECKPOINT_REPREPARES} append-safe checkpoint reprepares"
                     )));
@@ -2605,65 +2696,99 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 // Capture what this checkpoint could adopt that the provider would
                 // observe. The comparison below separates a bookkeeping-only
                 // checkpoint from one that genuinely moved the request.
-                let provider_source_digest = provider_relevant_source_digest(session);
-                if let Err(error) = persistence.checkpoint_runtime_session(session).await {
-                    // Reconciliation is an in-memory transaction until its durable
-                    // checkpoint succeeds. Restore the prior state so an in-process
-                    // retry cannot mistake the failed candidate for a committed
-                    // ledger and bypass persistence on its next attempt.
-                    session.model_context_state = previous_model_context_state;
-                    session.provider_transcript = previous_provider_transcript;
-                    return Err(AgentError::LLM(format!(
-                        "model-context ledger checkpoint failed before provider dispatch: {error}"
-                    )));
-                }
-                checkpoint_reprepares += 1;
-                // Reuse an already-prepared image description only while the
-                // provider-relevant source state is unchanged. Re-deriving the
-                // prepared context is still required — it owns the convergence
-                // mutation the next reconcile observes — but the paid, inherently
-                // nondeterministic Legacy Vision description inside it must not be
-                // requested again for the same source.
-                if provider_relevant_source_digest(session) != provider_source_digest {
-                    if recovery.is_some() {
-                        return Err(AgentError::LLMNonRetryable(
-                            "output-limit recovery context changed before dispatch".into(),
-                        ));
-                    }
-                    config.vision_description_reuse.clear();
-                }
-                let reprepared = if recovery.is_some() {
-                    Box::pin(
-                        super::context_preparation::prepare_output_limit_recovery_context(
-                            session,
-                            config,
-                            model,
-                            session_id,
-                            base_tool_schemas,
-                            llm,
-                        ),
-                    )
-                    .await?
+                let reusable_fit = recovery.is_none()
+                    && !resuming
+                    && !standalone_discovery
+                    && !tools_disabled
+                    && session.kind == bamboo_domain::SessionKind::Root
+                    && session.authority_identity.is_ordinary()
+                    && session
+                        .messages
+                        .last()
+                        .is_some_and(|m| m.role == Role::Tool)
+                    && evidence.is_none()
+                    && !prepared_context.truncation_occurred
+                    && session.force_manual_compression.is_none()
+                    && session.messages.iter().all(|m| {
+                        !m.compressed && m.content_parts.is_none() && m.image_ocr.is_none()
+                    })
+                    && draft.transcript_extension();
+                if reusable_fit
+                    && previous_response_id.is_none()
+                    && task_split.is_none()
+                    && pending.is_some_and(|round| round.complete(draft.session))
+                {
+                    observation_checkpoint = Some(persistence.as_ref());
                 } else {
-                    Box::pin(
-                        super::context_preparation::prepare_round_context_with_summary_deadline(
+                    let change = draft.checkpoint(persistence.as_ref(), reusable_fit)
+                        .await.map_err(|error| AgentError::LLM(format!(
+                            "model-context ledger checkpoint failed before provider dispatch: {error}"
+                        )))?;
+                    let session = &mut *draft.session;
+                    checkpoint_reprepares += 1;
+                    // Changed input invalidates both text fitting and paid descriptions.
+                    if change == RequestChange::Transcript {
+                        if recovery.is_some() {
+                            return Err(AgentError::LLMNonRetryable(
+                                "output-limit recovery context changed before dispatch".into(),
+                            ));
+                        }
+                        config.vision_description_reuse.clear();
+                    } else if change == RequestChange::Unchanged
+                        && super::token_budget::resolve_token_budget(
                             session,
                             config,
                             model,
-                            session_id,
-                            effective_schemas.as_ref(),
-                            llm,
-                            Some((event_tx, cancel_token)),
-                            round,
-                        ),
-                    )
-                    .await?
-                };
-                budget = reprepared.budget;
-                prepared_context = reprepared.prepared_context;
-                evidence = reprepared.evidence;
-                continue;
+                            llm.as_ref(),
+                        )
+                        .await
+                            == budget
+                    {
+                        if cancel_token.is_cancelled() {
+                            return Err(AgentError::Cancelled);
+                        }
+                        // Reconcile again, including fresh tool authority, provider-visible
+                        // footprint and final budget checks. Only the fit is carried over.
+                        tracing::debug!(target:"bamboo.request_preparation",phase="reuse_text_fit","retained unchanged post-checkpoint context");
+                        continue;
+                    }
+                    let reprepared = if recovery.is_some() {
+                        Box::pin(
+                            super::context_preparation::prepare_output_limit_recovery_context(
+                                session,
+                                config,
+                                model,
+                                session_id,
+                                base_tool_schemas,
+                                llm,
+                            ),
+                        )
+                        .await?
+                    } else {
+                        Box::pin(
+                            super::context_preparation::prepare_round_context_with_summary_deadline(
+                                session,
+                                config,
+                                model,
+                                session_id,
+                                effective_schemas.as_ref(),
+                                llm,
+                                Some((event_tx, cancel_token)),
+                                round,
+                            ),
+                        )
+                        .await?
+                    };
+                    refit_pass = 0;
+                    budget = reprepared.budget;
+                    prepared_context = reprepared.prepared_context;
+                    evidence = reprepared.evidence;
+                    continue;
+                }
             }
+        }
+        if observation_checkpoint.is_none() {
+            draft.accept();
         }
         let fallback_discovery = wire_schemas
             .iter()
@@ -2675,29 +2800,26 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             output_plan,
             required_tool,
             RoundToolDispatch {
+                reads: Vec::new(),
                 mode: loading_mode,
                 catalog: effective_schemas.into_owned(),
                 fallback_discovery,
                 selection,
             },
+            projected,
+            draft,
+            observation_checkpoint,
         );
     };
+    let session = &mut *draft.session;
     if let Some(recovered) = evidence {
         tracing::debug!(%session_id, recovered_messages = recovered.context.messages.len() - prepared_context.messages.len(),
             "recovered an archived evidence turn for this request");
         prepared_context = recovered.context;
     }
-    let wire_schemas = request_tool_schemas_for_loading_mode(
-        session,
-        &tool_dispatch.catalog,
-        tool_dispatch.mode,
-        task_split.is_none(),
-    );
-    let tool_schemas = if standalone_discovery {
-        discovery_correction_schemas(&wire_schemas)?
-    } else {
-        wire_schemas.as_ref()
-    };
+    let tool_schemas = projected_schemas
+        .as_deref()
+        .unwrap_or(&tool_dispatch.catalog);
     // Freeze the already-reconciled request's Session before the following
     // diagnostic-only mutations. The final IR, schemas and options below are
     // then retained by the very same pinned provider future; no retry may
@@ -2969,6 +3091,37 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             "stream retry would consume the delivery reserve".into(),
         ));
     }
+    // Both the private checkpoint window and the accepted stream belong
+    // to one request. They share the same admission checks, read slots and
+    // pending work. A changed request source discards the whole plan.
+    // A single structured explicit workflow has a fail-closed first step: the
+    // model must call load_skill before any answer tokens become user-visible.
+    // Keep that first stream silent; the pipeline verifies and executes the
+    // model-issued call, then later rounds stream normally once activation is
+    // mirrored into the runner-owned Session.
+    let activation_pending =
+        crate::runtime::runner::session_setup::legacy_instruction::explicit_activation_pending(
+            session,
+        );
+    // The opt-in evidence check must publish only the final, checked answer.
+    // A cap summary also stays private until its completion is validated.
+    let private_delivery_reply = frame
+        .output_limit_recovery
+        .is_some_and(|policy| policy.private_delivery_reply);
+    let visible = !activation_pending
+        && !buffer_acceptance
+        && !config.features_final_evidence_check
+        && !private_plan
+        && !tools_disabled
+        && !private_delivery_reply;
+    let read_plan = frame
+        .output_limit_recovery
+        .and_then(|p| p.observation_tools)
+        .filter(|_| visible && !resuming && tool_schemas.iter().any(|s| s.function.name == "Read"))
+        .and_then(|plan| {
+            super::super::streamed_reads::StreamReads::new(config, session, plan.tools, plan.policy)
+        });
+    let mut reads = read_plan.map(Box::new);
     let bootstrap = Box::pin(async {
         let bootstrap = observation.scope(bamboo_llm::retry::with_upstream_retry(
             config.upstream_retry,
@@ -3013,6 +3166,33 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             ),
         ));
         tokio::pin!(bootstrap);
+        if let Some(writer) = observation_checkpoint {
+            let confirmed = async {
+                let change = draft.checkpoint(writer, true).await.map_err(|error| {
+                    AgentError::LLMNonRetryable(format!(
+                        "observation checkpoint failed before response: {error}"
+                    ))
+                })?;
+                if change != RequestChange::Unchanged {
+                    return Err(AgentError::LLMNonRetryable(
+                        "observation checkpoint adopted a different request source; response discarded".into()
+                    ));
+                }
+                tracing::debug!(target:"bamboo.session_persistence",phase="observation_confirmed",
+                    "Paired observation committed before exposing response");
+                Ok(())
+            };
+            if let Some(response) = super::super::observation::receive_while_committing(
+                bootstrap.as_mut(),
+                confirmed,
+                cancel_token,
+                reads.as_deref_mut(),
+            )
+            .await?
+            {
+                return Ok(response);
+            }
+        }
         let mut live_guard: Option<Box<dyn Send>> = None;
         let result = match (live_bootstrap, live_offer) {
             (Some((host, persistence, inbox, owner, snapshot)), Some(receiver)) => {
@@ -3064,6 +3244,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             }
         })
         .await;
+    let session = &mut *draft.session;
     let stream = bootstrap_result?.and_then(|result| {
         result.map_err(|error| {
             if matches!(error, bamboo_llm::provider::LLMError::RequestFailed(_)) {
@@ -3238,40 +3419,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
 
     session.token_usage = Some(usage.clone());
 
-    let budget_event = AgentEvent::TokenBudgetUpdated { usage };
-    // A full event queue must not keep the open provider stream alive.
-    // Fall through on Stop so the consumer settles usage and cancellation.
-    if let Some(Err(error)) = cancel_token
-        .run_until_cancelled(event_tx.send(budget_event))
-        .await
-    {
-        tracing::warn!(
-            "[{}] Failed to send token budget event: {}",
-            session_id,
-            error
-        );
-    }
+    // The gauge is replaceable. Never hold an accepted provider stream
+    // or delay its accounting behind a saturated display queue.
+    let _ = event_tx.try_send(AgentEvent::TokenBudgetUpdated { usage });
 
-    // A single structured explicit workflow has a fail-closed first step: the
-    // model must call load_skill before any answer tokens become user-visible.
-    // Keep that first stream silent; the pipeline verifies and executes the
-    // model-issued call, then later rounds stream normally once activation is
-    // mirrored into the runner-owned Session.
-    let activation_pending =
-        crate::runtime::runner::session_setup::legacy_instruction::explicit_activation_pending(
-            session,
-        );
-    // The opt-in evidence check must publish only the final, checked answer.
-    // A cap summary also stays private until its completion is validated.
-    let private_delivery_reply = frame
-        .output_limit_recovery
-        .is_some_and(|policy| policy.private_delivery_reply);
-    let visible = !activation_pending
-        && !buffer_acceptance
-        && !config.features_final_evidence_check
-        && !private_plan
-        && !tools_disabled
-        && !private_delivery_reply;
     let update = frame
         .output_limit_recovery
         .and_then(|policy| policy.immediate_update)
@@ -3285,6 +3436,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             session_id,
             &timeout_context,
             update_control.as_ref(),
+            reads.as_deref_mut(),
         ),
     );
     let stream_output_result =
@@ -3463,9 +3615,52 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 bamboo_infrastructure::telemetry::Outcome::Success,
             )
         };
-    let model_call = usage_guard
-        .finish(status, stream_output.provider_usage, &completion)
-        .await?;
+    let response_rejected = finish_reason == REASONING_REPETITION_FINISH_REASON
+        || super::rejected_output_limit(
+            &stream_output,
+            finish_reason,
+            task_split.is_some() || tools_disabled,
+        );
+    // Receipt classification conveys no dispatch permission. The policy
+    // pipeline rechecks the actual calls after any response transformations.
+    let read_usage = frame
+        .output_limit_recovery
+        .and_then(|policy| policy.observation_tools)
+        .filter(|_| {
+            matches!(status, bamboo_domain::ModelCallStatus::Success)
+                && !response_rejected
+                && !config
+                    .hook_runner
+                    .has_hooks_for(bamboo_domain::AgentHookPoint::AfterModelCallUsage)
+        })
+        .filter(|plan| {
+            super::super::observation::Observation::eligible(
+                config,
+                plan.tools,
+                session,
+                &stream_output,
+            )
+        })
+        .map(|plan| plan.receipt);
+    if !response_rejected && matches!(status, bamboo_domain::ModelCallStatus::Success) {
+        if let Some(reads) = reads {
+            tool_dispatch.reads = reads.completed;
+        }
+    }
+    // Only hook-free native observations can publish in-memory counters
+    // independently of the receipt. Keep the exact provider evidence.
+    let pending = read_usage.and_then(|receipt| {
+        usage_guard
+            .provider_call(&status, stream_output.provider_usage, &completion)
+            .map(|(_, call)| (receipt, call))
+    });
+    let model_call = if pending.is_some() {
+        usage_guard.publish(status, stream_output.provider_usage)
+    } else {
+        usage_guard
+            .finish(status, stream_output.provider_usage, &completion)
+            .await?
+    };
     if let Some(usage) = reported_token_usage(stream_output.provider_usage) {
         observation.model_usage(&usage);
     }
@@ -3484,12 +3679,6 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         observation.finish(outcome);
     }
 
-    let response_rejected = finish_reason == REASONING_REPETITION_FINISH_REASON
-        || super::rejected_output_limit(
-            &stream_output,
-            finish_reason,
-            task_split.is_some() || tools_disabled,
-        );
     if (config.features_final_evidence_check || buffer_acceptance)
         && !activation_pending
         && !response_rejected
@@ -3538,17 +3727,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     }
 
     if let Some(usage) = session.token_usage.clone() {
-        let final_budget_event = AgentEvent::TokenBudgetUpdated { usage };
-        if let Some(Err(error)) = cancel_token
-            .run_until_cancelled(event_tx.send(final_budget_event))
-            .await
-        {
-            tracing::warn!(
-                "[{}] Failed to send final token budget event: {}",
-                session_id,
-                error
-            );
-        }
+        let _ = event_tx.try_send(AgentEvent::TokenBudgetUpdated { usage });
     }
 
     let cache_write_input_tokens = stream_output
@@ -3570,20 +3749,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         );
     }
 
-    // Append a per-call record to the session's dedicated, append-only
-    // `token-usage.jsonl` (next to session.json) for offline cache/cost
-    // analysis. `session.token_usage` only keeps the latest overwritten
-    // snapshot; this log keeps the full per-round history. `cache_creation`
-    // lives only on the stream output (not on the budget snapshot), so it is
-    // read from there.
-    //
-    // Gated to dev: active in any debug build, and in release only when the
-    // `token-usage-log` feature is enabled. `cfg!(...)` keeps the code compiled
-    // either way (no unused-binding churn); the compiler eliminates the block in
-    // a release build with the feature off, so nothing is written.
-    if crate::token_usage_log::COLLECTION_ENABLED {
-        if let Some(persistence) = config.persistence.as_ref() {
-            let record = crate::token_usage_log::TokenUsageRecord::new(
+    // The optional analytics log shares the same turn-owned writer.
+    if let Some(persistence) = config.persistence.as_ref() {
+        // Capture values at completion, serialize only on the log writer. Native
+        // observations can now start their receipt and admission before JSON work.
+        let record = journal_enabled.then(|| {
+            crate::token_usage_log::TokenUsageRecord::new(
                 chrono::Utc::now().to_rfc3339(),
                 session_id,
                 model,
@@ -3597,30 +3768,30 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 stream_output.output_tokens,
                 stream_output.thinking_tokens,
                 context_management_telemetry(session, config),
-            );
-            match record
-                .to_json_line_with_model_call(model_call.as_ref(), frame_snapshot.as_deref())
-            {
-                Ok(line) => {
-                    if let Err(error) = persistence
-                        .append_token_usage_record(session_id, &line)
+            )
+        });
+        if let Some((receipt, call)) = pending {
+            let persistence = Arc::clone(persistence);
+            let session_id = session_id.to_owned();
+            let birth = usage_guard.session_birth;
+            let diagnostic = record.map(|record| {
+                let persistence = Arc::clone(&persistence);
+                async move {
+                    append_usage_log(persistence.as_ref(), record, model_call, frame_snapshot).await
+                }
+            });
+            receipt.start(
+                async move {
+                    let id = call.call_id;
+                    persistence
+                        .publish_observation_usage(&session_id, birth, call)
                         .await
-                    {
-                        tracing::warn!(
-                            "[{}] Failed to append token-usage record: {}",
-                            session_id,
-                            error
-                        );
-                    }
-                }
-                Err(error) => {
-                    tracing::warn!(
-                        "[{}] Failed to serialize token-usage record: {}",
-                        session_id,
-                        error
-                    );
-                }
-            }
+                        .map_err(|error| usage_error(id, error))
+                },
+                diagnostic,
+            )?;
+        } else if let Some(record) = record {
+            append_usage_log(persistence.as_ref(), record, model_call, frame_snapshot).await;
         }
     }
 

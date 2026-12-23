@@ -388,14 +388,32 @@ impl SessionStoreV2 {
             .sessions_dir
             .join(id)
             .join(ROOT_TOOL_AUTHORITY_PROOF_FILE);
-        let metadata = fs::symlink_metadata(&path)
+        tokio::task::spawn_blocking(move || Self::read_tool_proof_at(&path))
             .await
+            .map_err(io::Error::other)?
+    }
+
+    pub(super) fn validate_running_root_authority(
+        directory: &Path,
+        main: &Session,
+        side: &Session,
+    ) -> io::Result<()> {
+        Self::validate_root_tool_authority_pair(&RootToolAuthorityMain::from(main), side)?;
+        Self::check_tool_proof_at(directory, side)
+    }
+
+    pub(super) fn check_tool_proof_at(directory: &Path, side: &Session) -> io::Result<()> {
+        let proof = Self::read_tool_proof_at(&directory.join(ROOT_TOOL_AUTHORITY_PROOF_FILE))?;
+        Self::validate_root_tool_proof_value(side, proof)
+    }
+
+    fn read_tool_proof_at(path: &Path) -> io::Result<RootToolAuthorityProof> {
+        let metadata = std::fs::symlink_metadata(path)
             .map_err(|error| conflict(format!("canonical Root authority proof: {error}")))?;
         if !metadata.file_type().is_file() || metadata.len() > ROOT_TOOL_AUTHORITY_PROOF_MAX_BYTES {
             return Err(conflict("canonical Root authority proof is invalid"));
         }
-        let bytes = fs::read(&path)
-            .await
+        let bytes = std::fs::read(path)
             .map_err(|error| conflict(format!("canonical Root authority proof: {error}")))?;
         serde_json::from_slice(&bytes)
             .map_err(|error| conflict(format!("invalid canonical Root authority proof: {error}")))
@@ -564,7 +582,7 @@ impl SessionStoreV2 {
                     return Err(conflict("legacy Root canonical pair is incomplete"));
                 }
                 let main_bytes = cold_main::read(main_path).await?;
-                let side_bytes = fs::read(side_path).await?;
+                let side_bytes = super::joint_runtime::read(side_path).await?;
                 compact_main::validate_full_main(&main_bytes)?;
                 let main: Session = serde_json::from_slice(&main_bytes)?;
                 let side: Session = serde_json::from_slice(&side_bytes)?;
@@ -751,14 +769,7 @@ impl SessionStoreV2 {
         incoming: &Session,
         full: bool,
     ) -> io::Result<Option<Box<Session>>> {
-        validate_session_id(&incoming.id)?;
-        incoming
-            .validate_conversation_state()
-            .map_err(|error| conflict(error.to_string()))?;
-        if incoming.root_orchestration_only && incoming.root_tool_authority_revision == 0 {
-            return Err(conflict("Root tool authority has no selection revision"));
-        }
-        supervisor::validate_identity(incoming).map_err(|error| conflict(error.to_string()))?;
+        Self::validate_root_candidate(incoming)?;
         self.validate_root_lifetime_for_write(incoming).await?;
         let directory = self.sessions_dir.join(&incoming.id);
         match fs::symlink_metadata(&directory).await {
@@ -804,15 +815,87 @@ impl SessionStoreV2 {
         if !has_runtime {
             return Err(conflict("canonical runtime file is missing"));
         }
-        let bytes = fs::read(runtime)
+        let (validated_main, mut current) = {
+            let validated_main = if full && has_main {
+                // A full save already serializes the transcript and must not
+                // replace damaged or stale canonical history from a caller's
+                // snapshot. Only runtime-only paths skip this large read.
+                let raw = cold_main::read_text(directory.join("session.json"))
+                    .await
+                    .map_err(|error| conflict(format!("canonical main file: {error}")))?;
+                compact_main::validate_full_main(raw.as_bytes())
+                    .map_err(|error| conflict(error.to_string()))?;
+                let main: Session = serde_json::from_str(&raw)
+                    .map_err(|error| conflict(format!("invalid canonical main: {error}")))?;
+                Some(Box::new(main))
+            } else {
+                None
+            };
+            let bytes = fs::read(&runtime)
+                .await
+                .map_err(|error| conflict(error.to_string()))?;
+            let current: Session = if super::joint_runtime::linked(&bytes) {
+                match validated_main.as_deref() {
+                    Some(main) => super::joint_runtime::project(main, &bytes)
+                        .map_err(|e| conflict(e.to_string()))?,
+                    None => *super::joint_runtime::projected(&runtime, bytes)
+                        .await
+                        .map_err(|e| conflict(e.to_string()))?,
+                }
+            } else {
+                serde_json::from_slice(&bytes)
+                    .map_err(|error| conflict(format!("invalid canonical runtime: {error}")))?
+            };
+            (validated_main, current)
+        };
+        Self::validate_root_ownership(incoming, &current)?;
+        self.validate_root_tool_proof(&current).await?;
+        self.validate_supervisor_proof(&current).await?;
+        if let Some(main) = validated_main.as_deref() {
+            supervisor::validate_overlay(main, Some(&current))
+                .map_err(|error| conflict(error.to_string()))?;
+            Self::validate_root_tool_authority_pair(&RootToolAuthorityMain::from(main), &current)?;
+        }
+        session_metadata::overlay(&directory, &mut current)
             .await
             .map_err(|error| conflict(error.to_string()))?;
-        let mut current: Session = serde_json::from_slice(&bytes)
-            .map_err(|error| conflict(format!("invalid canonical runtime: {error}")))?;
+        Self::validate_root_transition(incoming, &current, full, has_main)?;
+        Ok(validated_main)
+    }
+
+    /// The running writer already validated the complete pair, lifetime,
+    /// activation and committed tool proof under the retained guards.
+    pub(super) fn validate_root_checkpoint_context(
+        incoming: &Session,
+        current: &Session,
+    ) -> io::Result<()> {
+        Self::validate_root_candidate(incoming)?;
+        if incoming.kind != SessionKind::Root
+            || incoming.project_id_meta() != current.project_id_meta()
+        {
+            return Err(conflict("candidate Root identity or Project changed"));
+        }
+        Self::validate_root_ownership(incoming, current)?;
+        Self::validate_root_transition(incoming, current, true, true)
+    }
+
+    fn validate_root_candidate(incoming: &Session) -> io::Result<()> {
+        validate_session_id(&incoming.id)?;
         incoming
-            .check_conversation_generation(&current)
+            .validate_conversation_state()
             .map_err(|error| conflict(error.to_string()))?;
-        supervisor::validate_identity(&current).map_err(|error| conflict(error.to_string()))?;
+        if incoming.root_orchestration_only && incoming.root_tool_authority_revision == 0 {
+            return Err(conflict("Root tool authority has no selection revision"));
+        }
+        supervisor::validate_identity(incoming).map_err(|error| conflict(error.to_string()))?;
+        Ok(())
+    }
+
+    fn validate_root_ownership(incoming: &Session, current: &Session) -> io::Result<()> {
+        incoming
+            .check_conversation_generation(current)
+            .map_err(|error| conflict(error.to_string()))?;
+        supervisor::validate_identity(current).map_err(|error| conflict(error.to_string()))?;
         if current.supervisor_management != incoming.supervisor_management {
             return Err(conflict(
                 "Supervisor management changed; reload before saving",
@@ -833,29 +916,15 @@ impl SessionStoreV2 {
                 "writer does not match the durable Root creation identity",
             ));
         }
-        self.validate_root_tool_proof(&current).await?;
-        self.validate_supervisor_proof(&current).await?;
-        let validated_main = if full && has_main {
-            // A full save already serializes the transcript and must not
-            // replace damaged or stale canonical history from a caller's
-            // snapshot. Only runtime-only paths skip this large read.
-            let raw = cold_main::read_text(directory.join("session.json"))
-                .await
-                .map_err(|error| conflict(format!("canonical main file: {error}")))?;
-            compact_main::validate_full_main(raw.as_bytes())
-                .map_err(|error| conflict(error.to_string()))?;
-            let main: Session = serde_json::from_str(&raw)
-                .map_err(|error| conflict(format!("invalid canonical main: {error}")))?;
-            supervisor::validate_overlay(&main, Some(&current))
-                .map_err(|error| conflict(error.to_string()))?;
-            Self::validate_root_tool_authority_pair(&RootToolAuthorityMain::from(&main), &current)?;
-            Some(Box::new(main))
-        } else {
-            None
-        };
-        session_metadata::overlay(&directory, &mut current)
-            .await
-            .map_err(|error| conflict(error.to_string()))?;
+        Ok(())
+    }
+
+    fn validate_root_transition(
+        incoming: &Session,
+        current: &Session,
+        full: bool,
+        has_main: bool,
+    ) -> io::Result<()> {
         if incoming.metadata_version < current.metadata_version {
             return Err(conflict(
                 "metadata revision regressed; reload before saving",
@@ -953,6 +1022,6 @@ impl SessionStoreV2 {
                 "completing a partial Root cannot advance its context",
             ));
         }
-        Ok(validated_main)
+        Ok(())
     }
 }
