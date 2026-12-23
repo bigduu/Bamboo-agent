@@ -72,7 +72,15 @@ async fn run(samples: usize) {
         f.config.model_name = Some(model.into());
         f.config.system_prompt = Some("Stable system identity".into());
         let mut input = f.root().await;
-        input.add_message(Message::user(QUERY));
+        let question = if samples == 1 {
+            Message::user_with_parts(
+                QUERY,
+                vec![bamboo_domain::MessagePart::Text { text: QUERY.into() }],
+            )
+        } else {
+            Message::user(QUERY)
+        };
+        input.add_message(question);
         for n in 0..samples {
             let mut session = input.clone();
             let session_id = session.id.clone();
@@ -129,6 +137,21 @@ async fn run(samples: usize) {
                 .lesson_exposure_for_reply(&session, &reply.id)
                 .unwrap();
             assert_eq!(snapshot.input_id, input.messages.last().unwrap().id);
+            if samples == 1 {
+                let mut edited = session.clone();
+                edited
+                    .messages
+                    .iter_mut()
+                    .find(|m| m.id == snapshot.input_id)
+                    .unwrap()
+                    .content_parts = Some(vec![bamboo_domain::MessagePart::Text {
+                    text: "edited".into(),
+                }]);
+                assert!(f
+                    .store
+                    .lesson_exposure_for_reply(&edited, &reply.id)
+                    .is_none());
+            }
             assert_eq!(snapshot.round_id, round);
             assert_eq!(snapshot.session_birth, input.created_at);
             assert_eq!(snapshot.project_id.as_deref(), Some(f.project.as_str()));
