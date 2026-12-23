@@ -251,22 +251,30 @@ impl GeminiRequest {
         }
 
         let mut pending = PendingCalls::default();
+        let mut follow_ups = Vec::new();
         let mut contents = self.contents.into_iter();
         while let Some(mut content) = contents.next() {
-            if content
+            let has_results = content
                 .parts
                 .iter()
-                .any(|part| part.function_response.is_some())
-            {
+                .any(|part| part.function_response.is_some());
+            if has_results {
                 pending.extract_results(&mut content, &mut messages)?;
                 if content.parts.is_empty() {
                     continue;
                 }
             }
             let msg = Message::from_provider(content)?;
+            if has_results && msg.tool_calls.is_none() {
+                // Keep parallel results together before any accompanying user text.
+                follow_ups.push(msg);
+                continue;
+            }
+            messages.append(&mut follow_ups);
             pending = PendingCalls::from_turn(&msg, contents.as_slice())?;
             messages.push(msg);
         }
+        messages.extend(follow_ups);
         Ok(messages)
     }
 }
@@ -952,13 +960,20 @@ mod tests {
                 {"functionCall":{"id":"a","name":"search","args":{}}},
                 {"functionCall":{"id":"b","name":"search","args":{}}}
             ]},
-            {"role":"user","parts":[{"functionResponse":{"name":"search","response":{}}}]},
+            {"role":"user","parts":[
+                {"functionResponse":{"name":"search","response":{}}},
+                {"text":"summarize the results"}
+            ]},
             {"role":"user","parts":[{"functionResponse":{"id":"a","name":"search","response":{}}}]}
         ]}))
         .unwrap();
         let messages = request.into_messages().unwrap();
         assert_eq!(messages[1].tool_call_id.as_deref(), Some("b"));
         assert_eq!(messages[2].tool_call_id.as_deref(), Some("a"));
+        assert_eq!(messages[3].role, Role::User);
+        assert_eq!(messages[3].content, "summarize the results");
+        let wire: GeminiRequest = messages.to_provider().unwrap();
+        assert_eq!(wire.into_messages().unwrap().len(), 4);
     }
 
     #[test]
