@@ -111,6 +111,7 @@ async fn verify_suppression(pending: bool) {
         query.clone(),
         json!({"action":"lessons","scope":"global","query":"benchmark parser"}),
         json!({"action":"inspect","scope":"global"}),
+        json!({"action":"rebuild","scope":"global"}),
         json!({"action":"find_duplicates","scope":"global","title":TITLE,"content":CONTENT}),
         json!({"action":"scan_blobs","scope":"global"}),
         json!({"action":"scan_duplicates","scope":"global"}),
@@ -135,10 +136,27 @@ async fn verify_suppression(pending: bool) {
         .await
         .unwrap();
     let visibility = access.visibility().await.unwrap();
+    let mut index = store
+        .inspect_scope(MemoryScope::Global, None)
+        .await
+        .unwrap();
+    // A withdrawn lesson is no longer in the pending outbox. Inspect and
+    // rebuild cannot infer its status from a path or an ID.
+    index.recent_ids = vec!["lesson_withdrawn".into(), "mem_control".into()];
+    index.topic_paths = vec![
+        "topics/lesson_withdrawn.md".into(),
+        "topics/mem_control.md".into(),
+    ];
+    visibility.inspect(&mut index);
+    assert_eq!(index.recent_ids, ["mem_control"]);
+    assert_eq!(index.topic_paths, ["topics/mem_control.md"]);
+    assert!(visibility
+        .require_ids([" lesson_withdrawn "].into_iter())
+        .is_err());
     let mut related = raw;
     let mut sibling = related.items[0].clone();
     sibling.id = "other".into();
-    sibling.related_ids = vec![id.clone(), "visible".into()];
+    sibling.related_ids = vec![id.clone(), "visible".into(), "lesson_withdrawn".into()];
     related.items.push(sibling);
     visibility.query(&mut related);
     assert_eq!(related.items.len(), 1);

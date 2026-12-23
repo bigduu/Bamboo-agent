@@ -4,7 +4,9 @@
 use super::{
     DurableMemoryDocument, DurableMemoryStatus, MemoryScope, ResolvedMemoryAccess, ToolError,
 };
-use bamboo_memory::memory_store::{BlobScanReport, DuplicateScanReport, MemoryQueryResult};
+use bamboo_memory::memory_store::{
+    BlobScanReport, DuplicateScanReport, MemoryInspectResult, MemoryQueryResult,
+};
 
 pub(super) struct Visibility(Vec<(MemoryScope, String)>);
 
@@ -21,6 +23,23 @@ impl ResolvedMemoryAccess {
 impl Visibility {
     pub(super) fn allows(&self, scope: MemoryScope, id: &str) -> bool {
         !self.0.iter().any(|(s, hidden)| *s == scope && hidden == id)
+    }
+
+    // Index entries and related IDs have no status. A completed withdrawal
+    // no longer has a pending record, so only expose lessons via typed reads.
+    fn reference(&self, scope: MemoryScope, id: &str) -> bool {
+        !id.trim().starts_with("lesson_") && self.allows(scope, id.trim())
+    }
+
+    pub(super) fn inspect(&self, result: &mut MemoryInspectResult) {
+        let scope = result.scope;
+        result.recent_ids.retain(|id| self.reference(scope, id));
+        result.topic_paths.retain(|path| {
+            std::path::Path::new(path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|id| self.reference(scope, id))
+        });
     }
 
     fn allows_status(&self, scope: MemoryScope, id: &str, status: DurableMemoryStatus) -> bool {
@@ -48,7 +67,9 @@ impl Visibility {
         ids: impl Iterator<Item = &'a str>,
     ) -> Result<(), ToolError> {
         for id in ids {
-            if self.0.iter().any(|(_, hidden)| hidden == id.trim()) {
+            if id.trim().starts_with("lesson_")
+                || self.0.iter().any(|(_, hidden)| hidden == id.trim())
+            {
                 return Err(unavailable());
             }
         }
@@ -72,7 +93,7 @@ impl Visibility {
             &mut relations.supersedes,
             &mut relations.contradicted_by,
         ] {
-            links.retain(|id| self.allows(scope, id));
+            links.retain(|id| self.reference(scope, id));
         }
         Ok(())
     }
@@ -80,7 +101,7 @@ impl Visibility {
     pub(super) fn query(&self, result: &mut MemoryQueryResult) {
         let before = result.items.len();
         result.items.retain_mut(|item| {
-            item.related_ids.retain(|id| self.allows(item.scope, id));
+            item.related_ids.retain(|id| self.reference(item.scope, id));
             self.allows_status(item.scope, &item.id, item.status)
         });
         result.returned_count = result.items.len();

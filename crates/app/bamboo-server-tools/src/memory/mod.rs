@@ -1298,8 +1298,7 @@ impl Tool for MemoryTool {
                     .map_err(|error| {
                         ToolError::Execution(format!("Failed to inspect memory: {error}"))
                     })?;
-                let visibility = memory_access.visibility().await?;
-                result.recent_ids.retain(|id| visibility.allows(scope, id));
+                memory_access.visibility().await?.inspect(&mut result);
                 Ok(ToolResult {
                     success: true,
                     result: json!({
@@ -1335,8 +1334,7 @@ impl Tool for MemoryTool {
                     .map_err(|error| {
                         ToolError::Execution(format!("Failed to inspect rebuilt memory: {error}"))
                     })?;
-                let visibility = memory_access.visibility().await?;
-                inspect.recent_ids.retain(|id| visibility.allows(scope, id));
+                memory_access.visibility().await?.inspect(&mut inspect);
                 Ok(ToolResult {
                     success: true,
                     result: json!({
