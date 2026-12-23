@@ -1071,6 +1071,14 @@ Cumulative limits include retained history at startup and deletions recorded
 while cumulative accounting is enabled. They cannot reconstruct earlier
 deletions. Each Root has its own allowance. The Root itself consumes no credits.
 
+With local Root waiting enabled, the native scheduler starts automatic Child
+launches in order within each Root. Other Roots can start while one waits.
+Pending launches share the existing 128 queue slots across Roots. The wait
+timeout starts when the launch requests its local permit. A nested launch
+can therefore time out if its own parent holds the last slot. A refused
+automatic launch records a terminal result for that generation without
+creating a run. The parent can retry with a new launch generation.
+
 | Field | Purpose |
 |---|---|
 | `max_concurrent` | Cap on simultaneously running sub-agents (default: 200). |
@@ -1078,7 +1086,7 @@ deletions. Each Root has its own allowance. The Root itself consumes no credits.
 | `max_descendants_per_root` | Optional positive cap on retained Child sessions in one Root tree, including nested and completed Children. Each durable Child identity counts once, and deleting the session frees its slot. |
 | `max_child_births_per_root` | Optional positive cumulative cap on durable Child births across all depths, including idle drafts. Reusing a Child avoids spending another birth. Deletion leaves the cumulative charge in place. |
 | `max_child_activations_per_root` | Optional positive cumulative cap on Host Actor Directory Child activation attempts across all depths and placements. Each new reservation costs one credit, including retries and replacements. Exact replay, renewal, and rejected claims cost zero. Terminal outcomes and lease expiry free concurrency while preserving spent credits. |
-| `root_admission_wait_ms` | Optional native Host wait for a busy local `max_admitted_per_root` permit (positive milliseconds, clamped to 30 seconds). Pending acquisitions are FIFO within the Root. By default admission fails immediately on contention. A timeout returns the usual admission refusal so a nested launch cannot wait indefinitely on its own parent. Other processes and broker placements still compete at the durable lease check. |
+| `root_admission_wait_ms` | When `max_admitted_per_root` is set, native Children wait in FIFO order for a local Root slot for up to 20,000 ms by default. Set `0` to fail immediately or specify a timeout up to 30,000 ms (larger accepted values are clamped). A cancelled wait releases its queue position. A timeout or refused admission closes that pending automatic launch and reports the failure to a waiting parent. Durable lease and cumulative budget checks still apply, including for broker and other Host placements. |
 | `max_spawn_depth` | Maximum depth for new child sessions. Defaults to 4. A root is at depth 0, and 0 disables new children. |
 | `max_total_secs` | Total time limit for a built-in local Child run in seconds (default: 3600). |
 | `max_idle_secs` | Time without recognized activity before cancelling a built-in local Child run, in seconds (default: 900). |

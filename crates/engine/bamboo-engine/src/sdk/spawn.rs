@@ -608,12 +608,43 @@ async fn run_child_spawn_inner(
                 ChildPreparationError::RootWaitCancelled => ROOT_WAIT_CANCELLED_MESSAGE,
                 _ => ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
             };
+            let status = if matches!(error, ChildPreparationError::RootWaitCancelled) {
+                "cancelled"
+            } else {
+                "error"
+            };
+            let closed = match &startup {
+                Some(startup) => {
+                    startup
+                        .close_refused_launch(&ctx, &job, &session, status, reason)
+                        .await
+                }
+                None => Ok(false),
+            };
             execution_reservation.abandon().await;
-            if let Some(startup) = startup.as_ref() {
+            if let Err(cause) = &closed {
+                tracing::warn!(child_session_id = %session.id, %cause,
+                    "could not close refused Child launch; withholding completion");
+            }
+            if matches!(closed, Ok(true)) {
+                // A UI notice alone cannot wake the parent. Publish only after
+                // the unstarted generation has a durable terminal outcome.
+                drop(launch_guard);
+                notify_child_startup_blocked(&ctx, &job, parent_tx, reason);
+                publish_child_completion_parts(
+                    &parent_event_publisher,
+                    ctx.completion_handler.clone(),
+                    job.parent_session_id.clone(),
+                    job.child_session_id.clone(),
+                    status.to_owned(),
+                    Some(reason.to_owned()),
+                )
+                .await;
+            } else if let Some(startup) = startup.as_ref() {
                 startup.notify(&ctx, &job, reason).await;
             } else {
-                // Reserved and direct starts use the same nonterminal parent notice.
-                notify_child_startup_blocked(&ctx, &job, parent_tx.clone(), reason);
+                // Reserved and direct starts have no announced generation to close.
+                notify_child_startup_blocked(&ctx, &job, parent_tx, reason);
             }
             return Err(format!("Child {} could not start. {error}", session.id));
         }

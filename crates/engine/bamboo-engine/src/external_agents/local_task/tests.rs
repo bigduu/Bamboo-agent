@@ -699,6 +699,7 @@ async fn terminal_runtime_native_preparation_refusal_does_not_create_ownerless_h
 #[tokio::test]
 async fn native_root_admission_waiters_reuse_released_capacity_in_order() {
     let gates = RootChildAdmissions {
+        waits: watch::channel(HashMap::new()).0,
         limit: 1,
         wait: Some(WAIT),
         gates: Mutex::new(HashMap::new()),
@@ -727,6 +728,7 @@ async fn native_root_admission_waiters_reuse_released_capacity_in_order() {
     drop(second.await.unwrap());
     drop(other);
     let bounded = RootChildAdmissions {
+        waits: watch::channel(HashMap::new()).0,
         limit: 1,
         wait: Some(Duration::from_millis(5)),
         gates: Mutex::new(HashMap::new()),
@@ -738,6 +740,165 @@ async fn native_root_admission_waiters_reuse_released_capacity_in_order() {
     ));
     drop(held);
     drop(bounded.acquire("tree", &token).await.unwrap());
+}
+
+async fn announce_launch(
+    harness: &Harness,
+    scheduler: &crate::execution::SpawnScheduler,
+    child: &mut Session,
+) -> u64 {
+    child.set_last_run_status("pending");
+    let generation = child.advance_child_launch_generation().unwrap();
+    child.mark_child_auto_run_launch_intent();
+    harness.store.save_session(child).await.unwrap();
+    let bamboo_domain::AdmissionCommit::Committed(reservation) =
+        scheduler.reserve_queue_capacity(None).await.unwrap()
+    else {
+        panic!("the real scheduler must reserve a queue entry for the pending Child");
+    };
+    assert!(matches!(
+        reservation
+            .with_child_startup(child)
+            .enqueue_announced_for_generation_revalidated(
+                SpawnJob {
+                    parent_session_id: child.parent_session_id.clone().unwrap(),
+                    child_session_id: child.id.clone(),
+                    model: MODEL.into(),
+                    disabled_tools: None,
+                },
+                None,
+                Some(generation),
+                None,
+                Ok(()),
+            )
+            .await
+            .unwrap(),
+        bamboo_domain::AdmissionCommit::Committed(())
+    ));
+    generation
+}
+
+async fn wait_for_root_admission(gates: &RootChildAdmissions, child: &Session) {
+    let mut waits = gates.waits.subscribe();
+    let key = root_wait_key(child);
+    tokio::time::timeout(WAIT, waits.wait_for(|pending| pending.contains_key(&key)))
+        .await
+        .expect("Child must queue behind the busy Root")
+        .unwrap();
+}
+
+#[tokio::test]
+async fn native_root_admission_parent_cancels_only_the_waiting_generation() {
+    let home = tempfile::tempdir().unwrap();
+    let mut control = ProviderControl::new();
+    let mut config = Config::default();
+    config.subagents_mut().max_admitted_per_root = std::num::NonZeroU32::new(1);
+    let mut harness = Harness::open_configured(
+        home.path(),
+        &root_id(),
+        control.provider.clone(),
+        config,
+        Arc::new(EmptyTools),
+        Arc::new(EmptyCeiling),
+        false,
+    )
+    .await;
+    let mut child = harness.child("waiting", "must not execute").await;
+    let gates = harness.runner.root_admissions.as_ref().unwrap();
+    let held = gates
+        .acquire(&harness.parent.id, &CancellationToken::new())
+        .await
+        .unwrap();
+    let generation = announce_launch(&harness, &harness._scheduler, &mut child).await;
+    wait_for_root_admission(gates, &child).await;
+
+    let mut successor = child.clone();
+    successor.advance_child_launch_generation().unwrap();
+    successor.mark_child_auto_run_launch_intent();
+    {
+        let unmatched = harness.runner.cancel_native_root_wait(&successor);
+        tokio::pin!(unmatched);
+        assert!(futures::poll!(&mut unmatched).is_pending());
+    }
+    let guard = tokio::time::timeout(
+        WAIT,
+        harness._scheduler.lock_child_launch_for_cancel(&child.id),
+    )
+    .await
+    .expect("parent cancellation must interrupt the busy Root wait");
+    assert!(gates.waits.borrow().is_empty());
+    drop(guard);
+    let (id, status, _) = harness.completion().await;
+    assert_eq!(id, child.id);
+    assert_eq!(status, "cancelled");
+    let saved = harness.store.load_session(&id).await.unwrap().unwrap();
+    assert!(saved.is_child_launch_cancelled(generation));
+    assert!(saved.host_run_id().is_none());
+    assert!(harness.router.current_run_id(&id).await.is_none());
+    assert!(matches!(
+        control.calls.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    drop(held);
+    harness.runner.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_root_admission_hands_one_slot_to_the_next_child_by_default() {
+    let home = tempfile::tempdir().unwrap();
+    let mut control = ProviderControl::new();
+    let mut config = Config::default();
+    config.subagents_mut().max_concurrent = Some(2);
+    config.subagents_mut().max_admitted_per_root = std::num::NonZeroU32::new(1);
+    let mut harness = Harness::open_configured(
+        home.path(),
+        &root_id(),
+        control.provider.clone(),
+        config,
+        Arc::new(EmptyTools),
+        Arc::new(EmptyCeiling),
+        false,
+    )
+    .await;
+    let mut first = harness.child("one", "first assignment").await;
+    let mut second = harness.child("two", "second assignment").await;
+    announce_launch(&harness, &harness._scheduler, &mut first).await;
+    let held = control.next().await;
+    assert!(held.sees("first assignment"));
+    announce_launch(&harness, &harness._scheduler, &mut second).await;
+    let gates = harness.runner.root_admissions.as_ref().unwrap();
+    wait_for_root_admission(gates, &second).await;
+    assert!(matches!(
+        control.calls.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    // A later sibling must stay FIFO, but a different Root must start
+    // before this Root releases its only slot.
+    let mut third = harness.child("three", "third assignment").await;
+    announce_launch(&harness, &harness._scheduler, &mut third).await;
+    let independent = Session::new(root_id(), MODEL);
+    harness.store.save_session(&independent).await.unwrap();
+    let mut other = harness
+        .child_of(&independent, "other", "independent task")
+        .await;
+    announce_launch(&harness, &harness._scheduler, &mut other).await;
+    let other_call = control.next().await;
+    assert!(other_call.sees("independent task"));
+    other_call.complete("independent finished");
+    held.complete("first finished");
+    let next = control.next().await;
+    assert!(next.sees("second assignment"));
+    next.complete("second finished");
+    let last = control.next().await;
+    assert!(last.sees("third assignment"));
+    last.complete("third finished");
+    for child in [&first, &second, &third] {
+        let (id, status, error) = harness.completion().await;
+        assert_eq!(id, child.id);
+        assert_eq!(status, "completed", "{error:?}");
+    }
+    assert_eq!(control.provider.peak.load(Ordering::SeqCst), 2);
+    harness.runner.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -782,6 +943,7 @@ async fn native_root_admission_groups_nested_children_and_refuses_retryably() {
     let mut config = Config::default();
     config.subagents_mut().max_concurrent = Some(2);
     config.subagents_mut().max_admitted_per_root = std::num::NonZeroU32::new(1);
+    config.subagents_mut().root_admission_wait_ms = Some(0);
     let mut harness = Harness::open_configured(
         home.path(),
         &root_id(),
@@ -2253,19 +2415,12 @@ async fn production_local_task_queued_cancellation_does_not_enter_provider_or_bl
     harness.runner.shutdown().await.unwrap();
 }
 
-#[tokio::test]
-async fn production_local_child_completion_resumes_waiting_parent_through_canonical_inbox() {
+async fn arm_parent_wait(harness: &mut Harness, child: &Session) {
     use bamboo_domain::{
         AgentRuntimeState, AgentStatusState, ChildWaitPolicy, SuspensionState,
         WaitingForChildrenState,
     };
 
-    let home = tempfile::tempdir().unwrap();
-    let mut control = ProviderControl::new();
-    let mut harness = Harness::open(home.path(), &root_id(), control.provider.clone(), 1).await;
-    let child = harness
-        .child("parent-wait", "private native child assignment")
-        .await;
     let mut parent = harness.parent.clone();
     let now = chrono::Utc::now();
     let mut runtime = AgentRuntimeState::new("root-awaiting-native-child");
@@ -2288,41 +2443,10 @@ async fn production_local_child_completion_resumes_waiting_parent_through_canoni
     parent.set_last_run_status("suspended");
     harness.store.save_session(&parent).await.unwrap();
     harness.ctx.completion_handler = Some(harness.coordinator.clone());
+}
 
-    // The actual local Child, rather than a fabricated completion event,
-    // produces the result consumed by the real coordinator and Root Agent.
-    harness.launch(&child).await.unwrap();
-    let child_call = control.next().await;
-    assert!(child_call.sees("private native child assignment"));
-    child_call.complete("native child result for the parent");
-    let (id, status, error) = harness.completion().await;
-    assert_eq!(id, child.id);
-    assert_eq!(status, "completed", "{error:?}");
-
-    let parent_call = control.next().await;
-    assert_eq!(parent_call.process_id, std::process::id());
-    assert!(!parent_call.sees("private native child assignment"));
-    assert_eq!(
-        parent_call
-            .messages
-            .iter()
-            .filter(|message| {
-                message
-                    .content
-                    .contains("Child final response:\nnative child result for the parent")
-                    && message
-                        .metadata
-                        .as_ref()
-                        .and_then(|metadata| metadata.get("runtime_kind"))
-                        .and_then(serde_json::Value::as_str)
-                        == Some("child_completion_resume")
-            })
-            .count(),
-        1,
-        "Root must reason over exactly one canonical Child result"
-    );
-    parent_call.complete("parent resumed from the native child");
-
+async fn assert_parent_resumed(harness: &Harness) {
+    let parent = &harness.parent;
     tokio::time::timeout(WAIT, async {
         loop {
             let terminal = harness
@@ -2368,6 +2492,53 @@ async fn production_local_child_completion_resumes_waiting_parent_through_canoni
     assert!(saved
         .session_inbox_admission()
         .is_some_and(|admission| admission.last_admitted_sequence > 0));
+}
+
+#[tokio::test]
+async fn production_local_child_completion_resumes_waiting_parent_through_canonical_inbox() {
+    let home = tempfile::tempdir().unwrap();
+    let mut control = ProviderControl::new();
+    let mut harness = Harness::open(home.path(), &root_id(), control.provider.clone(), 1).await;
+    let child = harness
+        .child("parent-wait", "private native child assignment")
+        .await;
+    arm_parent_wait(&mut harness, &child).await;
+
+    // The actual local Child, rather than a fabricated completion event,
+    // produces the result consumed by the real coordinator and Root Agent.
+    harness.launch(&child).await.unwrap();
+    let child_call = control.next().await;
+    assert!(child_call.sees("private native child assignment"));
+    child_call.complete("native child result for the parent");
+    let (id, status, error) = harness.completion().await;
+    assert_eq!(id, child.id);
+    assert_eq!(status, "completed", "{error:?}");
+
+    let parent_call = control.next().await;
+    assert_eq!(parent_call.process_id, std::process::id());
+    assert!(!parent_call.sees("private native child assignment"));
+    assert_eq!(
+        parent_call
+            .messages
+            .iter()
+            .filter(|message| {
+                message
+                    .content
+                    .contains("Child final response:\nnative child result for the parent")
+                    && message
+                        .metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.get("runtime_kind"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some("child_completion_resume")
+            })
+            .count(),
+        1,
+        "Root must reason over exactly one canonical Child result"
+    );
+    parent_call.complete("parent resumed from the native child");
+
+    assert_parent_resumed(&harness).await;
     harness.assert_terminal(&child, "completed").await;
     assert!(matches!(
         control.calls.try_recv(),
@@ -2407,7 +2578,8 @@ async fn local_admission_stays_occupied_through_publication_tail_then_releases_w
     let mut config = Config::default();
     config.subagents_mut().max_concurrent = Some(1);
     config.subagents_mut().max_admitted_per_root = std::num::NonZeroU32::new(1);
-    let harness = Harness::open_configured(
+    config.subagents_mut().root_admission_wait_ms = Some(5);
+    let mut harness = Harness::open_configured(
         home.path(),
         &root_id(),
         control.provider.clone(),
@@ -2490,38 +2662,12 @@ async fn local_admission_stays_occupied_through_publication_tail_then_releases_w
     let mut refused = harness
         .child("pending-tail", "must not run during publication")
         .await;
-    refused.set_last_run_status("pending");
-    let generation = refused.advance_child_launch_generation().unwrap();
-    refused.mark_child_auto_run_launch_intent();
-    harness.store.save_session(&refused).await.unwrap();
+    arm_parent_wait(&mut harness, &refused).await;
     let (notices, mut received_notice) = mpsc::unbounded_channel();
     let mut ctx = harness.ctx.clone();
     ctx.child_run_launch_hook = Some(Arc::new(StartupNotice(notices)));
     let scheduler = crate::execution::SpawnScheduler::new(ctx);
-    let bamboo_domain::AdmissionCommit::Committed(reservation) =
-        scheduler.reserve_queue_capacity(None).await.unwrap()
-    else {
-        panic!("the real scheduler must reserve a queue entry for the pending Child");
-    };
-    assert!(matches!(
-        reservation
-            .with_child_startup(&refused)
-            .enqueue_announced_for_generation_revalidated(
-                SpawnJob {
-                    parent_session_id: harness.parent.id.clone(),
-                    child_session_id: refused.id.clone(),
-                    model: MODEL.into(),
-                    disabled_tools: None,
-                },
-                None,
-                Some(generation),
-                None,
-                Ok(()),
-            )
-            .await
-            .unwrap(),
-        bamboo_domain::AdmissionCommit::Committed(())
-    ));
+    let generation = announce_launch(&harness, &scheduler, &mut refused).await;
     assert_eq!(
         tokio::time::timeout(WAIT, received_notice.recv())
             .await
@@ -2531,7 +2677,43 @@ async fn local_admission_stays_occupied_through_publication_tail_then_releases_w
             crate::execution::spawn::ROOT_CHILD_ADMISSION_LIMIT_MESSAGE,
         ))
     );
-    harness.assert_retryable_admission_refusal(&refused).await;
+    let reason = crate::execution::spawn::ROOT_CHILD_ADMISSION_LIMIT_MESSAGE;
+    let (id, status, error) = harness.completion().await;
+    assert_eq!(id, refused.id);
+    assert_eq!(status, "error");
+    assert_eq!(error.as_deref(), Some(reason));
+    assert!(harness.router.current_run_id(&id).await.is_none());
+    let closed = harness.store.load_session(&id).await.unwrap().unwrap();
+    assert_eq!(closed.last_run_status().as_deref(), Some("error"));
+    assert!(harness
+        .store
+        .list_child_run_statuses(&harness.parent.id)
+        .await
+        .unwrap()
+        .iter()
+        .any(|(child_id, status)| child_id == &id && status.as_deref() == Some("error")));
+    assert_eq!(
+        closed.messages.last().unwrap().content,
+        "must not run during publication"
+    );
+    assert!(closed.is_child_launch_cancelled(generation));
+    assert!(closed.recoverable_child_launch_generation().is_none());
+    assert!(closed.host_run_id().is_none());
+    assert!(harness
+        .store
+        .inspect_actor(&id)
+        .await
+        .unwrap()
+        .activation
+        .is_none());
+    let resumed = control.next().await;
+    assert!(resumed
+        .messages
+        .iter()
+        .any(|message| message.content.contains(reason)));
+    assert!(!resumed.sees("must not run during publication"));
+    resumed.complete("parent resumed from the native child");
+    assert_parent_resumed(&harness).await;
     release_tail.send(()).unwrap();
     tokio::time::timeout(WAIT, async {
         while harness.runner.admission.available_permits() != before {
@@ -2548,6 +2730,16 @@ async fn local_admission_stays_occupied_through_publication_tail_then_releases_w
         control.calls.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
+    // Closing the timed-out generation must not poison a deliberate retry.
+    let mut retry = closed;
+    assert!(announce_launch(&harness, &scheduler, &mut retry).await > generation);
+    control
+        .next()
+        .await
+        .complete("retried after capacity returned");
+    let (id, status, error) = harness.completion().await;
+    assert_eq!(id, retry.id);
+    assert_eq!(status, "completed", "{error:?}");
     registration.finish(0).await.unwrap();
     harness.runner.shutdown().await.unwrap();
 }
