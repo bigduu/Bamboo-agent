@@ -658,7 +658,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3800 checks directed mentions in the owned Inbox. The Storage feature
 // gates and additive cases are unchanged. Storage and Server cover the
 // ordered prefix and the held-provider boundary in default tests.
-const FEATURE_SOURCE_SHA256 = "28c48942a6bbbb266688d8f0561162d82ba7c1be2c38facb426df93735902be5";
+// #4745 keeps retrieval and prompt-cache coverage in default Compression
+// (packages-0). The local-minilm gate and additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "da5c95c47c98e6dfb1ee49b17ad32466a52a96c733177e76fcbd89a4c5410521";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
