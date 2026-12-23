@@ -78,6 +78,7 @@ async fn host_owner_only_rejects_forged_feedback_and_edited_replies() {
     let body = request!(get(), StatusCode::OK);
     let item = &body["items"][0];
     assert_eq!(item["can_withdraw"], false);
+    assert_eq!(item["can_skip"], true);
     assert_eq!(item["id"], "A");
     let target = item["target"].as_str().unwrap();
     let once = json!({"target": target, "action":"once"});
@@ -208,14 +209,26 @@ async fn signed_correction_http() {
         )
         .await;
         assert_eq!(preview["items"][0]["can_withdraw"], true);
-        let post = test::TestRequest::post()
-            .uri(&url)
-            .peer_addr(peer)
-            .set_json(json!({"target":preview["items"][0]["target"],"action":"withdraw"}))
-            .to_request();
+        let post = || {
+            test::TestRequest::post()
+                .uri(&url)
+                .peer_addr(peer)
+                .set_json(json!({"target":preview["items"][0]["target"],"action":"withdraw"}))
+                .to_request()
+        };
         let start = std::time::Instant::now();
-        let response: Value = test::call_and_read_body_json(&app, post).await;
+        let mut response: Value = test::call_and_read_body_json(&app, post()).await;
         times.push(start.elapsed().as_micros());
+        if response["status"] == "pending" {
+            println!("sample {n} pending, retrying the original target");
+            assert!(store
+                .recall_lessons(scope, &query)
+                .await
+                .unwrap()
+                .iter()
+                .all(|l| l.id != id));
+            response = test::call_and_read_body_json(&app, post()).await;
+        }
         assert_eq!(response["status"], "withdrawn");
         assert!(store
             .record_feedback_guarded(scope, &id, &generation, "delayed", Feedback::Confirmed)

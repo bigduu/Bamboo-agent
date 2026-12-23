@@ -60,6 +60,14 @@ async fn legacy_is_temporary_only_and_next_input_includes_every_retry() {
     let items = store.corrections_for_reply(&session, &reply).await.unwrap();
     assert_eq!(items.len(), 2);
     assert!(!items[0].can_withdraw);
+    assert!(items[0].can_skip);
+    let mut later = session.clone();
+    later.add_message(Message::assistant("newer reply", None));
+    assert!(!store.corrections_for_reply(&later, &reply).await.unwrap()[0].can_skip);
+    assert!(store
+        .apply_correction(&later, &reply, &items[0].target, CorrectionAction::Once)
+        .await
+        .is_err());
     let token = &items[0].target;
     assert_eq!(
         store
@@ -92,6 +100,10 @@ async fn legacy_is_temporary_only_and_next_input_includes_every_retry() {
         .apply_correction(&session, &reply, token, CorrectionAction::Once)
         .await
         .is_err());
+    let mut replaced = session.clone();
+    replaced.messages.pop();
+    replaced.add_message(Message::user("replacement"));
+    assert_eq!(visible(&replaced), ["A", "B"]);
     let mut reborn = session.clone();
     reborn.created_at += chrono::Duration::seconds(1);
     assert_eq!(visible(&reborn), ["A", "B"]);
@@ -151,7 +163,13 @@ async fn pending_restarts_with_exact_event_and_suppresses_only_original_claim() 
     let (session, reply) = expose(&store, Some("captured"));
     let items = store.corrections_for_reply(&session, &reply).await.unwrap();
     let item = &items[0];
-    store.stage(item).await.unwrap();
+    let blocked = store.store.block_exchanges().await;
+    let result = store
+        .apply_correction(&session, &reply, &item.target, CorrectionAction::Withdraw)
+        .await
+        .unwrap();
+    assert_eq!(result, CorrectionStatus::Pending);
+    drop(blocked);
     let bytes =
         std::fs::read_to_string(store.outbox().join(format!("{}.json", item.target))).unwrap();
     for secret in ["private input", "private answer", "secret title"] {
@@ -165,6 +183,7 @@ async fn pending_restarts_with_exact_event_and_suppresses_only_original_claim() 
     assert_eq!(retry.len(), 1);
     assert_eq!(retry[0].target, item.target);
     assert!(retry[0].pending);
+    assert!(!retry[0].can_skip);
     assert_eq!(retry[0].decision.generation.as_deref(), Some("captured"));
     let mut changed = session.clone();
     changed.messages[0].content.push('!');
@@ -280,7 +299,15 @@ async fn signed_guarded_feedback() {
         .await
         .unwrap()
         .remove(0);
+    assert!(serde_json::to_value(&lesson)
+        .unwrap()
+        .get("generation")
+        .is_none());
     let generation = lesson.generation.unwrap();
+    let legacy = store.recall_lessons(scope, "parser").await.unwrap();
+    assert!(!serde_json::to_string(&legacy)
+        .unwrap()
+        .contains(&generation));
     let (session, reply) = expose(&store, Some(&generation));
     let mut receipt = store.lesson_exposure_for_reply(&session, &reply).unwrap();
     receipt.items[0].lesson_id = id.clone();

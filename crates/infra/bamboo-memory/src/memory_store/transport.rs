@@ -354,6 +354,11 @@ impl Client {
         Ok(supported)
     }
 
+    #[cfg(test)]
+    pub(super) async fn block_exchanges(&self) -> impl Drop + '_ {
+        self.pipe.lock().await
+    }
+
     pub(super) async fn supports_feedback(&self) -> io::Result<bool> {
         let Catalog { release } = serde_json::from_str(OFFICIAL_JIANDU_JSON)?;
         tokio::time::timeout(CLIENT_TIMEOUT, async {
@@ -590,7 +595,7 @@ echo '{"ok":42}'"#,
             child,
             output,
             installation,
-            guarded_learning: None,
+            guarded_learning: Some(false),
         });
         let mut line = String::new();
         tokio::select! {

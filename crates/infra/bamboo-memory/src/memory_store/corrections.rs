@@ -34,6 +34,7 @@ pub struct CorrectionItem {
     pub id: String,
     pub title: String,
     pub can_withdraw: bool,
+    pub can_skip: bool,
     pub pending: bool,
     #[serde(skip)]
     decision: Decision,
@@ -64,6 +65,7 @@ impl Decision {
             id: self.id.clone(),
             title,
             can_withdraw: self.generation.is_some(),
+            can_skip: false,
             pending,
             decision: self,
         }
@@ -80,6 +82,7 @@ impl Decision {
 struct Once {
     birth: String,
     after: String,
+    input: Option<String>,
     decision: Decision,
 }
 
@@ -221,7 +224,7 @@ impl MemoryStore {
     /// Recompute from authoritative input order so retries and tool rounds
     /// share one override. No next input means it hasn't started yet.
     pub fn filter_once(&self, session: &Session, lessons: &mut Vec<Lesson>) -> io::Result<()> {
-        let local = self
+        let mut local = self
             .corrections
             .0
             .lock()
@@ -231,7 +234,7 @@ impl MemoryStore {
         }
         let birth = session.root_mode_birth_token();
         let mut inputs = session.messages.iter().rev().filter(|m| user(m));
-        let Some(_) = inputs.next() else {
+        let Some(current) = inputs.next() else {
             return Ok(());
         };
         let Some(previous) = inputs.next() else {
@@ -239,9 +242,17 @@ impl MemoryStore {
         };
         for rule in local
             .overrides
-            .iter()
+            .iter_mut()
             .filter(|o| o.birth == birth && o.after == previous.id)
         {
+            if rule
+                .input
+                .get_or_insert_with(|| current.id.clone())
+                .as_str()
+                != current.id
+            {
+                continue;
+            }
             lessons.retain(|l| {
                 !rule
                     .decision
@@ -318,6 +329,14 @@ impl MemoryStore {
                 items.push(decision.item(String::new(), true));
             }
         }
+        if !session.messages[reply + 1..]
+            .iter()
+            .any(|m| user(m) || m.role == Role::Assistant)
+        {
+            for item in &mut items {
+                item.can_skip = !item.pending;
+            }
+        }
         Ok(items)
     }
 
@@ -343,14 +362,7 @@ impl MemoryStore {
                     .rev()
                     .find(|m| user(m))
                     .ok_or_else(stale)?;
-                if item.pending
-                    || !session
-                        .messages
-                        .iter()
-                        .rev()
-                        .take_while(|m| m.id != last.id)
-                        .any(|m| m.id == reply_id)
-                {
+                if !item.can_skip {
                     return Err(stale());
                 }
                 if let Some(generation) = &item.decision.generation {
@@ -378,6 +390,7 @@ impl MemoryStore {
                     local.overrides.push_back(Once {
                         birth: session.root_mode_birth_token(),
                         after: last.id.clone(),
+                        input: None,
                         decision: item.decision,
                     });
                 }
@@ -459,7 +472,8 @@ impl MemoryStore {
                 Ok(CorrectionStatus::Withdrawn)
             }
             Ok(Err(error))
-                if error.kind() == io::ErrorKind::InvalidInput
+                if (error.kind() == io::ErrorKind::InvalidInput
+                    && error.to_string() == "missing or stale lesson generation")
                     || (error.kind() == io::ErrorKind::NotFound
                         && error.to_string() == "unknown or expired experience") =>
             {
