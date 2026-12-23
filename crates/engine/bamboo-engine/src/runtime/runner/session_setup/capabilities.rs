@@ -470,7 +470,7 @@ pub(crate) fn guidance(
                 Callable | Discoverable
             )
         {
-            content.push_str(" For data handoffs, assign both workers (omit role if allowed) a fresh team_board key. Producer posts kind=finding with text. Consumer calls receive once by key.");
+            content.push_str(" Only for peer data handoffs, give both workers (omit role if allowed) a fresh team_board key. Producer posts kind=finding with text. Consumer calls receive once by key.");
         } else {
             content.push_str(" Search team_board for related work before duplicating it.");
         }
@@ -485,7 +485,7 @@ pub(crate) fn guidance(
     };
     if needs_discovery {
         content.push_str(if routes.fallback {
-            " Load a discoverable tool by exact name with discover_capabilities alone, then call it next round."
+            " For discoverable tools use discover_capabilities alone by exact name, then call the tool next round."
         } else {
             " Use native tool discovery by exact name before calling a discoverable tool."
         });

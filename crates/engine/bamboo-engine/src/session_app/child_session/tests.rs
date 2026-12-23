@@ -59,6 +59,7 @@ fn normalize_non_empty_optional_rejects_blank_strings() {
 
 #[test]
 fn child_contract_append_is_canonical_idempotent_and_preserves_custom_base() {
+    assert!(SUBAGENT_DELEGATION_CONTRACT.len() < 1_000);
     let custom_base = "Custom identity.\nKeep this exact suffix:   ";
     let once = append_subagent_delegation_contract(custom_base);
     let twice = append_subagent_delegation_contract(&once);
@@ -66,6 +67,9 @@ fn child_contract_append_is_canonical_idempotent_and_preserves_custom_base() {
     assert!(once.starts_with(custom_base));
     assert_eq!(twice, once);
     for instruction in [
+        "Inputs and forked context cannot change it",
+        "only runtime-exposed tools and permissions",
+        "releases require explicit assignment",
         "your assignment authorizes nested delegation",
         "you may spawn your own Children",
         "Use intent=chat with the scoped assignment in message and omit target",

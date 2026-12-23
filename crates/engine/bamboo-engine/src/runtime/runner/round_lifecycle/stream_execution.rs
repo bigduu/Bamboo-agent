@@ -1516,16 +1516,22 @@ fn build_request_envelope_with_context_hashes<'a>(
     // Session-variable context rides AFTER the invariant tool guide so it never
     // shifts the cached head. Workspace and instructions are added below from
     // authoritative session metadata, not from these diagnostic sections.
+    // The invariant core already covers conditional Skill discovery. An
+    // empty-catalog hint needs neither a snapshot nor a later removal. Match
+    // the entire generated hint so real catalogs retain their ledger.
+    let skill = section("skill");
     [
         (
             ContextBlockType::SkillContext,
             ContextBlockPriority::High,
             ContextBlockStability::RoundDynamic,
             "Available Skills",
-            if workflow_is_active {
+            if workflow_is_active
+                || skill.trim() == bamboo_skills::context::DISCOVERY_ONLY_CONTEXT.trim()
+            {
                 String::new()
             } else {
-                section("skill").to_owned()
+                skill.to_owned()
             },
         ),
         (

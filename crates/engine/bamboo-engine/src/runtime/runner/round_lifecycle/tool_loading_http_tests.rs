@@ -656,6 +656,17 @@ async fn running_coordination_guidance_precedes_the_user_without_disclosing_the_
     assert!(messages[guide_index]["content"]
         .to_string()
         .contains("Call `discover_capabilities` by itself"));
+    let text = messages[guide_index]["content"].as_str().unwrap();
+    assert!(text.len() < 750);
+    for required in [
+        "action=list_running",
+        "action=send",
+        "same operation ID and arguments",
+        "Inbox admission only",
+        "your own instructions and permissions",
+    ] {
+        assert!(text.contains(required), "missing {required}");
+    }
 
     assert!(tool_names(&bodies[1]).contains(&SESSION_COORDINATION_TOOL_NAME));
     assert!(bodies[1].to_string().contains("list_running"));
