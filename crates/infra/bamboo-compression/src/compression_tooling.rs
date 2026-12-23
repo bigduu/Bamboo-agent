@@ -479,10 +479,9 @@ pub fn build_forced_compression_candidate_plan_with_input_costs(
     additional_fixed_tokens: u32,
     input_costs: &HashMap<&str, u32>,
 ) -> Result<CompressionCandidatePlan, CompressionPlanError> {
-    let exposure = estimate_context_compression_exposure(session, model_name, configured_budget);
+    let (exposure, active_messages) = compression_input(session, model_name, configured_budget, 0);
     let budget = &exposure.budget;
     let counter = TiktokenTokenCounter::default();
-    let active_messages = active_messages_for_budget(session);
     if active_messages.is_empty() {
         return Err(CompressionPlanError::NoActiveMessages);
     }
@@ -737,13 +736,12 @@ pub fn build_message_summary_candidate_plan_with_input_costs(
     additional_fixed_tokens: u32,
     input_costs: &HashMap<&str, u32>,
 ) -> Result<CompressionCandidatePlan, CompressionPlanError> {
-    let exposure = estimate_context_compression_exposure_with_fixed_tokens(
+    let (exposure, active_messages) = compression_input(
         session,
         model_name,
         configured_budget,
         additional_fixed_tokens,
     );
-    let active_messages = active_messages_for_budget(session);
     if active_messages.is_empty() {
         return Err(CompressionPlanError::NoActiveMessages);
     }
@@ -1055,6 +1053,21 @@ pub fn estimate_context_compression_exposure_with_fixed_tokens(
     configured_budget: Option<&TokenBudget>,
     additional_fixed_tokens: u32,
 ) -> ContextCompressionExposure {
+    compression_input(
+        session,
+        model_name,
+        configured_budget,
+        additional_fixed_tokens,
+    )
+    .0
+}
+
+fn compression_input(
+    session: &Session,
+    model_name: &str,
+    configured_budget: Option<&TokenBudget>,
+    additional_fixed_tokens: u32,
+) -> (ContextCompressionExposure, Vec<Message>) {
     // When a budget was already resolved upstream (the production path — see
     // `resolve_token_budget`, which publishes the current-round snapshot in
     // `session.resolved_token_budget` (#180),
@@ -1118,13 +1131,14 @@ pub fn estimate_context_compression_exposure_with_fixed_tokens(
 
     let should_expose_tool = threshold_reached && non_system_count >= 3;
 
-    ContextCompressionExposure {
+    let exposure = ContextCompressionExposure {
         budget,
         active_tokens,
         active_usage_percent: usage,
         active_usage_percent_rounded: rounded,
         should_expose_tool,
-    }
+    };
+    (exposure, active_messages)
 }
 
 /// Build a compression plan that archives older active messages and replaces
@@ -1175,7 +1189,8 @@ fn build_compression_plan_with_summary_internal(
     require_exposure_gate: bool,
     trigger_type: CompressionTriggerType,
 ) -> Result<CompressionPlan, CompressionPlanError> {
-    let exposure = estimate_context_compression_exposure(session, model_name, configured_budget);
+    let (exposure, mut active_messages) =
+        compression_input(session, model_name, configured_budget, 0);
     if require_exposure_gate && !exposure.should_expose_tool {
         return Err(CompressionPlanError::ExposureGateNotMet {
             usage_percent: exposure.active_usage_percent,
@@ -1191,7 +1206,6 @@ fn build_compression_plan_with_summary_internal(
     let context_window = budget.compression_window_tokens();
     let target_limit = budget.compression_target_context_tokens();
 
-    let mut active_messages = active_messages_for_budget(session);
     if active_messages.is_empty() {
         tracing::debug!("compression plan: no active messages, cannot build plan");
         return Err(CompressionPlanError::NoActiveMessages);
