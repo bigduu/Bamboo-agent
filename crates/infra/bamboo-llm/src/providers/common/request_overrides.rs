@@ -420,6 +420,11 @@ pub(crate) fn mask_and_prepare_agent_request(
     }
     // Removed declarations must not contribute aliases or counters to this request.
     masking.apply(body, endpoint, model)?;
+    diagnostics.observe_prompt_lines(match endpoint {
+        ENDPOINT_RESPONSES => &body["input"],
+        ENDPOINT_STREAM_GENERATE_CONTENT => &body["contents"],
+        _ => &body["messages"],
+    });
     let masking = &masking.config;
     if parse_tool_selection(body, endpoint)?
         .names()

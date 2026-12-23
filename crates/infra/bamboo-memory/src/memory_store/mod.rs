@@ -15,6 +15,8 @@ pub use protocol::*;
 pub const OFFICIAL_JIANDU_JSON: &str = include_str!("../official-jiandu.json");
 
 mod dedup;
+mod exposure;
+pub use exposure::{ExposedLesson, LessonExposure};
 
 /// Jiandu's inspection result plus Bamboo's flattened Dream timestamp.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -102,6 +104,7 @@ pub fn resolve_jiandu_data_root(explicit: Option<OsString>) -> Result<JianduData
 #[derive(Debug, Clone)]
 pub struct MemoryStore {
     store: transport::Client,
+    exposures: exposure::RecentExposures,
 }
 
 /// Jiandu 0.3.3 stores message IDs without durable role/content proof. Bamboo
@@ -162,6 +165,7 @@ impl MemoryStore {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         Self {
             store: transport::Client::new(data_dir.into(), bamboo_config::bamboo_dir()),
+            exposures: Default::default(),
         }
     }
 
@@ -217,6 +221,7 @@ impl MemoryStore {
     pub fn for_project(&self, project_id: &bamboo_domain::ProjectId) -> Self {
         Self {
             store: self.store.bind(project_id, None),
+            exposures: self.exposures.clone(),
         }
     }
 
@@ -228,6 +233,7 @@ impl MemoryStore {
     ) -> Self {
         Self {
             store: self.store.bind(project_id, Some(section_id)),
+            exposures: self.exposures.clone(),
         }
     }
 
