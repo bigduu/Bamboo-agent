@@ -13,6 +13,7 @@ use bamboo_domain::{Message, Session};
 
 use super::compact_main::CompactMainAuthority;
 use super::history_log::{committed_version, CommittedVersion};
+use super::projected_main::{ProjectedMain, View};
 use super::{validate_session_id, SessionStoreV2};
 
 const MAX_SESSION_CACHE_BYTES: usize = 2 * 1024 * 1024;
@@ -388,7 +389,7 @@ impl SessionStoreV2 {
                 // finish with the original guarded path.
                 _ => self.read_uncached_history_main(&path).await,
             };
-            let (main, authority) = match loaded {
+            let (projected, authority) = match loaded {
                 Ok(result) => result,
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     RECENT_HISTORY.put(&path, None);
@@ -397,13 +398,22 @@ impl SessionStoreV2 {
                 }
                 Err(error) => return Err(error),
             };
+            let main = projected.session;
             let authority = authority.or_else(|| CompactMainAuthority::from_session(&main).ok());
-            let Some(session) = self.finish_session_read(id, main).await? else {
+            let Some((session, projection)) = self
+                .finish_session_read_with(id, main, Some((projected.visible_count, authority)))
+                .await?
+            else {
                 RECENT_HISTORY.put(&path, None);
                 return Ok(None);
             };
             drop((writer, task, lifecycle));
-            let window = SessionHistoryWindow::from_session(session, RECENT_HISTORY_MESSAGE_LIMIT);
+            let mut window =
+                SessionHistoryWindow::from_session(session, RECENT_HISTORY_MESSAGE_LIMIT);
+            let Some((count, authority)) = projection else {
+                return Ok(Some(window));
+            };
+            window.total_message_count = count;
             if let (Some(version), Some(authority)) = (version, authority) {
                 let cached = CachedHistory::new(
                     version,
@@ -422,11 +432,11 @@ impl SessionStoreV2 {
     async fn read_uncached_history_main(
         &self,
         path: &Path,
-    ) -> io::Result<(Session, Option<CompactMainAuthority>)> {
+    ) -> io::Result<(ProjectedMain, Option<CompactMainAuthority>)> {
         #[cfg(test)]
         self.recent_history_cold_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Self::load_session_main_at(path).await
+        Self::read_validated_main(path, |raw| View::Recent.decode(raw)).await
     }
 }
 

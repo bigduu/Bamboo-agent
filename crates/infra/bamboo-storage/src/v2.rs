@@ -137,6 +137,7 @@ pub use provider_transcript_metrics::{
 };
 mod history_pages;
 mod model_call_usage;
+mod projected_main;
 mod recent_history;
 mod root_actor_input;
 #[cfg(test)]
@@ -760,64 +761,11 @@ fn decode_main_control_plane(raw: &str, side: Option<&Session>) -> serde_json::R
 
 impl<'de> Deserialize<'de> for SessionControlPlane {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ControlVisitor;
-        impl<'de> serde::de::Visitor<'de> for ControlVisitor {
-            type Value = SessionControlPlane;
-            fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
-                formatter.write_str("a canonical Session control plane")
-            }
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                map: A,
-            ) -> Result<Self::Value, A::Error> {
-                // Keep Session's exact required/default/duplicate-field rules.
-                // Replace only the required messages value with an empty array;
-                // the optional native transcript keeps its existing default.
-                Session::deserialize(serde::de::value::MapAccessDeserializer::new(ControlMap {
-                    inner: map,
-                    messages: false,
-                }))
-                .map(|session| SessionControlPlane { session })
-            }
-        }
-        struct ControlMap<A> {
-            inner: A,
-            messages: bool,
-        }
-        impl<'de, A: serde::de::MapAccess<'de>> serde::de::MapAccess<'de> for ControlMap<A> {
-            type Error = A::Error;
-            fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(
-                &mut self,
-                seed: K,
-            ) -> Result<Option<K::Value>, Self::Error> {
-                loop {
-                    let Some(key) = self.inner.next_key::<String>()? else {
-                        return Ok(None);
-                    };
-                    if key == "provider_transcript" {
-                        self.inner.next_value::<serde::de::IgnoredAny>()?;
-                        continue;
-                    }
-                    self.messages = key == "messages";
-                    return seed
-                        .deserialize(serde::de::value::StringDeserializer::<A::Error>::new(key))
-                        .map(Some);
-                }
-            }
-            fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(
-                &mut self,
-                seed: V,
-            ) -> Result<V::Value, Self::Error> {
-                if self.messages {
-                    self.inner.next_value::<serde::de::IgnoredAny>()?;
-                    seed.deserialize(&mut serde_json::Deserializer::from_str("[]"))
-                        .map_err(serde::de::Error::custom)
-                } else {
-                    self.inner.next_value_seed(seed)
-                }
-            }
-        }
-        deserializer.deserialize_map(ControlVisitor)
+        deserializer
+            .deserialize_map(projected_main::View::Control)
+            .map(|main| Self {
+                session: main.session,
+            })
     }
 }
 
@@ -2959,13 +2907,17 @@ impl SessionStoreV2 {
     ) -> io::Result<bool> {
         let _lifecycle = self.lock_session_lifecycle_shared().await?;
         let _runtime_task = self.lock_runtime_task_sidecar_shared().await?;
-        let Some(session) = self.load_session_from_dir(abs_dir, session_id).await else {
+        let Some((session, count)) = self.load_session_from_dir(abs_dir, session_id).await else {
             return Ok(false);
         };
-        self.repair_index_from_authoritative_session(
+        let entry = self
+            .project_index_entry(&session, count, rel_path, None)
+            .await;
+        self.upsert_index_entry(
             &session,
-            rel_path,
-            Arc::new((_lifecycle, _runtime_task)),
+            entry,
+            true,
+            Some(Arc::new((_lifecycle, _runtime_task))),
         )
         .await?;
         Ok(true)
@@ -2980,7 +2932,7 @@ impl SessionStoreV2 {
     /// missing `session.json` yields `None` silently; a corrupt/unreadable one is
     /// skipped with a warning; a sidecar read error degrades to "no sidecar"
     /// rather than failing recovery. `id` is used only for log context.
-    async fn load_session_from_dir(&self, abs_dir: &Path, id: &str) -> Option<Session> {
+    async fn load_session_from_dir(&self, abs_dir: &Path, id: &str) -> Option<(Session, usize)> {
         let raw = match cold_main::read_text(abs_dir.join("session.json")).await {
             Ok(raw) => raw,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
@@ -2993,13 +2945,14 @@ impl SessionStoreV2 {
             tracing::warn!("index rebuild: skipping invalid compact Main for {id}: {error}");
             return None;
         }
-        let mut main: Session = match serde_json::from_str(&raw) {
-            Ok(session) => session,
+        let (mut main, count) = match projected_main::View::Index.decode(&raw) {
+            Ok(main) => (main.session, main.raw_count),
             Err(error) => {
                 tracing::warn!("index rebuild: skipping corrupt session {id}: {error}");
                 return None;
             }
         };
+        drop(raw);
         match self.session_lifetime_is_live(&main).await {
             Ok(true) => {}
             Ok(false) => return None,
@@ -3034,7 +2987,7 @@ impl SessionStoreV2 {
             if main.kind == SessionKind::Root && main.id == id {
                 tracing::warn!("index rebuild: Root {id} is unavailable: {error}");
                 main.clear_stale_root_token_budget();
-                return Some(main);
+                return Some((main, count));
             }
             tracing::warn!("index rebuild: skipping invalid authority for {id}: {error}");
             return None;
@@ -3054,7 +3007,7 @@ impl SessionStoreV2 {
             }
         }
         session.clear_stale_root_token_budget();
-        Some(session)
+        Some((session, count))
     }
 
     /// Strict operation loader: unlike rebuild recovery, copy must distinguish
@@ -4425,8 +4378,10 @@ impl SessionStoreV2 {
             return;
         }
         let directory = self.abs_path_from_rel(&expected);
-        if let Some(session) = self.load_session_from_dir(&directory, &location.id).await {
-            let mut entry = self.project_index_entry(&session, expected, None).await;
+        if let Some((session, count)) = self.load_session_from_dir(&directory, &location.id).await {
+            let mut entry = self
+                .project_index_entry(&session, count, expected, None)
+                .await;
             let keep_cached_hint = self.overlay_notification_hint(&session, &mut entry).await;
             let _ = self
                 .session_list_index
@@ -7235,9 +7190,25 @@ impl SessionStoreV2 {
         known_has_attachments: Option<bool>,
         guards: Option<Arc<dyn Send + Sync>>,
     ) -> io::Result<()> {
-        let mut entry = self
-            .project_index_entry(session, rel_path, known_has_attachments)
+        let entry = self
+            .project_index_entry(
+                session,
+                session.messages.len(),
+                rel_path,
+                known_has_attachments,
+            )
             .await;
+        self.upsert_index_entry(session, entry, preserve_newer, guards)
+            .await
+    }
+
+    async fn upsert_index_entry(
+        &self,
+        session: &Session,
+        mut entry: SessionIndexEntry,
+        preserve_newer: bool,
+        guards: Option<Arc<dyn Send + Sync>>,
+    ) -> io::Result<()> {
         // Unmanaged Sessions have no material outcome to reconcile. Their
         // saves preserve an existing pending hint without touching its file.
         let keep_cached_hint = entry.material_notification_hint.is_none()
@@ -7309,6 +7280,7 @@ impl SessionStoreV2 {
     async fn project_index_entry(
         &self,
         session: &Session,
+        message_count: usize,
         rel_path: String,
         known_has_attachments: Option<bool>,
     ) -> SessionIndexEntry {
@@ -7425,7 +7397,7 @@ impl SessionStoreV2 {
             created_at: session.created_at,
             updated_at: session.updated_at,
             last_activity_at: session.updated_at,
-            message_count: session.messages.len(),
+            message_count,
             has_attachments,
             has_pending_question,
             pending_material_run,
@@ -9166,9 +9138,16 @@ impl SessionStoreV2 {
     async fn load_session_main_at(
         path: &Path,
     ) -> io::Result<(Session, Option<compact_main::CompactMainAuthority>)> {
+        Self::read_validated_main(path, |raw| serde_json::from_str(raw)).await
+    }
+
+    async fn read_validated_main<T>(
+        path: &Path,
+        decode: fn(&str) -> serde_json::Result<T>,
+    ) -> io::Result<(T, Option<compact_main::CompactMainAuthority>)> {
         let raw = cold_main::read_text(path).await?;
         let authority = compact_main::validate_full_main(raw.as_bytes())?;
-        let session = serde_json::from_str(&raw)
+        let session = decode(&raw)
             .map_err(|error| other_io_error(format!("invalid session.json: {error}")))?;
         Ok((session, authority))
     }
@@ -9194,8 +9173,19 @@ impl SessionStoreV2 {
     async fn finish_session_read(
         &self,
         session_id: &str,
-        mut session: Session,
+        session: Session,
     ) -> io::Result<Option<Session>> {
+        self.finish_session_read_with(session_id, session, None::<()>)
+            .await
+            .map(|read| read.map(|(session, _)| session))
+    }
+
+    async fn finish_session_read_with<T>(
+        &self,
+        session_id: &str,
+        mut session: Session,
+        mut original_main_projection: Option<T>,
+    ) -> io::Result<Option<(Session, Option<T>)>> {
         const PAIR_ATTEMPTS: usize = 3;
         for attempt in 0..PAIR_ATTEMPTS {
             if !self.session_lifetime_is_live(&session).await? {
@@ -9211,7 +9201,7 @@ impl SessionStoreV2 {
                 let mut session = overlay_runtime_sidecar(session, sidecar);
                 // Drop a stale pre-#180 Root token_budget cache so it re-resolves (#230).
                 session.clear_stale_root_token_budget();
-                return Ok(Some(session));
+                return Ok(Some((session, original_main_projection)));
             }
             if attempt + 1 == PAIR_ATTEMPTS {
                 break;
@@ -9223,6 +9213,7 @@ impl SessionStoreV2 {
             if newer_main.created_at != session.created_at {
                 return Ok(None);
             }
+            original_main_projection = None;
             session = newer_main;
         }
         Err(io::Error::new(
