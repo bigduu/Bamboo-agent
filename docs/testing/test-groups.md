@@ -664,6 +664,21 @@ with both totals enter the mean. Root and Child subtotals cover confirmed
 receipts only. Check coverage before using them. A failed trial or missing
 total yields a nonzero exit after the summary. No raw model text is exported.
 
+### Diagnose a failed pair
+
+`answer_status` describes the last CLI result. It distinguishes missing events,
+unfinished runs, missing text, formatting, arity, wrong values and exact answers.
+`wrong_fields` lists one-based mismatches only for well-formed numeric tuples
+of the expected length. The exact match still requires a normal run within
+the request cap to count as correct.
+
+With readable session evidence, `root_answers` counts assistant turns without
+tool calls, `earlier_exact` detects an exact answer before the final assistant
+turn, and `last_reply_matches_cli` compares the stored final content with the
+CLI result. A null comparison means the text was unavailable. Check `delivered`,
+`root_read` and `passed` separately. These observations can locate a failed
+check without exporting reply text or establishing why the model chose it.
+
 ### Check a team handoff
 
 When a second member needs the first member's findings, give both workers
