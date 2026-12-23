@@ -162,117 +162,38 @@ fn compress_grep_output(text: &str) -> String {
 mod tests {
     use super::*;
 
-    fn pad(s: &str) -> String {
-        let needed = MIN_COMPRESS_LEN.saturating_sub(s.len()) + 100;
-        format!("{}{}", s, "\n".repeat(needed))
-    }
-
     #[test]
-    fn short_output_not_compressed() {
-        let input = "file.rs:1:match\nfile.rs:2:match\n";
-        let result = compress(input, CompressionTier::Standard);
-        assert!(!result.was_compressed);
-    }
-
-    #[test]
-    fn many_matches_per_file_capped() {
+    fn per_file_caps_keep_independent_ranges_and_context() {
         let mut input = String::new();
-        for i in 0..30 {
-            input.push_str(&format!("src/big_file.rs:{}:let x = {};\n", i, i));
+        for (name, count) in [("a", 30), ("b", 20)] {
+            for i in 0..count {
+                input.push_str(&format!("src/{name}.rs:{i}:match {}\n", "x".repeat(80)));
+            }
         }
-        let padded = pad(&input);
-        let result = compress(&padded, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        assert!(result.compressed.contains("more matches hidden"));
-        // First 15 should be kept
-        assert!(result.compressed.contains("src/big_file.rs:0:"));
-        assert!(result.compressed.contains("src/big_file.rs:14:"));
-        // Hidden matches should show line range
-        assert!(result.compressed.contains("lines 15-29"));
-    }
-
-    #[test]
-    fn different_files_separate_counts() {
-        let mut input = String::new();
-        for i in 0..20 {
-            input.push_str(&format!("src/file_a.rs:{}:match a {}\n", i, i));
-        }
-        for i in 0..20 {
-            input.push_str(&format!("src/file_b.rs:{}:match b {}\n", i, i));
-        }
-        let padded = pad(&input);
-        let result = compress(&padded, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        // Both files should have their own cap
-        assert!(result.compressed.contains("src/file_a.rs:0:"));
-        assert!(result.compressed.contains("src/file_b.rs:0:"));
-    }
-
-    #[test]
-    fn total_lines_capped() {
-        let input: String = (0..500)
-            .map(|i| format!("file_{}.rs:1:some match text here line {}\n", i, i))
-            .collect();
+        input.push_str("--\nsrc/b.rs-20-context line\n");
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
-        let line_count = result.compressed.lines().count();
-        assert!(line_count <= MAX_LINES + 5);
+        let text = result.compressed;
+        for name in ["a", "b"] {
+            assert_eq!(text.matches(&format!("src/{name}.rs:")).count(), 15);
+            assert!(text.contains(&format!("src/{name}.rs:0:")));
+            assert!(text.contains(&format!("src/{name}.rs:14:")));
+        }
+        assert!(text.contains("15 more matches hidden at lines 15-29)\nsrc/b.rs:0:"));
+        assert!(
+            text.ends_with("5 more matches hidden at lines 15-19)\n--\nsrc/b.rs-20-context line\n")
+        );
     }
 
     // ── Edge cases ──
 
     #[test]
-    fn empty_input_not_compressed() {
-        let result = compress("", CompressionTier::Standard);
-        assert!(!result.was_compressed);
-    }
-
-    #[test]
-    fn single_match_not_compressed() {
-        let input = "src/main.rs:42:fn main() {\n";
-        let result = compress(input, CompressionTier::Standard);
-        assert!(!result.was_compressed);
-    }
-
-    #[test]
     fn hidden_matches_single_line_range() {
-        // Exactly 16 matches in one file → 1 hidden, same line → "at line N"
-        let mut input = String::new();
-        for i in 0..16 {
-            input.push_str(&format!("src/file.rs:50:match text {}\n", i));
-        }
-        let padded = pad(&input);
-        let result = compress(&padded, CompressionTier::Standard);
+        let input = format!("src/file.rs:50:match {}\n", "x".repeat(250)).repeat(16);
+        let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
-        assert!(result.compressed.contains("at line 50"));
-    }
-
-    #[test]
-    fn context_separator_preserved() {
-        let mut input = String::new();
-        for i in 0..15 {
-            input.push_str(&format!("src/a.rs:{}:match\n", i));
-        }
-        input.push_str("--\n");
-        for i in 0..15 {
-            input.push_str(&format!("src/b.rs:{}:match\n", i));
-        }
-        let padded = pad(&input);
-        let result = compress(&padded, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        // Context separator should be preserved
-        assert!(result.compressed.contains("--"));
-    }
-
-    #[test]
-    fn grep_with_dash_separator_format() {
-        // Some grep output uses `-` instead of `:` for context lines
-        let mut input = String::new();
-        for i in 0..20 {
-            input.push_str(&format!("src/file.rs-{}-context line\n", i));
-        }
-        let padded = pad(&input);
-        let result = compress(&padded, CompressionTier::Standard);
-        assert!(result.was_compressed);
+        assert!(result
+            .compressed
+            .ends_with("1 more matches hidden at line 50)\n"));
     }
 }

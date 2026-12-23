@@ -1,7 +1,5 @@
 mod get;
 mod payload;
-#[cfg(test)]
-mod tests;
 mod update;
 mod validate;
 

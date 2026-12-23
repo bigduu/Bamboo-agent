@@ -611,12 +611,25 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_match_bash_command() {
-        let rule = ParsedRule::parse("Bash(npm run *)");
-        assert!(rule.matches_tool_call("Bash", &json!({"command": "npm run test"})));
-        assert!(rule.matches_tool_call("Bash", &json!({"command": "npm run build"})));
-        assert!(!rule.matches_tool_call("Bash", &json!({"command": "cargo build"})));
+    // Keep individual test names while exercising both sides of each rule.
+    macro_rules! match_rules {
+        ($($name:ident: $rule:literal, $tool:literal, $key:literal, [$($yes:literal),+], $no:literal;)*) => {
+            $(
+                #[test]
+                fn $name() {
+                    let rule = ParsedRule::parse($rule);
+                    for value in [$($yes),+] {
+                        assert!(rule.matches_tool_call($tool, &json!({$key: value})), "expected match for {value:?}");
+                    }
+                    assert!(!rule.matches_tool_call($tool, &json!({$key: $no})), "unexpected match for {:?}", $no);
+                }
+            )*
+        };
+    }
+
+    match_rules! {
+        test_match_bash_command: "Bash(npm run *)", "Bash", "command",
+            ["npm run test", "npm run build"], "cargo build";
     }
 
     #[test]
@@ -626,35 +639,15 @@ mod tests {
         assert!(rule.matches_tool_call("Bash", &json!({"command": "npm run test"})));
     }
 
-    #[test]
-    fn test_match_write_path() {
-        let rule = ParsedRule::parse("Write(/src/**)");
-        assert!(rule.matches_tool_call("Write", &json!({"file_path": "/src/main.rs"})));
-        assert!(rule.matches_tool_call("Write", &json!({"file_path": "/src/components/button.rs"})));
-        assert!(!rule.matches_tool_call("Write", &json!({"file_path": "/tmp/test.txt"})));
-    }
-
-    #[test]
-    fn test_match_read_exact() {
-        let rule = ParsedRule::parse("Read(./.env)");
-        assert!(rule.matches_tool_call("Read", &json!({"file_path": "./.env"})));
-        assert!(!rule.matches_tool_call("Read", &json!({"file_path": "./.env.local"})));
-    }
-
-    #[test]
-    fn test_match_read_glob() {
-        let rule = ParsedRule::parse("Read(./.env.*)");
-        assert!(rule.matches_tool_call("Read", &json!({"file_path": "./.env.production"})));
-        assert!(rule.matches_tool_call("Read", &json!({"file_path": "./.env.staging"})));
-        assert!(!rule.matches_tool_call("Read", &json!({"file_path": "./.env"})));
-    }
-
-    #[test]
-    fn test_match_web_fetch() {
-        let rule = ParsedRule::parse("WebFetch(*example.com*)");
-        assert!(rule.matches_tool_call("WebFetch", &json!({"url": "https://example.com/path"})));
-        assert!(rule.matches_tool_call("WebFetch", &json!({"url": "http://sub.example.com/api"})));
-        assert!(!rule.matches_tool_call("WebFetch", &json!({"url": "https://other.com"})));
+    match_rules! {
+        test_match_write_path: "Write(/src/**)", "Write", "file_path",
+            ["/src/main.rs", "/src/components/button.rs"], "/tmp/test.txt";
+        test_match_read_exact: "Read(./.env)", "Read", "file_path",
+            ["./.env"], "./.env.local";
+        test_match_read_glob: "Read(./.env.*)", "Read", "file_path",
+            ["./.env.production", "./.env.staging"], "./.env";
+        test_match_web_fetch: "WebFetch(*example.com*)", "WebFetch", "url",
+            ["https://example.com/path", "http://sub.example.com/api"], "https://other.com";
     }
 
     #[test]
@@ -679,79 +672,27 @@ mod tests {
         assert!(!rule.matches_tool_call("Write", &json!({"file_path": "/tmp/test"})));
     }
 
-    #[test]
-    fn test_match_edit_path() {
-        let rule = ParsedRule::parse("Edit(/src/**)");
-        assert!(rule.matches_tool_call("Edit", &json!({"file_path": "/src/main.rs"})));
-        assert!(!rule.matches_tool_call("Edit", &json!({"file_path": "/tmp/test.txt"})));
-    }
-
-    #[test]
-    fn test_match_apply_patch() {
-        let rule = ParsedRule::parse("apply_patch(/src/**)");
-        assert!(rule.matches_tool_call("apply_patch", &json!({"file_path": "/src/main.rs"})));
-        assert!(!rule.matches_tool_call("apply_patch", &json!({"file_path": "/tmp/test.txt"})));
-    }
-
-    #[test]
-    fn test_match_notebook_edit() {
-        let rule = ParsedRule::parse("NotebookEdit(/notebooks/**)");
-        assert!(rule.matches_tool_call(
-            "NotebookEdit",
-            &json!({"notebook_path": "/notebooks/test.ipynb"})
-        ));
-        assert!(
-            !rule.matches_tool_call("NotebookEdit", &json!({"notebook_path": "/tmp/test.ipynb"}))
-        );
-    }
-
-    #[test]
-    fn test_match_web_search() {
-        let rule = ParsedRule::parse("WebSearch(rust *)");
-        assert!(rule.matches_tool_call("WebSearch", &json!({"query": "rust async"})));
-        assert!(!rule.matches_tool_call("WebSearch", &json!({"query": "python async"})));
-    }
-
-    #[test]
-    fn test_match_js_repl() {
-        let rule = ParsedRule::parse("js_repl(console.*)");
-        assert!(rule.matches_tool_call("js_repl", &json!({"code": "console.log('hi')"})));
-        assert!(!rule.matches_tool_call("js_repl", &json!({"code": "1 + 1"})));
-    }
-
-    #[test]
-    fn test_match_bash_output() {
-        let rule = ParsedRule::parse("BashOutput(abc-*)");
-        assert!(rule.matches_tool_call("BashOutput", &json!({"bash_id": "abc-123"})));
-        assert!(!rule.matches_tool_call("BashOutput", &json!({"bash_id": "xyz-123"})));
-    }
-
-    #[test]
-    fn test_match_kill_shell() {
-        let rule = ParsedRule::parse("KillShell(abc-*)");
-        assert!(rule.matches_tool_call("KillShell", &json!({"bash_id": "abc-123"})));
-        assert!(!rule.matches_tool_call("KillShell", &json!({"bash_id": "xyz-123"})));
-    }
-
-    #[test]
-    fn test_match_session_note() {
-        let rule = ParsedRule::parse("session_note(append)");
-        assert!(rule.matches_tool_call("session_note", &json!({"action": "append"})));
-        assert!(!rule.matches_tool_call("session_note", &json!({"action": "read"})));
-    }
-
-    #[test]
-    fn test_match_memory() {
-        let rule = ParsedRule::parse("memory(session_*)");
-        assert!(rule.matches_tool_call("memory", &json!({"action": "session_append"})));
-        assert!(!rule.matches_tool_call("memory", &json!({"action": "write"})));
-    }
-
-    #[test]
-    fn test_match_unknown_tool_fallback() {
-        let rule = ParsedRule::parse("CustomTool(*hello*)");
-        assert!(rule.matches_tool_call("CustomTool", &json!({"any": "hello world"})));
-        assert!(!rule.matches_tool_call("CustomTool", &json!({"any": "goodbye"})));
+    match_rules! {
+        test_match_edit_path: "Edit(/src/**)", "Edit", "file_path",
+            ["/src/main.rs"], "/tmp/test.txt";
+        test_match_apply_patch: "apply_patch(/src/**)", "apply_patch", "file_path",
+            ["/src/main.rs"], "/tmp/test.txt";
+        test_match_notebook_edit: "NotebookEdit(/notebooks/**)", "NotebookEdit", "notebook_path",
+            ["/notebooks/test.ipynb"], "/tmp/test.ipynb";
+        test_match_web_search: "WebSearch(rust *)", "WebSearch", "query",
+            ["rust async"], "python async";
+        test_match_js_repl: "js_repl(console.*)", "js_repl", "code",
+            ["console.log('hi')"], "1 + 1";
+        test_match_bash_output: "BashOutput(abc-*)", "BashOutput", "bash_id",
+            ["abc-123"], "xyz-123";
+        test_match_kill_shell: "KillShell(abc-*)", "KillShell", "bash_id",
+            ["abc-123"], "xyz-123";
+        test_match_session_note: "session_note(append)", "session_note", "action",
+            ["append"], "read";
+        test_match_memory: "memory(session_*)", "memory", "action",
+            ["session_append"], "write";
+        test_match_unknown_tool_fallback: "CustomTool(*hello*)", "CustomTool", "any",
+            ["hello world"], "goodbye";
     }
 
     #[test]

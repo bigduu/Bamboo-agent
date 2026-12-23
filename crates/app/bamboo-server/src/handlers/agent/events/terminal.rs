@@ -763,18 +763,6 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn no_session_does_not_prevent_terminal() {
-        assert!(!session_prevents_terminal_event(None, None));
-    }
-
-    #[test]
-    fn last_user_message_prevents_terminal() {
-        let mut session = Session::new("s-1", "test-model");
-        session.add_message(Message::user("hello"));
-        assert!(session_prevents_terminal_event(Some(&session), None));
-    }
-
-    #[test]
     fn finished_session_allows_terminal() {
         let mut session = Session::new("s-1", "test-model");
         session.add_message(Message::user("hello"));

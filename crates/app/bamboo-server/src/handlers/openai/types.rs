@@ -240,6 +240,7 @@ impl<T> Default for ResponsesStreamEvent<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn test_list_models_response_serialization() {
@@ -256,25 +257,14 @@ mod tests {
             }],
         };
 
-        let json = serde_json::to_string(&response).unwrap();
-        assert!(json.contains("\"success\":true"));
-        assert!(json.contains("\"object\":\"list\""));
-        assert!(json.contains("\"gpt-4\""));
-    }
-
-    #[test]
-    fn test_model_serialization() {
-        let model = Model {
-            id: "claude-3-opus".to_string(),
-            object: "model".to_string(),
-            created: 1700000000,
-            owned_by: "anthropic".to_string(),
-            supported_endpoint_types: vec!["chat".to_string(), "messages".to_string()],
-        };
-
-        let json = serde_json::to_string(&model).unwrap();
-        assert!(json.contains("\"claude-3-opus\""));
-        assert!(json.contains("\"anthropic\""));
+        assert_eq!(
+            serde_json::to_value(response).unwrap(),
+            json!({
+                "success": true, "object": "list",
+                "data": [{"id": "gpt-4", "object": "model", "created": 1234567890,
+                          "owned_by": "openai", "supported_endpoint_types": ["chat"]}]
+            })
+        );
     }
 
     #[test]
@@ -287,21 +277,6 @@ mod tests {
         assert!(req.tools.is_none());
         assert!(req.stream.is_none());
         assert!(req.max_output_tokens.is_none());
-    }
-
-    #[test]
-    fn test_responses_create_request_with_input_string() {
-        let json = r#"{"model":"gpt-4","input":"Hello"}"#;
-        let req: ResponsesCreateRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.model, "gpt-4");
-        assert_eq!(req.input.as_str().unwrap(), "Hello");
-    }
-
-    #[test]
-    fn test_responses_create_request_with_instructions() {
-        let json = r#"{"model":"gpt-4","instructions":"You are helpful"}"#;
-        let req: ResponsesCreateRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.instructions, Some("You are helpful".to_string()));
     }
 
     #[test]
@@ -336,12 +311,13 @@ mod tests {
             total_tokens: Some(150),
         };
 
-        let json = serde_json::to_string(&usage).unwrap();
-        assert!(json.contains("\"input_tokens\":100"));
-        assert!(json.contains("\"output_tokens\":50"));
-        assert!(json.contains("\"cached_tokens\":25"));
-        assert!(json.contains("\"cache_write_tokens\":64"));
-        assert!(json.contains("\"reasoning_tokens\":10"));
+        assert_eq!(
+            serde_json::to_value(usage).unwrap(),
+            json!({
+                "input_tokens": 100, "input_tokens_details": {"cached_tokens": 25, "cache_write_tokens": 64},
+                "output_tokens": 50, "output_tokens_details": {"reasoning_tokens": 10}, "total_tokens": 150
+            })
+        );
     }
 
     #[test]
@@ -354,92 +330,7 @@ mod tests {
             total_tokens: None,
         };
 
-        let json = serde_json::to_string(&usage).unwrap();
-        // Should skip all null fields
-        assert!(!json.contains("input_tokens"));
-    }
-
-    #[test]
-    fn test_responses_text_content() {
-        let content = ResponsesTextContent {
-            content_type: "output_text".to_string(),
-            text: "Hello world".to_string(),
-            annotations: Vec::new(),
-        };
-
-        let json = serde_json::to_string(&content).unwrap();
-        assert!(json.contains("\"type\":\"output_text\""));
-        assert!(json.contains("\"text\":\"Hello world\""));
-        assert!(json.contains("\"annotations\":[]"));
-    }
-
-    #[test]
-    fn test_responses_message_output_item() {
-        let item = ResponsesMessageOutputItem {
-            id: "msg-123".to_string(),
-            item_type: "message".to_string(),
-            role: "assistant".to_string(),
-            content: vec![ResponsesTextContent {
-                content_type: "output_text".to_string(),
-                text: "Response text".to_string(),
-                annotations: Vec::new(),
-            }],
-            status: None,
-        };
-
-        let json = serde_json::to_string(&item).unwrap();
-        assert!(json.contains("\"id\":\"msg-123\""));
-        assert!(json.contains("\"type\":\"message\""));
-        assert!(json.contains("\"role\":\"assistant\""));
-    }
-
-    #[test]
-    fn test_responses_function_call_output_item() {
-        let item = ResponsesFunctionCallOutputItem {
-            id: "fc-456".to_string(),
-            item_type: "function_call".to_string(),
-            call_id: "call-789".to_string(),
-            name: "get_weather".to_string(),
-            arguments: r#"{"location":"NYC"}"#.to_string(),
-            status: None,
-        };
-
-        let json = serde_json::to_string(&item).unwrap();
-        assert!(json.contains("\"id\":\"fc-456\""));
-        assert!(json.contains("\"type\":\"function_call\""));
-        assert!(json.contains("\"call_id\":\"call-789\""));
-        assert!(json.contains("\"name\":\"get_weather\""));
-    }
-
-    #[test]
-    fn test_responses_output_item_message() {
-        let msg_item = ResponsesMessageOutputItem {
-            id: "msg-1".to_string(),
-            item_type: "message".to_string(),
-            role: "assistant".to_string(),
-            content: vec![],
-            status: None,
-        };
-
-        let output_item = ResponsesOutputItem::Message(msg_item.clone());
-        let json = serde_json::to_string(&output_item).unwrap();
-        assert!(json.contains("\"type\":\"message\""));
-    }
-
-    #[test]
-    fn test_responses_output_item_function_call() {
-        let fc_item = ResponsesFunctionCallOutputItem {
-            id: "fc-1".to_string(),
-            item_type: "function_call".to_string(),
-            call_id: "call-1".to_string(),
-            name: "test".to_string(),
-            arguments: "{}".to_string(),
-            status: None,
-        };
-
-        let output_item = ResponsesOutputItem::FunctionCall(fc_item.clone());
-        let json = serde_json::to_string(&output_item).unwrap();
-        assert!(json.contains("\"type\":\"function_call\""));
+        assert_eq!(serde_json::to_value(usage).unwrap(), json!({}));
     }
 
     #[test]
@@ -454,35 +345,51 @@ mod tests {
             usage: None,
         };
 
-        let json = serde_json::to_string(&response).unwrap();
-        assert!(json.contains("\"id\":\"resp-123\""));
-        assert!(json.contains("\"object\":\"response\""));
-        assert!(json.contains("\"status\":\"completed\""));
-    }
-
-    #[test]
-    fn test_responses_create_response_with_usage() {
-        let usage = ResponsesUsage {
-            input_tokens: Some(100),
-            input_tokens_details: None,
-            output_tokens: Some(50),
-            output_tokens_details: None,
-            total_tokens: Some(150),
-        };
+        let mut wire = json!({
+            "id": "resp-123", "object": "response", "created_at": 1700000000,
+            "model": "gpt-4", "status": "completed", "output": []
+        });
+        assert_eq!(serde_json::to_value(&response).unwrap(), wire);
 
         let response = ResponsesCreateResponse {
-            id: "resp-456".to_string(),
-            object: "response".to_string(),
-            created_at: 1700000000,
-            model: "gpt-4".to_string(),
-            status: "completed".to_string(),
-            output: vec![],
-            usage: Some(usage),
+            output: vec![
+                ResponsesOutputItem::Message(ResponsesMessageOutputItem {
+                    id: "msg-123".into(),
+                    item_type: "message".into(),
+                    role: "assistant".into(),
+                    content: vec![ResponsesTextContent {
+                        content_type: "output_text".into(),
+                        text: "Hello world".into(),
+                        annotations: vec![],
+                    }],
+                    status: None,
+                }),
+                ResponsesOutputItem::FunctionCall(ResponsesFunctionCallOutputItem {
+                    id: "fc-456".into(),
+                    item_type: "function_call".into(),
+                    call_id: "call-789".into(),
+                    name: "get_weather".into(),
+                    arguments: r#"{"location":"NYC"}"#.into(),
+                    status: None,
+                }),
+            ],
+            usage: Some(ResponsesUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(50),
+                total_tokens: Some(150),
+                input_tokens_details: None,
+                output_tokens_details: None,
+            }),
+            ..response
         };
-
-        let json = serde_json::to_string(&response).unwrap();
-        assert!(json.contains("\"usage\""));
-        assert!(json.contains("\"input_tokens\":100"));
+        wire["output"] = json!([
+            {"id": "msg-123", "type": "message", "role": "assistant",
+             "content": [{"type": "output_text", "text": "Hello world", "annotations": []}]},
+            {"id": "fc-456", "type": "function_call", "call_id": "call-789",
+             "name": "get_weather", "arguments": r#"{"location":"NYC"}"#}
+        ]);
+        wire["usage"] = json!({"input_tokens": 100, "output_tokens": 50, "total_tokens": 150});
+        assert_eq!(serde_json::to_value(response).unwrap(), wire);
     }
 
     #[test]
@@ -617,33 +524,5 @@ mod tests {
             }
             other => panic!("hybrid entry must prefer nested, got {other:?}"),
         }
-    }
-
-    #[test]
-    fn test_list_models_response_debug() {
-        let response = ListModelsResponse {
-            bamboo_vision_model: None,
-            success: true,
-            object: "list".to_string(),
-            data: vec![],
-        };
-
-        let debug_str = format!("{:?}", response);
-        assert!(debug_str.contains("ListModelsResponse"));
-    }
-
-    #[test]
-    fn test_model_debug() {
-        let model = Model {
-            id: "test".to_string(),
-            object: "model".to_string(),
-            created: 12345,
-            owned_by: "test-org".to_string(),
-            supported_endpoint_types: vec![],
-        };
-
-        let debug_str = format!("{:?}", model);
-        assert!(debug_str.contains("Model"));
-        assert!(debug_str.contains("test"));
     }
 }

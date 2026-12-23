@@ -58,16 +58,6 @@ pub(super) fn completion_percentage(completed: usize, total: usize) -> u8 {
 }
 
 #[cfg(test)]
-pub(super) fn task_status_label(status: &TaskItemStatus) -> &'static str {
-    match status {
-        TaskItemStatus::Pending => "pending",
-        TaskItemStatus::InProgress => "in_progress",
-        TaskItemStatus::Completed => "completed",
-        TaskItemStatus::Blocked => "blocked",
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use super::*;
     use bamboo_domain::{TaskBlocker, TaskBlockerKind, TaskItemStatus};
@@ -161,19 +151,6 @@ mod tests {
         assert!(json.contains("\"My Task List\""));
         assert!(json.contains("\"percentage\":100"));
         assert!(json.contains("\"version\":3"));
-    }
-
-    #[test]
-    fn test_task_progress_calculation() {
-        let progress = TaskProgress {
-            completed: 3,
-            total: 5,
-            percentage: 60,
-        };
-
-        assert_eq!(progress.completed, 3);
-        assert_eq!(progress.total, 5);
-        assert_eq!(progress.percentage, 60);
     }
 
     #[test]

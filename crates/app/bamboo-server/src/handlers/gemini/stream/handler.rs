@@ -5,7 +5,7 @@ use crate::services::gemini_model_mapping_service::resolve_model;
 use crate::{app_state::AppState, error::AppError};
 use bamboo_metrics::types::ForwardStatus;
 
-use super::super::conversion::{convert_gemini_to_messages, convert_gemini_tools};
+use super::super::conversion::convert_gemini_tools;
 use super::super::{request::GeminiHttpRequest, selected};
 use super::runtime::{build_gemini_event_stream, StreamRuntimeContext};
 use crate::handlers::llm_compat::{activation, usage::estimate_prompt_tokens};
@@ -42,8 +42,10 @@ pub async fn stream_generate_content(
         }
     );
 
-    let mut internal_messages = convert_gemini_to_messages(&request.contents)?;
     let internal_tools = convert_gemini_tools(&request.tools)?;
+    let mut internal_messages = request
+        .into_messages()
+        .map_err(|error| AppError::BadRequest(error.to_string()))?;
 
     let model_to_use = resolution.mapped_model.trim().to_string();
     if model_to_use.is_empty() {

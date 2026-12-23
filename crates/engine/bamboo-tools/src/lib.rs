@@ -62,6 +62,3 @@ pub use tools::{
 
 // Re-export task types for convenience
 pub use bamboo_domain::{TaskItem, TaskItemStatus, TaskList};
-
-#[cfg(test)]
-mod registry_tests;

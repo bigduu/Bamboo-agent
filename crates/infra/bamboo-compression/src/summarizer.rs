@@ -274,89 +274,40 @@ mod tests {
     }
 
     #[test]
-    fn summary_trigger_on_truncation() {
-        let trigger = SummaryTrigger::OnTruncation;
+    fn summary_triggers_use_their_own_signal_and_include_the_threshold() {
+        let manager = |trigger| SummaryManager::new(HeuristicSummarizer::new(), trigger);
+        let messages = [Message::user("one"), Message::user("two")];
 
-        assert!(matches!(trigger, SummaryTrigger::OnTruncation));
-        // When truncation_occurred is true
-        assert!(matches!(trigger, SummaryTrigger::OnTruncation));
-        // When truncation_occurred is false - just verify the trigger type
+        let truncation = manager(SummaryTrigger::OnTruncation);
+        assert!(!truncation.should_summarize(&messages, false, 1000));
+        assert!(truncation.should_summarize(&[], true, 0));
+
+        let periodic = manager(SummaryTrigger::Periodic { interval: 2 });
+        assert!(!periodic.should_summarize(&messages[..1], true, 1000));
+        assert!(periodic.should_summarize(&messages, false, 0));
+
+        let tokens = manager(SummaryTrigger::TokenThreshold { threshold: 1000 });
+        assert!(!tokens.should_summarize(&messages, true, 999));
+        assert!(tokens.should_summarize(&[], false, 1000));
     }
 
     #[test]
-    fn summary_trigger_periodic() {
-        let trigger = SummaryTrigger::Periodic { interval: 5 };
-        let messages: Vec<Message> = (0..5).map(|_| Message::user("Test")).collect();
-
-        // Verify the trigger is periodic with correct interval
-        if let SummaryTrigger::Periodic { interval } = trigger {
-            assert_eq!(interval, 5);
-            assert!(messages.len() >= interval);
-        } else {
-            panic!("Expected Periodic trigger");
+    fn safe_truncate_preserves_the_exact_character_prefix() {
+        let summarizer = HeuristicSummarizer::new();
+        for (text, limit, expected) in [
+            ("Short", 100, "Short"),
+            ("世界", 2, "世界"),
+            ("Hello world this is a test", 10, "Hello worl..."),
+            ("Hello 😀🎉🚀 World with emoji", 10, "Hello 😀🎉🚀 ..."),
+            (
+                "这是一个中文测试消息用于验证截断",
+                10,
+                "这是一个中文测试消息...",
+            ),
+            ("Hello 世界 🌍 test message", 8, "Hello 世界..."),
+        ] {
+            assert_eq!(summarizer.safe_truncate(text, limit), expected, "{text}");
         }
-    }
-
-    #[test]
-    fn summary_trigger_token_threshold() {
-        let trigger = SummaryTrigger::TokenThreshold { threshold: 1000 };
-
-        // Verify the trigger has the correct threshold
-        if let SummaryTrigger::TokenThreshold { threshold } = trigger {
-            assert_eq!(threshold, 1000);
-        } else {
-            panic!("Expected TokenThreshold trigger");
-        }
-    }
-
-    #[test]
-    fn safe_truncate_handles_ascii() {
-        let summarizer = HeuristicSummarizer::new();
-        let text = "Hello world this is a test";
-        let truncated = summarizer.safe_truncate(text, 10);
-
-        assert!(truncated.ends_with("..."));
-        // Should have at most 10 characters + "..."
-        assert!(truncated.chars().count() <= 13);
-    }
-
-    #[test]
-    fn safe_truncate_handles_unicode() {
-        let summarizer = HeuristicSummarizer::new();
-
-        // Test with emoji (multi-byte UTF-8)
-        let text = "Hello 😀🎉🚀 World with emoji";
-        let truncated = summarizer.safe_truncate(text, 10);
-
-        // Should not panic and should end with "..."
-        assert!(truncated.ends_with("..."));
-        assert!(truncated.chars().count() <= 13);
-    }
-
-    #[test]
-    fn safe_truncate_handles_cjk() {
-        let summarizer = HeuristicSummarizer::new();
-
-        // Test with Chinese/Japanese/Korean characters (3-byte UTF-8)
-        let text = "这是一个中文测试消息用于验证截断";
-        let truncated = summarizer.safe_truncate(text, 10);
-
-        // Should not panic
-        assert!(truncated.ends_with("..."));
-        assert!(truncated.chars().count() <= 13);
-    }
-
-    #[test]
-    fn safe_truncate_handles_mixed_unicode() {
-        let summarizer = HeuristicSummarizer::new();
-
-        // Mixed ASCII, CJK, and emoji
-        let text = "Hello 世界 🌍 test message";
-        let truncated = summarizer.safe_truncate(text, 8);
-
-        // Should not panic
-        assert!(truncated.ends_with("..."));
-        assert!(truncated.chars().count() <= 11);
     }
 
     #[tokio::test]
@@ -374,15 +325,5 @@ mod tests {
         // Should not panic on unicode truncation
         let summary = summarizer.summarize(&messages).await.unwrap();
         assert!(summary.contains("User Requests"));
-    }
-
-    #[test]
-    fn safe_truncate_returns_short_text_unchanged() {
-        let summarizer = HeuristicSummarizer::new();
-        let text = "Short";
-        let truncated = summarizer.safe_truncate(text, 100);
-
-        // Should return unchanged
-        assert_eq!(truncated, text);
     }
 }

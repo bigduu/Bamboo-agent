@@ -167,6 +167,7 @@ mod tests {
         let tool = SessionMemoryTool::new();
         let schema = tool.parameters_schema();
         assert_eq!(schema["required"], json!(["action"]));
+        assert_eq!(schema["properties"]["topic"]["type"], "string");
         assert_eq!(tool.name(), TOOL_NAME);
         assert_eq!(
             schema["properties"]["action"]["enum"],
@@ -178,14 +179,6 @@ mod tests {
                 "session_list_topics"
             ])
         );
-    }
-
-    #[test]
-    fn memory_schema_has_topic_field() {
-        let tool = SessionMemoryTool::new();
-        let schema = tool.parameters_schema();
-        assert!(schema["properties"]["topic"].is_object());
-        assert_eq!(schema["properties"]["topic"]["type"], "string");
     }
 
     #[tokio::test]
@@ -466,8 +459,9 @@ mod tests {
             )
             .await
             .expect_err("append should exceed limit");
-        assert!(append_err
-            .to_string()
-            .contains("session note would exceed the limit"));
+        let message = append_err.to_string();
+        assert!(message.contains("session note would exceed the limit"));
+        assert!(message.contains("action=session_read"));
+        assert!(message.contains("action=session_replace"));
     }
 }

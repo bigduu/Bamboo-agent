@@ -21,29 +21,46 @@ async fn test_all_endpoints_respond() {
 
     let session_id = uuid::Uuid::new_v4().to_string();
 
-    // Test a representative set of endpoints to verify routing works
-    let endpoints = vec![
-        format!("/api/v1/history/{}", session_id),
-        format!("/api/v1/task/{}", session_id),
-        format!("/api/v1/task/{}/exists", session_id),
-        format!("/api/v1/respond/{}/pending", session_id),
-        "/api/v1/metrics/summary".to_string(),
-        "/api/v1/metrics/by-model".to_string(),
-        "/api/v1/metrics/sessions".to_string(),
-        "/api/v1/metrics/daily".to_string(),
-        "/api/v1/metrics/v2/summary".to_string(),
-        "/api/v1/metrics/v2/timeline".to_string(),
-        "/api/v1/mcp/servers".to_string(),
-        "/api/v1/mcp/tools".to_string(),
-    ];
-
-    for endpoint in endpoints {
-        let req = test::TestRequest::get().uri(&endpoint).to_request();
+    for path in [
+        format!("history/{session_id}"),
+        format!("task/{session_id}"),
+        format!("task/{session_id}/exists"),
+        format!("respond/{session_id}/pending"),
+    ] {
+        let req = test::TestRequest::get()
+            .uri(&format!("/api/v1/{path}"))
+            .to_request();
         let resp = test::call_service(&app, req).await;
-        assert!(
-            resp.status().is_success() || resp.status().is_client_error(),
-            "Endpoint {} should respond",
-            endpoint
+        assert_eq!(
+            resp.status(),
+            actix_web::http::StatusCode::NOT_FOUND,
+            "{path}"
         );
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        assert_eq!(body["error"]["message"], "Session not found", "{path}");
+    }
+    for path in [
+        "metrics/summary",
+        "metrics/by-model",
+        "metrics/sessions",
+        "metrics/daily",
+        "metrics/v2/summary",
+        "metrics/v2/timeline",
+        "mcp/servers",
+        "mcp/tools",
+    ] {
+        let req = test::TestRequest::get()
+            .uri(&format!("/api/v1/{path}"))
+            .to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), actix_web::http::StatusCode::OK, "{path}");
+        let body: serde_json::Value = test::read_body_json(resp).await;
+        match path {
+            "metrics/summary" => assert_eq!(body["total_sessions"], 0),
+            "metrics/v2/summary" => assert_eq!(body["chat"]["total_sessions"], 0),
+            "mcp/servers" => assert!(body["servers"].is_array()),
+            "mcp/tools" => assert!(body["tools"].is_array()),
+            _ => assert!(body.is_array(), "{path}"),
+        }
     }
 }

@@ -88,8 +88,8 @@ mod tests {
     #[test]
     fn detect_language_prefers_chinese_when_cjk_present() {
         assert_eq!(
-            GuideLanguage::detect("Please help me modify this file"),
-            GuideLanguage::English
+            GuideLanguage::detect("Please review \u{4e2d} text"),
+            GuideLanguage::Chinese
         );
     }
 
@@ -120,7 +120,10 @@ mod tests {
 
     #[test]
     fn from_system_prompt_carries_detected_language() {
-        let context = GuideBuildContext::from_system_prompt("You are a coding assistant.");
-        assert_eq!(context.language, GuideLanguage::English);
+        let english = GuideBuildContext::from_system_prompt("You are a coding assistant.");
+        assert_eq!(english.language, GuideLanguage::English);
+
+        let context = GuideBuildContext::from_system_prompt("Review \u{6587} files");
+        assert_eq!(context.language, GuideLanguage::Chinese);
     }
 }

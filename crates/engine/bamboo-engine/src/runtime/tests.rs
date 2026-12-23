@@ -185,15 +185,6 @@ fn completed_tool_trace_observation_gate_requires_normal_durable_completion() {
     ));
 }
 
-#[test]
-fn skip_initial_message_flag() {
-    let config = AgentLoopConfig {
-        skip_initial_user_message: true,
-        ..Default::default()
-    };
-    assert!(config.skip_initial_user_message);
-}
-
 #[tokio::test]
 async fn need_clarification_sends_event() {
     let (event_tx, mut event_rx) = mpsc::channel(8);

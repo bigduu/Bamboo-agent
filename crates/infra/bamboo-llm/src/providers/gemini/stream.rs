@@ -1227,70 +1227,28 @@ mod tests {
     }
 
     #[test]
-    fn parse_usage_metadata_emits_usage_summary() {
-        // Final content-free chunk: Gemini reports cumulative usage here.
-        let mut state = GeminiStreamState::default();
-        let data = r#"{"candidates":[],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":42,"thoughtsTokenCount":7,"totalTokenCount":59}}"#;
-
-        let chunks = parse_gemini_sse_event(&mut state, "", data).unwrap();
-        assert_eq!(chunks.len(), 1);
-
-        match &chunks[0] {
-            LLMChunk::UsageSummary {
-                output_tokens,
-                thinking_tokens,
-            } => {
-                assert_eq!(*output_tokens, 42);
-                assert_eq!(*thinking_tokens, 7);
-            }
-            other => panic!("expected LLMChunk::UsageSummary, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn parse_usage_metadata_without_thinking_defaults_to_zero() {
-        // Non-thinking models omit thoughtsTokenCount entirely.
-        let mut state = GeminiStreamState::default();
-        let data = r#"{"candidates":[],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":42,"totalTokenCount":52}}"#;
-
-        let chunks = parse_gemini_sse_event(&mut state, "", data).unwrap();
-        assert_eq!(chunks.len(), 1);
-
-        match &chunks[0] {
-            LLMChunk::UsageSummary {
-                output_tokens,
-                thinking_tokens,
-            } => {
-                assert_eq!(*output_tokens, 42);
-                assert_eq!(*thinking_tokens, 0);
-            }
-            other => panic!("expected LLMChunk::UsageSummary, got {:?}", other),
-        }
-    }
-
-    #[test]
     fn parse_usage_metadata_emitted_once() {
-        // Gemini may echo usageMetadata on more than one chunk; only the first
-        // must produce a UsageSummary (the downstream accumulator would otherwise
-        // double-count output/thinking tokens).
-        let mut state = GeminiStreamState::default();
-        let data = r#"{"candidates":[],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":42,"thoughtsTokenCount":7,"totalTokenCount":59}}"#;
-
-        let first = parse_gemini_sse_event(&mut state, "", data).unwrap();
-        assert_eq!(first.len(), 1);
-        assert!(
-            matches!(first[0], LLMChunk::UsageSummary { .. }),
-            "expected UsageSummary on first usageMetadata chunk, got {:?}",
-            first
-        );
-
-        // A second, identical cumulative usageMetadata chunk must not re-emit.
-        let second = parse_gemini_sse_event(&mut state, "", data).unwrap();
-        assert!(
-            second.is_empty(),
-            "UsageSummary must be emitted only once; got {:?}",
-            second
-        );
+        for (usage, expected_thinking) in [
+            (
+                serde_json::json!({"promptTokenCount":10,"candidatesTokenCount":42,"thoughtsTokenCount":7,"totalTokenCount":59}),
+                7,
+            ),
+            (
+                serde_json::json!({"promptTokenCount":10,"candidatesTokenCount":42,"totalTokenCount":52}),
+                0,
+            ),
+        ] {
+            let mut state = GeminiStreamState::default();
+            let data = serde_json::json!({"candidates":[], "usageMetadata":usage}).to_string();
+            let chunks = parse_gemini_sse_event(&mut state, "", &data).unwrap();
+            assert!(
+                matches!(chunks.as_slice(), [LLMChunk::UsageSummary {output_tokens:42,thinking_tokens}] if *thinking_tokens == expected_thinking),
+                "{chunks:?}"
+            );
+            assert!(parse_gemini_sse_event(&mut state, "", &data)
+                .unwrap()
+                .is_empty());
+        }
     }
 
     #[test]
@@ -1578,32 +1536,10 @@ mod tests {
 
     #[test]
     fn parse_done_signal() {
-        let mut state = GeminiStreamState::default();
-        let chunks = parse_gemini_sse_event(&mut state, "", "[DONE]").unwrap();
-        assert_eq!(chunks.len(), 1);
-
-        match &chunks[0] {
-            LLMChunk::Done => {}
-            other => panic!("expected LLMChunk::Done, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn parse_function_call() {
-        let mut state = GeminiStreamState::default();
-        let data = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"search","args":{"q":"test"}}}],"role":"model"}}]}"#;
-
-        let chunks = parse_gemini_sse_event(&mut state, "", data).unwrap();
-        assert_eq!(chunks.len(), 1);
-
-        match &chunks[0] {
-            LLMChunk::ToolCalls(calls) => {
-                assert_eq!(calls.len(), 1);
-                assert_eq!(calls[0].function.name, "search");
-                assert_eq!(calls[0].function.arguments, r#"{"q":"test"}"#);
-                assert!(calls[0].id.starts_with("gemini_"));
-            }
-            other => panic!("expected LLMChunk::ToolCalls, got {:?}", other),
+        for data in ["[DONE]", "   [DONE]   "] {
+            let mut state = GeminiStreamState::default();
+            let chunks = parse_gemini_sse_event(&mut state, "", data).unwrap();
+            assert!(matches!(chunks.as_slice(), [LLMChunk::Done]), "{chunks:?}");
         }
     }
 
@@ -1722,73 +1658,29 @@ mod tests {
     }
 
     #[test]
-    fn parse_function_call_with_empty_args() {
-        let mut state = GeminiStreamState::default();
-        let data = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"get_time","args":{}}}],"role":"model"}}]}"#;
-
-        let chunks = parse_gemini_sse_event(&mut state, "", data).unwrap();
-        assert_eq!(chunks.len(), 1);
-        match &chunks[0] {
-            LLMChunk::ToolCalls(calls) => {
-                assert_eq!(calls.len(), 1);
-                assert_eq!(calls[0].function.name, "get_time");
-                assert_eq!(calls[0].function.arguments, "{}");
-            }
-            other => panic!("expected LLMChunk::ToolCalls, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn parse_whitespace_data_is_trimmed() {
-        let mut state = GeminiStreamState::default();
-        let data = "   [DONE]   ";
-
-        let chunks = parse_gemini_sse_event(&mut state, "", data).unwrap();
-        assert_eq!(chunks.len(), 1);
-
-        match &chunks[0] {
-            LLMChunk::Done => {}
-            other => panic!("expected LLMChunk::Done, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn state_generates_unique_tool_ids() {
-        let mut state = GeminiStreamState::default();
-
-        let id1 = state.generate_tool_id();
-        let id2 = state.generate_tool_id();
-        let id3 = state.generate_tool_id();
-
-        assert_ne!(id1, id2);
-        assert_ne!(id2, id3);
-        assert!(id1.starts_with("gemini_"));
-        assert!(id2.starts_with("gemini_"));
-        assert!(id3.starts_with("gemini_"));
-    }
-
-    #[test]
     fn multiple_function_calls_get_unique_ids() {
         let mut state = GeminiStreamState::default();
-
-        let data1 = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"search","args":{}}}],"role":"model"}}]}"#;
-        let chunks1 = parse_gemini_sse_event(&mut state, "", data1).unwrap();
-        assert_eq!(chunks1.len(), 1);
-
-        let data2 = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"read","args":{}}}],"role":"model"}}]}"#;
-        let chunks2 = parse_gemini_sse_event(&mut state, "", data2).unwrap();
-        assert_eq!(chunks2.len(), 1);
-
-        let id1 = match &chunks1[0] {
-            LLMChunk::ToolCalls(calls) => calls[0].id.clone(),
-            other => panic!("expected LLMChunk::ToolCalls, got {:?}", other),
-        };
-
-        let id2 = match &chunks2[0] {
-            LLMChunk::ToolCalls(calls) => calls[0].id.clone(),
-            other => panic!("expected LLMChunk::ToolCalls, got {:?}", other),
-        };
-
-        assert_ne!(id1, id2);
+        let mut ids = std::collections::HashSet::new();
+        for (name, args) in [
+            ("search", serde_json::json!({"q":"test"})),
+            ("read", serde_json::json!({})),
+            ("get_time", serde_json::json!({})),
+        ] {
+            let data = serde_json::json!({"candidates":[{"content":{"parts":[{"functionCall":{"name":name,"args":args}}],"role":"model"}}]}).to_string();
+            let chunks = parse_gemini_sse_event(&mut state, "", &data).unwrap();
+            let [LLMChunk::ToolCalls(calls)] = chunks.as_slice() else {
+                panic!("expected one tool chunk: {chunks:?}")
+            };
+            assert_eq!(calls.len(), 1);
+            let call = &calls[0];
+            assert_eq!(call.function.name, name);
+            assert_eq!(call.function.arguments, args.to_string());
+            assert!(call.id.starts_with("gemini_"));
+            assert!(
+                ids.insert(call.id.clone()),
+                "duplicate tool id: {}",
+                call.id
+            );
+        }
     }
 }

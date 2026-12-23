@@ -125,21 +125,10 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn exit_plan_mode_has_correct_name() {
-        let tool = ExitPlanModeTool::new();
-        assert_eq!(tool.name(), "ExitPlanMode");
-    }
-
-    #[test]
-    fn exit_plan_mode_has_description() {
-        let tool = ExitPlanModeTool::new();
-        assert!(!tool.description().is_empty());
-        assert!(tool.description().contains("plan"));
-    }
-
-    #[test]
     fn exit_plan_mode_parameters_schema_has_required_fields() {
         let tool = ExitPlanModeTool::new();
+        assert_eq!(tool.name(), "ExitPlanMode");
+        assert!(tool.description().contains("plan"));
         let schema = tool.parameters_schema();
 
         assert_eq!(schema["type"], "object");
@@ -158,7 +147,8 @@ mod tests {
         let out = tool
             .invoke(
                 json!({
-                    "plan": "Implement feature X"
+                    "plan": "Implement feature X",
+                    "extra_field": "should be ignored"
                 }),
                 ToolCtx::none("t"),
             )
@@ -171,59 +161,20 @@ mod tests {
         assert!(result.success);
 
         let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        assert_eq!(
+            result.display_preference.as_deref(),
+            Some("conclusion_with_options")
+        );
         assert_eq!(payload["status"], "awaiting_user_input");
         assert!(payload["question"].as_str().unwrap().contains("Plan ready"));
         let options = payload["options"].as_array().unwrap();
         assert_eq!(options.len(), 4);
+        assert!(options.contains(&json!("Approve (Accept edits mode)")));
         assert!(options.contains(&json!("Approve (Default mode)")));
         assert!(options.contains(&json!("Stay in plan mode")));
         assert!(options.contains(&json!("Edit plan first")));
         assert_eq!(payload["allow_custom"], false);
         assert_eq!(payload["plan"], "Implement feature X");
-    }
-
-    #[tokio::test]
-    async fn exit_plan_mode_includes_plan_in_payload() {
-        let tool = ExitPlanModeTool::new();
-        let plan_text = "1. Read config\n2. Update database\n3. Deploy changes";
-        let out = tool
-            .invoke(
-                json!({
-                    "plan": plan_text
-                }),
-                ToolCtx::none("t"),
-            )
-            .await
-            .unwrap();
-        let ToolOutcome::Completed(result) = out else {
-            panic!("expected Completed")
-        };
-
-        assert!(result.success);
-        let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
-        assert_eq!(payload["plan"], plan_text);
-    }
-
-    #[tokio::test]
-    async fn exit_plan_mode_sets_display_preference_to_conclusion_with_options() {
-        let tool = ExitPlanModeTool::new();
-        let out = tool
-            .invoke(
-                json!({
-                    "plan": "Test plan"
-                }),
-                ToolCtx::none("t"),
-            )
-            .await
-            .unwrap();
-        let ToolOutcome::Completed(result) = out else {
-            panic!("expected Completed")
-        };
-
-        assert_eq!(
-            result.display_preference,
-            Some("conclusion_with_options".to_string())
-        );
     }
 
     #[tokio::test]
@@ -270,50 +221,6 @@ mod tests {
             .await;
 
         assert!(result.is_err());
-    }
-
-    #[tokio::test]
-    async fn exit_plan_mode_accepts_empty_plan_string() {
-        // Empty string is technically valid
-        let tool = ExitPlanModeTool::new();
-        let out = tool
-            .invoke(
-                json!({
-                    "plan": ""
-                }),
-                ToolCtx::none("t"),
-            )
-            .await
-            .unwrap();
-        let ToolOutcome::Completed(result) = out else {
-            panic!("expected Completed")
-        };
-
-        assert!(result.success);
-        let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
-        assert_eq!(payload["plan"], "");
-    }
-
-    #[tokio::test]
-    async fn exit_plan_mode_accepts_multiline_plan() {
-        let tool = ExitPlanModeTool::new();
-        let multiline_plan = "Step 1: Setup\nStep 2: Execute\nStep 3: Cleanup";
-        let out = tool
-            .invoke(
-                json!({
-                    "plan": multiline_plan
-                }),
-                ToolCtx::none("t"),
-            )
-            .await
-            .unwrap();
-        let ToolOutcome::Completed(result) = out else {
-            panic!("expected Completed")
-        };
-
-        assert!(result.success);
-        let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
-        assert_eq!(payload["plan"], multiline_plan);
     }
 
     #[tokio::test]
@@ -366,98 +273,6 @@ mod tests {
         assert!(result.success);
         let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
         assert_eq!(payload["plan"], unicode_plan);
-    }
-
-    #[tokio::test]
-    async fn exit_plan_mode_ignores_extra_fields() {
-        let tool = ExitPlanModeTool::new();
-        // serde_json with additionalProperties: false may not strictly reject extra fields
-        // during deserialization, so this test verifies the behavior
-        let result = tool
-            .invoke(
-                json!({
-                    "plan": "Test plan",
-                    "extra_field": "should be ignored"
-                }),
-                ToolCtx::none("t"),
-            )
-            .await;
-
-        // Depending on serde configuration, this might succeed (ignoring extra fields)
-        // or fail (rejecting extra fields). The test documents the actual behavior.
-        if let Ok(out) = result {
-            let ToolOutcome::Completed(tool_result) = out else {
-                panic!("expected Completed")
-            };
-            // If it succeeds, verify the plan was captured correctly
-            assert!(tool_result.success);
-            let payload: serde_json::Value = serde_json::from_str(&tool_result.result).unwrap();
-            assert_eq!(payload["plan"], "Test plan");
-        } else {
-            // If it fails, verify it's an InvalidArguments error
-            let error = result.unwrap_err();
-            assert!(matches!(error, ToolError::InvalidArguments(_)));
-        }
-    }
-
-    #[tokio::test]
-    async fn exit_plan_mode_payload_has_correct_structure() {
-        let tool = ExitPlanModeTool::new();
-        let out = tool
-            .invoke(
-                json!({
-                    "plan": "Test"
-                }),
-                ToolCtx::none("t"),
-            )
-            .await
-            .unwrap();
-        let ToolOutcome::Completed(result) = out else {
-            panic!("expected Completed")
-        };
-
-        let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
-
-        // Verify all expected fields are present
-        assert!(payload.is_object());
-        assert!(payload.get("status").is_some());
-        assert!(payload.get("question").is_some());
-        assert!(payload.get("options").is_some());
-        assert!(payload.get("allow_custom").is_some());
-        assert!(payload.get("plan").is_some());
-
-        // Verify types
-        assert!(payload["status"].is_string());
-        assert!(payload["question"].is_string());
-        assert!(payload["options"].is_array());
-        assert!(payload["allow_custom"].is_boolean());
-        assert!(payload["plan"].is_string());
-    }
-
-    #[tokio::test]
-    async fn exit_plan_mode_options_has_four_choices_by_default() {
-        let tool = ExitPlanModeTool::new();
-        let out = tool
-            .invoke(
-                json!({
-                    "plan": "Test"
-                }),
-                ToolCtx::none("t"),
-            )
-            .await
-            .unwrap();
-        let ToolOutcome::Completed(result) = out else {
-            panic!("expected Completed")
-        };
-
-        let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
-        let options = payload["options"].as_array().unwrap();
-
-        assert_eq!(options.len(), 4);
-        assert!(options.contains(&json!("Approve (Default mode)")));
-        assert!(options.contains(&json!("Approve (Accept edits mode)")));
-        assert!(options.contains(&json!("Stay in plan mode")));
-        assert!(options.contains(&json!("Edit plan first")));
     }
 
     #[tokio::test]
@@ -522,16 +337,12 @@ mod tests {
         };
 
         let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+        assert!(result.success);
+        assert_eq!(payload["plan"], "");
         assert!(payload["question"]
             .as_str()
             .unwrap()
             .contains("start implementation"));
-    }
-
-    #[test]
-    fn exit_plan_mode_default_impl() {
-        let tool = ExitPlanModeTool;
-        assert_eq!(tool.name(), "ExitPlanMode");
     }
 
     #[tokio::test]

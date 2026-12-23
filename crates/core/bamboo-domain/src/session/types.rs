@@ -1803,16 +1803,6 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn message_without_metadata_serializes_without_metadata_key() {
-        let msg = Message::user("hello");
-        let serialized = serde_json::to_string(&msg).unwrap();
-        assert!(
-            !serialized.contains("\"metadata\""),
-            "metadata key should be absent when None"
-        );
-    }
-
-    #[test]
     fn tool_result_with_images_puts_images_in_content_parts() {
         let msg = Message::tool_result_with_images(
             "call-1",
@@ -1905,30 +1895,20 @@ mod tests {
     }
 
     #[test]
-    fn all_constructors_have_metadata_none() {
-        let user_msg = Message::user("hi");
-        assert!(user_msg.metadata.is_none());
-
-        let system_msg = Message::system("sys");
-        assert!(system_msg.metadata.is_none());
-
-        let assistant_msg = Message::assistant("resp", None);
-        assert!(assistant_msg.metadata.is_none());
-
-        let tool_result_msg = Message::tool_result("call-1", "result");
-        assert!(tool_result_msg.metadata.is_none());
-
-        let tool_result_status_msg = Message::tool_result_with_status("call-2", "result", true);
-        assert!(tool_result_status_msg.metadata.is_none());
-    }
-
-    #[test]
-    fn message_clone_preserves_metadata() {
-        let mut msg = Message::tool_result("call-1", "data");
-        msg.metadata = Some(json!({"elapsed_ms": 42}));
-
-        let cloned = msg.clone();
-        assert_eq!(cloned.metadata, msg.metadata);
+    fn message_defaults_omit_unset_metadata_and_compression_fields() {
+        for msg in [
+            Message::user("hi"),
+            Message::system("sys"),
+            Message::assistant("resp", None),
+            Message::tool_result("call-1", "result"),
+            Message::tool_result_with_status("call-2", "result", true),
+        ] {
+            assert!(msg.metadata.is_none());
+            let wire = serde_json::to_value(msg).unwrap();
+            for key in ["metadata", "never_compress", "compression_level"] {
+                assert!(wire.get(key).is_none(), "{key}: {wire}");
+            }
+        }
     }
 
     #[test]
@@ -2090,26 +2070,6 @@ mod tests {
     }
 
     #[test]
-    fn never_compress_false_omitted_from_serialization() {
-        let msg = Message::user("normal");
-        let json = serde_json::to_string(&msg).unwrap();
-        assert!(
-            !json.contains("never_compress"),
-            "false should be omitted: {json}"
-        );
-    }
-
-    #[test]
-    fn compression_level_zero_omitted_from_serialization() {
-        let msg = Message::user("normal");
-        let json = serde_json::to_string(&msg).unwrap();
-        assert!(
-            !json.contains("compression_level"),
-            "zero should be omitted: {json}"
-        );
-    }
-
-    #[test]
     fn compression_level_preserved_through_roundtrip() {
         let mut msg = Message::assistant("analysis", None);
         msg.compression_level = 1;
@@ -2119,36 +2079,22 @@ mod tests {
     }
 
     #[test]
-    fn compression_trigger_type_serde_roundtrip() {
-        for variant in [
-            CompressionTriggerType::Auto,
-            CompressionTriggerType::Manual,
-            CompressionTriggerType::CriticalOverflow,
+    fn compression_trigger_types_use_stable_wire_names() {
+        for (variant, name) in [
+            (CompressionTriggerType::Auto, "auto"),
+            (CompressionTriggerType::Manual, "manual"),
+            (
+                CompressionTriggerType::CriticalOverflow,
+                "critical_overflow",
+            ),
         ] {
-            let json = serde_json::to_string(&variant).unwrap();
-            let back: CompressionTriggerType = serde_json::from_str(&json).unwrap();
-            assert_eq!(back, variant, "roundtrip failed for {variant:?}");
+            let wire = json!(name);
+            assert_eq!(serde_json::to_value(&variant).unwrap(), wire);
+            assert_eq!(
+                serde_json::from_value::<CompressionTriggerType>(wire).unwrap(),
+                variant
+            );
         }
-    }
-
-    #[test]
-    fn compression_trigger_type_snake_case_serialization() {
-        assert_eq!(
-            serde_json::to_string(&CompressionTriggerType::CriticalOverflow).unwrap(),
-            "\"critical_overflow\""
-        );
-        assert_eq!(
-            serde_json::to_string(&CompressionTriggerType::Manual).unwrap(),
-            "\"manual\""
-        );
-    }
-
-    #[test]
-    fn compression_trigger_type_default_is_auto() {
-        assert_eq!(
-            CompressionTriggerType::default(),
-            CompressionTriggerType::Auto
-        );
     }
 
     #[test]
@@ -2335,30 +2281,15 @@ mod tests {
     }
 
     #[test]
-    fn force_manual_compression_not_serialized() {
+    fn session_persists_only_configured_compression_instructions() {
         let mut session = Session::new("test-session", "test-model");
-        session.force_manual_compression = Some("keep errors".to_string());
-        let json = serde_json::to_string(&session).unwrap();
-        assert!(
-            !json.contains("force_manual_compression"),
-            "runtime-only flag should not be serialized: {json}"
-        );
-    }
-
-    #[test]
-    fn compression_instructions_serialized_when_present() {
-        let mut session = Session::new("test-session", "test-model");
-        session.compression_instructions = Some("Focus on API contracts".to_string());
-        let json = serde_json::to_string(&session).unwrap();
-        assert!(json.contains("compression_instructions"));
-        assert!(json.contains("Focus on API contracts"));
-    }
-
-    #[test]
-    fn compression_instructions_omitted_when_none() {
-        let session = Session::new("test-session", "test-model");
-        let json = serde_json::to_string(&session).unwrap();
-        assert!(!json.contains("compression_instructions"));
+        let initial = serde_json::to_value(&session).unwrap();
+        assert!(initial.get("compression_instructions").is_none());
+        session.force_manual_compression = Some("keep errors".into());
+        session.compression_instructions = Some("Focus on API contracts".into());
+        let saved = serde_json::to_value(&session).unwrap();
+        assert!(saved.get("force_manual_compression").is_none());
+        assert_eq!(saved["compression_instructions"], "Focus on API contracts");
     }
 
     #[test]
