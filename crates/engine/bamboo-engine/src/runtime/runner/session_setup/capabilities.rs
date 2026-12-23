@@ -274,6 +274,16 @@ impl<'a> RequestRoutes<'a> {
         }
         let child = self.route("SubAgent", None);
         let create = self.route("SubAgent", Some("chat"));
+        // A member can coordinate even at its depth limit. Before delegation,
+        // mention the board only alongside a usable route to start a Child.
+        if super::super::round_lifecycle::has_team_context(self.session)
+            || matches!(create, Callable | Discoverable)
+        {
+            let board = self.route("team_board", Some("search"));
+            if matches!(board, Callable | Discoverable) {
+                facts["team_board"] = json!(board);
+            }
+        }
         if role == SessionRole::Supervisor {
             facts["main_execution"] = json!({
                 "spawn_session": self.route("spawn_session", None),
@@ -443,17 +453,24 @@ pub(crate) fn guidance(
     {
         content.push_str(" Boards use work_project_manager.");
     }
-    if !supervisor {
-        if facts
+    if facts.get("team_board").is_some() {
+        content.push_str(" For related assignments, consider team_board to search, post or claim an offer, or share findings.");
+    }
+    let needs_discovery = if supervisor {
+        facts["team_board"] == "discoverable"
+    } else {
+        facts
             .as_object()
             .is_some_and(|map| map.values().any(|state| state == "discoverable"))
-        {
-            content.push_str(if routes.fallback {
-                " Load a discoverable tool by exact name with discover_capabilities alone, then call it next round."
-            } else {
-                " Use native tool discovery by exact name before calling a discoverable tool."
-            });
-        }
+    };
+    if needs_discovery {
+        content.push_str(if routes.fallback {
+            " Load a discoverable tool by exact name with discover_capabilities alone, then call it next round."
+        } else {
+            " Use native tool discovery by exact name before calling a discoverable tool."
+        });
+    }
+    if !supervisor {
         content.push_str(" The Host checks each target and action.");
     }
     SessionGuidance {
