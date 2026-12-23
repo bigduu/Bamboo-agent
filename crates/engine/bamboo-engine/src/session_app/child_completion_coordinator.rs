@@ -1947,6 +1947,30 @@ impl ChildCompletionCoordinator {
         source.matches_parent(child, parent).then_some(source)
     }
 
+    /// Avoid waking an idle Root for a partial result when the last
+    /// running sibling already committed during result projection.
+    async fn last_sibling_finished(&self, parent: &Session, pending: &[&str]) -> bool {
+        let ([id], Some(router)) = (pending, self.agent.activation_router()) else {
+            return false;
+        };
+        if router.has_activation_owner_or_reservation(&parent.id).await {
+            return false;
+        }
+        let Ok(Some(sibling)) = self
+            .storage
+            .load_child_wait_session(parent, id, false)
+            .await
+        else {
+            return false;
+        };
+        sibling.id == *id
+            && waited_child_matches_parent(&sibling, parent)
+            && sibling.last_run_status().as_deref() == Some("completed")
+            && ChildCompletionSource::has_source_record(&sibling)
+            && ordinary_child_replay_candidate(&sibling)
+            && !router.has_activation_owner_or_reservation(&parent.id).await
+    }
+
     async fn handle_child_completion(
         &self,
         completion: ChildCompletion,
@@ -1975,6 +1999,9 @@ impl ChildCompletionCoordinator {
 
         let recovering_released_wait = released_replay.is_some();
         let mut unavailable_siblings = HashSet::new();
+        // A sibling can finish or enter the parent's transcript while this
+        // callback projects a result. Recompute at most once for either race.
+        let mut refreshed_batch = false;
         let (parent, should_resume, messenger, child_admission, child_admissions) = 'check_wait: loop {
             let Some(mut parent) = self.load_session(&completion.parent_session_id).await else {
                 tracing::warn!(
@@ -2478,7 +2505,7 @@ impl ChildCompletionCoordinator {
             // A Root already reasoning on this All wait may consume the last
             // sealed result at a safe point. Require the exact durable receipt
             // of every other sibling below; terminal status alone is not proof.
-            let mut join_siblings = should_resume
+            let ordinary_all = tracked_wait
                 && !guardian_control_changed
                 && parent.kind == SessionKind::Root
                 && parent.authority_identity.is_ordinary()
@@ -2494,6 +2521,17 @@ impl ChildCompletionCoordinator {
                         && wait.child_session_ids.len() > 1
                         && wait.provisional_deliveries.is_empty()
                 });
+            let mut join_siblings = should_resume && ordinary_all;
+            // Ticket draft publication has its own authority and side effects.
+            let mut may_refresh = ordinary_all
+                && !refreshed_batch
+                && previous_delivery.is_none()
+                && replay.is_none()
+                && !crate::ticket_runtime::is_managed_work_root(&parent)
+                && !loaded_child
+                    .as_ref()
+                    .is_some_and(super::child_session::named_profile::is_ticket_creator);
+
             // A waited sibling can commit its terminal state before its
             // completion callback acquires this parent lock. Clearing an already
             // satisfied wait after staging only the current callback would drop
@@ -2607,10 +2645,34 @@ impl ChildCompletionCoordinator {
                                 return;
                             }
                         };
-                        join_siblings &= matches!(&previous_delivery, Some((envelope, true))
-                            if envelope.created_at >= wait.registered_at)
-                            && sibling_completion.status == "completed"
+                        let mut envelope = child_completion_envelope(
+                            &sibling_completion,
+                            wait.registered_at,
+                            result.clone(),
+                            &presentation,
+                        );
+                        join_siblings &= sibling_completion.status == "completed"
                             && ordinary_child_replay_candidate(&sibling);
+                        may_refresh = may_refresh
+                            && !super::child_session::named_profile::is_ticket_creator(&sibling);
+                        // A concurrent ACK can remove the pending envelope after
+                        // we loaded the parent. Its receipt only prompts a fresh
+                        // read. The transcript, source and wait still have to match.
+                        if may_refresh
+                            && join_siblings
+                            && sibling_completion.source.is_some()
+                            && !matches!(previous_delivery, Some((_, true)))
+                            && sender
+                                .inbox()
+                                .was_admitted(&parent.id, &envelope.id)
+                                .await
+                                .unwrap_or(false)
+                        {
+                            refreshed_batch = true;
+                            continue 'check_wait;
+                        }
+                        join_siblings &= matches!(&previous_delivery, Some((envelope, true))
+                            if envelope.created_at >= wait.registered_at);
                         if !join_siblings && parent_run_id.is_none() {
                             if let Some(router) = self.agent.activation_router() {
                                 parent_run_id = router
@@ -2622,12 +2684,6 @@ impl ChildCompletionCoordinator {
                                     .await;
                             }
                         }
-                        let mut envelope = child_completion_envelope(
-                            &sibling_completion,
-                            wait.registered_at,
-                            result.clone(),
-                            &presentation,
-                        );
                         if let Some(run_id) = parent_run_id.as_ref() {
                             envelope.correlation_id =
                                 Some(format!("child_completion_after_run:{run_id}"));
@@ -2774,6 +2830,18 @@ impl ChildCompletionCoordinator {
                 let sample = loaded_child
                     .as_ref()
                     .and_then(|child| child_result_sample(child, typed_result.as_ref()));
+                // A newly completed sibling only triggers a new snapshot. The
+                // full ownership, source and wait checks still run on that pass.
+                if may_refresh
+                    && !should_resume
+                    && remaining_children == 1
+                    && self
+                        .last_sibling_finished(&parent, &unfinished_targets)
+                        .await
+                {
+                    refreshed_batch = true;
+                    continue 'check_wait;
+                }
                 match messenger.admit_child_outcome(envelope, sample).await {
                     Ok(admission) => {
                         if !should_resume && !guardian_control_changed {
@@ -9601,6 +9669,7 @@ mod tests {
         inner: Arc<bamboo_storage::SessionStoreV2>,
         history_reads: AtomicUsize,
         child_index_reads: AtomicUsize,
+        first_reads: std::sync::Mutex<HashMap<(String, bool), Session>>,
     }
 
     impl CountingCompletionStorage {
@@ -9609,7 +9678,20 @@ mod tests {
                 inner,
                 history_reads: AtomicUsize::new(0),
                 child_index_reads: AtomicUsize::new(0),
+                first_reads: Default::default(),
             }
+        }
+
+        // Replay the read immediately preceding a concurrent commit, exactly once.
+        fn return_once(&self, session: Session, full: bool) {
+            self.first_reads
+                .lock()
+                .unwrap()
+                .insert((session.id.clone(), full), session);
+        }
+
+        fn before_commit(&self, id: &str, full: bool) -> Option<Session> {
+            self.first_reads.lock().unwrap().remove(&(id.into(), full))
         }
     }
 
@@ -9621,6 +9703,9 @@ mod tests {
 
         async fn load_session(&self, id: &str) -> std::io::Result<Option<Session>> {
             self.history_reads.fetch_add(1, Ordering::SeqCst);
+            if let Some(snapshot) = self.before_commit(id, true) {
+                return Ok(Some(snapshot));
+            }
             self.inner.load_session(id).await
         }
 
@@ -9640,6 +9725,9 @@ mod tests {
         ) -> std::io::Result<Option<Session>> {
             if full {
                 self.history_reads.fetch_add(1, Ordering::SeqCst);
+            }
+            if let Some(snapshot) = self.before_commit(child_id, full) {
+                return Ok(Some(snapshot));
             }
             self.inner
                 .load_child_wait_session(parent, child_id, full)
