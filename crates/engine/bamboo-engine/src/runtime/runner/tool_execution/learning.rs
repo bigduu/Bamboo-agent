@@ -12,6 +12,7 @@ use bamboo_memory::memory_store::{
 use std::{collections::HashMap, path::PathBuf};
 
 pub(super) mod relevance;
+mod repair;
 
 // Only literals from this table can enter a lesson, never arguments, stdout,
 // paths, environment, or the user's query. No wrappers or command composition.
@@ -117,6 +118,7 @@ impl Binding {
 /// produce feedback, even when a poll returns a successful terminal reply.
 #[derive(Default, Debug, Clone)]
 pub(super) struct Learning {
+    repair: Option<Box<repair::Failure>>,
     pending: HashMap<String, (Binding, Check)>,
 }
 

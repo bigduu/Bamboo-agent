@@ -586,3 +586,6 @@ async fn partial_hits_recall_only_the_remaining_project_checks() {
     assert!(!format.contains("cargo test"));
     assert!(f.prompt_for("run yarn test").await.is_empty());
 }
+
+#[cfg(test)]
+mod repair_flow;

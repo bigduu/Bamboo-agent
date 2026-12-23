@@ -350,6 +350,7 @@ async fn execute_and_apply_single_tool_call(
         .flatten();
     let mut stop_round = false;
     let tool_start_emitted = AtomicBool::new(false);
+    let mut repair_attempt = None;
     let outcome = match policy_guard.check_before_execution_for_name(
         tool_call,
         0,
@@ -374,6 +375,13 @@ async fn execute_and_apply_single_tool_call(
             tool_duration: std::time::Duration::ZERO,
         },
         Ok(()) => {
+            if admitted_execution_name.as_deref() == Some("exec_command")
+                && !session_flags.plan_read_only
+            {
+                repair_attempt =
+                    learning::Learning::begin_repair(session, config, tools.as_ref(), tool_call)
+                        .await;
+            }
             let managed_parallel_call = crate::runtime::loop_control::suspension::active(config)
                 && is_shared_read(tool_call, tools);
             let dispatch = per_call::execute_model_requested_tool_call_only(
@@ -467,6 +475,12 @@ async fn execute_and_apply_single_tool_call(
 
     // Compare raw output: changing evidence hidden by compression is still progress.
     let raw_fingerprint = policy::dispatched_tool_fingerprint(tool_call, &outcome);
+    if let Some(attempt) = repair_attempt {
+        policy_guard
+            .learning
+            .finish_repair(session, config, tools.as_ref(), attempt, &outcome)
+            .await;
+    }
     policy_guard
         .learning
         .observe(
