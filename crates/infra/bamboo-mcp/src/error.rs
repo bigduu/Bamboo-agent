@@ -245,18 +245,4 @@ mod tests {
             _ => panic!("Expected Transport error"),
         }
     }
-
-    #[test]
-    fn test_error_clone() {
-        let error = McpError::ServerNotFound("test".to_string());
-        let cloned = error.clone();
-        assert_eq!(format!("{}", error), format!("{}", cloned));
-    }
-
-    #[test]
-    fn test_error_debug() {
-        let error = McpError::Disconnected;
-        let debug_str = format!("{:?}", error);
-        assert!(debug_str.contains("Disconnected"));
-    }
 }

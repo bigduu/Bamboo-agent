@@ -226,28 +226,6 @@ mod tests {
     }
 
     #[test]
-    fn enum_equality() {
-        assert_eq!(ReasoningEffort::Low, ReasoningEffort::Low);
-        assert_ne!(ReasoningEffort::Low, ReasoningEffort::Medium);
-        assert_ne!(ReasoningEffort::Medium, ReasoningEffort::High);
-        assert_ne!(ReasoningEffort::High, ReasoningEffort::Xhigh);
-    }
-
-    #[test]
-    fn enum_clone() {
-        let effort = ReasoningEffort::Medium;
-        let cloned = effort;
-        assert_eq!(effort, cloned);
-    }
-
-    #[test]
-    fn enum_copy() {
-        let effort = ReasoningEffort::High;
-        let copied = effort;
-        assert_eq!(effort, copied);
-    }
-
-    #[test]
     fn parse_with_unicode_whitespace() {
         // Rust's trim() actually handles unicode whitespace including non-breaking space
         let result = ReasoningEffort::parse("\u{00A0}low\u{00A0}");

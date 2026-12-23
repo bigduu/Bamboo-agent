@@ -54,31 +54,6 @@ mod tests {
     }
 
     #[test]
-    fn test_anthropic_error_clone() {
-        let error1 = AnthropicError::new(
-            StatusCode::NOT_FOUND,
-            "not_found",
-            "Resource not found".to_string(),
-        );
-        let error2 = error1.clone();
-        assert_eq!(error1.status, error2.status);
-        assert_eq!(error1.error_type, error2.error_type);
-        assert_eq!(error1.message, error2.message);
-    }
-
-    #[test]
-    fn test_anthropic_error_debug() {
-        let error = AnthropicError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal_error",
-            "Something went wrong".to_string(),
-        );
-        let debug_str = format!("{:?}", error);
-        assert!(debug_str.contains("AnthropicError"));
-        assert!(debug_str.contains("internal_error"));
-    }
-
-    #[test]
     fn test_anthropic_error_with_various_status_codes() {
         let statuses = vec![
             StatusCode::BAD_REQUEST,

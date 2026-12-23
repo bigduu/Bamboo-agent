@@ -793,26 +793,6 @@ mod tests {
         assert_eq!(role, AnthropicRole::System);
     }
 
-    #[test]
-    fn test_anthropic_role_debug() {
-        let role = AnthropicRole::User;
-        let debug_str = format!("{:?}", role);
-        assert!(debug_str.contains("User"));
-    }
-
-    #[test]
-    fn test_anthropic_role_clone() {
-        let role = AnthropicRole::Assistant;
-        let cloned = role.clone();
-        assert_eq!(role, cloned);
-    }
-
-    #[test]
-    fn test_anthropic_role_eq() {
-        assert_eq!(AnthropicRole::User, AnthropicRole::User);
-        assert_ne!(AnthropicRole::User, AnthropicRole::Assistant);
-    }
-
     // AnthropicContent tests
     #[test]
     fn test_anthropic_content_text() {
@@ -907,31 +887,6 @@ mod tests {
         }
     }
 
-    // AnthropicImageSource tests
-    #[test]
-    fn test_anthropic_image_source_debug() {
-        let source = AnthropicImageSource::Base64 {
-            media_type: "image/png".to_string(),
-            data: "test".to_string(),
-        };
-        let debug_str = format!("{:?}", source);
-        assert!(debug_str.contains("Base64"));
-    }
-
-    #[test]
-    fn test_anthropic_image_source_clone() {
-        let source = AnthropicImageSource::Url {
-            url: "https://example.com".to_string(),
-        };
-        let cloned = source.clone();
-        match (source, cloned) {
-            (AnthropicImageSource::Url { url: u1 }, AnthropicImageSource::Url { url: u2 }) => {
-                assert_eq!(u1, u2);
-            }
-            _ => panic!("Both should be Url variant"),
-        }
-    }
-
     // AnthropicSystem tests
     #[test]
     fn test_anthropic_system_text() {
@@ -978,28 +933,6 @@ mod tests {
         let tool: AnthropicTool = serde_json::from_str(json).unwrap();
         assert_eq!(tool.name, "get_weather");
         assert_eq!(tool.description, Some("Get weather".to_string()));
-    }
-
-    #[test]
-    fn test_anthropic_tool_debug() {
-        let tool = AnthropicTool {
-            name: "test".to_string(),
-            description: None,
-            input_schema: serde_json::json!({}),
-        };
-        let debug_str = format!("{:?}", tool);
-        assert!(debug_str.contains("AnthropicTool"));
-    }
-
-    #[test]
-    fn test_anthropic_tool_clone() {
-        let tool = AnthropicTool {
-            name: "test".to_string(),
-            description: Some("desc".to_string()),
-            input_schema: serde_json::json!({}),
-        };
-        let cloned = tool.clone();
-        assert_eq!(tool.name, cloned.name);
     }
 
     // AnthropicToolChoice tests

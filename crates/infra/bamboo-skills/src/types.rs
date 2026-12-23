@@ -266,39 +266,9 @@ mod tests {
     }
 
     #[test]
-    fn test_skill_definition_debug() {
-        let skill = SkillDefinition::new("test", "", "", "");
-        let debug_str = format!("{:?}", skill);
-        assert!(debug_str.contains("SkillDefinition"));
-        assert!(debug_str.contains("test"));
-    }
-
-    #[test]
-    fn test_skill_definition_clone() {
-        let skill1 = SkillDefinition::new("test", "Name", "Desc", "Prompt");
-        let skill2 = skill1.clone();
-        assert_eq!(skill1.id, skill2.id);
-        assert_eq!(skill1.name, skill2.name);
-    }
-
-    #[test]
     fn test_skill_store_config_default() {
         let config = SkillStoreConfig::default();
         assert!(config.skills_dir.to_str().unwrap().contains("skills"));
-    }
-
-    #[test]
-    fn test_skill_store_config_debug() {
-        let config = SkillStoreConfig::default();
-        let debug_str = format!("{:?}", config);
-        assert!(debug_str.contains("SkillStoreConfig"));
-    }
-
-    #[test]
-    fn test_skill_store_config_clone() {
-        let config1 = SkillStoreConfig::default();
-        let config2 = config1.clone();
-        assert_eq!(config1.skills_dir, config2.skills_dir);
     }
 
     #[test]
@@ -397,12 +367,5 @@ mod tests {
         let err = SkillError::Io(io_err);
         let msg = err.to_string();
         assert!(msg.contains("IO error"));
-    }
-
-    #[test]
-    fn test_skill_error_debug() {
-        let err = SkillError::NotFound("test".to_string());
-        let debug_str = format!("{:?}", err);
-        assert!(debug_str.contains("NotFound"));
     }
 }

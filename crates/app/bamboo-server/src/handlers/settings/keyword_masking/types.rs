@@ -96,36 +96,6 @@ mod tests {
     }
 
     #[test]
-    fn validation_error_can_be_created() {
-        let error = ValidationError {
-            index: 5,
-            message: "Invalid keyword".to_string(),
-        };
-
-        assert_eq!(error.index, 5);
-        assert_eq!(error.message, "Invalid keyword");
-    }
-
-    #[test]
-    fn validation_equality_works_correctly() {
-        let error1 = ValidationError {
-            index: 1,
-            message: "test".to_string(),
-        };
-        let error2 = ValidationError {
-            index: 1,
-            message: "test".to_string(),
-        };
-        let error3 = ValidationError {
-            index: 2,
-            message: "test".to_string(),
-        };
-
-        assert_eq!(error1, error2);
-        assert_ne!(error1, error3);
-    }
-
-    #[test]
     fn validation_error_can_be_serialized() {
         let error = ValidationError {
             index: 3,
@@ -230,33 +200,5 @@ mod tests {
         let result = map_validation_errors(errors);
 
         assert_eq!(result[0].message, long_message);
-    }
-
-    #[test]
-    fn validation_error_debug_trait_works() {
-        let error = ValidationError {
-            index: 1,
-            message: "test".to_string(),
-        };
-
-        let debug_str = format!("{:?}", error);
-
-        assert!(debug_str.contains("ValidationError"));
-        assert!(debug_str.contains("index"));
-        assert!(debug_str.contains("message"));
-    }
-
-    #[test]
-    fn validation_error_clone_works() {
-        let error = ValidationError {
-            index: 5,
-            message: "original".to_string(),
-        };
-
-        let cloned = error.clone();
-
-        assert_eq!(error, cloned);
-        assert_eq!(cloned.index, 5);
-        assert_eq!(cloned.message, "original");
     }
 }

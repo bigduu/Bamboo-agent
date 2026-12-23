@@ -274,39 +274,21 @@ mod tests {
     }
 
     #[test]
-    fn summary_trigger_on_truncation() {
-        let trigger = SummaryTrigger::OnTruncation;
+    fn summary_triggers_use_their_own_signal_and_include_the_threshold() {
+        let manager = |trigger| SummaryManager::new(HeuristicSummarizer::new(), trigger);
+        let messages = [Message::user("one"), Message::user("two")];
 
-        assert!(matches!(trigger, SummaryTrigger::OnTruncation));
-        // When truncation_occurred is true
-        assert!(matches!(trigger, SummaryTrigger::OnTruncation));
-        // When truncation_occurred is false - just verify the trigger type
-    }
+        let truncation = manager(SummaryTrigger::OnTruncation);
+        assert!(!truncation.should_summarize(&messages, false, 1000));
+        assert!(truncation.should_summarize(&[], true, 0));
 
-    #[test]
-    fn summary_trigger_periodic() {
-        let trigger = SummaryTrigger::Periodic { interval: 5 };
-        let messages: Vec<Message> = (0..5).map(|_| Message::user("Test")).collect();
+        let periodic = manager(SummaryTrigger::Periodic { interval: 2 });
+        assert!(!periodic.should_summarize(&messages[..1], true, 1000));
+        assert!(periodic.should_summarize(&messages, false, 0));
 
-        // Verify the trigger is periodic with correct interval
-        if let SummaryTrigger::Periodic { interval } = trigger {
-            assert_eq!(interval, 5);
-            assert!(messages.len() >= interval);
-        } else {
-            panic!("Expected Periodic trigger");
-        }
-    }
-
-    #[test]
-    fn summary_trigger_token_threshold() {
-        let trigger = SummaryTrigger::TokenThreshold { threshold: 1000 };
-
-        // Verify the trigger has the correct threshold
-        if let SummaryTrigger::TokenThreshold { threshold } = trigger {
-            assert_eq!(threshold, 1000);
-        } else {
-            panic!("Expected TokenThreshold trigger");
-        }
+        let tokens = manager(SummaryTrigger::TokenThreshold { threshold: 1000 });
+        assert!(!tokens.should_summarize(&messages, true, 999));
+        assert!(tokens.should_summarize(&[], false, 1000));
     }
 
     #[test]

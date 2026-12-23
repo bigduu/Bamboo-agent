@@ -215,51 +215,6 @@ mod tests {
     }
 
     #[test]
-    fn test_chat_request_debug() {
-        let req = ChatRequest {
-            message_id: None,
-            thread_id: None,
-            in_reply_to: None,
-            correlation_id: None,
-            message: "Test".to_string(),
-            session_id: None,
-            project_id: None,
-            system_prompt: None,
-            enhance_prompt: None,
-            root_orchestration_prompt: None,
-            root_orchestration_only: None,
-            thinking_mode: None,
-            expected_root_mode: None,
-            workspace_path: None,
-            selected_skill_ids: None,
-            workflow_selection: None,
-            orchestration_opt_in: None,
-            images: None,
-            model: Some("gpt-4".to_string()),
-            provider: None,
-            model_ref: None,
-            reasoning_effort: Some(ReasoningEffort::High),
-            permission_mode: None,
-        };
-        let debug_str = format!("{:?}", req);
-        assert!(debug_str.contains("ChatRequest"));
-        assert!(debug_str.contains("Test"));
-        assert!(debug_str.contains("High"));
-    }
-
-    #[test]
-    fn test_chat_image_debug() {
-        let img = ChatImage {
-            base64: "test".to_string(),
-            name: Some("image.png".to_string()),
-            size: Some(2048),
-            mime_type: Some("image/png".to_string()),
-        };
-        let debug_str = format!("{:?}", img);
-        assert!(debug_str.contains("ChatImage"));
-    }
-
-    #[test]
     fn test_chat_response_serialization() {
         let resp = ChatResponse {
             message_id: None,
@@ -274,20 +229,6 @@ mod tests {
         assert!(json.contains("/stream/sess-456"));
         assert!(json.contains("streaming"));
         assert!(!json.contains("goal_command"));
-    }
-
-    #[test]
-    fn test_chat_response_debug() {
-        let resp = ChatResponse {
-            message_id: None,
-            ingress_seq: None,
-            session_id: "test".to_string(),
-            stream_url: "/stream".to_string(),
-            status: "active".to_string(),
-            goal_command: None,
-        };
-        let debug_str = format!("{:?}", resp);
-        assert!(debug_str.contains("ChatResponse"));
     }
 
     #[test]

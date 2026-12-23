@@ -3,27 +3,6 @@ use crate::app_state::{AgentRunner, AgentStatus};
 use bamboo_domain::reasoning::ReasoningEffort;
 
 #[test]
-fn test_agent_status_running_blocks_restart() {
-    // Test that Running status should block restart.
-    let status = AgentStatus::Running;
-    assert!(matches!(status, AgentStatus::Running));
-}
-
-#[test]
-fn test_agent_status_error_allows_restart() {
-    // Test that Error status should allow restart.
-    let status = AgentStatus::Error("test error".to_string());
-    assert!(!matches!(status, AgentStatus::Running));
-}
-
-#[test]
-fn test_agent_status_cancelled_allows_restart() {
-    // Test that Cancelled status should allow restart.
-    let status = AgentStatus::Cancelled;
-    assert!(!matches!(status, AgentStatus::Running));
-}
-
-#[test]
 fn test_runner_creation() {
     // Test that runners can be created and have proper initial state.
     let runner = AgentRunner::new();
@@ -57,40 +36,6 @@ fn execute_request_allows_missing_model() {
         "ExecuteRequest should deserialize without model field"
     );
     assert!(result.expect("request should deserialize").model.is_none());
-}
-
-#[test]
-fn execute_request_empty_model_normalizes_to_compat_absent() {
-    let request = ExecuteRequest {
-        model: Some("   ".to_string()),
-        provider: None,
-        model_ref: None,
-        skill_mode: None,
-        reasoning_effort: None,
-        client_sync: None,
-        no_human_approver: false,
-        run_budget: None,
-        upstream_retry: None,
-        live_bootstrap_resume: false,
-        resume_interrupted: false,
-    };
-
-    let model = request.model.as_deref().unwrap_or("").trim();
-    assert!(
-        model.is_empty(),
-        "Empty compatibility model should normalize to absent"
-    );
-}
-
-#[test]
-fn execute_request_with_valid_model_succeeds() {
-    let json = r#"{
-            "model": "gpt-4o-mini"
-        }"#;
-
-    let request: ExecuteRequest =
-        serde_json::from_str(json).expect("execute request should deserialize");
-    assert_eq!(request.model.as_deref(), Some("gpt-4o-mini"));
 }
 
 #[test]

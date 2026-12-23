@@ -854,66 +854,6 @@ mod tests {
     }
 
     #[test]
-    fn test_token_usage_clone() {
-        let usage = TokenUsage {
-            prompt_tokens: 100,
-            completion_tokens: 50,
-            total_tokens: 150,
-        };
-        let cloned = usage;
-        assert_eq!(usage.prompt_tokens, cloned.prompt_tokens);
-    }
-
-    #[test]
-    fn test_round_status_clone() {
-        let status = RoundStatus::Success;
-        let cloned = status;
-        assert_eq!(status, cloned);
-    }
-
-    #[test]
-    fn test_session_status_clone() {
-        let status = SessionStatus::Completed;
-        let cloned = status;
-        assert_eq!(status, cloned);
-    }
-
-    #[test]
-    fn test_forward_status_clone() {
-        let status = ForwardStatus::Pending;
-        let cloned = status;
-        assert_eq!(status, cloned);
-    }
-
-    #[test]
-    fn test_token_usage_eq() {
-        let usage1 = TokenUsage {
-            prompt_tokens: 100,
-            completion_tokens: 50,
-            total_tokens: 150,
-        };
-        let usage2 = TokenUsage {
-            prompt_tokens: 100,
-            completion_tokens: 50,
-            total_tokens: 150,
-        };
-        assert_eq!(usage1, usage2);
-    }
-
-    #[test]
-    fn test_round_status_eq() {
-        assert_eq!(RoundStatus::Running, RoundStatus::Running);
-        assert_ne!(RoundStatus::Running, RoundStatus::Success);
-    }
-
-    #[test]
-    fn test_session_status_eq() {
-        assert_eq!(SessionStatus::Running, SessionStatus::Running);
-        assert_ne!(SessionStatus::Running, SessionStatus::Completed);
-        assert_ne!(SessionStatus::AwaitingResponse, SessionStatus::Completed);
-    }
-
-    #[test]
     fn test_round_metrics_compression_fields_deserialize_with_defaults() {
         let json = r#"{"round_id":"r1","session_id":"s1","model":"m","started_at":"2026-01-01T00:00:00Z","completed_at":null,"token_usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0},"tool_calls":[],"status":"running","error":null,"duration_ms":null,"prompt_cached_tool_outputs":0}"#;
         let metrics: RoundMetrics = serde_json::from_str(json).unwrap();

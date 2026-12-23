@@ -92,25 +92,6 @@ mod tests {
     }
 
     #[test]
-    fn test_protocol_error_debug() {
-        let err = ProtocolError::InvalidRole("test".to_string());
-        let debug_str = format!("{:?}", err);
-        assert!(debug_str.contains("InvalidRole"));
-    }
-
-    #[test]
-    fn test_protocol_result_ok() {
-        let result: ProtocolResult<String> = Ok("success".to_string());
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_protocol_result_err() {
-        let result: ProtocolResult<String> = Err(ProtocolError::MissingField("test".to_string()));
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn test_protocol_error_from_serde_json() {
         let json_err = serde_json::from_str::<i32>("invalid");
         assert!(json_err.is_err());

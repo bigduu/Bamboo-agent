@@ -618,32 +618,4 @@ mod tests {
             other => panic!("hybrid entry must prefer nested, got {other:?}"),
         }
     }
-
-    #[test]
-    fn test_list_models_response_debug() {
-        let response = ListModelsResponse {
-            bamboo_vision_model: None,
-            success: true,
-            object: "list".to_string(),
-            data: vec![],
-        };
-
-        let debug_str = format!("{:?}", response);
-        assert!(debug_str.contains("ListModelsResponse"));
-    }
-
-    #[test]
-    fn test_model_debug() {
-        let model = Model {
-            id: "test".to_string(),
-            object: "model".to_string(),
-            created: 12345,
-            owned_by: "test-org".to_string(),
-            supported_endpoint_types: vec![],
-        };
-
-        let debug_str = format!("{:?}", model);
-        assert!(debug_str.contains("Model"));
-        assert!(debug_str.contains("test"));
-    }
 }
