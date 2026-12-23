@@ -1,5 +1,6 @@
 use crate::counter::{TiktokenTokenCounter, TokenCounter};
 use crate::limits::{create_budget_for_model, ModelLimitsRegistry};
+use crate::segmenter::split_system_messages;
 use crate::skill_history::is_skill_tool_name;
 use crate::{BudgetStrategy, TokenBudget};
 use bamboo_domain::MessagePhase;
@@ -486,15 +487,7 @@ pub fn build_forced_compression_candidate_plan_with_input_costs(
         return Err(CompressionPlanError::NoActiveMessages);
     }
 
-    let system_messages = active_messages
-        .iter()
-        .filter(|message| matches!(message.role, bamboo_domain::Role::System))
-        .cloned()
-        .collect::<Vec<_>>();
-    let non_system = active_messages
-        .into_iter()
-        .filter(|message| !matches!(message.role, bamboo_domain::Role::System))
-        .collect::<Vec<_>>();
+    let (system_messages, non_system) = split_system_messages(active_messages);
     if non_system.len() < 3 {
         return Err(CompressionPlanError::NotEnoughMessages {
             non_system_count: non_system.len(),
@@ -505,7 +498,12 @@ pub fn build_forced_compression_candidate_plan_with_input_costs(
     let target_limit = budget.compression_target_context_tokens();
     let system_tokens = counter.count_messages(&system_messages);
     let protected_ids = protected_compression_message_ids(&non_system);
-    let segments = crate::segmenter::MessageSegmenter::new().segment(non_system.clone());
+    let non_system_count = non_system.len();
+    let mut remaining_tokens = counter.count_messages(&non_system);
+    let system_input_tokens = retained_input_tokens(&system_messages, input_costs);
+    let mut remaining_input_tokens =
+        system_input_tokens.saturating_add(retained_input_tokens(&non_system, input_costs));
+    let segments = crate::MessageSegmenter::new().segment(non_system);
     let (protected_tokens, protected_input_tokens) = segments
         .iter()
         .filter(|segment| {
@@ -520,11 +518,7 @@ pub fn build_forced_compression_candidate_plan_with_input_costs(
                 input.saturating_add(retained_input_tokens(&segment.messages, input_costs)),
             )
         });
-    let system_input_tokens = retained_input_tokens(&system_messages, input_costs);
     let protected_input_tokens = protected_input_tokens.saturating_add(system_input_tokens);
-    let mut remaining_input_tokens =
-        system_input_tokens.saturating_add(retained_input_tokens(&non_system, input_costs));
-    let mut remaining_tokens = counter.count_messages(&non_system);
     let mut source_tokens = 0u32;
     let mut selected_messages = Vec::new();
     let mut selected_segment_count = 0usize;
@@ -599,7 +593,7 @@ pub fn build_forced_compression_candidate_plan_with_input_costs(
     if selected_messages.is_empty() {
         return Err(CompressionPlanError::NothingToCompress {
             anchor_index: 0,
-            non_system_count: non_system.len(),
+            non_system_count,
         });
     }
     if projected_tokens > target_limit {
@@ -756,15 +750,13 @@ pub fn build_message_summary_candidate_plan_with_input_costs(
                 }
             }
         })?;
-    let archived = active_messages
-        .iter()
-        .filter(|message| archived_ids.contains(message.id.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
+    let (archived, remaining): (Vec<_>, Vec<_>) = active_messages
+        .into_iter()
+        .partition(|message| archived_ids.contains(message.id.as_str()));
     if archived.is_empty() {
         return Err(CompressionPlanError::NothingToCompress {
             anchor_index: 0,
-            non_system_count: active_messages
+            non_system_count: remaining
                 .iter()
                 .filter(|message| message.role != bamboo_domain::Role::System)
                 .count(),
@@ -816,11 +808,6 @@ pub fn build_message_summary_candidate_plan_with_input_costs(
     } else {
         (((source_tokens as f64) * ratio).ceil() as u32, 0)
     };
-    let remaining = active_messages
-        .iter()
-        .filter(|message| !archived_ids.contains(message.id.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
     let summary_envelope_tokens = if desired_summary_tokens > 0 {
         counter.count_messages(&[compression_summary_message("")])
     } else {
@@ -1189,8 +1176,7 @@ fn build_compression_plan_with_summary_internal(
     require_exposure_gate: bool,
     trigger_type: CompressionTriggerType,
 ) -> Result<CompressionPlan, CompressionPlanError> {
-    let (exposure, mut active_messages) =
-        compression_input(session, model_name, configured_budget, 0);
+    let (exposure, active_messages) = compression_input(session, model_name, configured_budget, 0);
     if require_exposure_gate && !exposure.should_expose_tool {
         return Err(CompressionPlanError::ExposureGateNotMet {
             usage_percent: exposure.active_usage_percent,
@@ -1211,19 +1197,10 @@ fn build_compression_plan_with_summary_internal(
         return Err(CompressionPlanError::NoActiveMessages);
     }
 
-    let system_messages: Vec<Message> = active_messages
-        .iter()
-        .filter(|m| matches!(m.role, bamboo_domain::Role::System))
-        .cloned()
-        .collect();
+    let (system_messages, non_system) = split_system_messages(active_messages);
     let system_tokens = counter.count_messages(&system_messages);
     let reserved_non_window_tokens = system_tokens.saturating_add(summary_tokens);
     let window_limit = target_limit.saturating_sub(reserved_non_window_tokens);
-
-    let non_system: Vec<Message> = active_messages
-        .drain(..)
-        .filter(|m| !matches!(m.role, bamboo_domain::Role::System))
-        .collect();
 
     if non_system.len() < 3 {
         tracing::debug!(
@@ -1973,17 +1950,7 @@ pub fn apply_compression_plan(session: &mut Session, plan: CompressionPlan) -> u
     // limit from the previous usage snapshot so their meanings stay distinct
     // across rounds.
     let counter = TiktokenTokenCounter::default();
-    let remaining_active = active_messages_for_budget(session);
-    let system_msgs: Vec<_> = remaining_active
-        .iter()
-        .filter(|m| matches!(m.role, bamboo_domain::Role::System))
-        .cloned()
-        .collect();
-    let window_msgs: Vec<_> = remaining_active
-        .iter()
-        .filter(|m| !matches!(m.role, bamboo_domain::Role::System))
-        .cloned()
-        .collect();
+    let (system_msgs, window_msgs) = split_system_messages(active_messages_for_budget(session));
     let system_tokens = counter
         .count_messages(&system_msgs)
         .saturating_add(plan.fixed_prompt_tokens);
