@@ -110,10 +110,8 @@ fn suite(output: &str, exit_code: i32) -> Option<Suite> {
     let mut complete = false;
     for (i, line) in output.lines().enumerate() {
         let event: Event = serde_json::from_str(line).ok()?;
-        if complete
-            || event.package.is_empty()
-            || package.get_or_insert(hash(&event.package)) != &hash(event.package)
-        {
+        let identity = hash(&event.package);
+        if complete || event.package.is_empty() || *package.get_or_insert(identity) != identity {
             return None;
         }
         let test = event.test.as_deref();

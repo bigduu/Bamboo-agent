@@ -144,3 +144,48 @@ async fn assert_after_reopen(mut f: Fixture, s: Session, file: PathBuf, home: Pa
     assert!(store.delete_session(&s.id).await.unwrap());
     assert!(!file.exists());
 }
+
+/// Keep filesystem and live-session checks in the measurement. Only the shell
+/// itself is replayed, so scheduling and compiling Go do not hide host cost.
+#[tokio::test]
+#[ignore = "local filesystem timing"]
+async fn repair_capture_latency() {
+    let mut times = vec![];
+    for _ in 0..20 {
+        let (f, s, file) = fixture().await;
+        let mut learning = Learning::default();
+        let mut elapsed = std::time::Duration::ZERO;
+        for correct in [false, true] {
+            source(&f, correct);
+            let terminal = if correct { "pass" } else { "fail" };
+            let events = [
+                json!({"Action":"run","Package":"app","Test":"TestWhitespace"}),
+                json!({"Action":terminal,"Package":"app","Test":"TestWhitespace"}),
+                json!({"Action":"run","Package":"app","Test":"TestInvalid"}),
+                json!({"Action":"pass","Package":"app","Test":"TestInvalid"}),
+                json!({"Action":terminal,"Package":"app"}),
+            ]
+            .map(|event| event.to_string())
+            .join("\n");
+            let result = reply(
+                "exec_command",
+                json!({"cmd":CMD}),
+                json!({"exit_code":i32::from(!correct),"status":"completed","output":events}),
+            );
+            let call = call();
+            let start = std::time::Instant::now();
+            let attempt = Learning::begin_repair(&s, &f.config, &Owner(true), &call)
+                .await
+                .unwrap();
+            learning
+                .finish_repair(&s, &f.config, &Owner(true), attempt, &result)
+                .await
+                .unwrap();
+            elapsed += start.elapsed();
+        }
+        assert!(file.exists());
+        times.push(elapsed.as_micros());
+    }
+    times.sort_unstable();
+    eprintln!("repair capture p95={} us, samples={times:?}", times[18]);
+}
