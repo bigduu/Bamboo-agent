@@ -248,6 +248,13 @@ impl MemoryStore {
             .await
     }
 
+    /// Optional prompt recall never queues behind an in-flight RPC. A
+    /// cancelled turn cannot publish into a later prompt or leave a partial
+    /// reply for an explicit Memory tool call.
+    pub async fn prompt_lessons(&self, scope: MemoryScope, query: &str) -> io::Result<Vec<Lesson>> {
+        self.store.prompt_lessons(scope, query).await
+    }
+
     /// Host decisions only. Do not expose evidence authority in MemoryTool.
     pub async fn record_feedback(
         &self,

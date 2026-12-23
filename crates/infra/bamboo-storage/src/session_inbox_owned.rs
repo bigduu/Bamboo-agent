@@ -1448,6 +1448,73 @@ impl FileSessionInbox {
             .map_err(|error| lease_job_error(error, |error| error.to_string()))
     }
 
+    pub(crate) fn bound_to_root(
+        &self,
+        owner: &bamboo_domain::RootActorRuntimeWrite,
+        sessions: &Path,
+    ) -> bool {
+        self.sessions.root_sessions_directory() == sessions
+            && self.child_owner.is_none()
+            && self.root_owner.as_ref().is_some_and(|bound| {
+                bound.fence == owner.fence
+                    && bound.created_at == owner.created_at
+                    && bound.conversation_generation == owner.conversation_generation
+            })
+    }
+
+    // Read-only empty observation. The caller retains the matching Actor
+    // guard. Any contention, uncertain format, pending rotation or unrecognized
+    // entry goes to the full owned-claim path after all guards are released.
+    pub(crate) fn try_empty_root_input(&self) -> bool {
+        self.empty_root_under_lock().unwrap_or(false)
+    }
+
+    fn empty_root_under_lock(&self) -> std::io::Result<bool> {
+        let Some(owner) = self.root_owner.as_ref() else {
+            return Ok(false);
+        };
+        let dir = self
+            .sessions
+            .root_sessions_directory()
+            .join(&owner.fence.actor_id)
+            .join(INBOX_DIR);
+        let Ok(_process) = self.process_lock(&dir).try_lock_owned() else {
+            return Ok(false);
+        };
+        if !std::fs::symlink_metadata(&dir)?.is_dir()
+            || !std::fs::symlink_metadata(dir.join(OPERATION_LOCK_FILE))?.is_file()
+        {
+            return Ok(false);
+        }
+        let anchor = anchor::InboxAnchor::acquire(&dir)?;
+        let file = anchor.open_lock(OPERATION_LOCK_FILE)?;
+        FileExt::try_lock_exclusive(&file)?;
+        let _file = FileOperationLock(file);
+        for name in [ACTIVATION_GENERATION_FILE, INTERRUPT_GENERATION_FILE] {
+            let Some(bytes) = anchor.read_existing(&dir.join(name), 4096)? else {
+                return Ok(false);
+            };
+            let header: VersionedActivationWatermark = serde_json::from_slice(&bytes)?;
+            if header.version != 3
+                || (name == ACTIVATION_GENERATION_FILE && header.interrupt_snapshot.is_none())
+            {
+                return Ok(false);
+            }
+        }
+        for queue in ["new", "cur", "corrupt", DEAD_LETTER_DIR] {
+            let path = dir.join(queue);
+            if !std::fs::symlink_metadata(&path)?.is_dir() {
+                return Ok(false);
+            }
+            if matches!(queue, "new" | "cur")
+                && std::fs::read_dir(path)?.next().transpose()?.is_some()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) async fn claim_owned_impl(
         &self,
         target: &str,

@@ -102,6 +102,8 @@ mod actor_snapshot_windows_tests;
 mod actor_transcript_tests;
 #[cfg(test)]
 mod browser_cleanup_observation_tests;
+mod checkpoint_log;
+mod checkpoint_projection;
 mod child_actor_runtime;
 #[cfg(test)]
 mod child_actor_runtime_tests;
@@ -119,8 +121,11 @@ mod default_actor_context;
 pub(crate) mod history_log;
 mod host_registry;
 mod idle_child_draft;
+mod joint_runtime;
 mod resident_idle_assignment;
 mod root_child_budget;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+mod search_revision;
 pub use root_child_budget::RootChildBudget;
 mod provider_transcript_metrics;
 use provider_transcript_metrics::{
@@ -139,6 +144,7 @@ mod root_actor_input_tests;
 mod root_actor_runtime;
 #[cfg(test)]
 mod root_birth_tests;
+mod root_checkpoint;
 #[cfg(test)]
 mod root_live_bootstrap_tests;
 mod scoped_loop_control;
@@ -1999,6 +2005,7 @@ impl Drop for SessionWriteGuard {
 
 #[derive(Debug)]
 enum SearchIndexMutation {
+    Checkpoint(checkpoint_projection::CheckpointProjection),
     Upsert {
         // Share one immutable snapshot across blocking attempts and retries.
         session: Arc<Session>,
@@ -2014,6 +2021,7 @@ enum SearchIndexMutation {
 impl SearchIndexMutation {
     fn session_id(&self) -> &str {
         match self {
+            Self::Checkpoint(job) => &job.session_id,
             Self::Upsert { session, .. } => &session.id,
             Self::Delete { session_id, .. } => session_id,
         }
@@ -2022,6 +2030,8 @@ impl SearchIndexMutation {
 
 #[derive(Debug)]
 struct PendingSearchIndexMutation {
+    ready: Instant,
+    deadline: Instant,
     generation: u64,
     mutation: SearchIndexMutation,
 }
@@ -2056,30 +2066,50 @@ impl SearchIndexQueue {
         tokio::spawn(async move {
             while receiver.recv().await.is_some() {
                 loop {
-                    let next = {
+                    // A busy Root may defer only its own derived work. Pick a
+                    // ready peer or wait for the earliest deadline/new signal.
+                    let (next, deadline) = {
                         let mut state = worker_state.lock().expect("session search queue lock");
-                        let session_id = state.order.pop_front();
-                        let next =
-                            session_id.and_then(|session_id| state.pending.remove(&session_id));
+                        let now = Instant::now();
+                        let mut deadline = None::<Instant>;
+                        let ready = state.order.iter().position(|id| {
+                            let due = state.pending[id].ready;
+                            deadline = Some(deadline.map_or(due, |old| old.min(due)));
+                            due <= now
+                        });
+                        let next = ready
+                            .and_then(|i| state.order.remove(i))
+                            .and_then(|id| state.pending.remove(&id));
                         if next.is_some() {
                             worker_in_flight.fetch_add(1, Ordering::Relaxed);
                         }
-                        next
+                        (next, deadline)
                     };
                     let Some(job) = next else {
+                        if let Some(due) = deadline {
+                            let delay = tokio::time::sleep_until(due.into());
+                            tokio::pin!(delay);
+                            tokio::select! {
+                                _ = &mut delay => {},
+                                wake = receiver.recv() => if wake.is_none() {delay.await;},
+                            }
+                            continue;
+                        }
                         worker_idle.notify_waiters();
                         break;
                     };
 
-                    let started = Instant::now();
                     let session_id = job.mutation.session_id().to_string();
+                    let started = Instant::now();
                     let operation = match &job.mutation {
+                        SearchIndexMutation::Checkpoint(_) => "checkpoint",
                         SearchIndexMutation::Upsert { .. } => "upsert",
                         SearchIndexMutation::Delete { .. } => "delete",
                     };
                     let mut result = Ok(());
                     for attempt in 1..=SEARCH_INDEX_MAX_ATTEMPTS {
                         result = match &job.mutation {
+                            SearchIndexMutation::Checkpoint(job) => job.apply(&index).await,
                             SearchIndexMutation::Upsert {
                                 session,
                                 revision_path,
@@ -2152,9 +2182,22 @@ impl SearchIndexQueue {
         if !state.pending.contains_key(&session_id) {
             state.order.push_back(session_id.clone());
         }
+        // Coalesce bursts without starving searches during a long stream.
+        let now = Instant::now();
+        let deadline = state
+            .pending
+            .get(&session_id)
+            .map_or(now + Duration::from_secs(3), |job| job.deadline);
+        let ready = if matches!(&mutation, SearchIndexMutation::Checkpoint(_)) {
+            deadline.min(now + Duration::from_millis(350))
+        } else {
+            now
+        };
         state.pending.insert(
             session_id,
             PendingSearchIndexMutation {
+                ready,
+                deadline,
                 generation,
                 mutation,
             },
@@ -2199,6 +2242,15 @@ impl SearchIndexQueue {
     }
 
     async fn flush(&self) {
+        {
+            let mut state = self.state.lock().expect("session search queue lock");
+            let now = Instant::now();
+            for job in state.pending.values_mut() {
+                job.ready = now;
+                job.deadline = now;
+            }
+        }
+        let _ = self.signal.try_send(());
         loop {
             let notified = self.idle.notified();
             tokio::pin!(notified);
@@ -2248,7 +2300,7 @@ pub struct SessionStoreV2 {
     runtime_task_transaction_gate: std::sync::Arc<RwLock<()>>,
     /// Empty unless a trusted Host explicitly installs a finite caller scope.
     host_scope_registry: crate::host_session_scope::HostSessionScopeRegistry,
-    root_heartbeats: root_actor_runtime::RootHeartbeats,
+    root_executions: root_actor_runtime::RootExecutions,
     /// When true, ordinary control-plane access fails closed until the retained
     /// undo journal has restored both sides of an interrupted transaction.
     runtime_task_recovery_required: AtomicBool,
@@ -2626,7 +2678,7 @@ impl SessionStoreV2 {
             session_lifecycle_lock: std::sync::Arc::new(RwLock::new(())),
             runtime_task_transaction_gate: std::sync::Arc::new(RwLock::new(())),
             host_scope_registry: crate::host_session_scope::HostSessionScopeRegistry::default(),
-            root_heartbeats: Default::default(),
+            root_executions: Default::default(),
             runtime_task_recovery_required: AtomicBool::new(false),
             #[cfg(test)]
             runtime_task_faults: std::sync::Mutex::new(Vec::new()),
@@ -3101,12 +3153,16 @@ impl SessionStoreV2 {
             return Ok(None);
         }
         let runtime_path = abs_dir.join(RUNTIME_SIDECAR_FILE);
-        let sidecar = match fs::read_to_string(&runtime_path).await {
+        let sidecar = match fs::read(&runtime_path).await {
+            // Project the exact generation whose messages were validated.
+            // A concurrent append must not mix newer controls with older rows.
+            Ok(raw) if joint_runtime::linked(&raw) => Some(joint_runtime::project(&main, &raw)?),
             Ok(raw) => {
+                let raw = std::str::from_utf8(&raw).map_err(io::Error::other)?;
                 let mut sidecar = if control_source.is_some() {
-                    serde_json::from_str::<SessionControlPlane>(&raw).map(|value| value.session)
+                    serde_json::from_str::<SessionControlPlane>(raw).map(|value| value.session)
                 } else {
-                    serde_json::from_str::<Session>(&raw)
+                    serde_json::from_str::<Session>(raw)
                 }
                 .map_err(|error| {
                     io::Error::new(
@@ -6661,9 +6717,13 @@ impl SessionStoreV2 {
             self.load_runtime_control_plane_boxed_unchecked(&incoming.id)
                 .await?
         };
-        validate_task_status_update_base(&incoming.id, durable.as_deref())?;
+        Self::check_runtime_task_base(incoming, durable.as_deref())
+    }
+
+    fn check_runtime_task_base(incoming: &Session, durable: Option<&Session>) -> io::Result<()> {
+        validate_task_status_update_base(&incoming.id, durable)?;
         if let Some(durable) = durable {
-            if Self::ordinary_task_write_would_regress(incoming, &durable)? {
+            if Self::ordinary_task_write_would_regress(incoming, durable)? {
                 return Err(io::Error::new(
                     io::ErrorKind::WouldBlock,
                     format!(
@@ -7108,8 +7168,15 @@ impl SessionStoreV2 {
         if !path.exists() {
             return Ok(None);
         }
-        let raw = fs::read_to_string(path).await?;
-        match serde_json::from_str::<Box<Session>>(&raw) {
+        let raw = fs::read(path).await?;
+        let decoded = if joint_runtime::linked(&raw) {
+            Ok(joint_runtime::projected(path, raw).await?)
+        } else {
+            let raw = std::str::from_utf8(&raw)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            serde_json::from_str::<Box<Session>>(raw)
+        };
+        match decoded {
             Ok(mut side) => {
                 supervisor::validate_identity(&side)?;
                 supervisor::reject_main_only_outcomes_in_sidecar(&side)?;
@@ -8864,62 +8931,162 @@ fn durable_atomic_write_blocking(
 fn replace_blocking(
     path: &Path,
     bytes: &[u8],
-    mut history: Option<history_log::Pending>,
-    mut publication_hook: impl FnMut(DurableWritePhase) -> io::Result<()>,
+    history: Option<history_log::Pending>,
+    publication_hook: impl FnMut(DurableWritePhase) -> io::Result<()>,
 ) -> io::Result<()> {
-    use std::io::Write;
-    let tmp = path.with_extension(format!("durable.tmp.{}", Uuid::new_v4()));
-    let result = (|| {
-        let mut file = std::fs::File::options()
+    StagedReplacement::prepare(path, bytes, history)?.publish(publication_hook)
+}
+
+/// A staged rename or an in-memory checkpoint. Only publish() can make
+/// either authoritative. Dropping the stage rolls back unpublished rows.
+enum Replacement {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    Revision(search_revision::Append),
+    Rename(PathBuf),
+    Append(checkpoint_log::Append),
+    Published,
+}
+struct StagedReplacement {
+    path: PathBuf,
+    action: Replacement,
+    history: Option<history_log::Pending>,
+}
+
+impl Drop for StagedReplacement {
+    fn drop(&mut self) {
+        if let Replacement::Rename(path) = &self.action {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+impl StagedReplacement {
+    fn is_search_marker(path: &Path) -> bool {
+        path.file_name() == Some(std::ffi::OsStr::new(SEARCH_INDEX_REVISION_FILE))
+    }
+
+    fn prepare(
+        path: &Path,
+        bytes: &[u8],
+        history: Option<history_log::Pending>,
+    ) -> io::Result<Self> {
+        Self::prepare_for_publication(path, bytes, history, |file| file.sync_all())
+    }
+
+    fn prepare_for_publication(
+        path: &Path,
+        bytes: &[u8],
+        history: Option<history_log::Pending>,
+        order_data: impl FnOnce(&std::fs::File) -> io::Result<()>,
+    ) -> io::Result<Self> {
+        use std::io::Write;
+        let tmp = path.with_extension(format!("durable.tmp.{}", Uuid::new_v4()));
+        let file = std::fs::File::options()
             .create_new(true)
             .write(true)
             .open(&tmp)?;
-        file.write_all(history.as_ref().map_or(bytes, |log| log.main.as_slice()))?;
-        file.sync_all()?;
-        drop(file);
-        publication_hook(DurableWritePhase::BeforeReplace)?;
-        #[cfg(not(windows))]
-        std::fs::rename(&tmp, path)?;
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            use windows_sys::Win32::Storage::FileSystem::{
-                MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-            };
-            let source: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
-            let destination: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            if unsafe {
-                MoveFileExW(
-                    source.as_ptr(),
-                    destination.as_ptr(),
-                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-                )
-            } == 0
-            {
-                return Err(io::Error::last_os_error());
-            }
+        let staged = Self {
+            path: path.to_owned(),
+            action: Replacement::Rename(tmp),
+            history,
+        };
+        let mut file = file;
+        file.write_all(
+            staged
+                .history
+                .as_ref()
+                .map_or(bytes, |log| log.main.as_slice()),
+        )?;
+        // The search marker is a derived fence regenerated at startup.
+        // Keep its guarded atomic rename, without either durability barrier.
+        if !Self::is_search_marker(path) {
+            order_data(&file)?;
         }
-        if let Some(log) = history.as_mut() {
-            log.published();
-        }
-        publication_hook(DurableWritePhase::AfterReplace)?;
-        #[cfg(unix)]
-        std::fs::File::open(
-            path.parent()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?,
-        )?
-        .sync_all()?;
-        if let Some(log) = history {
-            log.durable();
-        }
-        Ok(())
-    })();
-    if result.is_err() {
-        #[cfg(test)]
-        let _ = publication_hook(DurableWritePhase::BeforeErrorCleanup);
-        let _ = std::fs::remove_file(&tmp);
+        Ok(staged)
     }
-    result
+
+    fn publish(
+        self,
+        publication_hook: impl FnMut(DurableWritePhase) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let sync = !Self::is_search_marker(&self.path);
+        self.publish_with_directory_sync(sync, publication_hook)
+    }
+
+    fn publish_with_directory_sync(
+        mut self,
+        sync_directory: bool,
+        mut publication_hook: impl FnMut(DurableWritePhase) -> io::Result<()>,
+    ) -> io::Result<()> {
+        #[cfg(not(unix))]
+        let _ = sync_directory;
+        let path = &self.path;
+        if matches!(self.action, Replacement::Append(_)) {
+            let Replacement::Append(append) =
+                std::mem::replace(&mut self.action, Replacement::Published)
+            else {
+                unreachable!()
+            };
+            return append.commit(
+                self.history.take().expect("checkpoint history"),
+                publication_hook,
+            );
+        }
+        let result = (|| {
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            if let Replacement::Revision(append) = &mut self.action {
+                publication_hook(DurableWritePhase::BeforeReplace)?;
+                append.commit(path)?;
+                return publication_hook(DurableWritePhase::AfterReplace);
+            }
+            let Replacement::Rename(tmp) = &self.action else {
+                unreachable!()
+            };
+            publication_hook(DurableWritePhase::BeforeReplace)?;
+            #[cfg(not(windows))]
+            std::fs::rename(tmp, path)?;
+            #[cfg(windows)]
+            {
+                use std::os::windows::ffi::OsStrExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+                };
+                let source: Vec<u16> = tmp.as_os_str().encode_wide().chain(Some(0)).collect();
+                let destination: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+                if unsafe {
+                    MoveFileExW(
+                        source.as_ptr(),
+                        destination.as_ptr(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+                    )
+                } == 0
+                {
+                    return Err(io::Error::last_os_error());
+                }
+            }
+            self.action = Replacement::Published;
+            if let Some(log) = self.history.as_mut() {
+                log.published();
+            }
+            publication_hook(DurableWritePhase::AfterReplace)?;
+            #[cfg(unix)]
+            if sync_directory {
+                std::fs::File::open(path.parent().ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidInput, "path has no parent")
+                })?)?
+                .sync_all()?;
+            }
+            if let Some(log) = self.history.take() {
+                log.durable();
+            }
+            Ok(())
+        })();
+        #[cfg(test)]
+        if result.is_err() {
+            let _ = publication_hook(DurableWritePhase::BeforeErrorCleanup);
+        }
+        result
+    }
 }
 
 /// Durably remove an active recovery marker without relying on directory
@@ -9489,21 +9656,40 @@ impl SessionStoreV2 {
         mutation: Option<SessionPresentationMutation>,
         paced_loop: Option<String>,
     ) -> io::Result<Option<Session>> {
-        let mut save = boxed_for_debug(|| {
-            self.read_full_save_state(session, guards, answer_permit, paced_loop)
+        let save = boxed_for_debug(|| {
+            self.read_full_save_state(
+                Box::new(session.clone()),
+                guards,
+                answer_permit,
+                paced_loop,
+                None,
+            )
         })
         .await?;
+        self.commit_full_save(save, total_started, guards, mutation)
+            .await
+    }
+
+    async fn commit_full_save(
+        &self,
+        mut save: Box<FullSaveState>,
+        total_started: Instant,
+        guards: &Arc<DefaultWriterGuards>,
+        mutation: Option<SessionPresentationMutation>,
+    ) -> io::Result<Option<Session>> {
         boxed_for_debug(|| Self::reconcile_full_save(&mut save, guards)).await?;
         boxed_for_debug(|| self.publish_full_save(&mut save, total_started, guards, mutation)).await
     }
 
     async fn read_full_save_state(
         &self,
-        session: &Session,
+        candidate: Box<Session>,
         guards: &Arc<DefaultWriterGuards>,
         answer_permit: Option<&ParentQuestion>,
         paced_loop: Option<String>,
+        checkpoint: Option<root_checkpoint::Base>,
     ) -> io::Result<Box<FullSaveState>> {
+        let session = candidate.as_ref();
         reject_incompatible_session_write(session)?;
         if session
             .metadata
@@ -9515,10 +9701,25 @@ impl SessionStoreV2 {
             ));
         }
 
-        self.check_root_birth_guards(session, guards, true).await?;
         let intended_rel = Self::default_writer_rel_path(session)?;
+        let (previous, checkpoint_main) = match checkpoint {
+            Some(base) => {
+                let (main, runtime) = base.into_parts();
+                (Some(runtime), Some(main))
+            }
+            None => {
+                self.check_root_birth_guards(session, guards, true).await?;
+                let path = self
+                    .abs_path_from_rel(&intended_rel)
+                    .join(RUNTIME_SIDECAR_FILE);
+                (
+                    Self::read_effective_runtime_sidecar_at(&path, &session.id).await?,
+                    None,
+                )
+            }
+        };
         let (mut normalized, previous_runtime) = self
-            .normalize_terminal_runtime_write(session, &intended_rel, guards)
+            .normalize_terminal_from_previous(candidate, &intended_rel, guards, previous)
             .await?;
         if let Some(value) = paced_loop {
             normalized.metadata.insert(
@@ -9527,18 +9728,35 @@ impl SessionStoreV2 {
             );
         }
         let session = &normalized;
-        self.check_default_or_root_actor_context(
-            session,
-            &self.abs_path_from_rel(&intended_rel),
-            true,
-            guards,
-        )
-        .await?;
+        if checkpoint_main.is_none() {
+            self.check_default_or_root_actor_context(
+                session,
+                &self.abs_path_from_rel(&intended_rel),
+                true,
+                guards,
+            )
+            .await?;
+        }
         self.validate_authority_for_save(session).await?;
-        let validated_root = self.validate_root_context_for_full_save(session).await?;
+        let validated_root = if let Some(main) = checkpoint_main {
+            let current = previous_runtime.as_deref().ok_or_else(|| {
+                root_actor_runtime::conflict("checkpoint lost its canonical runtime")
+            })?;
+            Self::validate_root_checkpoint_context(session, current)?;
+            Some(main)
+        } else {
+            self.validate_root_context_for_full_save(session).await?
+        };
         self.validate_child_project_for_write(session, true, None)
             .await?;
-        self.reject_regressing_runtime_task(session).await?;
+        // Terminal normalization read the same effective canonical Root
+        // sidecar while holding this task and session writer. Reuse that
+        // observation, never the caller's candidate, for the task check.
+        if session.kind == SessionKind::Root && guards.root_actor.is_some() {
+            Self::check_runtime_task_base(session, previous_runtime.as_deref())?;
+        } else {
+            self.reject_regressing_runtime_task(session).await?;
+        }
         // The per-instance LockedSessionStore mutex cannot close another
         // AppState's load→save window. Check the authoritative transcript while
         // holding V2's cross-process session write lock, before either file is
@@ -9907,6 +10125,7 @@ impl SessionStoreV2 {
         guards: &Arc<DefaultWriterGuards>,
         mutation: Option<SessionPresentationMutation>,
     ) -> io::Result<Option<Session>> {
+        let publication_started = Instant::now();
         let persisted = &mut save.candidate;
         let previous_main = &save.previous_main;
         let previous_sidecar = &save.previous_sidecar;
@@ -10044,7 +10263,34 @@ impl SessionStoreV2 {
             self.maybe_fail_supervisor_proof(supervisor_proof::SupervisorProofFault::Prepared)?;
         }
         let runtime_path = abs_dir.join(RUNTIME_SIDECAR_FILE);
-        let deferred_runtime = if let Some(admission) = guards.resident_idle_assignment.as_ref() {
+        // Staging never publishes Main or the search revision. Join all jobs
+        // even on failure. Authority is checked again at each ordered rename.
+        let revision_path = abs_dir.join(SEARCH_INDEX_REVISION_FILE);
+        let revision = Uuid::new_v4().to_string();
+        let incremental = guards.root_actor.is_some()
+            && session.kind == SessionKind::Root
+            && session.authority_identity.is_ordinary()
+            && guards.input.is_none()
+            && guards.scoped_loop.is_none()
+            && guards.root_mode_context.is_none()
+            && guards.resident_idle_assignment.is_none()
+            && guards.once_response_handoff.is_none()
+            && guards.parent_question_answer.is_none()
+            && guards.scoped_input.is_none()
+            && !guards.root_outcome_finalized
+            && !root_proof_prepared
+            && !supervisor_proof_prepared
+            && previous_main.is_some()
+            && session.pending_question.is_none()
+            && mutation.is_none()
+            && session
+                .agent_runtime_state
+                .as_ref()
+                .is_some_and(|s| s.status == bamboo_domain::AgentStatusState::Running);
+        let staging_started = Instant::now();
+        let (deferred_runtime, main, search) = if let Some(admission) =
+            guards.resident_idle_assignment.as_ref()
+        {
             if admission.is_cancelled() {
                 return Err(resident_idle_assignment::cancelled());
             }
@@ -10069,11 +10315,71 @@ impl SessionStoreV2 {
                 .insert(resident_idle_assignment::PREPARED.into(), receipt.clone());
             self.write_default_bytes(&runtime_path, serde_json::to_vec_pretty(&prepared)?, guards)
                 .await?;
-            Some(runtime_bytes)
-        } else {
+            (
+                Some(runtime_bytes),
+                default_actor_context::MainWrite::Resident(session_bytes),
+                None,
+            )
+        } else if guards.scoped_loop.is_some() {
+            // A scoped writer retains the delivery guard continuously through
+            // history preparation, rollback, publication and directory sync.
             self.write_default_bytes(&runtime_path, runtime_bytes, guards)
                 .await?;
-            None
+            (
+                None,
+                default_actor_context::MainWrite::Scoped(session_bytes, rows),
+                None,
+            )
+        } else {
+            let manifest_len = session_bytes.len();
+            let write_runtime = async {
+                if incremental {
+                    let started = Instant::now();
+                    let plan = joint_runtime::plan(
+                        &runtime_path,
+                        session,
+                        &runtime_snapshot,
+                        manifest_len,
+                    )
+                    .await?;
+                    tracing::debug!(target: "bamboo.session_persistence", phase = "checkpoint_runtime",
+                        action = match &plan {
+                            joint_runtime::Publication::Reuse => "reuse",
+                            joint_runtime::Publication::Install(_) => "install",
+                            joint_runtime::Publication::Separate => "separate",
+                        },
+                        plan_us = started.elapsed().as_micros() as u64,
+                        "Checkpoint runtime plan selected");
+                    match plan {
+                        joint_runtime::Publication::Reuse => return Ok(()),
+                        joint_runtime::Publication::Install(marker) => {
+                            return self
+                                .write_default_bytes(&runtime_path, marker, guards)
+                                .await
+                        }
+                        joint_runtime::Publication::Separate => {}
+                    }
+                }
+                self.write_default_bytes(&runtime_path, runtime_bytes, guards)
+                    .await
+            };
+            let (sidecar, main, search) = tokio::join!(
+                write_runtime,
+                Self::stage_default_write(&path, session_bytes, rows, guards, incremental),
+                Self::stage_default_write(
+                    &revision_path,
+                    revision.as_bytes().to_vec(),
+                    None,
+                    guards,
+                    incremental
+                ),
+            );
+            sidecar?;
+            (
+                None,
+                default_actor_context::MainWrite::Staged(main?),
+                Some(search?),
+            )
         };
         if root_proof_prepared {
             self.maybe_fail_root_tool_proof(root_context::RootToolProofFault::Runtime)?;
@@ -10093,13 +10399,37 @@ impl SessionStoreV2 {
                 ));
             }
         }
-        if let Some(admission) = guards.resident_idle_assignment.as_ref() {
-            self.write_resident_idle_assignment_main(&path, session_bytes, guards, admission)
-                .await?;
-        } else {
-            self.write_default_bytes_with_root_lease(&path, session_bytes, guards, rows)
-                .await?;
+        // Choose projection ownership before publication. Advancing the
+        // revision and the local Session list remains part of the write.
+        let checkpoint = match &main {
+            default_actor_context::MainWrite::Staged(staged) if incremental => {
+                // A late failure can leave a complete record on disk. Evict
+                // before the first possible append, including cancellation.
+                let manifest = staged.manifest_digest()?;
+                recent_history::invalidate(&path);
+                Some(manifest)
+            }
+            _ => None,
+        };
+        let main_started = Instant::now();
+        match main {
+            default_actor_context::MainWrite::Resident(bytes) => {
+                let admission = guards
+                    .resident_idle_assignment
+                    .as_ref()
+                    .expect("resident admission");
+                self.write_resident_idle_assignment_main(&path, bytes, guards, admission)
+                    .await?;
+            }
+            default_actor_context::MainWrite::Scoped(bytes, rows) => {
+                self.write_default_bytes_with_root_lease(&path, bytes, guards, rows)
+                    .await?;
+            }
+            default_actor_context::MainWrite::Staged(main) => {
+                self.publish_staged_default(main).await?;
+            }
         }
+        let main_elapsed = main_started.elapsed();
         self.persistence_metrics
             .record_provider_transcript_retention(retention);
         #[cfg(any(test, feature = "test-utils"))]
@@ -10136,9 +10466,15 @@ impl SessionStoreV2 {
             )
             .await?;
         }
-        let (revision_path, revision) = self
-            .publish_default_search_revision(&abs_dir, guards)
-            .await?;
+        let revision = if let Some(search) = search {
+            let expected = search.expected_revision(revision);
+            self.publish_staged_default(search).await?;
+            expected
+        } else {
+            self.write_default_bytes(&revision_path, revision.as_bytes().to_vec(), guards)
+                .await?;
+            revision
+        };
         stages.filesystem_commit = filesystem_started.elapsed();
 
         let index_started = Instant::now();
@@ -10147,15 +10483,43 @@ impl SessionStoreV2 {
         stages.index_publication = index_started.elapsed();
 
         let enqueue_started = Instant::now();
-        let search_generation =
+        let search_generation = if let Some(manifest) = checkpoint {
             self.search_index_queue
-                .enqueue_upsert(session, revision_path, revision);
+                .enqueue(SearchIndexMutation::Checkpoint(
+                    checkpoint_projection::CheckpointProjection {
+                        session_id: session.id.clone(),
+                        lock: self.session_write_lock_path(&session.id),
+                        revision_path,
+                        revision,
+                        manifest,
+                    },
+                ))
+        } else {
+            let generation =
+                self.search_index_queue
+                    .enqueue_upsert(session, revision_path, revision);
+            self.publish_recent_history(&path, session).await;
+            generation
+        };
         stages.search_enqueue = enqueue_started.elapsed();
-        self.publish_recent_history(&path, session).await;
         let index_entry_count = self.index.read().await.sessions.len();
         self.persistence_metrics
             .record_provider_transcript(&persisted.provider_transcript);
         let total = total_started.elapsed();
+        if incremental {
+            tracing::debug!(
+                target: "bamboo.session_persistence",
+                phase = "checkpoint_stages",
+                before_publish_us = publication_started.duration_since(total_started).as_micros() as u64,
+                serialization_us = stages.serialization.as_micros() as u64,
+                staging_us = main_started.duration_since(staging_started).as_micros() as u64,
+                main_publish_us = main_elapsed.as_micros() as u64,
+                filesystem_us = stages.filesystem_commit.as_micros() as u64,
+                index_us = stages.index_publication.as_micros() as u64,
+                elapsed_us = total.as_micros() as u64,
+                "Active Root checkpoint completed"
+            );
+        }
         self.persistence_metrics.record_save(
             SaveKind::Full,
             total,
@@ -10182,6 +10546,10 @@ impl SessionStoreV2 {
 
 #[async_trait::async_trait]
 impl Storage for SessionStoreV2 {
+    fn root_checkpoint_writer(&self) -> Option<&dyn bamboo_domain::RootCheckpointWriter> {
+        Some(self)
+    }
+
     async fn load_summary_segments(
         &self,
         scope: &bamboo_domain::storage::SummarySegmentScope,
@@ -10472,7 +10840,17 @@ impl Storage for SessionStoreV2 {
         owner: &bamboo_domain::RootActorRuntimeWrite,
         call: bamboo_domain::ProviderModelCallUsage,
     ) -> io::Result<()> {
-        self.commit_root_model_call_usage_impl(owner, call).await
+        self.commit_root_model_call_usage_impl(owner, call, model_call_usage::Receipt::Durable)
+            .await
+    }
+
+    async fn publish_root_observation_usage(
+        &self,
+        owner: &bamboo_domain::RootActorRuntimeWrite,
+        call: bamboo_domain::ProviderModelCallUsage,
+    ) -> io::Result<()> {
+        self.commit_root_model_call_usage_impl(owner, call, model_call_usage::Receipt::Observation)
+            .await
     }
 
     async fn publish_root_actor_runtime_event(
@@ -11162,8 +11540,58 @@ impl Storage for SessionStoreV2 {
     }
 
     async fn load_runtime_control_plane(&self, session_id: &str) -> io::Result<Option<Session>> {
-        let _runtime_task = self.lock_runtime_task_sidecar_shared().await?;
+        let _task = self.lock_runtime_task_sidecar_shared().await?;
         self.load_runtime_control_plane_unchecked(session_id).await
+    }
+
+    async fn load_tool_control_plane(
+        &self,
+        session_id: &str,
+        owner: Option<&bamboo_domain::RootActorRuntimeWrite>,
+    ) -> io::Result<Option<Arc<Session>>> {
+        validate_session_id(session_id)?;
+        let start = Instant::now();
+        let task = self.lock_runtime_task_sidecar_shared().await?;
+        let acquired = Instant::now();
+        if let Some((owner, proof)) = owner
+            .filter(|o| {
+                o.fence.actor_id == session_id && session_id != DEFAULT_SUPERVISOR_SESSION_ID
+            })
+            .and_then(|o| {
+                self.root_executions
+                    .main_for(o)
+                    .map(|proof| (o.clone(), proof))
+            })
+        {
+            let directory = self.sessions_dir.join(session_id);
+            let revocation = self.root_revocation_path(session_id);
+            let (snapshot, task) = tokio::task::spawn_blocking(move || {
+                let reading = Instant::now();
+                let snapshot =
+                    Self::running_tool_snapshot(&owner, &directory, &revocation, &proof)?;
+                tracing::debug!(target:"bamboo.session_persistence",phase="tool_snapshot",
+                    admission_us=acquired.duration_since(start).as_micros() as u64,
+                    queue_us=reading.duration_since(acquired).as_micros() as u64,
+                    read_us=reading.elapsed().as_micros() as u64,
+                    "Read current tool authority");
+                Ok::<_, io::Error>((snapshot, task))
+            })
+            .await??;
+            if let Some(snapshot) = snapshot {
+                return Ok(Some(snapshot));
+            }
+            // Interrupted assignment and permission handoff require the
+            // full reconciliation rules under the same task recovery guard.
+            let value = self
+                .load_runtime_control_plane_unchecked(session_id)
+                .await?;
+            drop(task);
+            return Ok(value.map(Arc::new));
+        }
+        Ok(self
+            .load_runtime_control_plane_unchecked(session_id)
+            .await?
+            .map(Arc::new))
     }
 
     async fn load_task_control_plane(&self, session_id: &str) -> io::Result<Option<Session>> {
@@ -11459,7 +11887,7 @@ impl Storage for SessionStoreV2 {
     }
 
     async fn append_token_usage_record(&self, session_id: &str, json_line: &str) -> io::Result<()> {
-        use tokio::io::AsyncWriteExt;
+        use std::io::Write;
 
         validate_session_id(session_id)?;
         // Resolve the session's own directory. If it isn't indexed yet (no
@@ -11474,27 +11902,18 @@ impl Storage for SessionStoreV2 {
         let mut line = json_line.trim_end_matches('\n').to_string();
         line.push('\n');
 
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .await?;
-        file.write_all(line.as_bytes()).await?;
-        // `flush` is LOAD-BEARING, not cosmetic (issues #378/#486):
-        // `tokio::fs::File::write_all` only copies the bytes into the File's
-        // internal buffer and schedules the actual OS write on the blocking
-        // thread pool — it does NOT wait for it. Dropping the File does not
-        // wait either (the write still happens "eventually" on the pool, and
-        // any error is silently discarded). So without this flush a caller
-        // that appends and then promptly reads the file back — exactly what
-        // `append_token_usage_record_writes_jsonl_in_session_dir` does — can
-        // observe the file BEFORE a still-in-flight append lands, which on a
-        // loaded CI runner (saturated blocking pool) manifested as the
-        // one-off "1 line instead of 2 / lost second append" failure.
-        // `flush().await` drives the pending background write to completion
-        // (and surfaces its error) before we return.
-        file.flush().await?;
-        Ok(())
+        // One blocking operation owns the whole append. std::fs::File is
+        // unbuffered, so completion still guarantees immediate readback and
+        // propagates write errors (#378/#486). This sidecar needs no fsync.
+        tokio::task::spawn_blocking(move || {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)?
+                .write_all(line.as_bytes())
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 }
 
@@ -13574,6 +13993,36 @@ mod tests {
             .search_messages_in_session(&session.id, "lateredit", usize::MAX, &[], 1)
             .await?;
         assert!(edited.matches.is_empty());
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[tokio::test]
+    async fn search_revision_append_fences_delayed_upsert() -> io::Result<()> {
+        let (storage, temp) = create_temp_storage().await?;
+        let path = temp.path().join(SEARCH_INDEX_REVISION_FILE);
+        let old = Uuid::new_v4().to_string();
+        fs::write(&path, &old).await?;
+        let mut session = session_with_history("search-append", 1, "run-a");
+        session.messages[0].content = "staleversion".into();
+        let stale = Arc::new(session.clone());
+        let fresh = Uuid::new_v4().to_string();
+        let mut pending = search_revision::Append::prepare(&path, fresh.as_bytes()).unwrap();
+        pending.commit(&path)?;
+        session.messages[0].content = "currentversion".into();
+        let index = storage.search_index();
+        index
+            .upsert_session_if_current(Arc::new(session.clone()), &path, &pending.expected)
+            .await?;
+        index.upsert_session_if_current(stale, &path, &old).await?;
+        let page = index
+            .search_messages_in_session(&session.id, "currentversion", usize::MAX, &[], 1)
+            .await?;
+        assert_eq!(
+            page.indexed_source_revision.as_deref(),
+            Some(pending.expected.as_str())
+        );
+        assert_eq!(page.matches.len(), 1);
         Ok(())
     }
 

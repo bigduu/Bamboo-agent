@@ -305,6 +305,18 @@ impl Collector {
         supported(compact_main::validate_full_main(&main_bytes))?;
         let mut main: Session =
             serde_json::from_slice(&main_bytes).map_err(|_| CensusError::Unsupported)?;
+        let runtime = if joint_runtime::linked(&runtime) {
+            let projected = supported(joint_runtime::canonical(&supported(
+                joint_runtime::project(&main, &runtime),
+            )?))?;
+            self.counts.bytes += projected.len().saturating_sub(runtime.len());
+            if self.counts.bytes > self.limits.total || projected.len() > self.limits.main {
+                return Err(CensusError::Unsupported);
+            }
+            projected
+        } else {
+            runtime
+        };
         let mut side: Session =
             serde_json::from_slice(&runtime).map_err(|_| CensusError::Unsupported)?;
         // Project parsing must precede ActorSession's compatibility trimming.

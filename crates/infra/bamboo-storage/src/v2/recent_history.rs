@@ -284,6 +284,13 @@ impl RecentHistoryCache {
     }
 }
 
+/// Running checkpoints can change Main and both history streams. Retire a
+/// previously viewed tail without rereading or serializing it on the writer.
+/// The next reader obtains a versioned tail using the normal guarded read.
+pub(super) fn invalidate(path: &Path) {
+    RECENT_HISTORY.put(path, None);
+}
+
 impl SessionStoreV2 {
     /// Typical full saves already own the physical Session writer guard and
     /// have committed both canonical files. Refresh only previously read tails.

@@ -591,7 +591,7 @@ async fn execute_sub_actions_with_persistence(
     let executing_caller = Arc::new(bamboo_domain::SessionCallerReference::from(&*session));
     let mut pending: VecDeque<ToolCall> = actions.iter().cloned().collect();
     let mut processed = 0usize;
-    let available_tools = tools.list_tools();
+    let available_tools = std::sync::Arc::<[_]>::from(tools.list_tools());
 
     while let Some(action) = pending.pop_front() {
         if crate::tools::suspension_running_violated() {
@@ -693,7 +693,7 @@ async fn execute_sub_actions_with_persistence(
             &session.root_session_id,
             &action.id,
             event_tx,
-            available_tools.as_slice(),
+            &available_tools,
             session_flags,
             // bamboo-agent-core's own loop has no engine suspend/resume
             // machinery (that lives in bamboo-engine's pipeline), so it can

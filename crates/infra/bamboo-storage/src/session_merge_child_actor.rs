@@ -48,7 +48,7 @@ impl LockedSessionStore {
             root_actor_writer: None,
             supervisor_approval: None,
             child_actor_writer: Some((owner, directory, publish)),
-            locks: self.locks.clone(),
+            writers: self.writers.clone(),
             task_pair_transaction_lock: self.task_pair_transaction_lock.clone(),
         })
     }

@@ -14,6 +14,7 @@ use bamboo_agent_core::tools::parse_tool_args_best_effort;
 // ── Context Pressure ─────────────────────────────────────────────────────────
 
 /// Current context window pressure, used to adjust compression aggressiveness.
+#[derive(Clone, Copy)]
 pub(crate) struct ContextPressure {
     /// Current token usage as percentage of compression trigger (0-100).
     pub usage_percent: u8,
@@ -461,6 +462,53 @@ pub(super) fn truncate_exec_session_output(
     Some(kept)
 }
 
+// Keep speculative work pure. The raw result is still authoritative for
+// learning, circuit breaking, fingerprinting and the eventual recovery file.
+// A permit spans both the worker and its buffered result. Large batches cannot
+// create an unbounded second copy of the transcript or starve dispatch.
+pub(super) struct PreparedCompression {
+    task: tokio::task::JoinHandle<(Option<String>, tokio::sync::SemaphorePermit<'static>)>,
+}
+
+fn compressed_text(
+    scenario: OutputScenario,
+    text: &str,
+    pressure: Option<&ContextPressure>,
+) -> Option<String> {
+    let compressed = match adjust_tier_for_pressure(classify_tier(text), pressure) {
+        CompressionTier::Passthrough => return None,
+        CompressionTier::Light => apply_light_compression(text),
+        tier => compress_by_scenario(scenario, text, tier),
+    };
+    compressed.was_compressed.then_some(compressed.compressed)
+}
+
+pub(super) fn prepare_parallel(
+    name: &str,
+    args: &str,
+    outcome: &ToolExecutionOutcome,
+    pressure: Option<ContextPressure>,
+) -> Option<PreparedCompression> {
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+    let result = outcome.result.as_ref().ok()?;
+    if !(4096..=4 * 1024 * 1024).contains(&result.result.len()) || outcome.needs_human.is_some() {
+        return None;
+    }
+    let scenario = detect_scenario(name, args);
+    if scenario == OutputScenario::PassThrough
+        || super::clarification::is_legacy_permission_pause(result)
+    {
+        return None;
+    }
+    let permit = SLOTS.try_acquire().ok()?;
+    let text = result.result.clone();
+    Some(PreparedCompression {
+        task: tokio::task::spawn_blocking(move || {
+            (compressed_text(scenario, &text, pressure.as_ref()), permit)
+        }),
+    })
+}
+
 /// Compress a `ToolExecutionOutcome` in-place.
 ///
 /// Returns the same outcome with the `ToolResult.result` potentially replaced
@@ -470,10 +518,34 @@ pub(super) async fn maybe_compress(
     tool_name: &str,
     args_json: &str,
     session_id: &str,
+    outcome: ToolExecutionOutcome,
+    max_tool_output_tokens: u32,
+    context_pressure: Option<ContextPressure>,
+    task_hint: Option<&TaskCompressionHint>,
+) -> ToolExecutionOutcome {
+    finish_compression(
+        tool_name,
+        args_json,
+        session_id,
+        outcome,
+        max_tool_output_tokens,
+        context_pressure,
+        task_hint,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn finish_compression(
+    tool_name: &str,
+    args_json: &str,
+    session_id: &str,
     mut outcome: ToolExecutionOutcome,
     max_tool_output_tokens: u32,
     context_pressure: Option<ContextPressure>,
     task_hint: Option<&TaskCompressionHint>,
+    prepared: Option<PreparedCompression>,
 ) -> ToolExecutionOutcome {
     let execution_name = outcome
         .portable_tool
@@ -501,30 +573,18 @@ pub(super) async fn maybe_compress(
 
     let scenario = detect_scenario(tool_name, args_json);
     if !reads_history_slice && scenario != OutputScenario::PassThrough {
-        let original = result.result.clone();
-        let base_tier = classify_tier(&original);
-        let tier = adjust_tier_for_pressure(base_tier, context_pressure.as_ref());
-
-        let compressed = match tier {
-            CompressionTier::Passthrough => CompressionResult {
-                compressed: original.clone(),
-                was_compressed: false,
-            },
-            CompressionTier::Light => apply_light_compression(&original),
-            CompressionTier::Standard | CompressionTier::Aggressive => {
-                compress_by_scenario(scenario, &original, args_json, tier)
-            }
+        let ready = match prepared {
+            Some(work) => work.task.await.ok().map(|(text, _permit)| text),
+            None => None,
         };
-
-        if compressed.was_compressed {
-            // Recovery files screen output and never receive command arguments.
-            let tee_note =
-                tee::tee_save_if_needed(session_id, &original, &compressed.compressed).await;
-
-            // Replace result with compressed version (+ optional tee note).
-            result.result = match tee_note {
-                Some(note) => format!("{}\n\n{}", compressed.compressed, note),
-                None => compressed.compressed,
+        if let Some(compressed) = ready
+            .unwrap_or_else(|| compressed_text(scenario, &result.result, context_pressure.as_ref()))
+        {
+            // Only the settled batch may publish recovery data.
+            let note = tee::tee_save_if_needed(session_id, &result.result, &compressed).await;
+            result.result = match note {
+                Some(note) => format!("{compressed}\n\n{note}"),
+                None => compressed,
             };
         }
     }
@@ -826,7 +886,6 @@ fn find_suffix_within_tokens(
 fn compress_by_scenario(
     scenario: OutputScenario,
     raw_result: &str,
-    _args_json: &str,
     tier: CompressionTier,
 ) -> CompressionResult {
     match scenario {
@@ -863,6 +922,38 @@ mod tests {
                 execution_name,
             ),
         )
+    }
+
+    #[tokio::test]
+    async fn prepared_read_preserves_raw_evidence_and_same_cap_as_serial() {
+        // Keep savings below the recovery threshold. File names contain a
+        // random suffix and affect token counts independently of compression.
+        let mut raw = "line of text 1234\n".repeat(10);
+        for i in 0..220 {
+            raw.push_str(&format!("a unique input line {i}\n"));
+        }
+        let new_outcome = || ToolExecutionOutcome {
+            output_cap: None,
+            permission_replay_origin: None,
+            result: Ok(ToolResult::text(true, raw.clone())),
+            needs_human: None,
+            portable_tool: selected_tool_identity("Read"),
+            post_tool_hook_eligible: true,
+            managed_running_violation: false,
+            rejected_before_dispatch: false,
+            tool_duration: std::time::Duration::ZERO,
+        };
+        let outcome = new_outcome();
+        assert!(prepare_parallel("exec_command", "{}", &outcome, None).is_none());
+        let prepared = prepare_parallel("Read", "{}", &outcome, None);
+        assert!(prepared.is_some());
+        assert_eq!(outcome.result.as_ref().unwrap().result, raw);
+        let serial = maybe_compress("Read", "{}", "test", new_outcome(), 50, None, None).await;
+        let parallel =
+            finish_compression("Read", "{}", "test", outcome, 50, None, None, prepared).await;
+        let result = parallel.result.unwrap().result;
+        assert_eq!(serial.result.unwrap().result, result);
+        assert!(result.len() < raw.len());
     }
 
     #[tokio::test]

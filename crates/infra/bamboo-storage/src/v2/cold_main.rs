@@ -75,7 +75,7 @@ pub(super) fn decode(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
 
 pub(super) fn decode_bounded(bytes: Vec<u8>, limit: usize) -> io::Result<Vec<u8>> {
     let Some(end) = archive_start(&bytes) else {
-        return Ok(bytes);
+        return super::checkpoint_log::decode(bytes, limit);
     };
     let archive = bytes[end..]
         .strip_prefix(MAGIC)
@@ -126,7 +126,7 @@ pub(super) fn read_plain(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
 }
 
 pub(super) async fn decode_async(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
-    if !is_archived(&bytes) {
+    if !bytes.contains(&0) {
         return Ok(bytes);
     }
     tokio::task::spawn_blocking(move || decode(bytes)).await?
@@ -137,6 +137,8 @@ pub(super) async fn decode_async(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
 pub(super) async fn read_state_file(path: &Path) -> io::Result<Vec<u8>> {
     if path.file_name().is_some_and(|name| name == "session.json") {
         read(path).await
+    } else if super::joint_runtime::is_side(path) {
+        super::joint_runtime::read(path).await
     } else {
         tokio::fs::read(path).await
     }

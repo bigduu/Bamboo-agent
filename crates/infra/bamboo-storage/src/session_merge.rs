@@ -47,8 +47,11 @@ use bamboo_domain::{
     RuntimeSessionPersistence, TaskControlPlaneWriter, CONSUMED_CLARIFICATION_IDS_KEY,
     CONSUMED_RESPONSE_OCCURRENCES_KEY, SESSION_CATEGORY_METADATA_KEY,
 };
-use dashmap::DashMap;
-use tokio::sync::{Mutex, OwnedMutexGuard};
+#[path = "session_writer.rs"]
+mod session_writer;
+pub use session_writer::SessionLockGuard;
+use session_writer::Writers;
+use tokio::sync::Mutex;
 
 const AUTHORITATIVE_METADATA_KEYS: &[&str] = &[
     SESSION_CATEGORY_METADATA_KEY,
@@ -439,6 +442,25 @@ fn ensure_scoped_loop_checkpoint_known(session: &Session) -> std::io::Result<()>
     Ok(())
 }
 
+pub(crate) fn merge_checkpoint_base(
+    session: &mut Session,
+    latest: &Session,
+) -> std::io::Result<()> {
+    let incoming_count = session.messages.len();
+    let durable_count = latest.messages.len();
+    let (appended, adopted_response) = reconcile_runtime_checkpoint(session, latest)?;
+    tracing::debug!(
+                "[{}] append-safe runtime checkpoint: durable={}, incoming={}, appended={}, adopted_response={}, saved={}",
+                session.id,
+                durable_count,
+                incoming_count,
+                appended,
+                adopted_response,
+                session.messages.len(),
+            );
+    Ok(())
+}
+
 /// The ordinary checkpoint and the live-bootstrap checkpoint must reconcile
 /// exactly the same authoritative lanes. The latter subsequently refuses any
 /// reconciliation that changes its already-prepared Session.
@@ -540,6 +562,15 @@ pub(crate) fn adopt_root_publication(
         .1
         .take()
         .ok_or_else(unknown)?;
+    adopt_confirmed_root(session, committed)
+}
+
+/// Both callback-based saves and direct checkpoint returns must retain the
+/// execution-local fields that a round trip through Main cannot represent.
+pub(crate) fn adopt_confirmed_root(
+    session: &mut Session,
+    committed: Session,
+) -> std::io::Result<()> {
     if session.id != committed.id
         || session.created_at != committed.created_at
         || session.kind != committed.kind
@@ -1213,7 +1244,7 @@ fn is_task_control_plane_save_conflict(error: &std::io::Error) -> bool {
             .starts_with(TASK_CONTROL_PLANE_CONFLICT_PREFIX)
 }
 
-fn adopt_durable_task_control_plane(session: &mut Session, durable: &Session) {
+pub(crate) fn adopt_durable_task_control_plane(session: &mut Session, durable: &Session) {
     session.task_list = durable.task_list.clone();
     session
         .metadata
@@ -1267,9 +1298,7 @@ fn unconditional_task_patch_would_regress(
 
 /// Wraps a [`Storage`] implementation with per-session write serialization.
 ///
-/// Under the hood it maintains a `DashMap<String, Arc<Mutex<()>>>` so that
-/// only writes targeting the *same* session are serialised; different
-/// sessions proceed concurrently.
+/// Bound views submit to the same FIFO as the Host for this ID.
 pub struct LockedSessionStore {
     storage: Arc<dyn Storage>,
     inherited_child_wait: Option<bamboo_domain::InheritedChildWait>,
@@ -1283,50 +1312,11 @@ pub struct LockedSessionStore {
         bamboo_domain::RootActorRuntimePublisher,
     )>,
     supervisor_approval: Option<Arc<SupervisorApprovalCommit>>,
-    locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
+    writers: Writers,
     /// Serializes recoverable child/root Task transactions. Per-session locks
     /// still provide the data isolation; this gate ensures a retained recovery
     /// journal is resolved before another pair attempts to commit.
     task_pair_transaction_lock: Arc<Mutex<()>>,
-}
-
-/// Self-cleaning guard returned by [`LockedSessionStore::acquire_lock`].
-///
-/// Holds the `OwnedMutexGuard` for the session's serialization mutex. On drop it
-/// releases the mutex **first** (so this guard's `Arc` clone is gone before the
-/// count is read) and then removes the map entry iff `Arc::strong_count == 1` —
-/// i.e. only the map's own reference remains, no other task holds or is waiting
-/// on this session's lock.
-///
-/// ## Race freedom
-///
-/// The strong-count check and the removal execute atomically under DashMap's
-/// per-shard lock via [`DashMap::remove_if`]. A waiter that clones the `Arc`
-/// (through `acquire_lock`'s `entry()`) does so under the same shard lock, so it
-/// either:
-/// - clones **before** our `remove_if` → `strong_count >= 2` → we skip removal,
-///   the waiter keeps a live, map-resident lock; or
-/// - clones **after** our `remove_if` → the entry is gone → it inserts a fresh
-///   `Arc<Mutex<()>>`; since our guard had already been released, the two tasks
-///   never overlapped and needed no mutual exclusion.
-///
-/// There is therefore no interleaving in which a waiter observes a lock that we
-/// then delete out from under it.
-pub struct SessionLockGuard {
-    /// `Option` so `Drop` can release the mutex before evaluating strong-count.
-    guard: Option<OwnedMutexGuard<()>>,
-    locks: Arc<DashMap<String, Arc<Mutex<()>>>>,
-    session_id: String,
-}
-
-impl Drop for SessionLockGuard {
-    fn drop(&mut self) {
-        // Release the mutex (drops this guard's `Arc` clone) BEFORE reading the
-        // strong count, otherwise the count can never reach 1.
-        self.guard.take();
-        self.locks
-            .remove_if(&self.session_id, |_, arc| Arc::strong_count(arc) == 1);
-    }
 }
 
 impl LockedSessionStore {
@@ -1338,7 +1328,7 @@ impl LockedSessionStore {
             root_actor_writer: None,
             supervisor_approval: None,
             child_actor_writer: None,
-            locks: Arc::new(DashMap::new()),
+            writers: Writers::default(),
             task_pair_transaction_lock: Arc::new(Mutex::new(())),
         }
     }
@@ -1359,10 +1349,10 @@ impl LockedSessionStore {
         Ok(Self {
             storage: self.storage.clone(),
             inherited_child_wait: self.inherited_child_wait.clone(),
+            writers: self.writers.bind(&owner.fence.actor_id),
             root_actor_writer: Some((owner, publish)),
             supervisor_approval: None,
             child_actor_writer: None,
-            locks: self.locks.clone(),
             task_pair_transaction_lock: self.task_pair_transaction_lock.clone(),
         })
     }
@@ -1383,7 +1373,7 @@ impl LockedSessionStore {
             root_actor_writer: self.root_actor_writer.clone(),
             supervisor_approval: self.supervisor_approval.clone(),
             child_actor_writer: self.child_actor_writer.clone(),
-            locks: self.locks.clone(),
+            writers: self.writers.clone(),
             task_pair_transaction_lock: self.task_pair_transaction_lock.clone(),
         }
     }
@@ -1458,47 +1448,46 @@ impl LockedSessionStore {
         &self.storage
     }
 
-    /// Acquire a per-session serialization guard.
-    ///
-    /// Only writes for the **same** session are serialised; writes for
-    /// different sessions can proceed concurrently.
-    ///
-    /// The returned [`SessionLockGuard`] is **self-cleaning**: when it drops it
-    /// releases the mutex and then removes the map entry iff no other holder
-    /// remains. Without this the `locks` map grew by one entry for every session
-    /// id ever written and never shrank (issue #346), so a long-lived server
-    /// leaked one `Arc<Mutex<()>>` per session-ever-persisted. See
-    /// [`SessionLockGuard`] for the race-freedom argument.
+    /// Borrow a turn in the same session queue as owned checkpoints.
     pub async fn acquire_lock(&self, session_id: &str) -> SessionLockGuard {
-        // `entry().or_insert_with().clone()` releases the DashMap shard lock at
-        // the end of THIS statement, before the `.await` below — never hold a
-        // shard lock across the async lock acquisition (it would deadlock the
-        // self-cleaning `remove_if` on drop, which also takes the shard lock).
-        let lock = self
-            .locks
-            .entry(session_id.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone();
-        // Arm cleanup before the cancellable wait. The previous holder may
-        // drop while this waiter owns the last extra Arc; cancelling that waiter
-        // must still reclaim the map entry without needing another acquisition.
-        let mut guard = SessionLockGuard {
-            guard: None,
-            locks: self.locks.clone(),
-            session_id: session_id.to_string(),
-        };
-        guard.guard = Some(lock.lock_owned().await);
-        guard
+        self.writers
+            .for_session(session_id)
+            .submit(|| async { Ok(()) })
+            .await
+            .expect("session coordinator must outlive its transactions")
+            .1
+    }
+
+    /// Usage and checkpoints are independently fenced by V2. Route both
+    /// through the bound session consumer, including durable effect receipts.
+    pub async fn write_root_usage(
+        &self,
+        owner: &bamboo_domain::RootActorRuntimeWrite,
+        call: bamboo_domain::ProviderModelCallUsage,
+        observation: bool,
+    ) -> std::io::Result<()> {
+        let storage = self.storage.clone();
+        self.writers
+            .for_session(&owner.fence.actor_id)
+            .submit(|| {
+                let owner = owner.clone();
+                async move {
+                    if observation {
+                        storage.publish_root_observation_usage(&owner, call).await
+                    } else {
+                        storage.commit_root_model_call_usage(&owner, call).await
+                    }
+                }
+            })
+            .await
+            .map(drop)
     }
 
     /// Check a borrowed process-serialization owner without acquiring another lock.
     /// Bound writer views share this lock map; independent stores do not. This
     /// proves no durable writer fence, current caller or Skill/Source authority.
     pub fn validate_lock(&self, owner: &SessionLockGuard, session_id: &str) -> std::io::Result<()> {
-        if owner.guard.is_none()
-            || owner.session_id != session_id
-            || !Arc::ptr_eq(&owner.locks, &self.locks)
-        {
+        if !self.writers.owns(owner, session_id) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
                 "Session persistence owner does not match this coordinator and session",
@@ -2677,6 +2666,51 @@ impl LockedSessionStore {
         F: FnOnce(&Session, bool) + Send,
     {
         ensure_scoped_loop_checkpoint_known(session)?;
+        // Select the writer before any I/O. An attempted transaction is never
+        // replayed through the legacy load/save path, even on a late error.
+        if input.is_none()
+            && self.inherited_for_session(session).is_none()
+            && session.kind == bamboo_domain::SessionKind::Root
+            && session.authority_identity.is_ordinary()
+            && session
+                .agent_runtime_state
+                .as_ref()
+                .is_some_and(|state| state.status == bamboo_domain::AgentStatusState::Running)
+        {
+            if let Some((owner, sink)) = &self.root_actor_writer {
+                if self.storage.root_checkpoint_writer().is_some() {
+                    let storage = self.storage.clone();
+                    let queued = std::time::Instant::now();
+                    let (committed, _turn) = self
+                        .writers
+                        .for_session(&session.id)
+                        .submit(|| {
+                            let staged=std::time::Instant::now();
+                            let (owner, sink) = (owner.clone(), sink.clone());
+                            let candidate = Box::new(session.clone());
+                            let sent=std::time::Instant::now();
+                            async move {
+                                tracing::debug!(target:"bamboo.session_persistence", phase="root_writer_queue",
+                                    capacity_us=staged.duration_since(queued).as_micros() as u64,
+                                    clone_us=sent.duration_since(staged).as_micros() as u64,
+                                    start_us=sent.elapsed().as_micros() as u64,
+                                    "Root checkpoint dequeued");
+                                storage
+                                    .root_checkpoint_writer()
+                                    .ok_or_else(|| {
+                                        std::io::Error::other("Root checkpoint port unavailable")
+                                    })?
+                                    .checkpoint_running_root(&owner, candidate, sink)
+                                    .await
+                            }
+                        })
+                        .await?;
+                    adopt_confirmed_root(session, *committed)?;
+                    publish(session, true);
+                    return Ok(());
+                }
+            }
+        }
         let _guard = self.acquire_lock(&session.id).await;
         let latest = self.storage.load_session(&session.id).await?;
 
@@ -2703,18 +2737,7 @@ impl LockedSessionStore {
         };
 
         if let Some(latest) = latest.as_ref() {
-            let incoming_count = session.messages.len();
-            let durable_count = latest.messages.len();
-            let (appended, adopted_response) = reconcile_runtime_checkpoint(session, latest)?;
-            tracing::debug!(
-                "[{}] append-safe runtime checkpoint: durable={}, incoming={}, appended={}, adopted_response={}, saved={}",
-                session.id,
-                durable_count,
-                incoming_count,
-                appended,
-                adopted_response,
-                session.messages.len(),
-            );
+            merge_checkpoint_base(session, latest)?;
         }
 
         // The merged session owns everything needed for publication. Release
@@ -10600,13 +10623,7 @@ mod tests {
             bamboo_domain::InheritedChildWait::capture(&session).unwrap(),
         );
         assert!(bound.validate_lock(&owner, "owned").is_ok());
-        let inactive = SessionLockGuard {
-            guard: None,
-            locks: store.locks.clone(),
-            session_id: "owned".into(),
-        };
-        assert!(store.validate_lock(&inactive, "owned").is_err());
-        drop(inactive);
+        // A turn cannot be forged or used after release.
         let mut waiter = Box::pin(bound.acquire_lock("owned"));
         assert!(
             tokio::time::timeout(std::time::Duration::from_millis(30), &mut waiter)
@@ -10615,7 +10632,7 @@ mod tests {
         );
         drop(waiter);
         drop(owner);
-        assert_eq!(store.locks.len(), 0);
+        assert_eq!(store.writers.len(), 0);
         let successor = tokio::time::timeout(
             std::time::Duration::from_secs(1),
             bound.acquire_lock("owned"),
@@ -10632,12 +10649,16 @@ mod tests {
 
         {
             let _guard = store.acquire_lock("solo").await;
-            assert_eq!(store.locks.len(), 1, "entry present while the lock is held");
+            assert_eq!(
+                store.writers.len(),
+                1,
+                "entry present while the lock is held"
+            );
         }
         // Dropping the guard runs the self-cleaning `remove_if`. Without the
         // eviction logic this stays at 1 forever (the pre-#346 leak).
         assert_eq!(
-            store.locks.len(),
+            store.writers.len(),
             0,
             "lock entry must be evicted once released with no other holder"
         );
@@ -10653,7 +10674,7 @@ mod tests {
             let _guard = store.acquire_lock(&format!("sess-{i}")).await;
         }
         assert_eq!(
-            store.locks.len(),
+            store.writers.len(),
             0,
             "acquiring locks for many distinct ids must not grow the map"
         );
@@ -10678,7 +10699,7 @@ mod tests {
             // but before the waiter is polled again to construct its guard.
             drop(waiter);
         }
-        assert!(store.locks.is_empty());
+        assert!(store.writers.len() == 0);
     }
 
     #[tokio::test]
@@ -10720,7 +10741,7 @@ mod tests {
             "at most one holder of a given session lock at a time"
         );
         assert_eq!(
-            store.locks.len(),
+            store.writers.len(),
             0,
             "after all holders release, the contended entry must be fully evicted"
         );

@@ -3,9 +3,9 @@ use bamboo_plugin::InstalledPlugin;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use tokio::fs;
-use tokio::io::AsyncReadExt;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct Release {
@@ -79,24 +79,28 @@ pub(super) async fn regular_hash(
     expected: &str,
     max: u64,
 ) -> Result<(), InvalidInstallation> {
-    let metadata = tokio::fs::symlink_metadata(path)
+    // Keep the bounded stream and hashing on one blocking worker. A cold
+    // plugin can otherwise require thousands of runtime handoffs per file.
+    let path = path.to_owned();
+    let expected = expected.to_owned();
+    tokio::task::spawn_blocking(move || hash_file(&path, &expected, max))
         .await
-        .map_err(|_| InvalidInstallation)?;
+        .map_err(|_| InvalidInstallation)?
+}
+
+fn hash_file(path: &Path, expected: &str, max: u64) -> Result<(), InvalidInstallation> {
+    let metadata = std::fs::symlink_metadata(path).map_err(|_| InvalidInstallation)?;
     if !plain(&metadata) || !metadata.is_file() || metadata.len() == 0 || metadata.len() > max {
         return Err(InvalidInstallation);
     }
-    let mut reader = tokio::fs::File::open(path)
-        .await
+    let mut reader = std::fs::File::open(path)
         .map_err(|_| InvalidInstallation)?
         .take(max + 1);
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 16384];
     let mut total = 0;
     loop {
-        let read = reader
-            .read(&mut buffer)
-            .await
-            .map_err(|_| InvalidInstallation)?;
+        let read = reader.read(&mut buffer).map_err(|_| InvalidInstallation)?;
         if read == 0 {
             break;
         }

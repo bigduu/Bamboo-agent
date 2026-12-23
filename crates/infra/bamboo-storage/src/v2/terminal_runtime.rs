@@ -855,6 +855,23 @@ impl SessionStoreV2 {
         guards: &Arc<DefaultWriterGuards>,
     ) -> io::Result<(Session, Option<Box<Session>>)> {
         let path = self.abs_path_from_rel(rel);
+        let previous = Self::read_effective_runtime_sidecar_at(
+            &path.join(super::super::RUNTIME_SIDECAR_FILE),
+            &incoming.id,
+        )
+        .await?;
+        self.normalize_terminal_from_previous(Box::new(incoming.clone()), rel, guards, previous)
+            .await
+    }
+
+    pub(in crate::v2) async fn normalize_terminal_from_previous(
+        &self,
+        incoming: Box<Session>,
+        rel: &str,
+        guards: &Arc<DefaultWriterGuards>,
+        previous: Option<Box<Session>>,
+    ) -> io::Result<(Session, Option<Box<Session>>)> {
+        let path = self.abs_path_from_rel(rel);
         let bound_fence = guards
             .root_actor
             .as_ref()
@@ -867,14 +884,9 @@ impl SessionStoreV2 {
             });
         let successor_startup =
             bound_fence.is_some_and(|fence| incoming.host_run_id() != Some(fence.run_id.as_str()));
-        let previous = Self::read_effective_runtime_sidecar_at(
-            &path.join(super::super::RUNTIME_SIDECAR_FILE),
-            &incoming.id,
-        )
-        .await?;
         let latest = previous.as_deref();
-        let mut observed_incoming = incoming.clone();
-        if incoming.kind == SessionKind::Child {
+        let mut observed_incoming = *incoming;
+        if observed_incoming.kind == SessionKind::Child {
             observed_incoming
                 .metadata
                 .remove("runtime.reconciled_terminal_generation");
@@ -887,7 +899,7 @@ impl SessionStoreV2 {
                 );
             }
         }
-        if incoming.kind == bamboo_domain::SessionKind::Root {
+        if observed_incoming.kind == bamboo_domain::SessionKind::Root {
             if let Some(proof) = guards
                 .root_actor
                 .as_ref()

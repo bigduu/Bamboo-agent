@@ -171,7 +171,7 @@ pub async fn execute_tool(
     enforce_plan_tool_gate(session_flags, &call.function.name)?;
 
     let root_tools = app_state.tools_for(crate::tools::ToolSurface::Root);
-    let available_tool_schemas = root_tools.list_tools();
+    let available_tool_schemas = std::sync::Arc::<[_]>::from(root_tools.list_tools());
     let result = root_tools
         .execute_with_context(
             &call,
@@ -187,7 +187,7 @@ pub async fn execute_tool(
                 }),
                 tool_call_id: &call.id,
                 event_tx: None,
-                available_tool_schemas: Some(available_tool_schemas.as_slice()),
+                available_tool_schemas: Some(&available_tool_schemas),
                 bypass_permissions: session_flags.bypass_permissions,
                 auto_approve_permissions: session_flags.auto_approve_permissions,
                 plan_read_only: session_flags.plan_read_only,

@@ -249,6 +249,8 @@ async fn regular(path: &Path, limit: usize) -> io::Result<Vec<u8>> {
     }
     let bytes = if super::history_log::is_main(path) {
         cold_main::read_bounded(path, limit).await?
+    } else if super::joint_runtime::is_side(path) {
+        super::joint_runtime::read(path).await?
     } else {
         fs::read(path).await?
     };
