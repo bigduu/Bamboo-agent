@@ -325,6 +325,18 @@ pub(super) fn select_request_tool_schemas<'a>(
     Ok(selected)
 }
 
+/// A Child already has an assignment. At the parent, use the existing run
+/// counter for create attempts, recorded after dispatch. It survives context
+/// compression and cannot promote a tool in the same batch as the first spawn.
+/// This is a presentation hint only, never evidence that a Child exists.
+pub(super) fn has_team_context(session: &Session) -> bool {
+    session.kind == SessionKind::Child
+        || session
+            .agent_runtime_state
+            .as_ref()
+            .is_some_and(|state| state.round.total_subagents_spawned > 0)
+}
+
 pub(in crate::runtime::runner) fn fallback_tool_is_resident(session: &Session, name: &str) -> bool {
     ClassifiedToolIdentity::from_schema_name(name)
         .is_some_and(|tool| tool.loading_class() == CapabilityLoadingClass::Core)
@@ -332,6 +344,7 @@ pub(in crate::runtime::runner) fn fallback_tool_is_resident(session: &Session, n
             // These controls have runtime contracts for delegation, private
             // steps, active goals and suspended/legacy loops.
             "SubAgent" => session.supervisor_incarnation_id().is_none(),
+            "team_board" => has_team_context(session),
             "Task" | "update_goal" | "loop_control" | "ExitPlanMode" => true,
             "skills_list" | "skills_read" => {
                 session.kind == SessionKind::Root && !session.model_orchestration_only_enabled()

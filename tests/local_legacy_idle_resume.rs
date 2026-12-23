@@ -241,17 +241,27 @@ fn expected_parent_project_work_guide(
 
 // This live observation must not be mistaken for an extra Inbox admission.
 // Validate the entire bounded runtime frame before excluding it from the probe.
-fn parent_capabilities_index(messages: &[Value]) -> Option<usize> {
+fn parent_capabilities_index(messages: &[Value], schemas: &[ToolSchema]) -> Option<usize> {
+    let has_tool = |name| schemas.iter().any(|schema| schema.function.name == name);
+    let board = if has_tool("team_board") {
+        "callable"
+    } else if has_tool(bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME) {
+        "discoverable"
+    } else {
+        return None;
+    };
     let mut found = messages.iter().enumerate().filter_map(|(index, message)| {
         let text = message["content"].as_str()?;
         let data = text.split_once("Current Session capabilities: ")?.1;
         let facts = serde_json::Deserializer::from_str(data).into_iter::<Value>().next()?.ok()?;
         if message["role"] != "user" || facts["role"] != "root"
             || facts["depth"] != 0 || facts["scope"] != "project_session"
-            || facts["SubAgent.create"] != "callable" || facts.to_string().len() > 640
+            || facts["SubAgent.create"] != "callable" || facts["team_board"] != board
+            || facts.to_string().len() > 640
         { return None; }
         let mut content = format!("Current Session capabilities: {facts}");
-        if facts["session_message.send"] == "discoverable" {
+        content.push_str(" For related assignments, consider team_board to search, post or claim an offer, or share findings.");
+        if facts["session_message.send"] == "discoverable" || board == "discoverable" {
             content.push_str(" Load a discoverable tool by exact name with discover_capabilities alone, then call it next round.");
         }
         content.push_str(" The Host checks each target and action.");
@@ -356,7 +366,7 @@ async fn model_response(body: web::Json<Value>, probe: web::Data<ProviderProbe>)
             EnhancedPromptBuilder::build(None, &schemas, &GuideBuildContext::default()),
         )
         .render_runtime_context_text();
-        let Some(capabilities_index) = parent_capabilities_index(messages) else {
+        let Some(capabilities_index) = parent_capabilities_index(messages, &schemas) else {
             return unexpected_request(
                 &probe,
                 &body,

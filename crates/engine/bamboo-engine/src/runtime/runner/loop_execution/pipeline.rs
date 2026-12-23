@@ -10635,6 +10635,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn team_board_discovery_after_delegation_in_the_real_loop() {
+        use crate::session_app::approval_replay::framework_fixture::FixtureTools;
+        struct TeamProvider(AtomicUsize);
+        #[async_trait::async_trait]
+        impl LLMProvider for TeamProvider {
+            async fn capability_loading_mode(
+                &self,
+                _: &str,
+                required: Option<&str>,
+            ) -> CapabilityLoadingMode {
+                assert!(required.is_none());
+                CapabilityLoadingMode::StickyFallback
+            }
+            async fn chat_stream(
+                &self,
+                _: &[Message],
+                tools: &[bamboo_agent_core::tools::ToolSchema],
+                _: Option<u32>,
+                _: &str,
+            ) -> Result<LLMStream, LLMError> {
+                let round = self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let offered = |name| tools.iter().any(|s| s.function.name == name);
+                assert!(offered("SubAgent"));
+                assert_eq!(offered("team_board"), round > 0);
+                let chunk = match round {
+                    0 => LLMChunk::ToolCalls(vec![activation_call(
+                        "delegate",
+                        "SubAgent",
+                        r#"{"intent":"chat","message":"Review the evidence"}"#,
+                    )]),
+                    1 => LLMChunk::ToolCalls(vec![activation_call(
+                        "coordinate",
+                        "team_board",
+                        r#"{"action":"search"}"#,
+                    )]),
+                    _ => LLMChunk::Token("Review complete.".into()),
+                };
+                Ok(Box::pin(stream::iter([Ok(chunk), Ok(LLMChunk::Done)])))
+            }
+        }
+        let mut session = Session::new("team-delegation", "model");
+        session.add_message(Message::user("Delegate a review"));
+        let tools = FixtureTools::new(&["SubAgent", "team_board"]);
+        let mut state = e2e_loop_state(&session.id);
+        let (tx, _rx) = tokio::sync::mpsc::channel(256);
+        let complete = super::run_pipeline(
+            &mut session,
+            &tx,
+            Arc::new(TeamProvider(AtomicUsize::new(0))),
+            tools.clone(),
+            &tokio_util::sync::CancellationToken::new(),
+            &mut delegation_loop_config(),
+            &mut state,
+        )
+        .await
+        .unwrap();
+        assert!(complete);
+        assert_eq!(tools.invocations(), ["SubAgent", "team_board"]);
+    }
+
+    #[tokio::test]
     async fn repeated_subagent_failures_stop_native_run_and_a_fresh_run_resets_the_guard() {
         use std::sync::atomic::Ordering;
         let mut session = Session::new("delegation-failure-loop", "model");
