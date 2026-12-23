@@ -1325,16 +1325,16 @@ mod process_tests {
     }
 
     #[tokio::test]
-    async fn prompt_for_contrast_is_scoped_and_once_only() {
+    async fn headless_foreground_successes_are_counted_without_assumption_reminders() {
         let _environment = environment();
         let owner = format!("contrast-{}", uuid::Uuid::new_v4());
         let scope = Arc::new(ExecCommandScope::headless(&owner));
-        for (who, cmd, prompt) in [
-            ("unrelated", "true", false),
-            (&owner, "false", false),
-            (&owner, "true", false),
-            (&owner, "true", true),
-            (&owner, "true", false),
+        for (who, cmd) in [
+            ("unrelated", "true"),
+            (&owner, "false"),
+            (&owner, "true"),
+            (&owner, "true"),
+            (&owner, "true"),
         ] {
             let result = payload(
                 scope
@@ -1342,8 +1342,13 @@ mod process_tests {
                     .await
                     .unwrap(),
             );
-            assert_eq!(result.get("assumption_request").is_some(), prompt);
+            assert!(result.get("assumption_request").is_none());
+            assert!(result.get("assumption_check").is_none());
         }
+        let stats = scope.assumption_summary();
+        assert_eq!(stats["foreground_successes"], 3);
+        assert_eq!(stats["submitted"], 0);
+        assert_eq!(stats["prompted"], false);
     }
 
     #[tokio::test]

@@ -332,9 +332,16 @@ test("documentation routing uses the actual merge and never skips embedded Markd
   assert.equal(classify(firstMerge, secondMerge).stdout.trim(), "false");
   assert.notEqual(classify(base, secondMerge).status, 0);
   assert.equal(classify(base, firstMerge, "--github-output").stdout.trim(),
-    "docs_only=true\ntargeted_tests=[]\nobserver_e2e=false\ncargo_preflight=false");
+    "docs_only=true\nrelease_replay=full\ntargeted_tests=[]\nobserver_e2e=false\ncargo_preflight=false");
 
   const cases = [
+    ["src/lib.rs", [], false, "rust-source-only"],
+    ["tests/chat.rs", [], false, "rust-source-only"],
+    ["scripts/tests/fixtures/main-authority-ci-v6.yml", [], false],
+    ["scripts/tests/main-authority-bootstrap-fixture.cjs", [], false],
+    ["scripts/main-release-admission.py", [], false],
+    [".github/workflows/publish-crate.yml", ["release-cargo-isolation"], false],
+    ["unknown/file.rs", [], false],
     ["Cargo.lock", ["jiandu-registry"], true],
     ["Cargo.toml", [], true],
     ["crates/infra/bamboo-storage/Cargo.toml", [], true],
@@ -342,13 +349,13 @@ test("documentation routing uses the actual merge and never skips embedded Markd
     [".cargo/config.toml", [], true],
     ["rust-toolchain.toml", [], true],
     ["scripts/check-msrv.py", [], true],
-    ["crates/infra/bamboo-storage/src/v2/host_root_create.rs", ["root-birth-lint"], false],
-    ["crates/engine/bamboo-engine/src/session_app/child_session/planner_artifact.rs", ["planner-lint"], false],
-    ["crates/core/bamboo-domain/src/observer_subscription.rs", ["observer-lint"], false],
+    ["crates/infra/bamboo-storage/src/v2/host_root_create.rs", ["root-birth-lint"], false, "rust-source-only"],
+    ["crates/engine/bamboo-engine/src/session_app/child_session/planner_artifact.rs", ["planner-lint"], false, "rust-source-only"],
+    ["crates/core/bamboo-domain/src/observer_subscription.rs", ["observer-lint"], false, "rust-source-only"],
     ["scripts/release-cargo-upload.cjs", ["release-cargo-isolation"], false],
     [".github/workflows/ci.yml", ["jiandu-registry", "root-birth-lint", "planner-lint", "observer-lint", "release-cargo-isolation"], true],
   ];
-  for (const [index, [file, checks, cargoPreflight]] of cases.entries()) {
+  for (const [index, [file, checks, cargoPreflight, replay = "full"]] of cases.entries()) {
     const branch = "scope-" + index;
     const before = git("rev-parse", "HEAD");
     git("checkout", "-qb", branch);
@@ -360,14 +367,65 @@ test("documentation routing uses the actual merge and never skips embedded Markd
     const result = classify(before, git("rev-parse", "HEAD"), "--github-output");
     assert.equal(result.status, 0, result.stderr);
     assert.deepEqual(result.stdout.trim().split("\n"), [
-      "docs_only=false", "targeted_tests=" + JSON.stringify(checks),
+      "docs_only=false", "release_replay=" + replay, "targeted_tests=" + JSON.stringify(checks),
       "observer_e2e=" + checks.includes("observer-lint"), "cargo_preflight=" + cargoPreflight,
     ], file);
   }
 
+  // Moving an input into src/ must include the deletion at its original path.
+  const beforeRename = git("rev-parse", "HEAD");
+  git("checkout", "-qb", "move-fixture");
+  git("mv", "scripts/tests/fixtures/main-authority-ci-v6.yml", "src/renamed.rs");
+  git("commit", "-qm", "move fixture");
+  git("checkout", "-q", "main");
+  git("merge", "--no-ff", "-qm", "move fixture", "move-fixture");
+  const mixed = classify(beforeRename, git("rev-parse", "HEAD"), "--github-output");
+  assert.equal(mixed.status, 0, mixed.stderr);
+  assert.match(mixed.stdout, /^release_replay=full$/m);
+
   const manual = classify("--manual");
   assert.equal(manual.status, 0, manual.stderr);
   assert.match(manual.stdout, /^cargo_preflight=true$/m);
+  assert.match(manual.stdout, /^release_replay=full$/m);
+});
+
+test("Quick Checks skip only historical replay for a confirmed source-only Dev PR", () => {
+  const quick = job(ci, "quick-checks");
+  const step = quick.split("      - name: Test fast workflow and release policies\n")[1].split("\n      - ")[0];
+  assert.ok(job(ci, "validation-source").includes("release_replay: ${{ steps.scope.outputs.release_replay }}"));
+  assert.ok(step.includes("RELEASE_REPLAY: ${{ needs.validation-source.outputs.release_replay }}"));
+  assert.match(step, /if: needs.validation-source.outputs.docs_only == 'false'/);
+  const command = script(step);
+  for (const [event, scope, replay] of [
+    ["pull_request", "rust-source-only", false],
+    ["pull_request", "full", true],
+    ["pull_request", "", true],
+    ["pull_request", "unknown", true],
+    ["workflow_dispatch", "rust-source-only", true],
+  ]) {
+    const result = spawnSync("bash", ["-c", 'node() { printf "%s\\n" "$@"; }\n' + command], {
+      encoding: "utf8", env: { ...process.env, GITHUB_EVENT_NAME: event, GITHUB_BASE_REF: "dev", RELEASE_REPLAY: scope },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const [reason, flag, ...suites] = result.stdout.trim().split("\n");
+    assert.match(reason, replay ? /Running all historical/ : /Skipping historical.*only Rust sources/);
+    assert.equal(flag, "--test");
+    for (const file of ["ci-policy", "ci-routing", "crate-release", "sidecar-release"]) {
+      assert.ok(suites.includes("scripts/" + file + ".test.cjs"));
+    }
+    assert.equal(suites.includes("scripts/crate-release-replay.test.cjs"), replay);
+  }
+});
+
+test("protected release controller always replays after authentication and before the frozen checkout", () => {
+  const publisher = job(read(".github/workflows/publish-crate.yml"), "automatic");
+  const replay = "      - name: Replay historical release admission on the protected controller\n" +
+    "        run: node --test scripts/crate-release-replay.test.cjs\n";
+  const verify = publisher.indexOf('bamboo-release-controller/scripts/release-source.cjs"');
+  const checkout = publisher.indexOf('ref: ${{ steps.source.outputs.revision }}');
+  assert.ok(verify > 0 && verify < publisher.indexOf(replay));
+  assert.ok(publisher.indexOf(replay) < checkout && checkout < publisher.indexOf('crate-release.cjs" plan'));
+  assert.doesNotMatch(publisher, /continue-on-error:/);
 });
 
 test("Validation Source preflights only relevant or unknown Cargo graphs and reports failures", t => {

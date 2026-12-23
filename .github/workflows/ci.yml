@@ -84,6 +84,7 @@ jobs:
       full: ${{ steps.source.outputs.full }}
       feature: ${{ steps.source.outputs.feature }}
       docs_only: ${{ steps.scope.outputs.docs_only }}
+      release_replay: ${{ steps.scope.outputs.release_replay }}
       shell_sandbox: ${{ steps.scope.outputs.shell_sandbox }}
       observer_e2e: ${{ steps.scope.outputs.observer_e2e }}
       targeted_tests: ${{ steps.scope.outputs.targeted_tests }}
@@ -214,7 +215,19 @@ jobs:
 
       - name: Test fast workflow and release policies
         if: needs.validation-source.outputs.docs_only == 'false'
-        run: node --test scripts/ci-policy.test.cjs scripts/crate-release.test.cjs scripts/ci-routing.test.cjs scripts/sidecar-release.test.cjs scripts/test-groups.test.cjs scripts/run-feature-tests.test.cjs scripts/native-test-owner.test.cjs scripts/docker-publish.test.cjs scripts/npm-release.test.cjs
+        env:
+          RELEASE_REPLAY: ${{ needs.validation-source.outputs.release_replay }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          set -- scripts/crate-release-replay.test.cjs
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_BASE_REF" == dev && "$RELEASE_REPLAY" == rust-source-only ]]; then
+            echo "Skipping historical release replays because the tested Dev merge changes only Rust sources."
+            set --
+          else
+            echo "Running all historical release replays."
+          fi
+          node --test scripts/ci-policy.test.cjs scripts/crate-release.test.cjs scripts/ci-routing.test.cjs scripts/sidecar-release.test.cjs scripts/test-groups.test.cjs scripts/run-feature-tests.test.cjs scripts/native-test-owner.test.cjs scripts/docker-publish.test.cjs scripts/npm-release.test.cjs "$@"
 
       - name: Test Supervisor driver and owned loopback process binding
         if: needs.validation-source.outputs.docs_only == 'false'

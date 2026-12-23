@@ -248,3 +248,49 @@ for a short reply at 1, 10 and 35 MiB. It excludes sidecars, indexes,
 filesystem metadata and device write amplification. Full saves still
 serialize and compare history. Use the checkpoint benchmark above for
 end-to-end latency.
+
+## Paired Agent Team runs
+
+Run the offline checks on Python 3.9+ with
+`python3 -B -m unittest discover -s scripts/tests -p test_team_benchmark.py`.
+The test uses synthetic local traffic and temporary executables. It requires no
+provider account.
+
+For a live comparison, select two trusted POSIX Bamboo binaries with the same
+build profile. Configure an OpenAI Chat Completions endpoint with the environment
+variables `BAMBOO_OPENAI_BASE_URL`, `BAMBOO_OPENAI_MODEL` and
+`BAMBOO_OPENAI_API_KEY`. Use HTTPS or a loopback HTTP server. The provider must
+support tools, streaming usage and low reasoning effort. The following command
+makes billable requests. Use a dedicated machine or sandbox for model execution.
+The temporary homes and workspace separate trial state but do not sandbox code.
+
+```sh
+python3 -B scripts/team_benchmark.py --live --old /path/to/base/bamboo \
+  --new /path/to/candidate/bamboo --cases sum join reuse limit --pairs 4 \
+  --timeout 180 --max-requests 22 --output /tmp/team-comparison.jsonl
+```
+
+The default is one pair per case. Four pairs across four cases run 32 sessions,
+up to 704 upstream completions. Each pair shares a generated Chinese prompt,
+working files and expected answer. Order alternates per case. A fresh CLI home
+uses a temporary loopback bearer. Only the local metering process needs the
+upstream key. The meter forwards completions for the selected model and offers
+that model for discovery. Use a stable route and check the returned model names.
+
+- `sum` aggregates paid records and `join` computes a cross-file total.
+- `reuse` requires a successful follow-up to the original member after both
+  results arrive. That member must read the adjustment file on reactivation.
+- `limit` uses one native Root slot for two members. The binaries keep their
+  own default queue policy. Compare this case separately from the others.
+
+The output must be a new file. JSON lines contain the binary fingerprints,
+one row per run and a per-case summary. `correct` checks normal completion and
+the exact RESULT line. `passed` also requires two members dispatched before
+the first wait, with successful model receipts, completion events and separate
+ownership of the input reads. A successful Root Read fails this check. CLI wall time includes startup and shutdown. Compare
+`both_passed_seconds` to avoid treating early failures as speedups.
+`tokens` includes auxiliary calls and cached input exactly once. Missing gateway
+usage or unmatched confirmed receipt counts leave this value null. Only pairs
+with both totals enter the mean. Root and Child subtotals cover confirmed
+receipts only. Check coverage before using them. A failed trial or missing
+total yields a nonzero exit after the summary. No raw model text is exported.
