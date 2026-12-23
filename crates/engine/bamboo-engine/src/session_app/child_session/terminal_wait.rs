@@ -191,9 +191,6 @@ fn observation(parent: &Session, child: &Session, launch: Option<&Launch>) -> Op
     else {
         return unverified();
     };
-    if delivered(parent, &source, text) {
-        return Some(json!({"already_delivered":true}));
-    }
     // Do not attribute a retry, reused member, replacement lifetime or an
     // updated assignment to the original chat, even if the IDs coincide.
     if !launch.is_some_and(|l| {
@@ -206,7 +203,13 @@ fn observation(parent: &Session, child: &Session, launch: Option<&Launch>) -> Op
         || child.is_child_launch_cancelled(1)
         || child.has_runtime_wait()
         || child.last_run_error().is_some()
-        || text.len() > ANSWER_BYTES
+    {
+        return fallback();
+    }
+    if delivered(parent, &source, text) {
+        return Some(json!({"already_delivered":true}));
+    }
+    if text.len() > ANSWER_BYTES
         || source
             .result_message_id
             .as_ref()

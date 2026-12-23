@@ -207,11 +207,16 @@ fn prior_inspection_needs_the_exact_complete_current_final() {
 
 #[test]
 fn no_inline_for_stale_seal_reuse_changed_assignment_or_oversize_result() {
-    let (parent, child) = fixture("WEST_OK");
+    let (mut parent, child) = fixture("WEST_OK");
+    let original = current(&parent, &child).unwrap();
+    parent.add_message(tool_receipt("wait", json!({"results":[original]})));
+    assert_eq!(current(&parent, &child).unwrap()["already_delivered"], true);
     let mut changed = child.clone();
     changed.messages.last_mut().unwrap().content = "forged".into();
     let mut retry = child.clone();
     retry.advance_child_launch_generation().unwrap();
+    let mut cancelled = child.clone();
+    cancelled.cancel_child_launch_generation();
     let mut updated = child.clone();
     updated
         .metadata
@@ -220,7 +225,7 @@ fn no_inline_for_stale_seal_reuse_changed_assignment_or_oversize_result() {
     replacement.created_at += chrono::Duration::minutes(5);
     ChildCompletionSource::prepare(&mut replacement, "new-run", &Default::default());
     assert_eq!(current(&parent, &changed).unwrap()["verified"], false);
-    for other in [retry, updated, replacement] {
+    for other in [retry, cancelled, updated, replacement] {
         assert_eq!(
             current(&parent, &other),
             Some(json!({"target":"west","status":"completed","inspect":"result"}))
