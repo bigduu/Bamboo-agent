@@ -867,22 +867,4 @@ mod tests {
             "expected LLMError::Auth for invalid key"
         );
     }
-
-    // ========== MODEL REQUIREMENT ARCHITECTURE TESTS ==========
-    // These tests ensure the design principle:
-    // "Provider must not have a default model field or with_model() method"
-
-    /// Test: GeminiProvider does NOT have with_model() method
-    #[test]
-    fn gemini_provider_has_no_with_model_method() {
-        let provider = GeminiProvider::new("test_key");
-
-        // Available builder method:
-        let provider = provider.with_base_url("https://custom.api.com");
-
-        // There is NO .with_model("gemini-pro") method
-        // Model is passed to chat_stream() as a parameter
-
-        assert_eq!(provider.base_url, "https://custom.api.com");
-    }
 }

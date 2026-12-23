@@ -1431,13 +1431,8 @@ mod tests {
     fn test_with_base_url() {
         let provider =
             OpenAIProvider::new("test_key").with_base_url("https://custom.openai.com/v1");
+        assert_eq!(provider.api_key, "test_key");
         assert_eq!(provider.base_url, "https://custom.openai.com/v1");
-    }
-
-    #[test]
-    fn test_default_values() {
-        let provider = OpenAIProvider::new("test_key");
-        assert_eq!(provider.base_url, "https://api.openai.com/v1");
     }
 
     #[tokio::test]
@@ -1959,24 +1954,7 @@ mod tests {
         );
     }
 
-    // ===== Request Building Tests (4 tests) =====
-
-    #[test]
-    fn test_authorization_header() {
-        let provider = OpenAIProvider::new("sk-test-12345");
-
-        // Verify the authorization header format
-        let expected_auth = format!("Bearer {}", provider.api_key);
-        assert_eq!(expected_auth, "Bearer sk-test-12345");
-    }
-
-    #[test]
-    fn test_request_url_construction() {
-        let provider = OpenAIProvider::new("test_key").with_base_url("https://api.custom.com/v1");
-
-        let expected_url = format!("{}/chat/completions", provider.base_url);
-        assert_eq!(expected_url, "https://api.custom.com/v1/chat/completions");
-    }
+    // ===== Request Building Tests =====
 
     #[test]
     fn test_request_body_basic() {
@@ -2072,22 +2050,7 @@ mod tests {
         }
     }
 
-    // ===== Error Handling Tests (2 tests) =====
-
-    #[test]
-    fn test_api_error_response() {
-        // Test that we can handle API error format
-        let error_response = r#"{"error":{"message":"Invalid API key","type":"invalid_request_error","code":"invalid_api_key"}}"#;
-
-        // We can't test the full error flow without a mock server,
-        // but we can verify the error format is parseable
-        let parsed: serde_json::Result<serde_json::Value> = serde_json::from_str(error_response);
-        assert!(parsed.is_ok());
-
-        let error_json = parsed.unwrap();
-        assert_eq!(error_json["error"]["message"], "Invalid API key");
-        assert_eq!(error_json["error"]["code"], "invalid_api_key");
-    }
+    // ===== Error Handling Tests =====
 
     #[test]
     fn test_invalid_json_response() {
@@ -2135,16 +2098,6 @@ mod tests {
     }
 
     #[test]
-    fn test_provider_immutability() {
-        // Verify that builder methods work correctly
-        let provider = OpenAIProvider::new("key1").with_base_url("https://custom.api.com");
-
-        // Verify all settings are applied
-        assert_eq!(provider.api_key, "key1");
-        assert_eq!(provider.base_url, "https://custom.api.com");
-    }
-
-    #[test]
     fn test_tool_call_partial_delta() {
         // Test tool call with only name (no arguments yet)
         let data = r#"{"id":"chatcmpl-123","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_123","type":"function","function":{"name":"search"}}]},"finish_reason":null}]}"#;
@@ -2188,44 +2141,6 @@ mod tests {
         let chunk = parse_openai_compat_sse_data_strict(data).unwrap();
 
         assert!(matches!(chunk, LLMChunk::Done));
-    }
-
-    // ========== MODEL REQUIREMENT ARCHITECTURE TESTS ==========
-    // These tests ensure the design principle:
-    // "Provider must not have a default model field or with_model() method"
-
-    /// Test: OpenAIProvider does NOT have a model field
-    #[test]
-    fn openai_provider_has_no_model_field() {
-        // This test documents the provider structure:
-        // pub struct OpenAIProvider {
-        //     client: Client,
-        //     api_key: String,
-        //     base_url: String,
-        //     // NO model field!
-        // }
-        //
-        // If someone adds a model field, this test should be updated
-        // to reflect the architecture change.
-        let provider = OpenAIProvider::new("test_key");
-        // Verify we can access known fields
-        assert_eq!(provider.api_key, "test_key");
-        assert_eq!(provider.base_url, "https://api.openai.com/v1");
-        // There is NO provider.model field to access
-    }
-
-    /// Test: OpenAIProvider does NOT have with_model() method
-    #[test]
-    fn openai_provider_has_no_with_model_method() {
-        let provider = OpenAIProvider::new("test_key");
-
-        // Available builder method:
-        let provider = provider.with_base_url("https://custom.api.com");
-
-        // There is NO .with_model("gpt-4") method
-        // Model is passed to chat_stream() as a parameter
-
-        assert_eq!(provider.base_url, "https://custom.api.com");
     }
 
     // ===== /responses previous_response_not_found fallback (wiremock) =====

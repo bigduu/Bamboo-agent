@@ -378,6 +378,7 @@ mod tests {
 
     #[test]
     fn is_safe_workflow_name_accepts_allowlisted_names() {
+        assert!(is_safe_workflow_name(&"a".repeat(255)));
         for ok in [
             "my-workflow",
             "workflow_123",
@@ -390,6 +391,23 @@ mod tests {
             "工作流",
             "ワークフロー",
             "العربية",
+            "my-workflow_01",
+            "workflow.v2",
+            "Workflow Name",
+            "workflow-1",
+            "workflow_2",
+            "workflow.3",
+            "workflow 4",
+            "Workflow5",
+            "123",
+            "Z",
+            "1",
+            "12345",
+            "MyWorkflow",
+            "my-workflow_v2.3 test",
+            "你好",
+            "αβγ",
+            "τρόπος",
         ] {
             assert!(is_safe_workflow_name(ok), "{ok:?} should be accepted");
         }
@@ -410,19 +428,47 @@ mod tests {
             "workflow@2.0",    // not in allowlist
             "workflow#1",      // not in allowlist
             "workflow$var",    // not in allowlist
-            "workflow*",       // not in allowlist
             "workflow+test",   // not in allowlist
             "🚀-workflow",     // emoji is not alphanumeric
             " workflow",       // leading whitespace
             "workflow ",       // trailing whitespace
             "\tworkflow",      // control char + leading whitespace
             "work\u{0}flow",   // null byte
-            "CON",             // reserved Windows name
             "nul.md",          // reserved Windows name (stem)
+            "../secret",
+            "folder/name",
+            "line\nbreak",
+            " null\0byte",
+            "nul.txt",
+            "   ",
+            "\t",
+            "\n",
+            " workflow ",
+            "path/to/workflow",
+            "path\\to\\workflow",
+            "a/b",
+            "a\\b",
+            "a..b",
+            "test..workflow",
+            "\x01",
+            "work\x02flow",
+            "test\x1F",
+            "\x7F",
+            "workflow@home",
+            "test™",
         ] {
             assert!(!is_safe_workflow_name(bad), "{bad:?} should be rejected");
         }
-        // Over-length is rejected.
+        for ch in "!$%&*+=|?[]{}()<>,:;©®€".chars() {
+            assert!(!is_safe_workflow_name(&format!("workflow{ch}")), "{ch}");
+        }
+        for name in [
+            "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+            "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        ] {
+            assert!(!is_safe_workflow_name(name), "{name}");
+            assert!(!is_safe_workflow_name(&format!("{name}.txt")), "{name}.txt");
+        }
         assert!(!is_safe_workflow_name(&"a".repeat(256)));
     }
 

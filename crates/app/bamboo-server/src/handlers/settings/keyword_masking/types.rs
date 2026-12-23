@@ -33,172 +33,38 @@ pub(super) fn map_validation_errors(errors: Vec<(usize, String)>) -> Vec<Validat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bamboo_config::keyword_masking::{KeywordEntry, MatchType};
+    use serde_json::json;
 
-    fn create_test_entry(pattern: &str) -> KeywordEntry {
-        KeywordEntry {
-            pattern: pattern.to_string(),
-            match_type: MatchType::Exact,
-            enabled: true,
+    #[test]
+    fn keyword_masking_response_preserves_entries_on_the_wire() {
+        let exact = json!({"pattern": "test", "match_type": "exact", "enabled": true});
+        let regex = json!({"pattern": "[0-9]+", "match_type": "regex", "enabled": false});
+        for entries in [vec![], vec![exact.clone()], vec![exact, regex]] {
+            let wire = json!({"entries": entries});
+            let response: KeywordMaskingResponse = serde_json::from_value(wire.clone()).unwrap();
+            let rebuilt = KeywordMaskingResponse::new(response.entries);
+            assert_eq!(serde_json::to_value(rebuilt).unwrap(), wire);
         }
     }
 
     #[test]
-    fn keyword_masking_response_new_creates_response_with_entries() {
-        let entries = vec![create_test_entry("secret"), create_test_entry("password")];
-
-        let response = KeywordMaskingResponse::new(entries.clone());
-
-        assert_eq!(response.entries.len(), 2);
-        assert_eq!(response.entries[0].pattern, "secret");
-        assert_eq!(response.entries[1].pattern, "password");
-    }
-
-    #[test]
-    fn keyword_masking_response_new_with_empty_entries() {
-        let entries: Vec<KeywordEntry> = vec![];
-        let response = KeywordMaskingResponse::new(entries);
-
-        assert_eq!(response.entries.len(), 0);
-    }
-
-    #[test]
-    fn keyword_masking_response_new_preserves_single_entry() {
-        let entry = create_test_entry("test");
-
-        let response = KeywordMaskingResponse::new(vec![entry.clone()]);
-
-        assert_eq!(response.entries.len(), 1);
-        assert_eq!(response.entries[0].pattern, entry.pattern);
-        assert_eq!(response.entries[0].enabled, entry.enabled);
-    }
-
-    #[test]
-    fn keyword_masking_response_can_be_serialized() {
-        let entries = vec![create_test_entry("secret")];
-
-        let response = KeywordMaskingResponse::new(entries);
-        let json = serde_json::to_string(&response);
-
-        assert!(json.is_ok());
-        assert!(json.unwrap().contains("secret"));
-    }
-
-    #[test]
-    fn keyword_masking_response_can_be_deserialized() {
-        let json = r#"{"entries":[{"pattern":"test","match_type":"exact","enabled":true}]}"#;
-        let response: Result<KeywordMaskingResponse, _> = serde_json::from_str(json);
-
-        assert!(response.is_ok());
-        let response = response.unwrap();
-        assert_eq!(response.entries.len(), 1);
-        assert_eq!(response.entries[0].pattern, "test");
-    }
-
-    #[test]
-    fn validation_error_can_be_serialized() {
-        let error = ValidationError {
-            index: 3,
-            message: "Duplicate keyword".to_string(),
-        };
-
-        let json = serde_json::to_string(&error);
-
-        assert!(json.is_ok());
-        let json_str = json.unwrap();
-        assert!(json_str.contains("3"));
-        assert!(json_str.contains("Duplicate keyword"));
-    }
-
-    #[test]
-    fn validation_error_can_be_deserialized() {
-        let json = r#"{"index":7,"message":"Empty keyword"}"#;
-        let error: Result<ValidationError, _> = serde_json::from_str(json);
-
-        assert!(error.is_ok());
-        let error = error.unwrap();
-        assert_eq!(error.index, 7);
-        assert_eq!(error.message, "Empty keyword");
-    }
-
-    #[test]
-    fn map_validation_errors_converts_empty_vector() {
-        let errors: Vec<(usize, String)> = vec![];
-        let result = map_validation_errors(errors);
-
-        assert_eq!(result.len(), 0);
-    }
-
-    #[test]
-    fn map_validation_errors_converts_single_error() {
-        let errors = vec![(0, "Empty keyword".to_string())];
-        let result = map_validation_errors(errors);
-
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0].index, 0);
-        assert_eq!(result[0].message, "Empty keyword");
-    }
-
-    #[test]
-    fn map_validation_errors_converts_multiple_errors() {
-        let errors = vec![
-            (0, "Empty keyword".to_string()),
-            (2, "Duplicate keyword".to_string()),
-            (5, "Invalid replacement".to_string()),
-        ];
-        let result = map_validation_errors(errors);
-
-        assert_eq!(result.len(), 3);
-        assert_eq!(result[0].index, 0);
-        assert_eq!(result[1].index, 2);
-        assert_eq!(result[2].index, 5);
-    }
-
-    #[test]
     fn map_validation_errors_preserves_order() {
-        let errors = vec![
-            (10, "Error at 10".to_string()),
-            (1, "Error at 1".to_string()),
-            (5, "Error at 5".to_string()),
-        ];
-        let result = map_validation_errors(errors);
-
-        // Order should be preserved
-        assert_eq!(result[0].index, 10);
-        assert_eq!(result[1].index, 1);
-        assert_eq!(result[2].index, 5);
-    }
-
-    #[test]
-    fn map_validation_errors_handles_large_index() {
-        let errors = vec![(1000000, "Large index".to_string())];
-        let result = map_validation_errors(errors);
-
-        assert_eq!(result[0].index, 1000000);
-    }
-
-    #[test]
-    fn map_validation_errors_handles_empty_message() {
-        let errors = vec![(3, "".to_string())];
-        let result = map_validation_errors(errors);
-
-        assert_eq!(result[0].message, "");
-    }
-
-    #[test]
-    fn map_validation_errors_handles_unicode_message() {
-        let errors = vec![(1, "错误消息 🎯".to_string())];
-        let result = map_validation_errors(errors);
-
-        assert_eq!(result[0].message, "错误消息 🎯");
-    }
-
-    #[test]
-    fn map_validation_errors_handles_long_message() {
-        let long_message = "This is a very long error message. ".repeat(20);
-        let errors = vec![(0, long_message.clone())];
-        let result = map_validation_errors(errors);
-
-        assert_eq!(result[0].message, long_message);
+        assert!(map_validation_errors(vec![]).is_empty());
+        let message = "错误消息 🎯".repeat(100);
+        let errors = map_validation_errors(vec![
+            (1_000_000, message.clone()),
+            (0, String::new()),
+            (5, "Duplicate keyword".into()),
+        ]);
+        let wire = json!([
+            {"index": 1_000_000, "message": message},
+            {"index": 0, "message": ""},
+            {"index": 5, "message": "Duplicate keyword"},
+        ]);
+        assert_eq!(serde_json::to_value(&errors).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<Vec<ValidationError>>(wire).unwrap(),
+            errors
+        );
     }
 }

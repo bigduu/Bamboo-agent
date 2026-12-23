@@ -641,7 +641,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // No change to the feature gates or additive cases.
 // #4696 packs compact Child message previews under existing budgets.
 // The default Engine and Server tests cover the existing test-utils gates.
-const FEATURE_SOURCE_SHA256 = "e0a7838e8c31b88ec430dca61441fd30352466d73d9d2b2993a4b9814fddc457";
+const FEATURE_SOURCE_SHA256 = "ef52d66912e6d3d0988bb8dd719e70b8c5401a6c84bbb3b178ce736ec05bbf67";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
