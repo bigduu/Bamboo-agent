@@ -141,6 +141,9 @@ pub enum ClientFrame {
     /// answers with [`BrokerFrame::Connected`]. Replaces the HTTP `/v1/agents`
     /// registry discover for schedulable worker selection (Phase 3).
     ListConnected { role: String },
+    /// Connected workers of this role admitting FencedRun from this peer.
+    /// A separate request keeps role presence independent of dispatch rights.
+    ListFencedRunDestinations { role: String },
     /// Internal exact-target query; scoped policy must allow the role's
     /// presence and Run delivery to this mailbox.
     ObserveHost {

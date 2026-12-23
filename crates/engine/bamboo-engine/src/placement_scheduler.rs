@@ -36,6 +36,68 @@ impl PlacementScheduler {
         &self.registry
     }
 
+    /// Discover only destinations usable by the actual dispatch protocol.
+    /// Re-observation and reservation at dispatch remain mandatory.
+    pub(crate) async fn select_pool_worker(
+        &self,
+        query: &mut BrokerClient,
+        mut request: HostPlacementRequest,
+        attempt: &mut crate::external_agents::pool_decision::Attempt<'_>,
+    ) -> Result<String, PlacementSchedulerError> {
+        use bamboo_domain::{HostPlacementIntent, PlacementBlocker};
+        let HostPlacementIntent::Pool { pool_id } = &request.intent else {
+            return Err(PlacementSchedulerError::Unavailable);
+        };
+        let candidates = query.list_fenced_run_destinations(pool_id).await?;
+        attempt.candidates(candidates.len());
+        if candidates.is_empty() {
+            let present = query.list_connected(pool_id).await?;
+            attempt.reject(if present.is_empty() {
+                PlacementBlocker::NoMatchingRole
+            } else {
+                PlacementBlocker::RouteUnavailable
+            });
+            return Err(PlacementSchedulerError::Unavailable);
+        }
+        let mut selected: Option<(String, usize, u16)> = None;
+        for mailbox in candidates {
+            let Some(observed) = query.observe_host_capacity(&mailbox, pool_id).await? else {
+                attempt.reject(PlacementBlocker::RouteUnavailable);
+                continue;
+            };
+            if !observed.environment_lease_v1 {
+                attempt.reject(PlacementBlocker::Environment);
+                continue;
+            }
+            let Ok(host) = self
+                .observe_scoped_host(
+                    query,
+                    &observed.host_ref,
+                    &mailbox,
+                    pool_id,
+                    Duration::seconds(110),
+                )
+                .await
+            else {
+                attempt.reject(PlacementBlocker::RouteUnavailable);
+                continue;
+            };
+            request.now = Utc::now();
+            if !attempt.eligible(&request, &host) {
+                continue;
+            }
+            let load = host.active_slots(request.now);
+            if selected.as_ref().is_none_or(|(_, old_load, old_slots)| {
+                load * usize::from(*old_slots) < *old_load * usize::from(host.max_slots)
+            }) {
+                selected = Some((mailbox, load, host.max_slots));
+            }
+        }
+        selected
+            .map(|(mailbox, _, _)| mailbox)
+            .ok_or(PlacementSchedulerError::Unavailable)
+    }
+
     /// Observe through a scoped broker peer and CAS the connection generation.
     /// Project/trust/workspace/tool/network policy and slot capacity must be
     /// present in the broker's operator PeerPolicy. Legacy or self-described
@@ -153,6 +215,7 @@ mod tests {
     async fn scoped_broker(
         dir: &Path,
         attested: bool,
+        tools: &[&str],
     ) -> (
         String,
         std::path::PathBuf,
@@ -171,14 +234,14 @@ mod tests {
                 "placement_class":"remote","project_ids":["project-a"],
                 "allow_unscoped_project":false,"trust_zone":"trusted",
                 "workspace_labels":["clean-git"],
-                "executors":["bamboo-runtime"],"tools":["Glob"],
+                "executors":["bamboo-runtime"],"tools":tools,
                 "network_zones":["internal"],"network_isolation":true
             });
         }
         let policy = json!({"peers":[
             {"credential":PARENT_TOKEN,"host":"trusted-parent","mailbox":"parent",
              "role":"host","expires_at":expiry,
-             "destinations":[{"mailbox":"worker","kinds":["run"]}],
+             "destinations":[{"mailbox":"worker","kinds":["run","fenced_run"]}],
              "cancel":[],"presence":["worker"]},
             worker
         ]});
@@ -244,9 +307,174 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_pool_explains_a_tool_rejection_and_rechecks_capacity_after_repair() {
+        use crate::external_agents::pool_decision::Decisions;
+        use bamboo_domain::PlacementBlocker;
+        let decisions = Decisions::default();
+        for restored in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut tools = vec!["Glob"];
+            if restored {
+                tools.push("session_message.send");
+            }
+            let (url, cert, server) = scoped_broker(dir.path(), true, &tools).await;
+            let tls = || Some(client_config_trusting_cert(&cert).unwrap());
+            let mut worker = BrokerClient::connect_with_tls(
+                &url,
+                agent("worker", "worker"),
+                WORKER_TOKEN,
+                tls(),
+            )
+            .await
+            .unwrap();
+            worker.subscribe_environment_lease_v1().await.unwrap();
+            let mut parent =
+                BrokerClient::connect_with_tls(&url, agent("parent", "host"), PARENT_TOKEN, tls())
+                    .await
+                    .unwrap();
+            wait_for_worker(&mut parent).await;
+            let scheduler = PlacementScheduler::new(
+                FileHostRegistry::new(dir.path().join("home"))
+                    .await
+                    .unwrap(),
+            );
+            let mut request = placement(Utc::now());
+            request.intent = HostPlacementIntent::Pool {
+                pool_id: "worker".into(),
+            };
+            request.required_tools.insert("session_message.send".into());
+            let mut attempt = decisions.begin("reviewer", "worker");
+            let result = scheduler
+                .select_pool_worker(&mut parent, request.clone(), &mut attempt)
+                .await;
+            if !restored {
+                assert!(result.is_err());
+                drop(attempt);
+                let denied = decisions.last().unwrap();
+                assert_eq!(
+                    denied.blockers,
+                    BTreeSet::from([PlacementBlocker::MissingTools])
+                );
+                assert_eq!(
+                    denied.missing_tools,
+                    BTreeSet::from(["session_message.send".to_string()])
+                );
+                assert_eq!(denied.eligible, 0);
+                assert!(!denied.dispatched && denied.worker_label.is_none());
+                let body = serde_json::to_string(&denied).unwrap();
+                for private in [
+                    PARENT_TOKEN,
+                    WORKER_TOKEN,
+                    "trusted-worker",
+                    &url,
+                    "child-a",
+                    "run-a",
+                ] {
+                    assert!(!body.contains(private));
+                }
+                assert!(tokio::time::timeout(
+                    std::time::Duration::from_millis(100),
+                    worker.next_message()
+                )
+                .await
+                .is_err());
+            } else {
+                let selected = result.unwrap();
+                assert_eq!(selected, "worker");
+                let host = scheduler
+                    .registry()
+                    .inspect_host("trusted-worker")
+                    .await
+                    .unwrap()
+                    .unwrap();
+                for (field, expected) in [
+                    ("workspace", PlacementBlocker::Workspace),
+                    ("trust", PlacementBlocker::Trust),
+                    ("network", PlacementBlocker::Environment),
+                    ("role", PlacementBlocker::NoMatchingRole),
+                ] {
+                    let mut rejected = request.clone();
+                    match field {
+                        "workspace" => rejected.workspace_label = Some("other".into()),
+                        "trust" => rejected.trust_zone = "other".into(),
+                        "network" => rejected.network_zone = Some("other".into()),
+                        _ => {
+                            rejected.intent = HostPlacementIntent::Pool {
+                                pool_id: "other".into(),
+                            }
+                        }
+                    }
+                    assert_eq!(rejected.blocker(&host), Some(expected));
+                    assert!(!rejected.eligible(&host));
+                }
+                // Keep rejected candidates distinct from the eventual winner.
+                let mut mixed = decisions.begin("reviewer", "worker");
+                mixed.candidates(2);
+                let mut missing = host.clone();
+                missing.capabilities.tools.remove("session_message.send");
+                assert!(!mixed.eligible(&request, &missing));
+                assert!(mixed.eligible(&request, &host));
+                let mut child = bamboo_domain::Session::new("mixed", "test");
+                mixed.dispatched(&mut child, Some("Allowed".into()));
+                let summary = decisions.last().unwrap();
+                assert_eq!((summary.candidates, summary.eligible), (2, 1));
+                assert!(summary.dispatched);
+                assert_eq!(
+                    summary.blockers,
+                    BTreeSet::from([PlacementBlocker::MissingTools])
+                );
+
+                let lease = scheduler.reserve(request.clone()).await.unwrap();
+                // Losing the route before a delivery receipt cannot establish execution.
+                drop(attempt);
+                let aborted = decisions.last().unwrap();
+                assert!(!aborted.dispatched && aborted.worker_label.is_none());
+                assert_eq!(aborted.eligible, 1);
+                assert_eq!(
+                    aborted.blockers,
+                    BTreeSet::from([PlacementBlocker::RouteUnavailable])
+                );
+                assert!(aborted.missing_tools.is_empty());
+                let mut second = decisions.begin("reviewer", "worker");
+                assert!(scheduler
+                    .select_pool_worker(&mut parent, request.clone(), &mut second)
+                    .await
+                    .is_err());
+                drop(second);
+                assert_eq!(
+                    decisions.last().unwrap().blockers,
+                    BTreeSet::from([PlacementBlocker::AtCapacity])
+                );
+                scheduler.registry().release_slot(&lease).await.unwrap();
+                drop(worker);
+                tokio::time::timeout(std::time::Duration::from_secs(3), async {
+                    while !parent.list_connected("worker").await.unwrap().is_empty() {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                let mut departed = decisions.begin("reviewer", "worker");
+                assert!(scheduler
+                    .select_pool_worker(&mut parent, request, &mut departed)
+                    .await
+                    .is_err());
+                drop(departed);
+                let gone = decisions.last().unwrap();
+                assert_eq!(
+                    gone.blockers,
+                    BTreeSet::from([PlacementBlocker::NoMatchingRole])
+                );
+                assert!(!gone.dispatched && gone.worker_label.is_none());
+            }
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
     async fn scoped_broker_policy_registers_current_generation_and_fences_reconnect() {
         let dir = tempfile::tempdir().unwrap();
-        let (url, cert, server) = scoped_broker(dir.path(), true).await;
+        let (url, cert, server) = scoped_broker(dir.path(), true, &["Glob"]).await;
         let tls = || Some(client_config_trusting_cert(&cert).unwrap());
         let mut worker =
             BrokerClient::connect_with_tls(&url, agent("worker", "worker"), WORKER_TOKEN, tls())
@@ -319,7 +547,7 @@ mod tests {
     #[tokio::test]
     async fn legacy_scoped_peer_has_no_capacity_grant() {
         let dir = tempfile::tempdir().unwrap();
-        let (url, cert, server) = scoped_broker(dir.path(), false).await;
+        let (url, cert, server) = scoped_broker(dir.path(), false, &[]).await;
         let tls = || Some(client_config_trusting_cert(&cert).unwrap());
         let mut worker =
             BrokerClient::connect_with_tls(&url, agent("worker", "worker"), WORKER_TOKEN, tls())
