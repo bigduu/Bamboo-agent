@@ -100,6 +100,9 @@ pub(super) fn regular_bytes(path: &Path) -> Result<Vec<u8>> {
             usize::MAX,
         )?);
     }
+    if super::joint_runtime::is_side(path) {
+        return Ok(super::joint_runtime::resolve(path, bytes)?);
+    }
     Ok(bytes)
 }
 

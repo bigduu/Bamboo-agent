@@ -1130,6 +1130,128 @@ fn resolve_workspace_cwd(workspace: &Path, workdir: Option<&str>) -> Result<Path
     Ok(canonical)
 }
 
+/// Scheduling hint only. The ordinary mutating classification, admission,
+/// permission checks, command accounting and launch path still apply.
+pub fn independent_observation(arguments: &str) -> bool {
+    observation_access(arguments).is_some()
+}
+
+pub fn observation_access(arguments: &str) -> Option<crate::parallel::Access> {
+    if !cfg!(unix) || evaluation::enabled() || !matches!(ProjectShell::from_host(None), Ok(None)) {
+        return None;
+    }
+    // Exhaustive by design. New command options need a scheduling decision.
+    let Ok(ExecCommandArgs {
+        cmd,
+        assumption: None,
+        service: false,
+        interactive: false,
+        retain_output: false,
+        workdir: _,
+        yield_time_ms: _,
+        max_output_tokens: _,
+    }) = serde_json::from_str(arguments)
+    else {
+        return None;
+    };
+    (cmd.len() <= MAX_COMMAND_BYTES && literal_observation(&cmd)).then(|| {
+        match cmd.split_ascii_whitespace().next() {
+            Some(
+                "/bin/sleep" | "/usr/bin/sleep" | "/bin/pwd" | "/usr/bin/whoami" | "/usr/bin/uname"
+                | "/bin/uname",
+            ) => crate::parallel::Access::Independent,
+            _ => crate::parallel::Access::WorkspaceRead,
+        }
+    })
+}
+
+// Only fixed system utilities with literal operands. Never infer independence
+// from a basename, a permission allow rule or a shell pipeline.
+fn literal_observation(cmd: &str) -> bool {
+    if !cmd
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b" /._-".contains(&b))
+    {
+        return false;
+    }
+    let mut words = cmd.split_ascii_whitespace();
+    match words.next() {
+        Some("/bin/pwd" | "/usr/bin/whoami" | "/usr/bin/uname" | "/bin/uname") => {
+            words.next().is_none()
+        }
+        Some("/bin/sleep" | "/usr/bin/sleep") => {
+            words.next().is_some_and(|n| {
+                n.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+                    && n.parse::<f64>().is_ok_and(|v| v.is_finite())
+            }) && words.next().is_none()
+        }
+        Some("/bin/ls" | "/usr/bin/ls") => words.all(|w| {
+            !w.starts_with('-') || (w.len() > 1 && w[1..].bytes().all(|b| b"laAdh1".contains(&b)))
+        }),
+        // Reading file contents could consume a FIFO or shared device.
+        // Restrict file operands to metadata queries.
+        Some("/usr/bin/stat" | "/usr/bin/readlink" | "/bin/readlink") => {
+            words.next().is_some_and(|w| !w.starts_with('-')) && words.all(|w| !w.starts_with('-'))
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn observation_scheduling_is_narrow_and_never_grants_read_only_authority() {
+    for command in [
+        "/bin/pwd",
+        "/bin/sleep 0.2",
+        "/bin/ls -la src",
+        "/usr/bin/stat Cargo.toml",
+        "/usr/bin/readlink a",
+    ] {
+        assert!(literal_observation(command), "{command}");
+        let args = json!({"cmd":command});
+        assert_eq!(
+            ExecCommandTool.classify(&args),
+            bamboo_agent_core::ToolClass::MUTATING_SERIAL
+        );
+    }
+    for command in [
+        "sleep 1",
+        "./cat a",
+        "/bin/cat -",
+        "/bin/cat a b",
+        "/usr/bin/wc input.pipe",
+        "/usr/bin/stat -f file",
+        "/bin/ls --recursive",
+        "/bin/cat a > b",
+        "/bin/ls; touch x",
+        "/bin/ls | sh",
+        "/bin/ls $(pwd)",
+        "/bin/ls *",
+        "/bin/ls\n/bin/pwd",
+        "/bin/sleep 1 &",
+        "/bin/sleep 0.1 0.2",
+        "/usr/bin/tail -f log",
+        "git status",
+        "mcp call a",
+    ] {
+        assert!(!literal_observation(command), "{command}");
+    }
+    for key in [
+        "interactive",
+        "retain_output",
+        "service",
+        "unknown",
+        "intent",
+        "acceptance",
+        "assumption",
+        "adapt",
+    ] {
+        let mut args = json!({"cmd":"/bin/pwd"});
+        args[key] = json!(true);
+        assert!(!independent_observation(&args.to_string()));
+    }
+}
+
 #[derive(Default)]
 pub struct ExecCommandTool;
 

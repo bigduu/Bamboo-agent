@@ -316,80 +316,175 @@ fn typed_projection(session: &bamboo_domain::Session) -> Option<Vec<u8>> {
 }
 
 // Dirty shared mappings can change without a new timestamp or vnode event.
-// Keep the validated bytes only for the lifetime of this writer proof and
+// Keep the validated bytes for at most the active execution and
 // compare every byte of a fresh read. Never wait for cache capacity while
 // holding physical locks. The budget spans all simultaneous writers.
 static PROOF_BYTES: Semaphore = Semaphore::const_new(64 * 1024 * 1024);
 
 struct CheckedMain {
+    path: PathBuf,
+    manifest_len: usize,
     logs: Vec<super::history_log::CheckedLog>,
     bytes: Vec<u8>,
     fields: Vec<u8>,
+    // Only framed Main has a separate validated, hydrated representation.
+    // Retain bytes rather than a second mutable Session. Charge their actual
+    // capacity to the same shared budget as the physical proof.
+    hydrated: Option<Vec<u8>>,
     _budget: SemaphorePermit<'static>,
 }
 
+/// A writer is bound to one Main. Readers pin an immutable generation
+/// without holding a map lock through I/O or deserialization. A generation
+/// is evidence about bytes, never a permission grant.
 #[derive(Clone, Default)]
-pub(super) struct ProofCache(
-    Arc<std::sync::Mutex<std::collections::HashMap<PathBuf, CheckedMain>>>,
-);
+pub(super) struct ProofCache(Arc<arc_swap::ArcSwapOption<CheckedMain>>);
+
+#[derive(Clone, Copy)]
+pub(super) enum ProofView {
+    Snapshot,
+    Fields,
+}
+
+impl CheckedMain {
+    fn matches(&self, raw: &[u8]) -> bool {
+        self.bytes == raw && self.logs.iter().all(|log| log.current().unwrap_or(false))
+    }
+}
 
 impl ProofCache {
+    /// Reuse only an already checked framed Main, never fill a writer proof
+    /// from an unlocked control read. Contention and misses use the bounded
+    /// sidecar decoder. The marker and live tool proof are checked separately.
+    pub(super) fn linked_fields(
+        &self,
+        path: &Path,
+        raw: &[u8],
+        limit: usize,
+    ) -> Option<bamboo_domain::Session> {
+        if std::env::var_os("BAMBOO_DISABLE_ACTOR_PROOF_CACHE").is_some() {
+            return None;
+        }
+        let entry = self.0.load_full().filter(|e| e.path == path)?;
+        // Preserve the bounded runtime read even if the execution also
+        // retained a much larger transcript for its next full checkpoint.
+        if entry.hydrated.is_none()
+            || entry.manifest_len > limit
+            || entry.logs.iter().map(|log| log.weight()).sum::<usize>() > limit
+            || !entry.matches(raw)
+        {
+            return None;
+        }
+        serde_json::from_slice(&entry.fields).ok()
+    }
+
+    /// Always materialize the whole transcript for reconciliation. Populate
+    /// this writer's proof at the same time so a later unchanged fence only
+    /// needs to compare the exact physical generation and stream prefixes.
+    #[cfg(test)]
+    pub(super) fn snapshot(&self, path: &Path) -> io::Result<bamboo_domain::Session> {
+        self.load(path, ProofView::Snapshot)
+    }
+
     /// Only for checks that discard the transcript. A snapshot or message
-    /// consumer must use full_session even when this proof has a cache hit.
+    /// consumer must use snapshot even when this proof has a cache hit.
     pub(super) fn fields(&self, path: &Path) -> io::Result<bamboo_domain::Session> {
+        self.load(path, ProofView::Fields)
+    }
+
+    pub(super) fn load(&self, path: &Path, view: ProofView) -> io::Result<bamboo_domain::Session> {
         if !std::fs::symlink_metadata(path)?.is_file() {
             return Err(io::Error::other("expected regular Main"));
         }
-        let bytes = cold_main::decode(std::fs::read(path)?)?;
+        let raw = std::fs::read(path)?;
         if std::env::var_os("BAMBOO_DISABLE_ACTOR_PROOF_CACHE").is_some() {
-            return full_session(&super::history_log::hydrate(path, bytes, usize::MAX)?);
+            return Self::uncached(path, raw);
         }
-        self.read(path, bytes, &PROOF_BYTES)
+        self.read(path, raw, &PROOF_BYTES, view)
+    }
+
+    fn uncached(path: &Path, raw: Vec<u8>) -> io::Result<bamboo_domain::Session> {
+        full_session(&super::history_log::hydrate(
+            path,
+            cold_main::decode(raw)?,
+            usize::MAX,
+        )?)
     }
 
     fn read(
         &self,
         path: &Path,
-        bytes: Vec<u8>,
+        raw: Vec<u8>,
         budget: &'static Semaphore,
+        view: ProofView,
     ) -> io::Result<bamboo_domain::Session> {
-        let Ok(mut entries) = self.0.try_lock() else {
-            return full_session(&super::history_log::hydrate(path, bytes, usize::MAX)?);
-        };
-        if let Some(entry) = entries.get(path) {
-            if entry.bytes == bytes && entry.logs.iter().all(|log| log.current().unwrap_or(false)) {
-                return Ok(serde_json::from_slice(&entry.fields)?);
+        // Re-read the entire frame sequence and referenced physical prefixes
+        // at every fence. Only an exact byte match can skip decompression.
+        if let Some(entry) = self.0.load_full().filter(|e| e.path == path) {
+            if entry.matches(&raw) {
+                let bytes = match view {
+                    ProofView::Fields => Some(&entry.fields),
+                    ProofView::Snapshot => entry.hydrated.as_ref(),
+                };
+                if let Some(bytes) = bytes {
+                    tracing::debug!(target:"bamboo.session_persistence", phase="main_generation_reused",
+                        snapshot=matches!(view, ProofView::Snapshot),
+                        "Matched Main and every committed history prefix");
+                    return Ok(serde_json::from_slice(bytes)?);
+                }
             }
-            entries.remove(path);
+            // Release obsolete capacity without evicting a concurrent successor.
+            self.0.compare_and_swap(&Some(entry), None);
         }
-        let mut logs = Vec::new();
-        let hydrated = if memchr::memmem::find(&bytes, b"_bamboo_jsonl_v1").is_some() {
-            Some(super::history_log::checked(path, bytes.clone(), &mut logs)?)
+        let archived = cold_main::is_archived(&raw);
+        let framed = !archived && raw.contains(&0);
+        let manifest = if archived {
+            Some(cold_main::decode(raw.clone())?)
+        } else if framed {
+            Some(super::checkpoint_log::decode_log(
+                &raw,
+                cold_main::MAX_ARCHIVE_MAIN_BYTES,
+            )?)
         } else {
             None
         };
-        let full = hydrated.as_deref().unwrap_or(&bytes);
+        let mut logs = Vec::new();
+        let bytes = manifest.as_deref().unwrap_or(&raw);
+        let manifest_len = bytes.len();
+        let hydrated = if memchr::memmem::find(bytes, b"_bamboo_jsonl_v1").is_some() {
+            Some(super::history_log::checked(
+                path,
+                manifest.unwrap_or_else(|| raw.clone()),
+                &mut logs,
+            )?)
+        } else {
+            manifest
+        };
+        let full = hydrated.as_deref().unwrap_or(&raw);
         let session = full_session(full)?;
-        if full.len() < 64 * 1024 || compact_main::section_length(full).is_err() {
+        if (!framed && full.len() < 64 * 1024) || compact_main::section_length(full).is_err() {
             return Ok(session);
         }
         let Some(fields) = typed_projection(&session) else {
             return Ok(session);
         };
+        let hydrated = if framed { hydrated } else { None };
         let weight = logs.iter().fold(
-            bytes.capacity().saturating_add(fields.capacity()),
+            raw.capacity()
+                .saturating_add(fields.capacity())
+                .saturating_add(hydrated.as_ref().map_or(0, Vec::capacity)),
             |n, log| n.saturating_add(log.weight()),
         );
         if let Ok(permit) = budget.try_acquire_many(u32::try_from(weight).unwrap_or(u32::MAX)) {
-            entries.insert(
-                path.to_owned(),
-                CheckedMain {
-                    logs,
-                    bytes,
-                    fields,
-                    _budget: permit,
-                },
-            );
+            self.0.store(Some(Arc::new(CheckedMain {
+                path: path.to_owned(),
+                manifest_len,
+                logs,
+                bytes: raw,
+                fields,
+                hydrated,
+                _budget: permit,
+            })));
         }
         Ok(session)
     }

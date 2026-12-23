@@ -6,6 +6,7 @@ impl SqliteMetricsStorage {
     pub(super) async fn apply_mutations(
         &self,
         mutations: Vec<MetricsWrite>,
+        writer: Option<&collector_writer::WriterSlot>,
     ) -> MetricsResult<Vec<MetricsResult<()>>> {
         let mut results = Vec::with_capacity(mutations.len());
         let mut mutations = mutations.into_iter();
@@ -18,10 +19,38 @@ impl SqliteMetricsStorage {
                 return Ok(results);
             }
             let path = self.db_path.clone();
+            let writer = writer.cloned();
+            let submitted = std::time::Instant::now();
             let completed = tokio::task::spawn_blocking(move || {
                 #[cfg(test)]
                 batch_probe::task_started(&path);
-                apply_segment(&path, segment)
+                let started = std::time::Instant::now();
+                let items = segment.len();
+                let mut connection = writer.as_ref().and_then(|slot| slot.take(&path));
+                let reused = connection.is_some();
+                let results = apply_segment(&path, segment, &mut connection);
+                let written = std::time::Instant::now();
+                let retained = match (writer, connection) {
+                    (Some(slot), Some(connection)) if results.iter().all(Result::is_ok) => {
+                        slot.put(&path, connection)
+                    }
+                    (_, other) => {
+                        drop(other);
+                        false
+                    }
+                };
+                tracing::debug!(
+                    target: "bamboo.metrics_sqlite",
+                    phase = "metrics_segment",
+                    items,
+                    queue_us = started.duration_since(submitted).as_micros() as u64,
+                    write_us = written.duration_since(started).as_micros() as u64,
+                    release_us = written.elapsed().as_micros() as u64,
+                    failures = results.iter().filter(|result| result.is_err()).count(),
+                    reused, retained,
+                    "SQLite metrics segment finished"
+                );
+                results
             })
             .await
             .map_err(|error| MetricsError::Task(error.to_string()))?;
@@ -30,13 +59,16 @@ impl SqliteMetricsStorage {
     }
 }
 
-fn apply_segment(path: &Path, mutations: Vec<MetricsWrite>) -> Vec<MetricsResult<()>> {
+fn apply_segment(
+    path: &Path,
+    mutations: Vec<MetricsWrite>,
+    connection: &mut Option<Connection>,
+) -> Vec<MetricsResult<()>> {
     let mut results = Vec::with_capacity(mutations.len());
-    let mut connection = None;
     for mutation in mutations {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             if connection.is_none() {
-                connection = Some(open_connection(path)?);
+                *connection = Some(open_connection(path)?);
             }
             let connection = connection.as_ref().expect("connection just opened");
             writes::apply_write_on_connection(connection, mutation)?;

@@ -223,11 +223,10 @@ impl SessionStoreV2 {
                 return Ok(Some(skipped("recent_main")));
             }
         }
-        let stored = bounded_read(&path).await?;
-        if !archived && compact_main::validate_full_main(&stored)?.is_none() {
+        let main = cold_main::decode_async(bounded_read(&path).await?).await?;
+        if !archived && compact_main::validate_full_main(&main)?.is_none() {
             return Ok(Some(skipped("legacy_main")));
         }
-        let main = cold_main::decode_async(stored).await?;
         let source_path = path.clone();
         let main = match tokio::task::spawn_blocking(move || {
             history_log::hydrate(&source_path, main, cold_main::MAX_ARCHIVE_MAIN_BYTES)
@@ -243,6 +242,14 @@ impl SessionStoreV2 {
             return Ok(Some(skipped("small_main")));
         }
         let runtime = bounded_read(&directory.join(RUNTIME_SIDECAR_FILE)).await?;
+        let runtime = if super::joint_runtime::linked(&runtime) {
+            super::joint_runtime::canonical(&super::joint_runtime::project(
+                &serde_json::from_slice(&main)?,
+                &runtime,
+            )?)?
+        } else {
+            runtime
+        };
         let pair = Pair::new(main, runtime)?;
         let session = self.validate_maintenance_pair(id, &relative, &pair).await?;
         if archived && operation == Archive {

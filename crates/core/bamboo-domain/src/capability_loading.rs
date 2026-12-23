@@ -418,25 +418,43 @@ impl EffectiveCallableSet {
         mode: CapabilityLoadingMode,
         loaded_execution_names: impl IntoIterator<Item = &'a str>,
     ) -> Self {
-        let catalog_by_execution_name = catalog
-            .iter()
-            .map(|entry| (entry.execution_name(), entry))
+        Self::from_identities(
+            catalog.iter().map(|entry| &entry.identity),
+            mode,
+            loaded_execution_names,
+        )
+    }
+
+    /// Admission needs only classified registration identities. Preserve exact
+    /// shadowing even for registrations that are currently unavailable.
+    pub fn from_identities<'a, 'b>(
+        identities: impl IntoIterator<Item = &'b ClassifiedToolIdentity>,
+        mode: CapabilityLoadingMode,
+        loaded_execution_names: impl IntoIterator<Item = &'a str>,
+    ) -> Self {
+        let catalog_by_execution_name = identities
+            .into_iter()
+            .map(|identity| (identity.execution_name(), identity.loading_class()))
             .collect::<BTreeMap<_, _>>();
         let catalog_execution_names = catalog_by_execution_name
             .keys()
             .map(|name| (*name).to_string())
             .collect::<BTreeSet<_>>();
 
-        let mut callable_execution_names = catalog
+        let mut callable_execution_names = catalog_by_execution_name
             .iter()
-            .filter(|entry| match mode {
-                CapabilityLoadingMode::LegacyFullCatalog
-                | CapabilityLoadingMode::StickyFallbackForRootChat => entry.is_model_visible(),
-                CapabilityLoadingMode::Progressive | CapabilityLoadingMode::StickyFallback => {
-                    entry.is_initially_visible()
-                }
+            .filter_map(|(&name, &class)| {
+                let visible = match mode {
+                    CapabilityLoadingMode::LegacyFullCatalog
+                    | CapabilityLoadingMode::StickyFallbackForRootChat => {
+                        class != CapabilityLoadingClass::HostOnly
+                    }
+                    CapabilityLoadingMode::Progressive | CapabilityLoadingMode::StickyFallback => {
+                        class == CapabilityLoadingClass::Core
+                    }
+                };
+                visible.then(|| name.to_owned())
             })
-            .map(|entry| entry.execution_name().to_string())
             .collect::<BTreeSet<_>>();
 
         if matches!(
@@ -449,10 +467,9 @@ impl EffectiveCallableSet {
                 }) else {
                     continue;
                 };
-                let Some(entry) = catalog_by_execution_name.get(execution_name.as_str()) else {
-                    continue;
-                };
-                if entry.loading_class() == CapabilityLoadingClass::Deferred {
+                if catalog_by_execution_name.get(execution_name.as_str())
+                    == Some(&CapabilityLoadingClass::Deferred)
+                {
                     callable_execution_names.insert(execution_name);
                 }
             }

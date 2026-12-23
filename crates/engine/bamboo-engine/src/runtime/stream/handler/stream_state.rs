@@ -18,7 +18,7 @@ pub(super) struct StreamAccumulationState {
     reasoning_signature: Option<String>,
     reasoning_signature_invalidated: bool,
     token_count: usize,
-    tool_calls: ToolCallAccumulator,
+    pub(super) tool_calls: ToolCallAccumulator,
     output_tokens: u64,
     thinking_tokens: u64,
     cache_creation_input_tokens: u64,

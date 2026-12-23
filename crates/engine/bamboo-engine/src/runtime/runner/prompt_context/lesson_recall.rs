@@ -8,8 +8,9 @@ use tokio::time::Instant;
 const LOOKUP_BUDGET: Duration = Duration::from_millis(150);
 const RETRY_DELAY: Duration = Duration::from_secs(2);
 
-// One timeout per running agent loop. Never store a result or leave a read
-// running after its deadline. A different input or scope can retry immediately.
+// One timeout per running agent loop. Drop the waiter at its deadline.
+// The transport may finish authentication or drain a private reply.
+// A different input or scope can retry immediately.
 tokio::task_local! {
     static RETRY: Cell<Option<(u64, Instant)>>;
 }

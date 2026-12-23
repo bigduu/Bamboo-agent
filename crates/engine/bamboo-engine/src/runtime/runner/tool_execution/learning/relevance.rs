@@ -26,7 +26,7 @@ impl LessonQuery {
         store: &MemoryStore,
         scope: MemoryScope,
     ) -> std::io::Result<Vec<Lesson>> {
-        let mut items = store.recall_lessons(scope, &self.original).await?;
+        let mut items = store.prompt_lessons(scope, &self.original).await?;
         let mut missing = self.checks.clone();
         items.retain(|item| match native_check(item) {
             None => true,
@@ -47,7 +47,7 @@ impl LessonQuery {
                 .map(|check| check.0)
                 .collect::<Vec<_>>()
                 .join(" ");
-            for item in store.recall_lessons(scope, &terms).await? {
+            for item in store.prompt_lessons(scope, &terms).await? {
                 if native_check(&item).is_some_and(|check| missing.contains(&check))
                     && !items.iter().any(|seen| seen.id == item.id)
                 {
