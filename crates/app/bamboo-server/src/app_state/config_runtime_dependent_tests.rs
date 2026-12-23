@@ -317,6 +317,11 @@ async fn masking_presets_reload_independently_and_keep_reports_clean() {
     assert_eq!(requests.len(), 1);
     let sent = String::from_utf8_lossy(&requests[0].body);
     assert!(sent.contains("[USER_") && !sent.contains("project-code"));
+    let activity = state.provider_registry.masking_activity();
+    assert_eq!(activity.requests, 1);
+    assert_eq!(activity.replacements, 1);
+    assert_eq!(activity.by_category.get("USER"), Some(&1));
+    assert!(state.get_provider().await.masking_activity() == activity);
     let report = {
         let _io = state.config_io_lock.lock().await;
         serde_json::to_value(state.config_application_diagnostics_locked().await).unwrap()
@@ -339,6 +344,9 @@ async fn masking_presets_reload_independently_and_keep_reports_clean() {
         .err()
         .expect("blocked before dispatch");
     assert!(bamboo_llm::masking::is_hold(&error));
+    // A newly published policy replaces the generation. Held requests do
+    // not count as masked dispatch attempts.
+    assert_eq!(state.provider_registry.masking_activity().requests, 0);
     assert!(!error.to_string().contains("project-code"));
     assert_eq!(sink.received_requests().await.unwrap().len(), 1);
     model["keyword_masking"]["presets_v2"]["actions"]["username"] = serde_json::json!("warn");

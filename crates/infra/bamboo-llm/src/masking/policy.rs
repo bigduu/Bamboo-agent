@@ -1,5 +1,7 @@
-//! Request-local policy evaluation. No table of original values is retained.
+//! Request-local policy evaluation. Only an explicitly authorized agent round
+//! can consume a reverse map. Reports and previews never carry that capability.
 use super::{mask_value, Context};
+use super::{restore::Table, Activity};
 use crate::provider::{current_completion_diagnostics, LLMError};
 use bamboo_config::{
     presets::{Action, Category},
@@ -9,11 +11,13 @@ use ring::{hmac, rand::SystemRandom};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 /// A new provider instance, including a policy reload, starts a new key lifetime.
 #[derive(Default)]
 pub(crate) struct ProviderMasking {
     pub(crate) config: KeywordMaskingConfig,
+    pub(crate) activity: super::activity::Counters,
     key: Option<hmac::Key>,
 }
 
@@ -23,14 +27,21 @@ impl From<KeywordMaskingConfig> for ProviderMasking {
             .presets_v2
             .as_ref()
             .and_then(|_| hmac::Key::generate(hmac::HMAC_SHA256, &SystemRandom::new()).ok());
-        Self { config, key }
+        Self {
+            config,
+            key,
+            activity: Default::default(),
+        }
     }
 }
 
 /// Only the engine can supply the admitted conversation incarnation. Correlation
 /// IDs on public provider calls do not grant a shared placeholder scope.
 #[derive(Clone)]
-pub(crate) struct Conversation([u8; 32]);
+pub(crate) struct Conversation {
+    scope: [u8; 32],
+    response: Arc<Mutex<Option<Arc<Table>>>>,
+}
 
 impl Conversation {
     pub(crate) fn new(session: &bamboo_domain::Session) -> Self {
@@ -38,7 +49,24 @@ impl Conversation {
         let mut digest = Sha256::new();
         digest.update(session.created_at.timestamp_micros().to_be_bytes());
         digest.update(session.id.as_bytes());
-        Self(digest.finalize().into())
+        Self {
+            scope: digest.finalize().into(),
+            response: Default::default(),
+        }
+    }
+
+    pub(super) fn current(&self) -> Option<Arc<Table>> {
+        self.response
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(super) fn take(&self) -> Option<Arc<Table>> {
+        self.response
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
     }
 }
 
@@ -105,6 +133,8 @@ pub(super) struct Scan<'a> {
     key: Option<hmac::Key>,
     preview: bool,
     report: Report,
+    activity: Activity,
+    table: Option<Table>,
 }
 
 impl ProviderMasking {
@@ -114,6 +144,13 @@ impl ProviderMasking {
         endpoint: &str,
         model: &str,
     ) -> Result<(), LLMError> {
+        let conversation = current_completion_diagnostics()
+            .filter(|d| d.is_agent_round())
+            .and_then(|d| d.masking_conversation);
+        // Retries replace the previous candidate even when the new request is held.
+        if let Some(scope) = &conversation {
+            scope.take();
+        }
         if !self.config.active() {
             return Ok(());
         }
@@ -128,10 +165,8 @@ impl ProviderMasking {
                 scoped.update(&(part.len() as u64).to_be_bytes());
                 scoped.update(part);
             }
-            if let Some(scope) =
-                current_completion_diagnostics().and_then(|d| d.masking_conversation)
-            {
-                scoped.update(&scope.0);
+            if let Some(scope) = &conversation {
+                scoped.update(&scope.scope);
             } else {
                 scoped.update(uuid::Uuid::new_v4().as_bytes());
             }
@@ -141,13 +176,24 @@ impl ProviderMasking {
         };
         let mut scan = Scan {
             config: &self.config,
-            key,
             preview: false,
+            activity: Activity::default(),
+            table: conversation
+                .as_ref()
+                .and_then(|_| Table::new(&self.config, &self.activity, key.as_ref()?)),
+            key,
             report: Report::default(),
         };
         mask_value(body, &mut scan, Context::Root);
         if let Some(reason) = scan.report.hold {
             return Err(reason.error());
+        }
+        if scan.activity.requests != 0 {
+            self.activity.add(scan.activity);
+            if let Some(scope) = conversation {
+                *scope.response.lock().unwrap_or_else(|e| e.into_inner()) =
+                    scan.table.map(Arc::new);
+            }
         }
         if let Some(p) = &self.config.presets_v2 {
             for (category, count) in scan.report.counts {
@@ -172,6 +218,8 @@ pub fn preview(config: &KeywordMaskingConfig, text: &str) -> Result<Preview, Mas
         config,
         key: Some(key),
         preview: true,
+        activity: Activity::default(),
+        table: None,
         report: Report::default(),
     };
     let value = scan.transform(None, text)?;
@@ -181,7 +229,28 @@ pub fn preview(config: &KeywordMaskingConfig, text: &str) -> Result<Preview, Mas
     })
 }
 
-impl Scan<'_> {
+impl<'a> Scan<'a> {
+    /// Confirm that replay of the *whole* restored value would reproduce the
+    /// exact model bytes. Partial probes are unsafe for anchored regexes,
+    /// adjacent aliases and context-dependent detectors. No counter updates.
+    pub(super) fn verifies(
+        config: &'a KeywordMaskingConfig,
+        key: &hmac::Key,
+        original: &str,
+        wire: &str,
+    ) -> bool {
+        let mut scan = Self {
+            config,
+            key: Some(key.clone()),
+            preview: false,
+            table: Table::new(config, &Default::default(), key),
+            report: Default::default(),
+            activity: Default::default(),
+        };
+        scan.transform(None, original)
+            .is_ok_and(|text| text == wire && !scan.stopped())
+    }
+
     pub(super) fn stopped(&self) -> bool {
         self.report.hold.is_some()
     }
@@ -213,7 +282,9 @@ impl Scan<'_> {
                 self.report.replacements += manual.replacements;
                 Ok(manual.text)
             } else {
-                Ok(self.config.apply_masking(text))
+                let manual = self.config.legacy_wire_masking(text);
+                self.activity.record("MANUAL", manual.replacements);
+                Ok(manual.text)
             };
         };
         let findings = p
@@ -238,14 +309,9 @@ impl Scan<'_> {
             let mut copied = 0;
             for detection in masks {
                 let key = self.key.as_ref().ok_or(MaskingPreviewError::InvalidRule)?;
-                let mut context = hmac::Context::with_key(key);
                 let label = detection.category.label();
-                context.update(label.as_bytes());
-                context.update(&[0]);
-                context.update(text[detection.range.clone()].as_bytes());
-                let token = hex::encode(&context.sign().as_ref()[..12]);
                 masked.push_str(&text[copied..detection.range.start]);
-                masked.push_str(&format!("[{label}_{token}]"));
+                masked.push_str(&alias(key, label, &text[detection.range.clone()]));
                 copied = detection.range.end;
                 if masked.len() > limit {
                     return Err(MaskingPreviewError::TooLarge);
@@ -259,11 +325,6 @@ impl Scan<'_> {
         };
         let masked = render(text, &findings.masks)?;
         self.report.replacements += findings.masks.len();
-        if self.config.entries.is_empty() {
-            return Ok(masked);
-        }
-        // Preserve ordered manual semantics. If a category replacement changes
-        // what a rule could match, never release a newly uncovered fragment.
         let rules = |value: &str| {
             if self.preview {
                 self.config.bounded_masking(value, limit)
@@ -271,23 +332,94 @@ impl Scan<'_> {
                 self.config.bounded_wire_masking(value, limit)
             }
         };
-        let manual = rules(text)?;
-        self.report.replacements += manual.replacements;
-        if findings.masks.is_empty() {
-            return Ok(manual.text);
+        let mut output = masked;
+        let mut combined = false;
+        if !self.config.entries.is_empty() {
+            // Keep ordered manual semantics and the existing overlap safeguard.
+            let manual = rules(text)?;
+            self.report.replacements += manual.replacements;
+            if manual.replacements > 0 {
+                let one_way = if findings.masks.is_empty() {
+                    manual.text
+                } else {
+                    combined = true;
+                    let after_manual = p
+                        .detect_field(field, &manual.text)
+                        .map_err(|_| MaskingPreviewError::InvalidRule)?;
+                    let applied = rules(&output)?.text;
+                    if applied != render(&manual.text, &after_manual.masks)? {
+                        self.activity.record("MANUAL", 1);
+                        return Ok("[MASKED]".to_owned());
+                    }
+                    applied
+                };
+                self.activity.record("MANUAL", manual.replacements);
+                output = if p.restore_replies && self.table.is_some() {
+                    self.manual_aliases(&output, one_way, limit)?
+                } else {
+                    one_way
+                };
+            }
         }
-        if manual.text == text {
-            return Ok(masked);
+        for hit in &findings.masks {
+            self.activity.record(hit.category.label(), 1);
+            if let Some(table) = &mut self.table {
+                let value = &text[hit.range.clone()];
+                let token = alias(self.key.as_ref().unwrap(), hit.category.label(), value);
+                if !combined || output.contains(&token) {
+                    table.insert(token, value, Some(hit.category));
+                }
+            }
         }
-        let combined = rules(&masked)?;
-        let after_manual = p
-            .detect_field(field, &manual.text)
-            .map_err(|_| MaskingPreviewError::InvalidRule)?;
-        if combined.text != render(&manual.text, &after_manual.masks)? {
-            return Ok("[MASKED]".to_owned());
-        }
-        Ok(combined.text)
+        Ok(output)
     }
+
+    fn manual_aliases(
+        &mut self,
+        text: &str,
+        one_way: String,
+        limit: usize,
+    ) -> Result<String, MaskingPreviewError> {
+        let Some(ranges) = self.config.original_mask_ranges(text) else {
+            return Ok(one_way);
+        };
+        let mut check = String::new();
+        let mut result = String::new();
+        let mut copied = 0;
+        let mut originals = Vec::new();
+        for range in ranges {
+            let prefix = &text[copied..range.start];
+            let value = &text[range.clone()];
+            let token = alias(self.key.as_ref().unwrap(), "MANUAL", value);
+            check.push_str(prefix);
+            check.push_str("[MASKED]");
+            result.push_str(prefix);
+            result.push_str(&token);
+            if result.len() > limit {
+                return Ok(one_way);
+            }
+            originals.push((token, value));
+            copied = range.end;
+        }
+        check.push_str(&text[copied..]);
+        result.push_str(&text[copied..]);
+        if check != one_way || result.len() > limit {
+            return Ok(one_way);
+        }
+        for (token, value) in originals {
+            self.table.as_mut().unwrap().insert(token, value, None);
+        }
+        Ok(result)
+    }
+}
+
+fn alias(key: &hmac::Key, label: &str, value: &str) -> String {
+    let mut context = hmac::Context::with_key(key);
+    context.update(label.as_bytes());
+    context.update(&[0]);
+    context.update(value.as_bytes());
+    let token = hex::encode(&context.sign().as_ref()[..12]);
+    format!("[{label}_{token}]")
 }
 
 #[cfg(test)]
