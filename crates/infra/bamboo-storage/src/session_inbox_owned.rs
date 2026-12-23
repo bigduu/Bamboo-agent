@@ -1200,6 +1200,76 @@ impl FileSessionInbox {
         Self::decode_owned_wrapper(&bytes)
     }
 
+    pub(super) async fn ready_discussion_mention(
+        &self,
+        session: &bamboo_domain::Session,
+        limit: usize,
+    ) -> Result<bool, SessionInboxError> {
+        let Some(owner) = self.root_owner.as_ref() else {
+            return Ok(false);
+        };
+        if owner.created_at != session.created_at || owner.fence.actor_id != session.id {
+            return Ok(false);
+        }
+        let run = owner.fence.run_id.as_str();
+        let (dir, filesystem) = self.owned_filesystem(&session.id).await?;
+        let mut entries = Self::queue_entries(&dir, "cur", &filesystem, false).await?;
+        entries.extend(Self::queue_entries(&dir, "new", &filesystem, false).await?);
+        entries.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.cmp(&right.1)));
+        if entries.is_empty() {
+            return Ok(false);
+        }
+        let prefix = Self::read_activation_generation(&dir).await?;
+        let mut budget = crate::ChildOutcomeBudget::from_inbox(self);
+        let now = Utc::now();
+        // Bound even the lookahead. Older entries consume slots conservatively;
+        // a mention never selects itself ahead of the ordinary batch.
+        for (generation, _, path) in entries.into_iter().take(limit) {
+            let (wrapper, lease) = self.read_owned_transport(&path).await?;
+            let intent = Self::activation_intent(&wrapper.body)?;
+            if intent.as_ref().is_some_and(|i| !i.admits_run(Some(run)))
+                || !Self::eligible(
+                    generation,
+                    prefix,
+                    Self::message_activation_intent(&wrapper.body)?,
+                )
+                || lease.as_ref().is_some_and(|l| {
+                    l.retry_after.is_some_and(|t| t > now)
+                        || (l.retry_requested_at.is_none()
+                            && (l.dead_lettered_at.is_some() || l.token.expires_at > now))
+                })
+            {
+                continue;
+            }
+            let envelope = Self::wake_envelope(&wrapper, &session.id)?;
+            if !InputFilter::Ordinary.accepts(&envelope)
+                || envelope.waits_for_successor_of_run(run)
+                || Self::admitted_receipt(&dir, &envelope).await?.is_some()
+            {
+                continue;
+            }
+            let replay = session
+                .messages
+                .iter()
+                .any(|m| bamboo_domain::is_matching_session_message(m, &envelope));
+            let Some(bytes) = budget
+                .admission_bytes(&envelope, replay)
+                .map_err(|_| invalid("invalid Inbox outcome"))?
+            else {
+                break;
+            };
+            budget.record_committed(bytes);
+            if !replay
+                && envelope.is_discussion_mention()
+                && intent.and_then(|i| i.delivery())
+                    == Some(SessionMessageDeliveryIntent::TriggerTurn)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(super) async fn pending_child_outcomes_impl(
         &self,
         target: &str,

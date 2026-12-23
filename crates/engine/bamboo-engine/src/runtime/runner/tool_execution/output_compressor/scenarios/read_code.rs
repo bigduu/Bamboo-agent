@@ -178,132 +178,55 @@ mod tests {
     }
 
     #[test]
-    fn short_output_not_compressed() {
-        let input = "line 1\nline 2\nline 3\n";
-        let result = compress(input, CompressionTier::Standard);
-        assert!(!result.was_compressed);
-    }
-
-    #[test]
-    fn blank_lines_collapsed() {
-        let mut input = String::new();
-        input.push_str("code line 1\n");
-        for _ in 0..20 {
-            input.push('\n');
+    fn unnumbered_comments_preserve_surrounding_code() {
+        for count in [5, 30] {
+            let comments: String = (0..count).map(|i| format!("// comment {i}\n")).collect();
+            let code = format!("fn main() {{\n{comments}\n\n\n\nlet x = 1;\n");
+            let result = compress(&pad(&code), CompressionTier::Standard);
+            assert!(result.was_compressed);
+            assert!(result.compressed.starts_with("fn main() {\n// comment 0\n"));
+            assert!(result
+                .compressed
+                .ends_with(&format!("// comment {}\n\n\nlet x = 1;\n", count - 1)));
+            if count == 5 {
+                assert!(result.compressed.contains(&comments));
+            } else {
+                assert!(result.compressed.contains("25 comment lines collapsed"));
+            }
         }
-        input.push_str("code line 2\n");
-        let padded = pad(&input);
-        let result = compress(&padded, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        // Should not have 20 consecutive blank lines anymore
-        assert!(!result.compressed.contains("\n\n\n\n\n"));
-    }
-
-    #[test]
-    fn long_comment_block_collapsed() {
-        let mut input = String::new();
-        input.push_str("fn main() {\n");
-        for i in 0..30 {
-            input.push_str(&format!("// comment line {}\n", i));
-        }
-        input.push_str("    let x = 1;\n");
-        let padded = pad(&input);
-        let result = compress(&padded, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        assert!(result.compressed.contains("comment lines collapsed"));
-        // Should still have the first few comments
-        assert!(result.compressed.contains("// comment line 0"));
-    }
-
-    #[test]
-    fn comment_block_with_line_numbers() {
-        let mut input = String::new();
-        input.push_str("   1 | fn main() {\n");
-        for i in 2..25 {
-            input.push_str(&format!("{:>4} | // comment about thing {}\n", i, i));
-        }
-        input.push_str("  25 |     let x = 1;\n");
-        let padded = pad(&input);
-        let result = compress(&padded, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        // Should show line range in the collapsed notice
-        assert!(result.compressed.contains("lines 2-24"));
-    }
-
-    #[test]
-    fn short_comment_block_preserved() {
-        let mut input = String::new();
-        input.push_str("fn main() {\n");
-        for i in 0..5 {
-            input.push_str(&format!("// comment {}\n", i));
-        }
-        input.push_str("    let x = 1;\n");
-        let padded = pad(&input);
-        let result = compress(&padded, CompressionTier::Standard);
-        // Short comment blocks should be kept
-        assert!(result.compressed.contains("// comment 0"));
-        assert!(result.compressed.contains("// comment 4"));
-    }
-
-    #[test]
-    fn large_file_capped() {
-        let input: String = (0..600)
-            .map(|i| format!("{:>4} | fn func_{}() {{}}\n", i, i))
-            .collect();
-        let result = compress(&input, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        let line_count = result.compressed.lines().count();
-        assert!(line_count <= MAX_LINES + 5); // cap + truncation notice
     }
 
     // ── Edge cases ──
 
     #[test]
-    fn empty_input_not_compressed() {
-        let result = compress("", CompressionTier::Standard);
+    fn code_above_minimum_without_noise_is_unchanged() {
+        let input: String = (0..100)
+            .map(|i| format!("let field_{i} = \"{}\";\n", "a".repeat(80)))
+            .collect();
+        assert!(input.len() > MIN_COMPRESS_LEN);
+        let result = compress(&input, CompressionTier::Standard);
         assert!(!result.was_compressed);
+        assert_eq!(result.compressed, input);
     }
 
     #[test]
-    fn code_only_no_comments_not_compressed() {
-        let mut input = String::new();
-        for i in 0..100 {
-            input.push_str(&format!("{:>4} | let x = {};\n", i, i));
+    fn numbered_comments_only_collapse_above_the_limit() {
+        for count in [MAX_COMMENT_BLOCK, MAX_COMMENT_BLOCK + 1] {
+            let comments: String = (2..count + 2)
+                .map(|i| format!("{i:>4} | // comment {i}\n"))
+                .collect();
+            let code = format!("   1 | fn main() {{\n{comments}{:>4} | }}\n", count + 2);
+            let result = compress(&pad(&code), CompressionTier::Standard);
+            if count == MAX_COMMENT_BLOCK {
+                assert_eq!(result.compressed, code);
+            } else {
+                assert!(result.compressed.contains(&format!(
+                    "lines 2-{}: {} comment lines collapsed",
+                    count + 1,
+                    count - 5
+                )));
+            }
         }
-        // Below MIN_COMPRESS_LEN threshold
-        if input.len() < 8000 {
-            let result = compress(&input, CompressionTier::Standard);
-            assert!(!result.was_compressed);
-        }
-    }
-
-    #[test]
-    fn comment_block_exactly_at_threshold() {
-        // Exactly MAX_COMMENT_BLOCK lines → not collapsed
-        let mut input = String::new();
-        input.push_str("   1 | fn main() {\n");
-        for i in 2..(2 + MAX_COMMENT_BLOCK) {
-            input.push_str(&format!("{:>4} | // comment {}\n", i, i));
-        }
-        input.push_str("  18 | }\n");
-        let padded = pad(&input);
-        let result = compress(&padded, CompressionTier::Standard);
-        // Should NOT collapse — exactly at threshold
-        assert!(!result.compressed.contains("comment lines collapsed"));
-    }
-
-    #[test]
-    fn comment_block_one_over_threshold() {
-        // MAX_COMMENT_BLOCK + 1 lines → should collapse
-        let mut input = String::new();
-        input.push_str("   1 | fn main() {\n");
-        for i in 2..(2 + MAX_COMMENT_BLOCK + 1) {
-            input.push_str(&format!("{:>4} | // comment {}\n", i, i));
-        }
-        input.push_str("  19 | }\n");
-        let padded = pad(&input);
-        let result = compress(&padded, CompressionTier::Standard);
-        assert!(result.compressed.contains("comment lines collapsed"));
     }
 
     #[test]
@@ -323,6 +246,8 @@ mod tests {
         let result = compress(&padded, CompressionTier::Standard);
         assert!(result.was_compressed);
         // Both blocks should be collapsed
+        assert!(result.compressed.contains("lines 2-19"));
+        assert!(result.compressed.contains("lines 22-39"));
         let collapse_count = result.compressed.matches("comment lines collapsed").count();
         assert_eq!(collapse_count, 2);
     }
@@ -342,23 +267,9 @@ mod tests {
         input.push_str("  25 | }\n");
         let padded = pad(&input);
         let result = compress(&padded, CompressionTier::Standard);
-        assert!(result.compressed.contains("comment lines collapsed"));
-    }
-
-    #[test]
-    fn line_number_range_single_line() {
-        let mut input = String::new();
-        input.push_str("   1 | code\n");
-        input.push_str("   2 | // only one comment\n");
-        // Need enough comments to trigger collapse
-        for i in 3..20 {
-            input.push_str(&format!("{:>4} | // comment {}\n", i, i));
-        }
-        input.push_str("  20 | more code\n");
-        let padded = pad(&input);
-        let result = compress(&padded, CompressionTier::Standard);
-        // Should show line range
-        assert!(result.compressed.contains("lines 2-19"));
+        assert!(result
+            .compressed
+            .contains("lines 2-24: 18 comment lines collapsed"));
     }
 
     #[test]

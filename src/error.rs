@@ -109,25 +109,6 @@ mod tests {
     }
 
     #[test]
-    fn test_bamboo_error_debug() {
-        let err = BambooError::Config("test".to_string());
-        let debug_str = format!("{:?}", err);
-        assert!(debug_str.contains("Config"));
-    }
-
-    #[test]
-    fn test_result_ok() {
-        let result: Result<String> = Ok("success".to_string());
-        assert!(result.is_ok());
-    }
-
-    #[test]
-    fn test_result_err() {
-        let result: Result<String> = Err(BambooError::Config("error".to_string()));
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn test_bamboo_error_io_from() {
         let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "Access denied");
         let bamboo_err = BambooError::from(err);

@@ -73,6 +73,12 @@ enum LoopStatus {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum InboxAttention {
+    BlockedActivation,
+}
+
+#[derive(Serialize)]
 pub(crate) struct PacedLoopRecord {
     id: Uuid,
     prompt: String,
@@ -86,6 +92,8 @@ pub(crate) struct PacedLoopRecord {
     last_run_status: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     next_wakeup_reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    inbox_attention: Option<InboxAttention>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -286,6 +294,7 @@ impl PacedLoopState {
             last_run_id: self.last_run_id.clone(),
             last_run_status: self.last_run_status(session),
             next_wakeup_reason: wakeup.advice.map(|advice| advice.reason.clone()),
+            inbox_attention: None,
         }
     }
 
@@ -467,17 +476,81 @@ impl PacedLoops {
             .ok_or(PacedLoopError::NotFound)
     }
 
+    async fn status(
+        &self,
+        id: &str,
+        router: &bamboo_engine::SessionActivationRouter,
+    ) -> Result<Option<PacedLoopRecord>, PacedLoopError> {
+        let session = {
+            let _guard = self.persistence.acquire_lock(id).await;
+            Self::loaded(id, self.store.load_session_status(id).await)?
+        };
+        let Some(state) = PacedLoopState::read(&session)? else {
+            return Ok(None);
+        };
+        let now = Utc::now();
+        let mut record = state.project(&session, self.host_instance, now);
+        // Never hold the Session lock while checking for an execution owner.
+        // An unavailable observation must not hide a known stopped loop.
+        if matches!(record.state, LoopStatus::Stopped) {
+            record.inbox_attention = tokio::time::timeout(
+                ADMISSION_WAIT,
+                self.inbox_attention(&session, state.id, router, now),
+            )
+            .await
+            .ok()
+            .flatten();
+        }
+        Ok(Some(record))
+    }
+
+    async fn inbox_attention(
+        &self,
+        session: &Session,
+        loop_id: Uuid,
+        router: &bamboo_engine::SessionActivationRouter,
+        now: DateTime<Utc>,
+    ) -> Option<InboxAttention> {
+        use bamboo_storage::v2::TerminalRecoveryCandidate::Inspect;
+
+        let id = &session.id;
+        let entry = self.store.get_index_entry(id).await?;
+        let candidates = self.store.recovery_candidates(&entry).await;
+        let Inspect(Some(version)) = candidates.terminal else {
+            return None;
+        };
+        if !candidates.inbox
+            || !version.blocks_expired_root_reservation(session, now)
+            || !self.inbox.inspect(id).await.ok()?.activation_pending()
+        {
+            return None;
+        }
+        // Recheck the stopped generation and the physical snapshot around the
+        // Inbox read. A replacement or repair invalidates the old observation.
+        let current = self.store.load_session_status(id).await.ok()??;
+        let state = PacedLoopState::read(&current).ok()??;
+        if state.id != loop_id
+            || !state.stopped
+            || !version.blocks_expired_root_reservation(&current, now)
+        {
+            return None;
+        }
+        let latest = self.store.get_index_entry(id).await?;
+        if !matches!(self.store.recovery_candidates(&latest).await.terminal, Inspect(Some(after)) if after == version)
+            || router.has_activation_owner_or_reservation(id).await
+        {
+            return None;
+        }
+        Some(InboxAttention::BlockedActivation)
+    }
+
     async fn apply(
         &self,
         id: &str,
         command: PacedLoopCommand,
     ) -> Result<Option<PacedLoopRecord>, PacedLoopError> {
         let _guard = self.persistence.acquire_lock(id).await;
-        let session = if matches!(command, PacedLoopCommand::Status) {
-            Self::loaded(id, self.store.load_session_status(id).await)?
-        } else {
-            self.load(id).await?
-        };
+        let session = self.load(id).await?;
         self.apply_to_session(session, command, None).await
     }
 
@@ -858,7 +931,10 @@ impl super::AppState {
         command: PacedLoopCommand,
     ) -> Result<Option<PacedLoopRecord>, PacedLoopError> {
         if matches!(command, PacedLoopCommand::Status) {
-            return self.paced_loops.apply(session_id, command).await;
+            return self
+                .paced_loops
+                .status(session_id, &self.session_activation_router)
+                .await;
         }
         // As with native chat admission, a dropped HTTP request must not
         // cancel the canonical write or leave its scheduler handoff stranded.

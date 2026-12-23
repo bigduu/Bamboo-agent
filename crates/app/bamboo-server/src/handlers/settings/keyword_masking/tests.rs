@@ -8,13 +8,16 @@ use super::{
 
 #[test]
 fn build_validated_config_accepts_valid_entries() {
+    let mut disabled = KeywordEntry::exact("test".to_string());
+    disabled.enabled = false;
     let entries = vec![
+        disabled,
         KeywordEntry::exact("secret".to_string()),
         KeywordEntry::regex("[0-9]+".to_string()),
     ];
 
-    let config = build_validated_config(entries).expect("valid config should build");
-    assert_eq!(config.entries.len(), 2);
+    let config = build_validated_config(entries.clone()).expect("valid config should build");
+    assert_eq!(config.entries, entries);
 }
 
 #[test]
@@ -172,13 +175,14 @@ fn validate_entries_only_returns_multiple_errors() {
 
 #[test]
 fn validate_entries_only_accepts_valid_entries() {
-    let entries = vec![
+    let entries = [
         KeywordEntry::exact("password".to_string()),
         KeywordEntry::regex("[0-9]{4}".to_string()),
     ];
 
-    let result = validate_entries_only(entries);
-    assert!(result.is_ok());
+    for len in 0..=entries.len() {
+        validate_entries_only(entries[..len].to_vec()).unwrap();
+    }
 }
 
 #[test]

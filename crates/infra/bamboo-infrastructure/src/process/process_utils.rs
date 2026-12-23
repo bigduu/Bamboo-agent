@@ -1401,108 +1401,42 @@ mod tests {
     }
 
     #[test]
-    fn test_render_command_line_simple() {
-        let result = render_command_line("echo", vec!["hello", "world"]);
-        assert_eq!(result, "echo hello world");
-    }
-
-    #[test]
-    fn test_render_command_line_with_spaces() {
-        let result = render_command_line("cmd", vec!["arg with spaces", "normal"]);
-        assert_eq!(result, r#"cmd "arg with spaces" normal"#);
-    }
-
-    #[test]
-    fn test_render_command_line_with_quotes() {
-        let result = render_command_line("cmd", vec!["arg\"with\"quotes"]);
-        assert_eq!(result, r#"cmd "arg\"with\"quotes""#);
-    }
-
-    #[test]
-    fn test_render_command_line_with_single_quotes() {
-        let result = render_command_line("cmd", vec!["arg'with'single"]);
-        assert_eq!(result, r#"cmd "arg'with'single""#);
+    fn render_command_line_quotes_program_and_each_argument_independently() {
+        let args = ["", "plain", "with spaces", "a\"b", "c'd", ""];
+        assert_eq!(
+            render_command_line("my program", args),
+            r#""my program" "" plain "with spaces" "a\"b" "c'd" """#
+        );
     }
 
     #[test]
     fn test_render_command_line_empty_args() {
-        let result = render_command_line("program", Vec::<&str>::new());
-        assert_eq!(result, "program");
+        for program in ["program", "standalone"] {
+            assert_eq!(render_command_line(program, Vec::<&str>::new()), program);
+        }
     }
 
     #[test]
-    fn test_render_command_line_empty_arg() {
-        let result = render_command_line("cmd", vec![""]);
-        assert_eq!(result, r#"cmd """#);
-    }
-
-    #[test]
-    fn test_render_command_line_multiple_empty_args() {
-        let result = render_command_line("cmd", vec!["", "valid", ""]);
-        assert_eq!(result, r#"cmd "" valid """#);
-    }
-
-    #[test]
-    fn test_render_command_line_program_with_spaces() {
-        let result = render_command_line("my program", vec!["arg1"]);
-        assert_eq!(result, r#""my program" arg1"#);
-    }
-
-    #[test]
-    fn test_render_command_line_no_args() {
-        let result = render_command_line("standalone", Vec::<&str>::new());
-        assert_eq!(result, "standalone");
-    }
-
-    #[test]
-    fn test_render_command_line_whitespace_in_arg() {
-        let result = render_command_line("cmd", vec!["arg\twith\ttabs"]);
-        // Tabs should trigger quoting
-        assert!(result.starts_with("cmd \""));
-        assert!(result.ends_with("\""));
-    }
-
-    #[test]
-    fn test_render_command_line_newline_in_arg() {
-        let result = render_command_line("cmd", vec!["arg\nwith\nnewline"]);
-        // Newlines should trigger quoting
-        assert!(result.starts_with("cmd \""));
-        assert!(result.ends_with("\""));
-    }
-
-    #[test]
-    fn test_render_command_line_complex() {
-        let result = render_command_line(
-            "my program",
-            vec![
-                "simple",
-                "with spaces",
-                "with\"quote",
-                "with'apostrophe",
-                "",
-            ],
+    fn render_command_line_escapes_control_characters() {
+        assert_eq!(
+            render_command_line("cmd", ["a\tb", "c\nd"]),
+            r#"cmd "a\tb" "c\nd""#
         );
-        assert!(result.contains("my program"));
-        assert!(result.contains("simple"));
-        assert!(result.contains("with spaces"));
     }
 
     #[test]
-    fn test_render_command_line_special_chars() {
-        let result = render_command_line("cmd", vec!["arg$var", "arg*glob"]);
-        assert_eq!(result, "cmd arg$var arg*glob");
-    }
-
-    #[test]
-    fn test_render_command_line_backslash() {
-        let result = render_command_line("cmd", vec![r"arg\with\backslash"]);
-        assert_eq!(result, r"cmd arg\with\backslash");
-    }
-
-    #[test]
-    fn test_render_command_line_unicode() {
-        let result = render_command_line("cmd", vec!["unicode中文", "emoji😀"]);
-        assert_eq!(result, "cmd unicode中文 emoji😀");
+    fn render_command_line_preserves_unquoted_arguments() {
+        let args = [
+            "arg$var",
+            "arg*glob",
+            r"arg\with\backslash",
+            "unicode中文",
+            "emoji😀",
+        ];
+        assert_eq!(
+            render_command_line("cmd", args),
+            r"cmd arg$var arg*glob arg\with\backslash unicode中文 emoji😀"
+        );
     }
 
     #[test]

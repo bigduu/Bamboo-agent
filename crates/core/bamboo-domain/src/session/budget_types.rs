@@ -513,33 +513,28 @@ mod tests {
     }
 
     #[test]
-    fn fixed_reserve_trigger_exact_boundary() {
-        // An explicit reserve can tighten the percentage-based dynamic trigger.
-        let budget = TokenBudget {
-            max_context_tokens: 100_000,
-            working_reserve_tokens: 50_000,
-            ..TokenBudget::for_model(100_000)
-        };
-        // 100K - 50K = 50K
-        assert_eq!(budget.compression_trigger_context_tokens(), 50_000);
-    }
-
-    #[test]
-    fn fixed_reserve_trigger_just_below_boundary() {
-        // The legacy fallback percentage can only tighten the dynamic ceiling.
-        let mut budget = TokenBudget::for_model(99_000);
-        budget.working_reserve_tokens = 50_000;
-        budget.fallback_trigger_percent = 75;
-        assert_eq!(budget.compression_trigger_context_tokens(), 74_250);
-    }
-
-    #[test]
-    fn fixed_reserve_trigger_one_above_boundary() {
-        // context_window == working_reserve_tokens * 2 + 1 → uses fixed reserve
-        let mut budget = TokenBudget::for_model(100_001);
-        budget.working_reserve_tokens = 50_000;
-        // 100001 - 50000 = 50001
-        assert_eq!(budget.compression_trigger_context_tokens(), 50_001);
+    fn fixed_reserve_takes_effect_at_twice_the_reserve() {
+        // Below 100k the configured fallback applies. At and above 100k reserve 50k,
+        // without postponing an earlier dynamic trigger.
+        for (window, fallback, expected) in [
+            (60_000, 75, 45_000),
+            (99_000, 75, 74_250),
+            (99_000, 63, 62_370),
+            (99_999, 75, 74_999),
+            (100_000, 75, 50_000),
+            (100_001, 75, 50_001),
+            (200_000, 75, 150_000),
+            (1_000_000, 75, 800_000),
+        ] {
+            let mut budget = TokenBudget::for_model(window);
+            budget.working_reserve_tokens = 50_000;
+            budget.fallback_trigger_percent = fallback;
+            assert_eq!(
+                budget.compression_trigger_context_tokens(),
+                expected,
+                "window {window}, fallback {fallback}%"
+            );
+        }
     }
 
     #[test]
@@ -561,24 +556,44 @@ mod tests {
     }
 
     #[test]
-    fn legacy_reserve_cannot_postpone_the_dynamic_range() {
-        // A legacy 50K reserve cannot postpone the common 80% trigger.
-        let mut budget = TokenBudget::for_model(1_000_000);
-        budget.working_reserve_tokens = 50_000;
-        assert_eq!(budget.compression_trigger_context_tokens(), 800_000);
+    fn model_budget_uses_default_compression_and_cache_policy() {
+        let budget = TokenBudget::for_model(128_000);
+        assert_eq!(budget.compression_trigger_percent, 80);
+        assert_eq!(budget.compression_target_percent, 25);
+        assert_eq!(budget.prompt_cache_min_tool_output_chars, 1_200);
+        assert_eq!(budget.prompt_cache_head_chars, 280);
+        assert_eq!(budget.prompt_cache_tail_chars, 180);
+        assert_eq!(budget.prompt_cache_recent_user_turns, 2);
+        assert_eq!(budget.prompt_cache_recent_tool_chains, 2);
     }
 
     #[test]
-    fn compression_target_always_below_trigger() {
-        let mut budget = TokenBudget::for_model(200_000);
-        budget.working_reserve_tokens = 50_000;
-        budget.compression_target_percent = 40;
-        let trigger = budget.compression_trigger_context_tokens();
-        let target = budget.compression_target_context_tokens();
-        assert!(
-            target < trigger,
-            "target ({target}) must be < trigger ({trigger})"
-        );
+    fn small_window_limits_target_below_the_effective_trigger() {
+        for (trigger, target, expected) in [
+            (50, 25, (500, 250)),
+            (80, 50, (560, 500)),
+            (80, 10, (560, 100)),
+            (30, 50, (300, 290)),
+            (0, 25, (560, 250)),
+        ] {
+            let mut budget = TokenBudget::with_safety_margin(
+                1000,
+                200,
+                BudgetStrategy::Window { size: 20 },
+                100,
+            );
+            budget.working_reserve_tokens = 0;
+            budget.compression_trigger_percent = trigger;
+            budget.compression_target_percent = target;
+            assert_eq!(
+                (
+                    budget.compression_trigger_context_tokens(),
+                    budget.compression_target_context_tokens()
+                ),
+                expected,
+                "trigger {trigger}, target {target}"
+            );
+        }
     }
 
     #[test]
@@ -610,91 +625,70 @@ mod tests {
     }
 
     #[test]
-    fn serde_roundtrip_preserves_fixed_reserve_fields() {
-        let budget = TokenBudget {
-            max_context_tokens: 200_000,
-            max_output_tokens: 8192,
-            strategy: BudgetStrategy::default(),
-            working_reserve_tokens: 50_000,
-            fallback_trigger_percent: 75,
-            ..TokenBudget::for_model(200_000)
-        };
-        let json = serde_json::to_string(&budget).unwrap();
-        let deserialized: TokenBudget = serde_json::from_str(&json).unwrap();
-        assert_eq!(deserialized.working_reserve_tokens, 50_000);
-        assert_eq!(deserialized.fallback_trigger_percent, 75);
-    }
-
-    #[test]
-    fn serde_backward_compat_deserializes_without_new_fields() {
-        // Old config without working_reserve_tokens / fallback_trigger_percent
-        let json = r#"{
-            "max_context_tokens": 200000,
-            "max_output_tokens": 8192,
+    fn legacy_budget_defaults_and_explicit_reserve_overrides() {
+        let mut wire = serde_json::json!({
+            "max_context_tokens": 200000, "max_output_tokens": 8192,
             "strategy": {"hybrid": {"window_size": 20, "enable_summarization": true}},
-            "safety_margin": 1000,
-            "compression_trigger_percent": 85,
-            "compression_target_percent": 40
-        }"#;
-        let budget: TokenBudget = serde_json::from_str(json).unwrap();
-        // New fields should get defaults
-        assert_eq!(budget.working_reserve_tokens, 0);
-        assert_eq!(budget.fallback_trigger_percent, 75);
+            "safety_margin": 1000, "compression_trigger_percent": 85, "compression_target_percent": 40
+        });
+        let legacy: TokenBudget = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(legacy.working_reserve_tokens, 0);
+        assert_eq!(legacy.fallback_trigger_percent, 75);
+        wire["working_reserve_tokens"] = 50_000.into();
+        wire["fallback_trigger_percent"] = 63.into();
+        let budget: TokenBudget = serde_json::from_value(wire).unwrap();
+        assert_eq!(budget.working_reserve_tokens, 50_000);
+        assert_eq!(budget.fallback_trigger_percent, 63);
+        let encoded = serde_json::to_value(budget).unwrap();
+        assert_eq!(encoded["working_reserve_tokens"], 50_000);
+        assert_eq!(encoded["fallback_trigger_percent"], 63);
     }
 
     #[test]
-    fn usage_percentage_handles_zero_budget() {
-        let breakdown = TokenUsageBreakdown {
-            system_tokens: 100,
-            summary_tokens: 50,
-            window_tokens: 200,
-            total_tokens: 350,
-            budget_limit: 0,
-        };
-        assert_eq!(breakdown.usage_percentage(), 0.0);
+    fn usage_percentage_includes_zero_and_over_budget() {
+        for (budget_limit, expected) in [(0, 0.0), (10_000, 65.0), (5_000, 130.0)] {
+            let breakdown = TokenUsageBreakdown {
+                system_tokens: 1000,
+                summary_tokens: 500,
+                window_tokens: 5000,
+                total_tokens: 6500,
+                budget_limit,
+            };
+            assert!(
+                (breakdown.usage_percentage() - expected).abs() < 0.01,
+                "{budget_limit}"
+            );
+        }
     }
 
     #[test]
-    fn usage_percentage_computes_correctly() {
-        let breakdown = TokenUsageBreakdown {
-            system_tokens: 1000,
-            summary_tokens: 500,
-            window_tokens: 5000,
-            total_tokens: 6500,
-            budget_limit: 10_000,
-        };
-        let pct = breakdown.usage_percentage();
-        assert!((pct - 65.0).abs() < 0.01, "expected 65.0%, got {pct}%");
+    fn safety_margin_scales_between_clamps() {
+        for (window, margin) in [
+            (100, 100),
+            (10_100, 101),
+            (199_999, 1999),
+            (1_000_000, 2000),
+        ] {
+            assert_eq!(calculate_safety_margin(window), margin, "{window}");
+        }
     }
 
     #[test]
-    fn safety_margin_clamped_to_min_100() {
-        let margin = calculate_safety_margin(100);
-        assert_eq!(margin, 100);
-    }
-
-    #[test]
-    fn safety_margin_clamped_to_max_2000() {
-        let margin = calculate_safety_margin(1_000_000);
-        assert_eq!(margin, 2000);
-    }
-
-    #[test]
-    fn normalize_trigger_percent_zero_means_hundred() {
-        assert_eq!(normalize_trigger_percent(0), 100);
-    }
-
-    #[test]
-    fn normalize_trigger_percent_passthrough() {
-        assert_eq!(normalize_trigger_percent(85), 85);
-        assert_eq!(normalize_trigger_percent(50), 50);
-    }
-
-    #[test]
-    fn normalize_target_percent_clamps_to_range() {
-        assert_eq!(normalize_target_percent(10), 10); // explicit lower target
-        assert_eq!(normalize_target_percent(40), 40); // in range
-        assert_eq!(normalize_target_percent(80), 80); // explicit higher target
+    fn trigger_and_target_percentages_have_distinct_bounds() {
+        for (input, trigger, target) in [
+            (0, 100, 25),
+            (1, 1, 1),
+            (10, 10, 10),
+            (40, 40, 40),
+            (50, 50, 50),
+            (80, 80, 80),
+            (85, 85, 85),
+            (100, 100, 99),
+            (101, 100, 25),
+        ] {
+            assert_eq!(normalize_trigger_percent(input), trigger, "{input}");
+            assert_eq!(normalize_target_percent(input), target, "{input}");
+        }
     }
 
     #[test]

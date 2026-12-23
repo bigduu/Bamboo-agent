@@ -881,18 +881,6 @@ mod tests {
     }
 
     #[test]
-    fn test_header_config() {
-        let header = HeaderConfig {
-            name: "Content-Type".to_string(),
-            value: "application/json".to_string(),
-            value_encrypted: None,
-            credential_ref: None,
-        };
-        assert_eq!(header.name, "Content-Type");
-        assert_eq!(header.value, "application/json");
-    }
-
-    #[test]
     fn test_full_mcp_config() {
         let json = r#"{
             "version": 1,

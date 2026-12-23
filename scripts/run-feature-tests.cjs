@@ -654,10 +654,18 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // suites. The SubAgent test-utils gates and additive cases are unchanged.
 // #4741 covers lesson corrections under existing default Engine, Tools,
 // Memory and Server tests. Feature gates and additive contexts are unchanged.
+// #4744 changes v2.rs under its existing test-utils fingerprint. The new
+// case belongs to default storage, native observation tests to default tools
+// and engine. No feature-only cases or additive shard changes.
 // #4742 keeps lesson exposure and wire regressions in default Engine
 // (packages-3), LLM (packages-2) and Memory (packages-0). Metrics stays
 // in packages-0. No feature gates or additive cases change.
-const FEATURE_SOURCE_SHA256 = "9cfc1bd41196b17d3564eb418651381b3a2ed5aba5ec580a656867f0e6b42df5";
+// #3800 checks directed mentions in the owned Inbox. The Storage feature
+// gates and additive cases are unchanged. Storage and Server cover the
+// ordered prefix and the held-provider boundary in default tests.
+// #4745 keeps retrieval and prompt-cache coverage in default Compression
+// (packages-0). The local-minilm gate and additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "9fcee32a5791073493615810cf98a431799b65390615a8b0084eaf9413854fa3";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

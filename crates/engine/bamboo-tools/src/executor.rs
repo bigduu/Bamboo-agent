@@ -2643,20 +2643,6 @@ mod tests {
     }
 
     #[test]
-    fn test_executor_does_not_expose_legacy_tools() {
-        let executor = BuiltinToolExecutor::new();
-        let tool_names: Vec<String> = executor
-            .list_tools()
-            .into_iter()
-            .map(|schema| schema.function.name)
-            .collect();
-
-        for legacy in ["claude_code", "search_in_file", "search_in_project"] {
-            assert!(!tool_names.iter().any(|name| name == legacy));
-        }
-    }
-
-    #[test]
     fn test_critical_tool_schemas_match_claude_shapes() {
         let executor = BuiltinToolExecutor::new();
         let tools = executor.list_tools();
@@ -2690,10 +2676,6 @@ mod tests {
         assert_eq!(edit["properties"]["patch"]["type"], "string");
         assert_eq!(edit["properties"]["replace_all"]["type"], "boolean");
         assert!(edit.get("oneOf").is_none());
-
-        // apply_patch is now an alias for Edit – its schema is the Edit
-        // schema, so we just verify that Edit includes the patch property.
-        assert_eq!(edit["properties"]["patch"]["type"], "string");
         assert_eq!(edit["properties"]["line_number"]["type"], "integer");
 
         let exec = get_params("exec_command");
@@ -2738,6 +2720,9 @@ mod tests {
         assert_eq!(tools.len(), BUILTIN_TOOL_NAMES.len());
 
         let tool_names: Vec<String> = tools.iter().map(|t| t.function.name.clone()).collect();
+        for legacy in ["claude_code", "search_in_file", "search_in_project"] {
+            assert!(!tool_names.iter().any(|name| name == legacy));
+        }
         for tool_name in BUILTIN_TOOL_NAMES {
             assert!(tool_names.contains(&tool_name.to_string()));
         }

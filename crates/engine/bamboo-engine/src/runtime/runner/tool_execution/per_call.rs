@@ -1051,7 +1051,9 @@ async fn execute_tool_call_only_with_execution_name_inner(
         &args,
         &ctx.tool_call.id,
     );
-    let dispatch = async {
+    // Keep the tool future out of each nested task-local wrapper in debug
+    // builds. All observers still poll on the original task.
+    let dispatch = boxed_for_debug(|| async {
         if evaluation_history {
             // Recheck live Host configuration and bind invocation to this exact
             // instance across the permission await. Never resolve aliases here.
@@ -1098,7 +1100,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
         ctx.tools
             .execute_exact_with_context_outcome(ctx.tool_call, execution_name, tool_ctx)
             .await
-    };
+    });
     let human_receipt = if selected_session_loop && !ctx.session_flags.plan_read_only {
         ctx.hook_session.as_deref().and_then(|session| {
             crate::runtime::managers::lifecycle::root_human_input_receipt(ctx.config, session)

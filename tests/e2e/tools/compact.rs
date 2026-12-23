@@ -2,60 +2,35 @@ use super::*;
 
 #[actix_web::test]
 async fn compact_context_tool_endpoint_responds() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(
-        App::new()
-            .app_data(state)
-            .route("/v1/tools/execute", web::post().to(tools::execute_tool)),
-    )
+    reject_bad_parameters(json!({
+        "tool_name": "compact_context",
+        "parameters": {}
+    }))
     .await;
-
-    let req = test::TestRequest::post()
-        .uri("/v1/tools/execute")
-        .set_json(json!({
-            "tool_name": "compact_context",
-            "parameters": {}
-        }))
-        .to_request();
-
-    let resp = test::call_service(&app, req).await;
-    assert!(
-        resp.status().is_success()
-            || resp.status().is_client_error()
-            || resp.status().is_server_error(),
-        "endpoint should respond, got: {}",
-        resp.status()
-    );
+    let result = successful_tool(json!({"tool_name":"compact_context","parameters":[]})).await;
+    assert!(result["result"]
+        .as_str()
+        .unwrap()
+        .starts_with("Context compression requested."));
 }
 
 #[actix_web::test]
 async fn compact_context_tool_with_instructions_endpoint_responds() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(
-        App::new()
-            .app_data(state)
-            .route("/v1/tools/execute", web::post().to(tools::execute_tool)),
-    )
+    reject_bad_parameters(json!({
+        "tool_name": "compact_context",
+        "parameters": {
+            "instructions": "Preserve all variable names"
+        }
+    }))
     .await;
-
-    let req = test::TestRequest::post()
-        .uri("/v1/tools/execute")
-        .set_json(json!({
-            "tool_name": "compact_context",
-            "parameters": {
-                "instructions": "Preserve all variable names"
-            }
-        }))
-        .to_request();
-
-    let resp = test::call_service(&app, req).await;
-    assert!(
-        resp.status().is_success()
-            || resp.status().is_client_error()
-            || resp.status().is_server_error()
-    );
+    let result = successful_tool(json!({
+        "tool_name": "compact_context",
+        "parameters": [{"name":"instructions","value":"Preserve all variable names"}]
+    }))
+    .await;
+    assert!(result["result"].as_str().unwrap().starts_with(
+        "Context compression requested with instructions: Preserve all variable names."
+    ));
 }
 
 #[actix_web::test]

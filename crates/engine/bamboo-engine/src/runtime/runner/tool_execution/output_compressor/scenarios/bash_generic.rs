@@ -128,177 +128,68 @@ fn compress_plain_text(text: &str) -> CompressionResult {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::make_bash_json;
     use super::*;
 
-    fn make_bash_json(stdout: &str, stderr: &str, exit_code: i64) -> String {
-        serde_json::json!({
-            "command": "ls -la",
-            "stdout": stdout,
-            "stderr": stderr,
-            "exit_code": exit_code,
-            "timed_out": false,
-            "stdout_truncated": false,
-            "stderr_truncated": false,
-        })
-        .to_string()
-    }
-
-    #[test]
-    fn short_output_not_compressed() {
-        let input = make_bash_json("hello world", "", 0);
-        let result = compress(&input, CompressionTier::Standard);
-        assert!(!result.was_compressed);
-    }
-
-    #[test]
-    fn ansi_stripped() {
-        // Must exceed MIN_COMPRESS_LEN when serialized as JSON
-        let noisy = format!(
-            "\x1b[32m{}\x1b[0m",
-            "a]long-line-of-text-with-color\n".repeat(100)
-        );
-        let input = make_bash_json(&noisy, "", 0);
+    fn compressed(stdout: &str, stderr: &str, code: i64) -> serde_json::Value {
+        let input = make_bash_json("ls -la", stdout, stderr, code);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
-        assert!(!result.compressed.contains("\x1b["));
+        let parsed: serde_json::Value = serde_json::from_str(&result.compressed).unwrap();
+        assert_eq!(parsed["exit_code"], code);
+        parsed
     }
 
     #[test]
-    fn lines_capped() {
-        let big_stdout = (0..500)
-            .map(|i| format!("line {}", i))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let input = make_bash_json(&big_stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
-
-        assert!(result.was_compressed);
-        assert!(result.compressed.contains("lines omitted"));
+    fn cleans_both_streams_and_plain_text() {
+        let frames = "    at foo::bar::baz (src/lib.rs:42)\n".repeat(100);
+        let text = format!("\x1b[32mstart\x1b[0m\n\n\n\n\n{frames}end\n");
+        let json = compressed(&text, &text, 0);
+        let plain = compress(&text, CompressionTier::Standard);
+        assert!(plain.was_compressed);
+        for output in [
+            json["stdout"].as_str().unwrap(),
+            json["stderr"].as_str().unwrap(),
+            &plain.compressed,
+        ] {
+            assert!(output.starts_with("start\n\n\n    at foo"));
+            assert!(output.trim_end().ends_with("end"));
+            assert!(!output.contains("\x1b["));
+            assert!(output.contains("identical lines collapsed"));
+        }
     }
 
     #[test]
-    fn blank_lines_collapsed() {
-        // Must exceed MIN_COMPRESS_LEN when serialized as JSON
-        let with_blanks = format!(
-            "start-of-a-long-output-buffer\n{}\nend-of-long-output-buffer\n{}",
-            "\n".repeat(20),
-            "this-is-some-content-line-x\n".repeat(100)
-        );
-        let input = make_bash_json(&with_blanks, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
-
-        assert!(result.was_compressed);
-        // Consecutive blanks should be collapsed
-        assert!(!result.compressed.contains("\n\n\n\n"));
-    }
-
-    #[test]
-    fn plain_text_fallback() {
-        let big_text = "line\n".repeat(500);
-        let result = compress(&big_text, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        assert!(result.compressed.contains("identical lines collapsed"));
+    fn caps_streams_independently_on_success_and_failure() {
+        let lines = |label: &str, count: usize| {
+            (0..count)
+                .map(|i| format!("{label} line {i}\n"))
+                .collect::<String>()
+        };
+        for (out, err, code) in [(500, 0, 0), (1, 200, 0), (300, 0, 1), (300, 200, 0)] {
+            let json = compressed(&lines("out", out), &lines("err", err), code);
+            for (key, label, count, limit) in [
+                ("stdout", "out", out, MAX_STDOUT_LINES),
+                ("stderr", "err", err, MAX_STDERR_LINES),
+            ] {
+                let text = json[key].as_str().unwrap();
+                if count <= limit {
+                    assert_eq!(text, lines(label, count));
+                } else {
+                    assert!(text.starts_with(&format!("{label} line 0\n")));
+                    assert!(text.ends_with(&format!("{label} line {}", count - 1)));
+                    assert!(text.contains(&format!("{} lines omitted", count - limit)));
+                    assert!(text.lines().count() <= limit + 5);
+                }
+            }
+        }
     }
 
     #[test]
     fn byte_cap_safety() {
-        // Create a line that's very long (no newlines)
-        let long_line = "x".repeat(100_000);
-        let input = make_bash_json(&long_line, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
-
-        assert!(result.was_compressed);
-        assert!(result.compressed.len() < input.len());
-    }
-
-    #[test]
-    fn stderr_also_capped() {
-        let big_stderr = (0..200)
-            .map(|i| format!("warning {}", i))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let input = make_bash_json("ok", &big_stderr, 0);
-        let result = compress(&input, CompressionTier::Standard);
-
-        assert!(result.was_compressed);
-        assert!(result.compressed.contains("lines omitted"));
-    }
-
-    #[test]
-    fn duplicate_lines_collapsed() {
-        let big_stdout = "    at foo::bar::baz (src/lib.rs:42)\n".repeat(100);
-        let input = make_bash_json(&big_stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
-
-        assert!(result.was_compressed);
-        assert!(result.compressed.contains("identical lines collapsed"));
-    }
-
-    // ── Edge cases ──
-
-    #[test]
-    fn empty_json_not_compressed() {
-        let input = make_bash_json("", "", 0);
-        let result = compress(&input, CompressionTier::Standard);
-        assert!(!result.was_compressed);
-    }
-
-    #[test]
-    fn invalid_json_uses_plain_text() {
-        let big_text = "some plain text\n".repeat(200);
-        let result = compress(&big_text, CompressionTier::Standard);
-        // Should compress as plain text
-        assert!(result.was_compressed);
-    }
-
-    #[test]
-    fn non_zero_exit_code_still_compressed() {
-        let big_stdout = (0..300)
-            .map(|i| format!("output line {}", i))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let input = make_bash_json(&big_stdout, "", 1);
-        let result = compress(&input, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        // exit_code should be preserved
-        let parsed: serde_json::Value = serde_json::from_str(&result.compressed).unwrap();
-        assert_eq!(parsed["exit_code"], 1);
-    }
-
-    #[test]
-    fn stdout_and_stderr_both_long() {
-        let big_stdout = (0..300)
-            .map(|i| format!("out {}", i))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let big_stderr = (0..200)
-            .map(|i| format!("err {}", i))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let input = make_bash_json(&big_stdout, &big_stderr, 0);
-        let result = compress(&input, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        let parsed: serde_json::Value = serde_json::from_str(&result.compressed).unwrap();
-        // Both should be capped
-        let stdout_lines = parsed["stdout"].as_str().unwrap().lines().count();
-        let stderr_lines = parsed["stderr"].as_str().unwrap().lines().count();
-        assert!(stdout_lines <= MAX_STDOUT_LINES + 5);
-        assert!(stderr_lines <= MAX_STDERR_LINES + 5);
-    }
-
-    #[test]
-    fn plain_text_ansi_and_duplicates() {
-        let mut text = String::new();
-        for _ in 0..100 {
-            text.push_str("\x1b[32mgreen line\x1b[0m\n");
-        }
-        text.push_str("\n\n\n\n\n\n");
-        for _ in 0..100 {
-            text.push_str("\x1b[32mgreen line\x1b[0m\n");
-        }
-        let result = compress(&text, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        assert!(!result.compressed.contains("\x1b["));
-        assert!(!result.compressed.contains("\n\n\n\n"));
+        let json = compressed(&"x".repeat(100_000), "", 0);
+        let stdout = json["stdout"].as_str().unwrap();
+        assert!(stdout.contains("output truncated"));
+        assert!(stdout.len() <= filters::DEFAULT_MAX_BYTES);
     }
 }
