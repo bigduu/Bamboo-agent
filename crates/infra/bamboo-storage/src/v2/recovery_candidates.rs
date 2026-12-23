@@ -45,14 +45,20 @@ pub struct TerminalRecoveryVersion {
     directory: PathBuf,
     created_at: DateTime<Utc>,
     files: [Option<FileVersion>; 9],
-    live_metadata_version: Option<u64>,
+    live_activation: Option<LiveActivation>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LiveActivation {
+    metadata_version: u64,
+    lease_expires_at: DateTime<Utc>,
 }
 
 impl TerminalRecoveryVersion {
     /// A successful inspection can only be parked if lease expiry cannot
     /// make the same physical files eligible for recovery later.
     pub fn is_quiescent(&self) -> bool {
-        self.live_metadata_version.is_none()
+        self.live_activation.is_none()
     }
 
     /// Only a scheduling hint for an already blocked, unchanged Root. The
@@ -60,9 +66,18 @@ impl TerminalRecoveryVersion {
     pub fn blocks_root_reservation(&self, session: &Session) -> bool {
         session.kind == SessionKind::Root
             && session.created_at == self.created_at
-            && self.live_metadata_version.is_some_and(|observed| {
-                has_project_revision_gap(session.metadata_version, observed)
+            && self.live_activation.as_ref().is_some_and(|live| {
+                has_project_revision_gap(session.metadata_version, live.metadata_version)
             })
+    }
+
+    /// A display hint only. Lease expiry alone says nothing about a pending wake.
+    pub fn blocks_expired_root_reservation(&self, session: &Session, now: DateTime<Utc>) -> bool {
+        self.blocks_root_reservation(session)
+            && self
+                .live_activation
+                .as_ref()
+                .is_some_and(|live| live.lease_expires_at <= now)
     }
 }
 
@@ -149,7 +164,7 @@ impl SessionStoreV2 {
         if actor_version.is_some() != initialized.is_some() {
             return None;
         }
-        let live_metadata_version = if let Some(version) = actor_version {
+        let live_activation = if let Some(version) = actor_version {
             if version.len > MAX_ACTOR_PROBE_BYTES {
                 return None;
             }
@@ -167,8 +182,11 @@ impl SessionStoreV2 {
             }
             actor
                 .activation
-                .is_some_and(|activation| activation.status.is_live())
-                .then_some(actor.actor.observed_metadata_version)
+                .filter(|activation| activation.status.is_live())
+                .map(|activation| LiveActivation {
+                    metadata_version: actor.actor.observed_metadata_version,
+                    lease_expires_at: activation.lease_expires_at,
+                })
         } else {
             None
         };
@@ -183,7 +201,7 @@ impl SessionStoreV2 {
         Some(TerminalRecoveryVersion {
             directory,
             created_at: entry.created_at,
-            live_metadata_version,
+            live_activation,
             files: [
                 Some(main),
                 logs[0],
