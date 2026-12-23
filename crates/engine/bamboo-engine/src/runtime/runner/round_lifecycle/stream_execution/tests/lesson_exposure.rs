@@ -1,0 +1,346 @@
+use super::*;
+use crate::runtime::runner::{
+    prompt_context::refresh_external_memory_context, tool_execution::LearningFixture as Fixture,
+};
+use bamboo_llm::providers::OpenAIProvider;
+use bamboo_memory::memory_store::{Experience, Feedback, LearningKind, MemoryScope, SectionId};
+use serde_json::{json, Value};
+use wiremock::matchers::{method, path};
+use wiremock::{Mock, MockServer, ResponseTemplate};
+
+const QUERY: &str = "修一下基准解析器，它现在会把缺少耗时字段的记录当成有效结果。";
+
+async fn lessons(f: &Fixture) -> [String; 2] {
+    let team = SectionId::parse("team").unwrap();
+    let mut ids = Vec::new();
+    for (scope, store, title, trigger, content) in [
+        (
+            MemoryScope::Project,
+            f.store.for_project(&f.project),
+            "Benchmark field validation",
+            "基准解析器",
+            "为基准解析器保留正常对照，再用异常输入复现误判。按各字段契约断言。",
+        ),
+        (
+            MemoryScope::Section,
+            f.store.for_section(&f.project, &team),
+            "耗时展示",
+            "耗时字段",
+            "耗时字段在 UI 中以毫秒展示。",
+        ),
+    ] {
+        let experience = Experience {
+            kind: LearningKind::Procedure,
+            title: title.into(),
+            content: content.into(),
+            triggers: vec![trigger.into()],
+        };
+        let id = store.reflect(scope, "seed", experience).await.unwrap().id;
+        store
+            .record_feedback(scope, &id, "decision", Feedback::Confirmed)
+            .await
+            .unwrap();
+        ids.push(id);
+    }
+    ids.try_into().unwrap()
+}
+
+#[tokio::test]
+async fn lesson_exposure_matches_wire() {
+    run(1).await;
+}
+
+#[tokio::test]
+#[ignore = "local prompt-preparation latency sample"]
+async fn lesson_exposure_latency() {
+    run(32).await;
+}
+
+async fn run(samples: usize) {
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    let server = loopback().await;
+    let model = "gpt-5.4";
+    let provider: Arc<dyn LLMProvider> = Arc::new(
+        OpenAIProvider::new("fixture-key")
+            .with_base_url(server.uri())
+            .with_responses_only_models(vec![model.into()]),
+    );
+    let tools = memory_tools();
+    let mut times = vec![];
+    let mut expected = vec![];
+    for (section, index) in [("other", 0), ("team", 1)] {
+        let mut f = Fixture::new(Some(section));
+        let ids = lessons(&f).await;
+        f.config.provider_type = Some("openai".into());
+        f.config.model_name = Some(model.into());
+        f.config.system_prompt = Some("Stable system identity".into());
+        let mut input = f.root().await;
+        input.add_message(Message::user(QUERY));
+        for n in 0..samples {
+            let mut session = input.clone();
+            let session_id = session.id.clone();
+            let prepared = prefix_context(session.messages.clone());
+            let start = std::time::Instant::now();
+            let provenance = refresh_external_memory_context(
+                &mut session,
+                Default::default(),
+                f.config.project_context_resolver.as_deref(),
+                None,
+                Some(&f.store),
+                f.config.storage.as_deref(),
+            )
+            .await;
+            std::hint::black_box(super::super::build_request_envelope(
+                &session, &prepared, &f.config, &tools,
+            ));
+            times.push(start.elapsed().as_micros());
+            let (event_tx, _event_rx) = mpsc::channel(64);
+            let round = format!("{section}-{n}");
+            let frame = LlmStreamFrame {
+                event_tx: &event_tx,
+                cancel_token: &CancellationToken::new(),
+                session_id: &session_id,
+                model,
+                provider_name: Some("local-openai-fixture"),
+                provider_type: Some("openai"),
+                reasoning_effort: None,
+                output_limit_recovery: None,
+                budget: &TokenBudget::new(400_000, 128, Default::default()),
+                observation_progress_hint: None,
+                prompt_memory_exposure: Some(PromptMemoryExposureFrame {
+                    round_id: &round,
+                    provenance: &provenance,
+                }),
+            };
+            let (output, ..) = execute_llm_stream(
+                &mut session,
+                &f.config,
+                &provider,
+                &prepared,
+                &tools,
+                &frame,
+            )
+            .await
+            .unwrap();
+            let reply = output
+                .visible_message
+                .unwrap()
+                .apply_to(Message::assistant(output.content, None));
+            session.add_message(reply.clone());
+            let snapshot = f
+                .store
+                .lesson_exposure_for_reply(&session, &reply.id)
+                .unwrap();
+            assert_eq!(snapshot.input_id, input.messages.last().unwrap().id);
+            assert_eq!(snapshot.round_id, round);
+            assert_eq!(snapshot.session_birth, input.created_at);
+            assert_eq!(snapshot.project_id.as_deref(), Some(f.project.as_str()));
+            assert_eq!(snapshot.section_id.as_deref(), Some(section));
+            assert_eq!(snapshot.items.len(), 1);
+            let item = &snapshot.items[0];
+            assert_eq!(
+                item.scope,
+                [MemoryScope::Project, MemoryScope::Section][index]
+            );
+            assert_eq!(item.lesson_id, ids[index]);
+            assert_eq!(
+                item.title,
+                ["Benchmark field validation", "耗时展示"][index]
+            );
+            // The exact read-time version, if any, comes from the plugin.
+            // Never require a legacy read to mint a feedback credential.
+            assert!(!item.generation.as_deref().is_some_and(str::is_empty));
+            expected.push(item.lesson_id.clone());
+        }
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2 * samples);
+    for (request, id) in requests.iter().zip(&expected) {
+        let body: Value = request.body_json().unwrap();
+        let shown = body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|row| row["content"].as_str())
+            .flat_map(str::lines)
+            .filter_map(|line| line.strip_prefix("> "))
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|item| item.get("lesson").is_some())
+            .map(|item| item["id"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(shown, [id.clone()]);
+    }
+    times.sort_unstable();
+    println!(
+        "requests={} median_us={} p95_us={} min_us={} max_us={}",
+        requests.len(),
+        times[times.len() / 2],
+        times[(95 * times.len()).div_ceil(100) - 1],
+        times[0],
+        times.last().unwrap()
+    );
+}
+
+fn memory_tools() -> [ToolSchema; 1] {
+    [provider_visible_schema(
+        "memory",
+        "Look up a verified lesson",
+        json!({"type":"object","properties":{"action":{"enum":["lessons","query","get"]},"scope":{"type":"string"}}}),
+    )]
+}
+
+async fn loopback() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_raw(
+            concat!(
+                "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"fixture reply\"}\n\n",
+                "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_fixture\"}}\n\n",
+            ),
+            "text/event-stream",
+        ))
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn lesson_exposure_excludes_failures_masked_text_and_history_on_retry() {
+    use bamboo_config::{KeywordEntry, KeywordMaskingConfig};
+    use bamboo_metrics::collector::LessonCounts;
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    let server = loopback().await;
+    let rejected = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(400)
+                .set_body_json(json!({"error":{"message":"fixture rejection"}})),
+        )
+        .expect(1)
+        .mount(&rejected)
+        .await;
+    let mut f = Fixture::new(Some("team"));
+    let ids = lessons(&f).await;
+    let mut input = f.root().await;
+    input.add_message(Message::user(QUERY));
+    let model = "gpt-5.4";
+    let round = "retry";
+    let (_dir, collector, storage) = prompt_exposure_metrics(&input.id, round).await;
+    f.config.metrics_collector = Some(collector.clone());
+    f.config.provider_type = Some("openai".into());
+    f.config.model_name = Some(model.into());
+    let tools = memory_tools();
+    // The same round may be re-prepared and attempted several times.
+    for case in ["rejected", "masked", "hidden", "off", "accepted"] {
+        let mut session = input.clone();
+        let endpoint = if case == "rejected" {
+            &rejected
+        } else {
+            &server
+        };
+        let mut provider = OpenAIProvider::new("fixture-key")
+            .with_base_url(endpoint.uri())
+            .with_responses_only_models(vec![model.into()]);
+        if case == "masked" {
+            provider = provider.with_masking(KeywordMaskingConfig {
+                entries: vec![KeywordEntry::exact("毫秒展示")],
+                ..Default::default()
+            });
+        }
+        let provider: Arc<dyn LLMProvider> = Arc::new(provider);
+        let store = (case != "off").then_some(&f.store);
+        let provenance = refresh_external_memory_context(
+            &mut session,
+            Default::default(),
+            f.config.project_context_resolver.as_deref(),
+            None,
+            store,
+            f.config.storage.as_deref(),
+        )
+        .await;
+        assert_eq!(session.lesson_context.is_some(), case != "off");
+        if case == "hidden" {
+            // Even an exact old quote cannot replace today's missing guide.
+            let old = format!(
+                "old{}> {}",
+                super::super::LESSON_HEADING,
+                session.lesson_context.as_ref().unwrap()
+            );
+            session.messages.insert(0, Message::user(old));
+        }
+        let schemas = if case == "hidden" {
+            &[][..]
+        } else {
+            &tools[..]
+        };
+        let prepared = prefix_context(session.messages.clone());
+        let (tx, _rx) = mpsc::channel(64);
+        let frame = LlmStreamFrame {
+            event_tx: &tx,
+            cancel_token: &CancellationToken::new(),
+            session_id: &input.id,
+            model,
+            provider_name: Some("local-openai-fixture"),
+            provider_type: Some("openai"),
+            reasoning_effort: None,
+            output_limit_recovery: None,
+            budget: &TokenBudget::new(400_000, 128, Default::default()),
+            observation_progress_hint: None,
+            prompt_memory_exposure: Some(PromptMemoryExposureFrame {
+                round_id: round,
+                provenance: &provenance,
+            }),
+        };
+        let result = execute_llm_stream(
+            &mut session,
+            &f.config,
+            &provider,
+            &prepared,
+            schemas,
+            &frame,
+        )
+        .await;
+        let accepted = case == "accepted";
+        assert_eq!(
+            collector.prompt_lesson_counts(),
+            LessonCounts {
+                section: u64::from(accepted),
+                ..Default::default()
+            },
+            "{case}"
+        );
+        if case == "rejected" {
+            assert!(result.is_err());
+            continue;
+        }
+        let (output, ..) = result.unwrap();
+        let reply = output
+            .visible_message
+            .unwrap()
+            .apply_to(Message::assistant(output.content, None));
+        session.add_message(reply.clone());
+        assert_eq!(
+            f.store
+                .lesson_exposure_for_reply(&session, &reply.id)
+                .is_some(),
+            accepted,
+            "{case}"
+        );
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 4);
+    let bodies: Vec<_> = requests
+        .iter()
+        .map(|r| r.body_json::<Value>().unwrap().to_string())
+        .collect();
+    assert!(!bodies[0].contains("毫秒展示"));
+    assert!(bodies[1].contains(&ids[1]));
+    assert!(!bodies[2].contains(&ids[1]));
+    assert!(bodies[3].contains(&ids[1]));
+    let persisted =
+        serde_json::to_string(&wait_for_prompt_exposure(&storage, round).await).unwrap();
+    for secret in [QUERY, "毫秒展示", &ids[1], "fixture-key"] {
+        assert!(!persisted.contains(secret));
+    }
+}

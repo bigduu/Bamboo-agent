@@ -30,6 +30,8 @@ use chrono::Utc;
 
 use super::super::PromptMemoryExposureFrame;
 
+mod lesson_exposure;
+
 #[tokio::test]
 async fn full_event_queue_replays_latest_wait_and_clears_before_returning() {
     use super::{forward_connection_retries, ConnectionRetryState};

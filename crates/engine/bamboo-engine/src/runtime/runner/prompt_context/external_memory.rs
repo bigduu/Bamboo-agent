@@ -6,8 +6,12 @@ use bamboo_agent_core::{PromptMemoryObservability, Role, Session};
 use bamboo_domain::ledger::LedgerScope;
 use bamboo_domain::ProjectId;
 use bamboo_memory::ledger_store::{AgendaItem, AgendaSnapshot, LedgerStore};
-use bamboo_memory::memory_store::{truncate_chars, MemoryScope, MemoryStore, SectionId};
+use bamboo_memory::memory_store::{
+    truncate_chars, ExposedLesson, Lesson, LessonExposure, MemoryScope, MemoryStore, SectionId,
+    MAX_MEMORY_TITLE_LEN,
+};
 use bamboo_metrics::types::{PromptMemoryExposureObservation, PromptMemoryRecallOutcome};
+use sha2::{Digest, Sha256};
 
 use super::super::tool_execution::LessonQuery;
 use super::system_sections::strip_existing_prompt_block;
@@ -37,9 +41,72 @@ struct LedgerAgendaSnippet {
 pub(crate) struct PromptMemoryExposureProvenance {
     project_id: Option<String>,
     query_present: bool,
+    lessons: Option<Box<SelectedLessons>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SelectedLessons {
+    project_id: Option<String>,
+    input_id: String,
+    input_sha256: [u8; 32],
+    section_id: Option<String>,
+    rendered_sha256: [u8; 32],
+    items: Vec<ExposedLesson>,
+}
+
+impl SelectedLessons {
+    pub(crate) fn counts(&self) -> bamboo_metrics::collector::LessonCounts {
+        let mut counts = bamboo_metrics::collector::LessonCounts::default();
+        for entry in &self.items {
+            match entry.scope {
+                MemoryScope::Section => counts.section += 1,
+                MemoryScope::Project => counts.project += 1,
+                MemoryScope::Global => counts.global += 1,
+                MemoryScope::Session => unreachable!("Session is not a lesson source"),
+            }
+        }
+        counts
+    }
+
+    pub(crate) fn for_reply(
+        self,
+        session: &Session,
+        round_id: &str,
+        reply_id: &str,
+        reply_content: &str,
+    ) -> LessonExposure {
+        LessonExposure {
+            session_id: session.id.clone(),
+            session_birth: session.created_at,
+            input_id: self.input_id,
+            input_sha256: self.input_sha256,
+            reply_sha256: Sha256::digest(reply_content.as_bytes()).into(),
+            reply_id: reply_id.to_owned(),
+            round_id: round_id.to_owned(),
+            project_id: self.project_id,
+            section_id: self.section_id,
+            items: self.items,
+        }
+    }
 }
 
 impl PromptMemoryExposureProvenance {
+    /// Neither an earlier fit pass nor a quote in history can satisfy this.
+    pub(crate) fn accepted_lessons(
+        &self,
+        rendered: Option<[u8; 32]>,
+        visible: &[bool],
+    ) -> Option<Box<SelectedLessons>> {
+        let selected = self.lessons.as_deref()?;
+        if rendered? != selected.rendered_sha256 || !visible.iter().any(|shown| *shown) {
+            return None;
+        }
+        let mut accepted = Box::new(selected.clone());
+        let mut flags = visible.iter();
+        accepted.items.retain(|_| flags.next() == Some(&true));
+        Some(accepted)
+    }
+
     pub(crate) fn observation(
         &self,
         round_id: &str,
@@ -68,6 +135,7 @@ impl PromptMemoryExposureProvenance {
         Self {
             project_id: project_id.map(str::to_string),
             query_present: false,
+            lessons: None,
         }
     }
 }
@@ -154,8 +222,12 @@ pub(crate) async fn refresh_external_memory_context(
     };
     session.project_dream_context = dream;
     // Share the host orientation opt-out, never persist or log the query.
+    let mut lessons = None;
     session.lesson_context = match (project_dream_store, latest_user_query(session)) {
-        (Some(store), Some((input_id, query))) if session.allows_model_tool_execution("memory") => {
+        (Some(store), Some((input_id, original)))
+            if session.allows_model_tool_execution("memory") =>
+        {
+            let query = original.trim();
             // Only a polled lookup can time out. A suppressed retry never
             // enters this future. Neither case carries text to the next turn.
             let started = std::time::Instant::now();
@@ -179,7 +251,17 @@ pub(crate) async fn refresh_external_memory_context(
             .await;
             tracing::debug!(target: "bamboo.memory", phase="prompt_lessons", outcome,
                 elapsed_us=started.elapsed().as_micros() as u64, "Prompt lesson lookup");
-            context
+            context.map(|(body, items)| {
+                lessons = Some(Box::new(SelectedLessons {
+                    project_id: project_key.clone(),
+                    input_id: input_id.to_owned(),
+                    input_sha256: Sha256::digest(original.as_bytes()).into(),
+                    section_id: section.as_ref().map(|id| id.as_str().to_owned()),
+                    rendered_sha256: Sha256::digest(body.as_bytes()).into(),
+                    items,
+                }));
+                body
+            })
         }
         _ => {
             super::lesson_recall::clear();
@@ -232,6 +314,7 @@ pub(crate) async fn refresh_external_memory_context(
     PromptMemoryExposureProvenance {
         project_id: project_key,
         query_present,
+        lessons,
     }
 }
 
@@ -240,7 +323,7 @@ async fn applicable_lessons(
     project: Option<&ProjectId>,
     section: Option<&SectionId>,
     query: &str,
-) -> std::io::Result<Option<String>> {
+) -> std::io::Result<Option<(String, Vec<ExposedLesson>)>> {
     let query = LessonQuery::new(query);
     let mut items = Vec::new();
     // Resolve one scope at a time. Never retain other scopes' clients or
@@ -264,11 +347,19 @@ async fn applicable_lessons(
             _ => continue,
         };
         items = query.recall(source, scope).await?;
+        if items.iter().any(|item| item.scope != scope) {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
         if !items.is_empty() {
             break;
         }
     }
+    Ok(render_lessons(items))
+}
+
+fn render_lessons(items: Vec<Lesson>) -> Option<(String, Vec<ExposedLesson>)> {
     // Bound the prompt without truncating an individual rule or its exceptions.
+    let mut selected = Vec::new();
     let mut context = String::new();
     for item in items {
         let entry = serde_json::json!({"scope":item.scope, "id":item.id, "lesson":item.content})
@@ -276,9 +367,15 @@ async fn applicable_lessons(
         if context.chars().count() + entry.chars().count() < 1200 {
             context.push_str(&entry);
             context.push('\n');
+            selected.push(ExposedLesson {
+                lesson_id: item.id,
+                title: truncate_chars(&item.title, MAX_MEMORY_TITLE_LEN).0,
+                scope: item.scope,
+                generation: item.generation,
+            });
         }
     }
-    Ok((!context.is_empty()).then_some(context))
+    (!context.is_empty()).then_some((context, selected))
 }
 
 async fn read_project_dream(
@@ -390,7 +487,7 @@ fn render_ledger_agenda_section(snippet: &LedgerAgendaSnippet) -> String {
 }
 
 pub(super) fn latest_user_query_text(session: &Session) -> Option<&str> {
-    latest_user_query(session).map(|(_, query)| query)
+    latest_user_query(session).map(|(_, query)| query.trim())
 }
 
 fn latest_user_query(session: &Session) -> Option<(&str, &str)> {
@@ -399,7 +496,7 @@ fn latest_user_query(session: &Session) -> Option<(&str, &str)> {
             return None;
         }
         let content = message.content.trim();
-        (!content.is_empty()).then_some((message.id.as_str(), content))
+        (!content.is_empty()).then_some((message.id.as_str(), message.content.as_str()))
     })
 }
 
@@ -436,5 +533,32 @@ mod tests {
             resolve_ledger_data_dir(None),
             bamboo_config::paths::bamboo_dir()
         );
+    }
+
+    #[test]
+    fn lesson_budget_keeps_whole_lines_and_exact_identities() {
+        let lesson = |id: &str, content: String| Lesson {
+            id: id.into(),
+            scope: MemoryScope::Section,
+            title: "隐".repeat(MAX_MEMORY_TITLE_LEN + 1),
+            content,
+            score: 1.0,
+            generation: Some("secret-generation".into()),
+        };
+        let overhead = render_lessons(vec![lesson("a", String::new())])
+            .unwrap()
+            .0
+            .chars()
+            .count();
+        let exact = lesson("a", "案".repeat(1200 - overhead));
+        let over = lesson("b", "案".repeat(1201 - overhead));
+        assert!(render_lessons(vec![over.clone()]).is_none());
+        let (body, items) = render_lessons(vec![over, exact, lesson("c", "extra".into())]).unwrap();
+        assert_eq!(body.chars().count(), 1200);
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].lesson_id, "a");
+        assert_eq!(items[0].title.chars().count(), MAX_MEMORY_TITLE_LEN);
+        assert_eq!(items[0].generation.as_deref(), Some("secret-generation"));
+        assert!(!body.contains("secret-generation"));
     }
 }
