@@ -33,6 +33,8 @@ pub(crate) struct PatrolRuntimeObservation {
     expected_wait: Option<ObservedWait>,
     execution_outcome_unknown: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
+    terminal_outcome: Option<bamboo_tickets::WorkState>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     shadow_card: Option<WorkerCard>,
 }
 
@@ -284,6 +286,17 @@ impl TicketApplication {
         }
         .map_err(patrol_error)?;
         let observation = port.observation(&scope, 0).map_err(patrol_error)?;
+        // Orchestration proves the exact stop and absence of unknown effects.
+        // Use this same commit only to name the confirmed outcome.
+        let terminal_outcome = if observation.terminal {
+            use bamboo_tickets::WorkState::{Accepted, Cancelled};
+            match snapshot.tickets.get(work).map(|ticket| ticket.state) {
+                Some(state @ (Accepted | Cancelled)) => Some(state),
+                _ => return Err(Error::RevisionConflict),
+            }
+        } else {
+            None
+        };
         let started_at_ms = observation.started_at_ms.filter(|at| *at <= now_ms);
         let expected_wait = observation
             .expected_wait
@@ -292,6 +305,7 @@ impl TicketApplication {
             || observation.heartbeat_at_ms.is_some()
             || observation.progress.is_some()
             || expected_wait.is_some()
+            || terminal_outcome.is_some()
         {
             "observed"
         } else {
@@ -342,6 +356,7 @@ impl TicketApplication {
                 diagnostic_allowance_until_ms: wait.until_ms,
             }),
             execution_outcome_unknown: observation.execution_unknown,
+            terminal_outcome,
         };
         if serde_json::to_vec(&response)?.len() > 8192 {
             return Err(Error::ContextBudgetExceeded);
