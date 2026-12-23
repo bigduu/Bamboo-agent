@@ -83,8 +83,8 @@ test("Actor selectors include the Rust tests in each Windows scope", () => {
 });
 
 test("fixed native owners retain separate default, Actor API-only and macOS dev profiles", () => {
-  assert.deepEqual(actorScopes.map(scope => scope.names.length), [9, 4, 23, 5, 5]);
-  assert.equal(actorScopes.flatMap(scope => scope.names).length, 46);
+  assert.deepEqual(actorScopes.map(scope => scope.names.length), [9, 5, 23, 5, 5]);
+  assert.equal(actorScopes.flatMap(scope => scope.names).length, 47);
   assert.equal(recipes("win32")[0].toolchain, ACTOR_TOOLCHAIN);
   assert.equal(recipes("win32")[0].frontend, "api-only");
   assert.equal(recipes("darwin")[0].profile, "dev");
@@ -336,7 +336,7 @@ function fixture(t, platform, fault) {
   return { root, target, temporary, revision, tree, calls, execute };
 }
 
-for (const [platform, expected] of [["win32", 173], ["darwin", 136]]) test(`fixed ${platform} owner proves ${expected} named cases in one target with real freshness bindings`, t => {
+for (const [platform, expected] of [["win32", 174], ["darwin", 136]]) test(`fixed ${platform} owner proves ${expected} named cases in one target with real freshness bindings`, t => {
   const f = fixture(t, platform);
   const result = runNativeOwner({ root: f.root, platform, execute: f.execute, environment: { RUNNER_TEMP: f.temporary, GITHUB_SHA: f.revision,
     GITHUB_TOKEN: "private", BAMBOO_RELEASE_SIGNING_KEY: "private", HTTP_PROXY: "private" } });

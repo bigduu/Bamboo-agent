@@ -997,6 +997,8 @@ impl SessionStoreV2 {
         let runtime = serde_json::to_vec_pretty(&runtime_sidecar_snapshot(session))
             .map_err(|error| other_io_error(error.to_string()))?;
         let main = compact_main::serialize_main(session)?;
+        self.notify_runtime_availability_change(session, &directory, runtime.len(), guards)
+            .await?;
         let revision_path = directory.join(SEARCH_INDEX_REVISION_FILE);
         let revision = Uuid::new_v4().to_string();
         let published_revision = revision.clone();

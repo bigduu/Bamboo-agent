@@ -177,8 +177,8 @@ function Assert-ActorNativeList($Context, $Package, $Filter, $ExpectedNames, $Lo
 function Assert-ActorNativeManifest($Context) {
   if ($Context.schemaVersion -ne 1 -or $Context.packages.Count -ne 3 -or $Context.scopes.Count -ne 5 -or
       @($Context.scopes | ForEach-Object { $_.filter } | Sort-Object -Unique).Count -ne 5 -or
-      ($Context.scopes | ForEach-Object { $_.names.Count } | Measure-Object -Sum).Sum -ne 46) {
-    throw 'Native acceptance manifest must retain all five scopes and all 46 tests'
+      ($Context.scopes | ForEach-Object { $_.names.Count } | Measure-Object -Sum).Sum -ne 47) {
+    throw 'Native acceptance manifest must retain all five scopes and all 47 tests'
   }
   foreach ($package in @('bamboo-storage', 'bamboo-server', 'bamboo-tools')) {
     if (-not $Context.packages.ContainsKey($package)) { throw "Missing native package: $package" }
@@ -296,7 +296,8 @@ function Compile-ActorNativeAcceptance($Workspace, $Evidence) {
   Assert-TestList 'bamboo-server' 'handlers::agent::actor_snapshot::tests::' @(
     'canonical_gateway_requires_trusted_host_owner_and_keeps_codex_response_scope'
     'corrupt_and_unsupported_authority_return_private_typed_errors_without_writes'
-    'snapshot_reads_runtime_sidecars_up_to_one_mib'
+    'host_v2_snapshot_keeps_topology_with_explicit_unavailable_root_runtime'
+    'v1_runtime_budget_and_v2_unavailable_diagnostics_remain_distinct'
     'snapshot_v2_negotiation_is_opt_in_with_isolated_etags_and_native_none_placement'
   ) 'gateway-list.log'
   Assert-TestList 'bamboo-storage' 'v2::actor_directory::tests::' @(
@@ -348,7 +349,7 @@ function Run-ActorNativeAcceptance($Workspace, $Evidence) {
     Assert-ActorNativeRun $nativeContext $package $filter $expectedCount $logName
   }
   Assert-TestRun 'bamboo-storage' 'v2::actor_snapshot_windows_tests::' 9 'snapshot-run.log'
-  Assert-TestRun 'bamboo-server' 'handlers::agent::actor_snapshot::tests::' 4 'gateway-run.log'
+  Assert-TestRun 'bamboo-server' 'handlers::agent::actor_snapshot::tests::' 5 'gateway-run.log'
   Assert-TestRun 'bamboo-storage' 'v2::actor_directory::tests::' 23 'directory-run.log'
   Assert-TestRun 'bamboo-tools' 'local_task_resources::windows::tests::local_task_resources_windows_' 5 'local-task-process-run.log'
   Assert-TestRun 'bamboo-tools' 'local_task_resources::windows::tests::initial_exec_windows_' 5 'initial-exec-process-run.log'

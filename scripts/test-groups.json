@@ -314,7 +314,7 @@
   "notCovered": [
     "Doctests: bare cargo test also runs rustdoc; --no-run JSON has no doctest artifacts. Run existing doc-test validation separately.",
     "Other feature/profile selections, excluded workspace members (analytics, tool-event-recorder), examples, Clippy and formatting.",
-    "Other operating systems/architectures and the existing 46-case actor-windows-native acceptance contract.",
+    "Other operating systems/architectures and the existing 47-case actor-windows-native acceptance contract.",
     "External Node policy suites, real SSH/SFTP, actual browser UI acceptance, packaging, installation and publication checks.",
     "Ignored tests keep libtest's default skip behavior unless only/include is explicitly selected."
   ]

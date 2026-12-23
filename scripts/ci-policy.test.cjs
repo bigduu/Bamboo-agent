@@ -1477,10 +1477,10 @@ const assertActorWindowsAcceptance = (controller = actorWindowsController) => {
       package: packageName, filter,
       names: [...body.matchAll(/^\s*'([^']+)'\s*$/gmu)].map(([, name]) => name), log,
     }))
-  // Pin all original EF29 cases plus the five gateway and directory additions.
+  // Pin the full selection, including separate v1 and v2 runtime budget coverage.
   assert.equal(createHash("sha256").update(JSON.stringify(groups)).digest("hex"),
-    "2092a34c6f1532b8b016e450e0e07cb38d023039e3f4399f25c43e1409d3f659")
-  assert.deepEqual(groups.map(({ names }) => names.length), [9, 4, 23, 5, 5])
+    "cb70e4ab5f895d3083639c4fb35bcfc2d4b8300672ba578332d94913becfab7d")
+  assert.deepEqual(groups.map(({ names }) => names.length), [9, 5, 23, 5, 5])
   const runs = [...runtime.matchAll(/Assert-TestRun '([^']+)' '([^']+)' ([0-9]+) '([^']+)'/gu)]
     .map(([, packageName, filter, count]) => ({ package: packageName, filter, count: Number(count) }))
   assert.deepEqual(runs, groups.map(({ package: packageName, filter, names }) => ({
@@ -1492,7 +1492,7 @@ const assertActorWindowsAcceptance = (controller = actorWindowsController) => {
   assert.match(runtime, /Assert-ActorNativeRun \$nativeContext \$package \$filter \$expectedCount \$logName/u)
 }
 
-test("native Windows retains the exact 46-case selection", () => {
+test("native Windows retains the exact 47-case selection", () => {
   assertActorWindowsAcceptance()
   assert.match(actorWindowsController, /RUNNER_OS -ne 'Windows'.*RUNNER_ARCH -ne 'X64'/u)
   assert.match(actorWindowsController, /mklink \/J/u)
@@ -1550,7 +1550,7 @@ test("native Windows runs source-bound immutable artifacts and preserves process
   assert.match(functionBody("Assert-ActorNativeRun"), /0 failed; 0 ignored/u)
   for (const failure of ["nonzero.*23", "counts did not prove", "no exit-code result",
     "selection differs", "Selected tests differ", "executable is missing, replaced or changed",
-    "outside its owned directory", "source changed", "all five scopes and all 46 tests"]) {
+    "outside its owned directory", "source changed", "all five scopes and all 47 tests"]) {
     assert.ok(actorWindowsControllerTests.includes(`'${failure}'`), `missing controller failure fixture: ${failure}`)
   }
   for (const witness of ["Native failure output must be preserved before a nonzero exit is propagated",

@@ -60,6 +60,25 @@ Current provider registration and live reload are defined by the [registry imple
 - The [prompt envelope](../crates/engine/bamboo-engine/src/runtime/runner/session_setup/prompt_envelope.rs) defines stable instructions and dynamic context.
 - The [Rust agent builder](../crates/app/bamboo-sdk/src/agent/builder.rs) exposes the SDK. The [Edit tool](../crates/engine/bamboo-tools/src/tools/edit.rs) defines patch matching. The whitespace-only fallback is tracked in [#3586](https://github.com/bigduu/Bamboo-agent/issues/3586).
 - [Actor projection](../crates/infra/bamboo-storage/src/v2/actor_snapshot.rs) and [conversation-generation tests](../crates/infra/bamboo-storage/src/v2/conversation_generation_tests.rs) cover observable placement and fenced writes. Fixed remote work is tracked in [#791](https://github.com/bigduu/Bamboo-agent/issues/791).
+
+  The Host-owner v2 Actor view can retain independently proved Main topology
+  when a regular Root `runtime.json` exceeds the existing per-file read limit.
+  The frozen v2 JSON shape stays unchanged for strict clients. Bounded
+  `Bamboo-Actor-Runtime-*` headers report `status=unavailable`, the URL-form-encoded
+  source actor, `reason=source_file_limit`, `file-limit` and `observed-bytes`.
+  This completeness observation is bound into the opaque snapshot ID and is
+  also sent on 304 responses. The unread runtime pair is not current:
+  logical state, activation, placement and local-task claims are null
+  throughout that Root's subtree, including a selected Child-only response.
+  This also supports owner-only tree refresh notifications, not runtime grants.
+  Root full and runtime saves, Task commits, history clears and model-context
+  checkpoints advance the tree cursor when the default runtime limit is crossed
+  in either direction. A single Task commit rechecks its preconditions under
+  the shared transaction lock only when the availability would change.
+  Private size changes that stay on the same side of the ceiling are not events.
+  Main/proof/revocation, known-source lineage and other budget/error checks remain
+  mandatory. V1 and LiveActor views remain strict. No source is repaired or
+  rewritten, and normal v2 wire bodies/identities are unchanged.
 - [Root tool authority](../crates/core/bamboo-domain/src/session/tool_authority.rs) and [Ultra Skill tests](../crates/app/bamboo-server/src/skill_runtime_ultra_tests.rs) define ordinary Standard and Ultra eligibility.
 - [Host HTTP tests](../crates/app/bamboo-server/tests/) and [Work service tests](../crates/infra/bamboo-tickets/tests/) cover runtime admission and owner controls.
 

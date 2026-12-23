@@ -493,6 +493,29 @@ impl SessionStoreV2 {
             .await?;
         running(&original, &request.fence)?;
         let (current, encoded, already) = validate_request(&request, &original)?;
+        let (original, output) = if already {
+            (original, None)
+        } else {
+            let (original_source, output) = Self::default_writer_job(&guards, move || {
+                let side = std::str::from_utf8(&original.side_bytes)
+                    .map_err(|_| io::Error::other("invalid Runtime UTF-8"))?;
+                let fields = object(side).map_err(io::Error::other)?.0;
+                let leaf = *fields
+                    .get(LEDGER)
+                    .ok_or_else(|| io::Error::other("missing Runtime ledger"))?;
+                let output = splice(side, vec![(leaf, encoded)]).map_err(io::Error::other)?;
+                Ok((original, output))
+            })
+            .await?;
+            self.notify_runtime_availability_change(
+                &original_source.main,
+                &directory,
+                output.len(),
+                &guards,
+            )
+            .await?;
+            (original_source, Some(output))
+        };
         #[cfg(test)]
         let hook = self.transcript_write_hook.lock().unwrap().clone();
         Self::default_writer_job(&guards, move || {
@@ -509,16 +532,9 @@ impl SessionStoreV2 {
             if let Err(error) = recheck() {
                 return Ok(Err(error));
             }
-            if already {
+            let Some(output) = output else {
                 return Ok(recheck().map(|s| ActorModelContextOutcome::Already(visible(&s))));
-            }
-            let side = std::str::from_utf8(&original.side_bytes)
-                .map_err(|_| io::Error::other("invalid Runtime UTF-8"))?;
-            let fields = object(side).map_err(io::Error::other)?.0;
-            let leaf = *fields
-                .get(LEDGER)
-                .ok_or_else(|| io::Error::other("missing Runtime ledger"))?;
-            let output = splice(side, vec![(leaf, encoded)]).map_err(io::Error::other)?;
+            };
             let mut replaced = false;
             let mut rejection = None;
             let path = directory.join(RUNTIME_SIDECAR_FILE);
