@@ -13,6 +13,7 @@ use std::{collections::HashMap, path::PathBuf};
 
 pub(super) mod relevance;
 mod repair;
+pub(in crate::runtime::runner) use repair::with_repair_writer;
 
 // Only literals from this table can enter a lesson, never arguments, stdout,
 // paths, environment, or the user's query. No wrappers or command composition.

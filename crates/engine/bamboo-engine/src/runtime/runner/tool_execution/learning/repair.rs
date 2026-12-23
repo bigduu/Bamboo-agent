@@ -10,6 +10,9 @@ use std::{collections::BTreeMap, io::Read, path::Path};
 const COMMAND: &str = "go test -json -count=1 .";
 type Hash = [u8; 32];
 
+mod writer;
+pub(in crate::runtime::runner) use writer::with_repair_writer;
+
 fn hash(bytes: impl AsRef<[u8]>) -> Hash {
     Sha256::digest(bytes).into()
 }
@@ -353,14 +356,17 @@ impl Learning {
             passed_call: attempt.call,
         };
         let scope = DerivedSessionScope::for_session(session)?;
-        if let Err(error) = config
-            .storage
-            .as_deref()?
-            .save_repair_case(&scope, binding.project.as_str(), case)
-            .await
-        {
-            tracing::warn!(kind=?error.kind(),"could not persist repair case");
-        }
+        let storage = config.storage.clone()?;
+        let project = binding.project.clone();
+        writer::submit(async move {
+            if let Err(error) = storage
+                .save_repair_case(&scope, project.as_str(), case)
+                .await
+            {
+                tracing::warn!(kind=?error.kind(),"could not persist repair case");
+            }
+        })
+        .await;
         Some(())
     }
 }
