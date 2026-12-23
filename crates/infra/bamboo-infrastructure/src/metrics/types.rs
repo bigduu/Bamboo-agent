@@ -564,321 +564,128 @@ pub struct ForwardMetricsFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{json, Value};
 
     #[test]
-    fn test_token_usage_serialization() {
-        let usage = TokenUsage {
-            prompt_tokens: 100,
-            completion_tokens: 50,
-            total_tokens: 150,
-        };
-
-        let json = serde_json::to_string(&usage).unwrap();
-        assert!(json.contains("\"prompt_tokens\":100"));
-        assert!(json.contains("\"completion_tokens\":50"));
-    }
-
-    #[test]
-    fn test_round_status_as_str() {
-        assert_eq!(RoundStatus::Running.as_str(), "running");
-        assert_eq!(RoundStatus::Success.as_str(), "success");
-        assert_eq!(RoundStatus::Error.as_str(), "error");
-        assert_eq!(RoundStatus::Cancelled.as_str(), "cancelled");
-    }
-
-    #[test]
-    fn test_round_status_from_db() {
-        assert_eq!(RoundStatus::from_db("running"), Some(RoundStatus::Running));
-        assert_eq!(RoundStatus::from_db("success"), Some(RoundStatus::Success));
-        assert_eq!(RoundStatus::from_db("invalid"), None);
-    }
-
-    #[test]
-    fn test_round_status_serialization() {
-        let status = RoundStatus::Success;
-        let json = serde_json::to_string(&status).unwrap();
-        assert!(json.contains("\"success\""));
-    }
-
-    #[test]
-    fn test_session_status_as_str() {
-        assert_eq!(SessionStatus::Running.as_str(), "running");
-        assert_eq!(
-            SessionStatus::AwaitingResponse.as_str(),
-            "awaiting_response"
-        );
-        assert_eq!(SessionStatus::Completed.as_str(), "completed");
-        assert_eq!(SessionStatus::Error.as_str(), "error");
-        assert_eq!(SessionStatus::Cancelled.as_str(), "cancelled");
-    }
-
-    #[test]
-    fn test_session_status_from_db() {
-        assert_eq!(
-            SessionStatus::from_db("running"),
-            Some(SessionStatus::Running)
-        );
-        assert_eq!(
-            SessionStatus::from_db("awaiting_response"),
-            Some(SessionStatus::AwaitingResponse)
-        );
-        assert_eq!(
-            SessionStatus::from_db("completed"),
-            Some(SessionStatus::Completed)
-        );
-        assert_eq!(SessionStatus::from_db("invalid"), None);
-    }
-
-    #[test]
-    fn test_forward_status_as_str() {
-        assert_eq!(ForwardStatus::Pending.as_str(), "pending");
-        assert_eq!(ForwardStatus::Success.as_str(), "success");
-        assert_eq!(ForwardStatus::Error.as_str(), "error");
-    }
-
-    #[test]
-    fn test_forward_status_from_db() {
-        assert_eq!(
-            ForwardStatus::from_db("pending"),
-            Some(ForwardStatus::Pending)
-        );
-        assert_eq!(
-            ForwardStatus::from_db("success"),
-            Some(ForwardStatus::Success)
-        );
-        assert_eq!(ForwardStatus::from_db("error"), Some(ForwardStatus::Error));
-        assert_eq!(ForwardStatus::from_db("invalid"), None);
-    }
-
-    #[test]
-    fn test_metrics_date_filter_default() {
-        let filter = MetricsDateFilter::default();
-        assert!(filter.start_date.is_none());
-        assert!(filter.end_date.is_none());
+    fn statuses_agree_across_database_and_json() {
+        macro_rules! check {
+            ($ty:ident, $($variant:ident => $label:literal),+ $(,)?) => {{
+                for (status, label) in [$(($ty::$variant, $label)),+] {
+                    assert_eq!(status.as_str(), label);
+                    assert_eq!($ty::from_db(label), Some(status));
+                    assert_eq!(serde_json::to_value(status).unwrap(), label);
+                    assert_eq!(serde_json::from_value::<$ty>(json!(label)).unwrap(), status);
+                }
+                assert_eq!($ty::from_db("invalid"), None);
+            }};
+        }
+        check!(RoundStatus, Running => "running", Success => "success", Error => "error", Cancelled => "cancelled");
+        check!(SessionStatus, Running => "running", AwaitingResponse => "awaiting_response",
+            Completed => "completed", Error => "error", Cancelled => "cancelled");
+        check!(ForwardStatus, Pending => "pending", Success => "success", Error => "error");
     }
 
     #[test]
     fn model_metrics_date_filter_from_legacy_filter_defaults_to_all_models() {
-        let legacy = MetricsDateFilter {
-            start_date: None,
-            end_date: None,
-        };
-        let filter = ModelMetricsDateFilter::from(legacy);
+        let start_date = NaiveDate::from_ymd_opt(2025, 1, 1);
+        let end_date = NaiveDate::from_ymd_opt(2025, 2, 1);
+        let filter = ModelMetricsDateFilter::from(MetricsDateFilter {
+            start_date,
+            end_date,
+        });
+        assert_eq!(
+            filter,
+            ModelMetricsDateFilter {
+                start_date,
+                end_date,
+                model: None
+            }
+        );
+    }
 
-        assert!(filter.model.is_none());
+    fn usage() -> Value {
+        json!({"prompt_tokens": 100, "completion_tokens": 50, "total_tokens": 150})
     }
 
     #[test]
-    fn test_session_metrics_filter_default() {
-        let filter = SessionMetricsFilter::default();
-        assert!(filter.start_date.is_none());
-        assert!(filter.model.is_none());
-        assert!(filter.limit.is_none());
+    fn legacy_round_preserves_tool_calls_and_defaults_compression_counts() {
+        let mut wire = json!({
+            "round_id":"r1", "session_id":"s1", "model":"gpt-4", "started_at":"2026-01-01T00:00:00Z",
+            "completed_at":null, "token_usage":usage(), "status":"running", "error":null, "duration_ms":null,
+            "prompt_cached_tool_outputs":2,
+            "tool_calls":[{"tool_call_id":"call-123", "tool_name":"bash", "started_at":"2026-01-01T00:00:00Z",
+                "completed_at":null, "success":true, "error":null, "duration_ms":150}]
+        });
+        let round: RoundMetrics = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(round.token_usage.total_tokens, 150);
+        assert_eq!(round.tool_calls[0].tool_name, "bash");
+        wire["compression_count"] = 0.into();
+        wire["tokens_saved"] = 0.into();
+        wire["prompt_cached_tool_tokens_saved"] = 0.into();
+        assert_eq!(serde_json::to_value(round).unwrap(), wire);
     }
 
     #[test]
-    fn test_forward_metrics_filter_default() {
-        let filter = ForwardMetricsFilter::default();
-        assert!(filter.start_date.is_none());
-        assert!(filter.endpoint.is_none());
-        assert!(filter.limit.is_none());
+    fn legacy_session_and_summary_default_only_missing_counters() {
+        let mut session = json!({
+            "session_id":"s1", "model":"m", "started_at":"2026-01-01T00:00:00Z", "completed_at":null,
+            "total_rounds":5, "total_token_usage":usage(), "tool_call_count":10, "tool_breakdown":{"bash":10},
+            "status":"running", "message_count":15, "duration_ms":null, "prompt_cached_tool_outputs":2
+        });
+        let mut summary = json!({"total_sessions":100,"total_tokens":usage(),"total_tool_calls":500,"active_sessions":5});
+        let old_session: SessionMetrics = serde_json::from_value(session.clone()).unwrap();
+        let old_summary: MetricsSummary = serde_json::from_value(summary.clone()).unwrap();
+        for field in ["total_compression_events", "total_tokens_saved"] {
+            session[field] = 0.into();
+            summary[field] = 0.into();
+        }
+        session["prompt_cached_tool_tokens_saved"] = 0.into();
+        for field in [
+            "prompt_cached_tool_outputs",
+            "tool_context_tokens_saved",
+            "non_tool_compression_tokens_saved",
+            "completed_sessions",
+            "awaiting_response_sessions",
+            "error_sessions",
+            "cancelled_sessions",
+            "total_sync_mismatches",
+        ] {
+            summary[field] = 0.into();
+        }
+        summary["sync_mismatch_breakdown"] = json!({});
+        assert_eq!(serde_json::to_value(old_session).unwrap(), session);
+        assert_eq!(serde_json::to_value(old_summary).unwrap(), summary);
+    }
+
+    fn check_wire<T: serde::de::DeserializeOwned + Serialize>(wire: Value) {
+        let metrics: T = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(metrics).unwrap(), wire);
     }
 
     #[test]
-    fn test_tool_call_metrics_serialization() {
-        let metrics = ToolCallMetrics {
-            tool_call_id: "call-123".to_string(),
-            tool_name: "bash".to_string(),
-            started_at: Utc::now(),
-            completed_at: Some(Utc::now()),
-            success: Some(true),
-            error: None,
-            duration_ms: Some(150),
-        };
-
-        let json = serde_json::to_string(&metrics).unwrap();
-        assert!(json.contains("\"tool_call_id\":\"call-123\""));
-        assert!(json.contains("\"tool_name\":\"bash\""));
+    fn aggregate_metrics_preserve_counts_and_breakdowns() {
+        check_wire::<DailyMetrics>(json!({
+            "date":"2024-01-15","total_sessions":10,"total_rounds":50,"total_token_usage":usage(),
+            "total_tool_calls":100,"prompt_cached_tool_outputs":3,
+            "model_breakdown":{"gpt-4":usage()},"tool_breakdown":{"bash":100}
+        }));
+        check_wire::<ModelMetrics>(json!({
+            "model":"gpt-4","sessions":10,"rounds":50,"tokens":usage(),
+            "tool_calls":100,"prompt_cached_tool_outputs":3
+        }));
     }
 
     #[test]
-    fn test_round_metrics_serialization() {
-        let metrics = RoundMetrics {
-            round_id: "round-1".to_string(),
-            session_id: "session-1".to_string(),
-            model: "gpt-4".to_string(),
-            started_at: Utc::now(),
-            completed_at: None,
-            token_usage: TokenUsage::default(),
-            tool_calls: vec![],
-            status: RoundStatus::Running,
-            error: None,
-            duration_ms: None,
-            prompt_cached_tool_outputs: 0,
-            prompt_cached_tool_tokens_saved: 0,
-            compression_count: 0,
-            tokens_saved: 0,
-        };
-
-        let json = serde_json::to_string(&metrics).unwrap();
-        assert!(json.contains("\"model\":\"gpt-4\""));
-    }
-
-    #[test]
-    fn test_session_metrics_serialization() {
-        let metrics = SessionMetrics {
-            session_id: "session-1".to_string(),
-            model: "gpt-4".to_string(),
-            started_at: Utc::now(),
-            completed_at: None,
-            total_rounds: 5,
-            total_token_usage: TokenUsage::default(),
-            tool_call_count: 10,
-            tool_breakdown: HashMap::new(),
-            status: SessionStatus::Running,
-            message_count: 15,
-            duration_ms: None,
-            prompt_cached_tool_outputs: 0,
-            prompt_cached_tool_tokens_saved: 0,
-            total_compression_events: 0,
-            total_tokens_saved: 0,
-        };
-
-        let json = serde_json::to_string(&metrics).unwrap();
-        assert!(json.contains("\"session_id\":\"session-1\""));
-        assert!(json.contains("\"total_rounds\":5"));
-    }
-
-    #[test]
-    fn test_daily_metrics_serialization() {
-        let metrics = DailyMetrics {
-            date: NaiveDate::from_ymd_opt(2024, 1, 15).unwrap(),
-            total_sessions: 10,
-            total_rounds: 50,
-            total_token_usage: TokenUsage::default(),
-            total_tool_calls: 100,
-            prompt_cached_tool_outputs: 0,
-            model_breakdown: HashMap::new(),
-            tool_breakdown: HashMap::new(),
-        };
-
-        let json = serde_json::to_string(&metrics).unwrap();
-        assert!(json.contains("\"total_sessions\":10"));
-        assert!(json.contains("\"total_rounds\":50"));
-    }
-
-    #[test]
-    fn test_metrics_summary_serialization() {
-        let summary = MetricsSummary {
-            total_sessions: 100,
-            total_tokens: TokenUsage::default(),
-            total_tool_calls: 500,
-            active_sessions: 5,
-            prompt_cached_tool_outputs: 0,
-            tool_context_tokens_saved: 0,
-            total_compression_events: 0,
-            total_tokens_saved: 0,
-            non_tool_compression_tokens_saved: 0,
-            completed_sessions: 80,
-            awaiting_response_sessions: 10,
-            error_sessions: 7,
-            cancelled_sessions: 3,
-            total_sync_mismatches: 0,
-            sync_mismatch_breakdown: HashMap::new(),
-        };
-
-        let json = serde_json::to_string(&summary).unwrap();
-        assert!(json.contains("\"total_sessions\":100"));
-        assert!(json.contains("\"active_sessions\":5"));
-    }
-
-    #[test]
-    fn test_model_metrics_serialization() {
-        let metrics = ModelMetrics {
-            model: "gpt-4".to_string(),
-            sessions: 50,
-            rounds: 200,
-            tokens: TokenUsage::default(),
-            tool_calls: 100,
-            prompt_cached_tool_outputs: 0,
-        };
-
-        let json = serde_json::to_string(&metrics).unwrap();
-        assert!(json.contains("\"model\":\"gpt-4\""));
-        assert!(json.contains("\"sessions\":50"));
-    }
-
-    #[test]
-    fn test_forward_request_metrics_serialization() {
-        let metrics = ForwardRequestMetrics {
-            forward_id: "fwd-123".to_string(),
-            endpoint: "/api/chat".to_string(),
-            model: "gpt-4".to_string(),
-            is_stream: true,
-            started_at: Utc::now(),
-            completed_at: Some(Utc::now()),
-            status_code: Some(200),
-            status: Some(ForwardStatus::Success),
-            token_usage: None,
-            token_details: ForwardTokenDetails {
-                cache_creation_input_tokens: None,
-                cache_read_input_tokens: Some(32),
-                cache_write_input_tokens: Some(48),
-                reasoning_output_tokens: Some(5),
-            },
-            error: None,
-            duration_ms: Some(250),
-        };
-
-        let json = serde_json::to_string(&metrics).unwrap();
-        assert!(json.contains("\"forward_id\":\"fwd-123\""));
-        assert!(json.contains("\"endpoint\":\"/api/chat\""));
-        assert!(json.contains("\"cache_read_input_tokens\":32"));
-        assert!(json.contains("\"cache_write_input_tokens\":48"));
-    }
-
-    #[test]
-    fn test_forward_metrics_summary_serialization() {
-        let summary = ForwardMetricsSummary {
-            total_requests: 1000,
-            successful_requests: 950,
-            failed_requests: 50,
-            total_tokens: TokenUsage::default(),
-            token_details: ForwardTokenDetails::default(),
-            avg_duration_ms: Some(200),
-        };
-
-        let json = serde_json::to_string(&summary).unwrap();
-        assert!(json.contains("\"total_requests\":1000"));
-        assert!(json.contains("\"successful_requests\":950"));
-    }
-
-    #[test]
-    fn test_round_metrics_compression_fields_deserialize_with_defaults() {
-        let json = r#"{"round_id":"r1","session_id":"s1","model":"m","started_at":"2026-01-01T00:00:00Z","completed_at":null,"token_usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0},"tool_calls":[],"status":"running","error":null,"duration_ms":null,"prompt_cached_tool_outputs":0}"#;
-        let metrics: RoundMetrics = serde_json::from_str(json).unwrap();
-        assert_eq!(metrics.compression_count, 0);
-        assert_eq!(metrics.tokens_saved, 0);
-    }
-
-    #[test]
-    fn test_session_metrics_compression_fields_deserialize_with_defaults() {
-        let json = r#"{"session_id":"s1","model":"m","started_at":"2026-01-01T00:00:00Z","completed_at":null,"total_rounds":0,"total_token_usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0},"tool_call_count":0,"tool_breakdown":{},"status":"running","message_count":0,"duration_ms":null,"prompt_cached_tool_outputs":0}"#;
-        let metrics: SessionMetrics = serde_json::from_str(json).unwrap();
-        assert_eq!(metrics.total_compression_events, 0);
-        assert_eq!(metrics.total_tokens_saved, 0);
-    }
-
-    #[test]
-    fn test_metrics_summary_additive_fields_deserialize_with_defaults() {
-        let json = r#"{"total_sessions":1,"total_tokens":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0},"total_tool_calls":0,"active_sessions":0}"#;
-        let summary: MetricsSummary = serde_json::from_str(json).unwrap();
-        assert_eq!(summary.prompt_cached_tool_outputs, 0);
-        assert_eq!(summary.total_compression_events, 0);
-        assert_eq!(summary.total_tokens_saved, 0);
-        assert_eq!(summary.completed_sessions, 0);
-        assert_eq!(summary.awaiting_response_sessions, 0);
-        assert_eq!(summary.error_sessions, 0);
-        assert_eq!(summary.cancelled_sessions, 0);
+    fn forward_metrics_omit_empty_details_and_preserve_cache_counts() {
+        check_wire::<ForwardRequestMetrics>(json!({
+            "forward_id":"fwd-123","endpoint":"/api/chat","model":"gpt-4","is_stream":true,
+            "started_at":"2026-01-01T00:00:00Z","completed_at":null,"status_code":200,
+            "status":"success","token_usage":null,"error":null,"duration_ms":250,
+            "token_details":{"cache_read_input_tokens":32,"cache_write_input_tokens":48,"reasoning_output_tokens":5}
+        }));
+        check_wire::<ForwardMetricsSummary>(json!({
+            "total_requests":1000,"successful_requests":950,"failed_requests":50,
+            "total_tokens":usage(),"avg_duration_ms":200
+        }));
     }
 }
