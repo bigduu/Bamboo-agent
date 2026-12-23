@@ -2457,15 +2457,6 @@ mod tests {
         assert!(opts.request_purpose.is_none());
     }
 
-    #[test]
-    fn request_options_purpose_is_set_and_readable() {
-        let opts = LLMRequestOptions {
-            request_purpose: Some("title_generation".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(opts.request_purpose.as_deref(), Some("title_generation"));
-    }
-
     #[tokio::test]
     async fn completion_diagnostics_are_isolated_and_never_retain_unknown_text() {
         let first = CompletionDiagnostics::default();

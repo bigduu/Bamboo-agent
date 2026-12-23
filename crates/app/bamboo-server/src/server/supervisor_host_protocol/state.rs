@@ -380,6 +380,8 @@ mod tests {
 
     #[test]
     fn exact_frame_byte_limit_includes_prefix_and_newline() {
+        // The v1 wire contract counts both the prefix and the newline.
+        assert_eq!(MAX_FRAME_BYTES, 16 * 1024);
         let payload = vec![b' '; MAX_FRAME_BYTES - FRAME_PREFIX.len() - 1];
         let mut reader = FrameBuffer::default();
         let mut completed = None;
@@ -656,6 +658,7 @@ mod tests {
 
     #[test]
     fn bounded_request_history_never_evicts_an_old_id() {
+        assert_eq!(MAX_REQUESTS_PER_LAUNCH, 64);
         let mut session = ready();
         for request in 1..=MAX_REQUESTS_PER_LAUNCH as u128 {
             let permit = session

@@ -1196,7 +1196,8 @@ fn assert_read_provider_blocks(
     let gemini: GeminiRequest = messages.to_vec().to_provider().unwrap();
     let gemini = serde_json::to_value(gemini).unwrap();
     let block = gemini["contents"][1]["parts"][0].clone();
-    assert_eq!(block["functionResponse"]["name"], ctx.tool_call_id.as_ref());
+    assert_eq!(block["functionResponse"]["name"], "skills_read");
+    assert_eq!(block["functionResponse"]["id"], ctx.tool_call_id.as_ref());
     assert_eq!(
         block["functionResponse"]["response"],
         serde_json::from_str::<Value>(&result.result).unwrap()

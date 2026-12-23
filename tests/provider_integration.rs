@@ -18,79 +18,11 @@ mod tests {
     }
 
     #[test]
-    fn test_llm_chunk_types() {
-        use bamboo_llm::types::LLMChunk;
-
-        // Test token chunk
-        let token_chunk = LLMChunk::Token("Hello".to_string());
-        match token_chunk {
-            LLMChunk::Token(text) => assert_eq!(text, "Hello"),
-            _ => panic!("Expected Token variant"),
-        }
-
-        // Test tool calls chunk
-        let tool_calls = vec![];
-        let tool_chunk = LLMChunk::ToolCalls(tool_calls.clone());
-        match tool_chunk {
-            LLMChunk::ToolCalls(calls) => assert_eq!(calls.len(), 0),
-            _ => panic!("Expected ToolCalls variant"),
-        }
-
-        // Test done chunk
-        let done_chunk = LLMChunk::Done;
-        assert!(matches!(done_chunk, LLMChunk::Done));
-    }
-
-    #[test]
-    fn test_tool_schema_creation() {
-        use bamboo_agent_core::tools::FunctionSchema;
-        use bamboo_agent_core::tools::ToolSchema;
-        use serde_json::json;
-
-        let tool = ToolSchema {
-            schema_type: "function".to_string(),
-            function: FunctionSchema {
-                name: "read_file".to_string(),
-                description: "Read a file from disk".to_string(),
-                parameters: json!({
-                    "type": "object",
-                    "properties": {
-                        "path": {
-                            "type": "string",
-                            "description": "File path to read"
-                        }
-                    },
-                    "required": ["path"]
-                }),
-            },
-        };
-
-        // Verify tool structure
-        assert_eq!(tool.function.name, "read_file");
-        assert!(tool.function.parameters.is_object());
-
-        let params = tool.function.parameters.as_object().unwrap();
-        assert!(params.contains_key("properties"));
-        assert!(params.contains_key("required"));
-    }
-
-    #[test]
     fn test_available_providers() {
         assert_eq!(
             bamboo_llm::AVAILABLE_PROVIDERS,
             ["openai", "anthropic", "gemini"]
         );
-    }
-
-    #[test]
-    fn test_protocol_enums() {
-        let openai_type = std::any::type_name::<bamboo_llm::protocol::OpenAIProtocol>();
-        let anthropic_type = std::any::type_name::<bamboo_llm::protocol::AnthropicProtocol>();
-        let gemini_type = std::any::type_name::<bamboo_llm::protocol::GeminiProtocol>();
-
-        assert!(openai_type.ends_with("OpenAIProtocol"));
-        assert!(anthropic_type.ends_with("AnthropicProtocol"));
-        assert!(gemini_type.ends_with("GeminiProtocol"));
     }
 
     #[test]

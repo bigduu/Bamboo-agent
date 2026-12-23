@@ -86,21 +86,26 @@ mod tests {
 
     #[tokio::test]
     async fn execute_without_instructions() {
-        let tool = CompactContextTool;
-        let out = tool
-            .invoke(serde_json::json!({}), ToolCtx::none("t"))
-            .await
-            .expect("invoke should succeed");
-        let ToolOutcome::Completed(result) = out else {
-            panic!("expected Completed")
-        };
+        for args in [
+            json!({}),
+            json!({"instructions": ""}),
+            json!({"instructions": null}),
+        ] {
+            let out = CompactContextTool
+                .invoke(args, ToolCtx::none("t"))
+                .await
+                .expect("invoke should succeed");
+            let ToolOutcome::Completed(result) = out else {
+                panic!("expected Completed")
+            };
 
-        assert!(result.success);
-        assert_eq!(
-            result.result,
-            "Context compression requested. Continue the current work. A valid summary is applied at a safe request boundary."
-        );
-        assert_eq!(result.display_preference.as_deref(), Some("Collapsible"));
+            assert!(result.success);
+            assert_eq!(
+                result.result,
+                "Context compression requested. Continue the current work. A valid summary is applied at a safe request boundary."
+            );
+            assert_eq!(result.display_preference.as_deref(), Some("Collapsible"));
+        }
     }
 
     #[tokio::test]
@@ -126,46 +131,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_with_empty_instructions() {
-        let tool = CompactContextTool;
-        let out = tool
-            .invoke(
-                serde_json::json!({
-                    "instructions": ""
-                }),
-                ToolCtx::none("t"),
-            )
-            .await
-            .expect("invoke should succeed");
-        let ToolOutcome::Completed(result) = out else {
-            panic!("expected Completed")
-        };
-
-        assert!(result.success);
-        assert!(!result.result.contains("with instructions"));
-    }
-
-    #[tokio::test]
-    async fn execute_with_null_instructions() {
-        let tool = CompactContextTool;
-        let out = tool
-            .invoke(
-                serde_json::json!({
-                    "instructions": null
-                }),
-                ToolCtx::none("t"),
-            )
-            .await
-            .expect("invoke should succeed");
-        let ToolOutcome::Completed(result) = out else {
-            panic!("expected Completed")
-        };
-
-        assert!(result.success);
-        assert!(!result.result.contains("with instructions"));
-    }
-
-    #[tokio::test]
     async fn execute_with_invalid_args_returns_error() {
         let tool = CompactContextTool;
         let result = tool
@@ -180,45 +145,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn execute_with_context_delegates_to_execute() {
-        let tool = CompactContextTool;
-        let out = tool
-            .invoke(
-                serde_json::json!({"instructions": "keep task status"}),
-                ToolCtx::none("call_123"),
-            )
-            .await
-            .expect("invoke should succeed");
-        let ToolOutcome::Completed(result) = out else {
-            panic!("expected Completed")
-        };
-
-        assert!(result.success);
-        assert!(result.result.contains("keep task status"));
-    }
-
-    #[test]
-    fn tool_name_is_compact_context() {
-        let tool = CompactContextTool;
-        assert_eq!(tool.name(), "compact_context");
-    }
-
     #[test]
     fn parameters_schema_has_instructions_field() {
         let tool = CompactContextTool;
+        assert_eq!(tool.name(), "compact_context");
         let schema = tool.parameters_schema();
-        let props = schema
-            .get("properties")
-            .expect("schema should have properties");
-        assert!(
-            props.get("instructions").is_some(),
-            "should have instructions property"
-        );
-        // No required fields — instructions is optional
-        assert!(
-            schema.get("required").is_none(),
-            "instructions should be optional"
-        );
+        assert_eq!(schema["properties"]["instructions"]["type"], "string");
+        assert!(schema.get("required").is_none());
     }
 }

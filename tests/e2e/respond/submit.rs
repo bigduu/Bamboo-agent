@@ -135,5 +135,8 @@ async fn test_respond_with_empty_body() {
     let req = test::TestRequest::post().uri(&uri).to_request();
 
     let resp = test::call_service(&app, req).await;
-    assert!(resp.status().is_client_error());
+    assert_eq!(
+        resp.status(),
+        actix_web::http::StatusCode::UNSUPPORTED_MEDIA_TYPE
+    );
 }
