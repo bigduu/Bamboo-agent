@@ -1,6 +1,7 @@
 use super::*;
 use crate::runtime::runner::{
-    prompt_context::refresh_external_memory_context, tool_execution::LearningFixture as Fixture,
+    prompt_context::refresh_external_memory_context,
+    tool_execution::{seed_lesson, LearningFixture as Fixture},
 };
 use bamboo_llm::providers::OpenAIProvider;
 use bamboo_memory::memory_store::{Experience, Feedback, LearningKind, MemoryScope, SectionId};
@@ -35,11 +36,7 @@ async fn lessons(f: &Fixture) -> [String; 2] {
             content: content.into(),
             triggers: vec![trigger.into()],
         };
-        let id = store.reflect(scope, "seed", experience).await.unwrap().id;
-        store
-            .record_feedback(scope, &id, "decision", Feedback::Confirmed)
-            .await
-            .unwrap();
+        let id = seed_lesson(&store, scope, experience, Feedback::Confirmed).await;
         ids.push(id);
     }
     ids.try_into().unwrap()
@@ -174,6 +171,73 @@ async fn run(samples: usize) {
             // Never require a legacy read to mint a feedback credential.
             assert!(!item.generation.as_deref().is_some_and(str::is_empty));
             expected.push(item.lesson_id.clone());
+            if samples == 1 {
+                use bamboo_memory::memory_store::{CorrectionAction, CorrectionStatus};
+                let view = f
+                    .store
+                    .for_section(&f.project, &SectionId::parse(section).unwrap());
+                let preview = view
+                    .corrections_for_reply(&session, &reply.id)
+                    .await
+                    .unwrap();
+                assert_eq!(preview.len(), 1);
+                assert_eq!(preview[0].id, item.lesson_id);
+                assert_eq!(preview[0].can_withdraw, item.generation.is_some());
+                let once = view
+                    .apply_correction(
+                        &session,
+                        &reply.id,
+                        &preview[0].target,
+                        CorrectionAction::Once,
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(once, CorrectionStatus::Once);
+                let mut next = session.clone();
+                next.add_message(Message::user(QUERY));
+                assert!(!f.prompt(&mut next).await.contains(&item.lesson_id));
+                next.add_message(Message::user(QUERY));
+                assert!(f.prompt(&mut next).await.contains(&item.lesson_id));
+                let result = view
+                    .apply_correction(
+                        &session,
+                        &reply.id,
+                        &preview[0].target,
+                        CorrectionAction::Withdraw,
+                    )
+                    .await;
+                let mut fresh = f.root().await;
+                fresh.add_message(Message::user(QUERY));
+                if item.generation.is_some() {
+                    let mut status = result.unwrap();
+                    for _ in 0..10 {
+                        if status != CorrectionStatus::Pending {
+                            break;
+                        }
+                        assert!(view
+                            .model_suppressed_lessons(Some(&session))
+                            .await
+                            .unwrap()
+                            .contains(&(item.scope, item.lesson_id.clone())));
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        status = view
+                            .apply_correction(
+                                &session,
+                                &reply.id,
+                                &preview[0].target,
+                                CorrectionAction::Withdraw,
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    assert_eq!(status, CorrectionStatus::Withdrawn);
+                    assert!(!f.prompt(&mut next).await.contains(&item.lesson_id));
+                    assert!(!f.prompt(&mut fresh).await.contains(&item.lesson_id));
+                } else {
+                    assert!(result.is_err());
+                    assert!(f.prompt(&mut fresh).await.contains(&item.lesson_id));
+                }
+            }
         }
     }
     let requests = server.received_requests().await.unwrap();

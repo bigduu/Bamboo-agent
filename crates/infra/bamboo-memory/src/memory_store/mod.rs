@@ -14,7 +14,10 @@ mod transport;
 pub use protocol::*;
 pub const OFFICIAL_JIANDU_JSON: &str = include_str!("../official-jiandu.json");
 
+mod corrections;
 mod dedup;
+mod learning;
+pub use corrections::{CorrectionAction, CorrectionItem, CorrectionStatus};
 mod exposure;
 pub use exposure::{ExposedLesson, LessonExposure};
 
@@ -105,6 +108,7 @@ pub fn resolve_jiandu_data_root(explicit: Option<OsString>) -> Result<JianduData
 pub struct MemoryStore {
     store: transport::Client,
     exposures: exposure::RecentExposures,
+    corrections: corrections::Corrections,
 }
 
 /// Jiandu 0.3.3 stores message IDs without durable role/content proof. Bamboo
@@ -166,6 +170,7 @@ impl MemoryStore {
         Self {
             store: transport::Client::new(data_dir.into(), bamboo_config::bamboo_dir()),
             exposures: Default::default(),
+            corrections: Default::default(),
         }
     }
 
@@ -222,6 +227,7 @@ impl MemoryStore {
         Self {
             store: self.store.bind(project_id, None),
             exposures: self.exposures.clone(),
+            corrections: self.corrections.clone(),
         }
     }
 
@@ -234,6 +240,7 @@ impl MemoryStore {
         Self {
             store: self.store.bind(project_id, Some(section_id)),
             exposures: self.exposures.clone(),
+            corrections: self.corrections.clone(),
         }
     }
 
@@ -249,16 +256,19 @@ impl MemoryStore {
     }
 
     pub async fn recall_lessons(&self, scope: MemoryScope, query: &str) -> io::Result<Vec<Lesson>> {
-        self.store
+        let lessons = self
+            .store
             .call::<Vec<Lesson>>("recall_lessons", (scope, query))
-            .await
+            .await?;
+        self.filter_pending(scope, lessons).await
     }
 
     /// Optional prompt recall never queues behind an in-flight RPC. A
     /// cancelled turn cannot publish into a later prompt or leave a partial
     /// reply for an explicit Memory tool call.
     pub async fn prompt_lessons(&self, scope: MemoryScope, query: &str) -> io::Result<Vec<Lesson>> {
-        self.store.prompt_lessons(scope, query).await
+        let lessons = self.store.prompt_lessons(scope, query).await?;
+        self.filter_pending(scope, lessons).await
     }
 
     /// Host decisions only. Do not expose evidence authority in MemoryTool.

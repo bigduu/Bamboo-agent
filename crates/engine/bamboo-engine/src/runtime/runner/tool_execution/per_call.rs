@@ -141,6 +141,7 @@ pub(super) struct PortableToolExecution {
     name: String,
     input: serde_json::Value,
     test_shell_receipt: Option<TestShellReceipt>,
+    pub(super) validation: Option<Box<super::learning::Attempt>>,
 }
 
 impl PortableToolExecution {
@@ -166,6 +167,7 @@ impl PortableToolExecution {
             name: execution_name.to_owned(),
             input,
             test_shell_receipt: None,
+            validation: None,
         }
     }
 }
@@ -196,6 +198,7 @@ pub(super) fn portable_tool_for_admitted_call(
             name,
             input: parse_tool_args_best_effort(&call.function.arguments).0,
             test_shell_receipt: None,
+            validation: None,
         }
     })
 }
@@ -1039,6 +1042,15 @@ async fn execute_tool_call_only_with_execution_name_inner(
             .and_then(bamboo_mcp::skill::Command::parse)
     })
     .flatten();
+    let start = super::learning::Start::prepare(
+        ctx.hook_session.as_deref(),
+        ctx.config,
+        ctx.tools.as_ref(),
+        ctx.session_flags.plan_read_only,
+        execution_name,
+        &args,
+        &ctx.tool_call.id,
+    );
     // Keep the tool future out of each nested task-local wrapper in debug
     // builds. All observers still poll on the original task.
     let dispatch = boxed_for_debug(|| async {
@@ -1149,6 +1161,12 @@ async fn execute_tool_call_only_with_execution_name_inner(
     } else {
         None
     };
+    let dispatch = bamboo_tools::tools::exec_command::with_start_observer(
+        start
+            .as_ref()
+            .map(|s| s.clone() as Arc<dyn bamboo_tools::tools::exec_command::StartObserver>),
+        dispatch,
+    );
     let observed_dispatch = if mcp_task_permit.is_some() {
         bamboo_agent_core::tools::with_mcp_task_handoff(&ctx.tool_call.id, dispatch).await
     } else {
@@ -1295,6 +1313,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
             name: execution_name.to_owned(),
             input: args,
             test_shell_receipt,
+            validation: start.and_then(|s| s.attempt.get().cloned()).map(Box::new),
         }),
         tool_duration,
     })
@@ -2325,6 +2344,7 @@ mod task_progress_tests {
                 name: execution_name.into(),
                 input,
                 test_shell_receipt: None,
+                validation: None,
             }),
             permission_replay_origin: None,
             result: Ok(result),
@@ -2498,6 +2518,7 @@ mod task_progress_tests {
                 name: "write_stdin".into(),
                 input: serde_json::json!({"session_id":"log", "output_offset":0}),
                 test_shell_receipt: None,
+                validation: None,
             }),
             permission_replay_origin: None,
             result: Ok(ToolResult::text(
@@ -3231,6 +3252,7 @@ mod hook_tests {
                             name: execution_name.into(),
                             input: serde_json::json!({}),
                             test_shell_receipt: None,
+                            validation: None,
                         }),
                         permission_replay_origin: None,
                         result: Ok(ToolResult::text(true, payload.to_string())),
@@ -4920,6 +4942,7 @@ mod hook_tests {
                 name: "Task".into(),
                 input: args.clone(),
                 test_shell_receipt: None,
+                validation: None,
             }),
             permission_replay_origin: None,
             result: Ok(result),
