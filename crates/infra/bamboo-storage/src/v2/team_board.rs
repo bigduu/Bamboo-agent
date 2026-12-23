@@ -35,6 +35,11 @@ pub enum Action {
     Members {
         after: Option<u64>,
     },
+    Receive {
+        key: String,
+        after: Option<u64>,
+        seconds: Option<u32>,
+    },
     Wait {
         seconds: u32,
         reason: String,
@@ -106,6 +111,10 @@ struct Board {
     members: BTreeMap<String, Member>,
 }
 
+fn valid_key(key: &str) -> bool {
+    !key.trim().is_empty() && key.len() <= 128 && !key.chars().any(char::is_control)
+}
+
 fn denied() -> io::Error {
     other_io_error("Team board identity or scope changed")
 }
@@ -167,6 +176,7 @@ impl Board {
     ) -> io::Result<serde_json::Value> {
         let claiming = matches!(action, Action::Claim { .. });
         let (key, expected, kind, text) = match action {
+            Action::Receive { .. } => return Err(denied()), // Handled by the read-only path.
             Action::Members { after } => return Ok(self.members(after)),
             Action::Wait { seconds, reason } => return self.park(actor, reason, Some(seconds)),
             Action::Wake { target, revision } => return self.wake(actor, target, revision),
@@ -230,9 +240,7 @@ impl Board {
         text: Option<String>,
     ) -> io::Result<serde_json::Value> {
         use serde_json::json;
-        if key.trim().is_empty()
-            || key.len() > 128
-            || key.chars().any(char::is_control)
+        if !valid_key(&key)
             || text
                 .as_ref()
                 .is_some_and(|s| s.trim().is_empty() || s.len() > 2048)
@@ -379,11 +387,77 @@ impl SessionStoreV2 {
         .await
     }
 
+    /// Read a current handoff from a peer. The board is shared across processes,
+    /// so revalidate ownership and the conversation on each bounded read. No
+    /// voluntary wait or wake record is needed and no lock spans a sleep.
+    async fn receive_note(
+        &self,
+        caller: &SessionCallerReference,
+        key: String,
+        after: u64,
+        seconds: u32,
+    ) -> io::Result<serde_json::Value> {
+        use tokio::time::{sleep_until, Duration, Instant};
+        if !valid_key(&key) || !(1..=60).contains(&seconds) {
+            return Err(other_io_error(
+                "Expected a key of 1–128 bytes and 1–60 seconds",
+            ));
+        }
+        let deadline = Instant::now() + Duration::from_secs(seconds.into());
+        let mut scope = None;
+        while Instant::now() < deadline {
+            let actor = caller.session_id.clone();
+            let selected = key.clone();
+            let read = self.with_board(caller, false, move |board| {
+                if scope
+                    .as_ref()
+                    .is_some_and(|expected| expected != &board.scope)
+                {
+                    return Err(denied());
+                }
+                let note = board.current.get(&selected).filter(|note| {
+                    note.author != actor
+                        && !note.withdrawn
+                        && note.revision > after
+                        && !matches!(note.kind, Kind::Offer | Kind::Claim)
+                });
+                Ok((board.scope.clone(), note.cloned()))
+            });
+            let Ok(result) = tokio::time::timeout_at(deadline, read).await else {
+                break;
+            };
+            let (current, note) = result?;
+            if Instant::now() >= deadline {
+                break;
+            }
+            if let Some(note) = note {
+                return Ok(serde_json::json!({"received":true,"note":note}));
+            }
+            scope = Some(current);
+            let now = Instant::now();
+            let interval = ((deadline.saturating_duration_since(now)) / 2)
+                .clamp(Duration::from_millis(50), Duration::from_millis(500));
+            sleep_until(deadline.min(now + interval)).await;
+        }
+        Ok(serde_json::json!({"received":false,"timed_out":true,
+            "next":"Report the missing handoff or use another available source."}))
+    }
+
     pub async fn team_board(
         &self,
         caller: &SessionCallerReference,
         action: Action,
     ) -> io::Result<serde_json::Value> {
+        if let Action::Receive {
+            key,
+            after,
+            seconds,
+        } = action
+        {
+            return self
+                .receive_note(caller, key, after.unwrap_or(0), seconds.unwrap_or(15))
+                .await;
+        }
         let write = !matches!(
             action,
             Action::Search { .. }
@@ -431,6 +505,103 @@ mod tests {
             text: "cursor".into(),
         }
     }
+    #[tokio::test]
+    async fn team_board_receive_matches_current_peer_evidence_without_mutating_membership(
+    ) -> io::Result<()> {
+        let home = tempfile::tempdir()?;
+        let store = SessionStoreV2::new(home.path().to_owned()).await?;
+        let root = Session::new("root", "m");
+        let child = Session::new_child_of("child", &root, "m", "producer");
+        let peer = Session::new_child_of("peer", &root, "m", "consumer");
+        let other = Session::new("other", "m");
+        for s in [&root, &child, &peer, &other] {
+            store.save_session(s).await?;
+        }
+        let a = SessionCallerReference::from(&child);
+        let b = SessionCallerReference::from(&peer);
+        let outside = SessionCallerReference::from(&other);
+        let receive = |key: &str, after, seconds| Action::Receive {
+            key: key.into(),
+            after,
+            seconds,
+        };
+        let read = || receive("task/api", None, Some(1));
+        for args in [
+            receive("", None, None),
+            receive("k", None, Some(0)),
+            receive("k", None, Some(61)),
+        ] {
+            assert!(store.team_board(&b, args).await.is_err());
+        }
+        let mut stale = b.clone();
+        stale.created_at += chrono::Duration::seconds(1);
+        assert!(store.team_board(&stale, read()).await.is_err());
+        // A contended tree must not keep a receive alive past its deadline.
+        let guard = store.acquire_actor_tree_write_guard(&root.id).await?;
+        let blocked = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            store.team_board(&b, read()),
+        )
+        .await
+        .unwrap()?;
+        assert_eq!(blocked["timed_out"], true);
+        drop(guard);
+        let writer = SessionStoreV2::new(home.path().to_owned()).await?;
+        let (received, sent) = tokio::join!(
+            store.team_board(&b, receive("task/api", None, Some(10))),
+            async {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                writer.team_board(&a, post(Kind::Finding)).await
+            }
+        );
+        let result = received?;
+        assert_eq!(result["received"], true);
+        assert_eq!(result["note"], sent?["note"]);
+        let revision = result["note"]["revision"].as_u64().unwrap();
+        let (own, wrong, isolated, old) = tokio::join!(
+            store.team_board(&a, read()),
+            store.team_board(&b, receive("task", None, Some(1))),
+            store.team_board(&outside, read()),
+            store.team_board(&b, receive("task/api", Some(revision), Some(1)))
+        );
+        for missed in [own?, wrong?, isolated?, old?] {
+            assert_eq!(missed["timed_out"], true);
+            assert!(missed.get("note").is_none());
+        }
+        let edit = store
+            .team_board(
+                &a,
+                Action::Edit {
+                    key: "task/api".into(),
+                    revision,
+                    text: "new".into(),
+                },
+            )
+            .await?;
+        let newer = store
+            .team_board(&b, receive("task/api", Some(revision), None))
+            .await?;
+        assert_eq!(newer["note"], edit["note"]);
+        assert_eq!(newer["note"]["revision"], revision + 1);
+        assert_eq!(
+            store
+                .team_board(&b, Action::Members { after: None })
+                .await?["members"],
+            serde_json::json!([])
+        );
+        store
+            .team_board(
+                &a,
+                Action::Withdraw {
+                    key: "task/api".into(),
+                    revision: revision + 1,
+                },
+            )
+            .await?;
+        assert_eq!(store.team_board(&b, read()).await?["timed_out"], true);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn team_board_wait_wake_retire_preserves_evidence() -> io::Result<()> {
         let home = tempfile::tempdir()?;

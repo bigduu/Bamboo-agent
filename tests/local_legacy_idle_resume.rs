@@ -260,7 +260,7 @@ fn parent_capabilities_index(messages: &[Value], schemas: &[ToolSchema]) -> Opti
             || facts.to_string().len() > 640
         { return None; }
         let mut content = format!("Current Session capabilities: {facts}");
-        content.push_str(" For related assignments, consider team_board to search, post or claim an offer, or share findings.");
+        content.push_str(" For data handoffs, assign both workers (omit role if allowed) a fresh team_board key. Producer posts kind=finding with text. Consumer calls receive once by key.");
         if facts["session_message.send"] == "discoverable" || board == "discoverable" {
             content.push_str(" Load a discoverable tool by exact name with discover_capabilities alone, then call it next round.");
         }

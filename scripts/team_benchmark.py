@@ -71,7 +71,7 @@ def evidence(folder):
                     (
                         "writes"
                         if args.get("action")
-                        not in ("search", "members", "history", "recruit", "wait")
+                        not in ("search", "receive", "members", "history", "recruit", "wait")
                         else "reads"
                     )
                 ] += 1
