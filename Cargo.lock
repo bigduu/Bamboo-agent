@@ -1707,6 +1707,7 @@ dependencies = [
 name = "bamboo-storage"
 version = "0.0.0"
 dependencies = [
+ "arc-swap",
  "async-trait",
  "bamboo-domain",
  "bamboo-skills",
@@ -1723,6 +1724,7 @@ dependencies = [
  "quick_cache",
  "ring",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",

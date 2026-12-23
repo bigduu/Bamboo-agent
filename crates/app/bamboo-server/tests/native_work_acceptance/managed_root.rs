@@ -56,7 +56,7 @@ async fn invoke_dispatch(
         },
     };
     let tools = state.tools_for(ToolSurface::Root);
-    let schemas = tools.list_tools();
+    let schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
     let (tx, _rx) = mpsc::channel(16);
     let ctx = ToolExecutionContext::for_dispatch(
         &caller.id,
@@ -907,7 +907,7 @@ async fn invoke_project_tool(
         },
     };
     let tools = state.tools_for(ToolSurface::Root);
-    let schemas = tools.list_tools();
+    let schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
     let (tx, _rx) = mpsc::channel(16);
     let ctx = ToolExecutionContext::for_dispatch(
         &caller.id,

@@ -59,6 +59,28 @@ struct Prefix {
     generation: Uuid,
     bytes: u64,
     sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tail: Option<Tail>,
+}
+
+// Keep a bounded, checked suffix inside the Main transaction. Ordinary full
+// saves and rollovers move it into the physical JSONL stream. The raw prefix
+// remains independently readable while a replacement is in flight.
+const MAX_TAIL: usize = 64 * 1024;
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tail {
+    rows: String,
+    sha256: String,
+}
+impl Tail {
+    fn digest(prefix: &Prefix, rows: &[u8]) -> String {
+        let mut hash = Context::new(&SHA256);
+        hash.update(prefix.generation.as_bytes());
+        hash.update(prefix.sha256.as_bytes());
+        hash.update(rows);
+        checksum(&hash)
+    }
 }
 
 #[derive(Deserialize)]
@@ -120,13 +142,21 @@ fn reference(raw: &RawValue) -> io::Result<Option<Prefix>> {
         if prefix.bytes == 0 {
             return Err(invalid());
         }
+        if let Some(tail) = &prefix.tail {
+            if tail.rows.len() > MAX_TAIL
+                || !tail.rows.ends_with('\n')
+                || Tail::digest(&prefix, tail.rows.as_bytes()) != tail.sha256
+            {
+                return Err(invalid());
+            }
+        }
         Ok(Some(prefix))
     } else {
         Ok(None)
     }
 }
 
-fn open(path: &Path, append: bool) -> io::Result<File> {
+pub(super) fn open(path: &Path, append: bool) -> io::Result<File> {
     let mut options = File::options();
     options.read(true).write(append);
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -233,6 +263,7 @@ fn remember(generation: Uuid, bytes: Vec<u8>, hash: Context) -> Prefix {
         generation,
         bytes: bytes.len() as u64,
         sha256: checksum(&hash),
+        tail: None,
     };
     if (64 * 1024..=48 * 1024 * 1024).contains(&bytes.capacity()) {
         RECENT.insert(
@@ -258,7 +289,9 @@ fn read_array(
     if file.metadata()?.len() < prefix.bytes {
         return Err(invalid());
     }
-    if len > limit.saturating_sub(out.len()) {
+    if len.saturating_add(prefix.tail.as_ref().map_or(0, |t| t.rows.len()))
+        > limit.saturating_sub(out.len())
+    {
         return Err(io::ErrorKind::FileTooLarge.into());
     }
     // Avoid rounding a 35 MiB transcript up past the 64 MiB proof budget.
@@ -282,6 +315,10 @@ fn read_array(
         return Err(invalid());
     }
     capture(&out[start..], hit.as_ref().map(|e| &e.bytes));
+    let physical_end = out.len();
+    if let Some(tail) = &prefix.tail {
+        out.extend_from_slice(tail.rows.as_bytes());
+    }
     let mut cursor = start;
     let mut dest = start;
     while cursor < out.len() {
@@ -298,7 +335,7 @@ fn read_array(
             out[dest..dest + fragment.len()].copy_from_slice(fragment.as_bytes());
             dest += fragment.len();
         } else {
-            if hit.is_none()
+            if (hit.is_none() || cursor >= physical_end)
                 && !serde_json::from_slice::<&RawValue>(row)?
                     .get()
                     .starts_with('{')
@@ -426,6 +463,11 @@ fn hydrate_inner(
     mut capture: impl FnMut(&Path, &[u8], Option<&Arc<Vec<u8>>>),
     mut on_open_error: impl FnMut(&Path),
 ) -> io::Result<Vec<u8>> {
+    let bytes = if !cold_main::is_archived(&bytes) && bytes.contains(&0) {
+        super::checkpoint_log::decode(bytes, limit)?
+    } else {
+        bytes
+    };
     if memchr::memmem::find(&bytes, b"_bamboo_jsonl_v1").is_none() {
         return Ok(bytes);
     }
@@ -483,6 +525,7 @@ pub(super) async fn committed_version(main: &Path) -> Option<CommittedVersion> {
             .read_to_end(&mut bytes)
             .ok()?;
         if !cold_main::is_archived(&bytes) {
+            let bytes = cold_main::decode(bytes).ok()?;
             for (kind, raw) in fields(&bytes).ok()? {
                 if let Some(prefix) = reference(raw).ok()? {
                     logs[kind as usize] = Some(log_version(&kind.path(&path, prefix.generation))?);
@@ -531,6 +574,7 @@ impl Pending {
         kind: Stream,
         old: Option<&Prefix>,
         data: Vec<u8>,
+        inline_tail: bool,
     ) -> io::Result<Prefix> {
         if let Some(previous) = old {
             let len = usize::try_from(previous.bytes).map_err(|_| invalid())?;
@@ -551,8 +595,20 @@ impl Pending {
                     if file.metadata()?.len() != previous.bytes {
                         file.set_len(previous.bytes)?;
                     }
+                    let mut current = previous.clone();
+                    current.tail = None;
                     if len == data.len() {
-                        return Ok(previous.clone());
+                        return Ok(current);
+                    }
+                    if inline_tail && data.len() - len <= MAX_TAIL {
+                        let suffix = &data[len..];
+                        current.tail = Some(Tail {
+                            rows: std::str::from_utf8(suffix)
+                                .map_err(|_| invalid())?
+                                .to_owned(),
+                            sha256: Tail::digest(previous, suffix),
+                        });
+                        return Ok(current);
                     }
                     self.appended.push((file.try_clone()?, previous.bytes));
                     file.write_all(&data[len..])?;
@@ -601,7 +657,41 @@ pub(super) fn prepare(main: &Path, bytes: &[u8]) -> io::Result<Pending> {
 pub(super) fn prepare_with_rows(
     main: &Path,
     bytes: &[u8],
+    rows: Option<Vec<u8>>,
+) -> io::Result<Pending> {
+    prepare_transaction(main, bytes, rows, false)
+}
+
+pub(super) fn prepare_transaction(
+    main: &Path,
+    bytes: &[u8],
+    rows: Option<Vec<u8>>,
+    inline_tail: bool,
+) -> io::Result<Pending> {
+    let previous = match fs::symlink_metadata(main) {
+        Ok(meta) if meta.is_file() => {
+            let raw = fs::read(main)?;
+            if cold_main::is_archived(&raw) {
+                None
+            } else {
+                Some(cold_main::decode(raw)?)
+            }
+        }
+        Ok(_) => return Err(invalid()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    prepare_against(main, bytes, rows, inline_tail, previous.as_deref())
+}
+
+// The incremental writer already validated the current generation on its
+// open Main descriptor. Use that exact manifest to select the JSONL prefixes.
+pub(super) fn prepare_against(
+    main: &Path,
+    bytes: &[u8],
     mut rows: Option<Vec<u8>>,
+    inline_tail: bool,
+    previous: Option<&[u8]>,
 ) -> io::Result<Pending> {
     let mut pending = Pending {
         main: Vec::new(),
@@ -610,20 +700,12 @@ pub(super) fn prepare_with_rows(
         retired: vec![],
     };
     let mut old = Vec::new();
-    match fs::symlink_metadata(main) {
-        Ok(meta) if meta.is_file() => {
-            let previous = fs::read(main)?;
-            if !cold_main::is_archived(&previous) {
-                for (kind, value) in fields(&previous)? {
-                    if let Some(prefix) = reference(value)? {
-                        old.push((kind, prefix));
-                    }
-                }
+    if let Some(previous) = previous {
+        for (kind, value) in fields(previous)? {
+            if let Some(prefix) = reference(value)? {
+                old.push((kind, prefix));
             }
         }
-        Ok(_) => return Err(invalid()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => (),
-        Err(e) => return Err(e),
     }
     let mut start = 0;
     if !cold_main::is_archived(bytes) {
@@ -642,7 +724,7 @@ pub(super) fn prepare_with_rows(
             }
             let pos = old.iter().position(|(k, _)| *k == kind);
             let prior = pos.map(|i| &old[i].1);
-            let prefix = pending.stage_stream(main, kind, prior, data)?;
+            let prefix = pending.stage_stream(main, kind, prior, data, inline_tail)?;
             if let Some(i) = pos {
                 if old[i].1.generation == prefix.generation {
                     old.remove(i);

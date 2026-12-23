@@ -861,6 +861,25 @@ fn root_authority_storage_preference(
         )
 }
 
+impl SessionRepository {
+    fn usage_owner(
+        &self,
+        session_id: &str,
+        birth: chrono::DateTime<chrono::Utc>,
+    ) -> std::io::Result<&bamboo_domain::RootActorRuntimeWrite> {
+        self.root_actor_owner
+            .as_ref()
+            .map(|(_, owner)| owner.as_ref())
+            .filter(|owner| owner.fence.actor_id == session_id && owner.created_at == birth)
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "Root model call usage requires the bound session lifetime",
+                )
+            })
+    }
+}
+
 /// `SessionRepository` is the canonical `RuntimeSessionPersistence`: the runtime
 /// can persist a session through the same coordinator (merge-on-write + cache
 /// refresh) instead of a bespoke adapter.
@@ -899,15 +918,18 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
         session_birth: chrono::DateTime<chrono::Utc>,
         call: bamboo_domain::ProviderModelCallUsage,
     ) -> std::io::Result<()> {
-        let Some((_, owner)) = self.root_actor_owner.as_ref().filter(|(_, owner)| {
-            owner.fence.actor_id == session_id && owner.created_at == session_birth
-        }) else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "Root model call usage requires the bound session lifetime",
-            ));
-        };
-        self.storage.commit_root_model_call_usage(owner, call).await
+        let owner = self.usage_owner(session_id, session_birth)?;
+        self.persistence.write_root_usage(owner, call, false).await
+    }
+
+    async fn publish_observation_usage(
+        &self,
+        session_id: &str,
+        session_birth: chrono::DateTime<chrono::Utc>,
+        call: bamboo_domain::ProviderModelCallUsage,
+    ) -> std::io::Result<()> {
+        let owner = self.usage_owner(session_id, session_birth)?;
+        self.persistence.write_root_usage(owner, call, true).await
     }
 
     fn bind_root_inbox_receipt(
@@ -1338,6 +1360,37 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
     ) -> std::io::Result<bamboo_domain::Message> {
         self.admit_owned_root_runtime_startup(session, inbox, startup, run_id)
             .await
+    }
+
+    async fn observe_empty_root_turn(
+        &self,
+        session: &Session,
+        storage: &Arc<dyn bamboo_domain::storage::Storage>,
+        inbox: Arc<dyn bamboo_domain::SessionInboxPort>,
+        active_run_id: Option<&str>,
+    ) -> std::io::Result<Option<Box<Session>>> {
+        let Some((directory, owner)) = &self.root_actor_owner else {
+            return Ok(None);
+        };
+        if !Arc::ptr_eq(storage, &self.storage)
+            || self.root_inbox_receipt.is_some()
+            || crate::ticket_runtime::is_managed_work_root(session)
+            || session.id != owner.fence.actor_id
+            || session.created_at != owner.created_at
+            || active_run_id.is_some_and(|id| id != owner.fence.run_id)
+        {
+            return Ok(None);
+        }
+        let inbox = self.storage.bind_root_actor_inbox(owner, inbox)?;
+        let Some((entry, latest)) = directory
+            .observe_empty_root_turn(owner, inbox.as_ref())
+            .await
+            .map_err(std::io::Error::other)?
+        else {
+            return Ok(None);
+        };
+        root_inbox::running_owner(entry, owner)?;
+        Ok(Some(latest))
     }
 
     async fn admit_root_inbox(

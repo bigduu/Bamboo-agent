@@ -467,8 +467,9 @@ pub struct ToolExecutionContext<'a> {
     pub tool_call_id: &'a str,
     /// Event sender for streaming progress to clients (agent SSE stream).
     pub event_tx: Option<&'a mpsc::Sender<AgentEvent>>,
-    /// Snapshot of tools currently available to the executing session.
-    pub available_tool_schemas: Option<&'a [ToolSchema]>,
+    /// Round-local executor metadata. Cloning this handle for a tool must not
+    /// duplicate the schema trees or confer execution authority.
+    pub available_tool_schemas: Option<&'a Arc<[ToolSchema]>>,
     /// When `true`, the executing session is in "bypass permissions" mode, so
     /// tool permission checks are skipped. Sourced per-session from the
     /// session's runtime state (`runtime.json`), not the global checker.
@@ -563,7 +564,7 @@ impl<'a> ToolExecutionContext<'a> {
         root_session_id: &'a str,
         tool_call_id: &'a str,
         event_tx: &'a mpsc::Sender<AgentEvent>,
-        available_tool_schemas: &'a [ToolSchema],
+        available_tool_schemas: &'a Arc<[ToolSchema]>,
         flags: ToolExecutionSessionFlags,
         // Whether the executing loop can suspend for and self-resume a
         // backgrounded bash shell (`bash_resume_hook` + persistence wired).
@@ -648,10 +649,7 @@ impl<'a> ToolExecutionContext<'a> {
                 .and_then(|observation| observation.for_caller(self.session_id)),
             tool_call_id: Arc::from(self.tool_call_id),
             event_tx: self.event_tx.cloned(),
-            available_tool_schemas: self
-                .available_tool_schemas
-                .map(Arc::from)
-                .unwrap_or_else(|| Arc::from(Vec::new())),
+            available_tool_schemas: self.available_tool_schemas.cloned().unwrap_or_default(),
             bypass_permissions: self.bypass_permissions,
             auto_approve_permissions: self.auto_approve_permissions,
             plan_read_only: self.plan_read_only,
@@ -748,12 +746,13 @@ mod supervisor_observation_tests {
             "executing_supervisor": session.authority_identity,
             "session_id": DEFAULT_SUPERVISOR_SESSION_ID,
         });
+        let empty = std::sync::Arc::default();
         let ctx = ToolExecutionContext::for_dispatch(
             &session.id,
             &session.root_session_id,
             "call",
             &tx,
-            &[],
+            &empty,
             ToolExecutionSessionFlags {
                 bypass_permissions: true,
                 auto_approve_permissions: true,
@@ -802,12 +801,13 @@ mod session_flags_tests {
     #[test]
     fn dispatch_context_falls_back_from_empty_legacy_root_to_session_id() {
         let (event_tx, _event_rx) = mpsc::channel(1);
+        let empty = std::sync::Arc::default();
         let ctx = ToolExecutionContext::for_dispatch(
             "session-id",
             "  ",
             "call-id",
             &event_tx,
-            &[],
+            &empty,
             ToolExecutionSessionFlags::default(),
             false,
             None,
@@ -947,12 +947,21 @@ mod session_flags_tests {
     #[test]
     fn for_dispatch_maps_flags_onto_context() {
         let (tx, _rx) = mpsc::channel(1);
+        let inventory: Arc<[ToolSchema]> = vec![ToolSchema {
+            schema_type: "function".into(),
+            function: crate::tools::FunctionSchema {
+                name: "Read".into(),
+                description: "Shared metadata".into(),
+                parameters: serde_json::json!({"type": "object"}),
+            },
+        }]
+        .into();
         let ctx = ToolExecutionContext::for_dispatch(
             "s1",
             "root-s1",
             "call-1",
             &tx,
-            &[],
+            &inventory,
             ToolExecutionSessionFlags {
                 bypass_permissions: true,
                 auto_approve_permissions: false,
@@ -970,6 +979,14 @@ mod session_flags_tests {
         assert!(ctx.pre_parsed_args.is_none());
 
         let owned = ctx.to_tool_ctx();
+        assert!(Arc::ptr_eq(
+            ctx.available_tool_schemas.unwrap(),
+            &owned.available_tool_schemas
+        ));
+        assert!(Arc::ptr_eq(
+            &owned.available_tool_schemas,
+            &ctx.to_tool_ctx().available_tool_schemas
+        ));
         assert!(owned.bypass_permissions);
         assert!(!owned.auto_approve_permissions);
         assert!(!owned.plan_read_only);
@@ -979,12 +996,13 @@ mod session_flags_tests {
     fn for_dispatch_threads_pre_parsed_args() {
         let (tx, _rx) = mpsc::channel(1);
         let parsed = serde_json::json!({"v": "x"});
+        let empty = std::sync::Arc::default();
         let ctx = ToolExecutionContext::for_dispatch(
             "s1",
             "root-s1",
             "call-1",
             &tx,
-            &[],
+            &empty,
             ToolExecutionSessionFlags::default(),
             false,
             None,

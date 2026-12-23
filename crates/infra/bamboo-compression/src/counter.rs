@@ -396,6 +396,20 @@ const CACHE_ENTRIES: usize = 65_536;
 /// (tool-call ids, function names). Only real payloads are memoized.
 const CACHE_MIN_TEXT_BYTES: usize = 128;
 
+// Projecting, fitting and reconciling the same request repeatedly sees
+// the same tool IDs, names and argument fragments. Keep exact short keys
+// local to that asynchronous request, including when it changes workers.
+tokio::task_local! {
+    static REQUEST_COUNTS: std::cell::RefCell<std::collections::HashMap<Box<str>,u32>>;
+}
+
+/// Share bounded short-token counts within a single request. Cancellation
+/// drops the map. No text is added to the process-wide fingerprint cache.
+pub async fn with_request_counts<F: std::future::Future>(future: F) -> F::Output {
+    REQUEST_COUNTS.scope(Default::default(), future).await
+}
+const MAX_REQUEST_COUNTS: usize = 2048;
+
 /// Observability snapshot for the token count memo.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TokenCountCacheStats {
@@ -513,7 +527,19 @@ impl TokenCounter for TiktokenTokenCounter {
         // Short payloads (tool-call ids, function names) cost less to encode than
         // to fingerprint, so they bypass the memo.
         if text.len() < CACHE_MIN_TEXT_BYTES {
-            return self.encode_text(text);
+            return REQUEST_COUNTS
+                .try_with(|counts| {
+                    if let Some(count) = counts.borrow().get(text) {
+                        return *count;
+                    }
+                    let count = self.encode_text(text);
+                    let mut counts = counts.borrow_mut();
+                    if counts.len() < MAX_REQUEST_COUNTS {
+                        counts.insert(text.into(), count);
+                    }
+                    count
+                })
+                .unwrap_or_else(|_| self.encode_text(text));
         }
         let cache = token_count_cache();
         let key = token_cache_key(text);
@@ -1104,4 +1130,30 @@ mod tests {
             stats.entries
         );
     }
+}
+
+#[tokio::test]
+async fn short_counts_are_exact_bounded_and_request_scoped() {
+    let counter = TiktokenTokenCounter::default();
+    let expected = counter.count_text("call_1");
+    with_request_counts(async {
+        for _ in 0..4 {
+            assert_eq!(counter.count_text("call_1"), expected);
+        }
+        assert_eq!(REQUEST_COUNTS.with(|c| c.borrow().len()), 1);
+        for i in 0..MAX_REQUEST_COUNTS + 1 {
+            let text = format!("call_{i}");
+            assert_eq!(counter.count_text(&text), counter.encode_text(&text));
+        }
+        assert_eq!(
+            REQUEST_COUNTS.with(|c| c.borrow().len()),
+            MAX_REQUEST_COUNTS
+        );
+        with_request_counts(async {
+            assert!(REQUEST_COUNTS.with(|c| c.borrow().is_empty()));
+        })
+        .await;
+    })
+    .await;
+    assert!(REQUEST_COUNTS.try_with(|_| ()).is_err());
 }

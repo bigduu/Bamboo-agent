@@ -599,6 +599,13 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #4517 covers owner decisions in server-handlers, retry admission in
 // server-chat and the final Inbox guard in packages-0 (bamboo-storage).
 // Feature gates and additive selections are unchanged.
+// #4526 keeps V2 history rollback and publication tests with bamboo-storage.
+// Tool classification and execution stay with their existing default owners.
+// #4526 checkpoint recovery and CLI trace flushing use default Storage and
+// Agent tests. No feature gates or additive selections changed.
+// #4526 and #4544-4546 extend default Storage, Engine and Compression tests.
+// No changes to feature selection.
+// #4547 adds default storage coverage for guarded empty Root input.
 // #4558 shares Ticket receipt validation between writes and owner reads.
 // Default service_contract and HTTP suites cover it. The test-utils
 // publication gates and additive test selections are unchanged.
@@ -634,7 +641,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // No change to the feature gates or additive cases.
 // #4696 packs compact Child message previews under existing budgets.
 // The default Engine and Server tests cover the existing test-utils gates.
-const FEATURE_SOURCE_SHA256 = "1d057e6c15f85ba5ffdfff11349cb4da601d486cc9b3658c328a347621ecd038";
+const FEATURE_SOURCE_SHA256 = "72392bd887eb0809dfdb479b13f6d8dec598e877fe0cb2122a4a43e92b47101f";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

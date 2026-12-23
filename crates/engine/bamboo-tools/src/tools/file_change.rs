@@ -133,6 +133,7 @@ pub(crate) async fn atomic_write_text_with_expectation(
             .await
             .map_err(|error| ToolError::Execution(format!("Failed to sync temporary file: {error}")))?;
 
+        let writer = crate::parallel::reserve_replacement(path).await;
         if let Ok(metadata) = tokio::fs::symlink_metadata(path).await {
             if metadata.file_type().is_symlink() {
                 return Err(ToolError::Execution(format!(
@@ -190,27 +191,34 @@ pub(crate) async fn atomic_write_text_with_expectation(
             }
         }
 
-        match tokio::fs::rename(&tmp_path, path).await {
-            Ok(()) => Ok(()),
-            #[cfg(windows)]
-            Err(error) if tokio::fs::metadata(path).await.is_ok() => {
-                // This inherited remove+rename fallback is not atomic and has
-                // the same check -> replacement race described above.
-                tokio::fs::remove_file(path).await.map_err(|remove_error| {
-                    ToolError::Execution(format!(
-                        "Failed to replace target file (rename failed with {error}; remove failed with {remove_error})"
-                    ))
-                })?;
-                tokio::fs::rename(&tmp_path, path).await.map_err(|rename_error| {
-                    ToolError::Execution(format!(
-                        "Failed to replace target file after remove: {rename_error}"
-                    ))
-                })
+        // Dropping the async caller cannot cancel an OS rename. Transfer
+        // the reservation to its worker until the actual replacement ends.
+        let tmp_path = tmp_path.clone();
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || {
+            let _writer = writer;
+            match std::fs::rename(&tmp_path, &path) {
+                Ok(()) => Ok(()),
+                #[cfg(windows)]
+                Err(error) if std::fs::metadata(&path).is_ok() => {
+                    // This inherited remove+rename fallback is not atomic and has
+                    // the same check -> replacement race described above.
+                    std::fs::remove_file(&path).map_err(|remove_error| {
+                        ToolError::Execution(format!(
+                            "Failed to replace target file (rename failed with {error}; remove failed with {remove_error})"
+                        ))
+                    })?;
+                    std::fs::rename(&tmp_path, &path).map_err(|rename_error| {
+                        ToolError::Execution(format!(
+                            "Failed to replace target file after remove: {rename_error}"
+                        ))
+                    })
+                }
+                Err(error) => Err(ToolError::Execution(format!(
+                    "Failed to atomically replace target file: {error}"
+                ))),
             }
-            Err(error) => Err(ToolError::Execution(format!(
-                "Failed to atomically replace target file: {error}"
-            ))),
-        }
+        }).await.map_err(|error| ToolError::Execution(format!("File replacement worker failed: {error}")))?
     }
     .await;
 
@@ -493,6 +501,30 @@ mod tests {
     fn touched_line_count_reports_added_plus_removed_lines() {
         assert_eq!(touched_line_count("a\nb\nc\n", "a\nx\ny\nc\n"), 3);
         assert_eq!(touched_line_count("same\n", "same\n"), 0);
+    }
+
+    #[tokio::test]
+    async fn competing_replacements_cannot_both_commit_the_same_base() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("shared.txt");
+        tokio::fs::write(&path, "base").await.unwrap();
+        let (a, b) = tokio::join!(
+            atomic_write_text_with_expectation(
+                &path,
+                "left",
+                AtomicWriteExpectation::Exact(b"base")
+            ),
+            atomic_write_text_with_expectation(
+                &path,
+                "right",
+                AtomicWriteExpectation::Exact(b"base")
+            ),
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        assert_eq!(
+            tokio::fs::read_to_string(path).await.unwrap(),
+            if a.is_ok() { "left" } else { "right" }
+        );
     }
 
     #[tokio::test]

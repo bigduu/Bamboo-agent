@@ -4,6 +4,9 @@ use serde::Deserialize;
 use std::fmt::Write as _;
 use std::path::Path;
 
+mod streamed;
+pub use streamed::PreparedRead;
+
 use super::parameter_schema;
 use super::read_tracker::{self, MAX_TRACKED_FILE_SIZE};
 
@@ -256,27 +259,29 @@ impl Tool for ReadTool {
             read_tracker::mark_stable_read(session_id, parsed.file_path.trim(), &stable).await;
         }
 
-        let bytes = stable.bytes();
+        Ok(ToolOutcome::Completed(render_read(&parsed, stable.bytes())))
+    }
+}
 
-        if bytes.contains(&0) {
-            return Ok(ToolOutcome::Completed(ToolResult {
-                success: true,
-                result: "[Binary file omitted]".to_string(),
-                display_preference: Some("Collapsible".to_string()),
-                images: Vec::new(),
-            }));
-        }
-
-        let content = String::from_utf8_lossy(bytes);
-        let rendered =
-            render_file_with_line_numbers(&content, parsed.offset.unwrap_or(0), parsed.limit);
-
-        Ok(ToolOutcome::Completed(ToolResult {
+fn render_read(parsed: &ReadArgs, bytes: &[u8]) -> ToolResult {
+    if bytes.contains(&0) {
+        return ToolResult {
             success: true,
-            result: rendered,
+            result: "[Binary file omitted]".to_string(),
             display_preference: Some("Collapsible".to_string()),
             images: Vec::new(),
-        }))
+        };
+    }
+
+    let content = String::from_utf8_lossy(bytes);
+    let rendered =
+        render_file_with_line_numbers(&content, parsed.offset.unwrap_or(0), parsed.limit);
+
+    ToolResult {
+        success: true,
+        result: rendered,
+        display_preference: Some("Collapsible".to_string()),
+        images: Vec::new(),
     }
 }
 

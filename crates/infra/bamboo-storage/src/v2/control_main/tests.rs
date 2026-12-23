@@ -501,11 +501,16 @@ fn durable_proofs_require_identical_fully_validated_content() -> io::Result<()> 
     static BUDGET: Semaphore = Semaphore::const_new(1024 * 1024);
     let cache = ProofCache::default();
     let path = Path::new("session.json");
-    let read = |bytes: &[u8]| cache.read(path, bytes.to_vec(), &BUDGET);
+    let read = |bytes: &[u8]| cache.read(path, bytes.to_vec(), &BUDGET, ProofView::Fields);
     let mut session = Session::new("proof", "model");
     session.add_message(Message::user("private history".repeat(8192)));
     let original = compact_main::serialize_main(&session)?;
     assert_eq!(read(&original)?.messages.len(), 1);
+    assert!(read(&original)?.messages.is_empty());
+    // A hot proof must never supply its control projection as the next
+    // transaction's transcript. A snapshot refreshes the writer proof.
+    let snapshot = cache.read(path, original.clone(), &BUDGET, ProofView::Snapshot)?;
+    assert_eq!(snapshot.messages[0].content, session.messages[0].content);
     assert!(read(&original)?.messages.is_empty());
     assert_eq!(
         full_session(&original)?.messages[0].content,
@@ -563,7 +568,7 @@ fn proof_cache_is_writer_local_and_never_waits_for_capacity() -> io::Result<()> 
     session.add_message(Message::user("x".repeat(144 * 1024)));
     let bytes = compact_main::serialize_main(&session)?;
     let path = Path::new("session.json");
-    let read = |cache: &ProofCache| cache.read(path, bytes.clone(), &BUDGET);
+    let read = |cache: &ProofCache| cache.read(path, bytes.clone(), &BUDGET, ProofView::Fields);
     let first = ProofCache::default();
     let second = ProofCache::default();
     assert_eq!(read(&first)?.messages.len(), 1);
@@ -574,5 +579,82 @@ fn proof_cache_is_writer_local_and_never_waits_for_capacity() -> io::Result<()> 
     assert_eq!(BUDGET.available_permits(), 256 * 1024);
     assert_eq!(read(&second)?.messages.len(), 1);
     assert!(read(&second)?.messages.is_empty());
+    Ok(())
+}
+
+#[test]
+fn framed_proof_rechecks_main_and_jsonl_before_reusing_small_projections() -> io::Result<()> {
+    use crate::v2::{checkpoint_log, durable_atomic_write_blocking, history_log};
+    static BUDGET: Semaphore = Semaphore::const_new(1024 * 1024);
+    static EMPTY: Semaphore = Semaphore::const_new(0);
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("session.json");
+    let mut session = Session::new("small-proof", "model");
+    session
+        .metadata
+        .insert("stable".into(), "payload".repeat(500));
+    session.add_message(Message::user("one"));
+    durable_atomic_write_blocking(&path, &compact_main::serialize_main(&session)?, |_| Ok(()))?;
+    let log = fs::read_dir(dir.path())?
+        .filter_map(Result::ok)
+        .find(|e| history_log::is_log(&e.file_name().to_string_lossy()))
+        .unwrap()
+        .path();
+    let physical = fs::read(&log)?;
+    let cache = ProofCache::default();
+    let read = || cache.read(&path, fs::read(&path)?, &BUDGET, ProofView::Fields);
+    let snapshot = || cache.read(&path, fs::read(&path)?, &BUDGET, ProofView::Snapshot);
+    for n in 2..=3 {
+        session.add_message(Message::assistant(format!("reply {n}"), None));
+        let bytes = compact_main::serialize_main(&session)?;
+        assert!(bytes.len() < 64 * 1024);
+        let (history, append) = checkpoint_log::prepare(&path, &bytes, None)?;
+        append.unwrap().commit(history, |_| Ok(()))?;
+        let fresh = fs::read(&path)?;
+        // prepare_against replaces inline messages with a JSONL reference.
+        // Bound the physical manifest, independently of the input session.
+        let manifest = checkpoint_log::decode_log(&fresh, 4 * 1024 * 1024)?;
+        let bound = manifest.len();
+        // A control read cannot populate a proof or use a different generation.
+        assert!(cache.linked_fields(&path, &fresh, usize::MAX).is_none());
+        assert_eq!(read()?.messages.len(), n);
+        assert!(read()?.messages.is_empty());
+        assert!(cache.linked_fields(&path, &fresh, bound - 1).is_none());
+        let fields = cache
+            .linked_fields(&path, &fresh, bound)
+            .expect("the exact manifest limit admits this small history");
+        assert_eq!(fields.id, session.id);
+        assert!(fields.messages.is_empty());
+        assert!(cache
+            .linked_fields(&path, &fresh[..fresh.len() - 1], usize::MAX)
+            .is_none());
+        let mut copy = snapshot()?;
+        assert_eq!(copy.messages.len(), n);
+        copy.messages.clear();
+        assert_eq!(
+            snapshot()?.messages.last().unwrap().content,
+            format!("reply {n}")
+        );
+        let uncached =
+            ProofCache::default().read(&path, fs::read(&path)?, &EMPTY, ProofView::Fields)?;
+        assert_eq!(uncached.messages.len(), n);
+    }
+    let mut changed = physical.clone();
+    changed[0] ^= 1;
+    fs::write(&log, &changed)?;
+    assert!(cache
+        .linked_fields(&path, &fs::read(&path)?, usize::MAX)
+        .is_none());
+    assert!(snapshot().is_err());
+    assert!(read().is_err());
+    fs::write(&log, &physical)?;
+    assert_eq!(read()?.messages.len(), 3);
+    assert!(read()?.messages.is_empty());
+    let mut raw = fs::read(&path)?;
+    *raw.last_mut().unwrap() ^= 1;
+    fs::write(&path, &raw)?;
+    assert!(snapshot().is_err());
+    assert!(read().is_err());
+    assert_eq!(BUDGET.available_permits(), 1024 * 1024);
     Ok(())
 }

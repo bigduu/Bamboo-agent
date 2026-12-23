@@ -715,7 +715,10 @@ impl SessionStoreV2 {
             .actor_authority_location(id)
             .await
             .map_err(io::Error::other)?;
-        let raw = match fs::read(self.abs_path_from_rel(&relative).join(RUNTIME_SIDECAR_FILE)).await
+        let raw = match crate::v2::joint_runtime::read(
+            self.abs_path_from_rel(&relative).join(RUNTIME_SIDECAR_FILE),
+        )
+        .await
         {
             Ok(raw) => raw,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {

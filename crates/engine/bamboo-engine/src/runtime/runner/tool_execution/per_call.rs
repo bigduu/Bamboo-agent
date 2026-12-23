@@ -114,18 +114,8 @@ pub(super) struct ToolExecutionOnlyContext<'a> {
     /// and threaded through so this (parallel-safe) path can apply them without
     /// borrowing the session.
     pub session_flags: ToolExecutionSessionFlags,
-    /// Snapshot of every tool schema the executor exposes for THIS round, built
-    /// once per round (in `execute_round_tool_calls`) rather than re-cloned on
-    /// every single tool call. Passed straight into the dispatch context's
-    /// `available_tool_schemas`. Scoped to the round — never global/static — so
-    /// one session's tool set can't leak into another. ASSUMPTION: the
-    /// executor's tool set is stable for the duration of a round (the agent loop
-    /// only registers hooks mid-round, never tools), so the snapshot equals what
-    /// a fresh `list_tools()` would return on every call. It is consumed only by
-    /// `for_dispatch`, which threads it into the dispatch context's
-    /// `available_tool_schemas` — a metadata field no builtin tool currently
-    /// inspects — so even a hypothetical divergence would be unobservable today.
-    pub available_tool_schemas: &'a [ToolSchema],
+    /// One immutable executor inventory shared by all siblings and owned invocations.
+    pub available_tool_schemas: &'a Arc<[ToolSchema]>,
 }
 
 pub(super) struct ToolExecutionApplyContext<'a> {
@@ -2545,7 +2535,7 @@ mod task_progress_tests {
             let tools: Arc<dyn ToolExecutor> = Arc::new(
                 bamboo_tools::BuiltinToolExecutor::new_with_permissions(checker),
             );
-            let schemas = tools.list_tools();
+            let schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
             let command = format!("printf forbidden > '{}'", sentinel.display());
             let args = match execution_name {
                 "exec_command" => serde_json::json!({"cmd":command}),
@@ -3342,7 +3332,7 @@ mod hook_tests {
             persistence: Some(Arc::new(LockedSessionStore::new(store.clone()))),
             ..Default::default()
         };
-        let available_schemas = tools.list_tools();
+        let available_schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
         let callable = super::super::legacy_effective_callable_set(&available_schemas);
         let mut session = Session::new("capped-write", "model");
         let session_id = session.id.clone();
@@ -3384,7 +3374,6 @@ mod hook_tests {
                 &mut None,
                 &mut state,
                 &mut policy::ToolPolicyGuard::default(),
-                0,
             ),
         )
         .await
@@ -3618,7 +3607,7 @@ mod hook_tests {
             mode.enabled = true;
             mode.servers.insert("docs".into());
         }
-        let schemas = surface(&config);
+        let schemas = std::sync::Arc::<[_]>::from(surface(&config));
         assert!(!schemas.iter().any(|s| s.function.name == alias));
         assert!(schemas.iter().any(|s| s.function.name == other));
         assert!(schemas
@@ -3761,7 +3750,7 @@ mod hook_tests {
                 hook_session: Some(&mut session),
                 hook_runtime_state: Some(&mut runtime),
                 session_flags: flags,
-                available_tool_schemas: &[],
+                available_tool_schemas: &std::sync::Arc::default(),
             },
         )
         .await
@@ -3929,6 +3918,7 @@ mod hook_tests {
             .await
             .unwrap();
         let outcome = {
+            let inventory = std::sync::Arc::default();
             let execution = execute_model_requested_tool_call_only(
                 &callable,
                 ToolExecutionOnlyContext {
@@ -3950,7 +3940,7 @@ mod hook_tests {
                     hook_session: sequential.then_some(&mut session),
                     hook_runtime_state: sequential.then_some(&mut runtime),
                     session_flags: flags,
-                    available_tool_schemas: &[],
+                    available_tool_schemas: &inventory,
                 },
             );
             tokio::pin!(execution);
@@ -4080,7 +4070,7 @@ mod hook_tests {
                 hook_session: None,
                 hook_runtime_state: None,
                 session_flags: ToolExecutionSessionFlags::from_session(&session),
-                available_tool_schemas: &[],
+                available_tool_schemas: &std::sync::Arc::default(),
             },
         )
         .await
@@ -4229,7 +4219,7 @@ mod hook_tests {
                         hook_session: None,
                         hook_runtime_state: None,
                         session_flags: ToolExecutionSessionFlags::from_session(&session),
-                        available_tool_schemas: &[],
+                        available_tool_schemas: &std::sync::Arc::default(),
                     },
                 )
                 .await
@@ -4304,7 +4294,7 @@ mod hook_tests {
                         hook_session: None,
                         hook_runtime_state: None,
                         session_flags: ToolExecutionSessionFlags::from_session(&supervisor),
-                        available_tool_schemas: &[],
+                        available_tool_schemas: &std::sync::Arc::default(),
                     },
                 )
                 .await
@@ -4392,7 +4382,7 @@ mod hook_tests {
                             hook_session: None,
                             hook_runtime_state: None,
                             session_flags: ToolExecutionSessionFlags::from_session(&supervisor),
-                            available_tool_schemas: &[],
+                            available_tool_schemas: &std::sync::Arc::default(),
                         },
                     )
                     .await
@@ -4547,7 +4537,7 @@ mod hook_tests {
                     hook_session: None,
                     hook_runtime_state: None,
                     session_flags: ToolExecutionSessionFlags::from_session(&session),
-                    available_tool_schemas: &[],
+                    available_tool_schemas: &std::sync::Arc::default(),
                 },
             )
             .await
@@ -4652,7 +4642,7 @@ mod hook_tests {
                 hook_session: Some(&mut session),
                 hook_runtime_state: Some(&mut runtime_state),
                 session_flags,
-                available_tool_schemas: &[],
+                available_tool_schemas: &std::sync::Arc::default(),
             },
         )
         .await
@@ -5317,7 +5307,7 @@ mod hook_tests {
                 hook_session: Some(&mut session),
                 hook_runtime_state: Some(&mut runtime_state),
                 session_flags,
-                available_tool_schemas: &[],
+                available_tool_schemas: &std::sync::Arc::default(),
             }))
             .await
             .expect("deny is a tool outcome, not a runner error");
@@ -5386,7 +5376,7 @@ mod hook_tests {
             hook_session: Some(&mut session),
             hook_runtime_state: Some(&mut runtime_state),
             session_flags,
-            available_tool_schemas: &[],
+            available_tool_schemas: &std::sync::Arc::default(),
         })
         .await
         .expect("hook denial is represented as a synthetic tool error");
@@ -5470,7 +5460,7 @@ mod hook_tests {
             hook_session: Some(&mut session),
             hook_runtime_state: Some(&mut runtime_state),
             session_flags,
-            available_tool_schemas: &[],
+            available_tool_schemas: &std::sync::Arc::default(),
         })
         .await
         .unwrap();
@@ -5529,7 +5519,7 @@ mod hook_tests {
                 hook_session: Some(&mut session),
                 hook_runtime_state: Some(&mut runtime_state),
                 session_flags,
-                available_tool_schemas: &[],
+                available_tool_schemas: &std::sync::Arc::default(),
             }),
         )
         .await
@@ -6160,7 +6150,7 @@ mod hook_tests {
                             hook_session: None,
                             hook_runtime_state: None,
                             session_flags: ToolExecutionSessionFlags::from_session(&session),
-                            available_tool_schemas: &[],
+                            available_tool_schemas: &std::sync::Arc::default(),
                         },
                     )
                     .with_subscriber(subscriber)
@@ -6387,7 +6377,7 @@ mod hook_tests {
                 hook_session: None,
                 hook_runtime_state: None,
                 session_flags,
-                available_tool_schemas: &[],
+                available_tool_schemas: &std::sync::Arc::default(),
             })
             .await
             .unwrap();
@@ -6452,7 +6442,7 @@ mod hook_tests {
             hook_session: Some(&mut session),
             hook_runtime_state: Some(&mut runtime_state),
             session_flags,
-            available_tool_schemas: &[],
+            available_tool_schemas: &std::sync::Arc::default(),
         })
         .await
         .expect("missing parent is represented as a denied tool outcome");
@@ -6541,7 +6531,7 @@ mod hook_tests {
                 hook_session: Some(session),
                 hook_runtime_state: Some(&mut runtime),
                 session_flags: flags,
-                available_tool_schemas: &[],
+                available_tool_schemas: &std::sync::Arc::default(),
             },
         )
         .await
@@ -6825,7 +6815,7 @@ mod hook_tests {
                                 hook_session: None,
                                 hook_runtime_state: None,
                                 session_flags: ToolExecutionSessionFlags::from_session(&session),
-                                available_tool_schemas: &[],
+                                available_tool_schemas: &std::sync::Arc::default(),
                             },
                         )
                         .await
@@ -6904,7 +6894,7 @@ mod hook_tests {
                         hook_session: None,
                         hook_runtime_state: None,
                         session_flags: ToolExecutionSessionFlags::from_session(&session),
-                        available_tool_schemas: &[],
+                        available_tool_schemas: &std::sync::Arc::default(),
                     },
                 )
                 .await
@@ -6985,7 +6975,7 @@ mod hook_tests {
                     hook_session: None,
                     hook_runtime_state: None,
                     session_flags: ToolExecutionSessionFlags::from_session(&session),
-                    available_tool_schemas: &[],
+                    available_tool_schemas: &std::sync::Arc::default(),
                 },
             )
             .await

@@ -15,6 +15,7 @@ memchr = "2"
 serde_json = { version = "1", features = ["raw_value"] }
 thiserror = { workspace = true }
 tokio = { version = "1", features = ["full"] }
+arc-swap = "1.9"
 async-trait = "0.1"
 chrono = { workspace = true }
 uuid = { workspace = true }
@@ -40,6 +41,7 @@ windows-sys = { version = "0.101", features = ["Wdk_Foundation", "Wdk_Storage_Fi
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2"
+rustix = { version = "1.1.6", features = ["fs", "system"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 kqueue = "1.2"
