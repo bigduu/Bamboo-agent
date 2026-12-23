@@ -373,19 +373,18 @@ fn retained_input_tokens(messages: &[Message], input_costs: &HashMap<&str, u32>)
         .fold(0, u32::saturating_add)
 }
 
-fn protected_compression_message_ids(non_system: &[Message]) -> HashSet<String> {
-    let user_indexes = non_system
+fn recent_user_turns(messages: &[Message]) -> impl Iterator<Item = (usize, &Message)> {
+    messages
         .iter()
         .enumerate()
-        .filter_map(|(index, message)| {
-            matches!(message.role, bamboo_domain::Role::User).then_some(index)
-        })
-        .collect::<Vec<_>>();
-    let keep_user_count = user_indexes.len().min(3);
-    let mut protected = user_indexes[user_indexes.len().saturating_sub(keep_user_count)..]
-        .iter()
-        .filter_map(|index| non_system.get(*index))
-        .map(|message| message.id.clone())
+        .rev()
+        .filter(|(_, message)| message.role == bamboo_domain::Role::User)
+        .take(3)
+}
+
+fn protected_compression_message_ids(non_system: &[Message]) -> HashSet<String> {
+    let mut protected = recent_user_turns(non_system)
+        .map(|(_, message)| message.id.clone())
         .collect::<HashSet<_>>();
 
     let skill_call_ids = non_system
@@ -1222,31 +1221,15 @@ fn build_compression_plan_with_summary_internal(
         });
     }
 
-    let user_indexes = non_system
-        .iter()
-        .enumerate()
-        .filter_map(|(index, message)| {
-            matches!(message.role, bamboo_domain::Role::User).then_some(index)
-        })
-        .collect::<Vec<_>>();
-    let keep_user_count = user_indexes.len().min(3);
-    let anchor_index = if keep_user_count > 0 {
-        user_indexes[user_indexes.len() - keep_user_count]
-    } else {
-        non_system
-            .iter()
-            .rposition(|m| matches!(m.role, bamboo_domain::Role::User))
-            .unwrap_or(non_system.len().saturating_sub(1))
-    };
-    let protected_user_ids: HashSet<String> = if keep_user_count > 0 {
-        user_indexes[user_indexes.len() - keep_user_count..]
-            .iter()
-            .filter_map(|idx| non_system.get(*idx))
-            .map(|message| message.id.clone())
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    let recent_users = recent_user_turns(&non_system).collect::<Vec<_>>();
+    let keep_user_count = recent_users.len();
+    let anchor_index = recent_users
+        .last()
+        .map_or(non_system.len() - 1, |(index, _)| *index);
+    let protected_user_ids = recent_users
+        .into_iter()
+        .map(|(_, message)| message.id.clone())
+        .collect::<HashSet<_>>();
 
     tracing::debug!(
         "compression plan: context_window={}, target_limit={}, system_tokens={}, summary_tokens={}, window_limit={}, non_system_messages={}, keep_user_count={}, keep_from_index={}",
@@ -2305,6 +2288,30 @@ mod tests {
         assert!(prompt.contains("Obsolete or superseded tasks"));
         assert!(prompt.contains("检查 51% 又回落到 50% 的触发逻辑"));
         assert!(prompt.contains("old summary"));
+    }
+
+    #[test]
+    fn forced_summary_keeps_the_last_message_when_there_are_no_user_turns() {
+        let mut session = Session::new("no-user", "test-model");
+        session.add_message(Message::system("instructions"));
+        for text in ["first", "second", "latest"] {
+            session.add_message(Message::assistant(text, None));
+        }
+        let plan = build_forced_compression_plan_with_summary(
+            &session,
+            "test-model",
+            Some(&make_budget()),
+            "summary".to_owned(),
+            CompressionTriggerType::Auto,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.compressed_message_ids,
+            [
+                session.messages[1].id.clone(),
+                session.messages[2].id.clone()
+            ]
+        );
     }
 
     #[test]
