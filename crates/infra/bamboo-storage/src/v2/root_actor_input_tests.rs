@@ -678,6 +678,57 @@ async fn ordinary_root_input_lease_starts_after_waiting_for_the_writer() {
     assert!(f.raw.was_admitted(ROOT, &f.input.id).await.unwrap());
 }
 
+#[tokio::test]
+async fn root_interjection_claim_skips_ordinary_and_deferred_inputs_under_the_writer() {
+    let f = Fixture::new(LeaseDuration::seconds(60)).await;
+    let consumer = SessionInboxConsumerId::new();
+    for marker in [
+        "session-guidance-after-run",
+        "session-guidance-after-run:other",
+        "session-guidance",
+    ] {
+        let mut input = SessionMessageEnvelope::user_input(ROOT, marker);
+        input.correlation_id = Some(marker.into());
+        f.raw
+            .deliver_with_activation_intent(
+                &input,
+                SessionActivationPolicy::InterruptSpecificWait,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    assert!(f
+        .bound
+        .claim_root_interjection(ROOT, "wrong-run", &consumer)
+        .await
+        .is_err());
+    let claim = f
+        .bound
+        .claim_root_interjection(ROOT, "run-a", &consumer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim.claim.envelope.correlation_id.as_deref(),
+        Some("session-guidance")
+    );
+    let other = SessionInboxConsumerId::new();
+    assert!(f
+        .bound
+        .claim_root_interjection(ROOT, "run-a", &other)
+        .await
+        .unwrap()
+        .is_none());
+    let ordinary = f
+        .bound
+        .claim_root_input(ROOT, "run-a", None, &other)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ordinary.claim.envelope.id, f.input.id);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ordinary_root_recovers_selected_input_when_its_initial_transport_lease_expires() {
     check_initial_claim_after_expiry(false).await;

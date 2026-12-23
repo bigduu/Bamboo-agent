@@ -40,6 +40,7 @@ struct Probe {
     requests: Mutex<Vec<Vec<Message>>>,
     scripted_loop: bool,
     scripted_adaptive: bool,
+    pause_loop: bool,
     first_entered: Notify,
     release_first: Notify,
 }
@@ -73,6 +74,28 @@ impl LLMProvider for Probe {
             adaptive.is_some(),
             "wakeup tool belongs to adaptive turns"
         );
+        if self.pause_loop && (paced || adaptive.is_some()) {
+            assert!(!tools
+                .iter()
+                .any(|tool| tool.function.name == "session_loop"));
+            if ordinal == 2 {
+                self.first_entered.notify_one();
+                self.release_first.notified().await;
+                if paced {
+                    return Ok(Box::pin(futures::stream::iter([
+                        Ok(LLMChunk::ToolCalls(vec![ToolCall {
+                            id: "fixed-loop-read".into(),
+                            tool_type: "function".into(),
+                            function: FunctionCall {
+                                name: "Read".into(),
+                                arguments: json!({"file_path": "build.txt"}).to_string(),
+                            },
+                        }])),
+                        Ok(LLMChunk::Done),
+                    ])));
+                }
+            }
+        }
         if self.scripted_adaptive {
             if let Some(message) = adaptive {
                 assert!(!tools
@@ -189,6 +212,98 @@ impl LLMProvider for Probe {
             Ok(LLMChunk::Token(SUCCESS.into())),
             Ok(LLMChunk::Done),
         ])))
+    }
+}
+
+#[actix_web::test]
+async fn host_paced_loop_admits_interjections_before_the_next_call_only() {
+    assert_loop_interjections(true, false).await;
+    assert_loop_interjections(true, true).await;
+    assert_loop_interjections(false, false).await;
+}
+
+async fn assert_loop_interjections(adaptive: bool, ultra: bool) {
+    let fixture = Fixture::with_probe(
+        Probe {
+            scripted_adaptive: adaptive,
+            pause_loop: true,
+            ..Probe::default()
+        },
+        ultra,
+    )
+    .await;
+    std::fs::write(fixture._home.path().join("workspace/build.txt"), "ready").unwrap();
+    fixture.human_turn(CONTEXT).await;
+    fixture.settled(1).await;
+    let initial = if adaptive {
+        fixture
+            .state
+            .apply_paced_loop(
+                SESSION_ID,
+                PacedLoopCommand::StartAdaptive {
+                    prompt: PROMPT.into(),
+                },
+            )
+            .await
+            .unwrap();
+        fixture.loop_state().await
+    } else {
+        fixture.start().await
+    };
+    fixture.state.paced_loops.tick(initial.next_fire_at).await;
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        fixture.probe.first_entered.notified(),
+    )
+    .await
+    .expect("scheduled provider call");
+
+    let app = test::init_service(
+        App::new()
+            .app_data(fixture.state.clone())
+            .configure(crate::routes::agent_routes),
+    )
+    .await;
+    for (id, mode) in [
+        ("deferred-message", "after_run"),
+        ("first-interjection", "after_round"),
+        ("second-interjection", "after_round"),
+    ] {
+        let request = test::TestRequest::post()
+            .peer_addr("127.0.0.1:5700".parse().unwrap())
+            .uri(&format!("/api/v1/sessions/{SESSION_ID}/guidance"))
+            .set_json(json!({"id": id, "text": id, "mode": mode}))
+            .to_request();
+        let ack: Value = test::call_and_read_body_json(&app, request).await;
+        assert_eq!(ack["id"], id, "{ack}");
+    }
+    fixture.probe.release_first.notify_one();
+    let session = fixture.settled(4).await;
+    let requests = fixture.probe.requests.lock().unwrap();
+    let next = &requests[2];
+    let guidance = if adaptive {
+        ADAPTIVE_SYSTEM_GUIDANCE
+    } else {
+        SYSTEM_GUIDANCE
+    };
+    assert!(next.iter().any(|m| m.content.contains(guidance)));
+    assert!(!requests[3].iter().any(|m| m.content.contains(guidance)));
+    let queued = next
+        .iter()
+        .filter(|m| m.role == Role::User && m.content.contains("interjection"))
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(queued, ["first-interjection", "second-interjection"]);
+    assert!(!next.iter().any(|m| m.content.contains("deferred-message")));
+    assert!(requests[3]
+        .iter()
+        .any(|m| m.content.contains("deferred-message")));
+    for id in [
+        "first-interjection",
+        "second-interjection",
+        "deferred-message",
+    ] {
+        assert_eq!(session.messages.iter().filter(|m| m.id == id).count(), 1);
     }
 }
 

@@ -657,6 +657,12 @@ impl SessionMessageEnvelope {
             })
     }
 
+    /// Only guidance explicitly intended for the next model call. Deferred
+    /// guidance remains separate even without a current run fence.
+    pub fn is_round_guidance(&self) -> bool {
+        self.is_guidance() && self.correlation_id.as_deref() == Some("session-guidance")
+    }
+
     /// Canonical human interactive input, in either wire shape: the plain
     /// `user`/`UserInput` envelope, or the prompt-wrapped chat turn that
     /// `with_root_chat_prompt` rebased onto `Runtime{subsystem:"chat"}` /
@@ -2160,6 +2166,19 @@ pub trait SessionInboxPort: Send + Sync {
     ) -> Result<Option<SessionInboxOwnedClaim>, SessionInboxError> {
         Err(SessionInboxError::InvalidClaim(
             "ordinary Root input claims unsupported".into(),
+        ))
+    }
+
+    /// Claim only after-round user guidance under the bound Root writer.
+    /// Never lease a different message while searching for an interjection.
+    async fn claim_root_interjection(
+        &self,
+        _target_session_id: &str,
+        _active_run_id: &str,
+        _consumer: &SessionInboxConsumerId,
+    ) -> Result<Option<SessionInboxOwnedClaim>, SessionInboxError> {
+        Err(SessionInboxError::InvalidClaim(
+            "Root interjection claims unsupported".into(),
         ))
     }
 

@@ -1044,10 +1044,19 @@ async fn admit_session_inbox(
             ..Default::default()
         };
     };
-    match persistence
-        .admit_root_inbox(session, inbox.clone(), active_run_id)
-        .await
-    {
+    let owned = match boundary {
+        InboxAdmissionBoundary::ProviderTurn => {
+            persistence
+                .admit_root_inbox_for_turn(session, inbox.clone(), active_run_id)
+                .await
+        }
+        InboxAdmissionBoundary::Explicit | InboxAdmissionBoundary::ProviderStartup => {
+            persistence
+                .admit_root_inbox(session, inbox.clone(), active_run_id)
+                .await
+        }
+    };
+    match owned {
         Ok(Some(admission)) => {
             if let Some(error) = &admission.admission_error {
                 tracing::warn!(session_id = %session.id, %error, "owned Root Inbox admission stopped");
