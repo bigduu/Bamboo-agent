@@ -223,22 +223,23 @@ impl MemoryStore {
 
     /// Recompute from authoritative input order so retries and tool rounds
     /// share one override. No next input means it hasn't started yet.
-    pub fn filter_once(&self, session: &Session, lessons: &mut Vec<Lesson>) -> io::Result<()> {
+    fn once_overrides(&self, session: &Session) -> io::Result<Vec<Decision>> {
+        let mut decisions = Vec::new();
         let mut local = self
             .corrections
             .0
             .lock()
             .map_err(|_| io::ErrorKind::Other)?;
-        if local.overrides.is_empty() || lessons.is_empty() {
-            return Ok(());
+        if local.overrides.is_empty() {
+            return Ok(decisions);
         }
         let birth = session.root_mode_birth_token();
         let mut inputs = session.messages.iter().rev().filter(|m| user(m));
         let Some(current) = inputs.next() else {
-            return Ok(());
+            return Ok(decisions);
         };
         let Some(previous) = inputs.next() else {
-            return Ok(());
+            return Ok(decisions);
         };
         for rule in local
             .overrides
@@ -253,13 +254,34 @@ impl MemoryStore {
             {
                 continue;
             }
+            decisions.push(rule.decision.clone());
+        }
+        Ok(decisions)
+    }
+
+    pub fn filter_once(&self, session: &Session, lessons: &mut Vec<Lesson>) -> io::Result<()> {
+        for decision in self.once_overrides(session)? {
             lessons.retain(|l| {
-                !rule
-                    .decision
-                    .matches(&self.locator(l.scope), &l.id, l.generation.as_deref())
+                !decision.matches(&self.locator(l.scope), &l.id, l.generation.as_deref())
             });
         }
         Ok(())
+    }
+
+    /// A temporary exception cannot supply positive or negative evidence
+    /// for the very procedure the owner has asked to skip.
+    pub fn skipped_for_input(
+        &self,
+        session: &Session,
+        scope: MemoryScope,
+        id: &str,
+        generation: &str,
+    ) -> io::Result<bool> {
+        let locator = self.locator(scope);
+        Ok(self
+            .once_overrides(session)?
+            .iter()
+            .any(|d| d.matches(&locator, id, Some(generation))))
     }
 
     /// Called on a view bound by the server to the live Project and Section.

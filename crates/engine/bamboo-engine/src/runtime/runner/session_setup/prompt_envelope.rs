@@ -136,11 +136,16 @@ pub(crate) fn build_memory_usage_context_block(
         ));
     }
     if durable_read && supports("reflect") {
-        content.push_str("Use action=reflect for one testable correction with short triggers. Only the host confirms it. ");
+        content.push_str(concat!(
+            "If the user says a result is wrong, recheck the evidence and repair the result. ",
+            "Keep vague objections and one-off exceptions out of durable memory. ",
+            "Use action=reflect to propose a testable correction with short triggers. ",
+            "Only the owner can confirm or withdraw a lesson. "
+        ));
     }
     let mut lessons_sha256 = None;
     if durable_read && supports("lessons") {
-        content.push_str("Use action=lessons for verified guidance. Suspend conflicting rules and report scope, ID and counterexample. ");
+        content.push_str("Use action=lessons for verified guidance. Set conflicting guidance aside for this task and report its scope, ID and counterexample. ");
         if let Some(entries) = &session.lesson_context {
             use sha2::{Digest, Sha256};
             lessons_sha256 = Some(Sha256::digest(entries.as_bytes()).into());
@@ -1239,6 +1244,10 @@ mod tests {
             assert!(guide.content.contains(action));
             assert!(!plan_guide.content.contains(action));
         }
+        assert!(guide.content.contains("recheck the evidence and repair"));
+        assert!(guide
+            .content
+            .contains("Only the owner can confirm or withdraw"));
         assert!(guide.content.contains("> Check approved package"));
         assert!(!plan_guide.content.contains("Check approved package"));
     }

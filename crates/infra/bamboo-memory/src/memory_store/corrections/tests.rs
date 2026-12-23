@@ -93,6 +93,12 @@ async fn legacy_is_temporary_only_and_next_input_includes_every_retry() {
     };
     assert_eq!(visible(&session), ["A", "B"]);
     session.add_message(Message::user("next"));
+    assert!(store
+        .skipped_for_input(&session, MemoryScope::Project, "A", "generation")
+        .unwrap());
+    assert!(!store
+        .skipped_for_input(&session, MemoryScope::Project, "B", "generation")
+        .unwrap());
     for _ in 0..2 {
         assert_eq!(visible(&session), ["B"]);
     }

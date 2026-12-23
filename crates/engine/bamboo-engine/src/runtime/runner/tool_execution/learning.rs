@@ -89,7 +89,13 @@ impl Binding {
         })
     }
 
-    async fn record(&self, store: &MemoryStore, check: Check, passed: bool) -> std::io::Result<()> {
+    async fn record(
+        &self,
+        store: &MemoryStore,
+        session: &Session,
+        check: Check,
+        passed: bool,
+    ) -> std::io::Result<()> {
         let (store, scope) = match &self.section {
             Some(section) => (
                 store.for_section(&self.project, section),
@@ -108,6 +114,14 @@ impl Binding {
         let proposal = store
             .reflect_guarded(scope, &self.birth, procedure(check))
             .await?;
+        if store.skipped_for_input(
+            session,
+            scope,
+            &proposal.reflection.id,
+            &proposal.generation,
+        )? {
+            return Ok(());
+        }
         store
             .record_feedback_guarded(
                 scope,
@@ -218,7 +232,7 @@ impl Learning {
             _ => return,
         };
         if let TestCommandStopOutcome::Exited { exit_code } = receipt.outcome {
-            if let Err(error) = binding.record(store, check, exit_code == 0).await {
+            if let Err(error) = binding.record(store, session, check, exit_code == 0).await {
                 tracing::warn!(kind = ?error.kind(), "could not record validation evidence");
             }
         }
