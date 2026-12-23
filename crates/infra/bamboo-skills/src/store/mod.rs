@@ -5718,14 +5718,14 @@ mod tests {
             "readiness probe write",
         )
         .await;
-        assert!(
-            !batch.relevant,
-            "watcher readiness probe must stay catalog-irrelevant; {}",
-            watcher_test_diagnostics(
-                store,
-                "catalog-irrelevant readiness probe",
-                &observed_batches
-            )
+        // A probe can arrive in the same batch as initial catalog writes.
+        let plan = store.catalog_watch_plan();
+        assert!(!plan.is_relevant(&normalize_watcher_test_path(probe_path)));
+        assert_eq!(
+            batch.relevant,
+            batch.paths.iter().any(|path| plan.is_relevant(path)),
+            "{}",
+            watcher_test_diagnostics(store, "readiness probe batch", &observed_batches)
         );
     }
 
