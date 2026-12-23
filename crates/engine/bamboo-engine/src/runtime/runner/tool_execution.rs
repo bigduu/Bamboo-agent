@@ -84,6 +84,7 @@ fn build_task_compression_hint(
 
 mod child_inspection;
 mod clarification;
+mod condition_wait;
 mod events;
 mod execution_paths;
 mod learning;
