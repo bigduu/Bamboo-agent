@@ -6939,6 +6939,64 @@ fn client_search_guidance_requires_a_usable_lookup_on_the_current_route() {
 }
 
 #[test]
+fn catalog_guidance_keeps_memory_data_session_local_and_epoch_independent() {
+    use bamboo_agent_core::tools::Tool;
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let mut session = Session::new("dynamic-memory", "test-model");
+    session.add_message(Message::user("Verify the earlier decision."));
+    let mut config = test_config("system");
+    config.provider_type = Some("openai".into());
+    let prepared = browser_history_prepared(&session);
+    let mut memory = bamboo_tools::tools::memory::SessionMemoryTool::new().to_schema();
+    memory.function.parameters = serde_json::json!({"type":"object","properties":{
+        "action":{"type":"string","enum":["session_read","query","get","lessons"]},
+        "scope":{"type":"string"}
+    }});
+    let wire = [bamboo_domain::discovery_control_fallback_schema()];
+    for (dream, lesson) in [
+        (None, None),
+        (Some("PRIVATE_DREAM"), None),
+        (None, Some("PRIVATE_LESSON")),
+        (None, None),
+    ] {
+        session.project_dream_context = dream.map(str::to_owned);
+        session.lesson_context = lesson.map(str::to_owned);
+        let envelope = super::build_request_envelope_reconciled_for_loading_mode(
+            &mut session,
+            &prepared,
+            &config,
+            std::slice::from_ref(&memory),
+            &wire,
+            "test-model",
+            bamboo_domain::CapabilityLoadingMode::StickyFallback,
+            None,
+            false,
+            None,
+        );
+        assert_eq!(envelope.prefix_epoch, 0);
+        let transcript = envelope.ir.run(bamboo_llm::SegmentRole::ModelTranscript);
+        let position = |marker: &str| {
+            transcript
+                .iter()
+                .position(|message| message.content.contains(marker))
+                .unwrap()
+        };
+        let guide = position("title: On-demand memory");
+        assert_eq!(
+            guide < position("context_type: session_identity"),
+            dream.is_none() && lesson.is_none()
+        );
+        assert!(guide < position("Verify the earlier decision."));
+        for (marker, expected) in [("PRIVATE_DREAM", dream), ("PRIVATE_LESSON", lesson)] {
+            assert_eq!(
+                transcript[guide].content.contains(marker),
+                expected.is_some()
+            );
+        }
+    }
+}
+
+#[test]
 fn on_demand_memory_guidance_follows_round_exposure_without_replaying() {
     use bamboo_agent_core::tools::Tool;
 
