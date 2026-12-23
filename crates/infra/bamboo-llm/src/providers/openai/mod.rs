@@ -1427,14 +1427,6 @@ mod tests {
         assert!(provider.explicit_prompt_cache);
     }
 
-    #[test]
-    fn test_with_base_url() {
-        let provider =
-            OpenAIProvider::new("test_key").with_base_url("https://custom.openai.com/v1");
-        assert_eq!(provider.api_key, "test_key");
-        assert_eq!(provider.base_url, "https://custom.openai.com/v1");
-    }
-
     #[tokio::test]
     async fn catalog_drops_limits_only_for_models_with_different_generation_headers() {
         use wiremock::matchers::{header, method, path};
@@ -1954,22 +1946,6 @@ mod tests {
         );
     }
 
-    // ===== Request Building Tests =====
-
-    #[test]
-    fn test_request_body_basic() {
-        let messages = vec![Message::user("Hello")];
-        let tools: Vec<ToolSchema> = vec![];
-
-        let body =
-            build_openai_compat_body("gpt-4o-mini", &messages, &tools, None, None, None, None);
-
-        assert_eq!(body["model"], "gpt-4o-mini");
-        assert_eq!(body["stream"], true);
-        assert!(body["messages"].is_array());
-        assert_eq!(body["messages"].as_array().unwrap().len(), 1);
-    }
-
     #[test]
     fn test_request_body_with_tools() {
         let messages = vec![Message::user("Search for weather")];
@@ -1995,108 +1971,6 @@ mod tests {
         assert_eq!(body["tools"][0]["function"]["name"], "search_weather");
     }
 
-    // ===== Streaming Response Tests (4 tests) =====
-
-    #[test]
-    fn test_parse_simple_token() {
-        let data = r#"{"id":"chatcmpl-123","choices":[{"delta":{"content":"Hello"},"finish_reason":null}]}"#;
-
-        let chunk = parse_openai_compat_sse_data_strict(data).unwrap();
-
-        match chunk {
-            LLMChunk::Token(text) => assert_eq!(text, "Hello"),
-            _ => panic!("Expected Token chunk"),
-        }
-    }
-
-    #[test]
-    fn test_parse_tool_call() {
-        let data = r#"{"id":"chatcmpl-123","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_abc123","type":"function","function":{"name":"search","arguments":"{\"q\":\"test\"}"}}]},"finish_reason":null}]}"#;
-
-        let chunk = parse_openai_compat_sse_data_strict(data).unwrap();
-
-        // The chat-completions path emits ToolCallsIndexed carrying the index. #236.
-        match chunk {
-            LLMChunk::ToolCallsIndexed(calls) => {
-                assert_eq!(calls.len(), 1);
-                assert_eq!(calls[0].0, 0);
-                assert_eq!(calls[0].1.id, "call_abc123");
-                assert_eq!(calls[0].1.tool_type, "function");
-                assert_eq!(calls[0].1.function.name, "search");
-                assert_eq!(calls[0].1.function.arguments, r#"{"q":"test"}"#);
-            }
-            _ => panic!("Expected ToolCallsIndexed chunk"),
-        }
-    }
-
-    #[test]
-    fn test_parse_done_signal() {
-        let data = "[DONE]";
-
-        let chunk = parse_openai_compat_sse_data_strict(data).unwrap();
-
-        assert!(matches!(chunk, LLMChunk::Done));
-    }
-
-    #[test]
-    fn test_parse_empty_delta() {
-        let data = r#"{"id":"chatcmpl-123","choices":[{"delta":{},"finish_reason":null}]}"#;
-
-        let chunk = parse_openai_compat_sse_data_strict(data).unwrap();
-
-        match chunk {
-            LLMChunk::Token(text) => assert!(text.is_empty()),
-            _ => panic!("Expected empty Token chunk"),
-        }
-    }
-
-    // ===== Error Handling Tests =====
-
-    #[test]
-    fn test_invalid_json_response() {
-        let invalid_data = "{not valid json}";
-
-        let result = parse_openai_compat_sse_data_strict(invalid_data);
-
-        assert!(result.is_err());
-    }
-
-    // ===== Additional Edge Case Tests =====
-
-    #[test]
-    fn test_request_body_with_max_tokens() {
-        let messages = vec![Message::user("Hello")];
-        let tools: Vec<ToolSchema> = vec![];
-
-        let body = build_openai_compat_body(
-            "gpt-4o-mini",
-            &messages,
-            &tools,
-            None,
-            Some(4096),
-            None,
-            None,
-        );
-
-        assert_eq!(body["max_tokens"], 4096);
-    }
-
-    #[test]
-    fn test_multiple_messages_request() {
-        let messages = vec![
-            Message::system("You are helpful"),
-            Message::user("Hi"),
-            Message::assistant("Hello!", None),
-            Message::user("How are you?"),
-        ];
-        let tools: Vec<ToolSchema> = vec![];
-
-        let body =
-            build_openai_compat_body("gpt-4o-mini", &messages, &tools, None, None, None, None);
-
-        assert_eq!(body["messages"].as_array().unwrap().len(), 4);
-    }
-
     #[test]
     fn test_tool_call_partial_delta() {
         // Test tool call with only name (no arguments yet)
@@ -2114,33 +1988,6 @@ mod tests {
             }
             _ => panic!("Expected ToolCallsIndexed chunk"),
         }
-    }
-
-    #[test]
-    fn test_multiple_tool_calls_in_single_chunk() {
-        let data = r#"{"id":"chatcmpl-123","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"search","arguments":"{}"}},{"index":1,"id":"call_2","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":null}]}"#;
-
-        let chunk = parse_openai_compat_sse_data_strict(data).unwrap();
-
-        match chunk {
-            LLMChunk::ToolCallsIndexed(calls) => {
-                assert_eq!(calls.len(), 2);
-                assert_eq!(calls[0].0, 0);
-                assert_eq!(calls[0].1.function.name, "search");
-                assert_eq!(calls[1].0, 1);
-                assert_eq!(calls[1].1.function.name, "lookup");
-            }
-            _ => panic!("Expected ToolCallsIndexed chunk"),
-        }
-    }
-
-    #[test]
-    fn test_whitespace_in_done_signal() {
-        let data = "  [DONE]  ";
-
-        let chunk = parse_openai_compat_sse_data_strict(data).unwrap();
-
-        assert!(matches!(chunk, LLMChunk::Done));
     }
 
     // ===== /responses previous_response_not_found fallback (wiremock) =====

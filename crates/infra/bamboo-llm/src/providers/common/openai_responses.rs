@@ -3053,53 +3053,18 @@ mod tests {
     }
 
     #[test]
-    fn build_responses_body_preserves_max_reasoning_effort() {
-        let body = build_responses_body(
-            "gpt-5.6-sol",
-            &[],
-            &[],
-            Some(32_000),
-            Some(ReasoningEffort::Max),
-            None,
-            None,
-            None,
-        );
-
-        assert_eq!(body["reasoning"]["effort"], "max");
-        assert_eq!(body["max_output_tokens"], 32_000);
-    }
-
-    #[test]
-    fn build_responses_body_sends_explicit_none_reasoning_effort() {
-        let body = build_responses_body(
-            "gpt-5.6-sol",
-            &[],
-            &[],
-            Some(32_000),
-            Some(ReasoningEffort::Disabled),
-            None,
-            None,
-            None,
-        );
-
-        assert_eq!(body["reasoning"]["effort"], "none");
-    }
-
-    #[test]
-    fn build_responses_body_preserves_max_for_legacy_model_names() {
-        let body = build_responses_body(
-            "gpt-4o",
-            &[],
-            &[],
-            Some(16_384),
-            Some(ReasoningEffort::Max),
-            None,
-            None,
-            None,
-        );
-
-        assert_eq!(body["reasoning"]["effort"], "max");
-        assert_eq!(body["max_output_tokens"], 16_384);
+    fn build_responses_body_sends_explicit_reasoning_effort_and_limit() {
+        use bamboo_domain::ReasoningEffort;
+        for (model, limit, effort, expected) in [
+            ("gpt-5.6-sol", 32_000, ReasoningEffort::Max, "max"),
+            ("gpt-5.6-sol", 32_000, ReasoningEffort::Disabled, "none"),
+            ("gpt-4o", 16_384, ReasoningEffort::Max, "max"),
+        ] {
+            let body =
+                build_responses_body(model, &[], &[], Some(limit), Some(effort), None, None, None);
+            assert_eq!(body["reasoning"]["effort"], expected, "{model}");
+            assert_eq!(body["max_output_tokens"], limit, "{model}");
+        }
     }
 
     #[test]

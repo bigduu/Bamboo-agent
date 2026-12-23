@@ -8910,19 +8910,6 @@ mod anthropic_provider_tests {
     }
 
     #[test]
-    fn test_with_base_url() {
-        let provider =
-            AnthropicProvider::new("test_key").with_base_url("https://custom.anthropic.com");
-        assert_eq!(provider.base_url, "https://custom.anthropic.com");
-    }
-
-    #[test]
-    fn test_with_max_tokens() {
-        let provider = AnthropicProvider::new("test_key").with_max_tokens(2048);
-        assert_eq!(provider.max_tokens, Some(2048));
-    }
-
-    #[test]
     fn test_chained_builders() {
         for limit in [2048, 4096] {
             let provider = AnthropicProvider::new("test_key")

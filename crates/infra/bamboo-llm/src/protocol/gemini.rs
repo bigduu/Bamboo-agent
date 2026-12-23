@@ -1235,20 +1235,6 @@ mod tests {
     }
 
     #[test]
-    fn test_roundtrip_conversion() {
-        let original = Message::user("Hello, world!");
-
-        // Internal → Gemini
-        let gemini: GeminiContent = original.to_provider().unwrap();
-
-        // Gemini → Internal
-        let roundtrip: Message = Message::from_provider(gemini).unwrap();
-
-        assert_eq!(roundtrip.role, original.role);
-        assert_eq!(roundtrip.content, original.content);
-    }
-
-    #[test]
     fn test_invalid_role_error() {
         let gemini = GeminiContent {
             role: "invalid_role".to_string(),

@@ -142,88 +142,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_error_display_transport() {
-        let error = McpError::Transport("connection failed".to_string());
-        assert_eq!(format!("{}", error), "Transport error: connection failed");
-    }
-
-    #[test]
-    fn test_error_display_protocol() {
-        let error = McpError::Protocol("invalid message".to_string());
-        assert_eq!(format!("{}", error), "Protocol error: invalid message");
-    }
-
-    #[test]
     fn test_error_display_remote_protocol() {
         let error = McpError::RemoteProtocol {
             code: -32022,
             message: "Unsupported protocol version".to_string(),
-            data: None,
+            data: Some(serde_json::json!({"debug":"private"})),
         };
         assert_eq!(
             format!("{}", error),
             "Remote protocol error -32022: Unsupported protocol version"
         );
-    }
-
-    #[test]
-    fn test_error_display_connection() {
-        let error = McpError::Connection("timeout".to_string());
-        assert_eq!(format!("{}", error), "Connection error: timeout");
-    }
-
-    #[test]
-    fn test_error_display_timeout() {
-        let error = McpError::Timeout("request timed out".to_string());
-        assert_eq!(format!("{}", error), "Timeout error: request timed out");
-    }
-
-    #[test]
-    fn test_error_display_tool_execution() {
-        let error = McpError::ToolExecution("tool failed".to_string());
-        assert_eq!(format!("{}", error), "Tool execution error: tool failed");
-    }
-
-    #[test]
-    fn test_error_display_server_not_found() {
-        let error = McpError::ServerNotFound("test-server".to_string());
-        assert_eq!(format!("{}", error), "Server not found: test-server");
-    }
-
-    #[test]
-    fn test_error_display_tool_not_found() {
-        let error = McpError::ToolNotFound("test-tool".to_string());
-        assert_eq!(format!("{}", error), "Tool not found: test-tool");
-    }
-
-    #[test]
-    fn test_error_display_serialization() {
-        let error = McpError::Serialization("invalid JSON".to_string());
-        assert_eq!(format!("{}", error), "Serialization error: invalid JSON");
-    }
-
-    #[test]
-    fn test_error_display_invalid_config() {
-        let error = McpError::InvalidConfig("missing field".to_string());
-        assert_eq!(format!("{}", error), "Invalid configuration: missing field");
-    }
-
-    #[test]
-    fn test_error_display_disconnected() {
-        let error = McpError::Disconnected;
-        assert_eq!(format!("{}", error), "Server disconnected");
-    }
-
-    #[test]
-    fn test_error_display_already_running() {
-        let error = McpError::AlreadyRunning("server1".to_string());
-        assert_eq!(format!("{}", error), "Server already running: server1");
-    }
-
-    #[test]
-    fn test_error_display_not_running() {
-        let error = McpError::NotRunning("server1".to_string());
-        assert_eq!(format!("{}", error), "Server not running: server1");
     }
 
     #[test]

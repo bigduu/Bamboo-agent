@@ -6914,19 +6914,20 @@ mod tests {
     }
 
     #[test]
-    fn subagents_config_without_remote_placements_deserializes_empty() {
-        // An OLD config (predating P1.5) has no `remote_placements` key — it must
-        // still deserialize, with an empty placement list (default = local path).
-        let json = r#"{ "max_concurrent": 4 }"#;
-        let cfg: SubagentsConfig = serde_json::from_str(json).expect("old config deserializes");
+    fn legacy_subagent_config_omits_empty_placement_and_role_lists() {
+        let cfg: SubagentsConfig = serde_json::from_str(r#"{ "max_concurrent": 4 }"#).unwrap();
         assert_eq!(cfg.max_concurrent, Some(4));
         assert!(cfg.remote_placements.is_empty());
-        // And an empty placement list is omitted on re-serialize (skip_if empty).
-        let back = serde_json::to_string(&cfg).unwrap();
-        assert!(
-            !back.contains("remote_placements"),
-            "empty vec is skipped: {back}"
-        );
+        assert!(cfg.schedulable_placements.is_empty());
+        assert!(cfg.mcp_role_allowlist.is_empty());
+        let saved = serde_json::to_value(cfg).unwrap();
+        for key in [
+            "remote_placements",
+            "schedulable_placements",
+            "mcp_role_allowlist",
+        ] {
+            assert!(saved.get(key).is_none(), "{key} should be omitted: {saved}");
+        }
     }
 
     #[test]
@@ -6963,21 +6964,6 @@ mod tests {
     }
 
     #[test]
-    fn subagents_config_without_schedulable_placements_deserializes_empty() {
-        // An OLD config (predating P2b) has no `schedulable_placements` key — it
-        // must still deserialize, with an empty list (default = local path).
-        let json = r#"{ "max_concurrent": 4 }"#;
-        let cfg: SubagentsConfig = serde_json::from_str(json).expect("old config deserializes");
-        assert!(cfg.schedulable_placements.is_empty());
-        // An empty list is omitted on re-serialize (skip_if empty).
-        let back = serde_json::to_string(&cfg).unwrap();
-        assert!(
-            !back.contains("schedulable_placements"),
-            "empty vec is skipped: {back}"
-        );
-    }
-
-    #[test]
     fn schedulable_placement_round_trips() {
         let json = r#"{
             "schedulable_placements": [
@@ -7011,22 +6997,6 @@ mod tests {
         assert_eq!(cfg, reparsed, "round-trip is stable");
         assert!(!back.contains("\"token_env\":null"));
         assert!(!back.contains("\"ca_cert_file\":null"));
-    }
-
-    #[test]
-    fn subagents_config_without_mcp_role_allowlist_deserializes_empty() {
-        // An OLD config (predating #54's wiring) has no `mcp_role_allowlist`
-        // key — it must still deserialize, with an empty list (default =
-        // every role unrestricted, identical to pre-#54 behavior).
-        let json = r#"{ "max_concurrent": 4 }"#;
-        let cfg: SubagentsConfig = serde_json::from_str(json).expect("old config deserializes");
-        assert!(cfg.mcp_role_allowlist.is_empty());
-        // An empty list is omitted on re-serialize (skip_if empty).
-        let back = serde_json::to_string(&cfg).unwrap();
-        assert!(
-            !back.contains("mcp_role_allowlist"),
-            "empty vec is skipped: {back}"
-        );
     }
 
     #[test]

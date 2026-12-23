@@ -373,7 +373,6 @@ pub fn managed_settings_path() -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, OnceLock};
     use tempfile::tempdir;
 
     #[test]
@@ -497,13 +496,27 @@ mod tests {
     }
 
     #[test]
-    fn test_sessions_dir_is_under_bamboo_dir() {
-        assert_eq!(sessions_dir(), bamboo_dir().join("sessions"));
-    }
-
-    #[test]
-    fn test_subagents_dir_is_under_bamboo_dir() {
-        assert_eq!(subagents_dir(), bamboo_dir().join("subagents"));
+    fn data_paths_are_rooted_in_bamboo_dir() {
+        let _guard = crate::test_support::env_cache_lock_acquire();
+        let root = bamboo_dir();
+        for (path, relative) in [
+            (sessions_dir(), "sessions"),
+            (subagents_dir(), "subagents"),
+            (config_json_path(), "config.json"),
+            (keyword_masking_json_path(), "keyword_masking.json"),
+            (workflows_dir(), "workflows"),
+            (plugins_dir(), "plugins"),
+            (plugin_dir("hello-plugin"), "plugins/hello-plugin"),
+            (plugins_installed_json_path(), "plugins/installed.json"),
+            (
+                anthropic_model_mapping_path(),
+                "anthropic-model-mapping.json",
+            ),
+            (gemini_model_mapping_path(), "gemini-model-mapping.json"),
+        ] {
+            assert_eq!(path, root.join(relative));
+        }
+        assert_eq!(bamboo_dir_display(), path_to_display_string(&root));
     }
 
     #[test]
@@ -598,25 +611,6 @@ mod tests {
     }
 
     #[test]
-    fn test_config_json_path() {
-        let path = config_json_path();
-        assert!(path.ends_with("config.json"));
-        assert!(path.parent().is_some());
-    }
-
-    #[test]
-    fn test_keyword_masking_json_path() {
-        let path = keyword_masking_json_path();
-        assert!(path.ends_with("keyword_masking.json"));
-    }
-
-    #[test]
-    fn test_workflows_dir() {
-        let path = workflows_dir();
-        assert!(path.ends_with("workflows"));
-    }
-
-    #[test]
     fn project_command_paths_are_scoped_below_project_bamboo_dir() {
         let project = Path::new("/workspace/project");
         assert_eq!(project_bamboo_dir(project), project.join(".bamboo"));
@@ -677,37 +671,6 @@ mod tests {
     }
 
     #[test]
-    fn test_plugins_dir() {
-        let path = plugins_dir();
-        assert!(path.ends_with("plugins"));
-    }
-
-    #[test]
-    fn test_plugin_dir() {
-        let path = plugin_dir("hello-plugin");
-        assert!(path.ends_with("plugins/hello-plugin") || path.ends_with("plugins\\hello-plugin"));
-    }
-
-    #[test]
-    fn test_plugins_installed_json_path() {
-        let path = plugins_installed_json_path();
-        assert!(path.ends_with("installed.json"));
-        assert!(path.parent().unwrap().ends_with("plugins"));
-    }
-
-    #[test]
-    fn test_anthropic_model_mapping_path() {
-        let path = anthropic_model_mapping_path();
-        assert!(path.ends_with("anthropic-model-mapping.json"));
-    }
-
-    #[test]
-    fn test_gemini_model_mapping_path() {
-        let path = gemini_model_mapping_path();
-        assert!(path.ends_with("gemini-model-mapping.json"));
-    }
-
-    #[test]
     fn test_ensure_bamboo_dir_creates_directory() {
         let temp_dir = tempdir().expect("Failed to create temp dir");
         let test_dir = temp_dir.path().join("test_bamboo");
@@ -747,24 +710,6 @@ mod tests {
     }
 
     #[test]
-    fn test_load_config_json_valid_file() {
-        let temp_dir = tempdir().expect("Failed to create temp dir");
-        let file_path = temp_dir.path().join("test.json");
-
-        std::fs::write(&file_path, r#"{"key": "value"}"#).expect("Failed to write file");
-
-        #[derive(serde::Deserialize)]
-        struct TestConfig {
-            key: String,
-        }
-
-        let result: Result<TestConfig, _> = load_config_json(&file_path);
-        assert!(result.is_ok());
-        let config = result.unwrap();
-        assert_eq!(config.key, "value");
-    }
-
-    #[test]
     fn test_load_config_json_invalid_json() {
         let temp_dir = tempdir().expect("Failed to create temp dir");
         let file_path = temp_dir.path().join("invalid.json");
@@ -777,45 +722,20 @@ mod tests {
     }
 
     #[test]
-    fn test_save_config_json_creates_file() {
-        let temp_dir = tempdir().expect("Failed to create temp dir");
-        let file_path = temp_dir.path().join("new_config.json");
-
-        #[derive(serde::Serialize)]
-        struct TestConfig {
-            key: String,
+    fn config_json_roundtrips_with_and_without_missing_parents() {
+        let dir = tempdir().unwrap();
+        let expected = serde_json::json!({"key":"value"});
+        for relative in ["config.json", "subdir/nested/config.json"] {
+            let file = dir.path().join(relative);
+            save_config_json(&file, &expected).unwrap();
+            let stored: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(stored, expected);
+            assert_eq!(
+                load_config_json::<serde_json::Value>(&file).unwrap(),
+                expected
+            );
         }
-
-        let config = TestConfig {
-            key: "value".to_string(),
-        };
-
-        let result = save_config_json(&file_path, &config);
-        assert!(result.is_ok());
-        assert!(file_path.exists());
-
-        let content = std::fs::read_to_string(&file_path).expect("Failed to read file");
-        assert!(content.contains("key"));
-        assert!(content.contains("value"));
-    }
-
-    #[test]
-    fn test_save_config_json_creates_parent_directory() {
-        let temp_dir = tempdir().expect("Failed to create temp dir");
-        let file_path = temp_dir.path().join("subdir/nested/config.json");
-
-        #[derive(serde::Serialize)]
-        struct TestConfig {
-            key: String,
-        }
-
-        let config = TestConfig {
-            key: "value".to_string(),
-        };
-
-        let result = save_config_json(&file_path, &config);
-        assert!(result.is_ok());
-        assert!(file_path.exists());
     }
 
     #[test]
@@ -830,35 +750,5 @@ mod tests {
         let path = Path::new("");
         let result = path_to_display_string(path);
         assert_eq!(result, "");
-    }
-
-    #[test]
-    fn test_bamboo_dir_display() {
-        let result = bamboo_dir_display();
-        // Just ensure it returns a non-empty string
-        assert!(!result.is_empty());
-    }
-
-    #[test]
-    fn test_init_bamboo_dir_first_call_wins() {
-        static INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-        let _guard = INIT_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .expect("INIT_LOCK poisoned");
-
-        // Create a new OnceLock for this test
-        static TEST_DIR: OnceLock<PathBuf> = OnceLock::new();
-        let first = PathBuf::from("/first/path");
-        let second = PathBuf::from("/second/path");
-
-        let _ = TEST_DIR.set(first.clone());
-        let result = TEST_DIR.set(second);
-
-        // Second set should fail (returns Err)
-        assert!(result.is_err());
-
-        // Value should still be first
-        assert_eq!(TEST_DIR.get().unwrap(), &first);
     }
 }

@@ -724,12 +724,27 @@ mod tests {
     }
 
     #[test]
-    fn test_server_status_display() {
-        assert_eq!(format!("{}", ServerStatus::Connecting), "connecting");
-        assert_eq!(format!("{}", ServerStatus::Ready), "ready");
-        assert_eq!(format!("{}", ServerStatus::Degraded), "degraded");
-        assert_eq!(format!("{}", ServerStatus::Stopped), "stopped");
-        assert_eq!(format!("{}", ServerStatus::Error), "error");
+    fn status_event_uses_display_name_and_omits_absent_error() {
+        for (status, name) in [
+            (ServerStatus::Connecting, "connecting"),
+            (ServerStatus::Ready, "ready"),
+            (ServerStatus::Degraded, "degraded"),
+            (ServerStatus::Stopped, "stopped"),
+            (ServerStatus::Error, "error"),
+        ] {
+            assert_eq!(status.to_string(), name);
+            let event = McpEvent::ServerStatusChanged {
+                server_id: "test".into(),
+                status,
+                error: None,
+            };
+            assert_eq!(
+                serde_json::to_value(event).unwrap(),
+                serde_json::json!({
+                    "type":"ServerStatusChanged", "server_id":"test", "status":name
+                })
+            );
+        }
     }
 
     #[test]
@@ -742,33 +757,8 @@ mod tests {
         assert_eq!(info.tool_count, 0);
         assert_eq!(info.restart_count, 0);
         assert!(info.last_ping_at.is_none());
-    }
-
-    #[test]
-    fn test_mcp_event_serialization() {
-        let event = McpEvent::ServerStatusChanged {
-            server_id: "test".to_string(),
-            status: ServerStatus::Ready,
-            error: None,
-        };
-        let json = serde_json::to_string(&event).unwrap();
-        assert!(json.contains("ServerStatusChanged"));
-        assert!(json.contains("test"));
-        assert!(json.contains("ready"));
-    }
-
-    #[test]
-    fn test_server_status_serialization() {
-        let status = ServerStatus::Ready;
-        let json = serde_json::to_string(&status).unwrap();
-        assert_eq!(json, "\"ready\"");
-    }
-
-    #[test]
-    fn test_runtime_info_serialization() {
-        let info = RuntimeInfo::default();
-        let json = serde_json::to_string(&info).unwrap();
-        assert!(json.contains("stopped"));
-        assert!(json.contains("tool_count"));
+        let json = serde_json::to_value(info).unwrap();
+        assert_eq!(json["status"], "stopped");
+        assert_eq!(json["tool_count"], 0);
     }
 }

@@ -411,23 +411,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_event_meta_new() {
-        let meta = EventMeta::new();
-        assert!(!meta.event_id.is_empty());
-        assert!(meta.trace_id.is_none());
-    }
-
-    #[test]
-    fn test_event_meta_with_trace_id() {
-        let meta = EventMeta::with_trace_id("trace-123");
-        assert!(!meta.event_id.is_empty());
-        assert_eq!(meta.trace_id, Some("trace-123".to_string()));
-    }
-
-    #[test]
     fn test_chat_event_serialization() {
+        let meta = EventMeta::new();
+        let id = meta.event_id.clone();
+        assert!(Uuid::parse_str(&id).is_ok());
         let event = MetricsEvent::Chat(ChatEvent::SessionStarted {
-            meta: EventMeta::new(),
+            meta,
             session_id: "session-123".to_string(),
             model: "gpt-4".to_string(),
         });
@@ -437,8 +426,12 @@ mod tests {
 
         match deserialized {
             MetricsEvent::Chat(ChatEvent::SessionStarted {
-                session_id, model, ..
+                session_id,
+                model,
+                meta,
             }) => {
+                assert_eq!(meta.event_id, id);
+                assert_eq!(meta.trace_id.as_deref(), None);
                 assert_eq!(session_id, "session-123");
                 assert_eq!(model, "gpt-4");
             }
@@ -448,8 +441,11 @@ mod tests {
 
     #[test]
     fn test_forward_event_serialization() {
+        let meta = EventMeta::with_trace_id("trace-123");
+        let id = meta.event_id.clone();
+        assert!(Uuid::parse_str(&id).is_ok());
         let event = MetricsEvent::Forward(ForwardEvent::RequestStarted {
-            meta: EventMeta::new(),
+            meta,
             request_id: "req-456".to_string(),
             endpoint: "openai.chat_completions".to_string(),
             model: "gpt-5-mini".to_string(),
@@ -465,8 +461,10 @@ mod tests {
                 endpoint,
                 model,
                 is_stream,
-                ..
+                meta,
             }) => {
+                assert_eq!(meta.event_id, id);
+                assert_eq!(meta.trace_id.as_deref(), Some("trace-123"));
                 assert_eq!(request_id, "req-456");
                 assert_eq!(endpoint, "openai.chat_completions");
                 assert_eq!(model, "gpt-5-mini");

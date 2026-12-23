@@ -770,21 +770,6 @@ mod tests {
     }
 
     #[test]
-    fn test_with_base_url() {
-        let provider =
-            GeminiProvider::new("test_key").with_base_url("https://custom.googleapis.com/v1");
-        assert_eq!(provider.base_url, "https://custom.googleapis.com/v1");
-    }
-
-    #[test]
-    fn test_chained_builders() {
-        let provider = GeminiProvider::new("test_key").with_base_url("https://custom.api.com");
-
-        assert_eq!(provider.api_key, "test_key");
-        assert_eq!(provider.base_url, "https://custom.api.com");
-    }
-
-    #[test]
     fn test_url_construction() {
         let provider =
             GeminiProvider::new("my_api_key_123").with_base_url("https://test.api.com/v1beta");
