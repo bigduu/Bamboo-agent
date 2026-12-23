@@ -433,15 +433,15 @@ async fn autonomous_goal_directives_reach_provider_payload_in_ordinary_gold_and_
                 1
             );
             for clause in [
-                "Carry the user's objective, constraints, and acceptance criteria",
-                "Explicit user updates steer unfinished work",
-                "A status question leaves it active",
+                "Follow your runtime role and the user's objective, constraints and acceptance criteria",
+                "Explicit user updates steer ongoing work",
+                "Status questions don't stop it",
                 "Deliver the smallest complete result",
-                "Repair recoverable failures within scope",
-                "Verify the work against the user's acceptance criteria",
-                "what is complete, what remains, and the concrete blocker",
-                "Announce substantial work and report material findings and changes",
-                "Keep final answers concise and include technical details only when needed or requested",
+                "Fix recoverable failures in scope",
+                "Verify the user's acceptance criteria",
+                "state progress, remaining work and the blocker",
+                "Announce substantial work and material findings or changes",
+                "Be concise. Include technical details only as needed or requested",
             ] {
                 assert!(
                     instructions.contains(clause),
@@ -6702,6 +6702,76 @@ fn browser_history_prepared(session: &Session) -> PreparedContext {
         compressed_message_ids: Vec::new(),
         prompt_cached_tool_outputs: 0,
         prompt_cached_tool_tokens_saved: 0,
+    }
+}
+
+#[test]
+fn empty_skill_hint_preserves_the_wire_prefix_and_real_catalogs_keep_their_ledger() {
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let mut session = Session::new("skill-hint", "test-model");
+    session.add_message(Message::user("Find a relevant Skill."));
+    let prepared = browser_history_prepared(&session);
+    let mut config = test_config("system");
+    config.provider_type = Some("openai".into());
+    let hint = bamboo_skills::context::DISCOVERY_ONLY_CONTEXT;
+    let mut baseline = None;
+    for (skill, events) in [
+        (hint.to_string(), 0),
+        (hint.trim().to_string(), 0),
+        (String::new(), 0),
+        (format!("{hint}### Available Skills\nReview tool"), 1),
+        (hint.to_string(), 2),
+    ] {
+        session.metadata.insert("skill.context".into(), skill);
+        let envelope = super::build_request_envelope_reconciled_for_loading_mode(
+            &mut session,
+            &prepared,
+            &config,
+            &[],
+            &[],
+            "test-model",
+            bamboo_domain::CapabilityLoadingMode::LegacyFullCatalog,
+            None,
+            false,
+            None,
+        );
+        assert!(envelope
+            .ir
+            .system_text
+            .contains("discover a Skill only when useful, permitted and offered by current tools"));
+        let messages = envelope
+            .ir
+            .flatten()
+            .into_iter()
+            .map(|message| (message.role, message.content))
+            .collect::<Vec<_>>();
+        let ledger = session.model_context_state.as_ref().unwrap();
+        assert_eq!(
+            ledger
+                .events
+                .iter()
+                .filter(|event| event.block_type == bamboo_domain::ContextBlockType::SkillContext)
+                .count(),
+            events
+        );
+        if events > 0 {
+            assert!(messages
+                .iter()
+                .any(|(_, text)| text.contains("Review tool")));
+            assert_eq!(
+                messages
+                    .iter()
+                    .any(|(_, text)| text.contains("context_type: skill_context")
+                        && text.contains("event_kind: removed")),
+                events == 2
+            );
+        } else {
+            assert!(messages.iter().all(|(_, text)| !text.contains(hint.trim())));
+            assert_eq!(
+                baseline.get_or_insert_with(|| messages.clone()).as_slice(),
+                messages.as_slice()
+            );
+        }
     }
 }
 
