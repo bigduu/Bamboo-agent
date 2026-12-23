@@ -1967,7 +1967,6 @@ async fn apply_completed_tool_execution_outcome(
             }
             outcome.result = Ok(result);
         } else if !ctx.state.single_tool_call
-            || ctx.session.has_runtime_wait()
             || ctx.config.persistence.is_none()
             || !ctx
                 .config
@@ -1983,8 +1982,19 @@ async fn apply_completed_tool_execution_outcome(
                 !bamboo_orchestration::status::retains_requirements(ctx.session, w, binding)
             }) {
                 outcome.result=Ok(ToolResult::text(false,"Retain every open delivery requirement for the same repository, base and targets. For an unrelated wait omit delivery.".to_string()));
-            } else {
-                ctx.state.condition_wait = until;
+            } else if let Some(plan) = until {
+                match super::condition_wait::reconcile(
+                    ctx.session,
+                    ctx.runtime_state,
+                    ctx.config,
+                    &plan,
+                )
+                .await
+                {
+                    Ok(None) => ctx.state.condition_wait = Some(plan),
+                    Ok(Some(existing)) => outcome.result = Ok(existing),
+                    Err(reason) => outcome.result = Ok(ToolResult::text(false, reason)),
+                }
             }
         }
     }
@@ -1996,8 +2006,10 @@ async fn apply_completed_tool_execution_outcome(
             && tool.input()["intent"] == "wait"
             && outcome.result.as_ref().is_ok_and(|result| result.success)
     });
-    let considered_work =
-        subagent_wait.is_some_and(|tool| tool.input()["target"].as_str().is_none_or(str::is_empty));
+    let considered_work = subagent_wait.is_some_and(|tool| {
+        !tool.input()["until"].is_object()
+            && tool.input()["target"].as_str().is_none_or(str::is_empty)
+    });
     let child_wait_scope = (subagent_wait.is_some()
         && outcome.result.as_ref().is_ok_and(|result| {
             result.display_preference.as_deref() == Some("runtime_control:waiting_for_children")
