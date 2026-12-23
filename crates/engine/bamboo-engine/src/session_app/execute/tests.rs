@@ -32,36 +32,19 @@ fn make_config() -> ExecutionConfigSnapshot {
 // ---- normalize_model ----
 
 #[test]
-fn normalize_model_some() {
-    assert_eq!(normalize_model(Some("gpt-4")), Some("gpt-4".to_string()));
-}
-
-#[test]
 fn normalize_model_trims_whitespace() {
-    assert_eq!(
-        normalize_model(Some("  gpt-4  ")),
-        Some("gpt-4".to_string())
-    );
-}
-
-#[test]
-fn normalize_model_none() {
-    assert_eq!(normalize_model(None), None);
-}
-
-#[test]
-fn normalize_model_empty() {
-    assert_eq!(normalize_model(Some("")), None);
-}
-
-#[test]
-fn normalize_model_whitespace_only() {
-    assert_eq!(normalize_model(Some("   ")), None);
-}
-
-#[test]
-fn normalize_model_unknown() {
-    assert_eq!(normalize_model(Some("unknown")), None);
+    for input in ["gpt-4", "  gpt-4  "] {
+        assert_eq!(normalize_model(Some(input)).as_deref(), Some("gpt-4"));
+    }
+    for input in [
+        None,
+        Some(""),
+        Some("   "),
+        Some("unknown"),
+        Some(" unknown "),
+    ] {
+        assert_eq!(normalize_model(input), None, "{input:?}");
+    }
 }
 
 #[test]
@@ -88,12 +71,12 @@ fn existing_model_less_root_recovers_from_saved_chat_default_for_the_same_provid
 #[test]
 fn cascade_old_prefers_session_model() {
     let session = make_session("claude-3");
-    let input = make_input();
-    let config = make_config();
-
-    let (model, source) = resolve_model_cascade(&session, &input, &config);
-    assert_eq!(model, Some("claude-3".to_string()));
-    assert_eq!(source, "session");
+    let mut input = make_input();
+    for model in [None, Some("gpt-4")] {
+        input.request_model = model.map(String::from);
+        let (selected, source) = resolve_model_cascade(&session, &input, &make_config());
+        assert_eq!((selected.as_deref(), source), (Some("claude-3"), "session"));
+    }
 }
 
 #[test]
@@ -131,35 +114,21 @@ fn cascade_old_no_model_returns_none() {
     assert_eq!(source, "none");
 }
 
-#[test]
-fn cascade_old_session_overrides_request() {
-    let session = make_session("claude-3");
-    let mut input = make_input();
-    input.request_model = Some("gpt-4".to_string());
-    let config = make_config();
-
-    let (model, source) = resolve_model_cascade(&session, &input, &config);
-    assert_eq!(model, Some("claude-3".to_string()));
-    assert_eq!(source, "session");
-}
-
 // ---- resolve_model_ref_cascade (flag ON) ----
 
 #[test]
 fn cascade_new_prefers_session_model_ref() {
     let mut session = make_session("unknown");
     session.model_ref = Some(ProviderModelRef::new("anthropic", "claude-3"));
-    let input = make_input();
     let mut config = make_config();
     config.provider_model_ref_enabled = true;
-
-    let (model_ref, model, source) = resolve_model_ref_cascade(&session, &input, &config);
-    assert_eq!(
-        model_ref,
-        Some(ProviderModelRef::new("anthropic", "claude-3"))
-    );
-    assert_eq!(model, Some("claude-3".to_string()));
-    assert_eq!(source, "session");
+    let mut input = make_input();
+    for request in [None, Some(ProviderModelRef::new("openai", "gpt-4o"))] {
+        input.request_model_ref = request;
+        let (selected, model, source) = resolve_model_ref_cascade(&session, &input, &config);
+        assert_eq!(selected, session.model_ref);
+        assert_eq!((model.as_deref(), source), (Some("claude-3"), "session"));
+    }
 }
 
 #[test]
@@ -209,24 +178,6 @@ fn cascade_new_falls_back_to_old_cascade_when_no_refs() {
 }
 
 #[test]
-fn cascade_new_session_ref_overrides_request_ref() {
-    let mut session = make_session("unknown");
-    session.model_ref = Some(ProviderModelRef::new("anthropic", "claude-3"));
-    let mut input = make_input();
-    input.request_model_ref = Some(ProviderModelRef::new("openai", "gpt-4o"));
-    let mut config = make_config();
-    config.provider_model_ref_enabled = true;
-
-    let (model_ref, model, source) = resolve_model_ref_cascade(&session, &input, &config);
-    assert_eq!(
-        model_ref,
-        Some(ProviderModelRef::new("anthropic", "claude-3"))
-    );
-    assert_eq!(model, Some("claude-3".to_string()));
-    assert_eq!(source, "session");
-}
-
-#[test]
 fn cascade_new_uses_session_provider_metadata_even_without_structured_ref() {
     let mut session = make_session("gpt-4o");
     session.model_ref = None;
@@ -259,133 +210,65 @@ fn cascade_new_no_model_anywhere_returns_none() {
 // ---- evaluate_client_sync ----
 
 #[test]
-fn sync_none_when_no_client_sync() {
+fn sync_mismatch_reasons_follow_server_precedence() {
     let snapshot = ServerExecuteSnapshot {
         message_count: 1,
-        last_message_id: Some("msg-1".to_string()),
+        last_message_id: Some("msg-1".into()),
         has_pending_question: false,
         pending_question_tool_call_id: None,
         has_pending_user_message: true,
     };
-    assert_eq!(evaluate_client_sync(None, &snapshot), None);
-}
-
-#[test]
-fn sync_mismatch_pending_question_flag() {
-    let client_sync = ExecuteClientSync {
+    let mut client = ExecuteClientSync {
         client_message_count: 1,
-        client_last_message_id: Some("msg-1".to_string()),
-        client_has_pending_question: true,
+        client_last_message_id: Some("msg-1".into()),
+        client_has_pending_question: false,
         client_pending_question_tool_call_id: None,
     };
-    let snapshot = ServerExecuteSnapshot {
-        message_count: 1,
-        last_message_id: Some("msg-1".to_string()),
-        has_pending_question: false,
-        pending_question_tool_call_id: None,
-        has_pending_user_message: true,
-    };
+    assert_eq!(evaluate_client_sync(None, &snapshot), None);
+    assert_eq!(evaluate_client_sync(Some(&client), &snapshot), None);
+    let mismatch = |client: &ExecuteClientSync| evaluate_client_sync(Some(client), &snapshot);
+    client.client_has_pending_question = true;
     assert_eq!(
-        evaluate_client_sync(Some(&client_sync), &snapshot),
+        mismatch(&client),
+        Some(ExecuteSyncReason::PendingQuestionMismatch)
+    );
+    client.client_has_pending_question = false;
+    client.client_last_message_id = Some("msg-old".into());
+    assert_eq!(
+        mismatch(&client),
+        Some(ExecuteSyncReason::LastMessageIdMismatch)
+    );
+    client.client_message_count = 2;
+    assert_eq!(
+        mismatch(&client),
+        Some(ExecuteSyncReason::MessageCountMismatch)
+    );
+    client.client_has_pending_question = true;
+    assert_eq!(
+        mismatch(&client),
         Some(ExecuteSyncReason::PendingQuestionMismatch)
     );
 }
 
 #[test]
-fn sync_mismatch_message_count() {
-    let client_sync = ExecuteClientSync {
-        client_message_count: 2,
-        client_last_message_id: Some("msg-2".to_string()),
-        client_has_pending_question: false,
-        client_pending_question_tool_call_id: None,
-    };
-    let snapshot = ServerExecuteSnapshot {
-        message_count: 1,
-        last_message_id: Some("msg-1".to_string()),
-        has_pending_question: false,
-        pending_question_tool_call_id: None,
-        has_pending_user_message: true,
-    };
-    assert_eq!(
-        evaluate_client_sync(Some(&client_sync), &snapshot),
-        Some(ExecuteSyncReason::MessageCountMismatch)
-    );
-}
-
-#[test]
-fn sync_mismatch_last_message_id() {
-    let client_sync = ExecuteClientSync {
-        client_message_count: 1,
-        client_last_message_id: Some("msg-old".to_string()),
-        client_has_pending_question: false,
-        client_pending_question_tool_call_id: None,
-    };
-    let snapshot = ServerExecuteSnapshot {
-        message_count: 1,
-        last_message_id: Some("msg-new".to_string()),
-        has_pending_question: false,
-        pending_question_tool_call_id: None,
-        has_pending_user_message: true,
-    };
-    assert_eq!(
-        evaluate_client_sync(Some(&client_sync), &snapshot),
-        Some(ExecuteSyncReason::LastMessageIdMismatch)
-    );
-}
-
-#[test]
-fn sync_ok_when_matching() {
-    let client_sync = ExecuteClientSync {
-        client_message_count: 1,
-        client_last_message_id: Some("msg-1".to_string()),
-        client_has_pending_question: false,
-        client_pending_question_tool_call_id: None,
-    };
-    let snapshot = ServerExecuteSnapshot {
-        message_count: 1,
-        last_message_id: Some("msg-1".to_string()),
-        has_pending_question: false,
-        pending_question_tool_call_id: None,
-        has_pending_user_message: true,
-    };
-    assert_eq!(evaluate_client_sync(Some(&client_sync), &snapshot), None);
-}
-
-#[test]
-fn sync_ok_with_matching_pending_question_and_tool_call_id() {
-    let client_sync = ExecuteClientSync {
-        client_message_count: 2,
-        client_last_message_id: Some("msg-2".to_string()),
-        client_has_pending_question: true,
-        client_pending_question_tool_call_id: Some("tc-1".to_string()),
-    };
-    let snapshot = ServerExecuteSnapshot {
-        message_count: 2,
-        last_message_id: Some("msg-2".to_string()),
-        has_pending_question: true,
-        pending_question_tool_call_id: Some("tc-1".to_string()),
-        has_pending_user_message: false,
-    };
-    assert_eq!(evaluate_client_sync(Some(&client_sync), &snapshot), None);
-}
-
-#[test]
 fn sync_mismatch_pending_question_tool_call_id() {
-    let client_sync = ExecuteClientSync {
-        client_message_count: 2,
-        client_last_message_id: Some("msg-2".to_string()),
-        client_has_pending_question: true,
-        client_pending_question_tool_call_id: Some("tc-old".to_string()),
-    };
     let snapshot = ServerExecuteSnapshot {
         message_count: 2,
-        last_message_id: Some("msg-2".to_string()),
+        last_message_id: Some("msg-2".into()),
         has_pending_question: true,
-        pending_question_tool_call_id: Some("tc-new".to_string()),
+        pending_question_tool_call_id: Some("tc-1".into()),
         has_pending_user_message: false,
     };
+    let mut client = ExecuteClientSync {
+        client_message_count: 2,
+        client_last_message_id: Some("msg-2".into()),
+        client_has_pending_question: true,
+        client_pending_question_tool_call_id: Some("tc-1".into()),
+    };
+    assert_eq!(evaluate_client_sync(Some(&client), &snapshot), None);
+    client.client_pending_question_tool_call_id = Some("tc-old".into());
     assert_eq!(
-        evaluate_client_sync(Some(&client_sync), &snapshot),
+        evaluate_client_sync(Some(&client), &snapshot),
         Some(ExecuteSyncReason::PendingQuestionMismatch)
     );
 }
@@ -453,44 +336,25 @@ fn pending_user_message_false_when_empty() {
 // ---- has_pending_conclusion_with_options_resume / has_pending_retry_resume ----
 
 #[test]
-fn conclusion_with_options_resume_true() {
+fn resume_flags_are_independent_and_require_true() {
     let mut session = Session::new("test", "gpt-4");
-    session.metadata.insert(
-        "conclusion_with_options_resume_pending".to_string(),
-        "true".to_string(),
-    );
-    assert!(has_pending_conclusion_with_options_resume(&session));
-}
-
-#[test]
-fn conclusion_with_options_resume_false_when_missing() {
-    let session = Session::new("test", "gpt-4");
-    assert!(!has_pending_conclusion_with_options_resume(&session));
-}
-
-#[test]
-fn conclusion_with_options_resume_false_when_not_true() {
-    let mut session = Session::new("test", "gpt-4");
-    session.metadata.insert(
-        "conclusion_with_options_resume_pending".to_string(),
-        "false".to_string(),
-    );
-    assert!(!has_pending_conclusion_with_options_resume(&session));
-}
-
-#[test]
-fn retry_resume_true() {
-    let mut session = Session::new("test", "gpt-4");
-    session
-        .metadata
-        .insert("retry_resume_pending".to_string(), "true".to_string());
-    assert!(has_pending_retry_resume(&session));
-}
-
-#[test]
-fn retry_resume_false_when_missing() {
-    let session = Session::new("test", "gpt-4");
-    assert!(!has_pending_retry_resume(&session));
+    let flags = |session: &Session| {
+        (
+            has_pending_conclusion_with_options_resume(session),
+            has_pending_retry_resume(session),
+        )
+    };
+    assert_eq!(flags(&session), (false, false));
+    for (key, expected) in [
+        ("conclusion_with_options_resume_pending", (true, false)),
+        ("retry_resume_pending", (false, true)),
+    ] {
+        session.metadata.insert(key.into(), "true".into());
+        assert_eq!(flags(&session), expected, "{key}");
+        session.metadata.insert(key.into(), "false".into());
+        assert_eq!(flags(&session), (false, false), "{key}");
+        session.metadata.remove(key);
+    }
 }
 
 // ---- consume_pending_conclusion_with_options_resume ----
@@ -578,28 +442,6 @@ fn snapshot_excludes_hidden_user_message() {
 }
 
 #[test]
-fn snapshot_excludes_trailing_hidden_message_for_last_id() {
-    // If the trailing message is hidden, last_message_id must come from
-    // the last visible message — otherwise the client (which never saw
-    // the hidden id) will report LastMessageIdMismatch on every execute.
-    let mut session = Session::new("test", "gpt-4");
-    session.messages.push(Message::user("hi"));
-    session.messages.last_mut().unwrap().id = "visible-user".to_string();
-    session.messages.push(Message::assistant("hello", None));
-    session.messages.last_mut().unwrap().id = "visible-assistant".to_string();
-    let mut hidden =
-        make_user_with_metadata("runtime", serde_json::json!({ "hidden_from_ui": true }));
-    hidden.id = "hidden-tail".to_string();
-    session.messages.push(hidden);
-
-    let snapshot = ServerExecuteSnapshot::from_session(&session);
-    assert_eq!(
-        snapshot.last_message_id,
-        Some("visible-assistant".to_string())
-    );
-}
-
-#[test]
 fn evaluate_client_sync_passes_with_hidden_messages_filtered() {
     // Regression for the "Execute remains out-of-sync after 2 recovery
     // attempt(s)" loop: server has 1 hidden runtime message appended
@@ -616,6 +458,8 @@ fn evaluate_client_sync_passes_with_hidden_messages_filtered() {
     session.messages.push(hidden);
 
     let snapshot = ServerExecuteSnapshot::from_session(&session);
+    assert_eq!(snapshot.message_count, 2);
+    assert_eq!(snapshot.last_message_id.as_deref(), Some("msg-2"));
     let client_sync = ExecuteClientSync {
         client_message_count: 2,
         client_last_message_id: Some("msg-2".to_string()),

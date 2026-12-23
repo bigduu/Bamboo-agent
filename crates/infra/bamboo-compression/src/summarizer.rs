@@ -292,53 +292,22 @@ mod tests {
     }
 
     #[test]
-    fn safe_truncate_handles_ascii() {
+    fn safe_truncate_preserves_the_exact_character_prefix() {
         let summarizer = HeuristicSummarizer::new();
-        let text = "Hello world this is a test";
-        let truncated = summarizer.safe_truncate(text, 10);
-
-        assert!(truncated.ends_with("..."));
-        // Should have at most 10 characters + "..."
-        assert!(truncated.chars().count() <= 13);
-    }
-
-    #[test]
-    fn safe_truncate_handles_unicode() {
-        let summarizer = HeuristicSummarizer::new();
-
-        // Test with emoji (multi-byte UTF-8)
-        let text = "Hello 😀🎉🚀 World with emoji";
-        let truncated = summarizer.safe_truncate(text, 10);
-
-        // Should not panic and should end with "..."
-        assert!(truncated.ends_with("..."));
-        assert!(truncated.chars().count() <= 13);
-    }
-
-    #[test]
-    fn safe_truncate_handles_cjk() {
-        let summarizer = HeuristicSummarizer::new();
-
-        // Test with Chinese/Japanese/Korean characters (3-byte UTF-8)
-        let text = "这是一个中文测试消息用于验证截断";
-        let truncated = summarizer.safe_truncate(text, 10);
-
-        // Should not panic
-        assert!(truncated.ends_with("..."));
-        assert!(truncated.chars().count() <= 13);
-    }
-
-    #[test]
-    fn safe_truncate_handles_mixed_unicode() {
-        let summarizer = HeuristicSummarizer::new();
-
-        // Mixed ASCII, CJK, and emoji
-        let text = "Hello 世界 🌍 test message";
-        let truncated = summarizer.safe_truncate(text, 8);
-
-        // Should not panic
-        assert!(truncated.ends_with("..."));
-        assert!(truncated.chars().count() <= 11);
+        for (text, limit, expected) in [
+            ("Short", 100, "Short"),
+            ("世界", 2, "世界"),
+            ("Hello world this is a test", 10, "Hello worl..."),
+            ("Hello 😀🎉🚀 World with emoji", 10, "Hello 😀🎉🚀 ..."),
+            (
+                "这是一个中文测试消息用于验证截断",
+                10,
+                "这是一个中文测试消息...",
+            ),
+            ("Hello 世界 🌍 test message", 8, "Hello 世界..."),
+        ] {
+            assert_eq!(summarizer.safe_truncate(text, limit), expected, "{text}");
+        }
     }
 
     #[tokio::test]
@@ -356,15 +325,5 @@ mod tests {
         // Should not panic on unicode truncation
         let summary = summarizer.summarize(&messages).await.unwrap();
         assert!(summary.contains("User Requests"));
-    }
-
-    #[test]
-    fn safe_truncate_returns_short_text_unchanged() {
-        let summarizer = HeuristicSummarizer::new();
-        let text = "Short";
-        let truncated = summarizer.safe_truncate(text, 100);
-
-        // Should return unchanged
-        assert_eq!(truncated, text);
     }
 }

@@ -128,10 +128,11 @@ mod tests {
 
     #[test]
     fn test_chat_request_deserialization_minimal() {
-        let json = r#"{"message":"Hello","model":"gpt-4"}"#;
+        // #480: a model-less chat lets the handler resolve the server default.
+        let json = r#"{"message":"Hello"}"#;
         let req: ChatRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.message, "Hello");
-        assert_eq!(req.model.as_deref(), Some("gpt-4"));
+        assert!(req.model.is_none());
         assert!(req.session_id.is_none());
         assert!(req.system_prompt.is_none());
         assert!(req.images.is_none());
@@ -224,25 +225,26 @@ mod tests {
             status: "streaming".to_string(),
             goal_command: None,
         };
-        let json = serde_json::to_string(&resp).unwrap();
-        assert!(json.contains("sess-456"));
-        assert!(json.contains("/stream/sess-456"));
-        assert!(json.contains("streaming"));
-        assert!(!json.contains("goal_command"));
+        assert_eq!(
+            serde_json::to_value(resp).unwrap(),
+            serde_json::json!({
+                "session_id": "sess-456", "stream_url": "/stream/sess-456", "status": "streaming"
+            })
+        );
     }
 
     #[test]
-    fn test_chat_request_empty_message() {
-        let json = r#"{"message":"","model":"gpt-4"}"#;
-        let req: ChatRequest = serde_json::from_str(json).unwrap();
-        assert_eq!(req.message, "");
-    }
-
-    #[test]
-    fn test_chat_request_special_characters() {
-        let json = r#"{"message":"Hello\nWorld\t!","model":"gpt-4"}"#;
-        let req: ChatRequest = serde_json::from_str(json).unwrap();
-        assert!(req.message.contains('\n'));
-        assert!(req.message.contains('\t'));
+    fn chat_request_preserves_message_text() {
+        for (json, message) in [
+            (r#"{"message":"","model":"gpt-4"}"#, ""),
+            (
+                r#"{"message":"Hello\nWorld\t!","model":"gpt-4"}"#,
+                "Hello\nWorld\t!",
+            ),
+        ] {
+            let req: ChatRequest = serde_json::from_str(json).unwrap();
+            assert_eq!(req.message, message);
+            assert_eq!(req.model.as_deref(), Some("gpt-4"));
+        }
     }
 }
