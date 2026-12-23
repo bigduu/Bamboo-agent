@@ -1947,6 +1947,31 @@ impl ChildCompletionCoordinator {
         source.matches_parent(child, parent).then_some(source)
     }
 
+    /// A pending sibling is only a candidate for the same safe point. Its
+    /// staged, fenced, leased or superseded delivery must not authorize a join.
+    /// The owner's admission cursor still advances only on a real Inbox claim.
+    async fn ready_partial_sibling(
+        inbox: &dyn bamboo_domain::SessionInboxPort,
+        pending: &SessionMessageEnvelope,
+        current: &SessionMessageEnvelope,
+    ) -> bool {
+        if pending.id != current.id || pending.correlation_id != current.correlation_id {
+            return false;
+        }
+        inbox
+            .inspect_wake_readiness(&current.target_session_id, Utc::now())
+            .await
+            .ok()
+            .and_then(|readiness| readiness.ready)
+            .is_some_and(|candidate| {
+                candidate.id == pending.id
+                    && candidate.lease_epoch.is_none()
+                    && candidate.activation_policy == SessionActivationPolicy::InterruptSpecificWait
+                    && candidate.coordinator_message_policy
+                        == Some(SessionActivationPolicy::InterruptSpecificWait)
+            })
+    }
+
     /// Avoid waking an idle Root for a partial result when the last
     /// running sibling already committed during result projection.
     async fn last_sibling_finished(&self, parent: &Session, pending: &[&str]) -> bool {
@@ -2503,8 +2528,8 @@ impl ChildCompletionCoordinator {
             }
             let mut sibling_envelopes = Vec::new();
             // A Root already reasoning on this All wait may consume the last
-            // sealed result at a safe point. Require the exact durable receipt
-            // of every other sibling below; terminal status alone is not proof.
+            // sealed result at a safe point. Each sibling must be admitted
+            // or independently ready for that turn under this same wait.
             let ordinary_all = tracked_wait
                 && !guardian_control_changed
                 && parent.kind == SessionKind::Root
@@ -2671,8 +2696,23 @@ impl ChildCompletionCoordinator {
                             refreshed_batch = true;
                             continue 'check_wait;
                         }
-                        join_siblings &= matches!(&previous_delivery, Some((envelope, true))
-                            if envelope.created_at >= wait.registered_at);
+                        join_siblings = join_siblings
+                            && match &previous_delivery {
+                                Some((previous, admitted))
+                                    if previous.created_at >= wait.registered_at =>
+                                {
+                                    *admitted
+                                        || (may_refresh
+                                            && sibling_completion.source.is_some()
+                                            && Self::ready_partial_sibling(
+                                                sender.inbox().as_ref(),
+                                                previous,
+                                                &envelope,
+                                            )
+                                            .await)
+                                }
+                                _ => false,
+                            };
                         if !join_siblings && parent_run_id.is_none() {
                             if let Some(router) = self.agent.activation_router() {
                                 parent_run_id = router
@@ -2746,9 +2786,8 @@ impl ChildCompletionCoordinator {
                         .as_ref()
                         .and_then(|(envelope, _)| envelope.correlation_id.as_deref())
                         .and_then(|value| value.strip_prefix("child_completion_after_run:"));
-                    // Keep control fences unless this is the last result of
-                    // an already admitted sibling set. Finalizing owners and
-                    // owners without a matching lifetime still get successors.
+                    // Joining only allows a claim. Finalizing owners and owners
+                    // without a matching lifetime still get successors.
                     let boundary = if guardian_control_changed || (should_resume && !join_siblings)
                     {
                         ChildCompletionBoundary::ControlTransition
