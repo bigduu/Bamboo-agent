@@ -149,17 +149,17 @@ impl Learning {
             let mut ctx = bamboo_agent_core::ToolCtx::none("call");
             ctx.session_id = Some(Arc::from(session.id.as_str()));
             ctx.executing_caller = Some(Arc::new(SessionCallerReference::from(session)));
-            let receipt = capture_native_shell(
+            let invocation = capture_native_shell(
                 &session.id,
                 tool.execution_name(),
                 tool.input(),
                 tools,
                 None,
             )
-            .unwrap();
-            if let ShellInvocation::Start {
+            .map(|receipt| receipt.invocation);
+            if let Some(ShellInvocation::Start {
                 directory: Some(cwd),
-            } = receipt.invocation
+            }) = invocation
             {
                 start
                     .before_spawn(
@@ -394,6 +394,9 @@ async fn explicit_project_root_counts_but_a_subdirectory_cannot_change_guidance(
 #[tokio::test]
 async fn only_native_terminal_receipts_in_the_authorized_workspace_count() {
     let f = Fixture::new(None);
+    // Test both a missing workdir (no native invocation) and a real but
+    // different workdir (the start observer must reject the binding).
+    std::fs::create_dir(f.source.0.join("other")).unwrap();
     let first = f.root().await;
     let mut second = f.root().await;
     let mut learning = Learning::default();
@@ -410,6 +413,7 @@ async fn only_native_terminal_receipts_in_the_authorized_workspace_count() {
     for input in [
         json!({"cmd":"cargo test && echo secret"}),
         json!({"cmd":"cargo test","interactive":true}),
+        json!({"cmd":"cargo test","workdir":"missing"}),
         json!({"cmd":"cargo test","workdir":"other"}),
     ] {
         learning
