@@ -1,14 +1,17 @@
 use super::*;
 use bamboo_domain::{Message, SessionCallerReference};
 use bamboo_memory::memory_store::{
-    CorrectionAction, CorrectionStatus, ExposedLesson, Feedback, LessonExposure,
+    CorrectionAction, CorrectionStatus, ExposedLesson, Feedback, LessonExposure, MemoryQueryResult,
 };
 use sha2::{Digest, Sha256};
 
 const TITLE: &str = "Benchmark parser";
 const CONTENT: &str = "Use the spectrometer fixture for parser benchmarks.";
 
-async fn setup(tmp: &tempfile::TempDir, pending: bool) -> (MemoryTool, Session, String) {
+async fn setup(
+    tmp: &tempfile::TempDir,
+    pending: bool,
+) -> (MemoryTool, Session, String, MemoryQueryResult) {
     let mut session = Session::new("owner", "model");
     let mut tool = build_memory_tool(tmp.path());
     tool.memory_store = MemoryStore::new(tmp.path().join("memory"))
@@ -23,10 +26,42 @@ async fn setup(tmp: &tempfile::TempDir, pending: bool) -> (MemoryTool, Session, 
     )
     .await;
     let id = proposal["data"]["id"].as_str().unwrap().to_owned();
-    store
-        .record_feedback(scope, &id, "owner-confirmation", Feedback::Confirmed)
+    let generation = if store.supports_guarded_feedback().await.unwrap() {
+        let original = store.read_lesson(scope, &id).await.unwrap();
+        let confirmed = store
+            .record_feedback_guarded(
+                scope,
+                &id,
+                &original.generation,
+                "owner-confirmation",
+                Feedback::Confirmed,
+            )
+            .await
+            .unwrap();
+        Some(confirmed.generation)
+    } else {
+        store
+            .record_feedback(scope, &id, "owner-confirmation", Feedback::Confirmed)
+            .await
+            .unwrap();
+        None
+    };
+    let raw = store
+        .query_scope(
+            MemoryScope::Global,
+            None,
+            Some("benchmark parser"),
+            None,
+            None,
+            None,
+            &MemoryQueryOptions::default(),
+        )
         .await
         .unwrap();
+    assert!(raw
+        .items
+        .iter()
+        .any(|row| row.id == id && row.status == DurableMemoryStatus::Active));
     let input = Message::user("benchmark parser");
     let reply = Message::assistant("Benchmarked.", None);
     let reply_id = reply.id.clone();
@@ -45,7 +80,9 @@ async fn setup(tmp: &tempfile::TempDir, pending: bool) -> (MemoryTool, Session, 
             lesson_id: id.clone(),
             title: TITLE.into(),
             // Simulate a downgrade after exposure. 0.10 cannot acknowledge the withdrawal.
-            generation: pending.then(|| "captured".into()),
+            generation: generation
+                .clone()
+                .or_else(|| pending.then(|| "captured".into())),
         }],
     });
     session.add_message(input);
@@ -55,25 +92,32 @@ async fn setup(tmp: &tempfile::TempDir, pending: bool) -> (MemoryTool, Session, 
         .await
         .unwrap()
         .remove(0);
-    let (action, expected) = if pending {
-        (CorrectionAction::Withdraw, CorrectionStatus::Pending)
+    let action = if pending {
+        CorrectionAction::Withdraw
     } else {
-        (CorrectionAction::Once, CorrectionStatus::Once)
+        CorrectionAction::Once
     };
-    assert_eq!(
-        store
-            .apply_correction(&session, &reply_id, &item.target, action)
-            .await
-            .unwrap(),
-        expected
-    );
+    let status = store
+        .apply_correction(&session, &reply_id, &item.target, action)
+        .await
+        .unwrap();
+    if !pending {
+        assert_eq!(status, CorrectionStatus::Once);
+    } else if generation.is_none() {
+        assert_eq!(status, CorrectionStatus::Pending);
+    } else {
+        assert!(matches!(
+            status,
+            CorrectionStatus::Pending | CorrectionStatus::Withdrawn
+        ));
+    }
     session.add_message(Message::user("benchmark parser again"));
     tool.session_repo
         .storage()
         .save_session(&session)
         .await
         .unwrap();
-    (tool, session, id)
+    (tool, session, id, raw)
 }
 
 fn current(session: &Session) -> ToolCtx {
@@ -84,29 +128,17 @@ fn current(session: &Session) -> ToolCtx {
 
 async fn verify_suppression(pending: bool) {
     let tmp = tempfile::tempdir().unwrap();
-    let (tool, mut session, id) = setup(&tmp, pending).await;
+    let (tool, mut session, id, raw) = setup(&tmp, pending).await;
     let store = &tool.memory_store;
     let query = json!({"action":"query","scope":"global","query":"benchmark parser","options":{"include_related":true}});
     let get = json!({"action":"get","id":id});
-    // The underlying record remains active and the owner's history is unchanged.
-    let raw = store
-        .query_scope(
-            MemoryScope::Global,
-            None,
-            Some("benchmark parser"),
-            None,
-            None,
-            None,
-            &MemoryQueryOptions::default(),
-        )
-        .await
-        .unwrap();
-    assert!(raw
-        .items
-        .iter()
-        .any(|row| row.id == id && row.status == DurableMemoryStatus::Active));
+    // The owner's history remains readable. With an old plugin or a one-time
+    // exception the lesson is still active, even as the tool hides it.
     let mut doc = store.get_memory(&id, None).await.unwrap().unwrap();
     assert!(doc.body.contains(CONTENT));
+    if !pending || !store.supports_guarded_feedback().await.unwrap() {
+        assert_eq!(doc.frontmatter.status, DurableMemoryStatus::Active);
+    }
     for args in [
         query.clone(),
         json!({"action":"lessons","scope":"global","query":"benchmark parser"}),
@@ -154,8 +186,9 @@ async fn verify_suppression(pending: bool) {
         .require_ids([" lesson_withdrawn "].into_iter())
         .is_err());
     let mut related = raw;
-    let mut sibling = related.items[0].clone();
+    let mut sibling = related.items.pop().unwrap();
     sibling.id = "other".into();
+    sibling.status = DurableMemoryStatus::Active;
     sibling.related_ids = vec![id.clone(), "visible".into(), "lesson_withdrawn".into()];
     related.items.push(sibling);
     visibility.query(&mut related);
@@ -191,6 +224,6 @@ async fn once_covers_generic_and_related_memory_only_for_the_next_input() {
 }
 
 #[tokio::test]
-async fn pending_covers_generic_and_related_memory_while_plugin_still_lists_active() {
+async fn withdrawal_covers_generic_and_related_memory_even_on_legacy_plugins() {
     verify_suppression(true).await;
 }
