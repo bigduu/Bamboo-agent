@@ -643,7 +643,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // The default Engine and Server tests cover the existing test-utils gates.
 // #4708 covers paced Loop guidance in server-app-state and owned claims in
 // packages-0 (Storage). Feature gates and additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "aee1bb3012c4a88b9414248c647e650355259075409216f41ad7c32f16ee3698";
+// #4640 borrows skill candidates in the existing default Skills owner.
+// Feature expressions and additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "9884b10b99de9ab9ae63a5bb009e224a9f08aacc3e01b3f04f477c6b9bc3e18a";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

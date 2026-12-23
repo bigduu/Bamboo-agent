@@ -1,0 +1,219 @@
+use super::*;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::process::{ChildStdin, ChildStdout};
+
+struct Client {
+    input: ChildStdin,
+    output: Lines<BufReader<ChildStdout>>,
+}
+
+impl Client {
+    async fn send(&mut self, mut frame: Value) {
+        frame["jsonrpc"] = json!("2.0");
+        let mut line = serde_json::to_vec(&frame).unwrap();
+        line.push(b'\n');
+        self.input.write_all(&line).await.unwrap();
+    }
+
+    async fn response(&mut self, id: Value) -> (Value, Vec<Value>) {
+        let mut updates = Vec::new();
+        loop {
+            let line = self.output.next_line().await.unwrap().expect("ACP reply");
+            let frame: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(frame["jsonrpc"], "2.0");
+            if frame["method"] == "session/update" {
+                updates.push(frame["params"].clone());
+                continue;
+            }
+            assert_eq!(frame["id"], id);
+            assert!(
+                frame.get("error").is_none(),
+                "ACP error {:?}",
+                frame["error"]["code"]
+            );
+            return (frame["result"].clone(), updates);
+        }
+    }
+
+    async fn request(&mut self, id: i64, method: &str, params: Value) -> Value {
+        self.send(json!({"id":id, "method":method, "params":params}))
+            .await;
+        self.response(json!(id)).await.0
+    }
+
+    async fn prompt(&mut self, id: Value, session: &Value, text: &str) {
+        self.send(json!({"id":id,"method":"session/prompt","params":{
+            "sessionId":session, "prompt":[{"type":"text","text":text}]
+        }}))
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn acp_v1_stdio_streams_usage_and_cancels_held_prompts() {
+    tokio::time::timeout(Duration::from_secs(90), exercise_stdio())
+        .await
+        .expect("ACP client and local provider must finish");
+}
+
+async fn exercise_stdio() {
+    let dir = tempfile::tempdir().unwrap();
+    let workspace = dir.path().canonicalize().unwrap();
+    let artifacts = workspace.join("artifacts");
+    let file = workspace.join("fixture.txt");
+    std::fs::write(&file, "Fixture content").unwrap();
+    let server = MockServer::start().await;
+    mount_anthropic_catalog(&server, "/v1").await;
+    let (started, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    Mock::given(path("/v1/messages"))
+        .and(body_string_contains("held ACP turn"))
+        .respond_with(move |_: &wiremock::Request| {
+            let _ = started.send(());
+            anthropic_stream().set_delay(Duration::from_secs(120))
+        })
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/v1/messages"))
+        .and(body_string_contains("toolu_acp_read"))
+        .respond_with(anthropic_counted_stream(
+            211,
+            29,
+            "end_turn",
+            json!({"type":"text","text":""}),
+            json!({"type":"text_delta","text":ANSWER}),
+        ))
+        .with_priority(2)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(path("/v1/messages"))
+        .respond_with(anthropic_counted_stream(
+            101,
+            17,
+            "tool_use",
+            json!({"type":"tool_use","id":"toolu_acp_read","name":"Read","input":{}}),
+            json!({"type":"input_json_delta","partial_json":json!({"file_path":file}).to_string()}),
+        ))
+        .with_priority(3)
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut command = bamboo(&workspace);
+    gateway_environment(&mut command, "anthropic", &format!("{}/v1/", server.uri()));
+    let mut process = command
+        .args([
+            "acp",
+            "--provider",
+            "anthropic",
+            "--model",
+            MODEL,
+            "--artifacts-dir",
+        ])
+        .arg(&artifacts)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut client = Client {
+        input: process.stdin.take().unwrap(),
+        output: BufReader::new(process.stdout.take().unwrap()).lines(),
+    };
+    let init = client
+        .request(
+            1,
+            "initialize",
+            json!({"protocolVersion":1,"clientCapabilities":{}}),
+        )
+        .await;
+    assert_eq!(init["protocolVersion"], 1);
+    let params = json!({"cwd":workspace, "mcpServers":[]});
+    let session = client.request(2, "session/new", params.clone()).await;
+    let id = &session["sessionId"];
+    assert!(id.is_string());
+    assert_eq!(session["configOptions"][0]["currentValue"], MODEL);
+    let selected = client
+        .request(
+            3,
+            "session/set_config_option",
+            json!({"sessionId":id,"configId":"model","value":MODEL}),
+        )
+        .await;
+    assert_eq!(selected["configOptions"], session["configOptions"]);
+    client
+        .prompt(json!(4), id, "Read fixture.txt and answer.")
+        .await;
+    let (reply, updates) = client.response(json!(4)).await;
+    assert_eq!(reply["stopReason"], "end_turn");
+    assert_eq!(reply["usage"]["inputTokens"], 312);
+    assert_eq!(reply["usage"]["outputTokens"], 46);
+    assert_eq!(reply["usage"]["totalTokens"], 358);
+    assert!(updates.iter().all(|entry| entry["sessionId"] == *id));
+    let update = |kind| {
+        &updates
+            .iter()
+            .find(|entry| entry["update"]["sessionUpdate"] == kind)
+            .unwrap()["update"]
+    };
+    let tool = update("tool_call");
+    let result = update("tool_call_update");
+    assert!(tool["toolCallId"].is_string());
+    assert_eq!(result["toolCallId"], tool["toolCallId"]);
+    assert_eq!(result["status"], "completed");
+    assert_eq!(update("agent_message_chunk")["content"]["text"], ANSWER);
+
+    // Only cancel after the local provider has observed the active turn.
+    for (n, request_id) in [json!(5), json!("six"), json!(7)].into_iter().enumerate() {
+        let session = client
+            .request(10 + n as i64, "session/new", params.clone())
+            .await;
+        let session_id = &session["sessionId"];
+        client
+            .prompt(request_id.clone(), session_id, "held ACP turn")
+            .await;
+        requests.recv().await.unwrap();
+        match n {
+            0 => {
+                client
+                    .send(json!({"method":"session/cancel","params":{"sessionId":session_id}}))
+                    .await
+            }
+            1 => {
+                client
+                    .send(json!({"method":"$/cancel_request","params":{"requestId":request_id}}))
+                    .await
+            }
+            _ => break,
+        }
+        assert_eq!(
+            client.response(request_id).await.0["stopReason"],
+            "cancelled"
+        );
+    }
+    drop(client.input);
+    assert!(process.wait().await.unwrap().success());
+
+    let trace = std::fs::read_dir(artifacts)
+        .unwrap()
+        .map(|file| file.unwrap().path())
+        .find(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .expect("ACP diagnostic trace");
+    let records: Vec<Value> = std::fs::read_to_string(trace)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let count = |stage: &str, outcome: &str| {
+        records
+            .iter()
+            .filter(|row| row["stage"] == stage && row["outcome"] == outcome)
+            .count()
+    };
+    assert_eq!(count("initialize", "succeeded"), 1);
+    assert_eq!(count("model_selection", "succeeded"), 1);
+    assert_eq!(count("prompt_admission", "succeeded"), 4);
+    assert_eq!(count("prompt_execution", "succeeded"), 1);
+    assert_eq!(count("prompt_execution", "cancelled"), 3);
+    assert_eq!(count("connection", "succeeded"), 1);
+}
