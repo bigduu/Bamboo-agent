@@ -339,9 +339,9 @@ impl MemoryStore {
             project,
             &section,
             &input.id,
-            &input.content,
+            super::LessonExposure::message_digest(input),
             reply_id,
-            &session.messages[reply].content,
+            super::LessonExposure::message_digest(&session.messages[reply]),
         ));
         let mut items = Vec::new();
         if let Some(receipt) = self

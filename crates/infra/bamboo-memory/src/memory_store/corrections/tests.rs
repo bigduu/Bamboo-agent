@@ -197,6 +197,21 @@ async fn pending_restarts_with_exact_event_and_suppresses_only_original_claim() 
     assert!(retry[0].pending);
     assert!(!retry[0].can_skip);
     assert_eq!(retry[0].decision.generation.as_deref(), Some("captured"));
+    for index in [0, 1] {
+        let mut edited = session.clone();
+        edited.messages[index].content_parts = Some(vec![bamboo_domain::MessagePart::Text {
+            text: "new provider payload".into(),
+        }]);
+        assert!(restarted
+            .corrections_for_reply(&edited, &reply)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(restarted
+            .apply_correction(&edited, &reply, &item.target, CorrectionAction::Withdraw)
+            .await
+            .is_err());
+    }
     let mut changed = session.clone();
     changed.messages[0].content.push('!');
     assert!(restarted
