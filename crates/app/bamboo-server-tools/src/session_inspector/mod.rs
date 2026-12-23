@@ -306,7 +306,7 @@ impl Tool for SessionInspectorTool {
                     "description":"search_current ranks related terms, paths or task IDs by turn (8 hits, 1024 tokens max). Verify via read_around or read_slice. Omit for literal or lexical search."
                 });
                 properties["message_id"]["description"] =
-                    json!("Hit ID for read_around or read_slice. kind=arguments requires read_slice with returned <assistant-id>.args.<zero-based call index>.");
+                    json!("Hit ID for read_around or read_slice. For kind=arguments use read_slice with returned ID (<assistant-id>.args.<zero-based call index>) and offset.");
                 properties["offset"] = json!({
                     "type": "integer", "minimum": 0,
                     "description": "read_slice zero-based Unicode scalar index (default 0). Resume with next_offset."

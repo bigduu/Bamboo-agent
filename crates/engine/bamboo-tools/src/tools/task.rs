@@ -631,7 +631,7 @@ impl Tool for TaskTool {
             "Replan inserts steps with content or changes approach, priority, phase, dependsOn or parentId on pending or blocked steps. ",
             "Preserve outcome, criteria and active or completed work. ",
             "Choose a suitable method. ",
-            "Workflows are optional. ",
+            "A reusable workflow is optional. ",
             "Group via parentId. ",
             "Keep dependsOn acyclic. ",
             "Start only ready steps, one local step in_progress. ",

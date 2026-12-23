@@ -26,8 +26,8 @@ impl Tool for TeamBoard {
             "Consumer calls receive once by key for a peer's current finding, contract, evidence or blocker. ",
             "Optional after requires a newer revision. ",
             "Search current notes before duplicating work. ",
-            "Post an offer for unowned work or a claim. ",
-            "Claim exact offer revisions. ",
+            "Post kind=offer for unowned work or kind=claim for your own. ",
+            "Use action=claim on exact offer revisions. ",
             "Stop on conflict. ",
             "Only holders release claims back to offers or split them into 2–8 offers. ",
             "Recruit suggests a SubAgent call for an offer. ",
@@ -114,6 +114,17 @@ mod tests {
                 parameters: subagent_parameters_schema(),
             },
         };
+        let fields = &agent.function.parameters["properties"];
+        for (field, required) in [
+            ("message", ["unchanged next_cursor", "message_id"]),
+            ("until", ["delivery=true", "current revision"]),
+            ("reply_to", ["approve_once", "deny"]),
+        ] {
+            let guidance = fields[field]["description"].as_str().unwrap();
+            for term in required {
+                assert!(guidance.contains(term), "{field} must explain {term}");
+            }
+        }
         // Price the complete schemas, including field descriptions, as compact
         // single-tool arrays. These are local estimates, not provider billing.
         let counter = TiktokenTokenCounter::default();
