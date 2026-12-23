@@ -407,7 +407,7 @@ impl Client {
         Self::decode(reply)
     }
 
-    /// Only the read-only prompt RPC may outlive its waiter. The same pipe
+    /// The read-only prompt RPC may outlive its waiter. The same pipe
     /// lock is the capacity limit across all Project and Section views.
     pub(super) async fn prompt_lessons(
         &self,

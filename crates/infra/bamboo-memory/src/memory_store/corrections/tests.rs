@@ -175,6 +175,12 @@ async fn pending_restarts_with_exact_event_and_suppresses_only_original_claim() 
         .await
         .unwrap();
     assert_eq!(result, CorrectionStatus::Pending);
+    let waiting = store.delivery(item).unwrap().unwrap();
+    assert_eq!(
+        store.withdraw(item).await.unwrap(),
+        CorrectionStatus::Pending
+    );
+    assert!(waiting.same_channel(&store.delivery(item).unwrap().unwrap()));
     drop(blocked);
     let bytes =
         std::fs::read_to_string(store.outbox().join(format!("{}.json", item.target))).unwrap();
@@ -214,7 +220,16 @@ async fn pending_restarts_with_exact_event_and_suppresses_only_original_claim() 
             .len(),
         2
     );
+    assert_eq!(
+        restarted.model_suppressed_lessons(None).await.unwrap(),
+        [(MemoryScope::Project, "A".to_owned())]
+    );
     let other = restarted.for_project(&ProjectId::parse("blue").unwrap());
+    assert!(other
+        .model_suppressed_lessons(None)
+        .await
+        .unwrap()
+        .is_empty());
     assert_eq!(
         other
             .filter_pending(MemoryScope::Project, lessons(None))
@@ -330,11 +345,35 @@ async fn signed_guarded_feedback() {
         .await
         .unwrap()
         .is_empty());
+    let blocked = restarted.store.block_exchanges().await;
     let result = restarted
         .apply_correction(&session, &reply, &item.target, CorrectionAction::Withdraw)
         .await
         .unwrap();
-    assert_eq!(result, CorrectionStatus::Withdrawn);
+    assert_eq!(result, CorrectionStatus::Pending);
+    let mut receipt = restarted.delivery(&item).unwrap().unwrap();
+    assert!(receipt.same_channel(&restarted.delivery(&item).unwrap().unwrap()));
+    drop(blocked);
+    // The timed-out caller did not cancel the write. Rejoining the same
+    // event returns the verified receipt and completes local reconciliation.
+    let delivered = tokio::time::timeout(Duration::from_secs(60), async {
+        receipt
+            .wait_for(Option::is_some)
+            .await
+            .ok()
+            .and_then(|v| *v)
+    })
+    .await
+    .unwrap();
+    assert!(delivered == Some(Delivery::Withdrawn));
+    assert_eq!(restarted.pending().await.unwrap().len(), 1);
+    assert_eq!(
+        restarted
+            .apply_correction(&session, &reply, &item.target, CorrectionAction::Withdraw)
+            .await
+            .unwrap(),
+        CorrectionStatus::Withdrawn
+    );
     assert!(restarted.pending().await.unwrap().is_empty());
     assert!(restarted
         .record_feedback_guarded(scope, &id, &generation, "late", Feedback::Confirmed)
@@ -350,10 +389,20 @@ async fn signed_guarded_feedback() {
         .record_feedback_guarded(scope, &id, &reopened.generation, "new", Feedback::Confirmed)
         .await
         .unwrap();
-    assert!(store
-        .apply_correction(&session, &reply, &item.target, CorrectionAction::Withdraw)
-        .await
-        .is_err());
+    let stale = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            match store
+                .apply_correction(&session, &reply, &item.target, CorrectionAction::Withdraw)
+                .await
+            {
+                Ok(CorrectionStatus::Pending) => continue,
+                result => break result,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(stale.unwrap_err().kind(), io::ErrorKind::InvalidInput);
     assert!(store.pending().await.unwrap().is_empty());
     assert_eq!(
         store.recall_lessons(scope, "parser").await.unwrap().len(),

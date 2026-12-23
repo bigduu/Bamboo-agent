@@ -107,7 +107,8 @@ impl MemoryStore {
         let input = session.messages[..reply]
             .iter()
             .rev()
-            .find(|m| m.role == Role::User && m.id == receipt.input_id)?;
+            .find(|m| bamboo_domain::is_new_user_request(m))
+            .filter(|m| m.id == receipt.input_id)?;
         let digest = |content: &str| -> [u8; 32] { Sha256::digest(content.as_bytes()).into() };
         (digest(&input.content) == receipt.input_sha256
             && digest(&session.messages[reply].content) == receipt.reply_sha256)
@@ -149,7 +150,28 @@ mod tests {
         let lookup = |s: &Session| host.clone().lesson_exposure_for_reply(s, &reply.id);
         assert!(lookup(&session).is_none(), "discarded answer");
         session.add_message(reply.clone());
-        assert_eq!(lookup(&session), Some(receipt));
+        assert_eq!(lookup(&session), Some(receipt.clone()));
+        let mut resume = Message::user("hidden retry");
+        resume.metadata = Some(serde_json::json!({"runtime_kind":"retry_resume"}));
+        let mut resumed = session.clone();
+        resumed.messages.insert(1, resume);
+        assert_eq!(lookup(&resumed), Some(receipt));
+        for newer in [
+            Message::user("other question"),
+            Message::user_with_parts(
+                "",
+                vec![bamboo_domain::MessagePart::ImageUrl {
+                    image_url: bamboo_domain::ImageUrlRef {
+                        url: "data:image/png;base64,AA==".into(),
+                        detail: None,
+                    },
+                }],
+            ),
+        ] {
+            let mut changed = resumed.clone();
+            changed.messages.insert(1, newer);
+            assert!(lookup(&changed).is_none(), "intervening user turn");
+        }
         assert!(!format!("{host:?}").contains("generation-secret"));
         assert!(MemoryStore::new(tmp.path())
             .lesson_exposure_for_reply(&session, &reply.id)

@@ -5,7 +5,7 @@ use bamboo_domain::{Role, Session};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     fs, io,
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -86,8 +86,19 @@ struct Once {
     decision: Decision,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Delivery {
+    Withdrawn,
+    Stale,
+    Pending,
+}
+
+type Receipt = tokio::sync::watch::Receiver<Option<Delivery>>;
+const MAX_DELIVERIES: usize = 8;
+
 #[derive(Default)]
 struct Local {
+    deliveries: HashMap<String, Receipt>,
     overrides: VecDeque<Once>,
     // A disk failure is visible to the caller. Keep suppressing in this
     // process even if there is no durable decision available for retry.
@@ -104,7 +115,7 @@ impl std::fmt::Debug for Corrections {
 }
 
 fn user(message: &bamboo_domain::Message) -> bool {
-    message.role == Role::User && !bamboo_domain::is_system_resume_message(message)
+    bamboo_domain::is_new_user_request(message)
 }
 
 const MAX_PENDING: usize = 512;
@@ -257,6 +268,24 @@ impl MemoryStore {
             decisions.push(rule.decision.clone());
         }
         Ok(decisions)
+    }
+
+    /// Generic memory views omit generation. Mask the exact IDs in this
+    /// authorized locator, even if Jiandu still reports the rows as active.
+    /// User history and host inspection keep using the unfiltered store.
+    pub async fn model_suppressed_lessons(
+        &self,
+        session: Option<&Session>,
+    ) -> io::Result<Vec<(MemoryScope, String)>> {
+        let mut decisions = self.pending().await?;
+        if let Some(session) = session {
+            decisions.extend(self.once_overrides(session)?);
+        }
+        Ok(decisions
+            .into_iter()
+            .filter(|d| d.locator == self.locator(d.scope))
+            .map(|d| (d.scope, d.id))
+            .collect())
     }
 
     pub fn filter_once(&self, session: &Session, lessons: &mut Vec<Lesson>) -> io::Result<()> {
@@ -467,47 +496,106 @@ impl MemoryStore {
         Ok(())
     }
 
+    // The transport has its own 60s deadline. A slow authenticated plugin
+    // must not be killed on every interactive timeout. One request per
+    // event stays alive, and only a caller reauthorized for the original
+    // target can collect its receipt. Restart recovers from the journal.
+    fn delivery(&self, item: &CorrectionItem) -> io::Result<Option<Receipt>> {
+        let mut local = self
+            .corrections
+            .0
+            .lock()
+            .map_err(|_| io::ErrorKind::Other)?;
+        local.deliveries.retain(|_, rx| match *rx.borrow() {
+            Some(Delivery::Pending) => false,
+            None => rx.has_changed().is_ok(),
+            _ => true,
+        });
+        if let Some(rx) = local.deliveries.get(&item.target) {
+            return Ok(Some(rx.clone()));
+        }
+        if local.deliveries.len() >= MAX_PENDING
+            || local
+                .deliveries
+                .values()
+                .filter(|rx| rx.borrow().is_none())
+                .count()
+                >= MAX_DELIVERIES
+        {
+            return Ok(None);
+        }
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        local.deliveries.insert(item.target.clone(), rx.clone());
+        let store = self.clone();
+        let target = item.target.clone();
+        let decision = item.decision.clone();
+        tokio::spawn(async move {
+            let result = store
+                .record_feedback_guarded(
+                    decision.scope,
+                    &decision.id,
+                    decision.generation.as_deref().unwrap_or_default(),
+                    &target,
+                    Feedback::Corrected,
+                )
+                .await;
+            let receipt = match result {
+                Ok(updated)
+                    if updated.reflection.status == Some(DurableMemoryStatus::Contradicted) =>
+                {
+                    Delivery::Withdrawn
+                }
+                Err(error)
+                    if (error.kind() == io::ErrorKind::InvalidInput
+                        && error.to_string() == "missing or stale lesson generation")
+                        || (error.kind() == io::ErrorKind::NotFound
+                            && error.to_string() == "unknown or expired experience") =>
+                {
+                    Delivery::Stale
+                }
+                _ => Delivery::Pending,
+            };
+            tx.send_replace(Some(receipt));
+        });
+        Ok(Some(rx))
+    }
+
     async fn withdraw(&self, item: &CorrectionItem) -> io::Result<CorrectionStatus> {
-        let decision = &item.decision;
-        let Some(generation) = &decision.generation else {
+        if item.decision.generation.is_none() {
             return Err(io::ErrorKind::Unsupported.into());
-        };
-        let path = self.outbox().join(format!("{}.json", item.target));
+        }
         self.stage(item).await?;
-        // The ID, event and original generation never change, including
-        // after a lost reply. Jiandu checks all three inside its write lock.
-        let result = tokio::time::timeout(
-            Duration::from_millis(175),
-            self.record_feedback_guarded(
-                item.scope,
-                &item.id,
-                generation,
-                &item.target,
-                Feedback::Corrected,
-            ),
-        )
+        let Some(mut rx) = self.delivery(item)? else {
+            return Ok(CorrectionStatus::Pending);
+        };
+        let result = tokio::time::timeout(Duration::from_millis(150), async {
+            rx.wait_for(Option::is_some).await.ok().and_then(|v| *v)
+        })
         .await;
         let status = match result {
-            Ok(Ok(updated))
-                if updated.reflection.status == Some(DurableMemoryStatus::Contradicted) =>
-            {
-                Ok(CorrectionStatus::Withdrawn)
-            }
-            Ok(Err(error))
-                if (error.kind() == io::ErrorKind::InvalidInput
-                    && error.to_string() == "missing or stale lesson generation")
-                    || (error.kind() == io::ErrorKind::NotFound
-                        && error.to_string() == "unknown or expired experience") =>
-            {
-                Err(io::ErrorKind::InvalidInput.into())
-            }
+            Ok(Some(Delivery::Withdrawn)) => Ok(CorrectionStatus::Withdrawn),
+            Ok(Some(Delivery::Stale)) => Err(io::ErrorKind::InvalidInput.into()),
             _ => return Ok(CorrectionStatus::Pending),
         };
-        match tokio::fs::remove_file(path).await {
-            Ok(()) => status,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => status,
-            Err(_) => Ok(CorrectionStatus::Pending),
+        let path = self.outbox().join(format!("{}.json", item.target));
+        if let Err(error) = tokio::fs::remove_file(path).await {
+            if error.kind() != io::ErrorKind::NotFound {
+                return Ok(CorrectionStatus::Pending);
+            }
         }
+        let mut local = self
+            .corrections
+            .0
+            .lock()
+            .map_err(|_| io::ErrorKind::Other)?;
+        if local
+            .deliveries
+            .get(&item.target)
+            .is_some_and(|other| rx.same_channel(other))
+        {
+            local.deliveries.remove(&item.target);
+        }
+        status
     }
 }
 
