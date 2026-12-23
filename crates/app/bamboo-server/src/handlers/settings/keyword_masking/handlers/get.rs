@@ -30,6 +30,7 @@ pub async fn get_keyword_masking_config(
         .json(serde_json::json!({
             "entries":config.keyword_masking.entries,
             "policy_version":version,
+            "activity":app_state.provider_registry.masking_activity(),
             "provider_runtime":runtime
         })))
 }

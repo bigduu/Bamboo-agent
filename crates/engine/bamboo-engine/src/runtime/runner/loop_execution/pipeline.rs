@@ -4696,6 +4696,18 @@ async fn run_pipeline_inner(
 
             // --- Handle LLM output ---
             let mut stream_output = llm_output.stream_output;
+            // Names alone do not establish ownership. A plugin can shadow Read.
+            // Resolve complete arguments before admission, approvals and persistence.
+            for call in &mut stream_output.tool_calls {
+                let name = &call.function.name;
+                if tools
+                    .exact_tool_owner(name)
+                    .is_some_and(|owner| owner.local_tool_is_native_builtin(name))
+                {
+                    llm_output.restore.tool_arguments(name, &mut call.function.arguments);
+                }
+            }
+            drop(llm_output.restore);
             // Capture before any field is moved out of `stream_output` below.
             round_had_tool_calls = round_counts_as_progress(
                 &stream_output.tool_calls,
@@ -19599,3 +19611,7 @@ mod output_limit_split_tests;
 #[cfg(all(test, unix))]
 #[path = "pipeline_exec_sessions_tests.rs"]
 mod exec_sessions_tests;
+
+#[cfg(test)]
+#[path = "pipeline_masking_tests.rs"]
+mod masking_tests;

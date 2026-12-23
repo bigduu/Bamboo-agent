@@ -253,9 +253,12 @@ impl KeywordMaskingConfig {
     /// `None` so the failing compile is never retried), so such an entry applies no
     /// masking rather than panicking.
     pub fn apply_masking(&self, text: &str) -> String {
+        self.legacy_wire_masking(text).text
+    }
+
+    pub fn legacy_wire_masking(&self, text: &str) -> KeywordMaskingPreview {
         self.cached_masking(text, usize::MAX, false)
             .expect("unbounded legacy masking skips invalid rules")
-            .text
     }
 
     /// Bound an active policy without recompiling its regular expressions on
@@ -268,20 +271,7 @@ impl KeywordMaskingConfig {
         self.cached_masking(text, limit, true)
     }
 
-    fn cached_masking(
-        &self,
-        text: &str,
-        limit: usize,
-        reject_invalid: bool,
-    ) -> Result<KeywordMaskingPreview, MaskingPreviewError> {
-        let mut result = KeywordMaskingPreview {
-            text: text.to_owned(),
-            replacements: 0,
-        };
-        if self.entries.is_empty() {
-            return Ok(result);
-        }
-
+    fn cache_rules(&self) {
         let cache = regex_cache();
 
         // Ensure every enabled regex pattern is compiled exactly once and cached.
@@ -310,7 +300,57 @@ impl KeywordMaskingConfig {
                 }
             }
         }
+    }
 
+    /// Original input spans for optional reversible masking. Ordered replacement
+    /// remains authoritative: callers must compare the rendered result and keep
+    /// the one-way result for ambiguous or chained substitutions.
+    pub fn original_mask_ranges(&self, text: &str) -> Option<Vec<std::ops::Range<usize>>> {
+        self.cache_rules();
+        let read = regex_cache().read().recover_poison();
+        let mut ranges = Vec::new();
+        for entry in self.entries.iter().filter(|e| e.enabled) {
+            let mut add = |range: std::ops::Range<usize>| {
+                if range.is_empty() || ranges.len() >= 4096 {
+                    return None;
+                }
+                ranges.push(range);
+                Some(())
+            };
+            match entry.match_type {
+                MatchType::Exact => {
+                    for (at, matched) in text.match_indices(&entry.pattern) {
+                        add(at..at + matched.len())?;
+                    }
+                }
+                MatchType::Regex => {
+                    for m in read.get(&entry.pattern)?.as_ref()?.find_iter(text) {
+                        add(m.range())?;
+                    }
+                }
+            }
+        }
+        ranges.sort_unstable_by_key(|r| (r.start, r.end));
+        ranges.dedup();
+        (!ranges.windows(2).any(|pair| pair[0].end > pair[1].start)).then_some(ranges)
+    }
+
+    fn cached_masking(
+        &self,
+        text: &str,
+        limit: usize,
+        reject_invalid: bool,
+    ) -> Result<KeywordMaskingPreview, MaskingPreviewError> {
+        let mut result = KeywordMaskingPreview {
+            text: text.to_owned(),
+            replacements: 0,
+        };
+        if self.entries.is_empty() {
+            return Ok(result);
+        }
+
+        self.cache_rules();
+        let cache = regex_cache();
         // Apply masking, reusing the cached compiled regexes. Regex entries that
         // failed to compile are stored as `None` and fall through (no masking),
         // matching the previous per-call `if let Ok(regex) = ...` behavior.

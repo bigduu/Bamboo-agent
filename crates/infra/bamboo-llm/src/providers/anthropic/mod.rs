@@ -378,6 +378,10 @@ impl AnthropicProvider {
 
 #[async_trait]
 impl LLMProvider for AnthropicProvider {
+    fn masking_activity(&self) -> crate::masking::Activity {
+        self.masking_config.activity.snapshot()
+    }
+
     fn holds_unchecked_media(&self) -> bool {
         self.masking_config
             .config

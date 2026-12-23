@@ -126,6 +126,10 @@ impl GuardedGoldProvider {
 
 #[async_trait]
 impl LLMProvider for GuardedGoldProvider {
+    fn masking_activity(&self) -> crate::masking::Activity {
+        self.delegate.masking_activity()
+    }
+
     fn holds_unchecked_media(&self) -> bool {
         self.delegate.holds_unchecked_media()
     }
