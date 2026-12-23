@@ -38,6 +38,16 @@ mod background_outcomes {
         parent: &mut Session,
         run_id: &str,
     ) -> u64 {
+        admit_outcomes_at_safe_point(coordinator, inbox, parent, run_id, 1).await
+    }
+
+    async fn admit_outcomes_at_safe_point(
+        coordinator: &ChildCompletionCoordinator,
+        inbox: &Arc<dyn SessionInboxPort>,
+        parent: &mut Session,
+        run_id: &str,
+        expected: usize,
+    ) -> u64 {
         let refresh = refresh_turn_boundary_with_inbox_for_run(
             parent,
             Some(coordinator.agent.storage()),
@@ -48,7 +58,7 @@ mod background_outcomes {
         .await;
         assert!(refresh.admission_error.is_none(), "{refresh:?}");
         assert_eq!(
-            refresh.merged, 1,
+            refresh.merged, expected,
             "the next safe point must receive this outcome"
         );
         parent
@@ -649,8 +659,84 @@ mod background_outcomes {
     }
 
     #[tokio::test]
-    async fn last_sibling_keeps_a_successor_for_pending_siblings_or_cancellation() {
-        for (admit_first, status) in [(false, "completed"), (true, "cancelled")] {
+    async fn ready_sibling_pair_joins_only_at_an_actual_safe_point() {
+        for consume in [true, false] {
+            let (home, store, inbox, coordinator, reservations, launches) =
+                completion_inbox_fixture().await;
+            let id = "ready-pair";
+            save_waiting_test_parent(
+                &store,
+                id,
+                vec!["first".into(), "second".into()],
+                ChildWaitPolicy::All,
+            )
+            .await;
+            let mut parent = store.load_session(id).await.unwrap().unwrap();
+            let router = coordinator.agent.activation_router().unwrap();
+            router.set_inbox(inbox.clone());
+            let mut owner = router
+                .register_session_run(&parent, "root-turn")
+                .await
+                .unwrap();
+            save_completion_test_child(&store, id, "second", "running").await;
+            let first = save_completion_test_child(&store, id, "first", "completed").await;
+            coordinator.on_child_completed(first).await;
+            let second = save_completion_test_child(&store, id, "second", "completed").await;
+            coordinator.on_child_completed(second.clone()).await;
+            coordinator.on_child_completed(second).await;
+            let mut outcomes = Vec::new();
+            for child in ["first", "second"] {
+                let mut pending = inbox.pending_child_outcomes(id, child).await.unwrap();
+                assert_eq!(pending.len(), 1);
+                let outcome = pending.pop().unwrap();
+                assert!(!inbox.was_admitted(id, &outcome.id).await.unwrap());
+                outcomes.push(outcome);
+            }
+            let mut generation = 0;
+            if consume {
+                generation =
+                    admit_outcomes_at_safe_point(&coordinator, &inbox, &mut parent, "root-turn", 2)
+                        .await;
+            }
+            owner.begin_finalization().await;
+            owner.finish(generation).await.unwrap();
+            assert_eq!(reservations.load(Ordering::SeqCst), usize::from(!consume));
+            assert_eq!(launches.load(Ordering::SeqCst), usize::from(!consume));
+            if !consume {
+                // Even after reopening the Inbox under a new run both deliveries
+                // remain claimable when the previous owner missed its safe point.
+                let next = router.current_run_id(id).await.unwrap();
+                let (reopened, inbox, coordinator, _, _) =
+                    open_completion_inbox_fixture(home.path(), Default::default()).await;
+                parent = reopened.load_session(id).await.unwrap().unwrap();
+                admit_outcomes_at_safe_point(&coordinator, &inbox, &mut parent, &next, 2).await;
+            }
+            assert_eq!(inbox.inspect(id).await.unwrap().pending, 0);
+            for outcome in outcomes {
+                assert!(inbox.was_admitted(id, &outcome.id).await.unwrap());
+                assert_eq!(
+                    parent
+                        .messages
+                        .iter()
+                        .filter(|message| bamboo_domain::is_matching_session_message(
+                            message, &outcome
+                        ))
+                        .count(),
+                    1
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn last_sibling_keeps_a_successor_for_ineligible_pairs() {
+        for (mode, status) in [
+            ("staged", "completed"),
+            ("rearmed", "completed"),
+            ("finalizing", "completed"),
+            ("admitted", "cancelled"),
+            ("admitted", "error"),
+        ] {
             let (_home, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
             let id = "protected-sibling-parent";
             save_waiting_test_parent(
@@ -669,7 +755,36 @@ mod background_outcomes {
                 .unwrap();
             save_completion_test_child(&store, id, "second", "running").await;
             let first = save_completion_test_child(&store, id, "first", "completed").await;
-            coordinator.on_child_completed(first).await;
+            if mode == "staged" {
+                let presentation = runtime_resume_message(&first, 1, Some("result-first"));
+                let wait = read_runtime_state(&parent).waiting_for_children.unwrap();
+                let staged = child_completion_envelope(
+                    &first,
+                    wait.registered_at,
+                    Some("result-first".into()),
+                    &presentation,
+                );
+                inbox.deliver(&staged).await.unwrap();
+                assert!(inbox
+                    .inspect_wake_readiness(id, Utc::now())
+                    .await
+                    .unwrap()
+                    .ready
+                    .is_none());
+            } else {
+                coordinator.on_child_completed(first).await;
+            }
+            if mode == "rearmed" {
+                let mut current = store.load_session(id).await.unwrap().unwrap();
+                let mut state = read_runtime_state(&current);
+                state.waiting_for_children.as_mut().unwrap().registered_at = Utc::now();
+                write_runtime_state(&mut current, &state);
+                store.save_session(&current).await.unwrap();
+            }
+            if mode == "finalizing" {
+                owner.begin_finalization().await;
+            }
+            let admit_first = mode == "admitted";
             let generation = if admit_first {
                 admit_at_safe_point(&coordinator, &inbox, &mut parent, "root-turn").await
             } else {
@@ -679,8 +794,13 @@ mod background_outcomes {
             coordinator.on_child_completed(second).await;
             let pending = inbox.pending_child_outcomes(id, "second").await.unwrap();
             assert_eq!(pending.len(), 1);
-            assert!(pending[0].child_outcome_waits_for_run("root-turn"));
-            owner.begin_finalization().await;
+            assert!(
+                pending[0].child_outcome_waits_for_run("root-turn"),
+                "{mode}"
+            );
+            if mode != "finalizing" {
+                owner.begin_finalization().await;
+            }
             owner.finish(generation).await.unwrap();
             assert_eq!(launches.load(Ordering::SeqCst), 1);
             let successor = router.current_run_id(id).await.unwrap();
