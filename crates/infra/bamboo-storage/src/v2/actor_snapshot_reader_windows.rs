@@ -38,6 +38,12 @@ pub(crate) struct ReadBudget {
     bytes: usize,
 }
 
+pub(super) enum SourceRead {
+    Missing,
+    Bytes(Vec<u8>),
+    FileLimit { observed: u64, limit: usize },
+}
+
 impl ReadBudget {
     pub fn new(limits: ActorSnapshotLimits) -> Self {
         Self {
@@ -217,28 +223,47 @@ impl Directory {
         file_limit: usize,
         budget: &mut ReadBudget,
     ) -> Result<Option<Vec<u8>>, Error> {
+        match self.read_source(name, file_limit, budget)? {
+            SourceRead::Missing => Ok(None),
+            SourceRead::Bytes(bytes) => Ok(Some(bytes)),
+            SourceRead::FileLimit { .. } => Err(Error::BudgetExceeded),
+        }
+    }
+
+    pub fn read_source(
+        &self,
+        name: &str,
+        file_limit: usize,
+        budget: &mut ReadBudget,
+    ) -> Result<SourceRead, Error> {
         budget.reads += 1;
         if budget.reads > budget.limits.file_reads {
             return Err(Error::BudgetExceeded);
         }
         let Some(file) = open_relative(&self.0, OsStr::new(name), false)? else {
-            return Ok(None);
+            return Ok(SourceRead::Missing);
         };
-        let max = file_limit.min(budget.limits.file_bytes).min(
+        let metadata = file.metadata().map_err(|_| Error::StorageUnavailable)?;
+        if !metadata.is_file() {
+            return Err(Error::InconsistentAuthority);
+        }
+        let file_max = file_limit.min(budget.limits.file_bytes);
+        if metadata.len() > file_max as u64 {
+            return Ok(SourceRead::FileLimit {
+                observed: metadata.len(),
+                limit: file_max,
+            });
+        }
+        let max = file_max.min(
             budget
                 .limits
                 .aggregate_read_bytes
                 .saturating_sub(budget.bytes),
         );
-        if file
-            .metadata()
-            .map_err(|_| Error::StorageUnavailable)?
-            .len()
-            > max as u64
-        {
+        if metadata.len() > max as u64 {
             return Err(Error::BudgetExceeded);
         }
-        read_content(file, max, budget).map(Some)
+        read_content(file, max, budget).map(SourceRead::Bytes)
     }
 }
 

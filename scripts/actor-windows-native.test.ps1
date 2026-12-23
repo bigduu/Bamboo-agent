@@ -9,7 +9,7 @@ function Expect-ActorHarnessFailure([scriptblock]$Body, $Pattern) {
   }
 }
 
-# These are controller unit fixtures, not the 46 real native acceptance cases.
+# These are controller unit fixtures, not the 47 real native acceptance cases.
 $workspacePath = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $fixtureName = 'actor-harness-fixture-' + [Guid]::NewGuid().ToString('N')
 $targetFixture = Join-Path $workspacePath "target/$fixtureName"
@@ -105,7 +105,7 @@ try {
   $changedSource = @{} + $context
   $changedSource.revision = '0000000000000000000000000000000000000000'
   Expect-ActorHarnessFailure { Invoke-ActorNativeProcess $changedSource $record @('fixture::') $success } 'source changed'
-  Expect-ActorHarnessFailure { Save-ActorNativeManifest $context } 'all five scopes and all 46 tests'
+  Expect-ActorHarnessFailure { Save-ActorNativeManifest $context } 'all five scopes and all 47 tests'
 
   # Exercise the real native invocation and exit-code path as well as mocks.
   $commandRecord = @{} + $record
@@ -200,7 +200,7 @@ throw 'The hanging fixture returned before its timeout deadline'
   }
 
   # A complete synthetic manifest must survive the real JSON handoff. Its
-  # fixtures still do not execute or claim any of the 46 native Rust cases.
+  # fixtures still do not execute or claim any of the 47 native Rust cases.
   $complete = @{} + $context
   $complete.packages = @{}
   foreach ($package in @('bamboo-storage', 'bamboo-server', 'bamboo-tools')) {
@@ -219,7 +219,7 @@ throw 'The hanging fixture returned before its timeout deadline'
   $complete.scopes = @()
   foreach ($scope in @(
     @{ package = 'bamboo-storage'; filter = 'snapshot::'; count = 9 }
-    @{ package = 'bamboo-server'; filter = 'gateway::'; count = 4 }
+    @{ package = 'bamboo-server'; filter = 'gateway::'; count = 5 }
     @{ package = 'bamboo-storage'; filter = 'directory::'; count = 23 }
     @{ package = 'bamboo-tools'; filter = 'scoped::'; count = 5 }
     @{ package = 'bamboo-tools'; filter = 'initial::'; count = 5 }

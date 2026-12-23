@@ -8,7 +8,7 @@ are not the CI matrix. Follow the current owner of a shared build window.
 `scripts/test-groups.cjs` uses Node 18+ standard library and existing Cargo/libtest.
 Its Cargo JSON, executable hash, `--list` and runtime count checks follow the
 existing `scripts/actor-windows-native.ps1`. That script keeps its own exact
-46-case Windows acceptance contract; a generic platform group does not replace it.
+47-case Windows acceptance contract; a generic platform group does not replace it.
 No nextest installation or paid service is required.
 
 ## Full default suite
