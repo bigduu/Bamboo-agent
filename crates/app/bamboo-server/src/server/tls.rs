@@ -3,6 +3,9 @@
 //! bamboo terminates TLS itself via rustls — no reverse proxy. Certificates are
 //! manual PEM files configured under `server.tls`. The server uses plaintext
 //! HTTP/1.1 when `server.tls` is absent.
+//! A bounded background reader checks the configured files once per second;
+//! validated complete pairs replace a cached resolver identity atomically.
+//! Handshakes never read files. Failed renewal retains the previous identity.
 //!
 //! **Fail-fast invariant:** if `server.tls` is set but the cert/key files are
 //! missing or unparseable, [`build_rustls_config`] returns an `Err` and the
@@ -14,15 +17,18 @@
 //! `ring` provider via [`ServerConfig::builder_with_provider`]. `ring` is the
 //! provider already resolved in the workspace lockfile.
 
+#[cfg(test)]
 use std::fs::File;
 use std::sync::Arc;
 
 use rustls::crypto::ring;
 use rustls::pki_types::pem::{Error as PemError, PemObject};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::PrivateKeyDer;
 use rustls::ServerConfig;
 
 use bamboo_config::TlsConfig;
+
+mod reload;
 
 /// Build a rustls [`ServerConfig`] from manual PEM cert/key files.
 ///
@@ -33,36 +39,21 @@ use bamboo_config::TlsConfig;
 /// - the key file contains no usable private key (PKCS#8, PKCS#1/RSA, or SEC1),
 /// - rustls rejects the cert/key pair.
 pub(super) fn build_rustls_config(tls: &TlsConfig) -> Result<ServerConfig, String> {
-    let cert_path = tls.cert_file.display();
-    let key_path = tls.key_file.display();
+    build_with_reload(tls).map(|(config, _)| config)
+}
 
-    // --- certificate chain ---
-    let cert_file = File::open(&tls.cert_file)
-        .map_err(|e| format!("TLS: failed to open cert_file '{cert_path}': {e}"))?;
-    let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_reader_iter(cert_file)
-        .collect::<Result<_, _>>()
-        .map_err(|e| format!("TLS: failed to parse certificates from '{cert_path}': {e}"))?;
-    if certs.is_empty() {
-        return Err(format!(
-            "TLS: no certificates found in cert_file '{cert_path}' (expected PEM CERTIFICATE blocks)"
-        ));
-    }
-
-    // --- first supported private key in file order ---
-    let key = load_private_key(&tls.key_file)
-        .map_err(|e| format!("TLS: failed to load key_file '{key_path}': {e}"))?;
-
+fn build_with_reload(
+    tls: &TlsConfig,
+) -> Result<(ServerConfig, Arc<reload::ReloadingCertificate>), String> {
     // Build against an explicit `ring` provider so we never rely on a process
     // default being installed (avoids the rustls 0.23 no-provider panic).
     let provider = Arc::new(ring::default_provider());
+    let resolver = reload::ReloadingCertificate::start(tls.clone(), provider.clone())?;
     let mut config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS: rustls protocol version setup failed: {e}"))?
         .with_no_client_auth()
-        .with_single_cert(certs, key)
-        .map_err(|e| {
-            format!("TLS: rustls rejected the cert/key pair (cert '{cert_path}', key '{key_path}'): {e}")
-        })?;
+        .with_cert_resolver(resolver.clone());
 
     // Bamboo's inbound Actix face is intentionally HTTP/1.1-only (#849).
     // Advertising `h2` here would be worse than a clean rejection: the stream
@@ -71,14 +62,20 @@ pub(super) fn build_rustls_config(tls: &TlsConfig) -> Result<ServerConfig, Strin
     // so clients and regression tests can verify the transport contract.
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
 
-    Ok(config)
+    Ok((config, resolver))
+}
+
+#[cfg(test)]
+pub(super) fn reloadable_config_for_test(
+    tls: &TlsConfig,
+) -> Result<(ServerConfig, Arc<reload::ReloadingCertificate>), String> {
+    build_with_reload(tls)
 }
 
 /// Load the first PKCS#8, PKCS#1/RSA, or SEC1/EC private key in file order.
 /// Returns a clear error if none is present.
-fn load_private_key(path: &std::path::Path) -> Result<PrivateKeyDer<'static>, String> {
-    let file = File::open(path).map_err(|e| format!("open: {e}"))?;
-    match PrivateKeyDer::from_pem_reader(file) {
+fn load_private_key(reader: impl std::io::Read) -> Result<PrivateKeyDer<'static>, String> {
+    match PrivateKeyDer::from_pem_reader(reader) {
         Ok(key) => Ok(key),
         Err(PemError::NoItemsFound) => {
             Err("no private key found (expected a PKCS#8, RSA, or SEC1 PEM block)".to_string())
@@ -224,7 +221,8 @@ mod tests {
                 ),
             )
             .unwrap();
-            let loaded = load_private_key(&key).expect("supported PEM key label");
+            let loaded =
+                load_private_key(File::open(&key).unwrap()).expect("supported PEM key label");
             assert_eq!(loaded.secret_der(), &[1, 2, 3]);
             assert!(match label {
                 "RSA PRIVATE KEY" => matches!(loaded, PrivateKeyDer::Pkcs1(_)),
@@ -245,7 +243,7 @@ mod tests {
             "-----BEGIN CERTIFICATE-----\nAQID\n-----END CERTIFICATE-----\n",
         ] {
             std::fs::write(&key, absent).unwrap();
-            assert!(load_private_key(&key)
+            assert!(load_private_key(File::open(&key).unwrap())
                 .unwrap_err()
                 .contains("no private key found"));
         }
@@ -255,7 +253,9 @@ mod tests {
             "-----BEGIN EC PRIVATE KEY-----\nAQID\n-----END PRIVATE KEY-----\n",
         ] {
             std::fs::write(&key, malformed).unwrap();
-            assert!(load_private_key(&key).unwrap_err().contains("parse:"));
+            assert!(load_private_key(File::open(&key).unwrap())
+                .unwrap_err()
+                .contains("parse:"));
         }
     }
 

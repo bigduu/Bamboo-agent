@@ -614,6 +614,26 @@ bundled frontend from a custom path), `workers` (Actix worker threads, default
 TLS termination — no ACME/auto-cert). All overridable per-invocation with
 `bamboo serve --port/--bind/--workers`.
 
+When TLS is configured, Bamboo checks those same PEM paths once per second on a
+background reader. Replace the certificate chain and its matching private key
+with the renewed pair (prefer atomic file replacement). New full TLS handshakes
+on the existing HTTP/WSS listener use the pair only after PEM parsing and Rustls
+key/certificate matching both succeed. Existing connections remain open; resumed
+TLS sessions need not perform a new certificate exchange.
+
+A partial replacement, malformed/mismatched pair, missing file or file above the
+1 MiB-per-PEM read ceiling keeps the last accepted identity. Logs report a fixed
+rejection reason without PEM contents or key fingerprints; repeated identical
+failure reasons are suppressed until the state changes. A subsequent valid pair
+recovers automatically. Handshake callbacks only clone the cached identity and
+never access the filesystem. Operator-managed PEM symlinks remain supported.
+
+Initial TLS errors still refuse startup rather than falling back to HTTP.
+Changing the configured paths/listener still requires normal server
+reconfiguration; this mechanism only renews the existing files. It does not
+issue certificates, alter client trust validation, or validate that an operator's
+certificate names, expiry and trust chain meet each client's requirements.
+
 ## Tools, skills, hooks
 
 - `tools.disabled: Vec<String>` — tool names (e.g. `"Bash"`) hidden from every
