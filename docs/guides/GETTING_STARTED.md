@@ -980,5 +980,5 @@ connecting an MCP server).
 | Run it as a long-lived server | [Deploy how-to](./DEPLOY.md) |
 | Embed the agent loop in your own Rust app | [`examples/`](../../examples/), the [README integration links](../../README.md#build-with-bamboo) |
 | See the full HTTP/SSE API | [`docs/guides/API.md`](./API.md) |
-| Upgrade across a breaking change | [`docs/guides/MIGRATION_GUIDE.md`](./MIGRATION_GUIDE.md) |
+| Check release history | [Changelog](../../CHANGELOG.md) |
 | Understand the crate layout / architecture | [`docs/README.md`](../README.md) |
