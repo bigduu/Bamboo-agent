@@ -186,7 +186,28 @@ async fn run(samples: usize) {
                 let mut fresh = f.root().await;
                 fresh.add_message(Message::user(QUERY));
                 if item.generation.is_some() {
-                    assert_eq!(result.unwrap(), CorrectionStatus::Withdrawn);
+                    let mut status = result.unwrap();
+                    for _ in 0..10 {
+                        if status != CorrectionStatus::Pending {
+                            break;
+                        }
+                        assert!(view
+                            .model_suppressed_lessons(Some(&session))
+                            .await
+                            .unwrap()
+                            .contains(&(item.scope, item.lesson_id.clone())));
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        status = view
+                            .apply_correction(
+                                &session,
+                                &reply.id,
+                                &preview[0].target,
+                                CorrectionAction::Withdraw,
+                            )
+                            .await
+                            .unwrap();
+                    }
+                    assert_eq!(status, CorrectionStatus::Withdrawn);
                     assert!(!f.prompt(&mut next).await.contains(&item.lesson_id));
                     assert!(!f.prompt(&mut fresh).await.contains(&item.lesson_id));
                 } else {

@@ -219,8 +219,16 @@ async fn signed_correction_http() {
         let start = std::time::Instant::now();
         let mut response: Value = test::call_and_read_body_json(&app, post()).await;
         times.push(start.elapsed().as_micros());
-        if response["status"] == "pending" {
+        for _ in 0..10 {
+            if response["status"] != "pending" {
+                break;
+            }
             println!("sample {n} pending, retrying the original target");
+            assert!(store
+                .model_suppressed_lessons(Some(&session))
+                .await
+                .unwrap()
+                .contains(&(scope, id.clone())));
             assert!(store
                 .recall_lessons(scope, &query)
                 .await
