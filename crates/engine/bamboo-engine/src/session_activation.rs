@@ -216,12 +216,13 @@ pub trait SessionActivationSpawner: Send + Sync {
     }
 }
 
-/// A partial result leaves the registered wait unchanged. Only a live owner
-/// bound to that exact Session may admit it at the next reasoning boundary.
+/// A sealed sibling result can join an active All wait, including the last
+/// result after the other siblings were admitted. Only a live owner bound to
+/// that exact Session may admit it at the next reasoning boundary.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ChildCompletionBoundary {
     Background,
-    PartialWait(DateTime<Utc>),
+    SiblingResult(DateTime<Utc>),
     ControlTransition,
 }
 
@@ -1424,7 +1425,7 @@ impl SessionActivationRouter {
         let requires_successor = match boundary {
             ChildCompletionBoundary::Background => false,
             ChildCompletionBoundary::ControlTransition => true,
-            ChildCompletionBoundary::PartialWait(birth) => {
+            ChildCompletionBoundary::SiblingResult(birth) => {
                 owner.registrations == 0 || owner.session_created_at != Some(birth)
             }
         };

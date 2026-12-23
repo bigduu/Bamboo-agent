@@ -131,10 +131,10 @@ async fn finalizing_completions_stay_deferred_and_absent_owners_are_not_created(
 
 #[tokio::test]
 async fn partial_wait_joins_only_the_live_registered_parent_and_never_reopens_a_control_fence() {
-    use ChildCompletionBoundary::{ControlTransition, PartialWait};
+    use ChildCompletionBoundary::{ControlTransition, SiblingResult};
     let router = SessionActivationRouter::new();
     let parent = bamboo_domain::Session::new("live-parent", "local");
-    let partial = PartialWait(parent.created_at);
+    let partial = SiblingResult(parent.created_at);
     let mut owner = router
         .register_session_run(&parent, "active")
         .await
@@ -171,7 +171,7 @@ async fn partial_wait_joins_only_the_live_registered_parent_and_never_reopens_a_
     assert!(next.finish(0).await.unwrap().is_none());
 
     let mut new_owner = router.register_session_run(&parent, "other").await.unwrap();
-    let stale = PartialWait(parent.created_at - chrono::Duration::seconds(1));
+    let stale = SiblingResult(parent.created_at - chrono::Duration::seconds(1));
     assert_eq!(
         router
             .child_completion_successor_run(&parent.id, stale, None)

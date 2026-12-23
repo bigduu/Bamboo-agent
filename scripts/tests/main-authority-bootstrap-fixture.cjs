@@ -79,6 +79,15 @@ const FULL = ['Validation Source', 'Test', 'E2E Tests', 'Lint',
 
 const PLATFORMS = ['Build (ubuntu-latest)', 'Build (macos-latest)', 'Build (windows-latest)']
 
+function archivedBootstrap(kind) {
+  const name = kind === 'ci' ? 'Authenticate completed release acceptance before checkout'
+    : 'Authorize the exact source before checkout'
+  const step = acceptedDevData()[kind].split(`      - name: ${name}`)[1]
+  const match = step.match(/          python3 - <<'(PY(?:THON)?)'\n([\s\S]*?)\n          \1\n/)
+  assert.ok(match, `missing Python body: ${name}`)
+  return match[2].split('\n').map(line => line.replace(/^ {10}/, '')).join('\n')
+}
+
 async function verify(t, bootstrap, producer = 'v1', mode = 'publication', options = {}) {
   assert.match(producer, /^v(?:[1234568]|4-main-3488)$/)
   assert.ok(['publication', 'main'].includes(mode))
@@ -774,4 +783,4 @@ with patch('subprocess.check_output', output):
     assert.equal(result.output, '')
   })
 }
-module.exports = { verify, legacyData, acceptedDevData }
+module.exports = { verify, legacyData, acceptedDevData, archivedBootstrap }

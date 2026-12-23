@@ -281,6 +281,114 @@ mod background_outcomes {
     }
 
     #[tokio::test]
+    async fn last_sibling_joins_a_live_root_only_when_admitted_before_its_last_safe_point() {
+        for consume in [true, false] {
+            let (_home, store, inbox, coordinator, reservations, launches) =
+                completion_inbox_fixture().await;
+            let id = "sibling-parent";
+            save_waiting_test_parent(
+                &store,
+                id,
+                vec!["first".into(), "second".into()],
+                ChildWaitPolicy::All,
+            )
+            .await;
+            let mut parent = store.load_session(id).await.unwrap().unwrap();
+            let router = coordinator.agent.activation_router().unwrap();
+            router.set_inbox(inbox.clone());
+            let mut owner = router
+                .register_session_run(&parent, "root-turn")
+                .await
+                .unwrap();
+            save_completion_test_child(&store, id, "second", "running").await;
+            let first = save_completion_test_child(&store, id, "first", "completed").await;
+            coordinator.on_child_completed(first.clone()).await;
+            let mut generation =
+                admit_at_safe_point(&coordinator, &inbox, &mut parent, "root-turn").await;
+            let second = save_completion_test_child(&store, id, "second", "completed").await;
+            coordinator.on_child_completed(second.clone()).await;
+            let pending = inbox.pending_child_outcomes(id, "second").await.unwrap();
+            assert_eq!(pending.len(), 1);
+            assert!(!pending[0].child_outcome_waits_for_run("root-turn"));
+            assert!(
+                read_runtime_state(&store.load_session(id).await.unwrap().unwrap())
+                    .waiting_for_children
+                    .is_none()
+            );
+            if consume {
+                generation =
+                    admit_at_safe_point(&coordinator, &inbox, &mut parent, "root-turn").await;
+            }
+            // The second callback may race the final model response. A
+            // notification alone never advances the owner's admitted sequence.
+            coordinator.on_child_completed(first).await;
+            coordinator.on_child_completed(second).await;
+            owner.begin_finalization().await;
+            owner.finish(generation).await.unwrap();
+            assert_eq!(reservations.load(Ordering::SeqCst), usize::from(!consume));
+            assert_eq!(launches.load(Ordering::SeqCst), usize::from(!consume));
+            if !consume {
+                let successor = router.current_run_id(id).await.unwrap();
+                admit_at_safe_point(&coordinator, &inbox, &mut parent, &successor).await;
+            }
+            assert_eq!(inbox.inspect(id).await.unwrap().pending, 0);
+            let saved = store.load_session(id).await.unwrap().unwrap();
+            assert_eq!(
+                saved
+                    .messages
+                    .iter()
+                    .filter(|message| bamboo_domain::is_matching_session_message(
+                        message,
+                        &pending[0]
+                    ))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn last_sibling_keeps_a_successor_for_pending_siblings_or_cancellation() {
+        for (admit_first, status) in [(false, "completed"), (true, "cancelled")] {
+            let (_home, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+            let id = "protected-sibling-parent";
+            save_waiting_test_parent(
+                &store,
+                id,
+                vec!["first".into(), "second".into()],
+                ChildWaitPolicy::All,
+            )
+            .await;
+            let mut parent = store.load_session(id).await.unwrap().unwrap();
+            let router = coordinator.agent.activation_router().unwrap();
+            router.set_inbox(inbox.clone());
+            let mut owner = router
+                .register_session_run(&parent, "root-turn")
+                .await
+                .unwrap();
+            save_completion_test_child(&store, id, "second", "running").await;
+            let first = save_completion_test_child(&store, id, "first", "completed").await;
+            coordinator.on_child_completed(first).await;
+            let generation = if admit_first {
+                admit_at_safe_point(&coordinator, &inbox, &mut parent, "root-turn").await
+            } else {
+                0
+            };
+            let second = save_completion_test_child(&store, id, "second", status).await;
+            coordinator.on_child_completed(second).await;
+            let pending = inbox.pending_child_outcomes(id, "second").await.unwrap();
+            assert_eq!(pending.len(), 1);
+            assert!(pending[0].child_outcome_waits_for_run("root-turn"));
+            owner.begin_finalization().await;
+            owner.finish(generation).await.unwrap();
+            assert_eq!(launches.load(Ordering::SeqCst), 1);
+            let successor = router.current_run_id(id).await.unwrap();
+            let claims = inbox.claim_for_turn(id, 8, Some(&successor)).await.unwrap();
+            assert_eq!(claims.len(), if admit_first { 1 } else { 2 });
+        }
+    }
+
+    #[tokio::test]
     async fn waited_completion_keeps_its_successor_fence_after_clearing_wait() {
         for (policy, status) in [
             (ChildWaitPolicy::All, "completed"),

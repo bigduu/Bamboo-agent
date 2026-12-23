@@ -52,7 +52,6 @@ impl Archive {
             || result.error.is_some()
             || result.session_id.is_some()
             || result.output_log.is_some()
-            || result.assumption_request.is_some()
             || result.assumption_check.is_some()
         {
             return;
@@ -172,7 +171,6 @@ impl Archive {
         self.pages = self.pages.saturating_add(1);
         Ok(ExecSessionResult {
             assumption_check: None,
-            assumption_request: None,
             session_id: None,
             command_id: command,
             status: "completed",

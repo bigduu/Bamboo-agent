@@ -84,6 +84,18 @@ impl CompositeExternalChildRunner {
 
 #[async_trait]
 impl ExternalChildRunner for CompositeExternalChildRunner {
+    async fn cancel_native_root_wait(&self, child: &bamboo_domain::Session) {
+        if let Some(runner) = self.runners.first() {
+            runner.cancel_native_root_wait(child).await;
+        }
+    }
+
+    fn queues_native_root_admission(&self) -> bool {
+        self.runners
+            .first()
+            .is_some_and(|runner| runner.queues_native_root_admission())
+    }
+
     fn supports_native_child_startup(&self, session: &bamboo_domain::Session) -> bool {
         // The production builder places the native route first unless the
         // default Child uses the legacy Worker. A declined native route must

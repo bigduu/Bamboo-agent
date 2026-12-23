@@ -77,13 +77,24 @@ function documentationOnly(files) {
     /^[^/]+\.md$/u.test(file) || /^docs\/(?:[^/]+\/)*[^/]+\.md$/u.test(file));
 }
 
-function classify(base, merge) {
+function testedPaths(base, merge) {
   assert.match(base, /^[0-9a-f]{40}$/u);
   assert.match(merge, /^[0-9a-f]{40}$/u);
   const parents = execFileSync("git", ["show", "-s", "--format=%P", merge], { encoding: "utf8" }).trim().split(" ");
   assert.equal(parents.length, 2, "Expected the pull request merge snapshot");
   assert.equal(parents[0], base, "Pull request base differs from the tested merge");
-  return documentationOnly(changedPaths(base, merge));
+  return changedPaths(base, merge);
+}
+
+function classify(base, merge) {
+  return documentationOnly(testedPaths(base, merge));
+}
+
+// Only ordinary Rust sources are independent of the archived admission fixtures.
+// New directories, mixed changes and snapshots without a PR diff get every replay.
+function releaseReplay(files) {
+  const source = /^(?:crates\/(?:app|core|engine|infra)\/[\w-]+\/)?(?:src|tests)\/(?:[\w-]+\/)*[\w-]+\.rs$/u;
+  return files.length > 0 && files.every(file => source.test(file)) ? "rust-source-only" : "full";
 }
 
 function changedPaths(base, merge, paths = []) {
@@ -99,7 +110,8 @@ function targetedChecks(base, merge) {
   return { targetedTests: selected, observerE2E: selected.includes("observer-lint") };
 }
 
-function printSelectedChecks(base, merge) {
+function printSelectedChecks(base, merge, files = []) {
+  console.log("release_replay=" + releaseReplay(files));
   const scope = targetedChecks(base, merge);
   const cargoPreflight = base === undefined || changedPaths(base, merge, dependencyGraphPaths).length > 0;
   console.log("targeted_tests=" + JSON.stringify(scope.targetedTests));
@@ -114,10 +126,11 @@ if (require.main === module) {
     if (base === "--manual") {
       printSelectedChecks();
     } else {
-      const docsOnly = classify(base, merge);
+      const files = testedPaths(base, merge);
+      const docsOnly = documentationOnly(files);
       if (output === "--github-output") {
         console.log("docs_only=" + docsOnly);
-        printSelectedChecks(base, merge);
+        printSelectedChecks(base, merge, files);
       } else {
         console.log(docsOnly);
       }

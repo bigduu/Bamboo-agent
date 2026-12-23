@@ -844,9 +844,9 @@ pub struct SubagentsConfig {
     /// Cumulative Child activation attempts per Root, including retries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_child_activations_per_root: Option<std::num::NonZeroU32>,
-    /// Optional bounded queue for the native Host's per-Root permits.
+    /// Native per-Root queue timeout. Omitted waits 20 s, zero fails fast.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub root_admission_wait_ms: Option<std::num::NonZeroU16>,
+    pub root_admission_wait_ms: Option<u16>,
     /// Total time limit in seconds for a local Child run. Defaults to 3600.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_total_secs: Option<std::num::NonZeroU32>,
@@ -990,6 +990,11 @@ pub struct SubagentsConfig {
 }
 
 impl SubagentsConfig {
+    /// Keep the native queue bounded below the Host's delayed-start notice.
+    pub fn effective_root_admission_wait_ms(&self) -> u16 {
+        self.root_admission_wait_ms.unwrap_or(20_000).min(30_000)
+    }
+
     pub fn effective_max_spawn_depth(&self) -> u32 {
         self.max_spawn_depth.unwrap_or(DEFAULT_MAX_SPAWN_DEPTH)
     }
