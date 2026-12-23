@@ -856,7 +856,7 @@ async fn assert_loop_resumes_without_replaying_offline_ticks(ultra: bool) {
     let offline = original.next_fire_at + TimeDelta::minutes(5);
     new_service.tick(offline).await;
     let projected = new_service
-        .apply(SESSION_ID, PacedLoopCommand::Status)
+        .status(SESSION_ID, &fixture.state.session_activation_router)
         .await
         .unwrap()
         .unwrap();
@@ -874,5 +874,115 @@ async fn assert_loop_resumes_without_replaying_offline_ticks(ultra: bool) {
     assert_eq!(resumed.iteration, 0);
     assert!(resumed.next_fire_at.is_some());
     old_service.tick(offline).await;
+    assert!(fixture.probe.requests.lock().unwrap().is_empty());
+}
+
+#[actix_web::test]
+async fn stopped_loop_reports_only_blocked_pending_inbox_work() {
+    use bamboo_domain::{ActorActivationClaim, ActorDirectoryPort, SessionMessageEnvelope};
+
+    let fixture = Fixture::new().await;
+    let state = &fixture.state;
+    fixture.start().await;
+    state
+        .apply_paced_loop(SESSION_ID, PacedLoopCommand::Stop)
+        .await
+        .unwrap();
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(crate::routes::agent_routes),
+    )
+    .await;
+    let status = || async {
+        let request = test::TestRequest::get()
+            .uri(&format!("/api/v1/sessions/{SESSION_ID}/loop"))
+            .to_request();
+        let body: Value = test::call_and_read_body_json(&app, request).await;
+        assert_eq!(body["loop"]["state"], "stopped");
+        assert!(body["loop"]["next_fire_at"].is_null());
+        body["loop"].clone()
+    };
+    let stopped = status().await;
+    assert!(stopped.get("inbox_attention").is_none());
+    let session = fixture.session().await;
+    let now = chrono::Utc::now() - TimeDelta::minutes(2);
+    let lease = state
+        .session_store
+        .claim_root_activation_observed(
+            &ActorActivationClaim {
+                actor_id: SESSION_ID.into(),
+                run_id: "interrupted-loop-run".into(),
+                lease_owner: "fixture".into(),
+                lease_expires_at: now + TimeDelta::minutes(1),
+                inbox_generation: 0,
+                placement_ref: None,
+                now,
+            },
+            &session,
+        )
+        .await
+        .unwrap();
+    state
+        .session_store
+        .start_activation(&lease.fence(), now)
+        .await
+        .unwrap();
+
+    let directory = state.app_data_dir.join("sessions").join(SESSION_ID);
+    let presentation = directory.join("metadata.json");
+    let original = tokio::fs::read(&presentation).await.unwrap();
+    let mut gap: Value = serde_json::from_slice(&original).unwrap();
+    gap["base_metadata_version"] = session.metadata_version.into();
+    gap["metadata_version"] = (session.metadata_version + 2).into();
+    let gap = serde_json::to_vec(&gap).unwrap();
+    tokio::fs::write(&presentation, &gap).await.unwrap();
+    assert_eq!(status().await, stopped, "no pending wake");
+
+    tokio::fs::write(&presentation, &original).await.unwrap();
+    let inbox = &state.session_inbox;
+    inbox
+        .deliver_with_activation_intent(
+            &SessionMessageEnvelope::user_input(SESSION_ID, "queued follow-up"),
+            bamboo_domain::SessionActivationPolicy::RespectSpecificWait,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(status().await, stopped, "no revision gap");
+    tokio::fs::write(&presentation, &gap).await.unwrap();
+    let before = inbox.inspect(SESSION_ID).await.unwrap();
+    assert!(before.activation_pending());
+    let observed = fixture.session().await;
+    let loop_id = fixture.loop_state().await.id;
+    for (generation, at) in [(loop_id, now), (uuid::Uuid::new_v4(), chrono::Utc::now())] {
+        assert!(
+            state
+                .paced_loops
+                .inbox_attention(&observed, generation, &state.session_activation_router, at,)
+                .await
+                .is_none(),
+            "a live lease or superseded loop must not report a block"
+        );
+    }
+    let mut expected = stopped.clone();
+    expected["inbox_attention"] = json!("blocked_activation");
+    assert_eq!(status().await, expected);
+    assert_eq!(status().await, expected);
+    assert_eq!(inbox.inspect(SESSION_ID).await.unwrap(), before);
+    assert_eq!(tokio::fs::read(&presentation).await.unwrap(), gap);
+    tokio::fs::write(&presentation, &original).await.unwrap();
+    assert_eq!(status().await, stopped, "repair cleared the indication");
+    tokio::fs::write(&presentation, &gap).await.unwrap();
+    let _owner = state
+        .session_activation_router
+        .register_run(SESSION_ID, "local-owner")
+        .await
+        .unwrap();
+    assert_eq!(
+        status().await,
+        stopped,
+        "a local owner can consume the message"
+    );
     assert!(fixture.probe.requests.lock().unwrap().is_empty());
 }
