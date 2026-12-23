@@ -153,6 +153,8 @@ fn invalid(message: &'static str) -> ToolError {
     ToolError::InvalidArguments(message.into())
 }
 
+// Never reveal whether a target exists or which Project it belongs to.
+pub(super) const CHAT_TARGET_HINT: &str = "SubAgent chat targets require a direct Child ActorId. Project Managers use project_manager_work followup_sessions for independent Workers. Supervisors use work_project_manager send to reach the Manager. Use the Ticket for tracked work.";
 pub(super) const WAIT_TARGET_HINT: &str = "SubAgent wait target must be an available direct Child. For commands, use write_stdin with the session_id from exec_command.";
 
 fn delivery_schema() -> Value {
@@ -1277,7 +1279,8 @@ pub(super) fn finish(
         // Keep all other argument failures redacted at the facade boundary.
         Err(ToolError::InvalidArguments(message))
             if projection == Projection::Chat
-                && (message == MODEL_NOT_ADMITTED_ERROR
+                && (message == CHAT_TARGET_HINT
+                    || message == MODEL_NOT_ADMITTED_ERROR
                     || message == bamboo_orchestration::work_lifetime::UNSUPPORTED_CHILD_TOTAL
                     || message == bamboo_domain::ChildContextPacketError::Budget.to_string()) =>
         {

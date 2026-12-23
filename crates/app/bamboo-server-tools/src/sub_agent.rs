@@ -2508,7 +2508,14 @@ impl SubAgentTool {
                         gate,
                     )
                     .await
-                    .map_err(tool_error_from_child_session)?;
+                    .map_err(|error| match error {
+                        ChildSessionError::NotFound(_)
+                        | ChildSessionError::NotChildSession(_)
+                        | ChildSessionError::NotChildOfParent { .. } => {
+                            ToolError::InvalidArguments(facade::CHAT_TARGET_HINT.into())
+                        }
+                        other => tool_error_from_child_session(other),
+                    })?;
                     return tool_result(receipt).map(ToolOutcome::Completed);
                 }
                 let result = child_session::send_message_to_child_action_with_gate(
