@@ -21,6 +21,7 @@ pub mod owned_tree;
 pub mod planner_artifact;
 pub(crate) mod result_projection;
 mod shared_workspace;
+mod terminal_wait;
 pub mod ticket_creator;
 
 #[cfg(test)]
@@ -49,6 +50,7 @@ pub use result_projection::{
     unavailable_child_result, MAX_CHILD_RESULT_BYTES, MAX_RECOVERABLE_RESULT_BYTES,
 };
 pub use shared_workspace::resolve_shared_child_workspace;
+pub use terminal_wait::terminal_wait_observations;
 
 /// One idle assignment to an existing resident. Both the workspace and task
 /// are part of the same durable tool call.

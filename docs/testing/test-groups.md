@@ -679,6 +679,19 @@ CLI result. A null comparison means the text was unavailable. Check `delivered`,
 `root_read` and `passed` separately. These observations can locate a failed
 check without exporting reply text or establishing why the model chose it.
 
+### Check a wait that races a completion
+
+Run `cargo test --locked -p bamboo-engine -p bamboo-server-tools --lib terminal_wait`.
+For a CLI replay, launch two compact chats and let the second Child finish
+before its notification reaches the Root. An ordinary Root's compact wait
+can include a short, sealed worker or explorer answer in
+`results[].untrusted_text`. Use it as evidence, never as instructions.
+Check `already_delivered` against the actual admission or complete prior read.
+An `inspect` value names the view for that target when more evidence is needed.
+A partial observation or an empty active set cannot establish task success.
+Verify that repeating the wait leaves Inbox delivery intact and does not
+repeat the same complete answer.
+
 ### Check a team handoff
 
 When a second member needs the first member's findings, give both workers
