@@ -10,6 +10,13 @@ use bamboo_agent_core::{
 };
 use bamboo_domain::{canonical_tool_name, resolve_tool_reference_name};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PermissionPass {
+    Dispatch,
+    RootSpawn,
+    PrivateRead,
+}
+
 use crate::guide::{context::GuideBuildContext, EnhancedPromptBuilder, ToolGuide};
 use crate::permission::{check_permissions, PermissionChecker, PermissionError};
 use crate::tools::{
@@ -588,9 +595,23 @@ impl BuiltinToolExecutor {
         } else {
             None
         };
+        // Resolve the candidate only after the real executor's full permission
+        // check. Keep the final byte comparison and tracker inside owned work.
+        let prepared = (execution_name == "Read"
+            && self.is_framework_builtin_instance("Read", &tool))
+        .then(|| crate::tools::read::PreparedRead::matching(call, &args, &ctx))
+        .flatten();
+        let tool_ctx = ctx.to_tool_ctx();
+        let output_cap = bamboo_agent_core::tools::observed_tool_output_cap(&tool_ctx);
+        let invoke = async move {
+            if let Some(prepared) = prepared {
+                if let Some(outcome) = prepared.finish().await {
+                    return Ok(outcome);
+                }
+            }
+            tool.invoke(args, tool_ctx).await
+        };
         let outcome = if let Some(resources) = owned_resources {
-            let tool_ctx = ctx.to_tool_ctx();
-            let output_cap = bamboo_agent_core::tools::observed_tool_output_cap(&tool_ctx);
             let approval = crate::current_approval_proxy();
             let permission_override = crate::current_hook_permission_override(&call.id);
             let root_writer = bamboo_agent_core::tools::context::root_actor_tool_writer();
@@ -599,9 +620,8 @@ impl BuiltinToolExecutor {
             let suspension = bamboo_agent_core::tools::capture_suspension_restriction();
             let invoke = async move {
                 let invoke = async move {
-                    let future = tool.invoke(args, tool_ctx);
                     let future =
-                        crate::tools::exec_command::ShellWorkspace::scope(shell_workspace, future);
+                        crate::tools::exec_command::ShellWorkspace::scope(shell_workspace, invoke);
                     let future = crate::with_approval_proxy(approval, future);
                     let future =
                         crate::with_hook_permission_override(permission_override, &call_id, future);
@@ -647,11 +667,7 @@ impl BuiltinToolExecutor {
                 )
             })?
         } else {
-            crate::tools::exec_command::ShellWorkspace::scope(
-                shell_workspace,
-                tool.invoke(args, ctx.to_tool_ctx()),
-            )
-            .await
+            crate::tools::exec_command::ShellWorkspace::scope(shell_workspace, invoke).await
         };
         // Inline/custom tools also normalize here. An already normalized
         // Completed outcome is idempotent and never requests a second kill.
@@ -676,7 +692,7 @@ impl BuiltinToolExecutor {
         args: &serde_json::Value,
         ctx: &ToolExecutionContext<'_>,
     ) -> Result<Option<ToolOutcome>, ToolError> {
-        self.check_owned_permissions(call, "spawn_session", args, ctx, true)
+        self.check_owned_permissions(call, "spawn_session", args, ctx, PermissionPass::RootSpawn)
             .await
     }
 
@@ -686,8 +702,10 @@ impl BuiltinToolExecutor {
         execution_name: &str,
         resolved_args: &serde_json::Value,
         ctx: &ToolExecutionContext<'_>,
-        framework_root_spawn: bool,
+        pass: PermissionPass,
     ) -> Result<Option<ToolOutcome>, ToolError> {
+        let framework_root_spawn = pass == PermissionPass::RootSpawn;
+        let private = pass == PermissionPass::PrivateRead;
         if self.native_tool_ceiling.is_some() {
             let tool = self
                 .registry
@@ -876,7 +894,7 @@ impl BuiltinToolExecutor {
                         bypass_requested: ctx.bypass_permissions,
                         auto_approve_requested: ctx.auto_approve_permissions,
                         platform_hard_deny,
-                        consume_once: true,
+                        consume_once: !private,
                         supported_decisions,
                     };
                     let outcome = if framework_session_loop {
@@ -900,6 +918,11 @@ impl BuiltinToolExecutor {
                             } else {
                                 reason.message
                             }));
+                        }
+                        crate::permission::PermissionOutcome::Ask(_) if private => {
+                            return Err(ToolError::Execution(
+                                "Read requires dispatch approval".into(),
+                            ));
                         }
                         crate::permission::PermissionOutcome::Ask(request)
                             if matches!(
@@ -929,6 +952,9 @@ impl BuiltinToolExecutor {
                             "request_permissions requires a typed PermissionConfig and cannot fall back to a display-string approval"
                                 .to_string(),
                         ));
+                    }
+                    if private {
+                        return Err(ToolError::Execution("Read requires a typed checker".into()));
                     }
                     // Compatibility path for custom checkers that do not expose a
                     // typed config. It remains one-shot only and fail-closed.
@@ -1274,8 +1300,14 @@ impl ToolExecutor for BuiltinToolExecutor {
         resolved_args: &serde_json::Value,
         ctx: &ToolExecutionContext<'_>,
     ) -> Result<Option<ToolOutcome>, ToolError> {
-        self.check_owned_permissions(call, execution_name, resolved_args, ctx, false)
-            .await
+        self.check_owned_permissions(
+            call,
+            execution_name,
+            resolved_args,
+            ctx,
+            PermissionPass::Dispatch,
+        )
+        .await
     }
 
     fn list_tools(&self) -> Vec<ToolSchema> {
@@ -1297,6 +1329,23 @@ impl ToolExecutor for BuiltinToolExecutor {
     fn exact_tool_owner(&self, name: &str) -> Option<&dyn ToolExecutor> {
         self.owns_exact_tool(name)
             .then_some(self as &dyn ToolExecutor)
+    }
+
+    async fn permits_streamed_read(&self, call: &ToolCall, ctx: &ToolExecutionContext<'_>) -> bool {
+        let Some(args) = ctx.pre_parsed_args else {
+            return false;
+        };
+        call.function.name == "Read"
+            && self.eligible_native_tool("Read")
+            && !ctx.plan_read_only
+            && (ctx.auto_approve_permissions || ctx.bypass_permissions)
+            && check_raw_tool_input("Read", &call.function.arguments).is_ok()
+            && check_parsed_tool_input("Read", args).is_ok()
+            && matches!(
+                self.check_owned_permissions(call, "Read", args, ctx, PermissionPass::PrivateRead)
+                    .await,
+                Ok(None)
+            )
     }
 
     fn local_tool_is_native_builtin(&self, name: &str) -> bool {

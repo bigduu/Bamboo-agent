@@ -7,10 +7,11 @@ use bamboo_agent_core::tools::{
 };
 use bamboo_agent_core::Session;
 use bamboo_domain::{
-    resolve_disabled_tool_reference_name, CapabilityLoadingMode, ClassifiedToolSchema,
-    EffectiveCallableSet, SessionKind, PACED_LOOP_WAKEUP_TOOL_NAME, SESSION_COORDINATION_TOOL_NAME,
-    SESSION_LOOP_TOOL_NAME,
+    resolve_disabled_tool_reference_name, ClassifiedToolSchema, SessionKind,
+    PACED_LOOP_WAKEUP_TOOL_NAME, SESSION_COORDINATION_TOOL_NAME, SESSION_LOOP_TOOL_NAME,
 };
+#[cfg(test)]
+use bamboo_domain::{CapabilityLoadingMode, EffectiveCallableSet};
 #[cfg(test)]
 use bamboo_skills::runtime_metadata::{
     SKILL_RUNTIME_SELECTED_SKILL_IDS_KEY, SKILL_RUNTIME_SELECTION_SOURCE_KEY,
@@ -121,14 +122,9 @@ pub(crate) fn resolve_available_tool_schemas_for_session(
 }
 
 fn model_tool_schemas(catalog: Vec<ClassifiedToolSchema>) -> Vec<ToolSchema> {
-    let effective = EffectiveCallableSet::from_catalog(
-        &catalog,
-        CapabilityLoadingMode::LegacyFullCatalog,
-        std::iter::empty::<&str>(),
-    );
     catalog
         .into_iter()
-        .filter(|entry| effective.contains_execution_name(entry.execution_name()))
+        .filter(ClassifiedToolSchema::is_model_visible)
         .map(ClassifiedToolSchema::into_schema)
         .collect()
 }
@@ -215,7 +211,10 @@ pub(crate) fn authorized_catalog(
     tool_schemas.retain(|schema| {
         let name = schema.function.name.as_str();
         !framework.contains_key(name)
-            && !matches!(name, "spawn_session" | SESSION_COORDINATION_TOOL_NAME)
+            && !matches!(
+                name,
+                "spawn_session" | SESSION_COORDINATION_TOOL_NAME | "team_board"
+            )
             && !((session.model_orchestration_only_enabled() || session.kind == SessionKind::Child)
                 && SessionToolKind::from_execution_name(name).is_some())
     });
@@ -228,10 +227,11 @@ pub(crate) fn authorized_catalog(
         // ambient Builtin Read/Write schema. Keep catalog and executor identical.
         tool_schemas = tools.list_tools();
         tool_schemas.retain_mut(|schema| {
-            if schema.function.name != SESSION_COORDINATION_TOOL_NAME {
+            let name = schema.function.name.as_str();
+            if !matches!(name, SESSION_COORDINATION_TOOL_NAME | "team_board") {
                 return true;
             }
-            let Some(proof) = framework.get(SESSION_COORDINATION_TOOL_NAME) else {
+            let Some(proof) = framework.get(name) else {
                 return false;
             };
             *schema = proof.schema();

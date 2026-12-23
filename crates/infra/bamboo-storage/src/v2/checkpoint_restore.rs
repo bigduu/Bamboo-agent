@@ -78,8 +78,10 @@ impl SessionStoreV2 {
         current.messages.truncate(keep);
         current.clear_derived_context_state();
         current.updated_at = Utc::now();
-        let mut save =
-            boxed_for_debug(|| self.read_full_save_state(&current, &guards, None, None)).await?;
+        let mut save = boxed_for_debug(|| {
+            self.read_full_save_state(Box::new(current.clone()), &guards, None, None, None)
+        })
+        .await?;
         boxed_for_debug(|| Self::reconcile_full_save(&mut save, &guards)).await?;
         if serde_json::to_value(&save.candidate.messages)?
             != serde_json::to_value(&current.messages)?

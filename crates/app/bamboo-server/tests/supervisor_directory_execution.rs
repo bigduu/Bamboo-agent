@@ -107,7 +107,7 @@ impl Assembly {
         let call = tool_call(args);
         let (tx, _rx) = tokio::sync::mpsc::channel(16);
         let tools = self.state.tools_for(ToolSurface::Root);
-        let schemas = tools.list_tools();
+        let schemas = std::sync::Arc::<[_]>::from(tools.list_tools());
         if args_is_directory(&call) {
             assert_eq!(
                 tools.call_parallel_classification(&call),

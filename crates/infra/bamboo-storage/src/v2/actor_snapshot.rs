@@ -559,7 +559,14 @@ mod supported {
             };
         let mut side = side_bytes
             .as_ref()
-            .map(|bytes| decode::<Identity>(bytes).map(Identity::session))
+            .map(|bytes| {
+                if super::super::joint_runtime::linked(bytes) {
+                    super::super::joint_runtime::identity(bytes)
+                        .map_err(|_| Error::InconsistentAuthority)
+                } else {
+                    decode::<Identity>(bytes).map(Identity::session)
+                }
+            })
             .transpose()?;
         let local_task = if v2 {
             side_bytes.as_ref().and_then(|bytes| {

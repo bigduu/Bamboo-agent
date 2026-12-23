@@ -303,7 +303,7 @@ impl LoadSkillTool {
             // tool permission gate. The current ToolExecutor surface has no
             // authorization-only check or immutable policy revision, so a raw
             // cache hit could bypass an allow -> deny/approval policy change.
-            let available = tools.list_tools();
+            let available = std::sync::Arc::<[_]>::from(tools.list_tools());
             let canonical_provider = bamboo_tools::exposure::canonical_tool_name(&declaration.tool);
             if !available.iter().any(|schema| {
                 bamboo_tools::exposure::canonical_tool_name(&schema.function.name)

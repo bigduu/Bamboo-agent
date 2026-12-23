@@ -274,6 +274,37 @@ mod tests {
     use serde_json::json;
 
     #[tokio::test]
+    async fn budget_gauge_is_lossy_only_for_busy_or_retired_runs() {
+        let runner = AgentRunner::new();
+        let id = runner.run_id.clone();
+        let gate = runner.event_publication.clone();
+        let registry = RwLock::new(HashMap::from([("root".to_string(), runner)]));
+        let (tx, mut rx) = broadcast::channel(4);
+        let send = |run: &str, gate: &Arc<_>, total_tokens| {
+            let usage = bamboo_agent_core::agent::events::TokenBudgetUsage {
+                total_tokens,
+                ..Default::default()
+            };
+            publish_budget_gauge(&registry, "root", run, gate, &tx, usage)
+        };
+        assert!(send(&id, &gate, 1));
+        assert!(
+            matches!(rx.try_recv().unwrap(), AgentEvent::TokenBudgetUpdated { usage } if usage.total_tokens == 1)
+        );
+        let reader = registry.read().await;
+        assert!(send(&id, &gate, 2));
+        drop(reader);
+        assert!(!send("wrong-run", &gate, 3));
+        assert!(!send(&id, &Arc::default(), 4));
+        gate.retire().await;
+        assert!(!send(&id, &gate, 5));
+        assert!(rx.try_recv().is_err());
+        let reader = registry.read().await;
+        assert!(matches!(&reader["root"].last_budget_event,
+            Some(AgentEvent::TokenBudgetUpdated { usage }) if usage.total_tokens == 1));
+    }
+
+    #[tokio::test]
     async fn generic_forwarder_projects_native_download_without_changing_ordinary_results() {
         let session_id = "generic-download-display";
         let (broadcast_tx, mut broadcast_rx) = broadcast::channel(16);
@@ -710,6 +741,32 @@ pub fn create_event_forwarder_with_history_commit_barrier(
     )
 }
 
+/// Local display state shares the subscriber snapshot boundary, without
+/// taking the physical Session writer. A busy registry can skip a sample.
+/// The publication fence and run identity still exclude delayed producers.
+pub fn publish_budget_gauge(
+    runners: &RwLock<HashMap<String, AgentRunner>>,
+    session_id: &str,
+    run_id: &str,
+    publication: &Arc<super::event_publication::EventPublication>,
+    tx: &broadcast::Sender<AgentEvent>,
+    usage: bamboo_agent_core::agent::events::TokenBudgetUsage,
+) -> bool {
+    let Ok(mut registry) = runners.try_write() else {
+        return true;
+    };
+    let Some(runner) = registry.get_mut(session_id).filter(|runner| {
+        runner.run_id == run_id && Arc::ptr_eq(publication, &runner.event_publication)
+    }) else {
+        return false;
+    };
+    publication.publish(|| {
+        let event = AgentEvent::TokenBudgetUpdated { usage };
+        runner.last_budget_event = Some(event.clone());
+        let _ = tx.send(event);
+    })
+}
+
 enum PreparedForwardedEvent {
     Root(PreparedRootActorEvent),
     Session(Option<ReservedSessionAccountEvent>),
@@ -1062,6 +1119,19 @@ pub(crate) fn create_event_forwarder_for_account(
         let mut tool_event_display = bamboo_agent_core::NativeToolEventDisplay::default();
         while let Some(event) = mpsc_rx.recv().await {
             match &event {
+                AgentEvent::TokenBudgetUpdated { usage } => {
+                    if !publish_budget_gauge(
+                        &runners,
+                        &session_id,
+                        &run_id,
+                        &publication,
+                        &broadcast_tx,
+                        usage.clone(),
+                    ) {
+                        return;
+                    }
+                    continue;
+                }
                 AgentEvent::VisibleMessageStart {
                     message_id,
                     created_at,
@@ -1087,8 +1157,7 @@ pub(crate) fn create_event_forwarder_for_account(
             let needs_runner_update = event.is_replayable_session_state()
                 || matches!(
                     &event,
-                    AgentEvent::TokenBudgetUpdated { .. }
-                        | AgentEvent::ToolStart { .. }
+                    AgentEvent::ToolStart { .. }
                         | AgentEvent::ToolLifecycle { .. }
                         | AgentEvent::RunnerProgress { .. }
                 );
@@ -1153,9 +1222,6 @@ pub(crate) fn create_event_forwarder_for_account(
                                     runner.push_critical_event(event.clone());
                                 }
                                 match &event {
-                                    AgentEvent::TokenBudgetUpdated { .. } => {
-                                        runner.last_budget_event = Some(event.clone())
-                                    }
                                     AgentEvent::ToolStart { tool_name, .. } => {
                                         runner.last_tool_name = Some(tool_name.clone());
                                         runner.last_tool_phase = Some("begin".into());

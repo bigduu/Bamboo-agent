@@ -79,6 +79,19 @@ pub(crate) struct StableFileRead {
 }
 
 impl StableFileRead {
+    pub(super) fn from_bytes(metadata: &std::fs::Metadata, bytes: Vec<u8>) -> Self {
+        Self {
+            snapshot: snapshot_from_bytes(metadata, &bytes),
+            bytes,
+        }
+    }
+
+    pub(super) fn matches_metadata(&self, metadata: &std::fs::Metadata) -> bool {
+        metadata.is_file()
+            && metadata.len() == self.snapshot.size_bytes
+            && modified_ns(metadata) == self.snapshot.modified_ns
+    }
+
     pub(crate) fn bytes(&self) -> &[u8] {
         &self.bytes
     }
@@ -125,7 +138,7 @@ fn tracker() -> &'static DashMap<String, Arc<Mutex<SessionReads>>> {
     TRACKER.get_or_init(DashMap::new)
 }
 
-async fn normalize_path(path: &str) -> String {
+pub(crate) async fn normalize_path(path: &str) -> String {
     let original = PathBuf::from(path);
     if let Ok(canonical) = tokio::fs::canonicalize(&original).await {
         return canonical.to_string_lossy().into_owned();
@@ -202,7 +215,7 @@ fn read_bounded(path: &str, expected_size: usize, max_bytes: u64) -> io::Result<
     Ok(bytes)
 }
 
-fn matches_bounded(path: &str, expected: &[u8], max_bytes: u64) -> io::Result<bool> {
+pub(super) fn matches_bounded(path: &str, expected: &[u8], max_bytes: u64) -> io::Result<bool> {
     let mut reader = std::fs::File::open(path)?.take(max_bytes.saturating_add(1));
     let mut buffer = [0; 64 * 1024];
     let mut offset = 0;
@@ -266,10 +279,7 @@ fn capture_stable_file(path: &str, max_bytes: u64) -> io::Result<StableFileRead>
         let matches = matches_bounded(path, &first, max_bytes)?;
         let after = std::fs::metadata(path)?;
         if matches && metadata_matches(&middle, &after) {
-            return Ok(StableFileRead {
-                snapshot: snapshot_from_bytes(&after, &first),
-                bytes: first,
-            });
+            return Ok(StableFileRead::from_bytes(&after, first));
         }
     }
 

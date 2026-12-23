@@ -161,6 +161,7 @@ async fn refresh_round_boundary_inner(
     ),
     AgentError,
 > {
+    let started = std::time::Instant::now();
     let execution_id = observation_target.map(|(execution_id, _)| execution_id);
     if let Some(notifications) = config.session_activation_notifications.as_ref() {
         let mut receiver = notifications.lock();
@@ -204,35 +205,44 @@ async fn refresh_round_boundary_inner(
         host.refresh_runtime_scope(session, execution_id).await?;
     }
 
-    let (turn_refresh, observation) =
-        if let Some((execution_id, continuing_run)) = observation_target {
-            super::state_bridge::refresh_turn_boundary_with_observation(
+    let hosts = started.elapsed();
+    let observed = match observation_target {
+        Some((execution_id, true)) => {
+            super::state_bridge::observe_empty_root_turn(session, config, execution_id).await?
+        }
+        _ => None,
+    };
+    let authority_checked = observed.is_some();
+    let (turn_refresh, observation) = if let Some(observed) = observed {
+        observed
+    } else if let Some((execution_id, continuing_run)) = observation_target {
+        super::state_bridge::refresh_turn_boundary_with_observation(
+            session,
+            config.storage.as_ref(),
+            config.persistence.as_ref(),
+            config.session_inbox.as_ref(),
+            config.guidance_active_run_id.as_deref(),
+            execution_id,
+            if continuing_run {
+                super::state_bridge::InboxAdmissionBoundary::ProviderTurn
+            } else {
+                super::state_bridge::InboxAdmissionBoundary::ProviderStartup
+            },
+        )
+        .await
+    } else {
+        (
+            super::state_bridge::refresh_turn_boundary_with_inbox_for_run(
                 session,
                 config.storage.as_ref(),
                 config.persistence.as_ref(),
                 config.session_inbox.as_ref(),
                 config.guidance_active_run_id.as_deref(),
-                execution_id,
-                if continuing_run {
-                    super::state_bridge::InboxAdmissionBoundary::ProviderTurn
-                } else {
-                    super::state_bridge::InboxAdmissionBoundary::ProviderStartup
-                },
             )
-            .await
-        } else {
-            (
-                super::state_bridge::refresh_turn_boundary_with_inbox_for_run(
-                    session,
-                    config.storage.as_ref(),
-                    config.persistence.as_ref(),
-                    config.session_inbox.as_ref(),
-                    config.guidance_active_run_id.as_deref(),
-                )
-                .await,
-                Default::default(),
-            )
-        };
+            .await,
+            Default::default(),
+        )
+    };
     if turn_refresh.merged > 0 {
         tracing::debug!(
             session_id = %session.id,
@@ -271,8 +281,11 @@ async fn refresh_round_boundary_inner(
     // A host may tighten Root authority during the prior round's final tool.
     // Refresh its bounded durable proof before prompt/catalog construction so
     // the next provider request cannot advertise an already-revoked tool.
-    super::state_bridge::refresh_round_root_tool_authority(session, config.storage.as_ref())
-        .await?;
+    if !authority_checked {
+        super::state_bridge::refresh_round_root_tool_authority(session, config.storage.as_ref())
+            .await?;
+    }
+    let controls = started.elapsed();
 
     ensure_not_cancelled(
         cancel_token,
@@ -290,6 +303,12 @@ async fn refresh_round_boundary_inner(
         config.storage.as_deref(),
     )
     .await?;
+
+    tracing::debug!(target: "bamboo.session_persistence", phase="provider_turn_boundary",
+        single_read=authority_checked, hosts_us=hosts.as_micros() as u64,
+        controls_us=(controls-hosts).as_micros() as u64,
+        context_us=(started.elapsed()-controls).as_micros() as u64,
+        "Provider turn prepared");
 
     // Preserve the existing post-refresh observation point as well: a cancel
     // that arrives while context I/O is in flight must still stop before the

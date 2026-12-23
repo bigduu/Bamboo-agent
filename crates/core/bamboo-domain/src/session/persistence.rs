@@ -226,6 +226,18 @@ pub trait RuntimeSessionPersistence: Send + Sync {
             .await
     }
 
+    /// An optional relaxation for read-only Root statistics. Errors, stops,
+    /// effectful and final responses always use commit_model_call_usage.
+    async fn publish_observation_usage(
+        &self,
+        session_id: &str,
+        session_birth: chrono::DateTime<chrono::Utc>,
+        call: crate::ProviderModelCallUsage,
+    ) -> io::Result<()> {
+        self.commit_model_call_usage(session_id, session_birth, call)
+            .await
+    }
+
     /// Whether this execution has a bound Root writer and durable usage storage.
     fn records_root_model_call_usage(&self) -> bool {
         false
@@ -683,6 +695,18 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         ))
     }
 
+    /// Read control state only when this writer can prove an empty
+    /// unselected Inbox and validate the exact provider turn's authority.
+    async fn observe_empty_root_turn(
+        &self,
+        _session: &Session,
+        _storage: &Arc<dyn crate::storage::Storage>,
+        _inbox: Arc<dyn crate::SessionInboxPort>,
+        _active_run_id: Option<&str>,
+    ) -> io::Result<Option<Box<Session>>> {
+        Ok(None)
+    }
+
     async fn admit_root_inbox(
         &self,
         _session: &mut Session,
@@ -925,6 +949,17 @@ impl<T: RuntimeSessionPersistence + ?Sized> RuntimeSessionPersistence for Arc<T>
     ) -> io::Result<()> {
         (**self)
             .commit_model_call_usage(session_id, session_birth, call)
+            .await
+    }
+
+    async fn publish_observation_usage(
+        &self,
+        session_id: &str,
+        session_birth: chrono::DateTime<chrono::Utc>,
+        call: crate::ProviderModelCallUsage,
+    ) -> io::Result<()> {
+        (**self)
+            .publish_observation_usage(session_id, session_birth, call)
             .await
     }
 
@@ -1186,6 +1221,18 @@ impl<T: RuntimeSessionPersistence + ?Sized> RuntimeSessionPersistence for Arc<T>
     ) -> io::Result<crate::Message> {
         (**self)
             .admit_root_runtime_startup(session, inbox, startup, run_id)
+            .await
+    }
+
+    async fn observe_empty_root_turn(
+        &self,
+        session: &Session,
+        storage: &Arc<dyn crate::storage::Storage>,
+        inbox: Arc<dyn crate::SessionInboxPort>,
+        active_run_id: Option<&str>,
+    ) -> io::Result<Option<Box<Session>>> {
+        (**self)
+            .observe_empty_root_turn(session, storage, inbox, active_run_id)
             .await
     }
 

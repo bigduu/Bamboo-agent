@@ -190,6 +190,37 @@ async fn child_proof_rebinds_complete_outer_deny_ask_and_single_native_evaluatio
 }
 
 #[tokio::test]
+async fn team_board_discovery_respects_local_child_ceilings() {
+    use crate::runtime::runner::session_setup::tool_schemas::resolve_available_tool_schemas_for_session;
+    let f = Fixture::new().await;
+    let host = FixtureTools::new(&["team_board"]);
+    let config = crate::runtime::config::AgentLoopConfig {
+        // Even a shared catalog containing the parent's real schema grants nothing.
+        additional_tool_schemas: host.list_tools(),
+        ..Default::default()
+    };
+    let offered = |child: &Session, disabled: &[String]| {
+        let tools = local(&f, child, host.clone(), &[], disabled);
+        let schemas = resolve_available_tool_schemas_for_session(&config, &tools, child);
+        schemas.iter().any(|s| s.function.name == "team_board")
+    };
+    assert!(offered(&f.child, &[]));
+    assert!(!offered(&f.child, &["team_board".into()]));
+    let mut named = f.child.clone();
+    named.metadata.insert(
+        crate::session_app::child_session::named_profile::NAMED_PROFILE_BINDING_KEY.into(),
+        "fixture".into(),
+    );
+    assert!(!offered(&named, &[]));
+    let mut readonly = f.child.clone();
+    readonly
+        .agent_runtime_state
+        .get_or_insert_default()
+        .read_only = true;
+    assert!(!offered(&readonly, &[]));
+}
+
+#[tokio::test]
 async fn framework_ports_preserve_readonly_strict_profile_ticket_and_disabled_boundaries() {
     let f = Fixture::new().await;
     let host = FixtureTools::new(&Kind::ALL.map(Kind::execution_name));

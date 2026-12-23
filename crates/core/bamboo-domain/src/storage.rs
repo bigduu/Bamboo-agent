@@ -249,6 +249,20 @@ pub struct SummarySegment {
     pub content: String,
 }
 
+/// Atomic ordinary Root checkpoint. The writer holds the physical lock from
+/// validating the complete read version through publication. Discard and
+/// reconcile any stale preparation against the locked canonical state.
+/// The writer owns the candidate. Only the confirmed view can return to the runner.
+#[async_trait::async_trait]
+pub trait RootCheckpointWriter: Send + Sync {
+    async fn checkpoint_running_root(
+        &self,
+        owner: &RootActorRuntimeWrite,
+        candidate: Box<Session>,
+        publish: RootActorRuntimePublisher,
+    ) -> std::io::Result<Box<Session>>;
+}
+
 /// Trait for session storage backends.
 ///
 /// Provides an abstract interface for persisting and retrieving session data.
@@ -256,6 +270,11 @@ pub struct SummarySegment {
 /// (e.g., JSONL files, databases, cloud storage).
 #[async_trait::async_trait]
 pub trait Storage: Send + Sync {
+    /// Backends without an atomic checkpoint retain the merge coordinator.
+    fn root_checkpoint_writer(&self) -> Option<&dyn RootCheckpointWriter> {
+        None
+    }
+
     /// Optional derived data, isolated from session export and transcript reads.
     async fn load_summary_segments(
         &self,
@@ -482,6 +501,16 @@ pub trait Storage: Send + Sync {
             std::io::ErrorKind::Unsupported,
             "storage backend does not support Root model call usage",
         ))
+    }
+
+    /// Successful native observation counters may lose their directory entry
+    /// on power loss. Backends without this distinction stay fully durable.
+    async fn publish_root_observation_usage(
+        &self,
+        owner: &RootActorRuntimeWrite,
+        call: crate::ProviderModelCallUsage,
+    ) -> std::io::Result<()> {
+        self.commit_root_model_call_usage(owner, call).await
     }
 
     /// Publish a synchronous runtime event through the same current-owner
@@ -1251,6 +1280,19 @@ pub trait Storage: Send + Sync {
         session_id: &str,
     ) -> std::io::Result<Option<Session>> {
         self.load_session(session_id).await
+    }
+
+    /// Fresh permission and tool authority read. A bound execution may reuse
+    /// decoding work from a checkpoint or receipt, never a prior grant.
+    async fn load_tool_control_plane(
+        &self,
+        session_id: &str,
+        _owner: Option<&RootActorRuntimeWrite>,
+    ) -> std::io::Result<Option<std::sync::Arc<Session>>> {
+        Ok(self
+            .load_runtime_control_plane(session_id)
+            .await?
+            .map(std::sync::Arc::new))
     }
 
     /// Load the Task view without requiring a full runtime or history read.
