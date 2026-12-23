@@ -102,24 +102,16 @@ impl TicketService {
         if occupied >= capacity {
             return Ok(ClaimDecision::CapacityBlocked { occupied, capacity });
         }
+        let mut objectives = snapshot.objective_scope();
         let candidate = candidates
             .iter()
             .filter_map(|candidate| {
                 let work = snapshot.tickets.get(&candidate.work_id)?;
                 (work.kind == TicketKind::Work
                     && work.state == WorkState::Ready
-                    && !work.paused
-                    && !work.archived
+                    && objectives.is_open(work)
                     && work.active_assignment.is_none()
-                    && work.depends_on.iter().all(|id| {
-                        snapshot.tickets.get(id).is_some_and(|dependency| {
-                            dependency.state == WorkState::Accepted
-                                && dependency
-                                    .accepted_submission
-                                    .as_ref()
-                                    .is_some_and(|id| snapshot.submissions.contains_key(id))
-                        })
-                    }))
+                    && snapshot.dependencies_ready(work))
                 .then_some((work, candidate))
             })
             .min_by(|(a, _), (b, _)| (a.updated_seq, &a.id).cmp(&(b.updated_seq, &b.id)));
@@ -128,7 +120,7 @@ impl TicketService {
         };
         Ok(ClaimDecision::Prepared(Command {
             operation_id: operation_id.into(),
-            binding: snapshot.binding,
+            binding: snapshot.binding.clone(),
             expected_seq: snapshot.seq,
             expected_epoch: snapshot.authority_epoch,
             source: None,

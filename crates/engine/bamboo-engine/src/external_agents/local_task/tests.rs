@@ -339,6 +339,8 @@ impl Harness {
                 bamboo_storage::RootChildBudget {
                     max_descendants: config_value.subagents().max_descendants_per_root,
                     max_active: config_value.subagents().max_admitted_per_root,
+                    max_births: config_value.subagents().max_child_births_per_root,
+                    max_activations: config_value.subagents().max_child_activations_per_root,
                 },
             )
             .await
@@ -692,6 +694,85 @@ async fn terminal_runtime_native_preparation_refusal_does_not_create_ownerless_h
     assert!(lock(&harness.runner.executions).is_empty());
     assert!(crate::execution::ChildCompletionSource::from_committed_session(&current).is_none());
     harness.assert_no_worker_artifacts();
+}
+
+#[tokio::test]
+async fn native_root_admission_waiters_reuse_released_capacity_in_order() {
+    let gates = RootChildAdmissions {
+        limit: 1,
+        wait: Some(WAIT),
+        gates: Mutex::new(HashMap::new()),
+    };
+    let token = CancellationToken::new();
+    let held = gates.acquire("tree", &token).await.unwrap();
+    let cancelled = CancellationToken::new();
+    let abandoned = gates.acquire("tree", &cancelled);
+    tokio::pin!(abandoned);
+    assert!(futures::poll!(&mut abandoned).is_pending());
+    cancelled.cancel();
+    assert!(matches!(
+        abandoned.await,
+        Err(ChildPreparationError::RootWaitCancelled)
+    ));
+    let first = gates.acquire("tree", &token);
+    let second = gates.acquire("tree", &token);
+    tokio::pin!(first, second);
+    assert!(futures::poll!(&mut first).is_pending());
+    assert!(futures::poll!(&mut second).is_pending());
+    let other = gates.acquire("other", &token).await.unwrap();
+    drop(held);
+    let next = first.await.unwrap();
+    assert!(futures::poll!(&mut second).is_pending());
+    drop(next);
+    drop(second.await.unwrap());
+    drop(other);
+    let bounded = RootChildAdmissions {
+        limit: 1,
+        wait: Some(Duration::from_millis(5)),
+        gates: Mutex::new(HashMap::new()),
+    };
+    let held = bounded.acquire("tree", &token).await.unwrap();
+    assert!(matches!(
+        bounded.acquire("tree", &token).await,
+        Err(ChildPreparationError::RootAdmissionLimit)
+    ));
+    drop(held);
+    drop(bounded.acquire("tree", &token).await.unwrap());
+}
+
+#[tokio::test]
+async fn native_root_admission_stops_new_activations_after_credits_are_spent() {
+    let home = tempfile::tempdir().unwrap();
+    let mut control = ProviderControl::new();
+    let mut config = Config::default();
+    config.subagents_mut().max_child_activations_per_root = std::num::NonZeroU32::new(1);
+    let mut harness = Harness::open_configured(
+        home.path(),
+        &root_id(),
+        control.provider.clone(),
+        config,
+        Arc::new(EmptyTools),
+        Arc::new(EmptyCeiling),
+        false,
+    )
+    .await;
+    let first = harness.child("one", "first").await;
+    let second = harness.child("two", "second").await;
+    harness.launch(&first).await.unwrap();
+    control.next().await.complete("done");
+    let (id, status, _) = harness.completion().await;
+    assert_eq!((id, status), (first.id, "completed".into()));
+    let error = harness.launch(&second).await.unwrap_err();
+    assert!(
+        error.contains("cumulative Child activation budget"),
+        "{error}"
+    );
+    harness.assert_retryable_admission_refusal(&second).await;
+    assert!(matches!(
+        control.calls.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    harness.runner.shutdown().await.unwrap();
 }
 
 #[tokio::test]

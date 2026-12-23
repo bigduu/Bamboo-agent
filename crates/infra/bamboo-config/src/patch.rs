@@ -2377,6 +2377,32 @@ mod tests {
         .is_err());
     }
 
+    #[test]
+    fn cumulative_root_budgets_and_queue_timeout_are_optional_positive_and_clearable() {
+        for field in [
+            "max_child_births_per_root",
+            "max_child_activations_per_root",
+            "root_admission_wait_ms",
+        ] {
+            let current = Config::default();
+            assert!(serde_json::to_value(current.subagents())
+                .unwrap()
+                .get(field)
+                .is_none());
+            let configured = merge_and_deserialize(&current, json!({"subagents": {(field): 12}}));
+            assert_eq!(
+                serde_json::to_value(configured.subagents()).unwrap()[field],
+                12
+            );
+            let cleared = merge_and_deserialize(&configured, json!({"subagents": {(field): null}}));
+            assert!(serde_json::to_value(cleared.subagents())
+                .unwrap()
+                .get(field)
+                .is_none());
+            assert!(serde_json::from_value::<crate::SubagentsConfig>(json!({(field): 0})).is_err());
+        }
+    }
+
     // ── #505: secret-field composition (intents recognize null as clear) ──
 
     #[test]

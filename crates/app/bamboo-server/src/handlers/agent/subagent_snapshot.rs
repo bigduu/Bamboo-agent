@@ -247,6 +247,53 @@ fn normalize_status(
     .to_string()
 }
 
+/// Host-owner summary. Never export agent-authored text or historical entries.
+pub async fn team(
+    state: web::Data<AppState>,
+    req: actix_web::HttpRequest,
+    id: web::Path<String>,
+) -> HttpResponse {
+    if !super::actor_snapshot::host_owner_authorized(&state, &req).await {
+        return HttpResponse::Forbidden().finish();
+    }
+    let Ok(Some(root)) = state.storage.load_runtime_control_plane(&id).await else {
+        return HttpResponse::NotFound().finish();
+    };
+    if root.id != *id || root.kind != bamboo_domain::SessionKind::Root {
+        return HttpResponse::NotFound().finish();
+    }
+    let Ok((notes, members)) = state.session_store.team_snapshot(&(&root).into()).await else {
+        return HttpResponse::ServiceUnavailable().finish();
+    };
+    let mut counts = std::collections::BTreeMap::<_, std::collections::BTreeMap<_, usize>>::new();
+    for n in notes {
+        *counts
+            .entry((n.author, n.author_created_at))
+            .or_default()
+            .entry(n.kind)
+            .or_default() += 1;
+    }
+    for (id, m) in &members {
+        counts.entry((id.clone(), m.birth)).or_default();
+    }
+    let mut contributions = Vec::new();
+    for ((session_id, birth), counts) in counts {
+        if state
+            .session_store
+            .get_index_entry(&session_id)
+            .await
+            .is_some_and(|s| s.created_at == birth && s.root_session_id == root.id)
+        {
+            contributions.push(
+                serde_json::json!({"session_id":session_id,"counts":counts,"created_at":birth,"state":members.get(&session_id).filter(|m|m.birth==birth).map(|m|m.state())}),
+            );
+        }
+    }
+    HttpResponse::Ok()
+        .insert_header(("Cache-Control", "no-store"))
+        .json(serde_json::json!({"contributions":contributions}))
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::Duration;
@@ -301,6 +348,65 @@ mod tests {
             normalize_status(Some("running"), true, false, false),
             "running"
         );
+    }
+
+    #[actix_web::test]
+    async fn team_board_summary_is_owner_only_and_excludes_note_text() {
+        use bamboo_storage::v2::team_board::{Action, Kind};
+        let dir = tempfile::tempdir().unwrap();
+        let state = web::Data::new(AppState::new(dir.path().to_owned()).await.unwrap());
+        let root = Session::new("team-1", "m");
+        state.storage.save_session(&root).await.unwrap();
+        state
+            .session_store
+            .team_board(
+                &(&root).into(),
+                Action::Post {
+                    key: "secret".into(),
+                    kind: Kind::Finding,
+                    text: "private".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let child = Session::new_child_of("worker", &root, "m", "member");
+        state.storage.save_session(&child).await.unwrap();
+        state
+            .session_store
+            .team_board(
+                &(&child).into(),
+                Action::Retire {
+                    reason: "confidential".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let app = test::init_service(
+            App::new()
+                .app_data(state)
+                .route("/team/{id}", web::get().to(team)),
+        )
+        .await;
+        let request = || {
+            test::TestRequest::get()
+                .uri("/team/team-1")
+                .peer_addr("127.0.0.1:8210".parse().unwrap())
+        };
+        let denied = test::call_service(
+            &app,
+            request()
+                .insert_header(("Authorization", "Bearer bcx1_abc"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(denied.status().as_u16(), 403);
+        let response = test::call_service(&app, request().to_request()).await;
+        assert!(response.status().is_success());
+        let body: serde_json::Value = test::read_body_json(response).await;
+        assert_eq!(body["contributions"][0]["counts"]["finding"], 1);
+        assert_eq!(body["contributions"][1]["state"], "retired");
+        assert!(!body.to_string().contains("confidential"));
+        assert!(!body.to_string().contains("secret") && !body.to_string().contains("private"));
     }
 
     #[actix_web::test]

@@ -22,7 +22,7 @@ use bamboo_llm::LLMProvider;
 use bamboo_metrics::{MetricsCollector, RoundStatus as MetricsRoundStatus};
 
 pub(super) use learning::relevance::LessonQuery;
-pub(crate) use no_progress::{background_exec_handoff_active, quiet_poll_guard_active};
+pub(crate) use no_progress::quiet_poll_guard_active;
 pub(crate) use policy::{discovery_tool_fingerprint, ToolPolicyGuard};
 
 const INVALID_TOOL_NAME_MESSAGE: &str = "Invalid tool name. Use the exact function name from the tool definitions and put its parameters in arguments.";
@@ -202,8 +202,6 @@ pub(crate) fn legacy_effective_callable_set(
 }
 
 pub(crate) struct RoundToolExecutionResult {
-    pub quiet_exec_handle: Option<String>,
-    pub explicit_exec_waits: Vec<String>,
     pub condition_wait: Option<bamboo_domain::ConditionWait>,
     pub awaiting_clarification: bool,
     pub waiting_for_children: bool,
@@ -334,7 +332,7 @@ async fn execute_and_apply_single_tool_call(
     }
 
     let quiet_tracking_active =
-        no_progress::background_exec_handoff_active(session, runtime_state, config);
+        no_progress::quiet_poll_guard_active(session, runtime_state, config);
     if quiet_tracking_active && policy_guard.quiet_polls.pending() {
         policy_guard.quiet_polls.retain_owned_handles(
             &bamboo_tools::tools::bash_runtime::uncollected_polled_shells_for_session(session_id),
@@ -380,10 +378,6 @@ async fn execute_and_apply_single_tool_call(
             let dispatch = per_call::execute_model_requested_tool_call_only(
                 effective_callable_set,
                 per_call::ToolExecutionOnlyContext {
-                    await_quiet_exec: state.single_tool_call
-                        && runtime_state.no_human_approver
-                        && !no_progress::unattended_background_exec_enabled(config)
-                        && no_progress::quiet_exec_wait_scope(session, config),
                     session_behavior_version,
                     vision_support,
                     output_cap: None,
@@ -501,15 +495,6 @@ async fn execute_and_apply_single_tool_call(
         // handles must not permanently occupy the bounded policy capacity.
         policy_guard.quiet_polls.retain_owned_handles(
             &bamboo_tools::tools::bash_runtime::uncollected_polled_shells_for_session(session_id),
-        );
-    } else if state.single_tool_call
-        && runtime_state.no_human_approver
-        && no_progress::quiet_exec_wait_scope(session, config)
-    {
-        state.quiet_exec_handle = quiet_poll::empty_running_poll_handle(
-            tool_call,
-            &outcome,
-            admitted_execution_name.as_deref(),
         );
     }
     // Use exactly the scalar observed by this dispatch, including unknown/zero.
@@ -977,11 +962,7 @@ async fn execute_round_tool_calls_inner(
                     .check_before_execution_for_name(call, pending.len(), admitted.as_deref())
                     .is_err()
                     || (admitted.as_deref() == Some("write_stdin")
-                        && no_progress::background_exec_handoff_active(
-                            session,
-                            runtime_state,
-                            config,
-                        ))
+                        && no_progress::quiet_poll_guard_active(session, runtime_state, config))
                     || (session_flags.plan_read_only
                         && !bamboo_tools::orchestrator::plan_mode_allows_tool(
                             call.function.name.trim(),
@@ -1026,7 +1007,6 @@ async fn execute_round_tool_calls_inner(
                             per_call::execute_model_requested_tool_call_only(
                                 effective_callable_set,
                                 per_call::ToolExecutionOnlyContext {
-                                    await_quiet_exec: false,
                                     session_behavior_version,
                                     vision_support,
                                     output_cap,

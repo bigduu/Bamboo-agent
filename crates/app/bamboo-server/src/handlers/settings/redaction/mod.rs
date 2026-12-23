@@ -22,6 +22,8 @@ pub fn redact_config_for_api(mut value: Value, config: &Config) -> Value {
     };
 
     // Never send decrypted secrets. Also avoid sending encrypted key material.
+    // Masking terms and local path context are available only on owner routes.
+    root.remove("keyword_masking");
     root.remove("proxy_auth_encrypted");
     // Back-compat: older Bodhi/Tauri stored proxy auth using these keys.
     root.remove("http_proxy_auth_encrypted");

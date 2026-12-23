@@ -377,30 +377,12 @@ accept a Ticket or schedule a new run through this endpoint.
 
 #### Independent delivery observations
 
-A named check can observe a non-interactive command already running in
-the same writable Root. Use the actual handle returned by `exec_command`.
-
-```json
-{
-  "intent": "wait",
-  "until": {
-    "delivery": true, "delivery_task": "export", "deadline_ms": 90000,
-    "delivery_v3": {
-      "id": "integrity", "revision": 1, "background": true,
-      "source": {"provider": "host"}
-    },
-    "conditions": [{"kind": "process_succeeded", "target": "owned-process-handle"}]
-  }
-}
-```
-
-Only a successful exit proves this condition. The observer never runs
-commands or reads their output. Business interpretation remains with the
-model. Keep any separate acceptance requirements explicit. Task completion
-alone cannot verify delivery. After a failure or expiry, the next revision
-can bind the same named check to a fresh handle. A stale notice cannot
-satisfy the new revision. On restart, a missing process remains unverified.
-A recorded success stays valid for the normal receipt lifetime.
+A running `exec_command` returns a session handle. Use `write_stdin` with
+that handle to wait for output, inspect the exit status or stop the process
+with a lone Ctrl-C. The model decides when to check again and can work on
+other tasks between reads. A quiet command or repeated error output does
+not suspend the conversation. Earlier persisted command waits retain their
+recovery path.
 
 A writable Root can use the existing `SubAgent` wait tool to observe
 one requirement in the background. This returns control to the parent.

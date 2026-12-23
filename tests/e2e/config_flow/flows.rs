@@ -262,7 +262,7 @@ async fn test_full_setup_and_provider_flow_does_not_conflict() {
         .get("api_key_encrypted")
         .is_none());
 
-    // Ensure the permissive endpoint merges without clobbering prior provider/setup state.
+    // Core and model policy edits must preserve the provider and setup state.
     let req = test::TestRequest::get()
         .uri("/v1/bamboo/config/sections/core")
         .to_request();
@@ -284,12 +284,41 @@ async fn test_full_setup_and_provider_flow_does_not_conflict() {
         }))
         .to_request();
     let resp = test::call_service(&app, req).await;
-    assert!(resp.status().is_success());
+    assert_eq!(resp.status(), actix_web::http::StatusCode::BAD_REQUEST);
+
+    // Masking terms require an owner grant and the current model-policy revision.
+    let policy = |method| {
+        test::TestRequest::default()
+            .method(method)
+            .uri("/v1/bamboo/config/sections/model-policy")
+            .peer_addr("127.0.0.1:1234".parse().unwrap())
+            .insert_header(("Host", "localhost:9562"))
+    };
+    let mut section: serde_json::Value =
+        test::call_and_read_body_json(&app, policy(actix_web::http::Method::GET).to_request())
+            .await;
+    let marker = "fixture-private-term";
+    section["data"]["keyword_masking"] = json!({"entries":[{"pattern":marker}]});
+    let req = policy(actix_web::http::Method::PUT)
+        .set_json(json!({
+            "expected_revision": section["revision"],
+            "data": section["data"]
+        }))
+        .to_request();
+    let resp = test::call_service(&app, req).await;
+    assert_eq!(resp.status(), actix_web::http::StatusCode::OK);
+    let saved: serde_json::Value = test::read_body_json(resp).await;
+    assert_eq!(
+        saved["data"]["keyword_masking"]["entries"][0]["pattern"],
+        marker
+    );
 
     let req = test::TestRequest::get()
         .uri("/v1/bamboo/config")
         .to_request();
     let cfg: serde_json::Value = test::call_and_read_body_json(&app, req).await;
+    assert!(cfg.get("keyword_masking").is_none());
+    assert!(!cfg.to_string().contains(marker));
     assert_eq!(cfg["provider"], "openai");
     assert_eq!(cfg["http_proxy"], "http://proxy:8080");
     assert_eq!(cfg["https_proxy"], "http://proxy:8080");

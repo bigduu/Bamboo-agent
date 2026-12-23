@@ -250,6 +250,24 @@ fn diagnosing_phase_is_a_label_without_request_or_reservation_serialization() {
 }
 
 #[test]
+fn saved_diagnosis_deadline_is_independent_of_program_checks_and_pending_usage() {
+    for (facts, state) in [(4, "available"), (5, "stale")] {
+        let mut stored = diagnosing();
+        let (actual, value) = summary(stored.clone(), 5, facts).unwrap();
+        assert_eq!(actual, state);
+        assert_eq!(value["next_check_ms"], 200);
+        assert_eq!(value["incident"]["diagnostic_deadline_ms"], 150);
+
+        let incident = stored.checkpoint.incident.as_mut().unwrap();
+        incident.phase = Phase::Cooldown { until_ms: 300 };
+        let (_, value) = summary(stored, 5, facts).unwrap();
+        let saved = &value["incident"];
+        assert_eq!(saved["cooldown_until_ms"], 300);
+        assert!(saved.get("diagnostic_deadline_ms").is_none());
+    }
+}
+
+#[test]
 fn saved_incident_distinguishes_pending_diagnostic_usage_until_cleared() {
     use bamboo_orchestration::patrol::Usage;
 

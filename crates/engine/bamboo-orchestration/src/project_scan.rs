@@ -33,14 +33,6 @@ pub fn ready_card(snapshot: &Snapshot, project: &ProjectId, ticket: &Ticket) -> 
         && ticket.active_assignment.is_none()
 }
 
-pub(crate) fn dependencies_ready(snapshot: &Snapshot, ticket: &Ticket) -> bool {
-    ticket.depends_on.iter().all(|id| {
-        snapshot.tickets.get(id).is_some_and(|work| {
-            work.state == WorkState::Accepted && work.accepted_submission.is_some()
-        })
-    })
-}
-
 pub(crate) fn prerequisite_blocker(snapshot: &Snapshot, ticket: &Ticket) -> Option<Blocker> {
     if ticket
         .draft_brief
@@ -49,23 +41,27 @@ pub(crate) fn prerequisite_blocker(snapshot: &Snapshot, ticket: &Ticket) -> Opti
     {
         return Some(Blocker::OpenQuestions);
     }
-    if !dependencies_ready(snapshot, ticket) {
+    if !snapshot.dependencies_ready(ticket) {
         return Some(Blocker::Dependencies);
     }
     None
 }
 
 pub fn blocker(snapshot: &Snapshot, ticket: &Ticket) -> Option<Blocker> {
+    if !snapshot.objective_open(ticket) {
+        return Some(Blocker::DispatchUnavailable {
+            reason: "inactive_objective".into(),
+        });
+    }
+    open_work_blocker(snapshot, ticket)
+}
+
+pub(crate) fn open_work_blocker(snapshot: &Snapshot, ticket: &Ticket) -> Option<Blocker> {
     if let Some(blocker) = prerequisite_blocker(snapshot, ticket) {
         return Some(blocker);
     }
     if !crate::managed_work::supports_contract(&ticket.contract)
-        || ticket.contract.allowed_tools.contains("Write") == ticket.required_new_files.is_empty()
-        || (ticket
-            .draft_brief
-            .as_ref()
-            .is_some_and(|brief| !brief.required_files.is_empty())
-            && !ticket.contract.allowed_tools.contains("Read"))
+        || !crate::managed_work::routing::file_scope_matches(ticket)
     {
         return Some(Blocker::ToolContract);
     }
@@ -82,6 +78,7 @@ pub fn eligible(snapshot: &Snapshot, project: &ProjectId, ticket: &Ticket) -> bo
 pub struct ScanReadiness {
     occupied_slots: usize,
     candidates: BTreeMap<ProjectId, BTreeMap<String, u64>>,
+    order: Vec<ProjectId>,
 }
 
 impl ScanReadiness {
@@ -90,15 +87,25 @@ impl ScanReadiness {
             occupied_slots: snapshot.occupied_dispatch_slots(),
             ..Self::default()
         };
+        let mut schedule = crate::scheduling::Schedule::new(snapshot);
+        let mut best = BTreeMap::new();
         for (id, project) in &snapshot.project.links {
             if !projects.contains(project) {
                 continue;
             }
-            if let Some(work) = snapshot
-                .tickets
-                .get(id)
-                .filter(|work| eligible(snapshot, project, work))
-            {
+            if let Some(work) = snapshot.tickets.get(id).filter(|work| {
+                crate::dispatch::eligible_in(
+                    &mut schedule.objectives,
+                    project,
+                    work,
+                    crate::dispatch::Route::Scan,
+                )
+            }) {
+                let rank = schedule.rank(work);
+                let slot = best.entry(project).or_insert_with(|| schedule.rank(work));
+                if rank < *slot {
+                    *slot = rank;
+                }
                 observed
                     .candidates
                     .entry(project.clone())
@@ -106,7 +113,19 @@ impl ScanReadiness {
                     .insert(id.clone(), work.record_revision);
             }
         }
+        let mut ordered: Vec<_> = best.into_iter().map(|(id, rank)| (rank, id)).collect();
+        ordered.sort_unstable();
+        observed.order = ordered.into_iter().map(|(_, id)| id.clone()).collect();
         observed
+    }
+
+    /// A scheduling hint only. Scan rechecks authority, the current
+    /// board and physical resources after claiming a due Project.
+    pub fn preferred_project(&self, due: &BTreeSet<ProjectId>) -> Option<ProjectId> {
+        self.order
+            .iter()
+            .find(|project| due.contains(*project))
+            .cloned()
     }
 
     pub fn should_rescan(

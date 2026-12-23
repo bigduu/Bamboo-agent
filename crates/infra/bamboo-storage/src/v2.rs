@@ -53,6 +53,7 @@ mod actor_checkpoint_lineage;
 mod actor_checkpoint_lineage_tests;
 mod actor_directory;
 mod checkpoint_restore;
+pub mod team_board;
 pub use actor_directory::{
     terminal_recovery_blocked_detail, RecoveryCandidates, TerminalRecoveryCandidate,
     TerminalRecoveryVersion,
@@ -8489,6 +8490,13 @@ impl SessionStoreV2 {
                 )
                 .await?;
                 let abs_dir = self.abs_path_from_rel(&entry.rel_path);
+                self.record_retiring_child(
+                    &entry.root_session_id,
+                    session_id,
+                    &abs_dir,
+                    &(session.clone(), tree.clone(), guards.clone()),
+                )
+                .await?;
                 let _ = self
                     .remove_child_directory(&abs_dir, guards, &tree, &session)
                     .await;
@@ -10070,7 +10078,7 @@ impl SessionStoreV2 {
             guards.hold_tree(tree);
         }
         if session.kind == SessionKind::Child && previous_main.is_none() {
-            self.check_child_birth(session).await?;
+            self.check_child_birth(session, guards).await?;
         }
         let directory_started = Instant::now();
         let rel_path = self.ensure_default_writer_dirs(session, guards).await?;

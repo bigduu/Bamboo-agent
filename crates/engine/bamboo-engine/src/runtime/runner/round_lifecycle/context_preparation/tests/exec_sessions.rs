@@ -85,7 +85,7 @@ fn shell_schemas_with_wait() -> Vec<ToolSchema> {
         schema_type: "function".into(),
         function: bamboo_agent_core::tools::FunctionSchema {
             name: "SubAgent".into(),
-            description: "Wait for an owned non-interactive command.".into(),
+            description: "Wait for a child.".into(),
             parameters: json!({
                 "type": "object",
                 "properties": {
@@ -104,10 +104,7 @@ fn shell_snapshot(
     config: &AgentLoopConfig,
 ) -> Option<bamboo_agent_core::ContextBlock> {
     super::super::super::stream_execution::build_exec_session_continuation_context_block(
-        session,
-        schemas,
-        config,
-        bamboo_domain::CapabilityLoadingMode::LegacyFullCatalog,
+        session, schemas, config,
     )
 }
 
@@ -504,7 +501,7 @@ async fn exec_handles_survive_hard_history_trimming_without_summary() {
 }
 
 #[tokio::test]
-async fn first_provider_request_after_exec_yields_identifies_waitable_and_interactive_handles() {
+async fn first_provider_request_after_exec_yields_routes_both_handle_types_to_write_stdin() {
     let _env_lock = isolate_prompt_safe_env_cache().await;
     let dir = tempfile::tempdir().unwrap();
     let gate = dir.path().join("release");
@@ -578,18 +575,15 @@ async fn first_provider_request_after_exec_yields_identifies_waitable_and_intera
                 })
             })
             .unwrap();
-        assert!(snapshot
-            .content
-            .contains("SubAgent with intent=wait and target set to its exact session_id"));
+        assert!(!snapshot.content.contains("SubAgent"));
+        assert!(!snapshot.content.contains("Exit-wait session IDs:"));
         assert!(snapshot
             .content
             .contains("Use write_stdin with an exact session_id"));
         assert!(snapshot
             .content
-            .contains("interactive input, unread output, or a short wait"));
-        assert!(snapshot
-            .content
-            .contains(&format!("Exit-wait session IDs: [\"{waitable}\"]")));
+            .contains("interactive input, unread output, or a bounded wait"));
+        assert!(snapshot.content.contains("yield_time_ms"));
         let ids: Vec<String> = serde_json::from_str(
             snapshot
                 .content
@@ -661,34 +655,10 @@ async fn exec_snapshot_retains_unread_terminal_and_respects_owner_and_exact_cata
     for ultra in [false, true] {
         session.set_root_orchestration_only(ultra).unwrap();
         let snapshot = shell_snapshot(&session, &with_wait, &config).unwrap();
-        assert!(snapshot
-            .content
-            .contains("SubAgent with intent=wait and target"));
+        assert!(snapshot.content.contains("Use write_stdin"));
+        assert!(!snapshot.content.contains("SubAgent"));
         assert!(snapshot.content.contains(&handle));
     }
-    let mut non_wait_schema = with_wait.clone();
-    non_wait_schema.last_mut().unwrap().function.parameters["properties"]["intent"]["enum"] =
-        json!(["chat", "inspect"]);
-    assert!(!shell_snapshot(&session, &non_wait_schema, &config)
-        .unwrap()
-        .content
-        .contains("SubAgent"));
-    let deferred =
-        super::super::super::stream_execution::build_exec_session_continuation_context_block(
-            &session,
-            &with_wait,
-            &config,
-            bamboo_domain::CapabilityLoadingMode::Progressive,
-        )
-        .unwrap();
-    assert!(!deferred.content.contains("SubAgent"));
-    bamboo_agent_core::tools::with_suspension_disabled(async {
-        assert!(!shell_snapshot(&session, &with_wait, &config)
-            .unwrap()
-            .content
-            .contains("SubAgent"));
-    })
-    .await;
     let monitor = reserve_background_job(owner, &handle).unwrap();
     let monitored = shell_snapshot(&session, &with_wait, &config).unwrap();
     assert!(monitored.content.contains(&handle));

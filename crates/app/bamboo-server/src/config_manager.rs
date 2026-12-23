@@ -144,6 +144,23 @@ pub fn assert_json_object(value: Value) -> Result<Map<String, Value>, AppError> 
     }
 }
 
+/// Reject fields owned by dedicated endpoints before either validation or write.
+/// Never merge private masking terms into a general configuration request.
+pub fn root_config_patch(value: Value) -> Result<Map<String, Value>, AppError> {
+    let patch_obj = assert_json_object(value)?;
+    if patch_obj.contains_key("keyword_masking") {
+        return Err(AppError::BadRequest(
+            "Use the owner-only masking or model-policy endpoint".into(),
+        ));
+    }
+    if patch_obj.contains_key("env_vars") {
+        return Err(AppError::BadRequest(
+            "env_vars must be changed through the dedicated revisioned env-vars API".to_string(),
+        ));
+    }
+    Ok(patch_obj)
+}
+
 /// Legacy full-config clients may echo the secret-free Core proxy projection,
 /// but they may not mutate it without the owned Core section revision.
 ///

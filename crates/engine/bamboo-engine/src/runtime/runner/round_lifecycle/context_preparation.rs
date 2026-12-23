@@ -3190,9 +3190,6 @@ async fn maybe_apply_summary_context_compression_with_budget(
                 session,
                 tool_schemas,
                 config,
-                // Reserve for a full catalog; deferred loading can only
-                // make the continuation snapshot shorter.
-                bamboo_domain::CapabilityLoadingMode::LegacyFullCatalog,
             )
             .map(|block| counter.count_message(&block.render_runtime_context_message()))
             .unwrap_or(0),

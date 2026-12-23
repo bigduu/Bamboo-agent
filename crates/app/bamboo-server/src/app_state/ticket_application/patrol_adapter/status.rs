@@ -140,6 +140,9 @@ fn saved_incident(incident: &Incident) -> Value {
     }
     // Later checks and delivery acknowledgements cannot date a resolution.
     match incident.phase {
+        Phase::Diagnosing { ref request, .. } => {
+            saved["diagnostic_deadline_ms"] = json!(request.deadline_ms);
+        }
         Phase::Cooldown { until_ms } => saved["cooldown_until_ms"] = json!(until_ms),
         Phase::Resolved { at_ms, cursor } => {
             saved["resolution"] = json!({"at_ms": at_ms, "cursor": cursor});

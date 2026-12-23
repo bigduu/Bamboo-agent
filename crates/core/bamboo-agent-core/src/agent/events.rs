@@ -532,6 +532,16 @@ pub enum AgentEvent {
         status: Option<bamboo_domain::PlanModeStatus>,
     },
 
+    /// One round containing images. Only managed transport attempts are
+    /// observable. This is not evidence of delivery or pixel inspection.
+    ImageRequestStatus {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
+        chat: ImageDispatch,
+        vision: ImageDispatch,
+    },
+
     /// The active model request scheduled a bounded HTTP retry.
     UpstreamRetryScheduled {
         http_status: u16,
@@ -876,6 +886,22 @@ pub enum AgentEvent {
     },
 }
 
+/// Bounded, payload-free evidence for one leg of an image-bearing round.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImageDispatch {
+    #[default]
+    NotAttempted,
+    /// No managed transport evidence for a provider call.
+    Unknown,
+    /// Policy prevented the request before any observed attempt.
+    Held,
+    /// At least one HTTP attempt started. Delivery is unknown.
+    Attempted,
+    /// At least one attempted Vision description failed.
+    Failed,
+}
+
 /// Read-only interpretation of one legacy parent-visible child lifecycle.
 /// The IDs in a worker frame are observations, not ActorDirectory authority.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1021,6 +1047,7 @@ impl AgentEvent {
             | AgentEvent::PlanModeEntered { session_id, .. }
             | AgentEvent::PlanModeExited { session_id, .. }
             | AgentEvent::PlanFileUpdated { session_id, .. }
+            | AgentEvent::ImageRequestStatus { session_id, .. }
             | AgentEvent::RunnerProgress { session_id, .. }
             | AgentEvent::PermissionPostureActivated { session_id, .. }
             | AgentEvent::SessionTitleUpdated { session_id, .. }
@@ -1058,7 +1085,9 @@ impl AgentEvent {
 
     /// Bind a provider observation to the forwarding runner's actual identity.
     pub fn bind_connection_retry_run(mut self, run: &str) -> Self {
-        if let Self::UpstreamConnectionRetry { run_id, .. } = &mut self {
+        if let Self::UpstreamConnectionRetry { run_id, .. }
+        | Self::ImageRequestStatus { run_id, .. } = &mut self
+        {
             *run_id = Some(run.to_owned());
         }
         self
@@ -1083,6 +1112,7 @@ impl AgentEvent {
                     | AgentEvent::ChildApprovalChanged { .. }
                     | AgentEvent::BashCompleted { .. }
                     | AgentEvent::UpstreamConnectionRetry { .. }
+                    | AgentEvent::ImageRequestStatus { .. }
                     | AgentEvent::SessionTitleUpdated { .. }
                     | AgentEvent::SessionPinnedUpdated { .. }
                     | AgentEvent::SessionCategoryUpdated { .. }

@@ -280,6 +280,10 @@ impl NativeTaskLiveness {
 
 pub(crate) const ROOT_CHILD_ADMISSION_LIMIT_MESSAGE: &str =
     "This Root has reached its native Child admission limit.";
+pub(crate) const ROOT_WAIT_CANCELLED_MESSAGE: &str =
+    "Child launch cancelled while waiting for Root admission.";
+pub(crate) const ROOT_CHILD_ACTIVATION_BUDGET_MESSAGE: &str =
+    "This Root has exhausted its cumulative Child activation budget.";
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -287,6 +291,10 @@ pub enum ChildPreparationError {
     /// The local admission check refused this attempt before creating an Actor activation.
     #[error("{}", ROOT_CHILD_ADMISSION_LIMIT_MESSAGE)]
     RootAdmissionLimit,
+    #[error("{}", ROOT_CHILD_ACTIVATION_BUDGET_MESSAGE)]
+    RootActivationBudget,
+    #[error("{}", ROOT_WAIT_CANCELLED_MESSAGE)]
+    RootWaitCancelled,
     #[error("{0}")]
     RequiresRecovery(String),
 }

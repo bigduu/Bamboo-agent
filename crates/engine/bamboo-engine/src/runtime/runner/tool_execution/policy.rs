@@ -586,11 +586,6 @@ impl ToolPolicyGuard {
         self.observation_progress.finish_round()
     }
 
-    /// Exact trusted handle, before the feedback packet shortens display IDs.
-    pub(crate) fn quiet_command_for_background(&self) -> Option<&str> {
-        self.quiet_polls.pending_handle()
-    }
-
     /// Only the provider boundary's newly admitted Inbox records are eligible.
     pub(crate) fn observe_background_exec_completion<'a>(
         &mut self,

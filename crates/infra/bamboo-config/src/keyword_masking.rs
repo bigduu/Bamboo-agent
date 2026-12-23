@@ -1,3 +1,5 @@
+pub mod presets;
+
 use bamboo_domain::poison::PoisonRecover;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -17,7 +19,7 @@ pub enum MatchType {
 }
 
 /// A single keyword masking entry
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct KeywordEntry {
     /// The pattern to match (string for exact, regex pattern for regex)
     pub pattern: String,
@@ -55,19 +57,24 @@ impl KeywordEntry {
     /// Validate the regex pattern if this is a regex entry
     pub fn validate(&self) -> Result<(), String> {
         if self.match_type == MatchType::Regex {
-            regex::Regex::new(&self.pattern)
-                .map_err(|e| format!("Invalid regex pattern '{}': {}", self.pattern, e))?;
+            // Parse errors include the full private rule. The caller supplies
+            // its index, which is enough to locate the invalid entry.
+            regex::Regex::new(&self.pattern).map_err(|_| "Invalid regex pattern".to_owned())?;
         }
         Ok(())
     }
 }
 
 /// Configuration for global keyword masking
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct KeywordMaskingConfig {
     /// List of keyword masking entries
     #[serde(default)]
     pub entries: Vec<KeywordEntry>,
+    /// Absent on legacy configurations. Upgrading preserves the manual list
+    /// and enables no additional detectors until the owner selects them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presets_v2: Option<presets::Presets>,
 }
 
 /// Process-wide cache of compiled keyword-masking regexes, keyed by pattern.
@@ -84,7 +91,135 @@ fn regex_cache() -> &'static RwLock<HashMap<String, Option<Regex>>> {
     REGEX_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
+/// Result of an owner-requested dry run. Contains sample text, so never log it.
+pub struct KeywordMaskingPreview {
+    /// Sample after applying the enabled entries in order.
+    pub text: String,
+    /// Total substitutions, including matches against earlier replacements.
+    pub replacements: usize,
+}
+
+/// Dry-run errors contain neither the sample nor the rule.
+#[derive(Debug, PartialEq, Eq)]
+pub enum MaskingPreviewError {
+    /// An enabled regular expression could not be compiled.
+    InvalidRule,
+    /// The sample or an intermediate replacement exceeds the dry-run budget.
+    TooLarge,
+}
+
+const MASK: &str = "[MASKED]";
+
+impl KeywordMaskingPreview {
+    fn replace(
+        &mut self,
+        entry: &KeywordEntry,
+        regex: Option<&Regex>,
+        limit: usize,
+    ) -> Result<(), MaskingPreviewError> {
+        let original = self.text.as_str();
+        let (updated, count) = match entry.match_type {
+            MatchType::Exact => replace_matches(
+                original,
+                original
+                    .match_indices(&entry.pattern)
+                    .map(|(start, matched)| start..start + matched.len()),
+                limit,
+            )?,
+            MatchType::Regex => {
+                let regex = regex.ok_or(MaskingPreviewError::InvalidRule)?;
+                replace_matches(
+                    original,
+                    regex.find_iter(original).map(|m| m.range()),
+                    limit,
+                )?
+            }
+        };
+        if let Some(updated) = updated {
+            self.text = updated;
+            self.replacements += count;
+        }
+        Ok(())
+    }
+}
+
+/// Bound expansion during iteration, including empty matches and rules that
+/// match the replacement itself. Never truncate a preview into a false result.
+fn replace_matches(
+    text: &str,
+    matches: impl Iterator<Item = std::ops::Range<usize>>,
+    limit: usize,
+) -> Result<(Option<String>, usize), MaskingPreviewError> {
+    let mut result = String::new();
+    let mut end = 0;
+    let mut count = 0;
+    for range in matches {
+        let unchanged = &text[end..range.start];
+        if result.len() + unchanged.len() + MASK.len() > limit {
+            return Err(MaskingPreviewError::TooLarge);
+        }
+        result.push_str(unchanged);
+        result.push_str(MASK);
+        end = range.end;
+        count += 1;
+    }
+    if count == 0 {
+        return Ok((None, 0));
+    }
+    if result.len() + text.len() - end > limit {
+        return Err(MaskingPreviewError::TooLarge);
+    }
+    result.push_str(&text[end..]);
+    Ok((Some(result), count))
+}
+
 impl KeywordMaskingConfig {
+    pub fn active(&self) -> bool {
+        self.entries.iter().any(|entry| entry.enabled)
+            || self
+                .presets_v2
+                .as_ref()
+                .is_some_and(|p| p.strict || !p.actions.is_empty())
+    }
+
+    /// Evaluate one sample without persisting draft patterns in the wire cache.
+    /// The same substitution code runs for each eligible provider text value.
+    pub fn preview_masking(
+        &self,
+        text: &str,
+    ) -> Result<KeywordMaskingPreview, MaskingPreviewError> {
+        if text.len() > 4096 {
+            return Err(MaskingPreviewError::TooLarge);
+        }
+        self.bounded_masking(text, 16 * 1024)
+    }
+
+    /// Evaluate draft rules on intermediate text without populating the wire
+    /// regex cache. The caller has already bounded the original sample.
+    pub fn bounded_masking(
+        &self,
+        text: &str,
+        limit: usize,
+    ) -> Result<KeywordMaskingPreview, MaskingPreviewError> {
+        if text.len() > limit {
+            return Err(MaskingPreviewError::TooLarge);
+        }
+        let mut result = KeywordMaskingPreview {
+            text: text.to_owned(),
+            replacements: 0,
+        };
+        for entry in self.entries.iter().filter(|entry| entry.enabled) {
+            let regex = match entry.match_type {
+                MatchType::Exact => None,
+                MatchType::Regex => {
+                    Some(Regex::new(&entry.pattern).map_err(|_| MaskingPreviewError::InvalidRule)?)
+                }
+            };
+            result.replace(entry, regex.as_ref(), limit)?;
+        }
+        Ok(result)
+    }
+
     /// Create a new empty config
     pub fn new() -> Self {
         Self::default()
@@ -118,10 +253,33 @@ impl KeywordMaskingConfig {
     /// `None` so the failing compile is never retried), so such an entry applies no
     /// masking rather than panicking.
     pub fn apply_masking(&self, text: &str) -> String {
-        let mut result = text.to_string();
+        self.cached_masking(text, usize::MAX, false)
+            .expect("unbounded legacy masking skips invalid rules")
+            .text
+    }
 
+    /// Bound an active policy without recompiling its regular expressions on
+    /// every wire value. Draft patterns must use preview_masking instead.
+    pub fn bounded_wire_masking(
+        &self,
+        text: &str,
+        limit: usize,
+    ) -> Result<KeywordMaskingPreview, MaskingPreviewError> {
+        self.cached_masking(text, limit, true)
+    }
+
+    fn cached_masking(
+        &self,
+        text: &str,
+        limit: usize,
+        reject_invalid: bool,
+    ) -> Result<KeywordMaskingPreview, MaskingPreviewError> {
+        let mut result = KeywordMaskingPreview {
+            text: text.to_owned(),
+            replacements: 0,
+        };
         if self.entries.is_empty() {
-            return result;
+            return Ok(result);
         }
 
         let cache = regex_cache();
@@ -162,19 +320,22 @@ impl KeywordMaskingConfig {
                 continue;
             }
 
-            match entry.match_type {
-                MatchType::Exact => {
-                    result = result.replace(&entry.pattern, "[MASKED]");
-                }
+            let regex = match entry.match_type {
+                MatchType::Exact => None,
                 MatchType::Regex => {
-                    if let Some(regex) = read.get(&entry.pattern).and_then(|opt| opt.as_ref()) {
-                        result = regex.replace_all(&result, "[MASKED]").to_string();
-                    }
+                    let Some(regex) = read.get(&entry.pattern).and_then(Option::as_ref) else {
+                        if reject_invalid {
+                            return Err(MaskingPreviewError::InvalidRule);
+                        }
+                        continue;
+                    };
+                    Some(regex)
                 }
-            }
+            };
+            result.replace(entry, regex, limit)?;
         }
 
-        result
+        Ok(result)
     }
 }
 
@@ -183,8 +344,81 @@ mod tests {
     use super::*;
 
     #[test]
+    fn preview_agrees_with_wire_for_ordered_unicode_and_zero_width_matches() {
+        for (pattern, text) in [
+            (r"\p{Han}+", "demo 青熊示例!"),
+            (r"\b", "a é 中文"),
+            ("", "青x"),
+            ("[a-z]*", "aébc"),
+        ] {
+            let config = KeywordMaskingConfig {
+                presets_v2: None,
+                entries: vec![
+                    KeywordEntry::regex(pattern),
+                    KeywordEntry::exact("[MASKED]!"),
+                ],
+            };
+            let preview = config.preview_masking(text).unwrap();
+            let expected = Regex::new(pattern)
+                .unwrap()
+                .replace_all(text, MASK)
+                .replace("[MASKED]!", MASK);
+            assert_eq!(preview.text, expected);
+            assert_eq!(config.apply_masking(text), expected);
+        }
+        let config = KeywordMaskingConfig {
+            presets_v2: None,
+            entries: vec![KeywordEntry::exact(""), KeywordEntry::exact("MASKED")],
+        };
+        let preview = config.preview_masking("青x").unwrap();
+        assert_eq!(preview.replacements, 6);
+        assert_eq!(
+            preview.text,
+            "青x".replace("", MASK).replace("MASKED", MASK)
+        );
+    }
+
+    #[test]
+    fn preview_never_caches_drafts_or_returns_partial_results() {
+        let pattern = "preview-only-synthetic-[0-9]+";
+        let mut config = KeywordMaskingConfig {
+            presets_v2: None,
+            entries: vec![KeywordEntry::regex(pattern)],
+        };
+        assert_eq!(
+            config
+                .preview_masking("preview-only-synthetic-123")
+                .unwrap()
+                .text,
+            MASK
+        );
+        assert!(!regex_cache().read().recover_poison().contains_key(pattern));
+        config.add_entry(KeywordEntry::regex("[private-invalid-marker"));
+        assert_eq!(
+            config.validate().unwrap_err(),
+            vec![(1, "Invalid regex pattern".to_owned())]
+        );
+        assert!(matches!(
+            config.preview_masking("x"),
+            Err(MaskingPreviewError::InvalidRule)
+        ));
+        config.entries[1].enabled = false;
+        assert!(config.preview_masking("x").is_ok());
+        assert!(matches!(
+            config.preview_masking(&"x".repeat(4097)),
+            Err(MaskingPreviewError::TooLarge)
+        ));
+        config.entries = vec![KeywordEntry::regex(""); 20];
+        assert!(matches!(
+            config.preview_masking("x"),
+            Err(MaskingPreviewError::TooLarge)
+        ));
+    }
+
+    #[test]
     fn test_exact_masking() {
         let config = KeywordMaskingConfig {
+            presets_v2: None,
             entries: vec![KeywordEntry::exact("secret-token")],
         };
 
@@ -195,6 +429,7 @@ mod tests {
     #[test]
     fn test_regex_masking() {
         let config = KeywordMaskingConfig {
+            presets_v2: None,
             entries: vec![KeywordEntry::regex(r"sk-[A-Za-z0-9]+")],
         };
 
@@ -205,6 +440,7 @@ mod tests {
     #[test]
     fn test_disabled_entry_not_applied() {
         let config = KeywordMaskingConfig {
+            presets_v2: None,
             entries: vec![KeywordEntry {
                 pattern: "secret".to_string(),
                 match_type: MatchType::Exact,
@@ -219,6 +455,7 @@ mod tests {
     #[test]
     fn test_multiple_entries() {
         let config = KeywordMaskingConfig {
+            presets_v2: None,
             entries: vec![KeywordEntry::exact("foo"), KeywordEntry::exact("bar")],
         };
 
@@ -238,6 +475,7 @@ mod tests {
     #[test]
     fn test_validate_config() {
         let config = KeywordMaskingConfig {
+            presets_v2: None,
             entries: vec![
                 KeywordEntry::regex(r"[a-z+"),  // invalid
                 KeywordEntry::regex(r"[a-z]+"), // valid
@@ -257,6 +495,7 @@ mod tests {
     #[test]
     fn test_invalid_regex_pattern_skipped_but_valid_entries_still_mask() {
         let config = KeywordMaskingConfig {
+            presets_v2: None,
             entries: vec![
                 KeywordEntry::exact("literal-secret"),
                 KeywordEntry::regex(r"[a-z+"), // invalid regex
@@ -279,6 +518,7 @@ mod tests {
     #[test]
     fn test_apply_masking_is_stable_across_repeated_calls() {
         let config = KeywordMaskingConfig {
+            presets_v2: None,
             entries: vec![
                 KeywordEntry::regex(r"\d{3}-\d{4}"),
                 KeywordEntry::exact("secret"),
