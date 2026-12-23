@@ -28,7 +28,7 @@ use bamboo_domain::{FunctionSchema, ToolSchema};
 use bamboo_domain::{Message, Role};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Gemini protocol converter.
 pub struct GeminiProtocol;
@@ -251,7 +251,8 @@ impl GeminiRequest {
         }
 
         let mut pending = PendingCalls::default();
-        for mut content in self.contents {
+        let mut contents = self.contents.into_iter();
+        while let Some(mut content) = contents.next() {
             if content
                 .parts
                 .iter()
@@ -263,7 +264,7 @@ impl GeminiRequest {
                 }
             }
             let msg = Message::from_provider(content)?;
-            pending = PendingCalls::from_turn(&msg)?;
+            pending = PendingCalls::from_turn(&msg, contents.as_slice())?;
             messages.push(msg);
         }
         Ok(messages)
@@ -277,9 +278,19 @@ struct PendingCalls {
 }
 
 impl PendingCalls {
-    fn from_turn(msg: &Message) -> ProtocolResult<Self> {
+    fn from_turn(msg: &Message, following: &[GeminiContent]) -> ProtocolResult<Self> {
         let mut pending = Self::default();
-        for call in msg.tool_calls.iter().flatten() {
+        let Some(calls) = &msg.tool_calls else {
+            return Ok(pending);
+        };
+        // A legacy result may precede an explicit ID in this batch.
+        let explicit: HashSet<_> = following
+            .iter()
+            .take_while(|c| c.parts.iter().any(|part| part.function_response.is_some()))
+            .flat_map(|c| &c.parts)
+            .filter_map(|part| part.function_response.as_ref()?.id.as_deref())
+            .collect();
+        for call in calls {
             if msg.role != Role::Assistant
                 || call.id.trim().is_empty()
                 || pending
@@ -291,6 +302,9 @@ impl PendingCalls {
                     "invalid or duplicate functionCall ID".into(),
                 ));
             }
+            if explicit.contains(call.id.as_str()) {
+                continue;
+            }
             pending
                 .by_name
                 .entry(call.function.name.clone())
@@ -301,17 +315,16 @@ impl PendingCalls {
     }
 
     fn take_id(&mut self, response: &GeminiFunctionResponse) -> ProtocolResult<String> {
-        // An explicit ID must match the name. For older clients, consume
-        // remaining calls in order, skipping IDs already returned explicitly.
-        if let Some(id) = &response.id {
-            if self.by_id.remove(id).as_ref() == Some(&response.name) {
-                return Ok(id.clone());
-            }
-        } else if let Some(ids) = self.by_name.get_mut(&response.name) {
-            while let Some(id) = ids.pop_front() {
-                if self.by_id.remove(&id).is_some() {
-                    return Ok(id);
-                }
+        let id = match &response.id {
+            Some(id) => Some(id.clone()),
+            None => self
+                .by_name
+                .get_mut(&response.name)
+                .and_then(VecDeque::pop_front),
+        };
+        if let Some(id) = id {
+            if self.by_id.remove(&id).as_ref() == Some(&response.name) {
+                return Ok(id);
             }
         }
         Err(ProtocolError::InvalidToolCall(
@@ -327,7 +340,8 @@ impl PendingCalls {
         if content.role != "user" && content.role != "function" {
             return Err(ProtocolError::InvalidRole(content.role.clone()));
         }
-        for part in std::mem::take(&mut content.parts) {
+        let mut parts = std::mem::take(&mut content.parts).into_iter().peekable();
+        while let Some(part) = parts.next() {
             let Some(response) = part.function_response else {
                 content.parts.push(part);
                 continue;
@@ -341,10 +355,28 @@ impl PendingCalls {
                     "mixed functionResponse part".into(),
                 ));
             }
-            messages.push(Message::tool_result(
+            let mut result = Message::tool_result(
                 self.take_id(&response)?,
                 serde_json::to_string(&response.response)?,
-            ));
+            );
+            // The writer emits a tool's images immediately after its response.
+            let mut images = Vec::new();
+            while let Some(image) = parts.next_if(|p| {
+                p.text.is_none()
+                    && p.function_call.is_none()
+                    && p.function_response.is_none()
+                    && (p.inline_data.is_some() || p.file_data.is_some())
+            }) {
+                images.push(image);
+            }
+            if !images.is_empty() {
+                result.content_parts = Message::from_provider(GeminiContent {
+                    role: "user".into(),
+                    parts: images,
+                })?
+                .content_parts;
+            }
+            messages.push(result);
         }
         Ok(())
     }
@@ -878,6 +910,55 @@ mod tests {
             wire["contents"][1]["parts"][0]["functionResponse"],
             json!({"id":"b","name":"search","response":{"value":1}})
         );
+    }
+
+    #[test]
+    fn tool_images_stay_with_the_result_between_parallel_calls() {
+        use serde_json::json;
+        let request: GeminiRequest = serde_json::from_value(json!({"contents":[
+            {"role":"model","parts":[
+                {"functionCall":{"id":"a","name":"view","args":{}}},
+                {"functionCall":{"id":"b","name":"view","args":{}}}
+            ]},
+            {"role":"user","parts":[
+                {"functionResponse":{"id":"a","name":"view","response":{}}},
+                {"inlineData":{"mimeType":"image/png","data":"AAAA"}},
+                {"fileData":{"mimeType":"image/png","fileUri":"https://example.com/image.png"}}
+            ]},
+            {"role":"user","parts":[{"functionResponse":{"id":"b","name":"view","response":{}}}]}
+        ]}))
+        .unwrap();
+        let messages = request.into_messages().unwrap();
+        let [_, first, second] = messages.as_slice() else {
+            panic!("tool images must not create a user turn")
+        };
+        assert_eq!(first.tool_call_id.as_deref(), Some("a"));
+        assert_eq!(second.tool_call_id.as_deref(), Some("b"));
+        assert!(second.content_parts.is_none());
+        let wire: GeminiRequest = messages.to_provider().unwrap();
+        let parts = &wire.contents[1].parts;
+        assert_eq!(parts[1].inline_data.as_ref().unwrap().data, "AAAA");
+        assert_eq!(
+            parts[2].file_data.as_ref().unwrap().file_uri,
+            "https://example.com/image.png"
+        );
+    }
+
+    #[test]
+    fn legacy_responses_leave_explicit_ids_for_later_results() {
+        use serde_json::json;
+        let request: GeminiRequest = serde_json::from_value(json!({"contents":[
+            {"role":"model","parts":[
+                {"functionCall":{"id":"a","name":"search","args":{}}},
+                {"functionCall":{"id":"b","name":"search","args":{}}}
+            ]},
+            {"role":"user","parts":[{"functionResponse":{"name":"search","response":{}}}]},
+            {"role":"user","parts":[{"functionResponse":{"id":"a","name":"search","response":{}}}]}
+        ]}))
+        .unwrap();
+        let messages = request.into_messages().unwrap();
+        assert_eq!(messages[1].tool_call_id.as_deref(), Some("b"));
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("a"));
     }
 
     #[test]
