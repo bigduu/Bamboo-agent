@@ -630,6 +630,12 @@ impl ToolPolicyGuard {
             .filter(|_| quiet_poll_active)
             .map(super::progress_feedback::render_quiet_command_advisory);
         let repeated_advisory = self.repeated_tool_calls.advisory(file_hint);
+        let repeated_advisory = self
+            .child_inspections
+            .take_hint()
+            .filter(|_| delivery_eligible)
+            .map(|hint| format!("{REPEATED_TOOL_ADVISORY_PREFIX}{hint}"))
+            .or(repeated_advisory);
         match (repeated_advisory, quiet_advisory) {
             (Some(repeated), Some(quiet)) => Some(format!("{repeated}\n\n{quiet}")),
             (repeated, quiet) => repeated.or(quiet).or(delivery),

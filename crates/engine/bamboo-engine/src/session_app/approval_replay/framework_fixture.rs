@@ -33,7 +33,7 @@ impl Tool for Concrete {
         } else if self.name == "session_control" {
             json!({"type":"object", "oneOf":[{"properties":{"action":{"const":"create"}}}]})
         } else if self.name == "team_board" {
-            json!({"type":"object", "properties":{"action":{"enum":["search","post","claim"]}}})
+            json!({"type":"object", "properties":{"action":{"enum":["search","post","claim","receive"]}}})
         } else if self.name == "spawn_session" {
             json!({
                 "type":"object",

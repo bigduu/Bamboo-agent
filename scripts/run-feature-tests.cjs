@@ -639,7 +639,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #3817 adds request-local restoration and counts in default LLM, Engine and
 // Server tests. #4691 covers removed tools under the default LLM owner.
 // No change to the feature gates or additive cases.
-const FEATURE_SOURCE_SHA256 = "c9af07696e7888a06e82aad187918c16254605ae069faa710fb6b4e8c45ef8bf";
+// #4696 packs compact Child message previews under existing budgets.
+// The default Engine and Server tests cover the existing test-utils gates.
+const FEATURE_SOURCE_SHA256 = "72392bd887eb0809dfdb479b13f6d8dec598e877fe0cb2122a4a43e92b47101f";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

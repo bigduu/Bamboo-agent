@@ -2039,6 +2039,11 @@ async fn apply_completed_tool_execution_outcome(
             feedback_cap,
         );
     }
+    if !loop_result_checkpointed {
+        ctx.policy_guard
+            .child_inspections
+            .project(ctx.session, &mut outcome, feedback_cap);
+    }
     // Exactly one common observation sees the final owner/compression result.
     // Raw observation remains at dispatch, before compression and owner apply.
     ctx.policy_guard.observe_execution_outcome(

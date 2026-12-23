@@ -1597,7 +1597,7 @@ pub fn check_permissions(
             )]))
         }
         "team_board" => match required_string_arg(args, "action")? {
-            "search" | "history" | "recruit" | "members" => Ok(None),
+            "search" | "history" | "recruit" | "members" | "receive" => Ok(None),
             action @ ("post" | "edit" | "withdraw" | "claim" | "split" | "release" | "wait"
             | "wake" | "retire") => Ok(Some(vec![PermissionContext::new(
                 PermissionType::ExecuteCommand,
@@ -3720,6 +3720,11 @@ mod tests {
         assert!(check_permissions("team_board", &json!({"action":"search"}))
             .unwrap()
             .is_none());
+        assert!(
+            check_permissions("team_board", &json!({"action":"receive","key":"handoff"}))
+                .unwrap()
+                .is_none()
+        );
         assert!(check_permissions("team_board", &json!({"action":"unknown"})).is_err());
     }
 

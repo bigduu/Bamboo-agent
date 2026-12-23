@@ -295,7 +295,7 @@ fn normalize_title(title: Option<String>, legacy_description: String) -> Result<
     normalize_required_text(title.or(legacy_description), "title")
 }
 
-fn tool_result(value: serde_json::Value) -> Result<ToolResult, ToolError> {
+pub(super) fn tool_result(value: serde_json::Value) -> Result<ToolResult, ToolError> {
     Ok(ToolResult {
         success: true,
         result: value.to_string(),
@@ -1183,7 +1183,7 @@ impl Tool for SubAgentTool {
         }
         if matches!(
             projection,
-            Some(Projection::Content | Projection::FullResult)
+            Some(Projection::Content | Projection::FullResult | Projection::Messages)
         ) {
             // A full_result request has no max_bytes. It must either fit in
             // one call or fail explicitly without returning a partial answer.
@@ -1460,6 +1460,24 @@ impl SubAgentTool {
                         self.sessions.as_ref(),
                         parent_session_id,
                         child_session_id.clone(),
+                    )
+                    .await
+                }
+                "messages"
+                    if compact
+                        && message_id.is_none()
+                        && max_bytes.is_none()
+                        && limit.is_none() =>
+                {
+                    let cap = bamboo_agent_core::tools::observed_tool_output_cap(&ctx)
+                        .filter(|cap| *cap > 0);
+                    let counter = bamboo_compression::TiktokenTokenCounter::default();
+                    child_session::inspect_child_message_page(
+                        self.sessions.as_ref(),
+                        parent_session_id,
+                        child_session_id,
+                        cursor.as_deref(),
+                        |page| facade::message_page_fits(page, cap, &counter),
                     )
                     .await
                 }
