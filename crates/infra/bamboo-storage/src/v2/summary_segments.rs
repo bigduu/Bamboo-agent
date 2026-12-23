@@ -58,29 +58,9 @@ impl SessionStoreV2 {
         scope: &SummarySegmentScope,
         insert: Option<SummarySegment>,
     ) -> io::Result<Vec<SummarySegment>> {
-        let id = &scope.session_id;
-        validate_session_id(id)?;
-        let lifecycle = self.lock_default_writer_lifecycle().await?;
-        let runtime_task = self.lock_runtime_task_sidecar_shared().await?;
-        let writer = self.acquire_session_maintenance_lock(id).await?;
-        let guards = DefaultWriterGuards::shared(lifecycle, runtime_task, writer);
-        let Some(entry) = self.get_index_entry(id).await else {
-            return Ok(vec![]);
-        };
-        let dir = self.abs_path_from_rel(&entry.rel_path);
-        let Some(current) = self
-            .load_session_from_dir_strict_view(&dir, id, entry.kind, &entry.root_session_id, true)
-            .await?
-        else {
-            return Ok(vec![]);
-        };
-        // A delayed map must never resurrect an old generation after a reset.
-        if SummarySegmentScope::for_session(&current).as_ref() != Some(scope) {
-            return Ok(vec![]);
-        }
-        let scope = scope.clone();
-        let path = dir.join(FILE);
-        Self::default_writer_job(&guards, move || {
+        let bound = scope.clone();
+        self.with_derived_file(scope, FILE, move |path, _| {
+            let scope = bound;
             let mut rows = read(&path, &scope)?;
             let Some(segment) = insert else {
                 return Ok(rows.into_iter().map(|row| row.segment).collect());
