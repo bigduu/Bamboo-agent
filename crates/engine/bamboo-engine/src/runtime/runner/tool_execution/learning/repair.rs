@@ -198,9 +198,11 @@ impl StartObserver for Attempt {
 }
 
 fn task(session: &Session) -> Option<Hash> {
-    let input = session.messages.iter().rev().find(|m| {
-        m.role == bamboo_domain::Role::User && !bamboo_domain::is_system_resume_message(m)
-    })?;
+    let input = session
+        .messages
+        .iter()
+        .rev()
+        .find(|m| bamboo_domain::is_new_user_request(m))?;
     Some(hash(&input.id))
 }
 
@@ -287,7 +289,14 @@ impl Learning {
             return None;
         }
         let current = suite(response["output"].as_str()?, exit_code)?;
-        if &snapshot(&binding.workspace).await? != captured {
+        if &tokio::time::timeout(
+            std::time::Duration::from_millis(150),
+            snapshot(&binding.workspace),
+        )
+        .await
+        .ok()??
+            != captured
+        {
             return None;
         }
         if current.failure.is_some() {

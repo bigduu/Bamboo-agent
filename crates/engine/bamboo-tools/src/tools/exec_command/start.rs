@@ -2,7 +2,7 @@
 //! Neither tool arguments nor the returned shell text carry the observer.
 use async_trait::async_trait;
 use bamboo_agent_core::ToolCtx;
-use std::{future::Future, path::Path, sync::Arc};
+use std::{future::Future, path::Path, pin::Pin, sync::Arc};
 
 #[async_trait]
 pub trait StartObserver: Send + Sync {
@@ -15,13 +15,15 @@ tokio::task_local! {
 
 /// Each observer must check the execution identity and bound its own latency.
 /// A call with no applicable observer preserves any outer observation.
-pub async fn with_start_observer<F: Future>(
+/// Erase the nested task-local type at the dispatch boundary. Keeping it
+/// inside the runner future exceeds the normal Send solver recursion limit.
+pub fn with_start_observer<'a, F: Future + Send + 'a>(
     observer: Option<Arc<dyn StartObserver>>,
     dispatch: F,
-) -> F::Output {
+) -> Pin<Box<dyn Future<Output = F::Output> + Send + 'a>> {
     match observer {
-        Some(observer) => OBSERVER.scope(observer, dispatch).await,
-        None => dispatch.await,
+        Some(observer) => Box::pin(OBSERVER.scope(observer, dispatch)),
+        None => Box::pin(dispatch),
     }
 }
 
