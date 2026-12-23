@@ -451,6 +451,36 @@ tool completion to round start and request arrival against the same CLI
 workload. Separate session lock, tree lock, placement and read times.
 Blocking queue time is included in read time.
 
+### Loopback CLI tool rounds
+
+Use a trusted local CLI on Unix with Python 3.10 or newer. Each run has
+its own temporary workspace, HOME and data directory. The local SSE server
+sends 2,000 text deltas at a target of 1,000 per second in the standard
+workload. The CLI may download signed plugins during startup.
+
+```sh
+cargo build --locked --bin bamboo
+python3 scripts/benchmark_tool_rounds.py target/debug/bamboo --require-parallel --require-empty-inbox
+```
+
+Repeat with `--wide` for 2 to 32 simultaneous Read requests, `--rounds 20`
+for a longer history, or `--sessions 2 --consumer-ms 1` for two independent
+CLI processes with slow event readers. Compare the reported binary digest,
+platform and load alongside each run's Read P50 and P95. The standard
+mixed batch updates a fixture between pairs of reads and checks its contents.
+
+`provider_ms` measures the loopback request through the end of its stream.
+`round_ms` measures the gap until the next request. The client timestamps
+ToolStart, finish and ordered completion as it consumes stdout, so consumer
+delay can shift those intervals or make `after_ms` negative. Use
+`lifecycle_ms` for the Host's per-call durations and `finish_to_complete_ms`
+for the client-observed delivery gap, both in request order.
+`peak` counts overlapping begin-to-finish
+lifecycles. The shortest Sleep must deliver its result before all siblings
+finish under `--require-parallel`. A paired Read can confirm its single
+checkpoint during the next request. Its lock and commit stay with the
+originating batch, so persistence times can overlap the next stream.
+
 ### Tool resource conflicts
 
 Run `cargo test --locked -p bamboo-tools --lib -- parallel:: tools::file_change::`
