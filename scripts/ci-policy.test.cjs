@@ -934,6 +934,7 @@ test("Bamboo workflows are CI and publication entrypoints", () => {
     "recover-crate-2026-12-30.yml",
     "recover-crate-2026-12-31.yml",
     "recover-crate-2026-12-32.yml",
+    "recover-crate-2026-12-33.yml",
   ]
   const actual = readdirSync(".github/workflows").filter(file => /\.ya?ml$/u.test(file)).sort()
   assert.deepEqual(actual, expected)
