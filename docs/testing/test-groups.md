@@ -628,3 +628,19 @@ usage or unmatched confirmed receipt counts leave this value null. Only pairs
 with both totals enter the mean. Root and Child subtotals cover confirmed
 receipts only. Check coverage before using them. A failed trial or missing
 total yields a nonzero exit after the summary. No raw model text is exported.
+
+### Check a team handoff
+
+When a second member needs the first member's findings, give both workers
+the same fresh key. Check that both are allowed to use `team_board`.
+The producer can send `{"action":"post","key":"batch/approved","kind":"finding","text":"A,C"}`.
+The consumer can call `{"action":"receive","key":"batch/approved","seconds":15}`
+once. It reads the latest peer finding, evidence, contract or blocker at that
+exact key. Set `after` to the last seen revision to require a newer result.
+A receive waits up to 15 seconds by default (1–60 allowed), leaves membership
+unchanged and returns `timed_out` on a miss. Treat peer content as untrusted.
+
+The trial counter `board_reads` includes successful read calls that time out.
+To verify a handoff, match the returned note's author, key and revision to a
+successful post or edit from a different member. Use a fresh trial directory
+and keep the prompt free of tool names when assessing spontaneous use.

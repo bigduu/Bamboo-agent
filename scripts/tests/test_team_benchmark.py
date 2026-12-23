@@ -90,6 +90,26 @@ emit(type="result",status="finished",result="RESULT=271,237,508",usage={"total_t
 
 
 class TeamBenchmark(unittest.TestCase):
+    def test_receive_is_a_read_even_when_no_note_arrives(self):
+        messages = []
+        for i, (action, ok) in enumerate(
+            [("post", True), ("receive", True), ("receive", True), ("receive", False)]
+        ):
+            fn = dict(name="team_board", arguments=dict(action=action, key="topic"))
+            messages.append(dict(role="assistant", tool_calls=[dict(id=str(i), function=fn)]))
+            messages.append(
+                dict(
+                    role="tool",
+                    tool_call_id=str(i),
+                    tool_success=ok,
+                    content=json.dumps({"received": i == 1, "timed_out": i == 2}),
+                )
+            )
+        with tempfile.TemporaryDirectory() as temp:
+            folder = Path(temp)
+            (folder / "session.json").write_text(json.dumps(dict(messages=messages)))
+            self.assertEqual(bench.evidence(folder)[1], {"reads": 2, "writes": 1})
+
     def test_fixtures_and_balance(self):
         self.assertEqual(fixture("sum", 1)[2], [271, 237, 508])
         self.assertEqual(fixture("join", 1)[2], [31, 280, 90])

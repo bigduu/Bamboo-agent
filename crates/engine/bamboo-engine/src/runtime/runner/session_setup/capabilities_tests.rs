@@ -436,7 +436,15 @@ async fn team_board_discovery_tracks_delegation_on_wire_and_at_dispatch() {
         let view = guidance(session, &config, &catalog, &wire, mode);
         assert_eq!(facts(&view)["team_board"], expected);
         let hint = view.routes.unwrap().content;
-        assert!(hint.contains("claim an offer"));
+        assert!(hint.contains("receive once"));
+        assert_eq!(
+            hint.contains("omit role"),
+            session.kind == bamboo_domain::SessionKind::Root
+        );
+        assert_eq!(
+            hint.contains("peer data"),
+            session.kind == bamboo_domain::SessionKind::Child
+        );
         if expected == "discoverable" {
             assert!(hint.contains(if mode == Progressive {
                 "native tool discovery"
@@ -462,6 +470,26 @@ async fn team_board_discovery_tracks_delegation_on_wire_and_at_dispatch() {
     root.agent_runtime_state = Some(bamboo_domain::AgentRuntimeState::new("new-run"));
     check(&root, StickyFallback, "discoverable");
     assert!(tools.invocations().is_empty());
+}
+
+#[test]
+fn team_board_handoff_requires_both_operations() {
+    let root = Session::new("PRIVATE_ROOT", "model");
+    for actions in [&["search", "post"], &["search", "receive"]] {
+        let tools = [schema("SubAgent", &["chat"]), schema("team_board", actions)];
+        let view = guidance(
+            &root,
+            &config(1),
+            &tools,
+            &tools,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        );
+        assert_eq!(facts(&view)["team_board"], "callable");
+        let hint = view.routes.unwrap().content;
+        assert!(hint.contains("Search team_board"));
+        assert!(!hint.contains("receive once"));
+        assert!(!hint.contains("omit role"));
+    }
 }
 
 #[test]
@@ -687,6 +715,29 @@ fn task_replanning_does_not_advertise_managed_command_waits() {
         }],
     });
     session.set_task_list_version_meta("41");
+    let delegation = [
+        schema("Task", &[]),
+        schema("SubAgent", &["chat", "wait", "inspect"]),
+        schema("team_board", &["search", "receive", "post"]),
+        schema("session_message", &["send"]),
+        schema("spawn_session", &[]),
+    ];
+    let mut wire = delegation[..2].to_vec();
+    wire.push(schema(DISCOVERY_CONTROL_FALLBACK_TOOL_NAME, &[]));
+    let view = guidance(
+        &session,
+        &config(2),
+        &delegation,
+        &wire,
+        CapabilityLoadingMode::StickyFallback,
+    );
+    assert_eq!(facts(&view)["team_board"], "discoverable");
+    assert_eq!(facts(&view)["Task"]["expected_version"], 41);
+    assert!(view
+        .routes
+        .unwrap()
+        .content
+        .contains("discover_capabilities"));
     let tools = [
         schema("Task", &[]),
         schema("SubAgent", &["wait"]),
