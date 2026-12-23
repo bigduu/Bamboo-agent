@@ -1393,10 +1393,7 @@ impl AgentRuntime {
             bash_resume_hook,
             bash_completion_sink,
             hook_runner,
-            // Capture the tool executor's server-level guidance (connected MCP
-            // servers' `instructions`) once, so it lands in the system prompt only
-            // while those servers are loaded for this run.
-            mcp_tool_guidance: tools.tool_guidance(),
+            guidance_executor: Some(tools.clone()),
             // Config-level default, tighten-only-merged with the request's
             // override (issue #221): per field the minimum wins, so no caller
             // can loosen the operator's ceiling. Merging here (rather than in

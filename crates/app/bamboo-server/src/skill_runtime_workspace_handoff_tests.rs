@@ -1450,6 +1450,9 @@ impl ToolExecutor for LegacyAfterRead {
     fn tool_guidance(&self) -> Option<String> {
         self.inner.tool_guidance()
     }
+    fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
+        self.inner.tool_guidance_for(exposed)
+    }
     fn tool_mutability(&self, name: &str) -> ToolMutability {
         self.inner.tool_mutability(name)
     }

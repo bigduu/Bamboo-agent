@@ -1,3 +1,4 @@
+use crate::runtime::tests::fixed_guidance;
 use crate::runtime::tests::{
     isolate_prompt_safe_env_cache, isolate_prompt_safe_env_cache_blocking,
 };
@@ -1613,7 +1614,7 @@ async fn openai_responses_wire_caches_growing_engine_history_with_compatibility_
         );
         let mut config = test_config("Stable system identity");
         config.provider_type = Some("openai".into());
-        config.mcp_tool_guidance = Some("FIXED_GUIDE_CACHE_FIXTURE".into());
+        config.guidance_executor = Some(fixed_guidance("FIXED_GUIDE_CACHE_FIXTURE"));
         let tools = [ToolSchema {
             schema_type: "function".into(),
             function: FunctionSchema {
@@ -1758,7 +1759,7 @@ async fn anthropic_wire_reuses_history_across_tool_rounds_and_memory_updates() {
     };
     let mut config = test_config("BASE_IDENTITY");
     config.provider_type = Some("anthropic".into());
-    config.mcp_tool_guidance = Some("STABLE_GUIDE_MARKER".into());
+    config.guidance_executor = Some(fixed_guidance("STABLE_GUIDE_MARKER"));
     let tools = [ToolSchema {
         schema_type: "function".into(),
         function: FunctionSchema {
@@ -3827,7 +3828,7 @@ fn stable_prefix_survives_replay_from_the_stored_system_message() {
 
     let mut session = Session::new("replay-prefix", "test-model");
     let mut config = test_config("  Replay identity  ");
-    config.mcp_tool_guidance = Some("Replay guide".into());
+    config.guidance_executor = Some(fixed_guidance("Replay guide"));
     apply_system_prompt_contexts(&mut session, &config, "", "");
     session.add_message(Message::user("first"));
     let original = replay_envelope(&session, &config);
@@ -3838,7 +3839,7 @@ fn stable_prefix_survives_replay_from_the_stored_system_message() {
         serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
     let mut resumed = crate::runtime::config::AgentLoopConfig {
         model_name: config.model_name.clone(),
-        mcp_tool_guidance: config.mcp_tool_guidance.clone(),
+        guidance_executor: config.guidance_executor.clone(),
         ..Default::default()
     };
     replay.add_message(Message::assistant("answer", None));
@@ -3860,7 +3861,7 @@ fn stable_prefix_survives_replay_from_the_stored_system_message() {
     assert_eq!(prefix_sections(&original), prefix_sections(&restored));
 
     // An actual guide change must not replace the system instructions.
-    resumed.mcp_tool_guidance = Some("Updated guide".into());
+    resumed.guidance_executor = Some(fixed_guidance("Updated guide"));
     let changed = replay_envelope(&replay, &resumed);
     assert_eq!(restored.ir.system_text, changed.ir.system_text);
     let before = prefix_sections(&restored);
@@ -3915,7 +3916,7 @@ fn stable_prefix_is_byte_stable_across_rounds() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-prefix-stable", "test-model");
     let mut config = test_config("BASE_IDENTITY");
-    config.mcp_tool_guidance = Some("NOVA_GUIDANCE_MARKER stable guidance".to_string());
+    config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER stable guidance"));
 
     // Round 1: a short conversation.
     let round1 = prefix_context(vec![
@@ -4099,7 +4100,7 @@ async fn execute_llm_stream_routes_normal_request_through_lanes_with_relocated_g
     let mut session = Session::new("session-stream-lanes", "test-model");
     let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(16);
     let mut config = test_config("BASE_IDENTITY");
-    config.mcp_tool_guidance = Some("NOVA_GUIDANCE_MARKER targeting workflow".to_string());
+    config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER targeting workflow"));
 
     let prepared_context = PreparedContext {
         messages: vec![Message::system("BASE_IDENTITY"), Message::user("go")],
@@ -4171,7 +4172,7 @@ fn build_request_envelope_relocates_tool_guide_into_stable_prefix_lane() {
     let mut config = test_config("BASE_SYSTEM_IDENTITY");
     // A connected MCP server's `initialize` guidance (e.g. nova's targeting
     // workflow) flows into the tool guide; mark it so we can locate it.
-    config.mcp_tool_guidance = Some("NOVA_GUIDANCE_MARKER targeting workflow".to_string());
+    config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER targeting workflow"));
     let prepared_context = PreparedContext {
         messages: vec![Message::system("BASE_SYSTEM_IDENTITY"), Message::user("go")],
         token_usage: usage(0, 24),
@@ -4371,7 +4372,7 @@ fn build_request_envelope_relocates_session_context_after_tool_guide() {
         crate::runtime::context::ENV_CONTEXT_START_MARKER,
         crate::runtime::context::ENV_CONTEXT_END_MARKER,
     ));
-    config.mcp_tool_guidance = Some("NOVA_GUIDANCE_MARKER targeting workflow".to_string());
+    config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER targeting workflow"));
     let prepared_context = PreparedContext {
         messages: vec![Message::system("BASE_SYSTEM_IDENTITY"), Message::user("go")],
         token_usage: usage(0, 24),
@@ -4472,7 +4473,7 @@ fn workspace_prepared_context() -> PreparedContext {
 fn selected_root_orchestration_prompt_is_provider_visible_on_start_and_resume_only() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut config = test_config("BASE_IDENTITY");
-    config.mcp_tool_guidance = Some("STABLE_GUIDE_MARKER".to_string());
+    config.guidance_executor = Some(fixed_guidance("STABLE_GUIDE_MARKER"));
     let prepared = workspace_prepared_context();
 
     let mut ordinary = Session::new("ordinary-root", "test-model");
@@ -4700,7 +4701,7 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
 fn session_identity_is_model_visible_after_invariant_prefix_without_cross_session_drift() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut config = test_config("BASE_IDENTITY");
-    config.mcp_tool_guidance = Some("STABLE_GUIDE_MARKER".to_string());
+    config.guidance_executor = Some(fixed_guidance("STABLE_GUIDE_MARKER"));
     let mut session_a = Session::new("session-identity-a", "test-model");
     let mut session_b = Session::new("session-identity-b", "test-model");
     let prepared = workspace_prepared_context();
@@ -4785,7 +4786,7 @@ fn openai_responses_places_one_workspace_block_after_stable_prefix() {
     let session = workspace_session("workspace-openai", workspace.path());
     let mut config = test_config("BASE_IDENTITY");
     config.provider_type = Some("openai".to_string());
-    config.mcp_tool_guidance = Some("STABLE_GUIDE_MARKER".to_string());
+    config.guidance_executor = Some(fixed_guidance("STABLE_GUIDE_MARKER"));
 
     let envelope =
         super::build_request_envelope(&session, &workspace_prepared_context(), &config, &[]);
@@ -4842,7 +4843,7 @@ fn anthropic_body_places_workspace_after_stable_prefix_not_system() {
     let session = workspace_session("workspace-anthropic", workspace.path());
     let mut config = test_config("BASE_IDENTITY");
     config.provider_type = Some("anthropic".to_string());
-    config.mcp_tool_guidance = Some("STABLE_GUIDE_MARKER".to_string());
+    config.guidance_executor = Some(fixed_guidance("STABLE_GUIDE_MARKER"));
 
     let envelope =
         super::build_request_envelope(&session, &workspace_prepared_context(), &config, &[]);
@@ -4902,7 +4903,7 @@ fn workspace_switch_supersedes_dynamic_context_without_resetting_cache_prefix() 
     let mut session = workspace_session("workspace-switch", first_workspace.path());
     let mut config = test_config("BASE_IDENTITY");
     config.provider_type = Some("openai".to_string());
-    config.mcp_tool_guidance = Some("STABLE_GUIDE_MARKER".to_string());
+    config.guidance_executor = Some(fixed_guidance("STABLE_GUIDE_MARKER"));
     let prepared = workspace_prepared_context();
 
     let first = super::build_request_envelope_reconciled(
@@ -4990,7 +4991,7 @@ fn lane_system_is_invariant_to_session_variable_context() {
     // the old layout, which merged the skill block into the system prompt.)
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut config = test_config("BASE_SYSTEM_IDENTITY");
-    config.mcp_tool_guidance = Some("NOVA_GUIDANCE_MARKER targeting workflow".to_string());
+    config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER targeting workflow"));
     let ctx = || PreparedContext {
         messages: vec![Message::system("BASE_SYSTEM_IDENTITY"), Message::user("go")],
         token_usage: usage(0, 24),
@@ -5037,7 +5038,7 @@ fn system_field_is_assembled_as_discrete_base_core_env_blocks() {
     let mut config = test_config("BASE_SYSTEM_IDENTITY");
     // A non-empty tool/server guide triggers the static-system relocation under
     // which the system field is emitted as discrete blocks.
-    config.mcp_tool_guidance = Some("NOVA_GUIDANCE_MARKER targeting workflow".to_string());
+    config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER targeting workflow"));
     let prepared_context = PreparedContext {
         messages: vec![Message::system("BASE_SYSTEM_IDENTITY"), Message::user("go")],
         token_usage: usage(0, 24),
@@ -5090,7 +5091,7 @@ fn system_blocks_join_is_byte_identical_to_lane_system_string() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-sysblocks-join", "test-model");
     let mut config = test_config("BASE_SYSTEM_IDENTITY");
-    config.mcp_tool_guidance = Some("NOVA_GUIDANCE_MARKER targeting workflow".to_string());
+    config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER targeting workflow"));
     let prepared_context = PreparedContext {
         messages: vec![Message::system("BASE_SYSTEM_IDENTITY"), Message::user("go")],
         token_usage: usage(0, 24),
@@ -5230,7 +5231,7 @@ fn goal_rides_model_context_ledger_and_never_leaks_into_system_blocks() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-goal-block", "test-model");
     let mut config = test_config("BASE_SYSTEM_IDENTITY");
-    config.mcp_tool_guidance = Some("NOVA_GUIDANCE_MARKER targeting workflow".to_string());
+    config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER targeting workflow"));
     config.gold_config = Some(crate::runtime::config::GoldConfig {
         enabled: true,
         goal: Some("SHIP_THE_RELEASE_GOAL".to_string()),
@@ -5332,7 +5333,7 @@ fn plan_llm_request_model_transcript_path_records_observability() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-plan", "test-model");
     let mut config = test_config("BASE_IDENTITY");
-    config.mcp_tool_guidance = Some("NOVA_GUIDANCE_MARKER guide".to_string());
+    config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER guide"));
     let prepared_context = PreparedContext {
         messages: vec![Message::system("BASE_IDENTITY"), Message::user("go")],
         token_usage: usage(0, 24),
@@ -5491,7 +5492,7 @@ fn envelope_ir_flatten_orders_stable_prefix_and_model_transcript() {
         updated_at: Utc::now(),
     });
     let mut config = test_config("BASE_IDENTITY");
-    config.mcp_tool_guidance = Some("NOVA_GUIDANCE_MARKER guide".to_string());
+    config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER guide"));
     let prepared_context = PreparedContext {
         messages: vec![
             Message::system("PERSISTED OPERATOR NOTE"),
@@ -5712,7 +5713,7 @@ fn cache_anchor_marks_only_the_last_system_block() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("session-anchor", "test-model");
     let mut config = test_config("BASE_IDENTITY");
-    config.mcp_tool_guidance = Some("NOVA_GUIDANCE_MARKER guide".to_string());
+    config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER guide"));
     let prepared_context = PreparedContext {
         messages: vec![Message::system("BASE_IDENTITY"), Message::user("go")],
         token_usage: usage(0, 24),
@@ -5757,7 +5758,7 @@ fn ir_responses_view_orders_guide_skill_conversation_and_lifts_system_to_instruc
         "SKILL_CONTEXT_MARKER body".to_string(),
     );
     let mut config = test_config("BASE_IDENTITY");
-    config.mcp_tool_guidance = Some("NOVA_GUIDANCE_MARKER guide".to_string());
+    config.guidance_executor = Some(fixed_guidance("NOVA_GUIDANCE_MARKER guide"));
     let prepared_context = PreparedContext {
         messages: vec![
             Message::system("PERSISTED OPERATOR NOTE"),
@@ -6773,6 +6774,168 @@ fn empty_skill_hint_preserves_the_wire_prefix_and_real_catalogs_keep_their_ledge
             );
         }
     }
+}
+
+struct ScopedGuidance(&'static str);
+#[async_trait]
+impl bamboo_agent_core::ToolExecutor for ScopedGuidance {
+    async fn execute(
+        &self,
+        _: &ToolCall,
+    ) -> Result<bamboo_agent_core::ToolResult, bamboo_agent_core::ToolError> {
+        unreachable!()
+    }
+    fn list_tools(&self) -> Vec<ToolSchema> {
+        Vec::new()
+    }
+    fn tool_guidance(&self) -> Option<String> {
+        Some(self.0.to_owned())
+    }
+    fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
+        exposed.contains(&"browser").then(|| self.0.to_owned())
+    }
+}
+
+#[test]
+fn tool_guidance_tracks_wire_exposure_without_resetting_an_unrelated_prefix() {
+    use bamboo_domain::CapabilityLoadingMode::{LegacyFullCatalog, Progressive, StickyFallback};
+
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let (mut session, browser, _) = browser_history_fixture();
+    let discovery = session.messages.split_off(2);
+    let catalog = [browser];
+    let project = |session: &mut Session, mode, text, standalone| {
+        let mut config = test_config("system");
+        config.provider_type = Some("openai".into());
+        config.freeze_tool_exposure_for_cache = true;
+        config.guidance_executor = Some(Arc::new(ScopedGuidance(text)));
+        let prepared = browser_history_prepared(session);
+        let wire =
+            super::super::request_tool_schemas_for_loading_mode(session, &catalog, mode, true);
+        let correction = [bamboo_domain::discovery_control_fallback_schema()];
+        if mode == StickyFallback {
+            assert!(wire
+                .iter()
+                .any(|s| s.function.name == correction[0].function.name));
+        }
+        super::build_request_envelope_reconciled_for_loading_mode(
+            session,
+            &prepared,
+            &config,
+            &catalog,
+            if standalone {
+                &correction
+            } else {
+                wire.as_ref()
+            },
+            "test-model",
+            mode,
+            None,
+            standalone,
+            None,
+        )
+    };
+    let messages = |e: &super::PreparedRequestEnvelope| {
+        e.ir.flatten()
+            .into_iter()
+            .map(|m| (m.role, m.content))
+            .collect::<Vec<_>>()
+    };
+    let first = project(&mut session, StickyFallback, "SERVER_ONE", false);
+    let unrelated = project(&mut session, StickyFallback, "SERVER_TWO", false);
+    assert_eq!(first.prefix_epoch, unrelated.prefix_epoch);
+    assert_eq!(messages(&first), messages(&unrelated));
+    assert!(messages(&first)
+        .iter()
+        .all(|(_, text)| !text.contains("SERVER_")));
+
+    session.messages.extend(discovery);
+    let loaded = project(&mut session, StickyFallback, "SERVER_TWO", false);
+    assert!(loaded.prefix_epoch > first.prefix_epoch);
+    for mode in [StickyFallback, LegacyFullCatalog, Progressive] {
+        let current = project(&mut session, mode, "SERVER_TWO", false);
+        assert_eq!(current.prefix_epoch, loaded.prefix_epoch);
+        assert_eq!(
+            messages(&current)
+                .iter()
+                .filter(|(_, text)| text.contains("SERVER_TWO"))
+                .count(),
+            1
+        );
+    }
+    let changed = project(&mut session, StickyFallback, "SERVER_THREE", false);
+    assert!(changed.prefix_epoch > loaded.prefix_epoch);
+    let narrowed = project(&mut session, StickyFallback, "SERVER_THREE", true);
+    assert!(messages(&narrowed)
+        .iter()
+        .all(|(_, text)| !text.contains("SERVER_")));
+}
+
+#[test]
+fn client_search_guidance_requires_a_usable_lookup_on_the_current_route() {
+    use bamboo_domain::{
+        CapabilityLoadingMode, ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor,
+        ProviderTranscriptItem, ProviderTranscriptOrigin,
+    };
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let (mut session, browser, _) = browser_history_fixture();
+    session.messages.truncate(2);
+    let mut config = test_config("system");
+    config.provider_type = Some("openai".into());
+    config.provider_name = Some("route-a".into());
+    config.guidance_executor = Some(Arc::new(ScopedGuidance("CLIENT_GUIDE")));
+    let project = |session: &mut Session,
+                   config: &crate::runtime::config::AgentLoopConfig,
+                   tools: &[ToolSchema],
+                   client| {
+        let prepared = browser_history_prepared(session);
+        let (envelope, _) = super::build_request_envelope_with_context_hashes(
+            session,
+            &prepared,
+            config,
+            tools,
+            tools,
+            "test-model",
+            CapabilityLoadingMode::Progressive,
+            Some(ProviderProtocol::OpenAiResponsesV1),
+            client,
+            false,
+            None,
+            None,
+        );
+        envelope
+            .ir
+            .flatten()
+            .iter()
+            .any(|message| message.content.contains("CLIENT_GUIDE"))
+    };
+    let catalog = [browser];
+    assert!(!project(&mut session, &config, &catalog, true));
+    assert!(project(&mut session.clone(), &config, &catalog, false));
+    let assistant = Message::assistant("lookup", None);
+    let anchor = assistant.id.clone();
+    session.add_message(assistant);
+    let output = ProviderTranscriptItem::try_from_payload(
+        ProviderFamily::OpenAi,
+        ProviderProtocol::OpenAiResponsesV1,
+        ProviderTranscriptOrigin::HostToolSearch,
+        ProviderTranscriptAuthor::ToolResult,
+        serde_json::json!({
+            "type":"tool_search_output", "execution":"client", "call_id":"load_browser",
+            "status":"completed", "tools":[{
+                "type":"function","name":"browser","description":"browser",
+                "parameters":{"type":"object"},"strict":false,"defer_loading":true
+            }]
+        }),
+    )
+    .unwrap();
+    session
+        .append_provider_transcript_group(&anchor, None, vec![output])
+        .unwrap();
+    assert!(project(&mut session, &config, &catalog, true));
+    assert!(!project(&mut session.clone(), &config, &[], true));
+    config.provider_name = Some("route-b".into());
+    assert!(!project(&mut session, &config, &catalog, true));
 }
 
 #[test]
@@ -8503,7 +8666,7 @@ fn prompt_frame_observes_selected_tools_system_order_and_policy_only() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let session = Session::new("private-session", "test-model");
     let mut config = test_config("private-base");
-    config.mcp_tool_guidance = Some("private-guide".into());
+    config.guidance_executor = Some(fixed_guidance("private-guide"));
     let mut context = PreparedContext {
         messages: vec![Message::user("private-query")],
         token_usage: usage(0, 24),
