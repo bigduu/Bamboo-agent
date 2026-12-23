@@ -353,3 +353,175 @@ async fn manual_preview_matches_final_provider_text_without_touching_identifiers
         }
     }
 }
+
+// Echo only what crossed the HTTP boundary. No fixture knows a placeholder
+// ahead of time, and no single SSE frame carries a complete reply alias.
+fn echo_masked_call(request: &wiremock::Request) -> ResponseTemplate {
+    let body: Value = request.body_json().unwrap();
+    let input = body["messages"][0]["content"].as_str().unwrap();
+    let (answer, path) = input.rsplit_once(' ').unwrap();
+    let args = json!({"file_path": path}).to_string();
+    let mut sse = String::new();
+    let mut emit = |delta: Value, finish: Option<&str>| {
+        let event = json!({"choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+        sse.push_str(&format!("data: {event}\n\n"));
+    };
+    for ch in answer.chars() {
+        emit(json!({"content":ch.to_string()}), None);
+    }
+    let (prefix, suffix) = args.split_at(args.len() / 2);
+    emit(
+        json!({"tool_calls":[{"index":0, "id":"call_read","type":"function",
+        "function":{"name":"Read","arguments":prefix}}]}),
+        None,
+    );
+    emit(
+        json!({"tool_calls":[{"index":0,"function":{"arguments":suffix}}]}),
+        None,
+    );
+    emit(json!({}), Some("tool_calls"));
+    sse.push_str("data: [DONE]\n\n");
+    ResponseTemplate::new(200).set_body_raw(sse, "text/event-stream")
+}
+
+#[tokio::test]
+async fn masking_agent_restores_fragmented_echo_and_masks_it_again_on_replay() {
+    for (replies, paths) in [(true, true), (false, true), (true, false), (false, false)] {
+        echo_round_trip(replies, paths).await;
+    }
+}
+
+async fn echo_round_trip(replies: bool, paths: bool) {
+    use crate::provider::{scope_completion_diagnostics, CompletionDiagnostics};
+    use crate::LLMChunk;
+    use bamboo_domain::{FunctionCall, Session, ToolCall};
+    use futures::StreamExt;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(echo_masked_call)
+        .expect(2)
+        .mount(&server)
+        .await;
+    let mut config = Config::default();
+    config.http_proxy = "http://127.0.0.1:9".into();
+    config.keyword_masking = serde_json::from_value(json!({
+        "entries":[{"pattern":"private-project"}],
+        "presets_v2":{"actions":{"email":"mask","path":"mask"}}
+    }))
+    .unwrap();
+    let policy = config.keyword_masking.presets_v2.as_mut().unwrap();
+    // Keep the legacy case entirely free of restore flags on input.
+    if replies || paths {
+        policy.restore_replies = replies;
+        policy.restore_file_paths = paths;
+    }
+    let instance = serde_json::from_value(json!({
+        "provider_type":"openai", "enabled":true, "api_key":"fixture-key", "base_url":server.uri()
+    }))
+    .unwrap();
+    let provider = create_provider_from_instance(&config, &instance, std::env::temp_dir())
+        .await
+        .unwrap();
+    let session = Session::new("synthetic", "fixture-model");
+    let round = || CompletionDiagnostics::for_agent_round(None).with_masking_conversation(&session);
+    let completion = round();
+    let answer = "demo@example.invalid private-project";
+    let path = "/Users/demo_user/file.rs";
+    let mut history = vec![Message::user(format!("{answer} {path}"))];
+    let stream = scope_completion_diagnostics(
+        completion.clone(),
+        provider.chat_stream_with_options(&history, &[], Some(256), "fixture-model", None),
+    )
+    .await
+    .unwrap();
+    let first: Value = server.received_requests().await.unwrap()[0]
+        .body_json()
+        .unwrap();
+    let (wire_answer, wire_path) = first["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .rsplit_once(' ')
+        .unwrap();
+    let expected_answer = if replies { answer } else { wire_answer };
+    let expected_path = if paths { path } else { wire_path };
+    let restore = completion.take_masking_restore();
+    let mut stream = restore.stream(stream);
+    let mut reply = String::new();
+    let mut args = String::new();
+    while let Some(chunk) = stream.next().await {
+        match chunk.unwrap() {
+            LLMChunk::Token(text) => {
+                reply.push_str(&text);
+                assert!(
+                    expected_answer.starts_with(&reply),
+                    "partial alias reached visible output"
+                );
+            }
+            LLMChunk::ToolCallsIndexed(parts) => {
+                for (index, call) in parts {
+                    assert_eq!(index, 0);
+                    args.push_str(&call.function.arguments);
+                }
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(reply, expected_answer);
+    assert!(args.contains("[PATH_"));
+    restore.tool_arguments("Read", &mut args);
+    assert_eq!(
+        serde_json::from_str::<Value>(&args).unwrap(),
+        json!({"file_path":expected_path})
+    );
+
+    let counts = provider.masking_activity();
+    assert_eq!(counts.requests, 1);
+    assert_eq!(counts.replacements, 3);
+    assert_eq!(counts.restored_text, if replies { 2 } else { 0 });
+    assert_eq!(counts.restored_tool_arguments, u64::from(paths));
+    for label in ["EMAIL", "MANUAL", "PATH"] {
+        assert_eq!(counts.by_category[label], 1);
+    }
+
+    history.push(Message::assistant(
+        reply,
+        Some(vec![ToolCall {
+            id: "call_read".into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "Read".into(),
+                arguments: args,
+            },
+        }]),
+    ));
+    history.push(Message::tool_result("call_read", "ok"));
+    let _next_stream = scope_completion_diagnostics(
+        round(),
+        provider.chat_stream_with_options(&history, &[], Some(256), "fixture-model", None),
+    )
+    .await
+    .unwrap();
+    let requests = server.received_requests().await.unwrap();
+    for request in &requests {
+        let wire = std::str::from_utf8(&request.body).unwrap();
+        for private in ["demo@example.invalid", "private-project", "demo_user"] {
+            assert!(!wire.contains(private));
+        }
+        for alias in [
+            "[EMAIL_",
+            if replies { "[MANUAL_" } else { "[MASKED]" },
+            "[PATH_",
+        ] {
+            assert!(wire.contains(alias));
+        }
+    }
+    let replay: Value = requests[1].body_json().unwrap();
+    let assistant = &replay["messages"][1];
+    let text = assistant["content"].as_str().unwrap();
+    assert_eq!(text, wire_answer);
+    assert!(assistant["tool_calls"][0]["function"]["arguments"]
+        .as_str()
+        .unwrap()
+        .contains("[PATH_"));
+}

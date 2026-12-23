@@ -276,6 +276,10 @@ pub(super) fn build_gemini_request_body(
 
 #[async_trait]
 impl LLMProvider for GeminiProvider {
+    fn masking_activity(&self) -> crate::masking::Activity {
+        self.masking_config.activity.snapshot()
+    }
+
     fn holds_unchecked_media(&self) -> bool {
         self.masking_config
             .config

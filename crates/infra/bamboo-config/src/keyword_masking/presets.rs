@@ -51,6 +51,11 @@ pub struct Presets {
     pub folder_names: Vec<String>,
     #[serde(default)]
     pub strict: bool,
+    /// Separate opt-ins. Existing outbound policies never imply reveal permission.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restore_replies: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restore_file_paths: bool,
 }
 
 impl std::fmt::Debug for Presets {

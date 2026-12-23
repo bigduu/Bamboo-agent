@@ -15,7 +15,7 @@ bamboo-config = { path = "../../infra/bamboo-config" }
 bamboo-domain = { path = "../../core/bamboo-domain" }
 bamboo-litellm-llms-types = { path = "../bamboo-litellm-llms-types", optional = true }
 serde = { workspace = true }
-serde_json = { workspace = true }
+serde_json = { workspace = true, features = ["raw_value"] }
 chrono = { workspace = true }
 httpdate = "1"
 thiserror = { workspace = true }
