@@ -49,7 +49,9 @@ def evidence(folder, messages=None):
     calls = {}
     reads = {}
     board = Counter()
-    for m in transcript(folder) if messages is None else messages:
+    if messages is None:
+        messages = transcript(folder)
+    for m in messages:
         for c in m.get("tool_calls") or []:
             fn = c["function"]
             if fn["name"] not in ("Read", "team_board"):
@@ -134,16 +136,17 @@ def reply_diagnostics(messages, result, expected):
     """Headless emits the last Assistant, including a possible tool-call turn."""
     replies = [m for m in messages if m["role"] == "assistant"]
     last = replies[-1].get("content") if replies else None
+    cli = result.get("result") if result else None
     return {
         "root_answers": sum(not m.get("tool_calls") for m in replies),
         "earlier_exact": any(
-            not m.get("tool_calls") and (m.get("content") or "").strip() == expected
+            not m.get("tool_calls")
+            and isinstance(m.get("content"), str)
+            and m["content"].strip() == expected
             for m in replies[:-1]
         ),
         "last_reply_matches_cli": (
-            last == result.get("result")
-            if isinstance(last, str) and result is not None
-            else None
+            last == cli if isinstance(last, str) and isinstance(cli, str) else None
         ),
     }
 

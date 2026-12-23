@@ -151,7 +151,11 @@ class TeamBenchmark(unittest.TestCase):
             dict(role="assistant", content=other),
         ]
         final = dict(type="result", status="finished", result=other)
+        messages.insert(0, dict(role="assistant", content={"invalid": "value"}))
         self.assertFalse(bench.reply_diagnostics(messages, final, exact)["earlier_exact"])
+        for event in [None, {}, {"result": None}, {"result": []}]:
+            self.assertIsNone(bench.reply_diagnostics(messages, event, exact)["last_reply_matches_cli"])
+        messages.pop(0)
         messages.insert(0, dict(role="assistant", content=exact))
         messages.insert(1, dict(role="user", content="late notification"))
         with tempfile.TemporaryDirectory() as tmp:
@@ -339,6 +343,16 @@ class TeamBenchmark(unittest.TestCase):
                 self.assertFalse(right["delivered"])
                 self.assertEqual(right["answer_status"], "exact")
                 self.assertEqual(summary["summary"]["sum"]["both_passed"], 0)
+
+                # Losing the persisted evidence must not hide the CLI answer status.
+                damaged = FAKE.replace('store(root/"session.json",messages=[])', 'pass')
+                old.write_text("#!" + sys.executable + "\n" + damaged)
+                meter = Meter(env["BAMBOO_OPENAI_BASE_URL"], "test", "upstream-only", 4)
+                row = bench.trial(old, "sum", 1, "test", meter, 10)
+                self.assertTrue(row["evidence_error"])
+                self.assertEqual(row["answer_status"], "exact")
+                self.assertFalse(row["correct"])
+                self.assertFalse(row["passed"])
             finally:
                 provider.shutdown()
                 forward.join()
