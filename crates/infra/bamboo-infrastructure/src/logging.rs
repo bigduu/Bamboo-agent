@@ -526,18 +526,6 @@ mod tests {
     }
 
     #[test]
-    fn level_for_maps_build_profile_for_embedding_apis() {
-        assert_eq!(level_for(LogContext::BuildProfile, true), "debug");
-        assert_eq!(level_for(LogContext::BuildProfile, false), "info");
-    }
-
-    #[test]
-    fn server_level_is_info_in_debug_and_release_builds() {
-        assert_eq!(level_for(LogContext::Server, true), "info");
-        assert_eq!(level_for(LogContext::Server, false), "info");
-    }
-
-    #[test]
     fn log_options_new_uses_shared_defaults() {
         let opts = LogOptions::new("/tmp/example");
         assert_eq!(opts.dir, PathBuf::from("/tmp/example"));

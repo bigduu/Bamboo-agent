@@ -489,14 +489,7 @@ mod tests {
             ..Default::default()
         };
         sys.id = "sys1".to_string();
-        let out = map_history(vec![sys, user("hi")]);
-        assert_eq!(out.len(), 1);
-        assert!(matches!(out[0].role, MessageRole::User));
-    }
-
-    #[test]
-    fn user_and_assistant_map_straightforwardly() {
-        let out = map_history(vec![user("hello"), assistant("hi there", vec![])]);
+        let out = map_history(vec![sys, user("hello"), assistant("hi there", vec![])]);
         assert_eq!(out.len(), 2);
         assert!(matches!(out[0].role, MessageRole::User));
         assert_eq!(out[0].content, "hello");

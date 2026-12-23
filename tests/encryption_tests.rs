@@ -46,51 +46,38 @@ fn env_lock() -> &'static Mutex<()> {
 }
 
 #[test]
-fn test_encrypt_decrypt_simple_string() {
+fn text_round_trips() {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _key = EnvVarGuard::unset("BAMBOO_CONFIG_ENCRYPTION_KEY");
+    for (case, plaintext) in [
+        ("simple_string", "Hello, World!"),
+        ("empty_string", ""),
+        ("unicode", "你好世界 🌍 مرحبا العالم"),
+        ("special_characters", "Special chars: \n\t\r\\\"'@#$%^&*()"),
+        (
+            "multiline",
+            r#"Line 1
+Line 2
+Line 3
 
-    let plaintext = "Hello, World!";
-    let encrypted = encryption::encrypt(plaintext).unwrap();
-    let decrypted = encryption::decrypt(&encrypted).unwrap();
-
-    assert_eq!(plaintext, decrypted);
-}
-
-#[test]
-fn test_encrypt_decrypt_empty_string() {
-    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let _key = EnvVarGuard::unset("BAMBOO_CONFIG_ENCRYPTION_KEY");
-
-    let plaintext = "";
-    let encrypted = encryption::encrypt(plaintext).unwrap();
-    let decrypted = encryption::decrypt(&encrypted).unwrap();
-
-    assert_eq!(plaintext, decrypted);
-}
-
-#[test]
-fn test_encrypt_decrypt_unicode() {
-    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let _key = EnvVarGuard::unset("BAMBOO_CONFIG_ENCRYPTION_KEY");
-
-    let plaintext = "你好世界 🌍 مرحبا العالم";
-    let encrypted = encryption::encrypt(plaintext).unwrap();
-    let decrypted = encryption::decrypt(&encrypted).unwrap();
-
-    assert_eq!(plaintext, decrypted);
-}
-
-#[test]
-fn test_encrypt_decrypt_special_characters() {
-    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let _key = EnvVarGuard::unset("BAMBOO_CONFIG_ENCRYPTION_KEY");
-
-    let plaintext = "Special chars: \n\t\r\\\"'@#$%^&*()";
-    let encrypted = encryption::encrypt(plaintext).unwrap();
-    let decrypted = encryption::decrypt(&encrypted).unwrap();
-
-    assert_eq!(plaintext, decrypted);
+Line 5 with blank line above"#,
+        ),
+        (
+            "json_data",
+            r#"{"name":"test","value":123,"nested":{"key":"value"}}"#,
+        ),
+        (
+            "base64_data",
+            "SGVsbG8gV29ybGQhIFRoaXMgaXMgYSBiYXNlNjQgZW5jb2RlZCBzdHJpbmcu",
+        ),
+    ] {
+        let encrypted = encryption::encrypt(plaintext).unwrap();
+        assert_eq!(
+            encryption::decrypt(&encrypted).unwrap(),
+            plaintext,
+            "{case}"
+        );
+    }
 }
 
 #[test]
@@ -107,45 +94,16 @@ fn test_encrypt_decrypt_large_data() {
 }
 
 #[test]
-fn test_encrypt_decrypt_multiline() {
+fn invalid_envelope_rejects_wrong_part_count() {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _key = EnvVarGuard::unset("BAMBOO_CONFIG_ENCRYPTION_KEY");
-
-    let plaintext = r#"Line 1
-Line 2
-Line 3
-
-Line 5 with blank line above"#;
-    let encrypted = encryption::encrypt(plaintext).unwrap();
-    let decrypted = encryption::decrypt(&encrypted).unwrap();
-
-    assert_eq!(plaintext, decrypted);
-}
-
-#[test]
-fn test_decrypt_invalid_format_no_colon() {
-    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let _key = EnvVarGuard::unset("BAMBOO_CONFIG_ENCRYPTION_KEY");
-
-    let result = encryption::decrypt("invalidhexstring");
-    assert!(result.is_err());
-    assert!(result
-        .unwrap_err()
-        .to_string()
-        .contains("Invalid encrypted format"));
-}
-
-#[test]
-fn test_decrypt_invalid_format_wrong_parts() {
-    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let _key = EnvVarGuard::unset("BAMBOO_CONFIG_ENCRYPTION_KEY");
-
-    let result = encryption::decrypt("part1:part2:part3");
-    assert!(result.is_err());
-    assert!(result
-        .unwrap_err()
-        .to_string()
-        .contains("Invalid encrypted format"));
+    for input in ["invalidhexstring", "part1:part2:part3"] {
+        let error = encryption::decrypt(input).unwrap_err();
+        assert!(
+            error.to_string().contains("Invalid encrypted format"),
+            "{input}"
+        );
+    }
 }
 
 #[test]
@@ -217,42 +175,19 @@ fn test_encryption_format_structure() {
 }
 
 #[test]
-fn test_get_encryption_key_with_invalid_env_var_too_short() {
+fn invalid_environment_key_is_rejected() {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-
-    let _key = EnvVarGuard::set("BAMBOO_CONFIG_ENCRYPTION_KEY", "abcd");
-
-    assert_eq!(
-        encryption::get_encryption_key().unwrap_err(),
-        MasterKeyError::InvalidKey
-    );
-}
-
-#[test]
-fn test_get_encryption_key_with_invalid_env_var_not_hex() {
-    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-
-    let _key = EnvVarGuard::set(
-        "BAMBOO_CONFIG_ENCRYPTION_KEY",
+    for value in [
+        "abcd",
         "not_valid_hex_12345678901234567890123456789012",
-    );
-
-    assert_eq!(
-        encryption::get_encryption_key().unwrap_err(),
-        MasterKeyError::InvalidKey
-    );
-}
-
-#[test]
-fn test_get_encryption_key_stability() {
-    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let _key = EnvVarGuard::unset("BAMBOO_CONFIG_ENCRYPTION_KEY");
-
-    let key1 = encryption::get_encryption_key().unwrap();
-    let key2 = encryption::get_encryption_key().unwrap();
-
-    // Should return the same key on successive calls
-    assert!(key1.as_ref() == key2.as_ref());
+        &"z".repeat(64),
+    ] {
+        let _key = EnvVarGuard::set("BAMBOO_CONFIG_ENCRYPTION_KEY", value);
+        assert_eq!(
+            encryption::get_encryption_key().unwrap_err(),
+            MasterKeyError::InvalidKey
+        );
+    }
 }
 
 #[test]
@@ -277,30 +212,6 @@ fn test_encryption_key_caching() {
 }
 
 #[test]
-fn test_encrypt_decrypt_json_data() {
-    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let _key = EnvVarGuard::unset("BAMBOO_CONFIG_ENCRYPTION_KEY");
-
-    let json = r#"{"name":"test","value":123,"nested":{"key":"value"}}"#;
-    let encrypted = encryption::encrypt(json).unwrap();
-    let decrypted = encryption::decrypt(&encrypted).unwrap();
-
-    assert_eq!(json, decrypted);
-}
-
-#[test]
-fn test_encrypt_decrypt_base64_data() {
-    let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
-    let _key = EnvVarGuard::unset("BAMBOO_CONFIG_ENCRYPTION_KEY");
-
-    let base64 = "SGVsbG8gV29ybGQhIFRoaXMgaXMgYSBiYXNlNjQgZW5jb2RlZCBzdHJpbmcu";
-    let encrypted = encryption::encrypt(base64).unwrap();
-    let decrypted = encryption::decrypt(&encrypted).unwrap();
-
-    assert_eq!(base64, decrypted);
-}
-
-#[test]
 fn test_key_persistence_in_temp_dir() {
     let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
     let _env_key = EnvVarGuard::unset("BAMBOO_CONFIG_ENCRYPTION_KEY");
@@ -311,6 +222,8 @@ fn test_key_persistence_in_temp_dir() {
     // First call creates the key
     let key1 = encryption::get_encryption_key().unwrap();
     assert_eq!(key1.as_ref().len(), 32);
+
+    assert!(dir.path().join(".bamboo_encryption_key").is_file());
 
     // Second call should load from file
     let key2 = encryption::get_encryption_key().unwrap();

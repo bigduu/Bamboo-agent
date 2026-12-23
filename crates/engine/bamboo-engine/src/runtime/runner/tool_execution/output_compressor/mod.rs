@@ -1444,52 +1444,27 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn detect_cargo_test() {
-        let args = r#"{"command": "cargo test --workspace"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashTest);
+    macro_rules! bash_scenarios {
+        ($($name:ident: $tool:literal, $command:literal => $expected:ident;)*) => {
+            $(
+                #[test]
+                fn $name() {
+                    let args = concat!(r#"{"command": ""#, $command, r#""}"#);
+                    assert_eq!(detect_scenario($tool, args), OutputScenario::$expected);
+                }
+            )*
+        };
     }
 
-    #[test]
-    fn detect_npm_test() {
-        let args = r#"{"command": "npm test"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashTest);
-    }
-
-    #[test]
-    fn detect_pytest() {
-        let args = r#"{"command": "cd myproject && pytest -v"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashTest);
-    }
-
-    #[test]
-    fn detect_cargo_check() {
-        let args = r#"{"command": "cargo check"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashBuild);
-    }
-
-    #[test]
-    fn detect_cargo_clippy() {
-        let args = r#"{"command": "cargo clippy -- -D warnings"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashBuild);
-    }
-
-    #[test]
-    fn detect_git_status() {
-        let args = r#"{"command": "git status"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashGit);
-    }
-
-    #[test]
-    fn detect_git_diff() {
-        let args = r#"{"command": "git diff --stat"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashGit);
-    }
-
-    #[test]
-    fn detect_npm_install() {
-        let args = r#"{"command": "npm install"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashPackage);
+    bash_scenarios! {
+        detect_cargo_test: "Bash", "cargo test --workspace" => BashTest;
+        detect_npm_test: "Bash", "npm test" => BashTest;
+        detect_pytest: "Bash", "cd myproject && pytest -v" => BashTest;
+        detect_cargo_check: "Bash", "cargo check" => BashBuild;
+        detect_cargo_clippy: "Bash", "cargo clippy -- -D warnings" => BashBuild;
+        detect_git_status: "Bash", "git status" => BashGit;
+        detect_git_diff: "Bash", "git diff --stat" => BashGit;
+        detect_npm_install: "Bash", "npm install" => BashPackage;
     }
 
     #[test]
@@ -1498,10 +1473,8 @@ mod tests {
         assert_eq!(detect_scenario("Bash", args), OutputScenario::BashGeneric);
     }
 
-    #[test]
-    fn detect_chained_cargo_test() {
-        let args = r#"{"command": "cd bamboo && cargo test --lib"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashTest);
+    bash_scenarios! {
+        detect_chained_cargo_test: "Bash", "cd bamboo && cargo test --lib" => BashTest;
     }
 
     #[test]
@@ -1545,176 +1518,68 @@ mod tests {
 
     // ── Maven command detection ──
 
-    #[test]
-    fn detect_mvn_compile() {
-        let args = r#"{"command": "mvn compile"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashBuild);
-    }
-
-    #[test]
-    fn detect_mvn_clean_install() {
-        let args = r#"{"command": "mvn clean install -DskipTests"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashBuild);
-    }
-
-    #[test]
-    fn detect_mvn_package() {
-        let args = r#"{"command": "mvn package -Dmaven.test.skip=true"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashBuild);
-    }
-
-    #[test]
-    fn detect_mvn_verify() {
-        let args = r#"{"command": "mvn verify"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashBuild);
-    }
-
-    #[test]
-    fn detect_mvn_test() {
-        let args = r#"{"command": "mvn test"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashTest);
-    }
-
-    #[test]
-    fn detect_mvn_dependency() {
-        let args = r#"{"command": "mvn dependency:tree"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashPackage);
+    bash_scenarios! {
+        detect_mvn_compile: "Bash", "mvn compile" => BashBuild;
+        detect_mvn_clean_install: "Bash", "mvn clean install -DskipTests" => BashBuild;
+        detect_mvn_package: "Bash", "mvn package -Dmaven.test.skip=true" => BashBuild;
+        detect_mvn_verify: "Bash", "mvn verify" => BashBuild;
+        detect_mvn_test: "Bash", "mvn test" => BashTest;
+        detect_mvn_dependency: "Bash", "mvn dependency:tree" => BashPackage;
     }
 
     // ── Gradle / Docker / Terraform detection ──
 
-    #[test]
-    fn detect_gradle_build() {
-        let args = r#"{"command": "gradle build"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashBuild);
-    }
-
-    #[test]
-    fn detect_gradlew_build() {
-        let args = r#"{"command": "./gradlew build"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashBuild);
-    }
-
-    #[test]
-    fn detect_gradlew_test() {
-        let args = r#"{"command": "./gradlew test"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashTest);
-    }
-
-    #[test]
-    fn detect_docker_build() {
-        let args = r#"{"command": "docker build -t myapp ."}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashBuild);
-    }
-
-    #[test]
-    fn detect_terraform_plan() {
-        let args = r#"{"command": "terraform plan"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashBuild);
-    }
-
-    #[test]
-    fn detect_go_mod_download() {
-        let args = r#"{"command": "go mod download"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashPackage);
-    }
-
-    #[test]
-    fn detect_composer_install() {
-        let args = r#"{"command": "composer install"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashPackage);
-    }
-
-    #[test]
-    fn detect_bundle_install() {
-        let args = r#"{"command": "bundle install"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashPackage);
-    }
-
-    #[test]
-    fn detect_dotnet_restore() {
-        let args = r#"{"command": "dotnet restore"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashPackage);
-    }
-
-    #[test]
-    fn detect_poetry_install() {
-        let args = r#"{"command": "poetry install"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashPackage);
+    bash_scenarios! {
+        detect_gradle_build: "Bash", "gradle build" => BashBuild;
+        detect_gradlew_build: "Bash", "./gradlew build" => BashBuild;
+        detect_gradlew_test: "Bash", "./gradlew test" => BashTest;
+        detect_docker_build: "Bash", "docker build -t myapp ." => BashBuild;
+        detect_terraform_plan: "Bash", "terraform plan" => BashBuild;
+        detect_go_mod_download: "Bash", "go mod download" => BashPackage;
+        detect_composer_install: "Bash", "composer install" => BashPackage;
+        detect_bundle_install: "Bash", "bundle install" => BashPackage;
+        detect_dotnet_restore: "Bash", "dotnet restore" => BashPackage;
+        detect_poetry_install: "Bash", "poetry install" => BashPackage;
     }
 
     // ── Context pressure tests ──
 
     #[test]
-    fn pressure_low_skips_light_tier() {
-        let pressure = ContextPressure {
-            usage_percent: 30,
-            remaining_tokens: 100_000,
-        };
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Light, Some(&pressure)),
-            CompressionTier::Passthrough
-        );
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Standard, Some(&pressure)),
-            CompressionTier::Standard
-        );
+    fn pressure_only_adjusts_light_tier() {
+        use CompressionTier::*;
+        for tier in [Passthrough, Light, Standard, Aggressive] {
+            assert_eq!(adjust_tier_for_pressure(tier, None), tier);
+            for (usage_percent, remaining_tokens, light) in [
+                (0, 200_000, Passthrough),
+                (10, 90_000, Passthrough),
+                (30, 100_000, Passthrough),
+                (49, 51_000, Passthrough),
+                (50, 50_000, Light),
+                (65, 50_000, Light),
+                (80, 20_000, Light),
+                (81, 19_000, Standard),
+                (90, 5_000, Standard),
+                (100, 0, Standard),
+            ] {
+                let pressure = ContextPressure {
+                    usage_percent,
+                    remaining_tokens,
+                };
+                let expected = if tier == Light { light } else { tier };
+                assert_eq!(
+                    adjust_tier_for_pressure(tier, Some(&pressure)),
+                    expected,
+                    "{tier:?} at {usage_percent}%"
+                );
+            }
+        }
     }
 
     #[test]
-    fn pressure_normal_uses_base_tier() {
-        let pressure = ContextPressure {
-            usage_percent: 65,
-            remaining_tokens: 50_000,
-        };
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Light, Some(&pressure)),
-            CompressionTier::Light
-        );
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Standard, Some(&pressure)),
-            CompressionTier::Standard
-        );
-    }
-
-    #[test]
-    fn pressure_high_promotes_light_to_standard() {
-        let pressure = ContextPressure {
-            usage_percent: 90,
-            remaining_tokens: 5_000,
-        };
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Light, Some(&pressure)),
-            CompressionTier::Standard
-        );
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Passthrough, Some(&pressure)),
-            CompressionTier::Passthrough
-        );
-    }
-
-    #[test]
-    fn pressure_none_uses_base_tier() {
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Light, None),
-            CompressionTier::Light
-        );
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Passthrough, None),
-            CompressionTier::Passthrough
-        );
-    }
-
-    // ── Tier classification edge cases ──
-
-    #[test]
-    fn classify_tier_empty_string() {
-        assert_eq!(classify_tier(""), CompressionTier::Passthrough);
-    }
-
-    #[test]
-    fn classify_tier_short_string() {
-        assert_eq!(classify_tier("hello world"), CompressionTier::Passthrough);
+    fn classify_tier_small_inputs_pass_through() {
+        for input in ["", "hello world"] {
+            assert_eq!(classify_tier(input), CompressionTier::Passthrough);
+        }
     }
 
     #[test]
@@ -1724,108 +1589,6 @@ mod tests {
         let big = words.join(" ");
         let tier = classify_tier(&big);
         assert_eq!(tier, CompressionTier::Aggressive);
-    }
-
-    // ── Pressure boundary edge cases ──
-
-    #[test]
-    fn pressure_boundary_50_percent() {
-        // Exactly 50% → normal range (50-80)
-        let pressure = ContextPressure {
-            usage_percent: 50,
-            remaining_tokens: 50_000,
-        };
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Light, Some(&pressure)),
-            CompressionTier::Light
-        );
-    }
-
-    #[test]
-    fn pressure_boundary_80_percent() {
-        // Exactly 80% → normal range (50-80)
-        let pressure = ContextPressure {
-            usage_percent: 80,
-            remaining_tokens: 20_000,
-        };
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Light, Some(&pressure)),
-            CompressionTier::Light
-        );
-    }
-
-    #[test]
-    fn pressure_boundary_81_percent() {
-        // 81% → high pressure range (>80)
-        let pressure = ContextPressure {
-            usage_percent: 81,
-            remaining_tokens: 19_000,
-        };
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Light, Some(&pressure)),
-            CompressionTier::Standard
-        );
-    }
-
-    #[test]
-    fn pressure_boundary_49_percent() {
-        // 49% → low pressure range (<50)
-        let pressure = ContextPressure {
-            usage_percent: 49,
-            remaining_tokens: 51_000,
-        };
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Light, Some(&pressure)),
-            CompressionTier::Passthrough
-        );
-    }
-
-    #[test]
-    fn pressure_does_not_change_aggressive() {
-        let low = ContextPressure {
-            usage_percent: 10,
-            remaining_tokens: 90_000,
-        };
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Aggressive, Some(&low)),
-            CompressionTier::Aggressive
-        );
-    }
-
-    #[test]
-    fn pressure_does_not_change_standard_at_low() {
-        let low = ContextPressure {
-            usage_percent: 10,
-            remaining_tokens: 90_000,
-        };
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Standard, Some(&low)),
-            CompressionTier::Standard
-        );
-    }
-
-    #[test]
-    fn pressure_zero_percent() {
-        let pressure = ContextPressure {
-            usage_percent: 0,
-            remaining_tokens: 200_000,
-        };
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Light, Some(&pressure)),
-            CompressionTier::Passthrough
-        );
-    }
-
-    #[test]
-    fn pressure_100_percent() {
-        let pressure = ContextPressure {
-            usage_percent: 100,
-            remaining_tokens: 0,
-        };
-        assert_eq!(
-            adjust_tier_for_pressure(CompressionTier::Light, Some(&pressure)),
-            CompressionTier::Standard
-        );
     }
 
     // ── Light compression edge cases ──
@@ -1879,22 +1642,10 @@ mod tests {
 
     // ── Scenario detection edge cases ──
 
-    #[test]
-    fn detect_piped_cargo_test() {
-        let args = r#"{"command": "cargo test 2>&1 | tee output.log"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashTest);
-    }
-
-    #[test]
-    fn detect_bashoutput_uses_bash_detection() {
-        let args = r#"{"command": "git status"}"#;
-        assert_eq!(detect_scenario("BashOutput", args), OutputScenario::BashGit);
-    }
-
-    #[test]
-    fn detect_command_with_env_prefix() {
-        let args = r#"{"command": "CI=true cargo test"}"#;
-        assert_eq!(detect_scenario("Bash", args), OutputScenario::BashTest);
+    bash_scenarios! {
+        detect_piped_cargo_test: "Bash", "cargo test 2>&1 | tee output.log" => BashTest;
+        detect_bashoutput_uses_bash_detection: "BashOutput", "git status" => BashGit;
+        detect_command_with_env_prefix: "Bash", "CI=true cargo test" => BashTest;
     }
 
     // ── Task-aware truncation (Phase 4) ──

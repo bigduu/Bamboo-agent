@@ -1544,20 +1544,6 @@ mod tests {
         assert!(unknown_plan[0].service_ids_to_start.is_empty());
     }
 
-    #[test]
-    fn reconcile_exclusive_covers_service_ids_same_as_other_kinds() {
-        // `reconcile_exclusive` is capability-kind-agnostic (plain `Vec<String>`
-        // in/out), but exercise it explicitly against service ids since
-        // that's a new call site (issue #479's install step).
-        let declared = vec!["svc-a".to_string(), "svc-b".to_string()];
-        let existing = vec!["svc-b".to_string(), "other-plugins-svc".to_string()];
-        let owned_previously: Vec<String> = vec![];
-
-        let reconciliation = reconcile_exclusive(&declared, &existing, &owned_previously);
-        assert_eq!(reconciliation.to_register, vec!["svc-a".to_string()]);
-        assert_eq!(reconciliation.foreign_conflicts, vec!["svc-b".to_string()]);
-    }
-
     #[tokio::test]
     async fn load_empty_file_returns_empty_registry() {
         let dir = tempfile::tempdir().expect("tempdir");

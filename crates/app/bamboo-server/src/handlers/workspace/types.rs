@@ -283,16 +283,4 @@ mod tests {
         assert_eq!(req.path, "/project");
         assert!(req.metadata.is_some());
     }
-
-    #[test]
-    fn test_workspace_metadata_clone() {
-        let meta = WorkspaceMetadata {
-            workspace_name: Some("Test".to_string()),
-            description: None,
-            tags: None,
-        };
-
-        let cloned = meta.clone();
-        assert_eq!(meta.workspace_name, cloned.workspace_name);
-    }
 }

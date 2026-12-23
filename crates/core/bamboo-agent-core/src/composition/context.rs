@@ -136,21 +136,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_context_bindings() {
-        let mut ctx = ExecutionContext::new();
-        let result = ToolResult {
-            success: true,
-            result: "test".to_string(),
-            display_preference: None,
-            images: Vec::new(),
-        };
-
-        ctx.bind("test_var".to_string(), result.clone());
-        assert!(ctx.lookup("test_var").is_some());
-        assert!(ctx.lookup("nonexistent").is_none());
-    }
-
-    #[test]
     fn test_nested_scope() {
         let mut parent = ExecutionContext::new();
         let result = ToolResult {
@@ -160,6 +145,9 @@ mod tests {
             images: Vec::new(),
         };
         parent.bind("shared".to_string(), result);
+
+        assert_eq!(parent.lookup("shared").unwrap().result, "parent_value");
+        assert!(parent.lookup("nonexistent").is_none());
 
         let mut child = parent.nested_scope();
         let child_result = ToolResult {

@@ -16,52 +16,31 @@ mod tests {
     use actix_web::ResponseError;
 
     #[test]
-    fn test_map_provider_error_proxy_keyword() {
-        let error_msg = "proxy connection failed";
-        let result = map_provider_error(error_msg);
-        assert!(matches!(result, AppError::ProxyAuthRequired));
+    fn proxy_indicators_require_authentication() {
+        for message in [
+            "proxy connection failed",
+            "HTTP 407 Proxy Authentication Required",
+            "Error: 407",
+            "The server returned 407 status code",
+            "proxy error 407",
+            "proxy 错误 🚫",
+            "Multiple errors:\nproxy failed\nconnection lost",
+        ] {
+            assert!(
+                matches!(map_provider_error(message), AppError::ProxyAuthRequired),
+                "unexpected mapping for {message:?}"
+            );
+        }
     }
 
     #[test]
-    fn test_map_provider_error_407_status() {
-        let error_msg = "HTTP 407 Proxy Authentication Required";
-        let result = map_provider_error(error_msg);
-        assert!(matches!(result, AppError::ProxyAuthRequired));
-    }
-
-    #[test]
-    fn test_map_provider_error_generic_llm_error() {
-        let error_msg = "Connection timeout";
-        let result = map_provider_error(error_msg);
-        assert!(matches!(result, AppError::InternalError(_)));
-    }
-
-    #[test]
-    fn test_map_provider_error_empty_string() {
-        let error_msg = "";
-        let result = map_provider_error(error_msg);
-        assert!(matches!(result, AppError::InternalError(_)));
-    }
-
-    #[test]
-    fn test_map_provider_error_407_only() {
-        let error_msg = "Error: 407";
-        let result = map_provider_error(error_msg);
-        assert!(matches!(result, AppError::ProxyAuthRequired));
-    }
-
-    #[test]
-    fn test_map_provider_error_407_in_sentence() {
-        let error_msg = "The server returned 407 status code";
-        let result = map_provider_error(error_msg);
-        assert!(matches!(result, AppError::ProxyAuthRequired));
-    }
-
-    #[test]
-    fn test_map_provider_error_proxy_and_407() {
-        let error_msg = "proxy error 407";
-        let result = map_provider_error(error_msg);
-        assert!(matches!(result, AppError::ProxyAuthRequired));
+    fn ordinary_provider_failures_are_internal_errors() {
+        for message in ["Connection timeout", ""] {
+            assert!(
+                matches!(map_provider_error(message), AppError::InternalError(_)),
+                "unexpected mapping for {message:?}"
+            );
+        }
     }
 
     #[test]
@@ -122,20 +101,6 @@ mod tests {
         };
         let result = map_provider_error(error);
         assert!(matches!(result, AppError::InternalError(_)));
-    }
-
-    #[test]
-    fn test_map_provider_error_unicode() {
-        let error_msg = "proxy 错误 🚫";
-        let result = map_provider_error(error_msg);
-        assert!(matches!(result, AppError::ProxyAuthRequired));
-    }
-
-    #[test]
-    fn test_map_provider_error_multiline() {
-        let error_msg = "Multiple errors:\nproxy failed\nconnection lost";
-        let result = map_provider_error(error_msg);
-        assert!(matches!(result, AppError::ProxyAuthRequired));
     }
 
     #[test]

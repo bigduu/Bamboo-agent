@@ -39,15 +39,6 @@ mod tests {
     }
 
     #[test]
-    fn test_patch_message_request_debug() {
-        let req = PatchMessageRequest {
-            content: "Test message".to_string(),
-        };
-        let debug_str = format!("{:?}", req);
-        assert!(debug_str.contains("PatchMessageRequest"));
-    }
-
-    #[test]
     fn test_truncate_request_after_last_user() {
         let json = r#"{"mode":"after_last_user"}"#;
         let req: TruncateRequest = serde_json::from_str(json).unwrap();
@@ -59,13 +50,6 @@ mod tests {
         let json = r#"{"mode":"error_retry"}"#;
         let req: TruncateRequest = serde_json::from_str(json).unwrap();
         assert!(matches!(req, TruncateRequest::ErrorRetry));
-    }
-
-    #[test]
-    fn test_truncate_request_debug() {
-        let req = TruncateRequest::AfterLastUser;
-        let debug_str = format!("{:?}", req);
-        assert!(debug_str.contains("AfterLastUser"));
     }
 
     #[test]
@@ -82,15 +66,5 @@ mod tests {
         let req: RestoreSessionRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.target_message_id, "msg-456");
         assert!(req.restore_files);
-    }
-
-    #[test]
-    fn test_restore_session_request_debug() {
-        let req = RestoreSessionRequest {
-            target_message_id: "test-id".to_string(),
-            restore_files: true,
-        };
-        let debug_str = format!("{:?}", req);
-        assert!(debug_str.contains("RestoreSessionRequest"));
     }
 }

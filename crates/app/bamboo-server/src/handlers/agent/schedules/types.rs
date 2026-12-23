@@ -262,14 +262,6 @@ mod tests {
     }
 
     #[test]
-    fn test_list_schedules_response_debug() {
-        let response = ListSchedulesResponse { schedules: vec![] };
-
-        let debug_str = format!("{:?}", response);
-        assert!(debug_str.contains("ListSchedulesResponse"));
-    }
-
-    #[test]
     fn test_create_schedule_request_deserialization() {
         let json = r#"{
             "name":"daily-report",
@@ -303,27 +295,6 @@ mod tests {
             }
         ));
         assert!(!req.enabled); // default false
-    }
-
-    #[test]
-    fn test_create_schedule_request_debug() {
-        let req = CreateScheduleRequest {
-            name: "test".to_string(),
-            trigger: ScheduleTrigger::Interval {
-                every_seconds: 60,
-                anchor_at: None,
-            },
-            timezone: None,
-            start_at: None,
-            end_at: None,
-            misfire_policy: None,
-            overlap_policy: None,
-            enabled: false,
-            run_config: ScheduleRunConfig::default(),
-        };
-
-        let debug_str = format!("{:?}", req);
-        assert!(debug_str.contains("CreateScheduleRequest"));
     }
 
     #[test]
@@ -389,24 +360,6 @@ mod tests {
     }
 
     #[test]
-    fn test_patch_schedule_request_debug() {
-        let req = PatchScheduleRequest {
-            name: Some("test".to_string()),
-            enabled: None,
-            trigger: None,
-            timezone: None,
-            start_at: None,
-            end_at: None,
-            misfire_policy: None,
-            overlap_policy: None,
-            run_config: None,
-        };
-
-        let debug_str = format!("{:?}", req);
-        assert!(debug_str.contains("PatchScheduleRequest"));
-    }
-
-    #[test]
     fn test_list_schedule_sessions_response_serialization() {
         let response = ListScheduleSessionsResponse {
             schedule_id: "sched-123".to_string(),
@@ -416,17 +369,6 @@ mod tests {
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("sched-123"));
         assert!(json.contains("\"sessions\":[]"));
-    }
-
-    #[test]
-    fn test_list_schedule_sessions_response_debug() {
-        let response = ListScheduleSessionsResponse {
-            schedule_id: "test".to_string(),
-            sessions: vec![],
-        };
-
-        let debug_str = format!("{:?}", response);
-        assert!(debug_str.contains("ListScheduleSessionsResponse"));
     }
 
     #[test]

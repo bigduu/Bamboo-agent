@@ -73,21 +73,6 @@ mod tests {
     }
 
     #[test]
-    fn test_respond_request_debug() {
-        let req = RespondRequest {
-            response: "test response".to_string(),
-            expected_tool_call_id: None,
-            model: None,
-            provider: None,
-            model_ref: None,
-            reasoning_effort: None,
-        };
-        let debug_str = format!("{:?}", req);
-        assert!(debug_str.contains("RespondRequest"));
-        assert!(debug_str.contains("test response"));
-    }
-
-    #[test]
     fn test_respond_request_empty_string() {
         let json = r#"{"response":""}"#;
         let req: RespondRequest = serde_json::from_str(json).unwrap();

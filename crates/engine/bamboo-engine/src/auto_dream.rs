@@ -9209,8 +9209,7 @@ Model: gpt-5-mini
         assert_eq!(result.session_count, 1);
     }
 
-    #[tokio::test]
-    async fn run_auto_dream_once_returns_none_when_disabled() {
+    async fn assert_no_auto_dream(enabled: bool) {
         let temp_dir = tempfile::tempdir().expect("tempdir");
         bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
 
@@ -9220,13 +9219,11 @@ Model: gpt-5-mini
                 .unwrap(),
         );
         let storage: Arc<dyn Storage> = session_store.clone();
-        let provider: Arc<dyn LLMProvider> = Arc::new(SequenceProvider::new(vec![]));
-        // auto_dream is ON by default (L4), so disable it explicitly to keep
-        // covering the disabled gate (not merely "no candidate sessions").
+        let provider = SequenceProvider::new(vec![]);
         let config = Arc::new(RwLock::new(config_with_memory(
             bamboo_config::MemoryConfig {
                 background_model: Some("fast-model".to_string()),
-                auto_dream_enabled: false,
+                auto_dream_enabled: enabled,
                 ..bamboo_config::MemoryConfig::default()
             },
         )));
@@ -9235,47 +9232,37 @@ Model: gpt-5-mini
             session_store,
             storage,
             memory: MemoryStore::new(temp_dir.path()),
-            provider,
+            provider: Arc::new(provider.clone()),
             config,
             provider_registry: test_registry(),
         };
+        if !enabled {
+            // A disabled run must stop even when the candidate scan would find work.
+            let mut session = bamboo_agent_core::Session::new("disabled-dream", "model");
+            session.add_message(Message::user("Remember my preferred answer format."));
+            context.storage.save_session(&session).await.unwrap();
+            let since = Utc::now() - chrono::Duration::hours(24);
+            assert_eq!(
+                collect_candidate_sessions(&context, since, DreamSessionSelection::Any)
+                    .await
+                    .len(),
+                1
+            );
+        }
         let result = run_auto_dream_once(&context)
             .await
-            .expect("disabled auto dream should not error");
+            .expect("auto dream should not error");
         assert!(result.is_none());
+        assert!(provider.recorded_prompts().is_empty());
+    }
+
+    #[tokio::test]
+    async fn run_auto_dream_once_returns_none_when_disabled() {
+        assert_no_auto_dream(false).await;
     }
 
     #[tokio::test]
     async fn run_auto_dream_once_returns_none_without_candidate_sessions() {
-        let temp_dir = tempfile::tempdir().expect("tempdir");
-        bamboo_config::paths::init_bamboo_dir(temp_dir.path().to_path_buf());
-
-        let session_store = Arc::new(
-            SessionStoreV2::new(temp_dir.path().to_path_buf())
-                .await
-                .unwrap(),
-        );
-        let storage: Arc<dyn Storage> = session_store.clone();
-        let provider: Arc<dyn LLMProvider> = Arc::new(SequenceProvider::new(vec![]));
-        let config = Arc::new(RwLock::new(config_with_memory(
-            bamboo_config::MemoryConfig {
-                background_model: Some("fast-model".to_string()),
-                auto_dream_enabled: true,
-                ..bamboo_config::MemoryConfig::default()
-            },
-        )));
-
-        let context = AutoDreamContext {
-            session_store,
-            storage,
-            memory: MemoryStore::new(temp_dir.path()),
-            provider,
-            config,
-            provider_registry: test_registry(),
-        };
-        let result = run_auto_dream_once(&context)
-            .await
-            .expect("no candidate sessions should not error");
-        assert!(result.is_none());
+        assert_no_auto_dream(true).await;
     }
 }

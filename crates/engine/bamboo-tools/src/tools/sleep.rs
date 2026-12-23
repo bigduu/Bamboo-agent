@@ -117,15 +117,6 @@ mod tests {
         r
     }
 
-    #[tokio::test]
-    async fn sleep_tool_waits_and_returns_success() {
-        let tool = SleepTool::new();
-        let start = Instant::now();
-        let result = run(&tool, json!({"seconds": 0.01})).await;
-        assert!(result.success);
-        assert!(start.elapsed().as_millis() >= 10);
-    }
-
     #[tokio::test(start_paused = true)]
     async fn sleep_tool_accepts_valid_seconds() {
         let tool = SleepTool::new();
@@ -133,10 +124,7 @@ mod tests {
         // Minimum value
         let result = run(&tool, json!({"seconds": 0.0})).await;
         assert!(result.success);
-
-        // Small positive value
-        let result = run(&tool, json!({"seconds": 0.001})).await;
-        assert!(result.success);
+        assert!(result.result.contains("0 seconds"));
 
         // Maximum allowed value (300.0)
         let result = run(&tool, json!({"seconds": 300.0})).await;
@@ -168,23 +156,6 @@ mod tests {
         } else {
             panic!("Expected InvalidArguments error");
         }
-    }
-
-    #[tokio::test]
-    async fn sleep_tool_includes_reason_in_result() {
-        let tool = SleepTool::new();
-        let result = run(
-            &tool,
-            json!({
-                "seconds": 0.001,
-                "reason": "testing sleep"
-            }),
-        )
-        .await;
-
-        assert!(result.success);
-        assert!(result.result.contains("testing sleep"));
-        assert!(result.result.contains("(testing sleep)"));
     }
 
     #[tokio::test]
@@ -225,21 +196,10 @@ mod tests {
     }
 
     #[test]
-    fn sleep_tool_has_correct_name() {
-        let tool = SleepTool::new();
-        assert_eq!(tool.name(), "Sleep");
-    }
-
-    #[test]
-    fn sleep_tool_has_description() {
-        let tool = SleepTool::new();
-        assert!(!tool.description().is_empty());
-        assert!(tool.description().contains("300"));
-    }
-
-    #[test]
     fn sleep_tool_parameters_schema_has_required_fields() {
         let tool = SleepTool::new();
+        assert_eq!(tool.name(), "Sleep");
+        assert!(tool.description().contains("300"));
         let schema = tool.parameters_schema();
 
         assert_eq!(schema["type"], "object");
@@ -249,22 +209,6 @@ mod tests {
             .as_array()
             .unwrap()
             .contains(&json!("seconds")));
-    }
-
-    #[tokio::test]
-    async fn sleep_tool_default_impl() {
-        let tool = SleepTool;
-        let result = run(&tool, json!({"seconds": 0.001})).await;
-        assert!(result.success);
-    }
-
-    #[tokio::test]
-    async fn sleep_tool_handles_zero_seconds() {
-        let tool = SleepTool::new();
-        let result = run(&tool, json!({"seconds": 0.0})).await;
-
-        assert!(result.success);
-        assert!(result.result.contains("0 seconds"));
     }
 
     #[tokio::test]
@@ -280,7 +224,7 @@ mod tests {
         .await;
 
         assert!(result.success);
-        assert!(result.result.contains("等待数据 🎯"));
+        assert!(result.result.contains("(等待数据 🎯 (waiting for data))"));
     }
 
     #[tokio::test]

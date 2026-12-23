@@ -657,7 +657,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // ordered prefix and the held-provider boundary in default tests.
 // #4745 keeps retrieval and prompt-cache coverage in default Compression
 // (packages-0). The local-minilm gate and additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "666662f1e349a84f036dc40b10b0cc18c726ae5b803a5b29fc1a9337a6b80018";
+const FEATURE_SOURCE_SHA256 = "a3ef9c431158b56ebf129e79c86fb739d987d3911efd23d4ad0545b910556463";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
