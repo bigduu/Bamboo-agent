@@ -476,6 +476,8 @@ impl SessionStoreV2 {
         let bytes = serde_json::to_vec_pretty(&runtime_sidecar_snapshot(&current))?;
         let serialized_bytes = bytes.len();
         stages.serialization = serialization.elapsed();
+        self.notify_runtime_availability_change(&current, &directory, bytes.len(), &guards)
+            .await?;
         let filesystem = Instant::now();
         let lease_expires_at = self
             .write_default_bytes_with_root_lease(

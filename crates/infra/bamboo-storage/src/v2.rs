@@ -429,6 +429,13 @@ impl ActorTreeRevision {
     }
 }
 
+struct PreparedTaskSidecar {
+    path: PathBuf,
+    snapshot: Session,
+    bytes: Vec<u8>,
+    availability_changed: bool,
+}
+
 /// Acquired after lifecycle, Task and exact Session locks. Its file lock spans
 /// all background filesystem jobs through the owning writer guard.
 struct ActorTreeWriteGuard {
@@ -1099,7 +1106,8 @@ fn normalized_project_id(session: &Session) -> Option<String> {
 /// Exactly the Session-owned inputs to PublicActorSnapshotNode, plus the
 /// authority scope that makes a cursor unsafe across Project/Root rebinding.
 /// Private transcript, model context and runtime heartbeats do not advance the
-/// tree stream.
+/// tree stream, except when a Root runtime source crosses the default readable
+/// size boundary and changes the Host diagnostic view's completeness.
 fn actor_tree_session_projection(session: &Session) -> serde_json::Value {
     serde_json::json!({
         "id": session.id,
@@ -3387,6 +3395,52 @@ impl SessionStoreV2 {
             }
         }
         Ok(None)
+    }
+
+    /// Compare only the default Root runtime availability class, using the
+    /// already serialized candidate length and the old regular source's stat.
+    /// Callers retain the exact writer; no private body is read or serialized a
+    /// second time, and same-class private size changes remain non-events.
+    async fn actor_tree_runtime_availability_changed(
+        &self,
+        session: &Session,
+        directory: &Path,
+        candidate_bytes: usize,
+    ) -> io::Result<bool> {
+        if session.kind != SessionKind::Root {
+            return Ok(false);
+        }
+        let previous = match fs::symlink_metadata(directory.join(RUNTIME_SIDECAR_FILE)).await {
+            Ok(metadata) if metadata.file_type().is_file() => metadata.len(),
+            Ok(_) => {
+                return Err(other_io_error(
+                    "Root runtime availability source is not regular",
+                ))
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        let cap = bamboo_domain::ActorSnapshotLimits::default().file_bytes as u64;
+        Ok((previous > cap) != (candidate_bytes as u64 > cap))
+    }
+
+    async fn notify_runtime_availability_change(
+        &self,
+        session: &Session,
+        directory: &Path,
+        candidate_bytes: usize,
+        guards: &Arc<DefaultWriterGuards>,
+    ) -> io::Result<()> {
+        if self
+            .actor_tree_runtime_availability_changed(session, directory, candidate_bytes)
+            .await?
+        {
+            let tree = self.acquire_actor_tree_write_guard(&session.id).await?;
+            guards.hold_tree(tree);
+            self.bump_actor_tree_revision_with_default_writer(session, guards)
+                .await?;
+        }
+        Ok(())
     }
 
     /// Caller holds lifecycle, Task, exact Session and Root tree locks, in that
@@ -6245,14 +6299,12 @@ impl SessionStoreV2 {
         Ok((directory, durable))
     }
 
-    async fn save_runtime_task_control_plane_if_matches(
+    async fn prepare_task_control_plane_if_matches(
         &self,
         original: &Session,
         updated: &Session,
-        guard: &Arc<SessionWriteGuard>,
-        proof: Option<task_session::TaskActorProof>,
-        publish: Option<bamboo_domain::RootActorRuntimePublisher>,
-    ) -> io::Result<Option<Session>> {
+        proof: Option<&task_session::TaskActorProof>,
+    ) -> io::Result<Option<(Session, PreparedTaskSidecar)>> {
         validate_session_id(&original.id)?;
         validate_session_id(&updated.id)?;
         if original.id != updated.id {
@@ -6300,17 +6352,11 @@ impl SessionStoreV2 {
             return Ok(None);
         }
         let mut committed = Self::apply_unowned_task_update(&current, updated)?;
-        if let Some(root) = proof.as_ref().and_then(task_session::TaskActorProof::root) {
+        if let Some(root) = proof.and_then(task_session::TaskActorProof::root) {
             Self::adopt_managed_task_blocker(&mut committed, Some(&current), Some(root));
         }
-        self.write_runtime_sidecar_durable_with_proof(
-            &directory, &committed, guard, proof, publish,
-        )
-        .await?;
-        self.record_runtime_task_durability_event(
-            RuntimeTaskDurabilityEvent::SingleUpdatedSidecarPublished,
-        );
-        Ok(Some(committed))
+        let sidecar = self.prepare_task_sidecar(&directory, &committed).await?;
+        Ok(Some((committed, sidecar)))
     }
 
     async fn save_runtime_task_pair_transaction(
@@ -6743,29 +6789,63 @@ impl SessionStoreV2 {
         session: &Session,
         guard: &(impl Clone + Send + Sync + 'static),
     ) -> io::Result<()> {
-        self.write_runtime_sidecar_durable_with_proof(abs_dir, session, guard, None, None)
-            .await
+        let sidecar = self.prepare_task_sidecar(abs_dir, session).await?;
+        self.publish_task_sidecar(sidecar, guard, None, None).await
     }
 
-    async fn write_runtime_sidecar_durable_with_proof(
+    async fn prepare_task_sidecar(
         &self,
         abs_dir: &Path,
         session: &Session,
-        guard: &(impl Clone + Send + Sync + 'static),
-        proof: Option<task_session::TaskActorProof>,
-        publish: Option<bamboo_domain::RootActorRuntimePublisher>,
-    ) -> io::Result<()> {
+    ) -> io::Result<PreparedTaskSidecar> {
         reject_incompatible_session_write(session)?;
         self.validate_root_context_for_save(session).await?;
         let path = abs_dir.join(RUNTIME_SIDECAR_FILE);
         let snapshot = runtime_sidecar_snapshot(session);
         let bytes = serde_json::to_vec_pretty(&snapshot)
             .map_err(|error| other_io_error(error.to_string()))?;
+        let availability_changed = self
+            .actor_tree_runtime_availability_changed(session, abs_dir, bytes.len())
+            .await?;
+        Ok(PreparedTaskSidecar {
+            path,
+            snapshot,
+            bytes,
+            availability_changed,
+        })
+    }
+
+    // A pair already owns the exclusive Task gate. Single writers join the
+    // shared gate only on availability changes, before locking the Session.
+    async fn publish_task_sidecar(
+        &self,
+        sidecar: PreparedTaskSidecar,
+        guard: &(impl Clone + Send + Sync + 'static),
+        proof: Option<task_session::TaskActorProof>,
+        publish: Option<bamboo_domain::RootActorRuntimePublisher>,
+    ) -> io::Result<()> {
+        let PreparedTaskSidecar {
+            path,
+            snapshot,
+            bytes,
+            availability_changed,
+        } = sidecar;
+        let revision = if availability_changed {
+            let tree = self.acquire_actor_tree_write_guard(&snapshot.id).await?;
+            Some((tree, self.prepare_actor_tree_revision(&snapshot).await?))
+        } else {
+            None
+        };
         let guard = (*guard).clone();
         #[cfg(test)]
         let hook = self.task_write_hook.lock().unwrap().clone();
         tokio::task::spawn_blocking(move || {
             let _task_guard = guard;
+            // The blocking job retains all locks across both replacements,
+            // including when the caller cancels after the job starts.
+            if let Some((_, (marker, data))) = &revision {
+                durable_atomic_write_blocking(marker, data, |_| Ok(()))?;
+            }
             durable_atomic_write_blocking(&path, &bytes, |phase| {
                 #[cfg(test)]
                 if let Some(hook) = hook.as_ref() {
@@ -9268,7 +9348,10 @@ impl SessionStoreV2 {
         let tree_projection_changed = previous
             .and_then(|side| actor_tree_runtime_projection(side, session))
             .as_ref()
-            != Some(&actor_tree_session_projection(session));
+            != Some(&actor_tree_session_projection(session))
+            || self
+                .actor_tree_runtime_availability_changed(session, &abs_dir, runtime_bytes.len())
+                .await?;
         if tree_projection_changed {
             let root = if session.kind == SessionKind::Root {
                 Some(session.clone())
@@ -9887,7 +9970,15 @@ impl SessionStoreV2 {
                 .clone_from(&persisted.provider_transcript);
         }
         let session = presentation_candidate.as_ref().unwrap_or(session);
-        if previous_projection.as_ref() != Some(&actor_tree_session_projection(session)) {
+        // A presentation-only publication does not replace runtime.json; never
+        // announce an availability change from a buffer that will not be used.
+        let runtime_availability_changed = presentation_observations.is_none()
+            && self
+                .actor_tree_runtime_availability_changed(session, &abs_dir, runtime_bytes.len())
+                .await?;
+        if previous_projection.as_ref() != Some(&actor_tree_session_projection(session))
+            || runtime_availability_changed
+        {
             let root = if session.kind == SessionKind::Root {
                 Some(session.clone())
             } else {
