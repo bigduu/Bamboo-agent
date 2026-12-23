@@ -173,7 +173,7 @@ impl InitializationDiagnostic {
 #[derive(Debug)]
 pub(crate) struct InitializationFailure {
     pub error: McpError,
-    pub diagnostic: InitializationDiagnostic,
+    pub diagnostic: Box<InitializationDiagnostic>,
 }
 
 pub(crate) type InitializationResult<T> = std::result::Result<T, InitializationFailure>;
@@ -181,7 +181,7 @@ pub(crate) type InitializationResult<T> = std::result::Result<T, InitializationF
 impl InitializationFailure {
     pub fn sdk(error: ClientInitializeError) -> Self {
         Self {
-            diagnostic: InitializationDiagnostic::sdk(&error, 0),
+            diagnostic: Box::new(InitializationDiagnostic::sdk(&error, 0)),
             error: McpError::Connection(error.to_string()),
         }
     }
@@ -203,13 +203,13 @@ impl InitializationFailure {
         };
         Self {
             error: McpError::from(error),
-            diagnostic,
+            diagnostic: Box::new(diagnostic),
         }
     }
 
     pub fn http(error: reqwest::Error) -> Self {
         Self {
-            diagnostic: InitializationDiagnostic::transport(&error),
+            diagnostic: Box::new(InitializationDiagnostic::transport(&error)),
             error: McpError::from(error),
         }
     }
@@ -256,7 +256,10 @@ impl From<McpError> for InitializationFailure {
                 "MCP initialization failed; check server startup and protocol compatibility",
             ),
         };
-        Self { error, diagnostic }
+        Self {
+            error,
+            diagnostic: Box::new(diagnostic),
+        }
     }
 }
 
