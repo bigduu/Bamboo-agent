@@ -4,7 +4,9 @@
 use std::{future::Future, pin::Pin};
 use tokio::sync::mpsc;
 
-type Write = Pin<Box<dyn Future<Output = ()> + Send>>;
+struct Write {
+    job: Pin<Box<dyn Future<Output = ()> + Send>>,
+}
 
 tokio::task_local! {
     static WRITER: mpsc::Sender<Write>;
@@ -13,21 +15,30 @@ tokio::task_local! {
 /// One in flight and one queued per run. No detached task. Both normal
 /// return and a returned cancellation drain accepted writes. Dropping the
 /// whole run drops the queue, just as it would drop an inline save.
-pub(in crate::runtime::runner) async fn with_repair_writer<T>(run: impl Future<Output = T>) -> T {
-    let (tx, mut rx) = mpsc::channel::<Write>(1);
-    let writes = async move {
-        while let Some(write) = rx.recv().await {
-            write.await;
-        }
-    };
-    let (result, ()) = tokio::join!(WRITER.scope(tx, run), writes);
-    result
+pub(in crate::runtime::runner) fn with_repair_writer<'a, T: Send + 'a>(
+    run: impl Future<Output = T> + Send + 'a,
+) -> Pin<Box<dyn Future<Output = T> + Send + 'a>> {
+    Box::pin(async move {
+        let (tx, mut rx) = mpsc::channel::<Write>(1);
+        let writes = async move {
+            while let Some(write) = rx.recv().await {
+                write.job.await;
+            }
+        };
+        let (result, ()) = tokio::join!(WRITER.scope(tx, run), writes);
+        result
+    })
 }
 
 pub(super) async fn submit(write: impl Future<Output = ()> + Send + 'static) {
     if let Ok(tx) = WRITER.try_with(Clone::clone) {
-        if let Err(unsubmitted) = tx.send(Box::pin(write)).await {
-            unsubmitted.0.await;
+        if let Err(unsubmitted) = tx
+            .send(Write {
+                job: Box::pin(write),
+            })
+            .await
+        {
+            unsubmitted.0.job.await;
         }
     } else {
         write.await;
