@@ -2014,6 +2014,7 @@ async fn projected_relocation_does_not_double_reserve_large_system_env_context()
             &session,
             &config,
             &[],
+            &[],
             &Default::default(),
         );
     assert!(!stable_frame
