@@ -14,8 +14,11 @@ async fn setup(
 ) -> (MemoryTool, Session, String, MemoryQueryResult) {
     let mut session = Session::new("owner", "model");
     let mut tool = build_memory_tool(tmp.path());
-    tool.memory_store = MemoryStore::new(tmp.path().join("memory"))
-        .with_plugin_home(tmp.path().join("home"), Default::default());
+    let home = std::env::var_os("BAMBOO_B3_SIGNED_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| tmp.path().join("home"));
+    tool.memory_store =
+        MemoryStore::new(tmp.path().join("memory")).with_plugin_home(home, Default::default());
     let store = &tool.memory_store;
     let scope = MemoryScope::Global;
     let proposal = invoke_json(
