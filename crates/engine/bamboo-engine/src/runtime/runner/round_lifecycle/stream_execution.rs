@@ -1111,6 +1111,7 @@ pub(super) async fn project_request_usage_with_context_hash(
         model,
         loading_mode,
         native_transcript_protocol_for(llm, model),
+        loading_mode == CapabilityLoadingMode::Progressive && llm.uses_client_tool_search().await,
         false,
         None,
         context_hashes.as_deref_mut(),
@@ -1232,6 +1233,7 @@ fn build_request_envelope_reconciled_for_loading_mode<'a>(
         model,
         loading_mode,
         native_protocol,
+        false,
         standalone_discovery,
         request_advisories,
         None,
@@ -1278,6 +1280,7 @@ fn build_request_envelope_with_context_hashes<'a>(
     model: &str,
     loading_mode: CapabilityLoadingMode,
     native_protocol: Option<ProviderProtocol>,
+    client_search: bool,
     standalone_discovery: bool,
     request_advisories: impl IntoIterator<Item = &'a str>,
     mut context_hashes: Option<&mut ProjectionContextHashes>,
@@ -1348,11 +1351,25 @@ fn build_request_envelope_with_context_hashes<'a>(
     let activated = crate::runtime::runner::session_setup::tool_schemas::effective_guide_activation(
         config, session,
     );
+    // Native client search sends only Core definitions until a validated
+    // lookup can be replayed on this route. Keep the complete eligible catalog
+    // for provider lowering and dispatch. Hosted search can use it in one turn.
+    let callable = client_search.then(|| {
+        crate::runtime::runner::loop_execution::effective_callable_set_for_round(
+            session,
+            wire_tool_schemas,
+            loading_mode,
+        )
+    });
     let (stable_frame, stable_prefix_sections) = build_stable_prompt_frame_with_sections(
         session,
         config,
         tool_schemas,
-        wire_tool_schemas,
+        wire_tool_schemas.iter().filter(|schema| {
+            callable
+                .as_ref()
+                .is_none_or(|set| set.contains_execution_name(&schema.function.name))
+        }),
         &activated,
     );
     let stable_instructions = stable_frame.stable_instructions.clone();
@@ -2531,6 +2548,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             model,
             loading_mode,
             native_transcript_protocol_for(llm, model),
+            loading_mode == CapabilityLoadingMode::Progressive
+                && llm.uses_client_tool_search().await,
             standalone_discovery,
             observation_progress_hint
                 .into_iter()

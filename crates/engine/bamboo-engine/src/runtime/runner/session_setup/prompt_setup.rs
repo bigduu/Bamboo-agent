@@ -323,11 +323,11 @@ pub(crate) struct StablePrefixSection {
 /// typed request assembler. `StablePromptFrame::stable_instructions` contains
 /// only base identity and core directives; mutable project/workspace/instruction
 /// material never enters that string, even as an intermediate representation.
-pub(crate) fn build_stable_prompt_frame_with_sections(
+pub(crate) fn build_stable_prompt_frame_with_sections<'a>(
     session: &Session,
     config: &AgentLoopConfig,
     tool_schemas: &[ToolSchema],
-    exposed: &[ToolSchema],
+    exposed: impl IntoIterator<Item = &'a ToolSchema>,
     activated_discoverable_tools: &BTreeSet<String>,
 ) -> (StablePromptFrame, Vec<StablePrefixSection>) {
     let raw_base_prompt = resolve_base_prompt_for_language(config, session).to_string();
@@ -402,10 +402,10 @@ pub(crate) fn build_stable_prompt_frame_with_sections(
     )
 }
 
-pub(crate) fn build_tool_guide_context(
+pub(crate) fn build_tool_guide_context<'a>(
     config: &AgentLoopConfig,
     tool_schemas: &[ToolSchema],
-    exposed: &[ToolSchema],
+    exposed: impl IntoIterator<Item = &'a ToolSchema>,
     base_prompt_for_language: &str,
     session: &Session,
     activated_discoverable_tools: &BTreeSet<String>,
@@ -434,7 +434,7 @@ pub(crate) fn build_tool_guide_context(
     if let Some(guidance) = config.guidance_executor.as_ref().and_then(|tools| {
         let bound = tools.for_session(session);
         let names: Vec<_> = exposed
-            .iter()
+            .into_iter()
             .map(|schema| schema.function.name.as_str())
             .collect();
         bound

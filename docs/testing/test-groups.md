@@ -567,6 +567,9 @@ checkpoints of effectful turns separate when investigating an outlier.
   path. A connected MCP server contributes instructions once per request
   that exposes one of its exact tools. With sticky fallback, check both
   the discovery request and the next request with the loaded tool.
+  For native client search, check that instructions appear only after
+  a validated lookup on the current route. Hosted search can use a
+  deferred tool in the same response, so keep its guidance available.
 - `checkpoint_append.sync_us` measures the final Main file sync. A full
   replacement can emit stage timings without emitting an append event.
 - `checkpoint_stages` reports microseconds. `staging_us` spans concurrent

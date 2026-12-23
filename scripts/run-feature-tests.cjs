@@ -645,7 +645,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // packages-0 (Storage). Feature gates and additive cases are unchanged.
 // #4640 borrows skill candidates in the existing default Skills owner.
 // Feature expressions and additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "9884b10b99de9ab9ae63a5bb009e224a9f08aacc3e01b3f04f477c6b9bc3e18a";
+// #4718 exposes client search policy on the existing OpenAI provider.
+// The default LLM and Engine tests retain ownership. Feature gates are unchanged.
+const FEATURE_SOURCE_SHA256 = "a55cc661baf6f93bac2f0709e3ab7ecd357ab2450cef64493f7d03566ad2c8d8";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

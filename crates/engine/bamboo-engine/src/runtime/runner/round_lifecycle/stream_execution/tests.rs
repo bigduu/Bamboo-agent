@@ -6776,27 +6776,29 @@ fn empty_skill_hint_preserves_the_wire_prefix_and_real_catalogs_keep_their_ledge
     }
 }
 
+struct ScopedGuidance(&'static str);
+#[async_trait]
+impl bamboo_agent_core::ToolExecutor for ScopedGuidance {
+    async fn execute(
+        &self,
+        _: &ToolCall,
+    ) -> Result<bamboo_agent_core::ToolResult, bamboo_agent_core::ToolError> {
+        unreachable!()
+    }
+    fn list_tools(&self) -> Vec<ToolSchema> {
+        Vec::new()
+    }
+    fn tool_guidance(&self) -> Option<String> {
+        Some(self.0.to_owned())
+    }
+    fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
+        exposed.contains(&"browser").then(|| self.0.to_owned())
+    }
+}
+
 #[test]
 fn tool_guidance_tracks_wire_exposure_without_resetting_an_unrelated_prefix() {
-    use bamboo_agent_core::{ToolError, ToolExecutor, ToolResult};
     use bamboo_domain::CapabilityLoadingMode::{LegacyFullCatalog, Progressive, StickyFallback};
-
-    struct Scoped(&'static str);
-    #[async_trait]
-    impl ToolExecutor for Scoped {
-        async fn execute(&self, _: &ToolCall) -> Result<ToolResult, ToolError> {
-            unreachable!()
-        }
-        fn list_tools(&self) -> Vec<ToolSchema> {
-            Vec::new()
-        }
-        fn tool_guidance(&self) -> Option<String> {
-            Some(self.0.to_owned())
-        }
-        fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
-            exposed.contains(&"browser").then(|| self.0.to_owned())
-        }
-    }
 
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let (mut session, browser, _) = browser_history_fixture();
@@ -6806,7 +6808,7 @@ fn tool_guidance_tracks_wire_exposure_without_resetting_an_unrelated_prefix() {
         let mut config = test_config("system");
         config.provider_type = Some("openai".into());
         config.freeze_tool_exposure_for_cache = true;
-        config.guidance_executor = Some(Arc::new(Scoped(text)));
+        config.guidance_executor = Some(Arc::new(ScopedGuidance(text)));
         let prepared = browser_history_prepared(session);
         let wire =
             super::super::request_tool_schemas_for_loading_mode(session, &catalog, mode, true);
@@ -6867,6 +6869,73 @@ fn tool_guidance_tracks_wire_exposure_without_resetting_an_unrelated_prefix() {
     assert!(messages(&narrowed)
         .iter()
         .all(|(_, text)| !text.contains("SERVER_")));
+}
+
+#[test]
+fn client_search_guidance_requires_a_usable_lookup_on_the_current_route() {
+    use bamboo_domain::{
+        CapabilityLoadingMode, ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor,
+        ProviderTranscriptItem, ProviderTranscriptOrigin,
+    };
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let (mut session, browser, _) = browser_history_fixture();
+    session.messages.truncate(2);
+    let mut config = test_config("system");
+    config.provider_type = Some("openai".into());
+    config.provider_name = Some("route-a".into());
+    config.guidance_executor = Some(Arc::new(ScopedGuidance("CLIENT_GUIDE")));
+    let project = |session: &mut Session,
+                   config: &crate::runtime::config::AgentLoopConfig,
+                   tools: &[ToolSchema],
+                   client| {
+        let prepared = browser_history_prepared(session);
+        let (envelope, _) = super::build_request_envelope_with_context_hashes(
+            session,
+            &prepared,
+            config,
+            tools,
+            tools,
+            "test-model",
+            CapabilityLoadingMode::Progressive,
+            Some(ProviderProtocol::OpenAiResponsesV1),
+            client,
+            false,
+            None,
+            None,
+        );
+        envelope
+            .ir
+            .flatten()
+            .iter()
+            .any(|message| message.content.contains("CLIENT_GUIDE"))
+    };
+    let catalog = [browser];
+    assert!(!project(&mut session, &config, &catalog, true));
+    assert!(project(&mut session.clone(), &config, &catalog, false));
+    let assistant = Message::assistant("lookup", None);
+    let anchor = assistant.id.clone();
+    session.add_message(assistant);
+    let output = ProviderTranscriptItem::try_from_payload(
+        ProviderFamily::OpenAi,
+        ProviderProtocol::OpenAiResponsesV1,
+        ProviderTranscriptOrigin::HostToolSearch,
+        ProviderTranscriptAuthor::ToolResult,
+        serde_json::json!({
+            "type":"tool_search_output", "execution":"client", "call_id":"load_browser",
+            "status":"completed", "tools":[{
+                "type":"function","name":"browser","description":"browser",
+                "parameters":{"type":"object"},"strict":false,"defer_loading":true
+            }]
+        }),
+    )
+    .unwrap();
+    session
+        .append_provider_transcript_group(&anchor, None, vec![output])
+        .unwrap();
+    assert!(project(&mut session, &config, &catalog, true));
+    assert!(!project(&mut session.clone(), &config, &[], true));
+    config.provider_name = Some("route-b".into());
+    assert!(!project(&mut session, &config, &catalog, true));
 }
 
 #[test]
