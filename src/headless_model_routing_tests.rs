@@ -82,6 +82,52 @@ fn args(dir: &std::path::Path, provider: Option<String>) -> HeadlessArgs {
     }
 }
 
+#[tokio::test]
+async fn shared_run_keeps_metrics_live_until_host_shutdown_drains_the_writer() {
+    let (dir, state, _, _, _) = fixture(true, "missing-model").await;
+    let state = web::Data::new(state);
+    let (_, outcome) = execute(
+        args(dir.path(), Some("unknown-provider".into())),
+        Some(state.clone()),
+        OutputMode::Json,
+        &RunControl::default(),
+    )
+    .await;
+    assert!(outcome.is_err());
+
+    // A failed invocation must leave the shared Host usable by its next caller.
+    let metrics = &state.metrics_service;
+    let collector = metrics.collector();
+    let now = chrono::Utc::now();
+    collector.session_started("next", "model", now);
+    metrics
+        .reconcile_startup_sessions([], &["next".to_owned()])
+        .await
+        .unwrap();
+    let db = rusqlite::Connection::open(dir.path().join("metrics.db")).unwrap();
+    let status = || {
+        db.query_row(
+            "SELECT status FROM session_metrics WHERE session_id = 'next'",
+            [],
+            |row| row.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(status(), "running");
+    db.execute_batch("BEGIN IMMEDIATE").unwrap();
+    collector.session_completed("next", bamboo_metrics::SessionStatus::Cancelled, now);
+    let mut shutdown = Box::pin(state.shutdown());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut shutdown)
+            .await
+            .is_err()
+    );
+    assert_eq!(status(), "running");
+    db.execute_batch("COMMIT").unwrap();
+    shutdown.await;
+    assert_eq!(status(), "cancelled");
+}
+
 fn read_report(dir: &std::path::Path) -> serde_json::Value {
     let raw = std::fs::read_to_string(dir.join("artifacts/run.json")).unwrap();
     for private in [

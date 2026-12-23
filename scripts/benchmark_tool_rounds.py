@@ -17,7 +17,9 @@ import math
 import pathlib
 import platform
 import re
+import sqlite3
 import statistics
+from contextlib import ExitStack, closing
 import subprocess
 import tempfile
 import threading
@@ -65,7 +67,7 @@ def check(value, message):
         raise RuntimeError(message)
 
 
-def mock_handler(plan, timeline, rate):
+def mock_handler(plan, timeline, rate, before_reply=None):
     class Provider(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -93,6 +95,8 @@ def mock_handler(plan, timeline, rate):
                 ],
             }
             timeline.append(row)
+            if before_reply:
+                before_reply(index)
             calls = plan[index] if index < len(plan) else []
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -374,6 +378,55 @@ def analyze(plan, timeline, events, log):
     }
 
 
+def hold_writer(path, ready, complete):
+    """Keep the writer busy across the terminal event without blocking stdout."""
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True)) as db:
+        db.execute("BEGIN IMMEDIATE")
+        ready.set()
+        check(complete.wait(2), "tool progress stalled behind metrics")
+        # Outlast the CLI's quiet window and polling interval within SQLite's
+        # 5 s busy timeout. Closing the connection rolls back the empty write.
+        time.sleep(2.5)
+        return time.monotonic()
+
+
+def audit_metrics(path, plan, session_id):
+    """Validate durable rows after process exit, including duplicate aggregates."""
+    expected = sorted(
+        (f"call_{batch}_{i}", name, 1)
+        for batch, calls in enumerate(plan, 1)
+        for i, (name, _) in enumerate(calls)
+        # Discovery is handled inside the model pipeline without tool events.
+        if name != "discover_capabilities"
+    )
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        check(
+            db.execute("PRAGMA quick_check").fetchall() == [("ok",)],
+            "invalid metrics database",
+        )
+        check(
+            not db.execute("PRAGMA foreign_key_check").fetchall(), "orphan metrics rows"
+        )
+        sessions = db.execute(
+            "SELECT session_id, status, total_rounds, tool_call_count FROM session_metrics"
+        ).fetchall()
+        rounds = db.execute(
+            "SELECT status, count(*) FROM round_metrics WHERE session_id=? GROUP BY status",
+            (session_id,),
+        ).fetchall()
+        tools = db.execute(
+            "SELECT tool_call_id, tool_name, success FROM tool_call_metrics "
+            "JOIN round_metrics USING (session_id, round_id) WHERE session_id=? ORDER BY tool_call_id",
+            (session_id,),
+        ).fetchall()
+        check(
+            sessions == [(session_id, "completed", len(plan) + 1, len(expected))]
+            and rounds == [("success", len(plan) + 1)]
+            and tools == expected,
+            f"incomplete exit metrics: {sessions=}, {rounds=}, tools={len(tools)}, missing={sorted(set(expected) - set(tools))}",
+        )
+
+
 def run(args):
     with tempfile.TemporaryDirectory(prefix="tool-rounds-") as directory:
         root = pathlib.Path(directory).resolve()
@@ -391,8 +444,28 @@ def run(args):
             (root / "data" / "sessions").mkdir(parents=True)
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as setup:
                 list(setup.map(lambda path: path.mkdir(parents=True), siblings))
-        handler = mock_handler(plan, timeline, args.rate)
+        metrics = root / "data" / "metrics.db"
+        blocker = None
+        complete = threading.Event()
+
+        def block_last_batches(index):
+            nonlocal blocker
+            if index == len(plan) - 2:
+                ready = threading.Event()
+                pool = stack.enter_context(
+                    concurrent.futures.ThreadPoolExecutor(max_workers=1)
+                )
+                blocker = pool.submit(hold_writer, metrics, ready, complete)
+                check(ready.wait(6), "metrics writer unavailable")
+
+        handler = mock_handler(
+            plan,
+            timeline,
+            args.rate,
+            block_last_batches if args.block_metrics else None,
+        )
         with (
+            ExitStack() as stack,
             http.server.HTTPServer(("127.0.0.1", 0), handler) as server,
             (root / "err").open("w+") as err,
         ):
@@ -435,10 +508,14 @@ def run(args):
                     deadline.start()
                     try:
                         for line in proc.stdout:
-                            events.append((time.monotonic(), json.loads(line)))
+                            event = json.loads(line)
+                            events.append((time.monotonic(), event))
+                            if args.block_metrics and event["type"] == "complete":
+                                complete.set()
                             if args.consumer_ms:
                                 time.sleep(args.consumer_ms / 1000)
                         check(proc.wait() == 0, f"Bamboo exited with {proc.returncode}")
+                        exited = time.monotonic()
                     finally:
                         deadline.cancel()
             finally:
@@ -446,6 +523,17 @@ def run(args):
                 thread.join()
             err.seek(0)
             stats = analyze(plan, timeline, events, err.read())
+            if args.audit_metrics or args.block_metrics:
+                at, result = next((t, e) for t, e in events if e["type"] == "result")
+                audit_metrics(metrics, plan, result["session_id"])
+                if args.block_metrics:
+                    check(
+                        blocker is not None and blocker.result() <= at,
+                        "CLI reported success with the metrics writer blocked",
+                    )
+                stats["final_response_to_exit_ms"] = (
+                    exited - timeline[-1]["sent"]
+                ) * 1000
             check(
                 all(p.is_dir() for p in siblings), "sibling directory fixture changed"
             )
@@ -511,6 +599,14 @@ if __name__ == "__main__":
         type=positive,
         default=0,
         help="Add N synthetic sibling session directories with empty children directories",
+    )
+    parser.add_argument(
+        "--audit-metrics", action="store_true", help="Check SQLite after CLI exit"
+    )
+    parser.add_argument(
+        "--block-metrics",
+        action="store_true",
+        help="Hold the SQLite writer through the terminal event, then audit exit metrics",
     )
     args = parser.parse_args()
     digest = hashlib.sha256()
