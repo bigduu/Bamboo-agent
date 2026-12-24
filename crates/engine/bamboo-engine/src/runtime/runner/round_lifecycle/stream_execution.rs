@@ -26,7 +26,7 @@ use crate::runtime::runner::session_setup::prompt_envelope::{
     build_task_list_context_block, build_workspace_context_block, LESSON_HEADING,
 };
 use crate::runtime::runner::session_setup::prompt_setup::{
-    build_stable_prompt_frame_with_sections, StablePrefixSection,
+    build_stable_prompt_frame, StablePrefixSection,
 };
 use crate::runtime::stream::reasoning_repetition::stop_repeated_reasoning;
 use bamboo_agent_core::agent::events::{ProviderPromptUsage, TokenBudgetUsage};
@@ -770,7 +770,7 @@ struct PreparedRequestEnvelope {
     ir: PromptIR,
     /// Per-section breakdown of the cacheable stable prefix, kept for prompt-cache
     /// drift diagnostics (not sent to the provider; not part of the wire IR).
-    stable_prefix_sections: Vec<StablePrefixSection>,
+    stable_prefix_sections: [StablePrefixSection; 3],
     ledger_changed: bool,
     prefix_epoch: u64,
     prefix_reset_reason: Option<bamboo_domain::ModelContextResetReason>,
@@ -1363,7 +1363,8 @@ fn build_request_envelope_with_context_hashes<'a>(
             loading_mode,
         )
     });
-    let (stable_frame, stable_prefix_sections) = build_stable_prompt_frame_with_sections(
+    let env_context = crate::runtime::context::build_env_prompt_context();
+    let stable_frame = build_stable_prompt_frame(
         session,
         config,
         tool_schemas,
@@ -1374,7 +1375,7 @@ fn build_request_envelope_with_context_hashes<'a>(
         }),
         &activated,
     );
-    let stable_instructions = stable_frame.stable_instructions.clone();
+    let stable_instructions = stable_frame.instructions();
 
     // Host-owned context (task list, plan state, summary) is
     // reconciled into durable typed events. Initial snapshots lead the real
@@ -1516,62 +1517,40 @@ fn build_request_envelope_with_context_hashes<'a>(
     }
     // Reuse only the compiled head. The live catalog, workspace, authority,
     // memory and growing transcript still reconcile on every projection.
-    let section = |name: &str| {
-        stable_prefix_sections
-            .iter()
-            .find(|s| s.name == name)
-            .map(|s| s.content.as_str())
-            .unwrap_or_default()
-    };
     let head = config.frame_manager.resolve(
         session,
         model,
         requested_provider_boundary_sha256.as_deref(),
-        section("base"),
-        section("core_directives"),
-        section("tool_guide"),
+        &stable_frame,
     );
     let mut lane_system = head.system_text.clone();
     let mut system_blocks = head.blocks.clone();
-    let mut stable_prefix_messages = stable_frame.stable_prefix_messages;
-    stable_prefix_messages.extend(head.guide.iter().cloned());
+    let stable_prefix_messages: Vec<_> = head.guide.iter().cloned().collect();
     let mut cache_plan = head.cache_plan();
 
-    // Session-variable context rides AFTER the invariant tool guide so it never
-    // shifts the cached head. Workspace and instructions are added below from
-    // authoritative session metadata, not from these diagnostic sections.
-    // The invariant core already covers conditional Skill discovery. An
-    // empty-catalog hint needs neither a snapshot nor a later removal. Match
-    // the entire generated hint so real catalogs retain their ledger.
-    let skill = section("skill");
-    [
-        (
+    if let Some(skill) = session.metadata.get("skill.context").filter(|skill| {
+        let skill = skill.trim();
+        !workflow_is_active
+            && !skill.is_empty()
+            && skill != bamboo_skills::context::DISCOVERY_ONLY_CONTEXT.trim()
+    }) {
+        context_blocks.push(ContextBlock::new(
             ContextBlockType::SkillContext,
             ContextBlockPriority::High,
             ContextBlockStability::RoundDynamic,
             "Available Skills",
-            if workflow_is_active
-                || skill.trim() == bamboo_skills::context::DISCOVERY_ONLY_CONTEXT.trim()
-            {
-                String::new()
-            } else {
-                skill.to_owned()
-            },
-        ),
-        (
+            skill.as_str(),
+        ));
+    }
+    if let Some(env) = env_context {
+        context_blocks.push(ContextBlock::new(
             ContextBlockType::EnvSnapshot,
             ContextBlockPriority::High,
             ContextBlockStability::SessionStable,
             "Environment Snapshot",
-            section("env").to_owned(),
-        ),
-    ]
-    .into_iter()
-    .filter(|(_, _, _, _, content)| !content.trim().is_empty())
-    .map(|(block_type, priority, stability, title, content)| {
-        ContextBlock::new(block_type, priority, stability, title, content)
-    })
-    .for_each(|block| context_blocks.push(block));
+            env,
+        ));
+    }
     if let Some(block) = build_workspace_context_block(session) {
         context_blocks.push(block);
     }
@@ -2020,20 +1999,11 @@ fn build_request_envelope_with_context_hashes<'a>(
         history.apply(&mut transcript.messages[..live_tail_start]);
     }
 
-    // Prefix-drift diagnostics must observe only bytes that actually participate
-    // in the cacheable head. Keeping dynamic assembly sections here would both
-    // report false cache drift and persist raw workspace paths in diagnostic
-    // snapshots.
-    let stable_prefix_sections = stable_prefix_sections
-        .into_iter()
-        .filter(|section| matches!(section.name, "base" | "core_directives" | "tool_guide"))
-        .collect();
-
     (
         PreparedRequestEnvelope {
             lessons_sha256,
             ir,
-            stable_prefix_sections,
+            stable_prefix_sections: stable_frame.into_sections(),
             ledger_changed: ledger.changed || provider_changed,
             prefix_epoch: ledger.prefix_epoch,
             prefix_reset_reason: ledger.reset_reason,

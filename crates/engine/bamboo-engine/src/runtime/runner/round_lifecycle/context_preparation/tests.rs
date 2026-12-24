@@ -2009,30 +2009,23 @@ async fn projected_relocation_does_not_double_reserve_large_system_env_context()
         ..Default::default()
     };
     let mut session = Session::new("session-cp-relocated-env", "test-model");
-    let (stable_frame, sections) =
-        crate::runtime::runner::session_setup::prompt_setup::build_stable_prompt_frame_with_sections(
+    let stable_frame =
+        crate::runtime::runner::session_setup::prompt_setup::build_stable_prompt_frame(
             &session,
             &config,
             &[],
             &[],
             &Default::default(),
         );
-    assert!(!stable_frame
-        .stable_instructions
-        .contains("stable environment inventory"));
-    session
-        .messages
-        .push(Message::system(stable_frame.stable_instructions));
+    let instructions = stable_frame.instructions();
+    assert!(!instructions.contains("stable environment inventory"));
+    session.messages.push(Message::system(instructions));
     session
         .messages
         .push(Message::user("inspect the environment"));
 
     let counter = TiktokenTokenCounter::default();
-    let env_context = sections
-        .iter()
-        .find(|section| section.name == "env")
-        .map(|section| section.content.clone())
-        .expect("relocated environment section");
+    let env_context = crate::runtime::context::build_env_prompt_context().unwrap_or_default();
     let env_message = bamboo_agent_core::ContextBlock::new(
         ContextBlockType::EnvSnapshot,
         bamboo_agent_core::ContextBlockPriority::High,

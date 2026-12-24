@@ -44,14 +44,8 @@ const MAX_DUMPS_PER_SESSION: usize = 20;
 const DRIFT_SUBDIR: &str = "prompt-cache-drift";
 const LAST_SECTIONS_FILE: &str = "_last_sections.json";
 
-fn sha256_hex(content: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(content.as_bytes());
-    hex::encode(hasher.finalize())
-}
-
 /// Per-section state persisted between rounds for cheap change detection.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct SectionState {
     name: String,
     len: usize,
@@ -64,7 +58,7 @@ fn capture_state(sections: &[StablePrefixSection]) -> Vec<SectionState> {
         .map(|section| SectionState {
             name: section.name.to_string(),
             len: section.content.len(),
-            sha: sha256_hex(&section.content),
+            sha: hex::encode(Sha256::digest(section.content.as_bytes())),
         })
         .collect()
 }
@@ -102,13 +96,13 @@ pub(super) fn record_prefix_drift(
         session.metadata.insert(STATE_KEY.to_string(), raw);
     }
 
-    let session_id = session.id.clone();
-    let drift_dir = app_data_dir.map(|dir| dir.join(DRIFT_SUBDIR).join(&session_id));
+    let session_id = &session.id;
+    let drift_dir = app_data_dir.map(|dir| dir.join(DRIFT_SUBDIR).join(session_id));
 
     let Some(previous) = previous else {
         // First observed round: establish a content baseline for later diffs.
         if let Some(dir) = drift_dir.as_ref() {
-            write_last_sections(dir, sections);
+            write_json(&dir.join(LAST_SECTIONS_FILE), sections);
         }
         tracing::debug!(
             "[{}] prefix-cache baseline established at obs_round={} ({} sections, {} bytes)",
@@ -130,16 +124,15 @@ pub(super) fn record_prefix_drift(
         return;
     }
 
-    let shrunk: Vec<&SectionChange> = changes.iter().filter(|c| c.delta < 0).collect();
     tracing::warn!(
         "[{}] prefix-cache DRIFT at obs_round={}: changed={:?} shrunk={:?} (shrinks drop cached content and break the prefix cache)",
         session_id,
         obs_round,
         changes
             .iter()
-            .map(|c| format!("{}({:+})", c.name, c.delta))
+            .map(|c| format!("{}({:+})", c.name, c.delta()))
             .collect::<Vec<_>>(),
-        shrunk.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        changes.iter().filter(|c| c.delta() < 0).map(|c| c.name).collect::<Vec<_>>(),
     );
 
     let Some(dir) = drift_dir else {
@@ -159,37 +152,41 @@ pub(super) fn record_prefix_drift(
     let old_sections = read_last_sections(&dir);
     write_drift_report(&dir, obs_round, &changes, sections, old_sections.as_deref());
     write_session_snapshot(&dir, obs_round, session);
-    write_last_sections(&dir, sections);
+    write_json(&dir.join(LAST_SECTIONS_FILE), sections);
     session
         .metadata
         .insert(DUMP_COUNT_KEY.to_string(), (dumps + 1).to_string());
 }
 
-struct SectionChange {
-    name: String,
+struct SectionChange<'a> {
+    name: &'a str,
     old_len: usize,
     new_len: usize,
-    /// `new_len - old_len`; negative means the section shrank.
-    delta: i64,
-    old_sha: String,
-    new_sha: String,
+    old_sha: &'a str,
+    new_sha: &'a str,
 }
 
-fn diff_sections(previous: &[SectionState], current: &[SectionState]) -> Vec<SectionChange> {
+impl SectionChange<'_> {
+    fn delta(&self) -> i64 {
+        self.new_len as i64 - self.old_len as i64
+    }
+}
+
+fn diff_sections<'a>(
+    previous: &'a [SectionState],
+    current: &'a [SectionState],
+) -> Vec<SectionChange<'a>> {
     let mut changes = Vec::new();
     for cur in current {
         let prev = previous.iter().find(|p| p.name == cur.name);
-        let (old_len, old_sha) = prev
-            .map(|p| (p.len, p.sha.clone()))
-            .unwrap_or((0, String::new()));
+        let (old_len, old_sha) = prev.map(|p| (p.len, p.sha.as_str())).unwrap_or_default();
         if old_sha != cur.sha {
             changes.push(SectionChange {
-                name: cur.name.clone(),
+                name: &cur.name,
                 old_len,
                 new_len: cur.len,
-                delta: cur.len as i64 - old_len as i64,
                 old_sha,
-                new_sha: cur.sha.clone(),
+                new_sha: &cur.sha,
             });
         }
     }
@@ -197,33 +194,21 @@ fn diff_sections(previous: &[SectionState], current: &[SectionState]) -> Vec<Sec
     for prev in previous {
         if !current.iter().any(|c| c.name == prev.name) {
             changes.push(SectionChange {
-                name: prev.name.clone(),
+                name: &prev.name,
                 old_len: prev.len,
                 new_len: 0,
-                delta: -(prev.len as i64),
-                old_sha: prev.sha.clone(),
-                new_sha: String::new(),
+                old_sha: &prev.sha,
+                new_sha: "",
             });
         }
     }
     changes
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 struct StoredSection {
     name: String,
     content: String,
-}
-
-fn write_last_sections(dir: &Path, sections: &[StablePrefixSection]) {
-    let stored: Vec<StoredSection> = sections
-        .iter()
-        .map(|s| StoredSection {
-            name: s.name.to_string(),
-            content: s.content.clone(),
-        })
-        .collect();
-    write_json(&dir.join(LAST_SECTIONS_FILE), &stored);
 }
 
 fn read_last_sections(dir: &Path) -> Option<Vec<StoredSection>> {
@@ -234,7 +219,7 @@ fn read_last_sections(dir: &Path) -> Option<Vec<StoredSection>> {
 fn write_drift_report(
     dir: &Path,
     obs_round: usize,
-    changes: &[SectionChange],
+    changes: &[SectionChange<'_>],
     current_sections: &[StablePrefixSection],
     old_sections: Option<&[StoredSection]>,
 ) {
@@ -246,16 +231,16 @@ fn write_drift_report(
             let new_content = current_sections
                 .iter()
                 .find(|s| s.name == c.name)
-                .map(|s| s.content.clone());
+                .map(|s| &s.content);
             let old_content = old_sections
                 .and_then(|olds| olds.iter().find(|s| s.name == c.name))
-                .map(|s| s.content.clone());
+                .map(|s| &s.content);
             serde_json::json!({
                 "name": c.name,
                 "old_len": c.old_len,
                 "new_len": c.new_len,
-                "delta": c.delta,
-                "shrunk": c.delta < 0,
+                "delta": c.delta(),
+                "shrunk": c.delta() < 0,
                 "old_sha": c.old_sha,
                 "new_sha": c.new_sha,
                 "old_content": old_content,
@@ -271,7 +256,7 @@ fn write_drift_report(
         "changed_total_old_len": total_old,
         "changed_total_new_len": total_new,
         "changed_total_delta": total_new as i64 - total_old as i64,
-        "any_shrunk": changes.iter().any(|c| c.delta < 0),
+        "any_shrunk": changes.iter().any(|c| c.delta() < 0),
         "old_content_available": old_sections.is_some(),
         "sections": section_reports,
     });
@@ -285,7 +270,7 @@ fn write_session_snapshot(dir: &Path, obs_round: usize, session: &Session) {
     write_json(&dir.join(format!("session-{obs_round}.json")), &redacted);
 }
 
-fn write_json<T: serde::Serialize>(path: &Path, value: &T) {
+fn write_json<T: serde::Serialize + ?Sized>(path: &Path, value: &T) {
     if let Some(parent) = path.parent() {
         if let Err(err) = std::fs::create_dir_all(parent) {
             tracing::debug!(
@@ -343,6 +328,72 @@ mod tests {
         assert!(!session_dir.join("round-2.json").exists());
         assert_eq!(metadata_usize(&session, DUMP_COUNT_KEY), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn drift_reports_changed_and_added_sections_before_removals_in_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new("mixed", "model");
+        let observe = |session: &mut Session, sections: &[StablePrefixSection]| {
+            record_prefix_drift(session, Some(dir.path()), sections);
+        };
+        observe(&mut session, &[section("gone", "旧"), section("base", "a")]);
+        let current = [section("base", "b"), section("added", "好")];
+        observe(&mut session, &current);
+        let path = dir.path().join(DRIFT_SUBDIR).join("mixed");
+        let read = |file: &str| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(path.join(file)).unwrap()).unwrap()
+        };
+        let report = read("round-2.json");
+        assert_eq!(report["changed_total_old_len"], 4);
+        assert_eq!(report["changed_total_new_len"], 4);
+        assert_eq!(report["changed_total_delta"], 0);
+        assert_eq!(report["any_shrunk"], true);
+        let changes = &report["sections"];
+        assert_eq!(changes[0]["name"], "base");
+        assert_eq!(changes[0]["delta"], 0);
+        assert_eq!(changes[0]["old_content"], "a");
+        assert_eq!(changes[0]["new_content"], "b");
+        assert_eq!(changes[1]["name"], "added");
+        assert_eq!(changes[1]["old_sha"], "");
+        assert_eq!(changes[1]["old_content"], serde_json::Value::Null);
+        assert_eq!(changes[1]["delta"], 3);
+        assert_eq!(changes[2]["name"], "gone");
+        assert_eq!(changes[2]["new_sha"], "");
+        assert_eq!(changes[2]["new_content"], serde_json::Value::Null);
+        assert_eq!(changes[2]["delta"], -3);
+        assert_eq!(
+            read("_last_sections.json"),
+            serde_json::json!([
+                {"name": "base", "content": "b"}, {"name": "added", "content": "好"}
+            ])
+        );
+        observe(&mut session, &current);
+        assert!(!path.join("round-3.json").exists());
+    }
+
+    #[test]
+    fn dump_cap_stops_files_but_keeps_tracking_the_latest_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new("capped", "model");
+        session.metadata.insert(DUMP_COUNT_KEY.into(), "19".into());
+        record_prefix_drift(&mut session, None, &[section("base", "one")]);
+        record_prefix_drift(&mut session, Some(dir.path()), &[section("base", "two")]);
+        let path = dir.path().join(DRIFT_SUBDIR).join("capped");
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path.join("round-2.json")).unwrap()).unwrap();
+        assert_eq!(report["old_content_available"], false);
+        assert_eq!(
+            report["sections"][0]["old_content"],
+            serde_json::Value::Null
+        );
+        let before = session.metadata[STATE_KEY].clone();
+        record_prefix_drift(&mut session, Some(dir.path()), &[section("base", "three")]);
+        assert_ne!(session.metadata[STATE_KEY], before);
+        assert_eq!(session.metadata[OBS_ROUND_KEY], "3");
+        assert_eq!(session.metadata[DUMP_COUNT_KEY], "20");
+        assert!(!path.join("round-3.json").exists());
+        assert!(!path.join("session-3.json").exists());
     }
 
     #[test]
