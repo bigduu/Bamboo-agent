@@ -102,8 +102,8 @@ use child_completion_recovery::{
 };
 pub use parent_work::{parent_work_before_wait, worker_parent_work};
 pub(crate) use parent_work::{
-    ready_ids, MAX_CANDIDATES as MAX_PARENT_WORK_OUTCOMES, PARENT_READY_IDS, PARENT_WAIT_ALL,
-    PARENT_WORK_CONSIDERED,
+    ready_ids, released_member_event, MAX_CANDIDATES as MAX_PARENT_WORK_OUTCOMES, PARENT_READY_IDS,
+    PARENT_WAIT_ALL, PARENT_WORK_CONSIDERED,
 };
 
 enum ResumeOrigin {

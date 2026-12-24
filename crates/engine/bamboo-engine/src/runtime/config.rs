@@ -1212,6 +1212,8 @@ pub struct AgentLoopConfig {
         Vec<crate::session_app::child_completion_coordinator::team_continuity::TeamMember>,
     /// Current round only. A schema cannot prove ownership of exec_command.
     pub(crate) native_exec_guidance: bool,
+    /// Advisory candidate for this round only. Revalidated at request construction.
+    pub(crate) team_recheck: Option<bamboo_orchestration::parent_work::ParentWork>,
     /// Optional Gold observe-only evaluator configuration.
     ///
     /// When `None` or `enabled == false`, Gold evaluation is disabled and the
@@ -1381,6 +1383,7 @@ impl Default for AgentLoopConfig {
             team_observer: None,
             prior_team: Vec::new(),
             native_exec_guidance: false,
+            team_recheck: None,
             gold_config: None,
             guardian_config: None,
             guardian_spawner: None,
