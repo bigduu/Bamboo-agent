@@ -459,6 +459,32 @@ impl CompleteCapabilityDiscovery {
         })
     }
 
+    fn command_matches(
+        &self,
+        request: &DiscoverCapabilitiesRequest,
+    ) -> Result<Vec<CapabilityMatch>, AgentError> {
+        let Some(commands) = self.commands.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let mut command_request = request.clone();
+        command_request.kinds = request.kinds.as_ref().map(|kinds| {
+            kinds
+                .iter()
+                .copied()
+                .filter(|kind| *kind != bamboo_domain::CapabilityKind::Tool)
+                .collect()
+        });
+        // Keep the legacy lookup bounded independently of new schema slots:
+        // even a full Tools result can contain a gateway that needs tightening.
+        command_request.limit = Some(bamboo_domain::MAX_DISCOVERY_RESULTS);
+        // Scores belong to different algorithms. Tools keep BM25 order, then
+        // explicit compatibility command matches keep their own lexical order.
+        let result = commands
+            .discover(&command_request)
+            .map_err(|error| AgentError::LLM(format!("command discovery failed: {error}")))?;
+        Ok(result.matches)
+    }
+
     fn discover_complete_schemas(
         &self,
         request: &DiscoverCapabilitiesRequest,
@@ -494,27 +520,9 @@ impl CompleteCapabilityDiscovery {
         let limit = request
             .limit
             .unwrap_or(bamboo_domain::MAX_DISCOVERY_RESULTS);
-        let Some(commands) = self.commands.as_ref() else {
-            return Ok(tools);
-        };
-        let mut command_request = request.clone();
-        command_request.kinds = request.kinds.as_ref().map(|kinds| {
-            kinds
-                .iter()
-                .copied()
-                .filter(|kind| *kind != bamboo_domain::CapabilityKind::Tool)
-                .collect()
-        });
-        // Keep the legacy lookup bounded independently of new schema slots:
-        // even a full Tools result can contain a gateway that needs tightening.
-        command_request.limit = Some(bamboo_domain::MAX_DISCOVERY_RESULTS);
-        // Scores belong to different algorithms. Tools keep BM25 order, then
-        // explicit compatibility command matches keep their own lexical order.
-        let result = commands
-            .discover(&command_request)
-            .map_err(|error| AgentError::LLM(format!("command discovery failed: {error}")))?;
+        let matches = self.command_matches(request)?;
         let mut matches_by_function = Vec::<(String, Vec<_>)>::new();
-        for matched in &result.matches {
+        for matched in &matches {
             let name = match &matched.invocation_target {
                 CapabilityInvocationTarget::Tool { name }
                 | CapabilityInvocationTarget::Skill { name, .. }
@@ -674,10 +682,15 @@ fn sticky_definition_is_current(
                 .and_then(|metadata| metadata["context_compression_event_id"].as_str())
 }
 
+struct StickyDisclosure<'a> {
+    call_id: Option<&'a str>,
+    definition: &'a serde_json::Value,
+}
+
 fn latest_sticky_fallback_definitions<'a>(
     session: &Session,
     results: &'a [(&Message, Vec<serde_json::Value>)],
-) -> BTreeMap<&'a str, &'a serde_json::Value> {
+) -> BTreeMap<&'a str, StickyDisclosure<'a>> {
     let mut loaded = BTreeMap::new();
     let instruction_fingerprint = instruction_discovery_fingerprint(session);
     for (message, definitions) in results {
@@ -706,11 +719,132 @@ fn latest_sticky_fallback_definitions<'a>(
             if loaded.contains_key(name)
                 || first_loads.iter().any(|value| value.as_str() == Some(name))
             {
-                loaded.insert(name, definition);
+                loaded.insert(
+                    name,
+                    StickyDisclosure {
+                        call_id: message.tool_call_id.as_deref(),
+                        definition,
+                    },
+                );
             }
         }
     }
     loaded
+}
+
+// A scoped command result can serve matching calls without ever declaring the
+// broader gateway. Rebuild its projection from the live, authorized catalog
+// and check every sibling because dispatch shares a callable set for the batch.
+async fn scope_sticky_dispatch(
+    session: &Session,
+    config: &AgentLoopConfig,
+    tools: &mut [bamboo_domain::ToolSchema],
+    calls: &[bamboo_domain::ToolCall],
+) {
+    let mut batches = BTreeMap::<String, Vec<&str>>::new();
+    for call in calls {
+        if let Some(name) =
+            bamboo_domain::resolve_tool_reference_name(&call.function.name, |name| {
+                session.allows_model_tool_execution(name)
+                    && tools.iter().any(|tool| tool.function.name == name)
+            })
+            .filter(|name| legacy_scoped_gateway(name))
+        {
+            batches
+                .entry(name)
+                .or_default()
+                .push(&call.function.arguments);
+        }
+    }
+    if batches.is_empty() {
+        return;
+    }
+    let history = validated_sticky_fallback_results(session);
+    let latest = latest_sticky_fallback_definitions(session, &history);
+    for (name, arguments) in batches {
+        let Some(stored) = latest.get(name.as_str()) else {
+            continue;
+        };
+        let Some(index) = tools.iter().position(|tool| tool.function.name == name) else {
+            continue;
+        };
+        if serde_json::to_value(&tools[index]).as_ref().ok() == Some(stored.definition) {
+            continue;
+        }
+        let Some(id) = stored.call_id else { continue };
+        let Some(request) = session
+            .messages
+            .iter()
+            .rev()
+            .filter(|message| matches!(message.role, Role::Assistant))
+            .filter_map(|message| message.tool_calls.as_ref())
+            .flatten()
+            .find(|call| {
+                call.id == id
+                    && call.function.name == bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME
+            })
+            .and_then(|call| {
+                serde_json::from_str::<DiscoverCapabilitiesRequest>(&call.function.arguments).ok()
+            })
+        else {
+            continue;
+        };
+        let Ok(discovery) = CompleteCapabilityDiscovery::new(session, config, tools, true).await
+        else {
+            continue;
+        };
+        let Ok(matches) = discovery.command_matches(&request) else {
+            continue;
+        };
+        let scoped = matches
+            .iter()
+            .filter(|matched| match &matched.invocation_target {
+                CapabilityInvocationTarget::Skill { name: gateway, .. }
+                | CapabilityInvocationTarget::Workflow { name: gateway, .. } => gateway == &name,
+                _ => false,
+            })
+            .collect::<Vec<_>>();
+        if !arguments
+            .iter()
+            .all(|args| scoped_command_allows(&scoped, args))
+        {
+            continue;
+        }
+        let Some(entry) = discovery
+            .catalog
+            .iter()
+            .find(|entry| entry.execution_name() == name)
+        else {
+            continue;
+        };
+        let current = scope_discovered_gateway_schema(entry, &scoped);
+        if serde_json::to_value(&current).as_ref().ok() == Some(stored.definition) {
+            tools[index] = current;
+        }
+    }
+}
+
+fn scoped_command_allows(matches: &[&CapabilityMatch], arguments: &str) -> bool {
+    let Ok(args) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return false;
+    };
+    matches
+        .iter()
+        .any(|matched| match &matched.invocation_target {
+            CapabilityInvocationTarget::Skill { skill_id, .. } => {
+                args["skill_id"].as_str() == Some(skill_id.as_str())
+            }
+            CapabilityInvocationTarget::Workflow {
+                workflow_id,
+                revision,
+                ..
+            } => {
+                args["action"] == "start"
+                    && args["workflow_id"].as_str() == Some(workflow_id.as_str())
+                    && args["revision"].as_u64() == Some(*revision)
+            }
+            _ => false,
+        })
 }
 
 pub(in crate::runtime::runner) fn validated_sticky_fallback_loaded_tool_names(
@@ -723,7 +857,7 @@ pub(in crate::runtime::runner) fn validated_sticky_fallback_loaded_tool_names(
         .iter()
         .filter_map(|schema| {
             let name = schema.function.name.as_str();
-            let definition = latest.get(name).copied()?;
+            let definition = latest.get(name)?.definition;
             // Scoped command matches remain visible as historical guidance.
             // Only the full current gateway definition can admit the gateway.
             (serde_json::to_value(schema).as_ref().ok() == Some(definition))
@@ -809,7 +943,7 @@ pub(in crate::runtime::runner) fn projected_sticky_fallback_results(
                     };
                     if !legacy_scoped_gateway(name)
                         && (current != *definition
-                            || latest.get(name).copied() != Some(*definition))
+                            || latest.get(name).map(|item| item.definition) != Some(*definition))
                     {
                         return false;
                     }
@@ -882,7 +1016,7 @@ fn sticky_fallback_definition_delta(
                     )
             });
         }
-        latest.get(name).copied() != Some(definition)
+        latest.get(name).map(|item| item.definition) != Some(definition)
     });
     Ok(definitions)
 }
@@ -1014,7 +1148,7 @@ async fn commit_sticky_fallback_discovery_round(
                     let Some(name) = sticky_definition_name(definition) else {
                         continue;
                     };
-                    if already_loaded.get(name).copied() != Some(definition)
+                    if already_loaded.get(name).map(|item| item.definition) != Some(definition)
                         && !canonical_new_names.iter().any(|seen| seen == name)
                     {
                         canonical_new_names.push(name.to_string());
@@ -3576,6 +3710,15 @@ async fn handle_tool_calls_path(
             .iter()
             .any(|offered| offered.function.name == live.function.name)
     });
+    if uses_sticky_fallback(tool_dispatch.mode) {
+        scope_sticky_dispatch(
+            session,
+            frame.config,
+            &mut tool_schemas,
+            &stream_output.tool_calls,
+        )
+        .await;
+    }
     let mut effective_callable_set = effective_callable_set_with_response(
         session,
         &tool_schemas,
@@ -6744,6 +6887,21 @@ mod tests {
                 revision: 4,
             },
         };
+        let allowed = |arguments| {
+            super::scoped_command_allows(&[&workflow_match, &second_workflow_match], arguments)
+        };
+        assert!(allowed(
+            r#"{"action":"start","workflow_id":"review-pipeline","revision":9}"#
+        ));
+        assert!(
+            !allowed(r#"{"action":"start","workflow_id":"review-pipeline","revision":4}"#),
+            "different workflow revisions cannot be combined"
+        );
+        assert!(!allowed(r#"{"action":"list"}"#));
+        assert!(!allowed(r#"{"action":"restart","run_id":"other"}"#));
+        assert!(!allowed(
+            r#"{"action":"start","workflow_id":"review-pipeline"}"#
+        ));
         let workflow_schema = scope_discovered_gateway_schema(
             &workflow_gateway,
             &[&workflow_match, &second_workflow_match],
