@@ -8,6 +8,7 @@ Only capture starts Bamboo. The fixture retrieves advice by trigger and stages
 it as project context (AGENTS.md), independent of Jiandu. Adoption is observable
 inside this deterministic provider. It says nothing about a live model. Replay
 keys detect stale local records, not forged evidence. No feedback is submitted.
+For a paired local-model study see scripts/correction_shadow.md.
 """
 
 import argparse
