@@ -116,6 +116,8 @@ fn case_identity_depends_only_on_input_and_failures_never_pass() {
 #[test]
 fn invalid_grades_cannot_authorize_display() {
     for value in [
+        r#"["skill_ready",2,2,1]"#,
+        r#"{"tier":{"skill_ready":null},"positive":2,"negative":2,"regression":1}"#,
         r#"{"tier":"skill_ready"}"#,
         r#"{"tier":"skill_ready","positive":2,"negative":2,"regression":0}"#,
         r#"{"tier":"skill_ready","positive":254,"negative":2,"regression":1}"#,
@@ -123,10 +125,7 @@ fn invalid_grades_cannot_authorize_display() {
         r#"{"tier":"verified","positive":2,"negative":0,"regression":1}"#,
         r#"{"tier":"future","positive":2,"negative":2,"regression":1}"#,
     ] {
-        assert!(serde_json::from_str::<LessonValidation>(value)
-            .map_err(io::Error::from)
-            .and_then(LessonValidation::checked)
-            .is_err());
+        assert!(LessonValidation::decode(serde_json::from_str(value).unwrap()).is_err());
     }
 }
 

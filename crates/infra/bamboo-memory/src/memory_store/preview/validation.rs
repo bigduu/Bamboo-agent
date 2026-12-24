@@ -130,19 +130,23 @@ pub struct LessonValidation {
 }
 
 impl LessonValidation {
-    fn checked(self) -> io::Result<Self> {
+    fn decode(wire: serde_json::Value) -> io::Result<Self> {
         use ValidationTier::*;
-        let expected = match (self.positive, self.negative, self.regression) {
+        if !wire["tier"].is_string() {
+            return Err(io::ErrorKind::InvalidData.into());
+        }
+        let report: Self = serde_json::from_value(wire)?;
+        let expected = match (report.positive, report.negative, report.regression) {
             (0, _, _) | (_, 0, _) | (_, _, 0) => Candidate,
             (1, _, _) | (_, 1, _) => Verified,
             _ => SkillReady,
         };
         let total =
-            u64::from(self.positive) + u64::from(self.negative) + u64::from(self.regression);
-        if total > 256 || (self.tier != Blocked && self.tier != expected) {
+            u64::from(report.positive) + u64::from(report.negative) + u64::from(report.regression);
+        if total > 256 || (report.tier != Blocked && report.tier != expected) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        Ok(self)
+        Ok(report)
     }
 }
 
@@ -230,9 +234,9 @@ impl MemoryStore {
         }
         let report = self
             .store
-            .call::<LessonValidation>("record_lesson_check", (scope, id, generation, &evidence))
-            .await?
-            .checked()?;
+            .call("record_lesson_check", (scope, id, generation, &evidence))
+            .await
+            .and_then(LessonValidation::decode)?;
         if !evidence.passed && report.tier != ValidationTier::Blocked {
             return Err(io::ErrorKind::InvalidData.into());
         }
@@ -270,11 +274,11 @@ impl MemoryStore {
         }
         let validation = match self
             .store
-            .call::<LessonValidation>("lesson_validation", (scope, &candidate.id, generation))
+            .call("lesson_validation", (scope, &candidate.id, generation))
             .await
         {
             Err(e) if e.kind() == io::ErrorKind::Unsupported => return Ok(None),
-            result => result?.checked()?,
+            result => LessonValidation::decode(result?)?,
         };
         if validation.tier != ValidationTier::SkillReady
             || self
