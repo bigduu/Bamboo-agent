@@ -505,6 +505,32 @@ pub struct ResolvedSchedulablePlacement {
     pub requirements: Option<bamboo_config::OperatorPlacementRequirements>,
 }
 
+type SubscriptionReaders = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+
+/// A broker owns one subscription per parent mailbox. Roles, credentials
+/// and selected workers can differ while sharing that same reader.
+#[derive(Default)]
+struct RemoteSubscriptions {
+    readers: std::sync::Mutex<SubscriptionReaders>,
+}
+
+impl RemoteSubscriptions {
+    fn reader(
+        &self,
+        endpoint: &str,
+        parent: &str,
+    ) -> Result<Arc<tokio::sync::Mutex<()>>, AgentError> {
+        let broker = url::Url::parse(endpoint).map_err(|_| remote_broker_unavailable())?;
+        let key = (broker.origin().ascii_serialization(), parent.to_owned());
+        // The runner's fixed configuration bounds the number of keys.
+        let mut readers = self
+            .readers
+            .lock()
+            .map_err(|_| remote_broker_unavailable())?;
+        Ok(readers.entry(key).or_default().clone())
+    }
+}
+
 #[derive(Clone)]
 struct ScopedPlacementRoute {
     endpoint: String,
@@ -1508,8 +1534,7 @@ pub struct ActorChildRunner {
     /// `wss://` connect, no spawn, no pool, no kill) instead of the local
     /// subprocess + warm-pool path. Empty (the default) = all-local behavior.
     remote_placements: HashMap<String, ResolvedRemotePlacement>,
-    /// Fixed parent mailbox subscription has exactly one in-process owner.
-    strict_remote_subscription: tokio::sync::Mutex<()>,
+    remote_subscriptions: RemoteSubscriptions,
     /// Roles routed to a REGISTRY-SCHEDULED worker (#181, P2b), keyed by sub-agent
     /// role. A role present here (AND not already in `remote_placements`, which
     /// wins) routes through the dedicated SCHEDULABLE branch in
@@ -1771,7 +1796,7 @@ impl ActorChildRunner {
             approval_reviewer: None,
             escalation_bridge: Arc::new(std::sync::Mutex::new(None)),
             remote_placements: HashMap::new(),
-            strict_remote_subscription: tokio::sync::Mutex::new(()),
+            remote_subscriptions: RemoteSubscriptions::default(),
             schedulable_placements: HashMap::new(),
             pool_decisions: Default::default(),
             codex_run_tokens: None,
@@ -3311,6 +3336,19 @@ impl ExternalChildRunner for ActorChildRunner {
                 executor_mapping,
             });
 
+        // Queue for the reader before charging a global permit, otherwise
+        // waiters on one parent can starve unrelated routes.
+        let _remote_subscription = if let Some(route) = strict_remote {
+            let reader = self
+                .remote_subscriptions
+                .reader(&route.endpoint, &route.parent.session_id)?;
+            Some(tokio::select! { biased;
+                _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                guard = reader.lock_owned() => guard,
+            })
+        } else {
+            None
+        };
         // Backpressure: hold a concurrency slot for the lifetime of the *run*
         // (cancellation still proceeds — the cancel branch in drive() runs while
         // we hold the permit). Released when this fn returns, i.e. once the worker
@@ -3326,15 +3364,6 @@ impl ExternalChildRunner for ActorChildRunner {
                 .await
                 .map_err(|_| AgentError::LLM("actor concurrency limiter closed".into()))?
         };
-        let _remote_subscription = if strict_remote.is_some() {
-            Some(tokio::select! { biased;
-                _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
-                guard = self.strict_remote_subscription.lock() => guard,
-            })
-        } else {
-            None
-        };
-
         // Bamboo-as-provider credentials are minted at the activation boundary,
         // after backpressure admits the run and never at worker provisioning.
         // This is load-bearing for warm workers: a parked process must never
