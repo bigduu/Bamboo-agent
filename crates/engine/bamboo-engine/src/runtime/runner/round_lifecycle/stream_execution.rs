@@ -2484,6 +2484,13 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .and_then(|policy| policy.pending_observation);
     let mut checkpoint_reprepares = 0usize;
     let mut observation_progress_hint = frame.observation_progress_hint;
+    let mut consider_team = !standalone_discovery
+        && !tools_disabled
+        && task_split.is_none()
+        && !resuming
+        && !buffer_acceptance
+        && observation_progress_hint.is_none()
+        && config.team_recheck.is_some();
     // Keep recovery advice out of durable history. The first request may
     // have spent a substantial part of its budget on private inference.
     // Avoid asking the model to reconstruct any lost private reasoning.
@@ -2562,6 +2569,17 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         let request_context = evidence
             .as_ref()
             .map_or(&prepared_context, |item| &item.context);
+        let team_hint = if consider_team && recovery.is_none() {
+            crate::runtime::runner::session_setup::capabilities::team_advisory(
+                session,
+                config,
+                tool_schemas,
+                wire_schemas,
+                loading_mode,
+            )
+        } else {
+            None
+        };
         let mut draft = RequestDraft::begin(session);
         let session = &mut *draft.session;
         let mut observation_checkpoint = None;
@@ -2579,6 +2597,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             standalone_discovery,
             observation_progress_hint
                 .into_iter()
+                .chain(team_hint)
                 .chain(convergence_hint)
                 .chain(resume_hint)
                 .chain(acceptance.advisory()),
@@ -2610,6 +2629,14 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         };
         let mut final_usage = measure_request_usage(session, &prepared_envelope, &tool_footprint);
         if round.fit_at_dispatch {
+            // Optional scheduling advice must give way before history refitting.
+            if team_hint.is_some()
+                && (final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
+                    || final_usage.input_tokens > budget.max_request_input_tokens())
+            {
+                consider_team = false;
+                continue;
+            }
             if final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES {
                 round
                     .deadline
@@ -2689,6 +2716,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             || final_usage.ledger_rendered_bytes > MAX_MODEL_CONTEXT_RENDERED_BYTES
             || retry_exceeds_run_budget
         {
+            if team_hint.is_some() {
+                consider_team = false;
+                continue;
+            }
             // Roll back the speculative envelope and try the intact baseline
             // once before dropping an advisory or reporting pressure.
             if evidence.take().is_some() {
