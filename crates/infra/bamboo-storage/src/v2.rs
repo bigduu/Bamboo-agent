@@ -159,6 +159,7 @@ mod task_session;
 mod task_status_update;
 pub use session_fork::SessionForkError;
 pub(crate) use task_session::task_targets_match;
+mod repair_cases;
 mod side_chat;
 mod summary_segments;
 pub use side_chat::{SideChatRunLease, SIDE_CHAT_CLEAR_EPOCH_KEY, SIDE_CHAT_MAX_RECORD_BYTES};
@@ -10539,6 +10540,17 @@ impl SessionStoreV2 {
 impl Storage for SessionStoreV2 {
     fn root_checkpoint_writer(&self) -> Option<&dyn bamboo_domain::RootCheckpointWriter> {
         Some(self)
+    }
+
+    async fn save_repair_case(
+        &self,
+        scope: &bamboo_domain::storage::DerivedSessionScope,
+        project: &str,
+        case: bamboo_domain::storage::RepairCase,
+    ) -> io::Result<()> {
+        self.repair_cases(scope, project, Some(case))
+            .await
+            .map(|_| ())
     }
 
     async fn load_summary_segments(

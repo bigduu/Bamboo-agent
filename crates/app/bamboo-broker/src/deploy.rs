@@ -645,7 +645,7 @@ impl SshDeployer {
     async fn ssh_output(&self, remote_cmd: &str) -> BrokerResult<std::process::Output> {
         let mut args = self.ssh_conn_flags();
         args.push(self.host.clone());
-        args.push(remote_cmd.to_string());
+        args.push(ssh_script(remote_cmd));
         Command::new(&self.ssh_bin)
             .args(args)
             .output()
@@ -859,7 +859,7 @@ impl SshDeployer {
         let mut args = vec![self.ssh_bin.clone()];
         args.extend(self.ssh_conn_flags());
         args.push(self.host.clone());
-        args.push(format!("rm -rf {}", sh_quote(dir)));
+        args.push(ssh_script(&format!("rm -rf {}", sh_quote(dir))));
         args
     }
 
@@ -882,27 +882,13 @@ impl SshDeployer {
         } else {
             broker_port(&d.broker_endpoint)
         };
-        let mut a = vec![
-            "-tt".to_string(),
-            // Trust-on-first-use: accept a NEW host key on first connect but
-            // REJECT a known host whose key has changed — closes the silent
-            // key-change MITM hole without breaking first deploys. The broker
-            // token + ProvisionSpec provider creds ride this connection, so host
-            // verification must not silently fall back to the user's SSH config
-            // (often `accept-new` or `no`).
-            "-o".to_string(),
-            "StrictHostKeyChecking=accept-new".to_string(),
-        ];
-        if let Some(p) = self.port {
-            a.push("-p".to_string());
-            a.push(p.to_string());
-        }
-        if let Some(id) = &self.identity_file {
-            a.push("-i".to_string());
-            a.push(id.clone());
-        }
+        let mut a = vec!["-tt".to_string()];
+        a.extend(self.ssh_conn_flags());
         if let Some(p) = port {
-            a.push("-R".to_string());
+            // A worker must never launch against an unrelated listener if
+            // the SSH server refuses to bind the requested loopback port.
+            a.extend(["-o".into(), "ExitOnForwardFailure=yes".into()]);
+            a.push("-R".into());
             a.push(format!("{p}:127.0.0.1:{p}"));
         }
         a.push(self.host.clone());
@@ -927,7 +913,7 @@ impl SshDeployer {
             let spec = sh_quote(spec_path);
             remote.push_str(&format!(" exec 9<{spec}; rm -f {spec};"));
         }
-        remote.push(' ');
+        remote.push_str(" exec ");
         remote.push_str(&sh_quote(&self.bamboo_on_remote));
         for arg in agent_argv(&tunneled) {
             remote.push(' ');
@@ -947,7 +933,7 @@ impl SshDeployer {
         if staged_spec {
             remote.push_str(" 9<&-");
         }
-        a.push(remote);
+        a.push(ssh_script(&remote));
         a
     }
 }
@@ -1142,6 +1128,24 @@ async fn file_sha256(path: &str) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// sshd passes a single command string through the account's login shell.
+/// Keep the POSIX script in one argument to sh. Fish interprets both escaped
+/// quotes and doubled backslashes inside single quotes, so carry each of those
+/// characters as an escaped literal *outside* the quoted spans. Leave stdin
+/// free for the staged worker spec.
+fn ssh_script(script: &str) -> String {
+    let mut command = String::from("exec /bin/sh -c '");
+    for ch in script.chars() {
+        match ch {
+            '\'' => command.push_str(r"'\''"),
+            '\\' => command.push_str(r"'\\'"),
+            _ => command.push(ch),
+        }
+    }
+    command.push('\'');
+    command
+}
+
 /// Minimal POSIX single-quote escaping for an SSH remote command argument.
 pub(crate) fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
@@ -1288,6 +1292,9 @@ mod tests {
         assert!(a
             .windows(2)
             .any(|w| w == ["-R".to_string(), "9600:127.0.0.1:9600".to_string()]));
+        assert!(a
+            .windows(2)
+            .any(|w| w == ["-o", "ExitOnForwardFailure=yes"]));
         assert!(a.contains(&"gpu-host".to_string()));
         // the single remote-command argument is always last.
         let remote = a.last().unwrap();
@@ -1297,7 +1304,8 @@ mod tests {
             "the token must never be a literal argv value: {remote}"
         );
         assert!(
-            remote.starts_with("BAMBOO_BROKER_TOKEN=$(cat '/tmp/bamboo-deploy-w1/token');"),
+            remote.starts_with("exec /bin/sh -c 'BAMBOO_BROKER_TOKEN=$(cat ")
+                && remote.contains("/tmp/bamboo-deploy-w1/token"),
             "got: {remote}"
         );
 
@@ -1322,7 +1330,9 @@ mod tests {
                 "StrictHostKeyChecking=accept-new".to_string()
             ]));
         assert!(a.contains(&"localhost".to_string()));
-        assert!(!a.iter().any(|x| x == "-R"));
+        assert!(!a
+            .iter()
+            .any(|x| x == "-R" || x == "ExitOnForwardFailure=yes"));
         let remote = a.last().unwrap();
         assert!(remote.contains("ws://broker:9600"));
     }
@@ -1372,6 +1382,48 @@ mod tests {
         assert_eq!(s.identity_file, None);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn ssh_launch_unlinks_both_files_and_preserves_spec_stdin() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let home = tempfile::tempdir().unwrap();
+        let worker = home.path().join("check worker");
+        std::fs::write(
+            &worker,
+            r#"#!/bin/sh
+set -eu
+test "$BAMBOO_BROKER_TOKEN" = fixture-token
+test ! -e token
+test ! -e spec
+exec cat
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let spec = br#"{"prompt":"quotes ' and \\ and $HOME"}"#;
+        std::fs::write(home.path().join("token"), "fixture-token").unwrap();
+        std::fs::write(home.path().join("spec"), spec).unwrap();
+        let secrets = RemoteSecrets {
+            dir: ".".into(),
+            token_path: "token".into(),
+            spec_path: Some("spec".into()),
+        };
+        let deployer = SshDeployer {
+            bamboo_on_remote: "./check worker".into(),
+            ..SshDeployer::new("localhost")
+        };
+        let command = deployer.argv(&dep(), &secrets);
+        let output = std::process::Command::new("/bin/sh")
+            .current_dir(home.path())
+            .arg("-c")
+            .arg(command.last().unwrap())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout, spec);
+    }
+
     #[test]
     fn ssh_argv_appends_log_redirect_when_set() {
         let s = SshDeployer::new("user@box");
@@ -1388,14 +1440,14 @@ mod tests {
         );
         let staged = secrets_with_spec().spec_path.unwrap();
         assert!(
-            remote.contains(&format!("exec 9<'{staged}'; rm -f '{staged}';")),
+            remote.contains(&format!(
+                r"exec 9<'\''{staged}'\''; rm -f '\''{staged}'\'';"
+            )),
             "the spec must be unlinked before the worker starts: {remote}"
         );
         let remote = s.argv(&d, &secrets()).last().unwrap().clone();
         assert!(
-            remote
-                .trim_end()
-                .ends_with("> '.bamboo-deploy/node-x.log' 2>&1"),
+            remote.contains(".bamboo-deploy/node-x.log") && remote.ends_with(" 2>&1'"),
             "got: {remote}"
         );
     }
@@ -1719,17 +1771,17 @@ mod tests {
             "{recorded}"
         );
         assert!(
-            recorded.contains("chmod 700 '/tmp/bamboo-deploy-w1'"),
+            recorded.contains(r"chmod 700 '\''/tmp/bamboo-deploy-w1'\''"),
             "{recorded}"
         );
         assert!(
-            recorded.contains("rm -f '/tmp/bamboo-deploy-w1/token'"),
+            recorded.contains(r"rm -f '\''/tmp/bamboo-deploy-w1/token'\''"),
             "the token file must be unlinked by the remote command: {recorded}"
         );
         // The spawned deployment owns the remote purge, so ending it removes the
         // staging directory even when the bootstrap never consumed the secrets.
         assert!(
-            recorded.contains("rm -rf '/tmp/bamboo-deploy-w1'"),
+            recorded.contains(&ssh_script("rm -rf '/tmp/bamboo-deploy-w1'")),
             "the deployment must purge its staged secret directory on shutdown: {recorded}"
         );
 

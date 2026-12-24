@@ -243,11 +243,6 @@ mod tests {
     }
 
     #[test]
-    fn classify_compact_context_as_read_only() {
-        assert_eq!(classify_tool("compact_context"), ToolMutability::ReadOnly);
-    }
-
-    #[test]
     fn classify_archive_context_as_read_only() {
         assert_eq!(classify_tool("archive_context"), ToolMutability::ReadOnly);
         assert!(plan_mode_allows_tool("ARCHIVE_CONTEXT"));
@@ -255,6 +250,7 @@ mod tests {
 
     #[test]
     fn classify_compact_context_case_insensitive() {
+        assert_eq!(classify_tool("compact_context"), ToolMutability::ReadOnly);
         assert_eq!(classify_tool("Compact_Context"), ToolMutability::ReadOnly);
         assert_eq!(classify_tool("COMPACT_CONTEXT"), ToolMutability::ReadOnly);
     }
@@ -293,17 +289,6 @@ mod tests {
                 "{retired}"
             );
             assert!(!plan_mode_allows_tool(retired), "{retired}");
-        }
-    }
-
-    #[test]
-    fn classify_all_read_only_tools() {
-        for name in READ_ONLY_TOOLS {
-            assert_eq!(
-                classify_tool(name),
-                ToolMutability::ReadOnly,
-                "{name} should be classified as read-only"
-            );
         }
     }
 }

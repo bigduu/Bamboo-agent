@@ -2,6 +2,7 @@
 //!
 //! This module provides the HTTP endpoint for initiating chat sessions with the AI agent.
 
+pub(crate) mod corrections;
 mod handler;
 mod task_retry;
 mod turn;
@@ -16,6 +17,3 @@ pub(crate) use handler::{GoalCommandResponse, HttpExecuteAdmission};
 pub(crate) use task_retry::start_task_retry;
 pub(crate) use turn::submit;
 pub use types::{ChatImage, ChatRequest, ChatResponse};
-
-#[cfg(test)]
-mod tests;

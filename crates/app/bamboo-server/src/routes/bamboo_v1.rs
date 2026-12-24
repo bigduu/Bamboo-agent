@@ -455,6 +455,10 @@ pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
         )
         // ── Cluster Fabric: nodes & clusters ──────────────────────────
         .route(
+            "/bamboo/settings/placement-decision",
+            web::get().to(settings::pool_decision),
+        )
+        .route(
             "/bamboo/settings/nodes",
             web::get().to(settings::list_nodes),
         )

@@ -1800,22 +1800,27 @@ mod tests {
         assert_eq!(resp.text().await.unwrap(), "ok");
     }
 
-    #[tokio::test]
-    async fn retries_429_then_succeeds() {
+    async fn run_flaky(first_status: u16, fail_count: usize, max_attempts: u32) -> (u16, usize) {
         let server = MockServer::start().await;
         let hits = Arc::new(AtomicUsize::new(0));
         Mock::given(method("POST"))
             .respond_with(FlakyResponder {
-                fail_count: 2,
-                first_status: 429,
+                fail_count,
+                first_status,
                 hits: hits.clone(),
             })
             .mount(&server)
             .await;
 
-        let resp = run(&fast_config(3), &server).await.unwrap();
-        assert_eq!(resp.status(), 200);
-        assert_eq!(hits.load(Ordering::SeqCst), 3, "two 429s then one success");
+        let resp = run(&fast_config(max_attempts), &server).await.unwrap();
+        (resp.status().as_u16(), hits.load(Ordering::SeqCst))
+    }
+
+    #[tokio::test]
+    async fn retries_429_then_succeeds() {
+        let (status, hits) = run_flaky(429, 2, 3).await;
+        assert_eq!(status, 200);
+        assert_eq!(hits, 3, "two 429s then one success");
     }
 
     #[tokio::test]
@@ -1880,75 +1885,30 @@ mod tests {
 
     #[tokio::test]
     async fn does_not_retry_400() {
-        let server = MockServer::start().await;
-        let hits = Arc::new(AtomicUsize::new(0));
-        Mock::given(method("POST"))
-            .respond_with(FlakyResponder {
-                fail_count: 99,
-                first_status: 400,
-                hits: hits.clone(),
-            })
-            .mount(&server)
-            .await;
-
-        let resp = run(&fast_config(3), &server).await.unwrap();
-        assert_eq!(resp.status(), 400);
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "400 is not retried");
+        let (status, hits) = run_flaky(400, 99, 3).await;
+        assert_eq!(status, 400);
+        assert_eq!(hits, 1, "400 is not retried");
     }
 
     #[tokio::test]
     async fn does_not_retry_401() {
-        let server = MockServer::start().await;
-        let hits = Arc::new(AtomicUsize::new(0));
-        Mock::given(method("POST"))
-            .respond_with(FlakyResponder {
-                fail_count: 99,
-                first_status: 401,
-                hits: hits.clone(),
-            })
-            .mount(&server)
-            .await;
-
-        let resp = run(&fast_config(3), &server).await.unwrap();
-        assert_eq!(resp.status(), 401);
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "401 is not retried");
+        let (status, hits) = run_flaky(401, 99, 3).await;
+        assert_eq!(status, 401);
+        assert_eq!(hits, 1, "401 is not retried");
     }
 
     #[tokio::test]
     async fn bounded_gives_up_after_max_attempts() {
-        let server = MockServer::start().await;
-        let hits = Arc::new(AtomicUsize::new(0));
-        Mock::given(method("POST"))
-            .respond_with(FlakyResponder {
-                fail_count: 99,
-                first_status: 503,
-                hits: hits.clone(),
-            })
-            .mount(&server)
-            .await;
-
-        // 3 attempts total => 3 hits, last one still 503 and returned to caller.
-        let resp = run(&fast_config(3), &server).await.unwrap();
-        assert_eq!(resp.status(), 503);
-        assert_eq!(hits.load(Ordering::SeqCst), 3, "exactly max_attempts hits");
+        let (status, hits) = run_flaky(503, 99, 3).await;
+        assert_eq!(status, 503);
+        assert_eq!(hits, 3, "exactly max_attempts hits");
     }
 
     #[tokio::test]
     async fn single_attempt_when_retries_disabled() {
-        let server = MockServer::start().await;
-        let hits = Arc::new(AtomicUsize::new(0));
-        Mock::given(method("POST"))
-            .respond_with(FlakyResponder {
-                fail_count: 99,
-                first_status: 503,
-                hits: hits.clone(),
-            })
-            .mount(&server)
-            .await;
-
-        let resp = run(&fast_config(1), &server).await.unwrap();
-        assert_eq!(resp.status(), 503);
-        assert_eq!(hits.load(Ordering::SeqCst), 1, "max_attempts=1 => no retry");
+        let (status, hits) = run_flaky(503, 99, 1).await;
+        assert_eq!(status, 503);
+        assert_eq!(hits, 1, "max_attempts=1 => no retry");
     }
 
     #[tokio::test]

@@ -3,7 +3,7 @@ use bamboo_domain::MessagePart;
 
 #[actix_web::test]
 async fn test_gemini_generate_content_passes_image_parts_through_when_hook_disabled() {
-    let recording_provider = RecordingProvider::default();
+    let recording_provider = RecordingProvider::new("gemini-2.0-flash-exp");
     let state = create_gemini_state(&recording_provider, false).await;
 
     let app = test::init_service(App::new().app_data(state).route(
@@ -64,7 +64,7 @@ async fn test_gemini_generate_content_passes_image_parts_through_when_hook_disab
 
 #[actix_web::test]
 async fn test_gemini_generate_content_placeholder_hook_rewrites_image_parts() {
-    let recording_provider = RecordingProvider::default();
+    let recording_provider = RecordingProvider::new("gemini-2.0-flash-exp");
     let state = create_gemini_state(&recording_provider, true).await;
 
     let app = test::init_service(App::new().app_data(state).route(

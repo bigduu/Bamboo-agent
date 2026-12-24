@@ -845,8 +845,9 @@ fn assert_provider_pages(messages: &[Message], reply: &Message, bound: Option<us
         .unwrap()
         .iter()
         .flat_map(|m| m["parts"].as_array().unwrap())
-        .find(|p| p["functionResponse"]["name"] == id)
-        .unwrap();
+        .find(|p| p["functionResponse"]["id"] == id)
+        .expect("Gemini must preserve the reader call ID");
+    assert_eq!(block["functionResponse"]["name"], "skills_read");
     let normalized = serde_json::from_str::<Value>(&reply.content)
         .unwrap_or_else(|_| json!({"result":reply.content}));
     assert_eq!(block["functionResponse"]["response"], normalized);

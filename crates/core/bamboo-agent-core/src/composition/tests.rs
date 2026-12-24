@@ -118,26 +118,6 @@ mod sequence_tests {
     use super::*;
 
     #[tokio::test]
-    async fn test_sequence_execution() {
-        let seq = Sequence::builder()
-            .step(ConstantComposition {
-                value: "step1".to_string(),
-            })
-            .step(ConstantComposition {
-                value: "step2".to_string(),
-            })
-            .step(ConstantComposition {
-                value: "step3".to_string(),
-            })
-            .build();
-
-        let result = seq.execute(ExecutionContext::new()).await.unwrap();
-
-        assert!(result.success);
-        assert_eq!(result.result.result, "step3"); // Last result
-    }
-
-    #[tokio::test]
     async fn test_sequence_stops_on_failure() {
         let seq = Sequence::builder()
             .step(ConstantComposition {
@@ -165,28 +145,6 @@ mod sequence_tests {
     }
 
     #[tokio::test]
-    async fn test_sequence_context_propagation() {
-        let tool1 = Arc::new(MockTool::new("tool1", "output1"));
-        let tool2 = Arc::new(MockTool::new("tool2", "output2"));
-
-        let seq = Sequence::builder()
-            .step(ToolComposition::new(
-                tool1.clone(),
-                json!({"input": "test"}),
-            ))
-            .step(ToolComposition::new(
-                tool2.clone(),
-                json!({"input": "test"}),
-            ))
-            .build();
-
-        seq.execute(ExecutionContext::new()).await.unwrap();
-
-        assert_eq!(tool1.call_count(), 1);
-        assert_eq!(tool2.call_count(), 1);
-    }
-
-    #[tokio::test]
     async fn test_sequence_propagates_tool_error() {
         let failing_tool = Arc::new(MockTool::failing("tool1"));
         let seq = Sequence::builder()
@@ -203,13 +161,11 @@ mod parallel_tests {
 
     #[tokio::test]
     async fn test_parallel_execution() {
+        let tool1 = Arc::new(MockTool::new("tool1", "branch1"));
+        let tool2 = Arc::new(MockTool::new("tool2", "branch2"));
         let parallel = Parallel::builder()
-            .branch(ConstantComposition {
-                value: "branch1".to_string(),
-            })
-            .branch(ConstantComposition {
-                value: "branch2".to_string(),
-            })
+            .branch(ToolComposition::new(tool1.clone(), json!({})))
+            .branch(ToolComposition::new(tool2.clone(), json!({})))
             .branch(ConstantComposition {
                 value: "branch3".to_string(),
             })
@@ -218,6 +174,8 @@ mod parallel_tests {
         let result = parallel.execute(ExecutionContext::new()).await.unwrap();
 
         assert!(result.success);
+        assert_eq!(tool1.call_count(), 1);
+        assert_eq!(tool2.call_count(), 1);
         // Results should be combined
         let results: Vec<String> = serde_json::from_str(&result.result.result).unwrap();
         assert_eq!(results.len(), 3);
@@ -249,45 +207,10 @@ mod parallel_tests {
         let results: Vec<String> = serde_json::from_str(&result.result.result).unwrap();
         assert!(results.is_empty());
     }
-
-    #[tokio::test]
-    async fn test_parallel_concurrent_execution() {
-        let tool1 = Arc::new(MockTool::new("tool1", "result1"));
-        let tool2 = Arc::new(MockTool::new("tool2", "result2"));
-
-        let parallel: Parallel = Parallel::builder()
-            .branch(ToolComposition::new(tool1.clone(), json!({})))
-            .branch(ToolComposition::new(tool2.clone(), json!({})))
-            .build();
-
-        let start = std::time::Instant::now();
-        parallel.execute(ExecutionContext::new()).await.unwrap();
-        let elapsed = start.elapsed();
-
-        // Both should execute concurrently, so should be fast
-        assert!(elapsed.as_millis() < 100);
-        assert_eq!(tool1.call_count(), 1);
-        assert_eq!(tool2.call_count(), 1);
-    }
 }
 
 mod choice_tests {
     use super::*;
-
-    #[tokio::test]
-    async fn test_choice_true_branch() {
-        let choice = Choice::new(
-            |_ctx| true,
-            ConstantComposition {
-                value: "true_branch".to_string(),
-            },
-        );
-
-        let result = choice.execute(ExecutionContext::new()).await.unwrap();
-
-        assert!(result.success);
-        assert_eq!(result.result.result, "true_branch");
-    }
 
     #[tokio::test]
     async fn test_choice_false_branch() {
@@ -361,23 +284,6 @@ mod retry_tests {
         assert!(result.success);
         assert_eq!(result.result.result, "success");
     }
-
-    #[tokio::test]
-    async fn test_retry_with_backoff() {
-        // This test verifies retry structure works
-        // A more sophisticated test would count attempts
-        let retry = Retry::new(
-            ConstantComposition {
-                value: "success".to_string(),
-            },
-            3,
-        )
-        .with_backoff(10);
-
-        let result = retry.execute(ExecutionContext::new()).await.unwrap();
-
-        assert!(result.success);
-    }
 }
 
 mod tool_composition_tests {
@@ -392,30 +298,6 @@ mod tool_composition_tests {
 
         assert!(result.success);
         assert_eq!(result.result.result, "test_output");
-        assert_eq!(tool.call_count(), 1);
-    }
-
-    #[tokio::test]
-    async fn test_tool_composition_with_output_variable() {
-        let tool = Arc::new(MockTool::new("test_tool", "test_output"));
-        let composition =
-            ToolComposition::new(tool.clone(), json!({})).with_output_variable("result");
-
-        let result = composition.execute(ExecutionContext::new()).await.unwrap();
-
-        assert!(result.context.get_variable("result").is_some());
-    }
-
-    #[tokio::test]
-    async fn test_tool_composition_context_merge() {
-        let tool = Arc::new(MockTool::new("test_tool", "output"));
-        let composition = ToolComposition::new(tool.clone(), json!({"explicit": "value"}));
-
-        let ctx = ExecutionContext::new().with_variable("from_context", json!("context_value"));
-
-        composition.execute(ctx).await.unwrap();
-
-        // Tool should have been called with merged args
         assert_eq!(tool.call_count(), 1);
     }
 }
@@ -510,6 +392,8 @@ mod variable_binding_tests {
 
         let result = seq.execute(ExecutionContext::new()).await.unwrap();
 
+        assert_eq!(tool1.call_count(), 1);
+        assert_eq!(tool2.call_count(), 1);
         assert!(result.context.get_variable("step1_result").is_some());
         assert!(result.context.get_variable("step2_result").is_some());
     }

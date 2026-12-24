@@ -177,26 +177,19 @@ fn format_for_prompt_includes_round_and_items() {
     let session = create_test_session();
     let mut context =
         TaskLoopContext::from_session(&session).expect("task context should initialize");
-    context.current_round = 2;
     context.max_rounds = Some(10);
-
-    let prompt = context.format_for_prompt();
-
-    assert!(prompt.contains("Round 3/10"));
-    assert!(prompt.contains("task-1"));
-    assert!(prompt.contains("task-2"));
-}
-
-#[test]
-fn format_for_prompt_returns_empty_for_no_items() {
-    let session = bamboo_agent_core::Session::new("test-session", "test-model");
-    let context = TaskLoopContext::from_session(&session);
-
-    // Session without task list should return None or empty context
-    if let Some(ctx) = context {
-        assert!(ctx.items.is_empty());
-        assert!(ctx.format_for_prompt().is_empty());
+    for (round, label) in [(0, "Round 1/10"), (2, "Round 3/10"), (4, "Round 5/10")] {
+        context.current_round = round;
+        let prompt = context.format_for_prompt();
+        assert!(prompt.contains(label), "{prompt}");
+        assert!(prompt.contains("task-1"));
+        assert!(prompt.contains("Read configuration file"));
+        assert!(prompt.contains("task-2"));
+        assert!(prompt.contains("Run tests"));
     }
+
+    context.items.clear();
+    assert!(context.format_for_prompt().is_empty());
 }
 
 #[test]
@@ -275,17 +268,6 @@ fn format_for_prompt_shows_progress_for_various_completion_states() {
 }
 
 #[test]
-fn format_for_prompt_includes_task_descriptions() {
-    let session = create_test_session();
-    let context = TaskLoopContext::from_session(&session).expect("task context should initialize");
-
-    let prompt = context.format_for_prompt();
-
-    assert!(prompt.contains("Read configuration file"));
-    assert!(prompt.contains("Run tests"));
-}
-
-#[test]
 fn format_for_prompt_with_single_item() {
     let mut session = bamboo_agent_core::Session::new("test-session", "test-model");
     let task_list = TaskList {
@@ -353,24 +335,6 @@ fn format_for_prompt_with_many_items() {
     assert!(prompt.contains("[ ] task-4"));
     assert!(prompt.contains("[ ] task-5"));
     assert!(prompt.contains("Progress: 3/5 tasks completed"));
-}
-
-#[test]
-fn format_for_prompt_round_display_is_one_indexed() {
-    let session = create_test_session();
-    let mut context =
-        TaskLoopContext::from_session(&session).expect("task context should initialize");
-
-    // Round 0 should display as "Round 1/10"
-    context.current_round = 0;
-    context.max_rounds = Some(10);
-    let prompt = context.format_for_prompt();
-    assert!(prompt.contains("Round 1/10"));
-
-    // Round 4 should display as "Round 5/10"
-    context.current_round = 4;
-    let prompt = context.format_for_prompt();
-    assert!(prompt.contains("Round 5/10"));
 }
 
 #[test]

@@ -23,7 +23,7 @@ use crate::runtime::runner::session_setup::prompt_envelope::{
     build_plan_mode_context_block, build_plan_runtime_context_block,
     build_project_resources_context_block, build_root_orchestration_context_block,
     build_session_coordination_context_block, build_session_identity_context_block,
-    build_task_list_context_block, build_workspace_context_block,
+    build_task_list_context_block, build_workspace_context_block, LESSON_HEADING,
 };
 use crate::runtime::runner::session_setup::prompt_setup::{
     build_stable_prompt_frame_with_sections, StablePrefixSection,
@@ -759,6 +759,8 @@ fn derive_system_remainder_message(
 }
 
 struct PreparedRequestEnvelope {
+    /// Set only by the live memory guide, never by a historical message.
+    lessons_sha256: Option<[u8; 32]>,
     /// The single canonical request and SOLE source of truth: system field +
     /// immutable stable prefix + one chronological model transcript + the cache
     /// plan (`ir.cache`). `continuation` is filled in at dispatch time. Every
@@ -1653,6 +1655,7 @@ fn build_request_envelope_with_context_hashes<'a>(
     let ledger_context = build_external_memory_context_block(session);
     let has_ledger_context = ledger_context.is_some();
     let mut current_context = ledger_context.into_iter().collect::<Vec<_>>();
+    let mut lessons_sha256 = None;
     let mut catalog_guidance = Vec::new();
     let mut tool_guidance = Vec::new();
     let mut trimmed_history_reference = None;
@@ -1690,6 +1693,10 @@ fn build_request_envelope_with_context_hashes<'a>(
             loading_mode,
             permission_mode,
         );
+        let memory = memory.map(|guide| {
+            lessons_sha256 = guide.lessons_sha256;
+            guide.block
+        });
         let coordination = build_session_coordination_context_block(
             session,
             tool_schemas,
@@ -2024,6 +2031,7 @@ fn build_request_envelope_with_context_hashes<'a>(
 
     (
         PreparedRequestEnvelope {
+            lessons_sha256,
             ir,
             stable_prefix_sections,
             ledger_changed: ledger.changed || provider_changed,
@@ -3127,7 +3135,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     );
     let measurement_scope = bamboo_tools::tools::exec_command::ExecCommandScope::current()
         .filter(|s| s.measures_chat_input(session_id));
-    let completion = CompletionDiagnostics::for_agent_round(recovery)
+    let mut completion = CompletionDiagnostics::for_agent_round(recovery)
         .with_masking_conversation(session)
         .with_chat_input_measurement(measurement_scope.is_some())
         .with_private_stream_retry(
@@ -3136,6 +3144,11 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .with_model_window_limit(window_limit)
         .with_provider_default_output(output_limit.is_none())
         .with_tools_disabled(tools_disabled);
+    if prepared_envelope.lessons_sha256.is_some() {
+        if let Some(lines) = &session.lesson_context {
+            completion = completion.with_prompt_lines(LESSON_HEADING, lines);
+        }
+    }
     let changes = config
         .session_model_router
         .as_ref()
@@ -3442,6 +3455,17 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             chrono::Utc::now(),
         ));
     }
+
+    let accepted_lessons = frame.prompt_memory_exposure.and_then(|exposure| {
+        let lessons = exposure.provenance.accepted_lessons(
+            prepared_envelope.lessons_sha256,
+            &completion.visible_prompt_lines(),
+        )?;
+        if let Some(collector) = &config.metrics_collector {
+            collector.record_prompt_lessons(lessons.counts());
+        }
+        Some((exposure.round_id, lessons))
+    });
 
     // Carry the last completed provider result through prompt preparation. A
     // newly prepared budget is not evidence of a real zero-cache provider
@@ -3877,6 +3901,32 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 session
                     .metadata
                     .remove(SESSION_RESPONSES_PREVIOUS_RESPONSE_ID_KEY);
+            }
+        }
+    }
+
+    // Bind only this successful attempt. Failed/replaced drafts without a
+    // matching committed assistant message remain unreadable to the Host.
+    if let (Some((round_id, lessons)), Some(store)) =
+        (accepted_lessons, &config.project_dream_store)
+    {
+        if !response_rejected && !incomplete_recovery && !private_plan && !private_delivery_reply {
+            // Tool-only turns have no streamed text but do commit an assistant.
+            if !stream_output.tool_calls.is_empty() && stream_output.visible_message.is_none() {
+                let message = Message::assistant(String::new(), None);
+                stream_output.visible_message =
+                    Some(crate::runtime::stream::handler::VisibleMessageIdentity {
+                        message_id: message.id,
+                        created_at: message.created_at,
+                    });
+            }
+            if let Some(reply) = &stream_output.visible_message {
+                store.record_lesson_exposure(lessons.for_reply(
+                    session,
+                    round_id,
+                    &reply.message_id,
+                    &stream_output.content,
+                ));
             }
         }
     }

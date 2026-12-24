@@ -25,12 +25,15 @@ mod invocation;
 mod receipt_archive;
 mod recovery;
 mod scope;
+mod start;
 pub use invocation::{
     BackgroundCommandInvocation, BACKGROUND_COMMAND_INVOCATION_KEY, BACKGROUND_COMMAND_SUMMARY_KEY,
 };
 pub use receipt_archive::arguments::ArgumentPreviewBudget;
 pub use recovery::OutputRecovery;
 pub use scope::ExecCommandScope;
+pub(crate) use start::current_start_observer;
+pub use start::{with_start_observer, StartObserver};
 
 const MAX_EXEC_SESSIONS: usize = 64;
 const MAX_OUTPUT_LOGS: usize = 32;
@@ -1330,6 +1333,11 @@ impl Tool for ExecCommandTool {
         if policy.is_none() {
             if let Some(outputs) = recovery::CommandOutputs::prepare(&parsed.cmd, &cwd).await {
                 let _ = state.outputs.set(outputs);
+            }
+        }
+        if !parsed.interactive && !parsed.service && !ctx.plan_read_only {
+            if let Some(observer) = current_start_observer() {
+                observer.before_spawn(&ctx, &parsed.cmd, &cwd).await;
             }
         }
         let shell = bash_runtime::spawn_polled(

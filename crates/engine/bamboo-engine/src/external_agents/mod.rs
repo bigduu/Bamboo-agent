@@ -9,6 +9,7 @@ pub mod config;
 pub mod live;
 pub mod local_task;
 pub mod mapping;
+pub mod pool_decision;
 pub mod runtime;
 
 pub use a2a_adapter::A2AExternalChildRunner;

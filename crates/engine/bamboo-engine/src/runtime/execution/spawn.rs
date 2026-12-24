@@ -319,6 +319,17 @@ impl From<&str> for ChildPreparationError {
 /// External child session runtimes emit events and respect the cancel token.
 #[async_trait::async_trait]
 pub trait ExternalChildRunner: Send + Sync {
+    /// Role to pool routing in this runner, independent of worker eligibility.
+    /// None means the mapping cannot be represented safely and completely.
+    fn pool_bindings(&self) -> Option<std::collections::BTreeMap<String, String>> {
+        Some(Default::default())
+    }
+
+    /// Host-only diagnostic. A placement observation never grants execution.
+    fn last_pool_decision(&self) -> Option<crate::external_agents::pool_decision::PoolDecision> {
+        None
+    }
+
     /// Current Ticket authority AND this exact in-process task must agree.
     /// A model label, durable receipt alone or remote lease is insufficient.
     async fn owns_current_native_work(

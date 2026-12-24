@@ -3416,8 +3416,13 @@ mod tests {
             .unwrap();
     }
 
-    #[tokio::test]
-    async fn text_answer_resolves_an_open_question() {
+    async fn assert_text_reply(
+        question: &str,
+        options: Vec<&str>,
+        allow_custom: bool,
+        reply: &str,
+        expected: &str,
+    ) {
         let (ctx, _dir) = test_context().await;
         let resume_tx = broadcast::channel::<AgentEvent>(16).0;
         let responder = FakeResponder::new(resume_tx.clone());
@@ -3427,12 +3432,8 @@ mod tests {
         let reply_ctx = ReplyCtx(serde_json::json!({ "chat_id": "chat1" }));
 
         let (tx, rx) = broadcast::channel(16);
-        tx.send(need_clarification_event(
-            "Anything else?",
-            vec!["OK", "Need changes"],
-            true,
-        ))
-        .unwrap();
+        tx.send(need_clarification_event(question, options, allow_custom))
+            .unwrap();
 
         let render_handle = {
             let bridge = bridge.clone();
@@ -3452,7 +3453,7 @@ mod tests {
             bridge.clone(),
             platform.clone(),
             vec!["u1".to_string()],
-            inbound("chat1", "u1", "answer-1", "please also add tests"),
+            inbound("chat1", "u1", "answer-1", reply),
         )
         .await;
 
@@ -3482,82 +3483,35 @@ mod tests {
             &[(
                 "sess-1".to_string(),
                 Some("call-1".to_string()),
-                "please also add tests".to_string()
+                expected.to_string()
             )]
         );
     }
 
     #[tokio::test]
-    async fn binary_ask_keyword_mapping_resolves_via_text() {
-        let (ctx, _dir) = test_context().await;
-        let resume_tx = broadcast::channel::<AgentEvent>(16).0;
-        let responder = FakeResponder::new(resume_tx.clone());
-        let bridge = Arc::new(ConnectBridge::with_responder(ctx, None, responder.clone()));
-        let platform = FakePlatform::with_capabilities("fake", buttons_and_edit_capabilities());
-        let key = key_for("chat1", "u1");
-        let reply_ctx = ReplyCtx(serde_json::json!({ "chat_id": "chat1" }));
+    async fn text_answer_resolves_an_open_question() {
+        let reply = "please also add tests";
+        assert_text_reply(
+            "Anything else?",
+            vec!["OK", "Need changes"],
+            true,
+            reply,
+            reply,
+        )
+        .await;
+    }
 
-        let (tx, rx) = broadcast::channel(16);
-        tx.send(need_clarification_event(
+    #[tokio::test]
+    async fn binary_ask_keyword_mapping_resolves_via_text() {
+        // The affirmative keyword selects the approval option, not the raw text.
+        assert_text_reply(
             "Approve?",
             vec!["Approve", "Deny"],
             false,
-        ))
-        .unwrap();
-
-        let render_handle = {
-            let bridge = bridge.clone();
-            let platform = platform.clone();
-            let reply_ctx = reply_ctx.clone();
-            let key = key.clone();
-            tokio::spawn(async move {
-                bridge
-                    .render_until_settled(&key, platform, reply_ctx, "sess-1", rx)
-                    .await;
-            })
-        };
-
-        wait_for_parked_ask(&bridge, &key).await;
-
-        // "允许" (allow) is a first-affirmative keyword — resolves to
-        // whichever option reads as approval, NEVER the raw keyword text.
-        ConnectBridge::handle_inbound(
-            bridge.clone(),
-            platform.clone(),
-            vec!["u1".to_string()],
-            inbound("chat1", "u1", "answer-1", "允许"),
+            "允许",
+            "Approve",
         )
         .await;
-
-        // Wait for `render_until_settled`'s spawned task to have actually
-        // called through to the responder (and thus subscribed to
-        // `resume_tx`) before sending on it — `broadcast::Sender::send`
-        // errors out with zero live subscribers.
-        wait_for_responder_calls(&responder, 1).await;
-
-        resume_tx
-            .send(AgentEvent::Complete {
-                usage: bamboo_agent_core::TokenUsage {
-                    prompt_tokens: 1,
-                    completion_tokens: 1,
-                    total_tokens: 2,
-                },
-            })
-            .unwrap();
-
-        tokio::time::timeout(Duration::from_secs(5), render_handle)
-            .await
-            .expect("render task must finish")
-            .unwrap();
-
-        assert_eq!(
-            responder.calls.lock().await.as_slice(),
-            &[(
-                "sess-1".to_string(),
-                Some("call-1".to_string()),
-                "Approve".to_string()
-            )]
-        );
     }
 
     #[tokio::test]

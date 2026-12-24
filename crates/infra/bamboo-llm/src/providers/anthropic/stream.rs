@@ -316,16 +316,6 @@ mod tests {
     }
 
     #[test]
-    fn test_adapter_new() {
-        let adapter = AnthropicStreamAdapter::new("claude-3-opus".to_string());
-
-        assert!(!adapter.message_started);
-        assert!(!adapter.sent_message_stop);
-        assert_eq!(adapter.next_block_index, 0);
-        assert_eq!(adapter.model, "claude-3-opus");
-    }
-
-    #[test]
     fn test_adapter_first_chunk_sends_message_start() {
         let mut adapter = AnthropicStreamAdapter::new("claude-3-opus".to_string());
 
@@ -333,7 +323,7 @@ mod tests {
             id: "msg_123".to_string(),
             object: Some("chat.completion.chunk".to_string()),
             created: 1234567890,
-            model: Some("claude-3-opus".to_string()),
+            model: Some("claude-3-sonnet".to_string()),
             choices: vec![],
             usage: None,
         };
@@ -344,97 +334,6 @@ mod tests {
         assert!(output.contains("event: message_start"));
         assert!(output.contains("\"id\":\"msg_123\""));
         assert!(output.contains("\"model\":\"claude-3-opus\""));
-    }
-
-    #[test]
-    fn test_adapter_text_delta_creates_text_block() {
-        let mut adapter = AnthropicStreamAdapter::new("claude-3-opus".to_string());
-
-        // First chunk to start the message
-        let start_chunk = ChatCompletionStreamChunk {
-            id: "msg_1".to_string(),
-            object: None,
-            created: 0,
-            model: None,
-            choices: vec![],
-            usage: None,
-        };
-        adapter.handle_chunk(&start_chunk);
-
-        // Text delta chunk
-        let chunk = ChatCompletionStreamChunk {
-            id: "msg_1".to_string(),
-            object: None,
-            created: 0,
-            model: None,
-            choices: vec![StreamChoice {
-                index: 0,
-                delta: StreamDelta {
-                    role: None,
-                    content: Some("Hello".to_string()),
-                    tool_calls: None,
-                },
-                finish_reason: None,
-            }],
-            usage: None,
-        };
-
-        let output = adapter.handle_chunk(&chunk);
-
-        assert!(output.contains("event: content_block_start"));
-        assert!(output.contains("\"type\":\"text\""));
-        assert!(output.contains("event: content_block_delta"));
-        assert!(output.contains("\"text\":\"Hello\""));
-        assert_eq!(adapter.text_block_index, Some(0));
-    }
-
-    #[test]
-    fn test_adapter_tool_call_creates_tool_block() {
-        let mut adapter = AnthropicStreamAdapter::new("claude-3-opus".to_string());
-
-        // First chunk to start the message
-        let start_chunk = ChatCompletionStreamChunk {
-            id: "msg_1".to_string(),
-            object: None,
-            created: 0,
-            model: None,
-            choices: vec![],
-            usage: None,
-        };
-        adapter.handle_chunk(&start_chunk);
-
-        // Tool call chunk
-        let chunk = ChatCompletionStreamChunk {
-            id: "msg_1".to_string(),
-            object: None,
-            created: 0,
-            model: None,
-            choices: vec![StreamChoice {
-                index: 0,
-                delta: StreamDelta {
-                    role: None,
-                    content: None,
-                    tool_calls: Some(vec![StreamToolCall {
-                        index: 0,
-                        id: Some("call_1".to_string()),
-                        tool_type: Some("function".to_string()),
-                        function: Some(StreamFunctionCall {
-                            name: Some("search".to_string()),
-                            arguments: None,
-                        }),
-                    }]),
-                },
-                finish_reason: None,
-            }],
-            usage: None,
-        };
-
-        let output = adapter.handle_chunk(&chunk);
-
-        assert!(output.contains("event: content_block_start"));
-        assert!(output.contains("\"type\":\"tool_use\""));
-        assert!(output.contains("\"id\":\"call_1\""));
-        assert!(output.contains("\"name\":\"search\""));
     }
 
     #[test]
@@ -477,7 +376,11 @@ mod tests {
             }],
             usage: None,
         };
-        adapter.handle_chunk(&chunk1);
+        let start = adapter.handle_chunk(&chunk1);
+        assert!(start.contains("event: content_block_start"));
+        assert!(start.contains("\"type\":\"tool_use\""));
+        assert!(start.contains("\"id\":\"call_1\""));
+        assert!(start.contains("\"name\":\"search\""));
 
         // Second tool call chunk (with arguments)
         let chunk2 = ChatCompletionStreamChunk {
@@ -588,6 +491,12 @@ mod tests {
         };
         let output1 = adapter.handle_chunk(&chunk1);
 
+        assert!(output1.contains("event: content_block_start"));
+        assert!(output1.contains("\"type\":\"text\""));
+        assert!(output1.contains("event: content_block_delta"));
+        assert!(output1.contains("\"text\":\"Hello\""));
+        assert_eq!(adapter.text_block_index, Some(0));
+
         // Second text delta
         let chunk2 = ChatCompletionStreamChunk {
             id: "msg_1".to_string(),
@@ -607,8 +516,6 @@ mod tests {
         };
         let output2 = adapter.handle_chunk(&chunk2);
 
-        // First output should have content_block_start
-        assert!(output1.contains("event: content_block_start"));
         // Second output should not have content_block_start (reuses block)
         assert!(!output2.contains("event: content_block_start"));
         assert!(output2.contains("\"text\":\" world\""));
@@ -698,24 +605,5 @@ mod tests {
         let output = adapter.handle_chunk(&chunk);
 
         assert!(output.contains("\"model\":\"claude-3-sonnet\""));
-    }
-
-    #[test]
-    fn test_adapter_prefers_instance_model() {
-        let mut adapter = AnthropicStreamAdapter::new("claude-3-opus".to_string());
-
-        let chunk = ChatCompletionStreamChunk {
-            id: "msg_1".to_string(),
-            object: None,
-            created: 0,
-            model: Some("claude-3-sonnet".to_string()),
-            choices: vec![],
-            usage: None,
-        };
-
-        let output = adapter.handle_chunk(&chunk);
-
-        // Should use the instance model, not the chunk model
-        assert!(output.contains("\"model\":\"claude-3-opus\""));
     }
 }

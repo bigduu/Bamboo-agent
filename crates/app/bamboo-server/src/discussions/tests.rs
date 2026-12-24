@@ -16,6 +16,7 @@ use super::*;
 use crate::AppState;
 
 mod management;
+mod mentions;
 mod roster;
 
 struct Reviewer {
