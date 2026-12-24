@@ -600,11 +600,14 @@ pub(crate) fn team_advisory(
         && routes.route("SubAgent", Some("chat")) == Callable)
         .then(|| {
             let step = work.pending_step;
-            if let Some(running) = work.running_step {
-                format!("[Team scheduling] Leave active plan row #{running} with its owner. If independent, authorized and within capacity, delegate unassigned row #{step} now via SubAgent chat while #{running} runs. Reuse a suitable member. Avoid overlapping writes.")
+            let split = if let Some(running) = work.running_step {
+                format!("Keep #{running} with its owner. ")
+            } else if let Some(other) = work.other_pending_step {
+                format!("Keep row #{other} separate. ")
             } else {
-                format!("[Team scheduling] If authorized and capacity permits, send independent unassigned plan row #{step} via SubAgent chat before starting other local work. Prefer a suitable existing member. Avoid overlapping writes.")
-            }
+                String::new()
+            };
+            format!("[Team scheduling] If authorized and within capacity, delegate independent unassigned row #{step} via SubAgent chat before local reads. {split}Reuse a suitable member. Avoid duplicate reads and overlapping writes.")
         })
 }
 
