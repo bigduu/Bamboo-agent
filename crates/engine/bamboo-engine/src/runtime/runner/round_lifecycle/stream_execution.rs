@@ -2635,7 +2635,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             standalone_discovery,
             observation_progress_hint
                 .into_iter()
-                .chain(team_hint)
+                .chain(team_hint.as_deref())
                 .chain(convergence_hint)
                 .chain(resume_hint)
                 .chain(acceptance.advisory()),
