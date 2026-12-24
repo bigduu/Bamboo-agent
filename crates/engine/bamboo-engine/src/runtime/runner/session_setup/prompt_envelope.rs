@@ -255,7 +255,7 @@ Verify child evidence, resolve conflicting results, and report completed work, r
 const ROOT_PLANNING_GUIDANCE: &str = "For uncertain or multi-step work, use SubAgent's explorer role for investigation and review its findings before assigning implementation.";
 
 const ULTRA_ROOT_GUIDANCE: &str = "Ultra Root thinking mode.\n\
-Use `browser` for this chat's workbench. If a needed tool is undeclared, use available discovery to search its exact name once. \
+If a needed tool is undeclared, use available discovery to search its exact name once. \
 Verify tool access, permission, and the requested session context before any fallback or delegation. If no route fits, report the specific lookup or execution blocker.\n\
 At the start, identify useful independent slices. Discover SubAgent early for ready assignments when deferred. \
 Prefer SubAgents for useful independent work. Launch ready assignments in parallel as capacity permits. \
@@ -390,7 +390,6 @@ fn orchestration_only_root_receives_guidance_without_prompt_only_selection() {
         "Launch ready assignments in parallel",
         "Advance your own independent work while children run and start newly ready slices as capacity opens",
         "Make authorized file edits directly",
-        "Use `browser` for this chat's workbench",
         "use available discovery to search its exact name once",
         "Verify tool access, permission, and the requested session context before any fallback or delegation",
         "report the specific lookup or execution blocker",
