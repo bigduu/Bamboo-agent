@@ -51,7 +51,7 @@ enum Task {
     Once,
     Resumed,
     AfterInvalidTarget,
-    AfterWithdrawal,
+    AfterWithdrawalAttempt,
 }
 
 impl Task {
@@ -69,6 +69,7 @@ impl Task {
 struct Row {
     arm: Arm,
     task: Task,
+    guarded_feedback: bool,
     project_recall: bool,
     selected: bool,
     on_wire: bool,
@@ -82,6 +83,7 @@ async fn compare(arm: Arm) -> Vec<Row> {
     let provider = fixture_provider(&server);
     let f = configured_fixture(None);
     let project = f.store.for_project(&f.project);
+    let guarded_feedback = project.supports_guarded_feedback().await.unwrap();
     let seeded = if let Some(candidate) = arm.candidate() {
         let content = candidate.content.clone();
         let id = seed_lesson(
@@ -107,10 +109,10 @@ async fn compare(arm: Arm) -> Vec<Row> {
         Task::Once,
         Task::Resumed,
         Task::AfterInvalidTarget,
-        Task::AfterWithdrawal,
+        Task::AfterWithdrawalAttempt,
     ] {
         // Only the correction sequence shares conversation history. In each
-        // arm the first request after withdrawal comes from a fresh session.
+        // arm a fresh session checks the result of the withdrawal attempt.
         if !rows.is_empty()
             && !matches!(task, Task::Once | Task::Resumed | Task::AfterInvalidTarget)
         {
@@ -152,6 +154,7 @@ async fn compare(arm: Arm) -> Vec<Row> {
         let row = Row {
             arm,
             task,
+            guarded_feedback,
             project_recall: !recalled.is_empty(),
             selected: session.lesson_context.is_some(),
             on_wire: !shown.is_empty(),
@@ -167,7 +170,10 @@ async fn compare(arm: Arm) -> Vec<Row> {
             row.project_recall && task != Task::Once,
             "{row:?}"
         );
-        if arm == Arm::Baseline || matches!(task, Task::OtherProject | Task::AfterWithdrawal) {
+        if arm == Arm::Baseline
+            || task == Task::OtherProject
+            || (task == Task::AfterWithdrawalAttempt && guarded_feedback)
+        {
             assert!(!row.project_recall, "{row:?}");
         } else if (arm == Arm::Alias && task == Task::Alternate)
             || !matches!(task, Task::Alternate | Task::Paraphrase | Task::SameWord)
@@ -192,27 +198,37 @@ async fn compare(arm: Arm) -> Vec<Row> {
             assert_eq!(receipt.project_id.as_deref(), Some(project_id.as_str()));
             assert_eq!(receipt.items.len(), 1);
             assert_eq!(&receipt.items[0].lesson_id, id);
-            act_on_reply(task, &project, &session, &reply.id).await;
+            assert_eq!(receipt.items[0].generation.is_some(), guarded_feedback);
+            act_on_reply(&row, &project, &session, &reply.id).await;
         }
         rows.push(row);
     }
     rows
 }
 
-async fn act_on_reply(task: Task, project: &MemoryStore, session: &Session, reply: &str) {
-    match task {
+async fn act_on_reply(row: &Row, project: &MemoryStore, session: &Session, reply: &str) {
+    match row.task {
         Task::Direct | Task::AfterInvalidTarget => {
             let preview = project.corrections_for_reply(session, reply).await.unwrap();
             assert_eq!(preview.len(), 1);
             let target = &preview[0].target;
-            if task == Task::Direct {
+            assert_eq!(preview[0].can_withdraw, row.guarded_feedback);
+            if row.task == Task::Direct {
                 let status = project
                     .apply_correction(session, reply, target, CorrectionAction::Once)
                     .await
                     .unwrap();
                 assert_eq!(status, CorrectionStatus::Once);
-            } else {
+            } else if row.guarded_feedback {
                 withdraw(project, session, reply, target).await;
+            } else {
+                // A legacy receipt can only skip one input. A permanent
+                // decision must fail and leave the lesson active.
+                let error = project
+                    .apply_correction(session, reply, target, CorrectionAction::Withdraw)
+                    .await
+                    .unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::Unsupported);
             }
         }
         Task::Resumed => {
