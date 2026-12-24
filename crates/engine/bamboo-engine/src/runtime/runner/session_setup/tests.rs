@@ -1,8 +1,7 @@
 use crate::runtime::tests::fixed_guidance;
 use async_trait::async_trait;
 
-use super::prompt_envelope::StablePromptFrame;
-use super::prompt_setup::build_stable_prompt_frame_with_sections;
+use super::prompt_setup::build_stable_prompt_frame;
 use super::tool_schemas::{
     resolve_available_tool_schemas_for_session, resolve_classified_tool_catalog_for_session,
 };
@@ -1509,20 +1508,16 @@ fn default_models_use_yielding_shell_and_resident_view_image() {
                 .any(|entry| entry.canonical_name == retired));
         }
     }
-    let (prompt, sections) = build_stable_prompt_frame_with_sections(
+    let prompt = build_stable_prompt_frame(
         &session,
         &config,
         &resolve_available_tool_schemas_for_session(&config, &tools, &session),
         &[],
         &Default::default(),
     );
-    assert!(!prompt.stable_instructions.contains("write_stdin"));
-    let guide = sections
-        .iter()
-        .find(|section| section.name == "tool_guide")
-        .unwrap();
-    assert!(!guide.content.contains("write_stdin"));
-    assert!(!guide.content.contains("exec_command"));
+    assert!(!prompt.instructions().contains("write_stdin"));
+    assert!(!prompt.tool_guide.contains("write_stdin"));
+    assert!(!prompt.tool_guide.contains("exec_command"));
 
     for disabled in [
         "bash",
@@ -3236,59 +3231,37 @@ fn build_stable_prompt_frame_contains_only_invariant_system_content() {
         "## Skill\nUse the skill".to_string(),
     );
 
-    let stable = build_stable_prompt_frame_with_sections(
+    let instructions = build_stable_prompt_frame(
         &session,
         &config,
         &[],
         &[],
         &std::collections::BTreeSet::new(),
     )
-    .0;
+    .instructions();
 
-    assert!(stable.stable_instructions.contains("Base system"));
-    assert!(stable
-        .stable_instructions
-        .contains("record or resume a matching plan before implementation"));
-    assert!(stable
-        .stable_instructions
-        .contains("build a DAG from the goal and applicable Skill instructions"));
-    assert!(stable
-        .stable_instructions
-        .contains("Start matching executable Workflows via `workflow_run`"));
-    assert!(stable
-        .stable_instructions
-        .contains("Follow active Workflow steps and checks."));
-    assert!(!stable.stable_instructions.contains("`criteriaMet`"));
-    assert!(!stable.stable_instructions.contains("Workspace path:"));
-    assert!(!stable
-        .stable_instructions
-        .contains(crate::runtime::context::WORKSPACE_CONTEXT_START_MARKER));
-    assert!(!stable
-        .stable_instructions
-        .contains(crate::runtime::context::PROJECT_CONTEXT_START_MARKER));
-    assert!(!stable
-        .stable_instructions
+    assert!(instructions.contains("Base system"));
+    assert!(instructions.contains("record or resume a matching plan before implementation"));
+    assert!(instructions.contains("build a DAG from the goal and applicable Skill instructions"));
+    assert!(instructions.contains("Start matching executable Workflows via `workflow_run`"));
+    assert!(instructions.contains("Follow active Workflow steps and checks."));
+    assert!(!instructions.contains("`criteriaMet`"));
+    assert!(!instructions.contains("Workspace path:"));
+    assert!(!instructions.contains(crate::runtime::context::WORKSPACE_CONTEXT_START_MARKER));
+    assert!(!instructions.contains(crate::runtime::context::PROJECT_CONTEXT_START_MARKER));
+    assert!(!instructions
         .contains(crate::runtime::context::instruction::INSTRUCTION_CONTEXT_START_MARKER));
-    assert!(!stable
-        .stable_instructions
-        .contains("available to tool processes."));
-    assert!(!stable.stable_instructions.contains("## Skill"));
-    assert!(!stable
-        .stable_instructions
-        .contains("BAMBOO_TOOL_GUIDE_START"));
+    assert!(!instructions.contains("available to tool processes."));
+    assert!(!instructions.contains("## Skill"));
+    assert!(!instructions.contains("BAMBOO_TOOL_GUIDE_START"));
     // Framework-invariant directives ride on top of even a fully custom override
     // base (`config.system_prompt`), so they are present regardless of the user's
     // base prompt.
-    assert!(stable
-        .stable_instructions
-        .contains("Trace the actual source and execution path"));
-    assert!(stable
-        .stable_instructions
-        .contains("Verify the user's acceptance criteria."));
-    assert!(stable
-        .stable_instructions
-        .contains("Spend extra effort only where it affects delivery or acceptance"));
-    assert!(stable.stable_prefix_messages.is_empty());
+    assert!(instructions.contains("Trace the actual source and execution path"));
+    assert!(instructions.contains("Verify the user's acceptance criteria."));
+    assert!(
+        instructions.contains("Spend extra effort only where it affects delivery or acceptance")
+    );
 }
 
 #[test]
@@ -3331,41 +3304,24 @@ fn build_stable_prompt_frame_strips_round_dynamic_prompt_blocks() {
         80,
     ));
 
-    let stable = build_stable_prompt_frame_with_sections(
+    let instructions = build_stable_prompt_frame(
         &session,
         &config,
         &[],
         &[],
         &std::collections::BTreeSet::new(),
     )
-    .0;
+    .instructions();
 
-    assert!(stable.stable_instructions.contains("Base system"));
-    assert!(!stable.stable_instructions.contains("Workspace path:"));
-    assert!(!stable
-        .stable_instructions
-        .contains(crate::runtime::context::WORKSPACE_CONTEXT_START_MARKER));
-    assert!(!stable
-        .stable_instructions
+    assert!(instructions.contains("Base system"));
+    assert!(!instructions.contains("Workspace path:"));
+    assert!(!instructions.contains(crate::runtime::context::WORKSPACE_CONTEXT_START_MARKER));
+    assert!(!instructions
         .contains(crate::runtime::context::instruction::INSTRUCTION_CONTEXT_START_MARKER));
-    assert!(!stable.stable_instructions.contains("Current Task List"));
-    assert!(!stable
-        .stable_instructions
-        .contains("External memory snapshot"));
-    assert!(!stable.stable_instructions.contains("PLAN MODE ACTIVE"));
-    assert!(!stable.stable_instructions.contains("Plan runtime snapshot"));
-}
-
-#[test]
-fn stable_prompt_frame_carries_instructions_and_prefix_messages() {
-    // The stable frame is what feeds the IR's system field + StablePrefix run; the
-    // Responses-input/chat projections are derived by the IR's lowering methods, not
-    // a per-envelope converter.
-    let stable =
-        StablePromptFrame::new("Stable instructions", vec![Message::user("stable prefix")]);
-    assert_eq!(stable.stable_instructions, "Stable instructions");
-    assert_eq!(stable.stable_prefix_messages.len(), 1);
-    assert_eq!(stable.stable_prefix_messages[0].content, "stable prefix");
+    assert!(!instructions.contains("Current Task List"));
+    assert!(!instructions.contains("External memory snapshot"));
+    assert!(!instructions.contains("PLAN MODE ACTIVE"));
+    assert!(!instructions.contains("Plan runtime snapshot"));
 }
 
 #[tokio::test]
