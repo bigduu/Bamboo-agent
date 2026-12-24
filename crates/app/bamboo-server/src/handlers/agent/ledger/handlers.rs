@@ -2,7 +2,7 @@ use crate::error::ResponseResult;
 use std::collections::HashSet;
 use std::fmt::Display;
 
-use actix_web::{web, Error, HttpResponse, Result};
+use actix_web::{web, Error, HttpMessage, HttpRequest, HttpResponse, Result};
 use chrono::{DateTime, NaiveDate, Utc};
 use serde_json::json;
 
@@ -12,6 +12,8 @@ use bamboo_memory::ledger_store::store::new_record_id;
 use bamboo_memory::ledger_store::{LedgerRecordDocument, LedgerStore, RecordFilter};
 
 use crate::app_state::AppState;
+use crate::schedule_app::ScheduleLedgerBridge;
+use bamboo_memory::ledger_store::validate_record_title;
 
 use super::types::{
     AgendaQuery, ListRecordsQuery, LocateRecordQuery, PatchRecordRequest, UpsertRecordRequest,
@@ -23,8 +25,139 @@ const DEFAULT_AGENDA_HORIZON_DAYS: i64 = 7;
 
 // ── actix entry points ──────────────────────────────────────────────────────
 //
-fn ledger_store(state: &AppState) -> LedgerStore {
-    state.account_sink.ledger_store(state.app_data_dir.clone())
+pub(super) struct LedgerApi {
+    pub store: LedgerStore,
+    pub bridge: ScheduleLedgerBridge,
+}
+
+fn ledger_store(state: &AppState) -> LedgerApi {
+    LedgerApi {
+        store: state.account_sink.ledger_store(state.app_data_dir.clone()),
+        bridge: ScheduleLedgerBridge::new(state.schedule_store.clone()),
+    }
+}
+
+fn conflict() -> HttpResponse {
+    HttpResponse::Conflict().json(
+        json!({"error":crate::error::error_value("Ledger record changed. Reload before saving.")}),
+    )
+}
+
+impl LedgerApi {
+    async fn save(
+        &self,
+        record: LedgerRecord,
+        body: Option<String>,
+        expected: Option<DateTime<Utc>>,
+        result: &str,
+    ) -> Result<HttpResponse> {
+        if let Err(error) = validate_record_title(&record.title) {
+            return Ok(bad_request(error.to_string()));
+        }
+        let Some(doc) = self
+            .store
+            .write_if_current(record, body, expected)
+            .await
+            .map_err(|e| internal_server_error("save ledger record", e))?
+        else {
+            return Ok(conflict());
+        };
+        let (doc, synced) = match self.store.reconcile_schedules(&doc, &self.bridge).await {
+            Ok(saved) => (saved, true),
+            Err(error) => {
+                tracing::warn!(record_id = %doc.record.id, %error, "ledger reminder reconciliation failed");
+                (doc, false)
+            }
+        };
+        Ok(HttpResponse::Ok().json(json!({"record":doc.record,"body":doc.body,"synced":synced,"success":true,"result":result})))
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub struct TodoQuery {
+    #[serde(default)]
+    pub summary: bool,
+}
+
+/// All todo scopes, including projects outside the currently selected chat.
+/// The sidebar requests only counts and recent reminder identities, never notes.
+pub async fn todos(
+    state: web::Data<AppState>,
+    query: web::Query<TodoQuery>,
+    req: HttpRequest,
+) -> Result<HttpResponse> {
+    use crate::handlers::settings::{bootstrap_access_snapshot, BootstrapRequestState};
+    let config = state.config.read().await;
+    if req
+        .extensions()
+        .get::<crate::codex_run_tokens::CodexRunAuthContext>()
+        .is_some()
+        || !matches!(
+            bootstrap_access_snapshot(&config, &req).request_state,
+            BootstrapRequestState::LocalBypass | BootstrapRequestState::Authenticated
+        )
+    {
+        return Ok(HttpResponse::Forbidden().json(json!({
+            "error":crate::error::error_value("verified owner access required")
+        })));
+    }
+    drop(config);
+    todos_core(&ledger_store(&state), query.summary).await
+}
+
+pub(super) async fn todos_core(api: &LedgerApi, summary: bool) -> Result<HttpResponse> {
+    let keys = api
+        .store
+        .list_project_keys()
+        .await
+        .map_err(|e| internal_server_error("scan Ledger projects", e))?;
+    let mut items = Vec::new();
+    let mut alerts = Vec::new();
+    let mut pending = 0usize;
+    let now = Utc::now();
+    for key in std::iter::once(None).chain(keys.iter().map(|k| Some(k.as_str()))) {
+        let scope = if key.is_some() {
+            LedgerScope::Project
+        } else {
+            LedgerScope::Global
+        };
+        let docs = api
+            .store
+            .list_records(
+                scope,
+                key,
+                &RecordFilter {
+                    include_terminal: !summary,
+                    ..Default::default()
+                },
+            )
+            .await
+            .map_err(|e| internal_server_error("list Ledger todos", e))?;
+        for doc in docs {
+            let r = &doc.record;
+            if r.kind != RecordKind::Todo {
+                continue;
+            }
+            if r.is_suggestion() && !r.status.is_terminal() {
+                pending += 1;
+            }
+            if r.schedules_allowed() {
+                for at in &r.time.remind_at {
+                    if *at <= now && *at > now - chrono::Duration::minutes(2) {
+                        alerts.push(json!({"id":r.id,"project_key":r.project_key,"title":r.title,"due_at":r.time.due_at,"at":at,"updated_at":r.updated_at}));
+                    }
+                }
+            }
+            if !summary {
+                items.push(
+                    json!({"record":r,"body":doc.body,"synced":api.bridge.synchronized(r).await}),
+                );
+            }
+        }
+    }
+    Ok(HttpResponse::Ok()
+        .insert_header(("Cache-Control", "private, no-store"))
+        .json(json!({"pending":pending,"alerts":alerts,"items":items})))
 }
 
 /// `GET /api/v1/ledger/records`
@@ -32,7 +165,7 @@ pub async fn list_records(
     state: web::Data<AppState>,
     query: web::Query<ListRecordsQuery>,
 ) -> Result<HttpResponse> {
-    list_records_core(&ledger_store(&state), query.into_inner()).await
+    list_records_core(&ledger_store(&state).store, query.into_inner()).await
 }
 
 /// `POST /api/v1/ledger/records`
@@ -78,7 +211,7 @@ pub async fn agenda(
     state: web::Data<AppState>,
     query: web::Query<AgendaQuery>,
 ) -> Result<HttpResponse> {
-    agenda_core(&ledger_store(&state), query.into_inner()).await
+    agenda_core(&ledger_store(&state).store, query.into_inner()).await
 }
 
 // ── response helpers (match the neighboring schedules handlers) ─────────────
@@ -229,11 +362,43 @@ async fn locate_record(
     Ok(None)
 }
 
-fn record_response(doc: &LedgerRecordDocument) -> serde_json::Value {
-    json!({
-        "record": doc.record,
-        "body": doc.body,
-    })
+fn valid_key(key: Option<&str>) -> bool {
+    key.is_none_or(|k| !k.is_empty() && !k.contains(['/', '\\']) && k != "." && k != "..")
+}
+
+fn scope_hint(query: &LocateRecordQuery) -> Option<LedgerScope> {
+    query.scope.as_deref().and_then(LedgerScope::parse)
+}
+
+fn relative_reminder(
+    record: &mut LedgerRecord,
+    lead: Option<u32>,
+    explicit: bool,
+) -> ResponseResult<()> {
+    if explicit {
+        record.time.reminder_lead_minutes = None;
+    }
+    if let Some(minutes) = lead {
+        if minutes > 525600 || record.time.due_at.is_none() || explicit {
+            return Err(
+                bad_request("Relative reminders require a deadline and no explicit time").into(),
+            );
+        }
+        record.time.reminder_lead_minutes = Some(minutes);
+    }
+    if let Some(minutes) = record.time.reminder_lead_minutes {
+        if let Some(at) = record.time.due_at {
+            let Some(reminder) = at.checked_sub_signed(chrono::Duration::minutes(minutes.into()))
+            else {
+                return Err(bad_request("Invalid reminder").into());
+            };
+            record.time.remind_at = vec![reminder];
+        } else {
+            record.time.remind_at.clear();
+            record.time.reminder_lead_minutes = None;
+        }
+    }
+    Ok(())
 }
 
 // ── core logic (unit-tested against a temp-dir store) ───────────────────────
@@ -243,6 +408,9 @@ pub(super) async fn list_records_core(
     query: ListRecordsQuery,
 ) -> Result<HttpResponse> {
     let project_key = normalize_opt(query.project_key.as_deref());
+    if !valid_key(project_key.as_deref()) {
+        return Ok(bad_request("Invalid project key"));
+    }
     let scopes = match resolve_scopes(query.scope.as_deref(), project_key) {
         Ok(scopes) => scopes,
         Err(response) => return Ok(*response),
@@ -286,7 +454,7 @@ pub(super) async fn list_records_core(
 }
 
 pub(super) async fn upsert_record_core(
-    store: &LedgerStore,
+    api: &LedgerApi,
     req: UpsertRecordRequest,
 ) -> Result<HttpResponse> {
     let explicit_scope = match req
@@ -306,9 +474,12 @@ pub(super) async fn upsert_record_core(
         None => None,
     };
     let project_key = normalize_opt(req.project_key.as_deref());
+    if !valid_key(project_key.as_deref()) {
+        return Ok(bad_request("Invalid project key"));
+    }
 
     let existing = match normalize_opt(req.id.as_deref()) {
-        Some(id) => locate_record(store, &id, explicit_scope, project_key.as_deref()).await?,
+        Some(id) => locate_record(&api.store, &id, explicit_scope, project_key.as_deref()).await?,
         None => None,
     };
 
@@ -384,32 +555,40 @@ pub(super) async fn upsert_record_core(
     } else {
         "create"
     };
-    let doc = store
-        .write_record(record, req.body)
-        .await
-        .map_err(|error| internal_server_error("write ledger record", error))?;
-
-    // NOTE: the HTTP layer deliberately does NOT create/release schedules for
-    // `remind_at`/recurrence times. The record<->schedule bridge is a
-    // tool-layer concern (`LedgerTool::sync_schedules` over
-    // `LedgerScheduleBridge`); reminders written here become live schedules
-    // the next time the tool (or the ledger gardener) touches the record.
-
-    Ok(HttpResponse::Ok().json(json!({
-        "result": result,
-        "record": doc.record,
-        "body": doc.body,
-    })))
+    if let Err(response) = relative_reminder(
+        &mut record,
+        req.reminder_lead_minutes,
+        req.remind_at.is_some(),
+    ) {
+        return Ok(*response);
+    }
+    api.save(
+        record,
+        req.body,
+        existing.map(|d| d.record.updated_at),
+        result,
+    )
+    .await
 }
 
 pub(super) async fn patch_record_core(
-    store: &LedgerStore,
+    api: &LedgerApi,
     record_id: &str,
     query: LocateRecordQuery,
     req: PatchRecordRequest,
 ) -> Result<HttpResponse> {
     let project_key = normalize_opt(query.project_key.as_deref());
-    let Some(existing) = locate_record(store, record_id, None, project_key.as_deref()).await?
+    if !valid_key(project_key.as_deref()) {
+        return Ok(bad_request("Invalid project key"));
+    }
+    let scope = scope_hint(&query);
+    if (query.scope.is_some() && scope.is_none())
+        || (scope == Some(LedgerScope::Project) && project_key.is_none())
+    {
+        return Ok(bad_request("Invalid Ledger scope"));
+    }
+    let Some(existing) =
+        locate_record(&api.store, record_id, scope, project_key.as_deref()).await?
     else {
         return Ok(record_not_found(record_id));
     };
@@ -424,37 +603,63 @@ pub(super) async fn patch_record_core(
     };
 
     let mut record = existing.record.clone();
-    let mut changed = false;
+    if req
+        .expected_updated_at
+        .is_some_and(|revision| revision != record.updated_at)
+    {
+        return Ok(conflict());
+    }
+    if req.title.as_ref().is_some_and(|v| v.trim().is_empty()) {
+        return Ok(bad_request("Title cannot be blank"));
+    }
     if let Some(title) = normalize_opt(req.title.as_deref()) {
         record.title = title;
-        changed = true;
     }
     if let Some(raw) = req.kind.as_deref() {
         match parse_kind(raw) {
             Ok(kind) => record.kind = kind,
             Err(response) => return Ok(*response),
         }
-        changed = true;
     }
     if let Some(raw) = req.priority.as_deref() {
         match parse_priority(raw) {
             Ok(priority) => record.priority = priority,
             Err(response) => return Ok(*response),
         }
-        changed = true;
     }
     if let Some(parent_id) = &req.parent_id {
         record.relations.parent_id = normalize_opt(Some(parent_id));
-        changed = true;
     }
     if let Some(tags) = &req.tags {
         record.tags = bamboo_memory::memory_store::normalize_tags(tags.iter());
-        changed = true;
     }
-    let had_time_fields = req.due_at.is_some()
-        || req.starts_at.is_some()
-        || req.ends_at.is_some()
-        || req.remind_at.is_some();
+    if req.confirm {
+        if existing.record.status.is_terminal() || !existing.record.is_suggestion() {
+            return Ok(conflict());
+        }
+        record.tags.retain(|tag| tag != "suggested");
+    }
+    if let Some(at) = req.snooze_at {
+        let now = Utc::now();
+        if !existing.record.schedules_allowed()
+            || req.remind_at.is_some()
+            || req.reminder_lead_minutes.is_some()
+            || req.status.is_some()
+            || at > now
+            || !record.time.remind_at.contains(&at)
+        {
+            return Ok(conflict());
+        }
+        record.time.remind_at.retain(|t| *t != at);
+        record
+            .time
+            .remind_at
+            .push(now + chrono::Duration::minutes(10));
+        record.time.reminder_lead_minutes = None;
+    }
+    if req.clear_due_at {
+        record.time.due_at = None;
+    }
     if let Err(response) = apply_time_fields(
         &mut record,
         req.due_at.as_deref(),
@@ -464,74 +669,53 @@ pub(super) async fn patch_record_core(
     ) {
         return Ok(*response);
     }
-    changed = changed || had_time_fields;
-
-    let mut doc = existing;
-    if changed || req.body.is_some() {
-        doc = store
-            .write_record(record, req.body.clone())
-            .await
-            .map_err(|error| internal_server_error("write ledger record", error))?;
+    if let Err(response) = relative_reminder(
+        &mut record,
+        req.reminder_lead_minutes,
+        req.remind_at.is_some(),
+    ) {
+        return Ok(*response);
     }
-
-    // Status changes go through `transition_record` so the transition history
-    // and audit log record them (not a blind field overwrite).
     if let Some(status) = status {
-        if let Some(updated) = store
-            .transition_record(
-                doc.record.scope,
-                doc.record.project_key.as_deref(),
-                record_id,
-                status,
-                req.reason.as_deref(),
-            )
-            .await
-            .map_err(|error| internal_server_error("transition ledger record", error))?
-        {
-            doc = updated;
-        }
-        // `None` = no-op transition (already in the target status): report the
-        // current state rather than erroring, mirroring the ledger tool.
+        record.transition_to(status, req.reason.as_deref());
     }
-
-    // See the schedule-bridge note in `upsert_record_core`: no schedule
-    // syncing at the HTTP layer.
-
-    Ok(HttpResponse::Ok().json(record_response(&doc)))
+    api.save(record, req.body, Some(existing.record.updated_at), "update")
+        .await
 }
 
 pub(super) async fn delete_record_core(
-    store: &LedgerStore,
+    api: &LedgerApi,
     record_id: &str,
     query: LocateRecordQuery,
 ) -> Result<HttpResponse> {
     let project_key = normalize_opt(query.project_key.as_deref());
-    let Some(existing) = locate_record(store, record_id, None, project_key.as_deref()).await?
+    if !valid_key(project_key.as_deref()) {
+        return Ok(bad_request("Invalid project key"));
+    }
+    let scope = scope_hint(&query);
+    if (query.scope.is_some() && scope.is_none())
+        || (scope == Some(LedgerScope::Project) && project_key.is_none())
+    {
+        return Ok(bad_request("Invalid Ledger scope"));
+    }
+    let Some(existing) =
+        locate_record(&api.store, record_id, scope, project_key.as_deref()).await?
     else {
         return Ok(record_not_found(record_id));
     };
 
     // Ledger records are never hard-deleted: DELETE is a cancel transition, so
     // history/audit stay intact and the id keeps resolving.
-    let doc = store
-        .transition_record(
-            existing.record.scope,
-            existing.record.project_key.as_deref(),
-            record_id,
-            RecordStatus::Cancelled,
-            Some("deleted via API"),
-        )
-        .await
-        .map_err(|error| internal_server_error("cancel ledger record", error))?
-        .unwrap_or(existing); // already cancelled: no-op is still success
-
-    Ok(HttpResponse::Ok().json(json!({
-        "success": true,
-        "record": doc.record,
-    })))
+    let mut record = existing.record;
+    let revision = record.updated_at;
+    record.transition_to(RecordStatus::Cancelled, Some("deleted via API"));
+    api.save(record, None, Some(revision), "cancel").await
 }
 
 pub(super) async fn agenda_core(store: &LedgerStore, query: AgendaQuery) -> Result<HttpResponse> {
+    if !valid_key(query.project_key.as_deref()) {
+        return Ok(bad_request("Invalid project key"));
+    }
     let mut scopes: Vec<(LedgerScope, Option<String>)> = vec![(LedgerScope::Global, None)];
     if let Some(key) = normalize_opt(query.project_key.as_deref()) {
         scopes.push((LedgerScope::Project, Some(key)));
