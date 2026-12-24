@@ -314,9 +314,56 @@ impl SessionStoreV2 {
         (result == SupervisedRootOutcomeResult::Failed).then_some(diagnostic)
     }
 
-    /// Only the fully validated title/pinned transaction calls this.
-    /// Advance a matching observation; never create one or change its fence.
-    pub(in crate::v2) fn advance_root_presentation_observation(
+    // A profile edit is a full save. Advance only the existing live Root,
+    // never a historical Actor or a Child's execution authority. The caller
+    // holds the Session and tree writers through Main and Actor publication.
+    pub(in crate::v2) async fn prepare_root_profile_observation(
+        &self,
+        previous: Option<&Session>,
+        incoming: &mut Session,
+    ) -> io::Result<Option<(PathBuf, Vec<u8>)>> {
+        use crate::v2::root_actor_runtime::conflict;
+        let previous = previous.ok_or_else(|| conflict("missing Root before profile edit"))?;
+        if previous.metadata_version.checked_add(1) != Some(incoming.metadata_version)
+            || previous.project_id_meta() != incoming.project_id_meta()
+            || !Self::same_root_runtime_observation(previous, incoming)
+        {
+            return Err(conflict("profile edit requires one same-Project revision"));
+        }
+        let path = self
+            .sessions_dir
+            .join(&previous.id)
+            .join(ACTOR_AUTHORITY_FILE);
+        let Some(mut entry) = self
+            .observed_runtime_actor_if(&path, previous, |row| {
+                row.activation
+                    .as_ref()
+                    .is_some_and(|activation| activation.status.is_live())
+            })
+            .await
+            .map_err(conflict)?
+        else {
+            return Ok(None);
+        };
+        let (_, canonical) = self
+            .actor_authority_location(&previous.id)
+            .await
+            .map_err(conflict)?;
+        if path != canonical || entry.actor.observed_metadata_version != previous.metadata_version {
+            return Err(conflict(
+                "profile edit requires a current Root Actor observation",
+            ));
+        }
+        Self::advance_root_metadata_observation(previous, incoming, &entry)?;
+        entry.actor.observed_metadata_version = incoming.metadata_version;
+        entry.revision = checked_next(entry.revision).map_err(conflict)?;
+        entry.validate().map_err(conflict)?;
+        Ok(Some((path, serde_json::to_vec_pretty(&entry)?)))
+    }
+
+    /// A guarded metadata edit can advance a matching observation. It cannot
+    /// create an observation or change its fence.
+    pub(in crate::v2) fn advance_root_metadata_observation(
         previous: &Session,
         incoming: &mut Session,
         entry: &ActorDirectoryEntry,
