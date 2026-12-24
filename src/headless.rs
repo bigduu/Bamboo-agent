@@ -850,17 +850,10 @@ async fn run_session(
     }
 
     if owns_host {
-        // One-shot invocations need a chance to complete a first install.
-        // Existing installations require no network. Keep executing offline
-        // if a slow download is still in flight after this startup window.
-        bamboo_server::handlers::agent::plugin::start_official_plugins(&state).await;
-        let _ = tokio::time::timeout(
-            admission_deadline.map_or(Duration::from_secs(10), |d| {
-                d.remaining().min(Duration::from_secs(10))
-            }),
-            state.wait_for_boot_reconcile_services(),
-        )
-        .await;
+        let budget = admission_deadline.map_or(Duration::from_secs(10), |d| {
+            d.remaining().min(Duration::from_secs(10))
+        });
+        bamboo_server::handlers::agent::plugin::start_headless_plugins(&state, budget).await;
     }
 
     match output {

@@ -187,6 +187,15 @@ async fn only_send_the_indexed_user_pair_with_current_consent() {
     use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
     let server = MockServer::start().await;
     let root = tempfile::tempdir().unwrap();
+    // Auto Dream's first tick can read this saved transcript through the same
+    // fast provider. Isolate the consent test before starting the Host.
+    let home = root.path().join("host");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::write(
+        home.join("config.json"),
+        json!({"memory":{"auto_dream_enabled":false}}).to_string(),
+    )
+    .unwrap();
     let store = MemoryStore::new(root.path().join("data"));
     let (state, mut session) = fixture(root.path(), store).await;
     // Both labels pass the adapter's wording checks. Only the wrapper
