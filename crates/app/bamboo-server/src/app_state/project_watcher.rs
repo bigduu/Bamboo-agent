@@ -14,6 +14,8 @@ use tokio::sync::mpsc;
 
 pub struct ProjectResourceWatcher {
     _watcher: RecommendedWatcher,
+    #[cfg(test)]
+    delivered: tokio::sync::broadcast::Sender<notify::Event>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -26,10 +28,21 @@ impl ProjectResourceWatcher {
         let projects_dir = store.paths().projects_dir();
         std::fs::create_dir_all(&projects_dir).map_err(|error| error.to_string())?;
         let (tx, mut rx) = mpsc::unbounded_channel::<notify::Result<notify::Event>>();
-        let mut watcher = notify::recommended_watcher(move |event| {
-            let _ = tx.send(event);
-        })
-        .map_err(|error| error.to_string())?;
+        #[cfg(test)]
+        let delivered = tokio::sync::broadcast::Sender::new(64);
+        #[cfg(test)]
+        let observed = delivered.clone();
+        let mut watcher =
+            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+                #[cfg(test)]
+                if let Ok(event) = &event {
+                    if observed.receiver_count() > 0 {
+                        let _ = observed.send(event.clone());
+                    }
+                }
+                let _ = tx.send(event);
+            })
+            .map_err(|error| error.to_string())?;
         watcher
             .watch(&projects_dir, RecursiveMode::Recursive)
             .map_err(|error| error.to_string())?;
@@ -56,6 +69,8 @@ impl ProjectResourceWatcher {
         });
         Ok(Self {
             _watcher: watcher,
+            #[cfg(test)]
+            delivered,
             task,
         })
     }
@@ -174,29 +189,64 @@ mod tests {
         );
     }
 
+    // Use the same callback as the production watcher. macOS can queue a
+    // rename for seconds before the application's debounce even starts.
+    async fn wait_for_delivery(
+        delivered: &mut tokio::sync::broadcast::Receiver<notify::Event>,
+        path: &Path,
+    ) {
+        // Under sustained filesystem load a standalone FSEvents observer took
+        // over 100s to report a change. Bound only that OS wait separately.
+        let seconds = if cfg!(target_os = "macos") { 180 } else { 10 };
+        tokio::time::timeout(Duration::from_secs(seconds), async {
+            loop {
+                let event = delivered.recv().await.expect("watcher closed or lagged");
+                if event.paths.iter().any(|observed| observed == path) {
+                    break;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("no filesystem notification for {}", path.display()));
+    }
+
     #[tokio::test]
     async fn external_change_bumps_once_without_self_write_loop() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(ProjectStore::open(dir.path()).unwrap());
         let project = store.create("Project", None).unwrap();
-        let sink = AccountEventSink::new(dir.path().join("events")).unwrap();
-        let _watcher =
-            ProjectResourceWatcher::start(store.clone(), sink, Duration::from_millis(40)).unwrap();
         let commands = store.paths().project_home(&project.id).join("commands");
         std::fs::create_dir_all(&commands).unwrap();
-        std::fs::write(commands.join("review.md"), "one").unwrap();
+        let sink = AccountEventSink::new(dir.path().join("events")).unwrap();
+        let mut updates = sink.subscribe();
+        let watcher =
+            ProjectResourceWatcher::start(store.clone(), sink, Duration::from_millis(40)).unwrap();
+        let mut delivered = watcher.delivered.subscribe();
 
-        let mut bumped = None;
-        for _ in 0..40 {
-            let current = store.get(&project.id).unwrap();
-            if current.resource_revision > project.resource_revision {
-                bumped = Some(current);
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        let bumped = bumped.expect("external resource change should bump revision");
-        tokio::time::sleep(Duration::from_millis(180)).await;
+        let staged = dir.path().join("review.md");
+        let target = commands.join("review.md");
+        std::fs::write(&staged, "one").unwrap();
+        std::fs::rename(staged, &target).unwrap();
+        wait_for_delivery(&mut delivered, &target).await;
+        let update = tokio::time::timeout(Duration::from_millis(800), updates.recv())
+            .await
+            .expect("external resource notification should publish a revision")
+            .expect("project update stream closed or lagged");
+        let bumped = store.get(&project.id).unwrap();
+        assert_eq!(bumped.resource_revision, project.resource_revision + 1);
+        assert_eq!(bumped.revision, project.revision + 1);
+        assert!(
+            matches!(&update.event, AgentEvent::ProjectUpdated { project_id, revision }
+            if project_id == project.id.as_str() && *revision == bumped.revision)
+        );
+
+        // Check for feedback after the watcher's own manifest write arrives.
+        wait_for_delivery(&mut delivered, &store.paths().manifest_path(&project.id)).await;
+        assert!(
+            tokio::time::timeout(Duration::from_millis(180), updates.recv())
+                .await
+                .is_err()
+        );
         let stable = store.get(&project.id).unwrap();
         assert_eq!(stable.resource_revision, bumped.resource_revision);
         assert_eq!(stable.revision, bumped.revision);
@@ -211,8 +261,9 @@ mod tests {
         std::fs::create_dir_all(&commands).unwrap();
         let sink = AccountEventSink::new(dir.path().join("events")).unwrap();
         let mut updates = sink.subscribe();
-        let _watcher =
+        let watcher =
             ProjectResourceWatcher::start(store.clone(), sink, Duration::from_millis(30)).unwrap();
+        let mut delivered = watcher.delivered.subscribe();
 
         // The debounce starts on receipt. Wait for publication before writing
         // again so a delayed watcher cannot coalesce both files into one batch.
@@ -221,7 +272,9 @@ mod tests {
             // Stage outside the watched tree and publish with one rename.
             let staged = dir.path().join(name);
             std::fs::write(&staged, name).unwrap();
-            std::fs::rename(staged, commands.join(name)).unwrap();
+            let target = commands.join(name);
+            std::fs::rename(staged, &target).unwrap();
+            wait_for_delivery(&mut delivered, &target).await;
             let update = tokio::time::timeout(Duration::from_secs(1), updates.recv())
                 .await
                 .unwrap_or_else(|_| panic!("no revision published for {name}"))
