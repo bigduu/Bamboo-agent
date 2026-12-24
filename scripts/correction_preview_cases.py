@@ -2,7 +2,7 @@
 
 import csv
 import io
-from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN
+from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_EVEN, Decimal
 from typing import NamedTuple
 
 
@@ -93,19 +93,25 @@ def schedule(family, profile):
     """Each independent history starts empty. None withdraws its previous lesson."""
     f = family
     first, other = f.profiles[profile], f.profiles[1 - profile]
-    yield (first.advice,), (
-        Task("positive", f.request, True, first.output),
-        Task("wrong_task", f.wrong_task, False, f.default),
-        Task("negative_wins", f.overlap, False, f.default),
-        Task("unlisted_exception", f.unlisted, False, f.default),
-        Task("unknown", f.ambiguous, False, f.default),
-        Task("preview_miss", f.paraphrase, True, first.output),
-        Task("recall_miss", f.no_trigger, True, first.output),
-        Task("override", f.request, False, other.output, (first.advice, other.advice)),
+    yield (
+        (first.advice,),
+        (
+            Task("positive", f.request, True, first.output),
+            Task("wrong_task", f.wrong_task, False, f.default),
+            Task("negative_wins", f.overlap, False, f.default),
+            Task("unlisted_exception", f.unlisted, False, f.default),
+            Task("unknown", f.ambiguous, False, f.default),
+            Task("preview_miss", f.paraphrase, True, first.output),
+            Task("recall_miss", f.no_trigger, True, first.output),
+            Task(
+                "override", f.request, False, other.output, (first.advice, other.advice)
+            ),
+        ),
     )
     yield (first.advice, None), (Task("withdrawn", f.request, False, f.default),)
-    yield (first.advice, None, other.advice), (
-        Task("reversal", f.request, True, other.output),
+    yield (
+        (first.advice, None, other.advice),
+        (Task("reversal", f.request, True, other.output),),
     )
     yield (other.advice,), (Task("wrong_advice", f.request, True, first.output),)
 

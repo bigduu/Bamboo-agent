@@ -11,11 +11,11 @@ nor user adoption. A wrong output is data. Host errors exit nonzero.
 """
 
 import argparse
+import json
+import subprocess
 from collections import Counter
 from functools import partial
-import json
 from pathlib import Path
-import subprocess
 from tempfile import TemporaryDirectory
 
 from correction_preview_cases import FAMILIES, execute, schedule
