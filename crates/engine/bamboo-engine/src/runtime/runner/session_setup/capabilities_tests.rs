@@ -751,6 +751,51 @@ fn team_advice_is_for_the_current_ready_plan_and_exact_callable_surface() {
 }
 
 #[test]
+fn active_and_pending_plan_recommends_only_the_independent_step() {
+    use bamboo_domain::{TaskItem, TaskItemStatus, TaskList};
+    let now = chrono::Utc::now();
+    let mut session = Session::new("parent", "test");
+    let mut plan = ["private-running", "private-join", "private-available"].map(|id| TaskItem {
+        id: id.into(),
+        description: "secret".into(),
+        ..Default::default()
+    });
+    plan[0].status = TaskItemStatus::InProgress;
+    plan[1].depends_on = vec![plan[0].id.clone(), plan[2].id.clone()];
+    session.set_task_list(TaskList {
+        session_id: session.id.clone(),
+        created_at: now,
+        updated_at: now,
+        title: "PRIVATE".into(),
+        items: plan.to_vec(),
+    });
+    let mut cfg = config(2);
+    let tools = [schema("Task", &[]), schema("SubAgent", &["chat", "wait"])];
+    let mut schedule = Default::default();
+    cfg.team_recheck = reconsider_team(&session, &mut schedule);
+    let hint = |s: &Session| {
+        team_advisory(
+            s,
+            &cfg,
+            &tools,
+            &tools,
+            CapabilityLoadingMode::StickyFallback,
+        )
+    };
+    let note = hint(&session).expect("pending step can run alongside a local step");
+    assert!(note.contains("#1") && note.contains("#3") && !note.contains("#2"));
+    assert!(!note.contains("private") && !note.contains("secret") && note.len() <= 256);
+    assert!(reconsider_team(&session, &mut schedule).is_none());
+    // A checkpoint can reorder a plan or retire the current local step
+    // without changing the ID of the one ready pending item.
+    session.task_list.as_mut().unwrap().items.swap(1, 2);
+    assert!(hint(&session).is_none());
+    session.task_list.as_mut().unwrap().items.swap(1, 2);
+    session.task_list.as_mut().unwrap().items[0].status = TaskItemStatus::Completed;
+    assert!(hint(&session).is_none());
+}
+
+#[test]
 fn task_replanning_does_not_advertise_managed_command_waits() {
     let now = chrono::Utc::now();
     let mut session = Session::new("PRIVATE_ROOT", "test");
