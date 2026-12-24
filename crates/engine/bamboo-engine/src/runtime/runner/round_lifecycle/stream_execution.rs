@@ -1601,9 +1601,46 @@ fn build_request_envelope_with_context_hashes<'a>(
         // route facts stay outside the scope and the durable transcript.
         cache_scope["supervisor_policy_sha256"] = digest.into();
     }
-    let cache_scope_sha256 = hex::encode(Sha256::digest(
-        serde_json::to_vec(&cache_scope).expect("cache scope is serializable"),
-    ));
+    let scope_digest = |scope: &serde_json::Value| {
+        hex::encode(Sha256::digest(
+            serde_json::to_vec(scope).expect("cache scope is serializable"),
+        ))
+    };
+    // A client search sends Deferred definitions in chronological results,
+    // outside the stable prefix. Keep exact catalog membership in the scope:
+    // removing a tool or changing a Core definition still resets the epoch.
+    let client_scope = client_search
+        && requested_family == Some(ProviderFamily::OpenAi)
+        && loading_mode == CapabilityLoadingMode::Progressive;
+    if client_scope {
+        for (entry, schema) in cache_scope["tools"]
+            .as_array_mut()
+            .expect("schema list")
+            .iter_mut()
+            .zip(tool_schemas)
+        {
+            if bamboo_domain::ClassifiedToolIdentity::from_schema_name(&schema.function.name)
+                .is_some_and(|id| {
+                    id.loading_class() == bamboo_domain::CapabilityLoadingClass::Deferred
+                })
+            {
+                *entry =
+                    serde_json::json!({"deferred":schema.function.name,"type":schema.schema_type});
+            }
+        }
+    }
+    let cache_scope_sha256 = scope_digest(&cache_scope);
+    // Upgrade an existing prefix only if every field of the previous full
+    // catalog scope still matches. Never infer an old definition from a name.
+    let legacy_scope = session
+        .model_context_state
+        .as_ref()
+        .and_then(|state| state.cache_scope_sha256.as_deref())
+        .filter(|previous| client_scope && *previous != cache_scope_sha256)
+        .map(|_| {
+            cache_scope["tools"] = serde_json::json!(tool_schemas);
+            scope_digest(&cache_scope)
+        });
     if let Some(hashes) = context_hashes.as_deref_mut() {
         // The archive plan already identifies the summary and history boundary.
         // Hash the remaining inputs before reconciliation assigns event IDs.
@@ -1628,6 +1665,7 @@ fn build_request_envelope_with_context_hashes<'a>(
         context_blocks,
         &real_transcript,
         cache_scope_sha256,
+        legacy_scope.as_deref(),
         prepared_context.truncation_occurred,
     );
     let mut model_transcript = ledger.transcript;
