@@ -158,20 +158,43 @@ fn recent_outcomes(
     parent: &Session,
     include_handled: bool,
 ) -> impl Iterator<Item = SessionMessageEnvelope> + '_ {
-    parent.messages.iter().rev().take(RECENT_MESSAGES)
-        .take_while(move |message| include_handled || !(message.role == Role::Tool
-            && message.metadata.as_ref().is_some_and(|metadata| metadata[PARENT_WORK_CONSIDERED] == true)))
-        .filter_map(|message| {
-            if message.role != Role::User || !parent.session_inbox_admission()?.contains_str(&message.id) {
-                return None;
-            }
-            let envelope = inbox_envelope(message)?;
-            (envelope.kind == SessionMessageKind::ChildOutcome
+    parent
+        .messages
+        .iter()
+        .rev()
+        .take(RECENT_MESSAGES)
+        .take_while(move |message| {
+            include_handled
+                || !(message.role == Role::Tool
+                    && message
+                        .metadata
+                        .as_ref()
+                        .is_some_and(|metadata| metadata[PARENT_WORK_CONSIDERED] == true))
+        })
+        .filter_map(|message| admitted_outcome(parent, message))
+}
+
+/// A completed batch can clear the wait before the next model request. Use
+/// only the new, admitted tail event. Never infer completion from answer text.
+pub(crate) fn released_member_event(parent: &Session) -> Option<&str> {
+    let message = parent.messages.last()?;
+    admitted_outcome(parent, message)?;
+    Some(&message.id)
+}
+
+pub(super) fn admitted_outcome(
+    parent: &Session,
+    message: &bamboo_domain::Message,
+) -> Option<SessionMessageEnvelope> {
+    if message.role != Role::User || !parent.session_inbox_admission()?.contains_str(&message.id) {
+        return None;
+    }
+    let envelope = inbox_envelope(message)?;
+    (envelope.kind == SessionMessageKind::ChildOutcome
                 && matches!(&envelope.source, SessionMessageSource::Runtime { subsystem } if subsystem == "child_completion_coordinator")
                 && envelope.target_session_id == parent.id
                 && matches!(&envelope.body, SessionMessageBody::ChildOutcome(outcome) if outcome.status == "completed" || super::is_error_like(&outcome.status))
                 && bamboo_domain::is_matching_session_message(message, &envelope)).then_some(envelope)
-        })
 }
 
 /// Request-local Tasks stay with their owner, including in an isolated
@@ -420,6 +443,23 @@ mod tests {
         parent.add_message(envelope.to_provider_message().unwrap());
         parent.session_inbox_admission_mut().record(envelope.id, 1);
         parent
+    }
+
+    #[test]
+    fn released_member_after_final_wait_requires_a_fresh_admission() {
+        let mut parent = partial();
+        parent
+            .agent_runtime_state
+            .as_mut()
+            .unwrap()
+            .waiting_for_children = None;
+        assert!(terminal_siblings(&parent, &[]).is_empty());
+        assert!(released_member_event(&parent).is_some());
+        let mut forged = parent.clone();
+        *forged.session_inbox_admission_mut() = Default::default();
+        assert!(released_member_event(&forged).is_none());
+        parent.add_message(Message::user("new question"));
+        assert!(released_member_event(&parent).is_none());
     }
 
     #[test]

@@ -1382,6 +1382,7 @@ impl AgentRuntime {
             capability_settings: Some(self.config.clone()),
             capability_observations: Default::default(),
             native_exec_guidance: false,
+            team_recheck: None,
             permission_mode: Some(if active_plan_gate {
                 PermissionMode::Plan
             } else {

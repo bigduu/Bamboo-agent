@@ -1362,6 +1362,114 @@ async fn observation_progress_over_budget_advice_is_dropped_before_dispatch() {
 }
 
 #[tokio::test]
+async fn team_reassessment_is_optional_and_never_persisted() {
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    for (reserve, direct) in [(0, false), (0, true), (4096, true)] {
+        let mut session = Session::new("team-budget", "test-model");
+        session.add_message(Message::user("original request"));
+        let original_messages = session.messages.clone();
+        let mut config = test_config("system");
+        let tools = [
+            provider_visible_schema("Task", "task", serde_json::json!({})),
+            provider_visible_schema(
+                "SubAgent",
+                "team",
+                serde_json::json!({"properties":{"intent":{"enum":["chat","wait"]}}}),
+            ),
+        ];
+        let now = chrono::Utc::now();
+        session.set_task_list(bamboo_domain::TaskList {
+            session_id: session.id.clone(),
+            created_at: now,
+            updated_at: now,
+            title: "plan".into(),
+            items: ["a", "b"]
+                .map(|id| bamboo_domain::TaskItem {
+                    id: id.into(),
+                    ..Default::default()
+                })
+                .to_vec(),
+        });
+        config.team_recheck = crate::runtime::runner::session_setup::capabilities::reconsider_team(
+            &session,
+            &mut Default::default(),
+        );
+        let prepared_context = PreparedContext {
+            messages: vec![Message::system("system"), session.messages[0].clone()],
+            token_usage: usage(0, 22),
+            truncation_occurred: false,
+            segments_removed: 0,
+            compressed_message_ids: Vec::new(),
+            prompt_cached_tool_outputs: 0,
+            prompt_cached_tool_tokens_saved: 0,
+        };
+        let mut expected = session.clone();
+        let baseline = super::build_request_envelope_reconciled(
+            &mut expected,
+            &prepared_context,
+            &config,
+            &tools,
+            "test-model",
+        );
+        let llm = mock_llm(vec![LLMChunk::Done]);
+        let llm_dyn: Arc<dyn LLMProvider> = llm.clone();
+        let footprint = llm_dyn
+            .provider_visible_tool_footprint(&baseline.ir, &tools, "test-model", None)
+            .await
+            .unwrap();
+        let baseline_usage = super::measure_request_usage(&expected, &baseline, &footprint);
+        let (event_tx, _event_rx) = mpsc::channel::<AgentEvent>(16);
+        super::execute_llm_stream_with_summary_deadline(
+            &mut session,
+            &config,
+            &llm_dyn,
+            prepared_context,
+            None,
+            &tools,
+            &LlmStreamFrame {
+                event_tx: &event_tx,
+                cancel_token: &CancellationToken::new(),
+                session_id: "team-budget",
+                model: "test-model",
+                provider_name: None,
+                provider_type: None,
+                reasoning_effort: None,
+                output_limit_recovery: None,
+                // Make the dispatch-fit and final-window limits identical.
+                budget: &TokenBudget::with_safety_margin(
+                    baseline_usage.input_tokens + 128 + reserve,
+                    128,
+                    Default::default(),
+                    0,
+                ),
+                observation_progress_hint: None,
+                prompt_memory_exposure: None,
+            },
+            &super::RoundPreparation::for_request(direct),
+        )
+        .await
+        .expect("optional advice cannot reject an otherwise fitting request");
+        assert_eq!(
+            llm.ir_call_count.load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            llm.requested_messages
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|message| message.content.contains("[Team scheduling]")),
+            reserve > 0
+        );
+        assert_eq!(session.model_context_state, expected.model_context_state);
+        assert_eq!(
+            serde_json::to_value(&session.messages).unwrap(),
+            serde_json::to_value(&original_messages).unwrap()
+        );
+    }
+}
+
+#[tokio::test]
 async fn mock_responses_provider_captures_four_exact_prefix_final_bodies() {
     use bamboo_agent_core::tools::{FunctionCall, FunctionSchema, ToolCall, ToolSchema};
     use bamboo_config::keyword_masking::{KeywordEntry, MatchType};
