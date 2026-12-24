@@ -401,7 +401,7 @@ A stale preview, unavailable scope, replay regression or unsupported plugin retu
 
 Both actions use `POST` to the same resource. They are independent.
 
-1. Optional classification with `{"action":"classify","revision":"<revision>","send_user_text":true}` authorizes sending **both indexed user messages** (up to 512 UTF-8 bytes each) to the configured fast model, which may be remote. Avoid this action for sensitive text. The response gives `nominated`, `abstained` or `unavailable`. Only a label matching the mechanical change can be nominated. The server discards stale responses and writes no lesson.
+1. Optional classification with `{"action":"classify","revision":"<revision>","send_user_text":true}` authorizes sending **both indexed user messages** (up to 512 UTF-8 bytes each) to the configured fast model, which may be remote. Avoid this action for sensitive text. The response gives `nominated`, `abstained` or `unavailable`. Only a label matching the mechanical change can be nominated. A Go nomination also requires English or Chinese wording about repairing the implementation and rerunning tests. Short paraphrases and other languages may be missed. The server discards stale responses and writes no lesson.
 2. If you independently agree with the interpretation, destination and rule, submit `{"action":"propose","revision":"<revision>","confirm":"go_repair"}` or use `raw_json` for a wrapper change. This sends only the fixed procedure to Jiandu for pending review. It does not contact a model, confirm a lesson, add validation credit or install a skill.
 
 Refresh after HTTP 409. Evidence storage errors return HTTP 503. The endpoints do not measure Go recurrence rates because successful repairs alone omit the total number of attempts.
