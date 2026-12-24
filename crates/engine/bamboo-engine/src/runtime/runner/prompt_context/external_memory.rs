@@ -131,6 +131,25 @@ impl PromptMemoryExposureProvenance {
     }
 
     #[cfg(test)]
+    pub(crate) fn render_preview_for_test(session: &mut Session, items: Vec<Lesson>) -> Self {
+        let project_id = session.project_id_meta();
+        let mut preview = Self::supported_empty_for_test(project_id.as_deref());
+        session.lesson_context = render_lessons(items).map(|(body, items)| {
+            let input = latest_user_query(session).unwrap();
+            preview.lessons = Some(Box::new(SelectedLessons {
+                project_id,
+                input_id: input.id.clone(),
+                input_sha256: LessonExposure::message_digest(input),
+                section_id: None,
+                rendered_sha256: Sha256::digest(body.as_bytes()).into(),
+                items,
+            }));
+            body
+        });
+        preview
+    }
+
+    #[cfg(test)]
     pub(crate) fn supported_empty_for_test(project_id: Option<&str>) -> Self {
         Self {
             project_id: project_id.map(str::to_string),

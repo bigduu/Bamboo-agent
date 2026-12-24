@@ -17,7 +17,9 @@ pub const OFFICIAL_JIANDU_JSON: &str = include_str!("../official-jiandu.json");
 mod corrections;
 mod dedup;
 mod learning;
+mod preview;
 pub use corrections::{CorrectionAction, CorrectionItem, CorrectionStatus};
+pub use preview::{LessonDecision, LessonExamples, LessonPreview, PreviewAction, PreviewOutcome};
 mod exposure;
 pub use exposure::{ExposedLesson, LessonExposure};
 
