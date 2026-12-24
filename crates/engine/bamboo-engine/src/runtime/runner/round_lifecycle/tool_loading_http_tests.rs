@@ -1735,6 +1735,159 @@ async fn rejected_round_cap_summary_clears_responses_id_before_resume() {
 }
 
 #[tokio::test]
+async fn team_followups_keep_chat_history_stable_when_targets_change() {
+    for responses in [false, true] {
+        check_team_followup_prefix(responses).await;
+    }
+}
+
+async fn check_team_followup_prefix(responses: bool) {
+    use crate::session_app::child_completion_coordinator::team_continuity::TeamMember;
+    use bamboo_domain::SessionMessageId;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_string("fixture request captured"))
+        .mount(&server)
+        .await;
+    let openai = OpenAIProvider::new("fixture")
+        .with_base_url(server.uri())
+        .with_client(reqwest::Client::builder().no_proxy().build().unwrap());
+    let provider: Arc<dyn LLMProvider> = Arc::new(if responses {
+        openai.with_responses_only_models(vec![MODEL.into()])
+    } else {
+        openai
+    });
+    let mut chat = schema("SubAgent");
+    chat.function.parameters =
+        json!({"type":"object","properties":{"intent":{"enum":["chat","wait"]}}});
+    let catalog = [chat, schema("Read")];
+    let mut config = AgentLoopConfig {
+        model_name: Some(MODEL.into()),
+        provider_type: Some("openai".into()),
+        ..Default::default()
+    };
+    config.capability_observations.max_spawn_depth = Some(2);
+    let mut session = Session::new("team-prefix", MODEL);
+    session
+        .session_inbox_admission_mut()
+        .record(SessionMessageId::new(), 1);
+    session.add_message(Message::user("First batch"));
+    let append_pair = |s: &mut Session, name: &str| {
+        s.add_message(Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: name.into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: name.into(),
+                    arguments: "{}".into(),
+                },
+            }]),
+        ));
+        s.add_message(Message::tool_result_with_status(name, "ok", true));
+    };
+    let (tx, _rx) = tokio::sync::mpsc::channel(128);
+    for round in 0..6 {
+        match round {
+            1 => {
+                append_pair(&mut session, "SubAgent");
+                session.add_message(Message::assistant("Done", None));
+                session.add_message(Message::user("Second batch"));
+            }
+            2 => config.prior_team.push(TeamMember {
+                target: "prior/0000111122223333".into(),
+                role: "worker",
+            }),
+            3 => {
+                config.prior_team.clear();
+                append_pair(&mut session, "Read");
+            }
+            4 | 5 => {
+                // A second wake must leave the previous outcome in its history.
+                session.add_message(Message::assistant(format!("ack {round}"), None));
+                for member in ["west", "east"] {
+                    let mut notice = Message::user(format!("outcome {round} {member}"));
+                    notice.metadata = Some(json!({
+                        "runtime_kind":"child_completion_resume", "hidden_from_ui":true,
+                    }));
+                    session.add_message(notice);
+                }
+            }
+            _ => {}
+        }
+        assert!(super::execute_llm_round(
+            &mut session,
+            &config,
+            &provider,
+            &tx,
+            &CancellationToken::new(),
+            "team-prefix",
+            MODEL,
+            &catalog,
+            None,
+            None,
+            None,
+        )
+        .await
+        .is_err());
+    }
+    let requests = capture(&server).await;
+    assert_eq!(requests.len(), 6);
+    let key = if responses { "input" } else { "messages" };
+    let messages = |i: usize| requests[i][key].as_array().unwrap().as_slice();
+    let title = "Current Session capabilities: ";
+    let roster = "prior/0000111122223333";
+    let initial = messages(0);
+    assert!(initial
+        .iter()
+        .take_while(|m| !m.to_string().contains("First batch"))
+        .any(|m| m.to_string().contains(title)));
+    for i in 0..6 {
+        assert_eq!(requests[i]["tools"], requests[0]["tools"]);
+        assert_eq!(requests[i].to_string().matches(title).count(), 1);
+        assert_eq!(requests[i].to_string().contains(roster), i == 2);
+    }
+    let end = messages(1)
+        .iter()
+        .position(|m| m.to_string().contains("Second batch"))
+        .unwrap();
+    for i in 2..6 {
+        assert_eq!(&messages(1)[..=end], &messages(i)[..=end]);
+    }
+    for i in [4, 5] {
+        let index = |name: &str| {
+            messages(i)
+                .iter()
+                .position(|m| m.to_string().contains(name))
+                .unwrap()
+        };
+        let guide = index(title);
+        assert!(index(&format!("ack {i}")) < guide);
+        assert!(guide < index(&format!("outcome {i} west")));
+        assert!(guide < index(&format!("outcome {i} east")));
+    }
+    assert!(messages(2)[end + 1..]
+        .iter()
+        .any(|m| m.to_string().contains(roster)));
+    let continued = messages(3);
+    if responses {
+        let read = continued
+            .iter()
+            .position(|m| m["type"] == "function_call_output" && m["call_id"] == "Read")
+            .unwrap();
+        assert_eq!(continued[read - 1]["call_id"], "Read");
+    } else {
+        let read = continued
+            .iter()
+            .position(|m| m["tool_call_id"] == "Read")
+            .unwrap();
+        assert_eq!(continued[read - 1]["tool_calls"][0]["id"], "Read");
+    }
+    assert!(!serde_json::to_string(&session).unwrap().contains(roster));
+}
+
+#[tokio::test]
 async fn child_tool_guidance_matches_current_request_and_stays_out_of_history() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))

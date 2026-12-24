@@ -68,3 +68,16 @@ def fixture(kind, k):
         + "。"
     )
     return docs, prompt, answer
+
+
+def paired_prompt(kind, mode):
+    """Keep the business requirement identical across both arms."""
+    role = {
+        "solo": "你自己用 Read 读取两份文件，禁止派出成员。",
+        "team": "用 SubAgent 并行派出两名独立成员，先派完再等待结果。每人只用 Read 读取一份不同的文件并简短报告证据，不再委派。你自己不要读文件。",
+    }[mode]
+    goal = {
+        "sum": "east.txt 和 west.txt 是两份独立账单。分别求 status=paid 的 amount 之和，忽略 void。最终只回复一行 RESULT=东区和,西区和,总和",
+        "join": "从 items.txt 提取 include=Y 的商品和数量，按商品匹配 rates.txt 中的单价，计算入选商品金额（数量乘以单价），忽略 N 项。最终只回复一行 RESULT=入选数量之和,入选金额之和,单个入选商品的最大金额",
+    }[kind]
+    return role + "禁止联网、执行命令或修改文件。" + goal + "。三个值用整数填写，以英文逗号分隔。"

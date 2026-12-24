@@ -408,6 +408,7 @@ impl<'a> RequestRoutes<'a> {
 pub(crate) struct SessionGuidance {
     pub routes: Option<ContextBlock>,
     pub project: Option<ContextBlock>,
+    pub team_chat_callable: bool,
 }
 
 /// Current routes stay out of the durable ledger and all persisted grants.
@@ -514,9 +515,10 @@ pub(crate) fn guidance(
     }
     // Reuse existing guidance space before dropping candidate IDs. Never
     // truncate an ID or remove discovery/permission facts to make it fit.
+    let team_chat_callable = routes.policy.role == SessionRole::Root
+        && routes.route("SubAgent", Some("chat")) == Callable;
     if !config.prior_team.is_empty()
-        && routes.policy.role == SessionRole::Root
-        && routes.route("SubAgent", Some("chat")) == Callable
+        && team_chat_callable
         && team_continuity::starts_request(session)
     {
         let mut label = " Prior reusable_targets by launch. Prefer related chat now, omit role.";
@@ -541,6 +543,7 @@ pub(crate) fn guidance(
         );
     }
     SessionGuidance {
+        team_chat_callable,
         project: routes.project_guidance(),
         routes: Some(ContextBlock::new(
             if supervisor {

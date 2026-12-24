@@ -32,6 +32,7 @@ impl Decisions {
     pub(crate) fn begin(&self, role: &str, pool: &str) -> Attempt<'_> {
         Attempt {
             target: self,
+            paused: Default::default(),
             decision: PoolDecision {
                 observed_at: Utc::now(),
                 role: role.to_owned(),
@@ -47,7 +48,42 @@ impl Decisions {
     }
 }
 
+/// Negative filter only. A node ID matches the authenticated host identity
+/// for its pool. A deployment mailbox is meaningful only on its own broker.
+#[derive(Default)]
+pub(crate) struct PausedWorkers {
+    hosts: BTreeSet<String>,
+    mailboxes: BTreeSet<String>,
+}
+
+impl PausedWorkers {
+    pub(crate) fn from_config(config: &bamboo_config::Config, endpoint: &str, pool: &str) -> Self {
+        let mut result = Self::default();
+        let same_broker = config
+            .subagents()
+            .broker
+            .as_ref()
+            .is_some_and(|b| b.endpoint == endpoint);
+        for node in config.cluster_fabric.nodes.iter().filter(|n| !n.enabled) {
+            if node.deploy.worker_role() == pool {
+                result.hosts.insert(node.id.clone());
+            }
+            if same_broker {
+                if let Some(mailbox) = node.state.as_ref().and_then(|s| s.worker_id.as_ref()) {
+                    result.mailboxes.insert(mailbox.clone());
+                }
+            }
+        }
+        result
+    }
+
+    pub(crate) fn contains(&self, host: &str, mailbox: &str) -> bool {
+        self.hosts.contains(host) || self.mailboxes.contains(mailbox)
+    }
+}
+
 pub(crate) struct Attempt<'a> {
+    pub(crate) paused: PausedWorkers,
     target: &'a Decisions,
     decision: PoolDecision,
 }
@@ -66,6 +102,10 @@ impl Attempt<'_> {
         request: &HostPlacementRequest,
         host: &RegisteredWorkerHost,
     ) -> bool {
+        if self.paused.contains(&host.host_ref, &host.mailbox) {
+            self.reject(PlacementBlocker::Paused);
+            return false;
+        }
         if host.capabilities.placement_class != bamboo_domain::ActorPlacementClass::Remote {
             self.reject(PlacementBlocker::Environment);
             return false;
@@ -187,6 +227,20 @@ mod tests {
             }),
             enabled: true,
         }
+    }
+
+    #[test]
+    fn paused_external_node_without_a_role_uses_the_resident_default() {
+        let mut config = bamboo_config::Config::default();
+        let mut external = node("book", "unused");
+        external.enabled = false;
+        external.state = None;
+        external.deploy.default_role = None;
+        config.cluster_fabric.nodes.push(external);
+        let paused = |pool| PausedWorkers::from_config(&config, "wss://broker", pool);
+        assert!(paused("general-purpose").contains("book", "external-worker"));
+        assert!(!paused("worker").contains("book", "external-worker"));
+        assert!(!paused("general-purpose").contains("unrelated", "external-worker"));
     }
 
     #[tokio::test]
