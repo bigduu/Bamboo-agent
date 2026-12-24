@@ -560,7 +560,7 @@ pub(crate) fn guidance(
 pub(crate) fn reconsider_team(
     session: &Session,
     schedule: &mut bamboo_orchestration::parent_work::TeamSchedule,
-) -> Option<bamboo_orchestration::parent_work::ParentWork> {
+) -> Option<bamboo_orchestration::parent_work::TeamOpportunity> {
     let Some(list) = session
         .task_list
         .as_ref()
@@ -573,7 +573,7 @@ pub(crate) fn reconsider_team(
     let team = super::super::round_lifecycle::has_team_context(session)
         || session.root_orchestration_prompt_enabled()
         || session.root_orchestration_only_enabled();
-    schedule.reconsider(&list.items, team, release)
+    schedule.opportunity(&list.items, team, release)
 }
 
 /// A compact conditional suggestion, never an assignment or a capacity grant.
@@ -584,13 +584,13 @@ pub(crate) fn team_advisory(
     eligible: &[ToolSchema],
     wire: &[ToolSchema],
     mode: CapabilityLoadingMode,
-) -> Option<&'static str> {
+) -> Option<String> {
     let work = config.team_recheck.as_ref()?;
     let list = session.task_list.as_ref()?;
     if list.session_id != session.id
         || session.is_project_manager_session()
         || !SessionCallerReference::from(session).is_ordinary_root()
-        || bamboo_orchestration::parent_work::select_parent_work(&list.items).as_ref() != Some(work)
+        || !work.still_matches(&list.items)
     {
         return None;
     }
@@ -598,7 +598,14 @@ pub(crate) fn team_advisory(
     (routes.policy.role == SessionRole::Root
         && routes.route("Task", None) == Callable
         && routes.route("SubAgent", Some("chat")) == Callable)
-        .then_some("[Team scheduling] Recheck pending, unassigned Tasks against current results. If authorized and capacity permits, delegate independent work now via SubAgent. Prefer a suitable existing member. Keep overlapping writes serial.")
+        .then(|| {
+            let step = work.pending_step;
+            if let Some(running) = work.running_step {
+                format!("[Team scheduling] Leave active plan row #{running} with its owner. If independent, authorized and within capacity, delegate unassigned row #{step} now via SubAgent chat while #{running} runs. Reuse a suitable member. Avoid overlapping writes.")
+            } else {
+                format!("[Team scheduling] If authorized and capacity permits, send independent unassigned plan row #{step} via SubAgent chat before starting other local work. Prefer a suitable existing member. Avoid overlapping writes.")
+            }
+        })
 }
 
 #[cfg(test)]

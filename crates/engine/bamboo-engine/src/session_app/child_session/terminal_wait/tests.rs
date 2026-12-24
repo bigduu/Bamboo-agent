@@ -250,3 +250,45 @@ fn never_surface_private_errors_restricted_members_or_cross_lifetime_content() {
     child.parent_created_at = None;
     assert!(current(&parent, &child).is_none());
 }
+
+#[test]
+fn batch_position_uses_the_launch_pair_even_when_receipts_arrive_out_of_order() {
+    let (mut parent, child) = fixture("OK");
+    let mut other = parent.messages[1].tool_calls.as_ref().unwrap()[0].clone();
+    other.id = "other".into();
+    other.function.arguments = json!({"message":"other task"}).to_string();
+    parent.messages[1]
+        .tool_calls
+        .as_mut()
+        .unwrap()
+        .insert(0, other);
+    parent.add_message(tool_receipt(
+        "other",
+        json!({"actor_id":"other","observed_status":"running_in_background"}),
+    ));
+    assert_eq!(batch_position(&parent, &child), Some((2, 2)));
+    for case in [
+        "duplicate",
+        "old_request",
+        "assignment",
+        "compressed",
+        "successor",
+    ] {
+        let mut copy = parent.clone();
+        let mut actor = child.clone();
+        match case {
+            "duplicate" => copy.add_message(copy.messages[2].clone()),
+            "old_request" => copy.add_message(Message::user("next")),
+            "assignment" => {
+                actor
+                    .metadata
+                    .insert("assignment_prompt".into(), "changed".into());
+            }
+            "compressed" => copy.messages[1].compressed = true,
+            _ => {
+                actor.advance_child_launch_generation().unwrap();
+            }
+        }
+        assert_eq!(batch_position(&copy, &actor), None, "{case}");
+    }
+}
