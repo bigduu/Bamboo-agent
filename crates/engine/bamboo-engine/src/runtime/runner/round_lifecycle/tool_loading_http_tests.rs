@@ -1243,6 +1243,114 @@ async fn supervisor_rediscovers_history_after_compaction_before_reading_another_
     assert_eq!(calls[0].id, "read-history");
 }
 
+fn history_read(id: &str) -> Value {
+    wire_tool_call(
+        0,
+        id,
+        "session_history",
+        r#"{"action":"read_messages","session_id":"other"}"#,
+    )
+}
+
+fn repeated_history_replies() -> Vec<Value> {
+    vec![
+        json!({"tool_calls":[wire_tool_call(0,"ctrl",DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,SESSION_CONTROL_QUERY)]}),
+        json!({"tool_calls":[history_read("blocked-first")]}),
+        json!({"tool_calls":[history_read("blocked-second"),
+            wire_tool_call(1,"blocked-sibling","session_history",r#"{"action":"read_messages","session_id":"worker"}"#)]}),
+    ]
+}
+
+#[tokio::test]
+async fn supervisor_repeated_unloaded_rounds_request_only_discovery_then_resume() {
+    let mut replies = repeated_history_replies();
+    replies.push(json!({"tool_calls":[wire_tool_call(0,"find-history",
+        DISCOVERY_CONTROL_FALLBACK_TOOL_NAME, r#"{"query":"session_history"}"#)]}));
+    for n in 0..3 {
+        replies.push(json!({"tool_calls":[history_read(&format!("read-{n}"))]}));
+    }
+    replies.push(json!({"content":"Read the reports."}));
+    let run = run_supervisor_discovery_wire(12, replies).await;
+    run.outcome.unwrap();
+    assert_eq!(run.requests.len(), 9);
+    assert!(tool_names(&run.requests[3]).contains(&"session_control"));
+    assert_discovery_correction_request(&run.requests[4]);
+    assert!(run.requests[4]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["content"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Two consecutive rounds")
+                && text.contains(r#"{"query":"session_history"}"#))));
+    for id in ["blocked-first", "blocked-second", "blocked-sibling"] {
+        assert_discovery_wire_tool_result(&run.session, id, false);
+    }
+    assert_discovery_wire_tool_result(&run.session, "find-history", true);
+    assert_eq!(run.calls.len(), 3);
+    for n in 0..3 {
+        let names = tool_names(&run.requests[5 + n]);
+        assert!(names.contains(&"session_control"));
+        assert!(names.contains(&"session_history"));
+        assert_eq!(run.calls[n].id, format!("read-{n}"));
+        assert_discovery_wire_tool_result(&run.session, &run.calls[n].id, true);
+    }
+}
+
+#[tokio::test]
+async fn supervisor_repeated_unloaded_rounds_stop_if_correction_is_ignored() {
+    let mut replies = repeated_history_replies();
+    replies.push(json!({"tool_calls":[history_read("still-ignored")]}));
+    let run = run_supervisor_discovery_wire(10, replies).await;
+    assert_discovery_correction_request(&run.requests[4]);
+    assert!(
+        matches!(run.outcome, Err(super::AgentError::Tool(error)) if error.contains("correction round"))
+    );
+    assert!(run.calls.is_empty());
+    assert_discovery_wire_tool_result(&run.session, "still-ignored", false);
+}
+
+#[tokio::test]
+async fn supervisor_discovery_must_load_the_repeated_tool() {
+    let mut replies = repeated_history_replies();
+    replies.push(json!({"tool_calls":[wire_tool_call(0,"wrong-query",
+        DISCOVERY_CONTROL_FALLBACK_TOOL_NAME, SESSION_CONTROL_QUERY)]}));
+    let run = run_supervisor_discovery_wire(10, replies).await;
+    assert_discovery_correction_request(&run.requests[4]);
+    assert!(matches!(run.outcome, Err(super::AgentError::Tool(error))
+        if error.contains("did not load the requested tool")));
+    assert!(run.calls.is_empty());
+}
+
+#[tokio::test]
+async fn supervisor_mixed_refusals_interrupt_the_unloaded_streak() {
+    let mut replies = repeated_history_replies();
+    replies.insert(
+        2,
+        json!({"tool_calls":[history_read("blocked-mixed"),
+        wire_tool_call(1, "unavailable", "noop", "{}")]}),
+    );
+    replies.push(json!({"content":"I could not read the report."}));
+    let run = run_supervisor_discovery_wire(10, replies).await;
+    run.outcome.unwrap();
+    for request in &run.requests[2..] {
+        assert!(tool_names(request).contains(&"session_control"));
+    }
+    assert!(run.calls.is_empty());
+    assert_discovery_wire_tool_result(&run.session, "unavailable", false);
+}
+
+#[tokio::test]
+async fn supervisor_round_limit_overrides_repeated_unloaded_correction() {
+    let mut replies = repeated_history_replies();
+    replies.push(json!({"content":"Stopped before loading history."}));
+    let run = run_supervisor_discovery_wire(4, replies).await;
+    run.outcome.unwrap();
+    assert!(tool_names(&run.requests[4]).is_empty());
+    assert!(!run.requests[4].to_string().contains("discovery only"));
+    assert!(run.calls.is_empty());
+}
+
 #[tokio::test]
 async fn supervisor_resumes_live_session_control_and_recovers_parallel_discovery_on_wire() {
     let SupervisorDiscoveryWireRun { session, requests, calls, outcome } = run_supervisor_discovery_wire(6, vec![
