@@ -13,12 +13,35 @@ FIELDS = ("outcome", "reward", "normal_exit", "agent_exception", "agent_seconds"
 REWARDS = {"pass": "1", "fail": "0", "infra": ""}
 
 
+@dataclass(frozen=True, order=True)
+class Trial:
+    task: str
+    repeat: Optional[str]
+
+
+def identifiers(trials):
+    return [
+        t.task if t.repeat is None else {"task": t.task, "repeat": t.repeat}
+        for t in sorted(trials)
+    ]
+
+
+def population(trials):
+    if next(iter(trials)).repeat is None:
+        return {"tasks": len(trials)}
+    return {"tasks": len({t.task for t in trials}), "trials": len(trials)}
+
+
 @dataclass(frozen=True)
 class Measurement:
     outcome: str
     normal: bool
     timeout: bool
     retried: Optional[bool]
+
+    @property
+    def graded(self):
+        return self.outcome in ("pass", "fail")
 
     @property
     def passed(self):
@@ -51,6 +74,13 @@ def measurement(row, prefix):
             raise ValueError(f"invalid {prefix} duration")
     key = f"{prefix}_infrastructure_retry"
     retried = boolean(row[key], key) if key in row else None
+    key = f"{prefix}_reward_valid"
+    if key in row:
+        valid = boolean(row[key], key)
+        if outcome == "infra" and valid:
+            raise ValueError(f"{prefix} infrastructure exclusion cannot have a valid reward")
+        if not valid and outcome != "infra":
+            outcome = "invalid"
     return Measurement(outcome, normal, exception == "AgentTimeoutError", retried)
 
 
@@ -69,9 +99,9 @@ def load(stream, baseline, candidate):
         if len(values) != len(header):
             raise ValueError(f"line {reader.line_num}: wrong column count")
         row = dict(zip(header, values))
-        task = row["task"].strip()
-        if not task or task in tasks:
-            raise ValueError(f"line {reader.line_num}: missing or duplicate task")
+        task = Trial(row["task"].strip(), row["repeat"].strip() if "repeat" in row else None)
+        if not task.task or task.repeat == "" or task in tasks:
+            raise ValueError(f"line {reader.line_num}: missing or duplicate task/repeat")
         try:
             tasks[task] = measurement(row, baseline), measurement(row, candidate)
         except ValueError as exc:
@@ -82,15 +112,16 @@ def load(stream, baseline, candidate):
 
 
 def summarize(runs):
-    graded = [m for m in runs.values() if m.outcome != "infra"]
+    graded = [m for m in runs.values() if m.graded]
     passes = sum(m.passed for m in graded)
     normal_passes = sum(m.normal_pass for m in graded)
     retries = None
     if any(m.retried is not None for m in runs.values()):
-        retries = sorted(task for task, m in runs.items() if m.retried)
+        retries = identifiers(task for task, m in runs.items() if m.retried)
     return {
         "graded": len(graded),
-        "infra_tasks": sorted(task for task, m in runs.items() if m.outcome == "infra"),
+        "infra_tasks": identifiers(task for task, m in runs.items() if m.outcome == "infra"),
+        "invalid_reward_tasks": identifiers(task for task, m in runs.items() if m.outcome == "invalid"),
         "retried_tasks": retries,
         "passes": passes,
         "pass_rate": passes / len(graded) if graded else None,
@@ -99,6 +130,7 @@ def summarize(runs):
         "normal_exits": sum(m.normal for m in graded),
         "timeouts": sum(m.timeout for m in graded),
         "passing_timeouts": sum(m.timeout and m.passed for m in graded),
+        "other_abnormal_passes": sum(m.passed and not m.normal and not m.timeout for m in graded),
         "other_abnormal_exits": sum(not m.normal and not m.timeout for m in graded),
     }
 
@@ -115,29 +147,34 @@ def changes(pairs, metric):
     for task, (a, b) in pairs.items():
         if metric(a) != metric(b):
             (gains if metric(b) else losses).append(task)
-    return {"delta": len(gains) - len(losses), "gains": sorted(gains), "losses": sorted(losses)}
+    return {
+        "delta": len(gains) - len(losses),
+        "gains": identifiers(gains),
+        "losses": identifiers(losses),
+    }
 
 
 def compare(tasks, baseline, candidate):
     pairs = {
         task: (a, b) for task, (a, b) in tasks.items()
-        if a.outcome != "infra" and b.outcome != "infra"
+        if a.graded and b.graded
     }
     paired = None
     if pairs:
         paired = {
-            "tasks": len(pairs),
+            **population(pairs),
             **cohorts(pairs),
             "passes": changes(pairs, lambda m: m.passed),
             "normal_passes": changes(pairs, lambda m: m.normal_pass),
-            "normal_pass_to_passing_timeout": sorted(
+            "normal_pass_to_passing_timeout": identifiers(
                 task for task, (a, b) in pairs.items() if a.normal_pass and b.passed and b.timeout
             ),
         }
+    counts = population(tasks)
     return {
-        "schema_version": 1,
+        "schema_version": 2 if "trials" in counts else 1,
         "prefixes": {"baseline": baseline, "candidate": candidate},
-        "tasks": len(tasks),
+        **counts,
         "full": cohorts(tasks),
         "paired": paired,
     }
@@ -145,7 +182,7 @@ def compare(tasks, baseline, candidate):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("results", type=Path, help="CSV with one row per task")
+    parser.add_argument("results", type=Path, help="CSV with one row per task or task/repeat")
     parser.add_argument("--baseline", default="bash", help="baseline column prefix (default: bash)")
     parser.add_argument("--candidate", default="dev", help="candidate column prefix (default: dev)")
     args = parser.parse_args()

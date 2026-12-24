@@ -12,6 +12,8 @@ Harbor verifier reward `1` counts as a pass. A normal exit requires a Bamboo `fi
 | --- | ---: | ---: |
 | Verifier passes | 55 | 58 |
 | Verifier passes with normal Bamboo exit | 51 | 49 |
+| Verifier passes after an agent timeout | 3 | 9 |
+| Verifier passes after another abnormal exit | 1 | 0 |
 
 Ten tasks changed from fail to pass and seven changed from pass to fail. Two other tasks had infrastructure failures in the Bash run and passed in the merged run. The CSV leaves invalid Bash rewards blank and records the agent exit and verifier outcome separately.
 
@@ -29,11 +31,12 @@ The JSON report includes each run's graded population under `full`. The `paired`
 
 Use `paired.normal_pass_to_passing_timeout` to select reruns. Here it lists five tasks that kept their reward but changed from a normal exit to `AgentTimeoutError`. The report cannot identify why they timed out. Check tool and model timing under matched resource limits before attributing a regression.
 
-For another paired CSV, set `--baseline OLD --candidate NEW` to your column prefixes. Use one unique `task` per row and these fields for each prefix.
+For another paired CSV, set `--baseline OLD --candidate NEW` to your column prefixes. Without a `repeat` column, each row needs a unique `task` as in this archive. For repeated attempts, add a shared `repeat` column with a nonempty ID unique within each task. Schema 2 reports distinct `tasks` and total `trials` separately, and identifies each trial by an object containing both `task` and `repeat`. Rates and deltas count trials, so uneven repeat counts give more weight to some tasks. Use these fields for each prefix.
 
 | Suffix | Expected value |
 | --- | --- |
 | `_outcome`, `_reward` | `pass` and `1`, `fail` and `0`, or `infra` and a blank grade |
+| `_reward_valid` | Optional boolean. A false value excludes even a numeric grade from rates and pairing. See `invalid_reward_tasks` for excluded grades and `infra_tasks` for ungraded infrastructure errors. If omitted, numeric grades are assumed valid. |
 | `_normal_exit` | `true` or `false` |
 | `_agent_exception` | Exception name without whitespace or blank. A normal graded exit must have no exception. |
 | `_agent_seconds` | Finite nonnegative seconds. May be blank for `infra`. |
