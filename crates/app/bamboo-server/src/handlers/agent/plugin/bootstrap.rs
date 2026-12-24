@@ -9,7 +9,10 @@ use bamboo_config::{
     PublisherMode, SectionStatus,
 };
 use bamboo_domain::mcp_config::McpServerConfig;
-use bamboo_plugin::{InstallDisposition, InstalledPlugins, PluginError, PluginResult};
+use bamboo_plugin::{
+    InstallDisposition, InstalledPlugins, PluginError, PluginInstallStatus, PluginResult,
+};
+use tokio_util::task::{task_tracker::TaskTrackerToken, TaskTracker};
 
 use super::{official_jiandu, official_nova};
 #[cfg(test)]
@@ -255,7 +258,12 @@ impl Release {
     }
 }
 
-async fn reconcile(state: &web::Data<AppState>, release: Option<official_npm::Discovery>) {
+async fn reconcile(
+    state: &web::Data<AppState>,
+    release: Option<official_npm::Discovery>,
+    mut readiness: Option<TaskTrackerToken>,
+    lookup: impl AsyncFnOnce(official_npm::Discovery, &PluginTrustConfig) -> PluginResult<Release>,
+) {
     if let Some(release) = release {
         let policy = state.config.read().await.plugin_trust.clone();
         let Ok(registry) =
@@ -267,9 +275,16 @@ async fn reconcile(state: &web::Data<AppState>, release: Option<official_npm::Di
             return;
         }
         let id = release.id();
+        // Only a completed registration can release the first-turn wait
+        // before npm discovery. This is a scheduling hint, never authority
+        // to run or replace a bundle. Missing installs hold it through commit.
+        if matches!(registry.get_unique(id), Ok(Some(entry)) if entry.status == PluginInstallStatus::Installed)
+        {
+            drop(readiness.take());
+        }
         let release = tokio::select! {
             _ = state.mcp_proxy_shutdown.cancelled() => return,
-            result = official_npm::latest(release, &policy) => match result {
+            result = lookup(release, &policy) => match result {
                 Ok(target) => target,
                 Err(error) => {
                     tracing::warn!(plugin = id, %error, "Plugin discovery unavailable");
@@ -286,6 +301,31 @@ async fn reconcile(state: &web::Data<AppState>, release: Option<official_npm::Di
 /// Extend the existing boot task so managed updates and graceful shutdown
 /// observe the same boundary. Nothing waits on downloads to start serving.
 pub async fn start_official_plugins(state: &web::Data<AppState>) {
+    schedule_official_plugins(state, None).await;
+}
+
+/// One-shot CLI hosts wait for local services and first installs under a
+/// single deadline. A timed-out wait leaves the Host in charge of shutdown.
+pub async fn start_headless_plugins(state: &web::Data<AppState>, budget: Duration) {
+    let deadline = tokio::time::Instant::now() + budget;
+    let _ = tokio::time::timeout_at(deadline, state.wait_for_boot_reconcile_services()).await;
+
+    let ready = headless_readiness(std::env::var("BAMBOO_PLUGIN_STARTUP").ok().as_deref());
+    schedule_official_plugins(state, ready.as_ref()).await;
+    if let Some(ready) = ready {
+        ready.close();
+        let _ = tokio::time::timeout_at(deadline, ready.wait()).await;
+    }
+}
+
+fn headless_readiness(mode: Option<&str>) -> Option<TaskTracker> {
+    if mode.is_some_and(|mode| mode.eq_ignore_ascii_case("background")) {
+        return None;
+    }
+    Some(TaskTracker::new())
+}
+
+async fn schedule_official_plugins(state: &web::Data<AppState>, ready: Option<&TaskTracker>) {
     if std::env::var("BAMBOO_PLUGIN_OFFLINE")
         .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
     {
@@ -293,14 +333,26 @@ pub async fn start_official_plugins(state: &web::Data<AppState>) {
     }
     let mut slot = state.boot_reconcile_services_handle.lock().await;
     let services = slot.take();
+    let jiandu = ready.map(TaskTracker::token);
+    let nova = ready.map(TaskTracker::token);
     let state = state.clone();
     *slot = Some(tokio::spawn(async move {
         if let Some(services) = services {
             let _ = services.await;
         }
         tokio::join!(
-            reconcile(&state, official_npm::Discovery::for_id("jiandu")),
-            reconcile(&state, official_npm::Discovery::for_id("nova")),
+            reconcile(
+                &state,
+                official_npm::Discovery::for_id("jiandu"),
+                jiandu,
+                official_npm::latest
+            ),
+            reconcile(
+                &state,
+                official_npm::Discovery::for_id("nova"),
+                nova,
+                official_npm::latest
+            ),
         );
     }));
 }
