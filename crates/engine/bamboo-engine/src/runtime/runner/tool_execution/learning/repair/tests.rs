@@ -29,6 +29,23 @@ fn require_consistent_complete_native_results() {
 }
 
 #[tokio::test]
+async fn repair_counts_distinct_modified_added_and_deleted_source_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for file in ["x_test.go", "fixed.go", "removed.go", "unchanged.go"] {
+        std::fs::write(root.join(file), "package app").unwrap();
+    }
+    let before = snapshot(root).await.unwrap();
+    assert_eq!(before.changes_to(&before), Some(0));
+    std::fs::write(root.join("fixed.go"), "package app\nconst answer = 42").unwrap();
+    assert_eq!(before.changes_to(&snapshot(root).await.unwrap()), Some(1));
+    std::fs::rename(root.join("removed.go"), root.join("added.go")).unwrap();
+    let after = snapshot(root).await.unwrap();
+    assert_eq!(before.changes_to(&after), Some(3));
+    assert_eq!(after.changes_to(&before), Some(3));
+}
+
+#[tokio::test]
 async fn require_changed_source_frozen_tests_and_control() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();

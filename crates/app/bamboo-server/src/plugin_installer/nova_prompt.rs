@@ -35,10 +35,6 @@ fn reviewed_row<'a>(store: &'a mut Value, old: &PluginPromptPreset) -> Option<&'
 }
 
 impl ServerPluginInstaller {
-    pub(crate) fn bind_nova_defaults(&mut self, defaults: Vec<PluginPromptPreset>) {
-        self.nova_defaults = defaults;
-    }
-
     pub(crate) async fn nova_defaults_match(
         &self,
         defaults: &[PluginPromptPreset],
@@ -55,7 +51,8 @@ impl ServerPluginInstaller {
         &self,
         incoming: &[PluginPromptPreset],
     ) -> PluginResult<Option<PromptChange>> {
-        let (old, new) = match (self.nova_defaults.as_slice(), incoming) {
+        let defaults = self.nova_registration.as_ref().ok_or_else(changed)?;
+        let (old, new) = match (defaults.prompts.as_slice(), incoming) {
             ([], []) => return Ok(None),
             ([old], [new]) if old.id == new.id => (old, new),
             _ => return Err(changed()),

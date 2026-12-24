@@ -159,6 +159,57 @@ async fn unavailable_desktop_runtime_does_not_block_memory_but_changed_files_do(
 }
 
 #[actix_web::test]
+async fn managed_nova_single_server_leaves_an_independent_legacy_id_alone() {
+    use bamboo_plugin::PluginInstaller;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = isolated_state(dir.path()).await;
+    let external: McpServerConfig = serde_json::from_value(serde_json::json!({
+        "id":"nova-chrome-devtools", "enabled":false,
+        "transport":{"type":"stdio", "command":"my-independent-command"}
+    }))
+    .unwrap();
+    state
+        .config
+        .write()
+        .await
+        .mcp
+        .servers
+        .push(external.clone());
+    let source = dir.path().join("nova");
+    tokio::fs::create_dir_all(&source).await.unwrap();
+    tokio::fs::write(
+        source.join("plugin.json"),
+        serde_json::json!({
+            "id":"nova", "name":"Nova", "version":"1.0.0",
+            "provides":{"mcp_servers":[{"id":"nova",
+                "transport":{"type":"stdio","command":"/missing-nova-fixture","args":["mcp"]}}]}
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    release("nova")
+        .ensure(&state, PluginSourceInput::LocalDir(source))
+        .await
+        .unwrap();
+    let installer = ServerPluginInstaller::new(state.clone());
+    assert_eq!(
+        installer.list().await.unwrap()[0].registered.mcp_server_ids,
+        ["nova"]
+    );
+    let servers = state.config.read().await.mcp.servers.clone();
+    let desktop = servers.iter().find(|s| s.id == "nova").unwrap();
+    assert!(Release::nova_servers_match(
+        &servers,
+        std::slice::from_ref(desktop)
+    ));
+    installer.uninstall("nova").await.unwrap();
+    assert_eq!(state.config.read().await.mcp.servers, [external]);
+    state.shutdown().await;
+}
+
+#[actix_web::test]
 async fn disabled_mcp_untracked_directory_and_shutdown_skip_before_download() {
     let dir = tempfile::tempdir().unwrap();
     let state = isolated_state(dir.path()).await;
@@ -166,7 +217,7 @@ async fn disabled_mcp_untracked_directory_and_shutdown_skip_before_download() {
     let unavailable = PluginSourceInput::LocalDir(dir.path().join("missing-source"));
     state.config.write().await.mcp.servers.push(
         serde_json::from_value(serde_json::json!({
-            "id":"nova-chrome-devtools", "enabled":false,
+            "id":"nova", "enabled":false,
             "transport":{"type":"stdio", "command":"never-start"}
         }))
         .unwrap(),

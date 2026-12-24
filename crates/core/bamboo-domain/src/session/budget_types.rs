@@ -404,7 +404,10 @@ impl ProviderPromptUsage {
 
     pub fn cache_hit_rate(&self) -> Option<f64> {
         let total = self.total_input_tokens();
-        (total > 0).then(|| self.cache_read_input_tokens as f64 / total as f64)
+        if total == 0 {
+            return None;
+        }
+        Some(self.cache_read_input_tokens as f64 / total as f64)
     }
 }
 
@@ -452,6 +455,17 @@ pub struct TokenBudgetUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_rate_distinguishes_empty_prompts_from_zero_hits() {
+        let mut usage = ProviderPromptUsage::default();
+        assert_eq!(usage.cache_hit_rate(), None);
+        usage.input_tokens = 2;
+        usage.cache_creation_input_tokens = 1;
+        assert_eq!(usage.cache_hit_rate(), Some(0.0));
+        usage.cache_read_input_tokens = 1;
+        assert_eq!(usage.cache_hit_rate(), Some(0.25));
+    }
 
     #[test]
     fn dynamic_compression_range_reserves_real_output_and_scales_with_window() {
