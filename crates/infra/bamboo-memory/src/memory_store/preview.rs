@@ -74,17 +74,23 @@ struct PreviewInput {
 }
 
 impl MemoryStore {
+    fn allows_preview_scope(&self, session: &Session, scope: MemoryScope) -> bool {
+        self.store.project.is_some()
+            && self.store.project == session.project_id_meta()
+            && session.allows_model_tool_execution("memory")
+            && match scope {
+                MemoryScope::Project => true,
+                MemoryScope::Section => self.store.section.is_some(),
+                _ => false,
+            }
+    }
+
     fn preview_input<'a>(
         &self,
         session: &'a Session,
         scope: MemoryScope,
     ) -> Option<(PreviewInput, &'a Message)> {
-        if self.store.project.is_none()
-            || self.store.project != session.project_id_meta()
-            || !session.allows_model_tool_execution("memory")
-            || !matches!(scope, MemoryScope::Project | MemoryScope::Section)
-            || (scope == MemoryScope::Section && self.store.section.is_none())
-        {
+        if !self.allows_preview_scope(session, scope) {
             return None;
         }
         let message = session
