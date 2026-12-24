@@ -213,8 +213,6 @@ parking_lot = "0.12"
 
 # HTTP client (for LLM providers)
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "form", "query", "native-tls", "charset", "http2", "system-proxy"] }
-reqwest-middleware = { version = "0.5", features = ["json", "form"] }
-reqwest-retry = "0.9"
 
 # Encryption
 aes-gcm = "0.11"
@@ -224,7 +222,7 @@ rand = "0.10"
 
 # CLI
 # ACP v1 SDK release that keeps Bamboo's existing serde_json map representation.
-agent-client-protocol = { version = "=0.14.0", features = ["unstable_end_turn_token_usage"] }
+agent-client-protocol = { version = "=5.9.0", features = ["unstable_end_turn_token_usage"] }
 # Use the ACP SDK's stdio adapter with an explicit stdin disconnect signal.
 blocking = "1"
 clap = { version = "4", features = ["derive"] }

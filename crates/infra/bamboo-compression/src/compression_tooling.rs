@@ -1,5 +1,6 @@
 use crate::counter::{TiktokenTokenCounter, TokenCounter};
 use crate::limits::{create_budget_for_model, ModelLimitsRegistry};
+use crate::segmenter::split_system_messages;
 use crate::skill_history::is_skill_tool_name;
 use crate::{BudgetStrategy, TokenBudget};
 use bamboo_domain::MessagePhase;
@@ -373,19 +374,18 @@ fn retained_input_tokens(messages: &[Message], input_costs: &HashMap<&str, u32>)
         .fold(0, u32::saturating_add)
 }
 
-fn protected_compression_message_ids(non_system: &[Message]) -> HashSet<String> {
-    let user_indexes = non_system
+fn recent_user_turns(messages: &[Message]) -> impl Iterator<Item = (usize, &Message)> {
+    messages
         .iter()
         .enumerate()
-        .filter_map(|(index, message)| {
-            matches!(message.role, bamboo_domain::Role::User).then_some(index)
-        })
-        .collect::<Vec<_>>();
-    let keep_user_count = user_indexes.len().min(3);
-    let mut protected = user_indexes[user_indexes.len().saturating_sub(keep_user_count)..]
-        .iter()
-        .filter_map(|index| non_system.get(*index))
-        .map(|message| message.id.clone())
+        .rev()
+        .filter(|(_, message)| message.role == bamboo_domain::Role::User)
+        .take(3)
+}
+
+fn protected_compression_message_ids(non_system: &[Message]) -> HashSet<String> {
+    let mut protected = recent_user_turns(non_system)
+        .map(|(_, message)| message.id.clone())
         .collect::<HashSet<_>>();
 
     let skill_call_ids = non_system
@@ -480,23 +480,14 @@ pub fn build_forced_compression_candidate_plan_with_input_costs(
     additional_fixed_tokens: u32,
     input_costs: &HashMap<&str, u32>,
 ) -> Result<CompressionCandidatePlan, CompressionPlanError> {
-    let exposure = estimate_context_compression_exposure(session, model_name, configured_budget);
+    let (exposure, active_messages) = compression_input(session, model_name, configured_budget, 0);
     let budget = &exposure.budget;
     let counter = TiktokenTokenCounter::default();
-    let active_messages = active_messages_for_budget(session);
     if active_messages.is_empty() {
         return Err(CompressionPlanError::NoActiveMessages);
     }
 
-    let system_messages = active_messages
-        .iter()
-        .filter(|message| matches!(message.role, bamboo_domain::Role::System))
-        .cloned()
-        .collect::<Vec<_>>();
-    let non_system = active_messages
-        .into_iter()
-        .filter(|message| !matches!(message.role, bamboo_domain::Role::System))
-        .collect::<Vec<_>>();
+    let (system_messages, non_system) = split_system_messages(active_messages);
     if non_system.len() < 3 {
         return Err(CompressionPlanError::NotEnoughMessages {
             non_system_count: non_system.len(),
@@ -507,7 +498,12 @@ pub fn build_forced_compression_candidate_plan_with_input_costs(
     let target_limit = budget.compression_target_context_tokens();
     let system_tokens = counter.count_messages(&system_messages);
     let protected_ids = protected_compression_message_ids(&non_system);
-    let segments = crate::segmenter::MessageSegmenter::new().segment(non_system.clone());
+    let non_system_count = non_system.len();
+    let mut remaining_tokens = counter.count_messages(&non_system);
+    let system_input_tokens = retained_input_tokens(&system_messages, input_costs);
+    let mut remaining_input_tokens =
+        system_input_tokens.saturating_add(retained_input_tokens(&non_system, input_costs));
+    let segments = crate::MessageSegmenter::new().segment(non_system);
     let (protected_tokens, protected_input_tokens) = segments
         .iter()
         .filter(|segment| {
@@ -522,11 +518,7 @@ pub fn build_forced_compression_candidate_plan_with_input_costs(
                 input.saturating_add(retained_input_tokens(&segment.messages, input_costs)),
             )
         });
-    let system_input_tokens = retained_input_tokens(&system_messages, input_costs);
     let protected_input_tokens = protected_input_tokens.saturating_add(system_input_tokens);
-    let mut remaining_input_tokens =
-        system_input_tokens.saturating_add(retained_input_tokens(&non_system, input_costs));
-    let mut remaining_tokens = counter.count_messages(&non_system);
     let mut source_tokens = 0u32;
     let mut selected_messages = Vec::new();
     let mut selected_segment_count = 0usize;
@@ -601,7 +593,7 @@ pub fn build_forced_compression_candidate_plan_with_input_costs(
     if selected_messages.is_empty() {
         return Err(CompressionPlanError::NothingToCompress {
             anchor_index: 0,
-            non_system_count: non_system.len(),
+            non_system_count,
         });
     }
     if projected_tokens > target_limit {
@@ -738,13 +730,12 @@ pub fn build_message_summary_candidate_plan_with_input_costs(
     additional_fixed_tokens: u32,
     input_costs: &HashMap<&str, u32>,
 ) -> Result<CompressionCandidatePlan, CompressionPlanError> {
-    let exposure = estimate_context_compression_exposure_with_fixed_tokens(
+    let (exposure, active_messages) = compression_input(
         session,
         model_name,
         configured_budget,
         additional_fixed_tokens,
     );
-    let active_messages = active_messages_for_budget(session);
     if active_messages.is_empty() {
         return Err(CompressionPlanError::NoActiveMessages);
     }
@@ -759,15 +750,13 @@ pub fn build_message_summary_candidate_plan_with_input_costs(
                 }
             }
         })?;
-    let archived = active_messages
-        .iter()
-        .filter(|message| archived_ids.contains(message.id.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
+    let (archived, remaining): (Vec<_>, Vec<_>) = active_messages
+        .into_iter()
+        .partition(|message| archived_ids.contains(message.id.as_str()));
     if archived.is_empty() {
         return Err(CompressionPlanError::NothingToCompress {
             anchor_index: 0,
-            non_system_count: active_messages
+            non_system_count: remaining
                 .iter()
                 .filter(|message| message.role != bamboo_domain::Role::System)
                 .count(),
@@ -819,11 +808,6 @@ pub fn build_message_summary_candidate_plan_with_input_costs(
     } else {
         (((source_tokens as f64) * ratio).ceil() as u32, 0)
     };
-    let remaining = active_messages
-        .iter()
-        .filter(|message| !archived_ids.contains(message.id.as_str()))
-        .cloned()
-        .collect::<Vec<_>>();
     let summary_envelope_tokens = if desired_summary_tokens > 0 {
         counter.count_messages(&[compression_summary_message("")])
     } else {
@@ -1056,6 +1040,21 @@ pub fn estimate_context_compression_exposure_with_fixed_tokens(
     configured_budget: Option<&TokenBudget>,
     additional_fixed_tokens: u32,
 ) -> ContextCompressionExposure {
+    compression_input(
+        session,
+        model_name,
+        configured_budget,
+        additional_fixed_tokens,
+    )
+    .0
+}
+
+fn compression_input(
+    session: &Session,
+    model_name: &str,
+    configured_budget: Option<&TokenBudget>,
+    additional_fixed_tokens: u32,
+) -> (ContextCompressionExposure, Vec<Message>) {
     // When a budget was already resolved upstream (the production path — see
     // `resolve_token_budget`, which publishes the current-round snapshot in
     // `session.resolved_token_budget` (#180),
@@ -1119,13 +1118,14 @@ pub fn estimate_context_compression_exposure_with_fixed_tokens(
 
     let should_expose_tool = threshold_reached && non_system_count >= 3;
 
-    ContextCompressionExposure {
+    let exposure = ContextCompressionExposure {
         budget,
         active_tokens,
         active_usage_percent: usage,
         active_usage_percent_rounded: rounded,
         should_expose_tool,
-    }
+    };
+    (exposure, active_messages)
 }
 
 /// Build a compression plan that archives older active messages and replaces
@@ -1176,7 +1176,7 @@ fn build_compression_plan_with_summary_internal(
     require_exposure_gate: bool,
     trigger_type: CompressionTriggerType,
 ) -> Result<CompressionPlan, CompressionPlanError> {
-    let exposure = estimate_context_compression_exposure(session, model_name, configured_budget);
+    let (exposure, active_messages) = compression_input(session, model_name, configured_budget, 0);
     if require_exposure_gate && !exposure.should_expose_tool {
         return Err(CompressionPlanError::ExposureGateNotMet {
             usage_percent: exposure.active_usage_percent,
@@ -1192,25 +1192,15 @@ fn build_compression_plan_with_summary_internal(
     let context_window = budget.compression_window_tokens();
     let target_limit = budget.compression_target_context_tokens();
 
-    let mut active_messages = active_messages_for_budget(session);
     if active_messages.is_empty() {
         tracing::debug!("compression plan: no active messages, cannot build plan");
         return Err(CompressionPlanError::NoActiveMessages);
     }
 
-    let system_messages: Vec<Message> = active_messages
-        .iter()
-        .filter(|m| matches!(m.role, bamboo_domain::Role::System))
-        .cloned()
-        .collect();
+    let (system_messages, non_system) = split_system_messages(active_messages);
     let system_tokens = counter.count_messages(&system_messages);
     let reserved_non_window_tokens = system_tokens.saturating_add(summary_tokens);
     let window_limit = target_limit.saturating_sub(reserved_non_window_tokens);
-
-    let non_system: Vec<Message> = active_messages
-        .drain(..)
-        .filter(|m| !matches!(m.role, bamboo_domain::Role::System))
-        .collect();
 
     if non_system.len() < 3 {
         tracing::debug!(
@@ -1222,31 +1212,15 @@ fn build_compression_plan_with_summary_internal(
         });
     }
 
-    let user_indexes = non_system
-        .iter()
-        .enumerate()
-        .filter_map(|(index, message)| {
-            matches!(message.role, bamboo_domain::Role::User).then_some(index)
-        })
-        .collect::<Vec<_>>();
-    let keep_user_count = user_indexes.len().min(3);
-    let anchor_index = if keep_user_count > 0 {
-        user_indexes[user_indexes.len() - keep_user_count]
-    } else {
-        non_system
-            .iter()
-            .rposition(|m| matches!(m.role, bamboo_domain::Role::User))
-            .unwrap_or(non_system.len().saturating_sub(1))
-    };
-    let protected_user_ids: HashSet<String> = if keep_user_count > 0 {
-        user_indexes[user_indexes.len() - keep_user_count..]
-            .iter()
-            .filter_map(|idx| non_system.get(*idx))
-            .map(|message| message.id.clone())
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    let recent_users = recent_user_turns(&non_system).collect::<Vec<_>>();
+    let keep_user_count = recent_users.len();
+    let anchor_index = recent_users
+        .last()
+        .map_or(non_system.len() - 1, |(index, _)| *index);
+    let protected_user_ids = recent_users
+        .into_iter()
+        .map(|(_, message)| message.id.clone())
+        .collect::<HashSet<_>>();
 
     tracing::debug!(
         "compression plan: context_window={}, target_limit={}, system_tokens={}, summary_tokens={}, window_limit={}, non_system_messages={}, keep_user_count={}, keep_from_index={}",
@@ -1976,17 +1950,7 @@ pub fn apply_compression_plan(session: &mut Session, plan: CompressionPlan) -> u
     // limit from the previous usage snapshot so their meanings stay distinct
     // across rounds.
     let counter = TiktokenTokenCounter::default();
-    let remaining_active = active_messages_for_budget(session);
-    let system_msgs: Vec<_> = remaining_active
-        .iter()
-        .filter(|m| matches!(m.role, bamboo_domain::Role::System))
-        .cloned()
-        .collect();
-    let window_msgs: Vec<_> = remaining_active
-        .iter()
-        .filter(|m| !matches!(m.role, bamboo_domain::Role::System))
-        .cloned()
-        .collect();
+    let (system_msgs, window_msgs) = split_system_messages(active_messages_for_budget(session));
     let system_tokens = counter
         .count_messages(&system_msgs)
         .saturating_add(plan.fixed_prompt_tokens);
@@ -2305,6 +2269,30 @@ mod tests {
         assert!(prompt.contains("Obsolete or superseded tasks"));
         assert!(prompt.contains("检查 51% 又回落到 50% 的触发逻辑"));
         assert!(prompt.contains("old summary"));
+    }
+
+    #[test]
+    fn forced_summary_keeps_the_last_message_when_there_are_no_user_turns() {
+        let mut session = Session::new("no-user", "test-model");
+        session.add_message(Message::system("instructions"));
+        for text in ["first", "second", "latest"] {
+            session.add_message(Message::assistant(text, None));
+        }
+        let plan = build_forced_compression_plan_with_summary(
+            &session,
+            "test-model",
+            Some(&make_budget()),
+            "summary".to_owned(),
+            CompressionTriggerType::Auto,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.compressed_message_ids,
+            [
+                session.messages[1].id.clone(),
+                session.messages[2].id.clone()
+            ]
+        );
     }
 
     #[test]

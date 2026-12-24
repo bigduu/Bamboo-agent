@@ -562,6 +562,13 @@ pub struct SessionMessageEnvelope {
 }
 
 impl SessionMessageEnvelope {
+    pub fn is_discussion_mention(&self) -> bool {
+        matches!((&self.source, &self.body),
+            (SessionMessageSource::Runtime { subsystem }, SessionMessageBody::RuntimeInstruction(item))
+            if subsystem == "discussion" && item.instruction == "discussion_mention_v1"
+                && item.content.is_some() && item.provider_message.is_none())
+    }
+
     fn mcp_task_instruction(&self) -> Option<&SessionRuntimeInstruction> {
         match (&self.source, &self.body) {
             (
@@ -655,6 +662,12 @@ impl SessionMessageEnvelope {
                     || value == "session-guidance-after-run"
                     || value.starts_with("session-guidance-after-run:")
             })
+    }
+
+    /// Only guidance explicitly intended for the next model call. Deferred
+    /// guidance remains separate even without a current run fence.
+    pub fn is_round_guidance(&self) -> bool {
+        self.is_guidance() && self.correlation_id.as_deref() == Some("session-guidance")
     }
 
     /// Canonical human interactive input, in either wire shape: the plain
@@ -2148,6 +2161,16 @@ pub trait SessionInboxPort: Send + Sync {
         ))
     }
 
+    /// Read-only hint for an owned Root about to complete. Never claim or
+    /// acknowledge input here; the next provider boundary owns admission.
+    async fn has_ready_discussion_mention(
+        &self,
+        _session: &Session,
+        _limit: usize,
+    ) -> Result<bool, SessionInboxError> {
+        Ok(false)
+    }
+
     /// Select one ordinary Root input under its bound execution, using a
     /// fresh lease budget once the canonical writer and Inbox are held.
     /// An exact receipt, when supplied, must never select a different input.
@@ -2160,6 +2183,19 @@ pub trait SessionInboxPort: Send + Sync {
     ) -> Result<Option<SessionInboxOwnedClaim>, SessionInboxError> {
         Err(SessionInboxError::InvalidClaim(
             "ordinary Root input claims unsupported".into(),
+        ))
+    }
+
+    /// Claim only after-round user guidance under the bound Root writer.
+    /// Never lease a different message while searching for an interjection.
+    async fn claim_root_interjection(
+        &self,
+        _target_session_id: &str,
+        _active_run_id: &str,
+        _consumer: &SessionInboxConsumerId,
+    ) -> Result<Option<SessionInboxOwnedClaim>, SessionInboxError> {
+        Err(SessionInboxError::InvalidClaim(
+            "Root interjection claims unsupported".into(),
         ))
     }
 

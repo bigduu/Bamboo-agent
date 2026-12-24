@@ -5562,7 +5562,7 @@ mod tests {
                 &mut get_socket,
                 "200 OK",
                 "W/\"7\"",
-                r#"{"session":{"id":"s1","title":"Before"}}"#,
+                r#"{"session":{"id":"s1","title":"Before","model":"claude-sonnet-5"}}"#,
             )
             .await;
 
@@ -5583,7 +5583,9 @@ mod tests {
         let client = BambooClient::new(&base_url);
         let current = client.get_session_versioned("s1").await.unwrap();
         assert_eq!(current.metadata_version, 7);
+        assert_eq!(current.summary.id, "s1");
         assert_eq!(current.summary.title, "Before");
+        assert_eq!(current.summary.model, "claude-sonnet-5");
 
         let updated = client
             .patch_session_metadata(

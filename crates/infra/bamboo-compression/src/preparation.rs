@@ -135,34 +135,42 @@ fn prepare_hybrid_context_with_tool_policy(
         .as_ref()
         .map(|message| counter.count_messages(std::slice::from_ref(message)))
         .unwrap_or(0);
-    let active_messages = crate::compression_tooling::active_messages_for_budget(session);
-    let fixed_tokens = summary_tokens.saturating_add(additional_fixed_tokens);
-    let prompt_cache_result = if transient_tool_compaction {
-        maybe_compact_old_tool_outputs_for_prompt(
-            session,
-            active_messages,
-            budget,
-            counter,
-            fixed_tokens,
-        )
-    } else {
-        PromptCacheCompactionResult {
-            total_tokens_after: counter
-                .count_messages(&active_messages)
-                .saturating_add(fixed_tokens),
-            messages: active_messages,
-            compacted_tool_outputs: 0,
-            tokens_saved: 0,
+    let mut active_messages = crate::compression_tooling::active_messages_for_budget(session);
+    let total_tokens = counter
+        .count_messages(&active_messages)
+        .saturating_add(summary_tokens)
+        .saturating_add(additional_fixed_tokens);
+    let mut cache = PromptCachePlan::new(total_tokens);
+    if transient_tool_compaction {
+        if let Some(policy) = prompt_cache_policy(&active_messages, budget) {
+            cache = plan_prompt_cache(&active_messages, policy, counter, total_tokens);
         }
-    };
-    let total_tokens_after_cache = prompt_cache_result.total_tokens_after;
-    let active_messages = prompt_cache_result.messages;
+    }
+    let compacted_count = cache.rewrites.len();
+    if compacted_count > 0 {
+        for candidate in cache.rewrites {
+            active_messages[candidate.index].content = candidate.cached_summary;
+        }
+        let context_window = budget.max_context_tokens;
+        let trigger_limit = budget.compression_trigger_context_tokens();
+        let usage = |tokens| crate::context_window_usage_percent(tokens, context_window);
+        tracing::info!(
+            "[{}] Prompt-side tool output cache applied: compacted_messages={}, saved_tokens={}, usage_before={:.1}%, usage_after={:.1}%, trigger={:.1}%, trigger_tokens={}",
+            session.id,
+            compacted_count,
+            cache.tokens_saved,
+            usage(total_tokens),
+            usage(cache.total_tokens_after),
+            usage(trigger_limit),
+            trigger_limit
+        );
+    }
 
     // Compact verbose old assistant analysis messages (lightweight head/tail
     // excerpt). Only when context is actually under pressure — the post-cache
     // total tells us whether prompt-side tool compaction already relieved it.
     let active_messages =
-        maybe_compact_old_assistant_analysis(active_messages, budget, total_tokens_after_cache);
+        maybe_compact_old_assistant_analysis(active_messages, budget, cache.total_tokens_after);
 
     // 1. Extract system messages (always included) - takes ownership, no clone needed
     let (mut system_messages, mut segments) = segmenter.segment_with_system(active_messages);
@@ -324,8 +332,8 @@ fn prepare_hybrid_context_with_tool_policy(
         truncation_occurred,
         segments_removed: removed_count,
         compressed_message_ids,
-        prompt_cached_tool_outputs: prompt_cache_result.compacted_tool_outputs,
-        prompt_cached_tool_tokens_saved: prompt_cache_result.tokens_saved,
+        prompt_cached_tool_outputs: compacted_count,
+        prompt_cached_tool_tokens_saved: cache.tokens_saved,
     })
 }
 
@@ -467,21 +475,28 @@ struct SegmentSelectionResult {
     protected_segments_removed: usize,
 }
 
-struct PromptCacheCompactionResult {
-    messages: Vec<bamboo_domain::Message>,
-    compacted_tool_outputs: usize,
+struct PromptCachePlan {
+    rewrites: Vec<PromptCacheCandidate>,
     tokens_saved: u32,
-    /// Best-known total context tokens (messages + summary) after this step.
-    /// Used by downstream compaction passes to gate on actual context pressure.
     total_tokens_after: u32,
 }
 
-#[derive(Clone, Copy)]
+impl PromptCachePlan {
+    fn new(total_tokens: u32) -> Self {
+        Self {
+            rewrites: Vec::new(),
+            tokens_saved: 0,
+            total_tokens_after: total_tokens,
+        }
+    }
+}
+
 struct PromptCachePolicy {
+    trigger_limit: u32,
+    protected_turn_start: usize,
     min_tool_output_chars: usize,
     head_chars: usize,
     tail_chars: usize,
-    recent_user_turns: usize,
     recent_tool_chains: usize,
 }
 
@@ -493,120 +508,33 @@ struct PromptCacheCandidate {
     saved_tokens: u32,
 }
 
-fn maybe_compact_old_tool_outputs_for_prompt(
-    session: &Session,
-    mut active_messages: Vec<bamboo_domain::Message>,
-    budget: &TokenBudget,
+fn plan_prompt_cache(
+    messages: &[Message],
+    policy: PromptCachePolicy,
     counter: &dyn TokenCounter,
-    summary_tokens: u32,
-) -> PromptCacheCompactionResult {
-    // Count the active window once. This is the single source of truth for the
-    // post-step total reported to downstream compaction passes.
-    let mut total_tokens = counter
-        .count_messages(&active_messages)
-        .saturating_add(summary_tokens);
-
-    let no_op = |messages: Vec<bamboo_domain::Message>, total: u32| PromptCacheCompactionResult {
-        messages,
-        compacted_tool_outputs: 0,
-        tokens_saved: 0,
-        total_tokens_after: total,
-    };
-
-    if active_messages.is_empty() {
-        return no_op(active_messages, total_tokens);
+    total_tokens: u32,
+) -> PromptCachePlan {
+    let mut plan = PromptCachePlan::new(total_tokens);
+    if total_tokens <= policy.trigger_limit {
+        return plan;
     }
-    let policy = prompt_cache_policy_from_budget(budget);
-
-    let context_window = budget.max_context_tokens;
-    if context_window == 0 {
-        return no_op(active_messages, total_tokens);
-    }
-
-    // Keep the configured number of latest user turns unmodified when
-    // compacting older tool traces. conclusion_with_options tool calls do not create
-    // Role::User messages, so they are naturally excluded from this
-    // turn boundary.
-    let Some(protected_turn_start) =
-        recent_user_turn_start_index(&active_messages, policy.recent_user_turns)
-    else {
-        return no_op(active_messages, total_tokens);
-    };
-
-    let trigger_limit = budget.compression_trigger_context_tokens();
-    if total_tokens <= trigger_limit {
-        return no_op(active_messages, total_tokens);
-    }
-
-    let usage_before = (total_tokens as f64 / context_window as f64) * 100.0;
-    let tool_call_names = tool_call_name_index(&active_messages);
-    let protected_recent_calls =
-        collect_recent_tool_call_ids(&active_messages, policy.recent_tool_chains);
-    let mut candidates = build_prompt_cache_candidates(
-        &active_messages,
-        protected_turn_start,
-        &protected_recent_calls,
-        &tool_call_names,
-        policy,
-        counter,
-    );
-
-    if candidates.is_empty() {
-        return no_op(active_messages, total_tokens);
-    }
-
-    // Compact highest-yield candidates first so we minimize how many messages
-    // are rewritten while still getting below the trigger threshold.
-    sort_prompt_cache_candidates(&mut candidates);
-
-    let mut compacted_count = 0usize;
-    let mut saved_tokens_total = 0u32;
-
-    for candidate in candidates {
-        if total_tokens <= trigger_limit {
+    plan.rewrites = build_prompt_cache_candidates(messages, &policy, counter);
+    plan.rewrites
+        .sort_by_key(|candidate| (std::cmp::Reverse(candidate.saved_tokens), candidate.index));
+    let mut selected = 0;
+    for candidate in &plan.rewrites {
+        if plan.total_tokens_after <= policy.trigger_limit {
             break;
         }
-        let message = &mut active_messages[candidate.index];
-        message.content = candidate.cached_summary;
-
-        compacted_count += 1;
-        saved_tokens_total = saved_tokens_total.saturating_add(candidate.saved_tokens);
-        total_tokens = total_tokens
+        plan.tokens_saved = plan.tokens_saved.saturating_add(candidate.saved_tokens);
+        plan.total_tokens_after = plan
+            .total_tokens_after
             .saturating_sub(candidate.old_tokens)
             .saturating_add(candidate.new_tokens);
+        selected += 1;
     }
-
-    if compacted_count > 0 {
-        let usage_after = (total_tokens as f64 / context_window as f64) * 100.0;
-        tracing::info!(
-            "[{}] Prompt-side tool output cache applied: compacted_messages={}, saved_tokens={}, usage_before={:.1}%, usage_after={:.1}%, trigger={:.1}%, trigger_tokens={}",
-            session.id,
-            compacted_count,
-            saved_tokens_total,
-            usage_before,
-            usage_after,
-            (trigger_limit as f64 / context_window as f64) * 100.0,
-            trigger_limit
-        );
-    }
-
-    PromptCacheCompactionResult {
-        messages: active_messages,
-        compacted_tool_outputs: compacted_count,
-        tokens_saved: saved_tokens_total,
-        total_tokens_after: total_tokens,
-    }
-}
-
-/// Order prompt-cache candidates highest-yield first (ties broken by original
-/// position). Both the savings estimate and the apply pass compact in this
-/// order, so they must share it to stay consistent.
-fn sort_prompt_cache_candidates(candidates: &mut [PromptCacheCandidate]) {
-    candidates.sort_by(|a, b| {
-        b.saved_tokens
-            .cmp(&a.saved_tokens)
-            .then_with(|| a.index.cmp(&b.index))
-    });
+    plan.rewrites.truncate(selected);
+    plan
 }
 
 /// Estimate how many tokens prompt cache compaction could save without modifying any messages.
@@ -632,71 +560,27 @@ pub fn estimate_prompt_cache_savings_with_fixed_tokens(
     additional_fixed_tokens: u32,
 ) -> u32 {
     let active_messages = crate::compression_tooling::active_messages_for_budget(session);
-    if active_messages.is_empty() {
-        return 0;
-    }
-    let policy = prompt_cache_policy_from_budget(budget);
-    let context_window = budget.max_context_tokens;
-    if context_window == 0 {
-        return 0;
-    }
-    let Some(protected_turn_start) =
-        recent_user_turn_start_index(&active_messages, policy.recent_user_turns)
-    else {
+    let Some(policy) = prompt_cache_policy(&active_messages, budget) else {
         return 0;
     };
-
-    // The apply pass (maybe_compact_old_tool_outputs_for_prompt) only compacts
-    // when over the trigger and stops as soon as it drops back below it. Mirror
-    // that exactly here so the microcompact-first decision does not over-estimate
-    // savings and skip a summarization that was actually required.
-    let trigger_limit = budget.compression_trigger_context_tokens();
-    let mut total_tokens = counter
+    let total_tokens = counter
         .count_messages(&active_messages)
         .saturating_add(summary_tokens)
         .saturating_add(additional_fixed_tokens);
-    if total_tokens <= trigger_limit {
-        return 0;
-    }
-
-    let tool_call_names = tool_call_name_index(&active_messages);
-    let protected_recent_calls =
-        collect_recent_tool_call_ids(&active_messages, policy.recent_tool_chains);
-    let mut candidates = build_prompt_cache_candidates(
-        &active_messages,
-        protected_turn_start,
-        &protected_recent_calls,
-        &tool_call_names,
-        policy,
-        counter,
-    );
-    sort_prompt_cache_candidates(&mut candidates);
-
-    let mut saved_tokens_total = 0u32;
-    for candidate in candidates {
-        if total_tokens <= trigger_limit {
-            break;
-        }
-        saved_tokens_total = saved_tokens_total.saturating_add(candidate.saved_tokens);
-        total_tokens = total_tokens
-            .saturating_sub(candidate.old_tokens)
-            .saturating_add(candidate.new_tokens);
-    }
-    saved_tokens_total
+    plan_prompt_cache(&active_messages, policy, counter, total_tokens).tokens_saved
 }
 
 fn build_prompt_cache_candidates(
-    messages: &[bamboo_domain::Message],
-    protected_turn_start: usize,
-    protected_recent_calls: &HashSet<String>,
-    tool_call_names: &HashMap<String, String>,
-    policy: PromptCachePolicy,
+    messages: &[Message],
+    policy: &PromptCachePolicy,
     counter: &dyn TokenCounter,
 ) -> Vec<PromptCacheCandidate> {
+    let tool_call_names = tool_call_name_index(messages);
+    let protected_recent_calls = collect_recent_tool_call_ids(messages, policy.recent_tool_chains);
     let mut candidates = Vec::new();
 
-    for (index, message) in messages.iter().enumerate() {
-        if index >= protected_turn_start || message.role != Role::Tool {
+    for (index, message) in messages[..policy.protected_turn_start].iter().enumerate() {
+        if message.role != Role::Tool {
             continue;
         }
 
@@ -826,7 +710,10 @@ fn is_cacheable_tool_name(tool_name: &str) -> bool {
     )
 }
 
-fn prompt_cache_policy_from_budget(budget: &TokenBudget) -> PromptCachePolicy {
+fn prompt_cache_policy(messages: &[Message], budget: &TokenBudget) -> Option<PromptCachePolicy> {
+    if messages.is_empty() || budget.max_context_tokens == 0 {
+        return None;
+    }
     let min_tool_output_chars = (budget.prompt_cache_min_tool_output_chars as usize)
         .min(PROMPT_CACHE_MAX_MIN_TOOL_OUTPUT_CHARS);
     let head_chars = (budget.prompt_cache_head_chars as usize).min(PROMPT_CACHE_MAX_EXCERPT_CHARS);
@@ -836,13 +723,14 @@ fn prompt_cache_policy_from_budget(budget: &TokenBudget) -> PromptCachePolicy {
     let recent_tool_chains =
         (budget.prompt_cache_recent_tool_chains as usize).min(PROMPT_CACHE_MAX_RECENT_TOOL_CHAINS);
 
-    PromptCachePolicy {
+    Some(PromptCachePolicy {
+        trigger_limit: budget.compression_trigger_context_tokens(),
+        protected_turn_start: recent_user_turn_start_index(messages, recent_user_turns)?,
         min_tool_output_chars,
         head_chars,
         tail_chars,
-        recent_user_turns,
         recent_tool_chains,
-    }
+    })
 }
 
 fn build_cached_tool_output_summary(
@@ -2435,6 +2323,16 @@ mod tests {
             estimated, prepared.prompt_cached_tool_tokens_saved,
             "savings estimate must equal the savings actually applied (same early-stop loop)"
         );
+
+        let estimated =
+            estimate_prompt_cache_savings_with_fixed_tokens(&session, &budget, &counter, 0, 200);
+        let prepared =
+            prepare_hybrid_context_with_fixed_tokens(&session, &budget, &counter, 200).unwrap();
+        assert_eq!(prepared.prompt_cached_tool_outputs, 2);
+        assert_eq!(estimated, (280 - 6) + (120 - 6));
+        assert_eq!(prepared.prompt_cached_tool_tokens_saved, estimated);
+        assert_eq!(session.messages[3].content, small_tool_output);
+        assert_eq!(session.messages[5].content, large_tool_output);
     }
 
     #[test]

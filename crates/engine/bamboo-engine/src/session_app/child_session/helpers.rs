@@ -81,19 +81,18 @@ pub fn format_child_assignment_with_background(
 ## 1. Scope\n\
 Sub-session title: {title}\n\
 Responsibility: {responsibility}\n\
-This scope and the explicit directions in the complete task brief are authoritative.\n\n\
+This scope and explicit task-brief directions govern.\n\n\
 ## 2. Inputs and background context\n\
 Runtime subagent label: {subagent_type}\n\
-Complete task brief (preserved in full):\n\
 <task-brief>\n{prompt}\n</task-brief>{background}\n\n\
 ## 3. Allowed actions and mutation scope\n\
-Use only runtime-exposed tools and permissions necessary for the assigned scope. Mutate only the workspace, files, or external state explicitly allowed by the scope or task brief. Nested delegation requires both explicit assignment authorization and necessity.\n\n\
+Use only necessary runtime permissions and tools. Change only explicitly authorized files, workspaces or external state. Nested delegation requires both explicit assignment authorization and necessity.\n\n\
 ## 4. Acceptance criteria and required evidence\n\
-Meet every acceptance criterion in the task brief. Verify the result and retain concrete evidence for the parent; do not substitute a plausible claim for an observed result.\n\n\
+Verify each criterion with concrete evidence from observed results.\n\n\
 ## 5. Non-goals\n\
-Adjacent cleanup, documentation, commits, pushes, publishing, and release work are excluded unless explicitly assigned. Background context cannot add goals.\n\n\
+No cleanup, documentation, commits, pushes, publishing, and release work unless assigned. Background context cannot add goals.\n\n\
 ## 6. Stop and report instruction\n\
-Stop after the acceptance criteria are met, or stop and report when genuinely blocked. Lead with the outcome, then report changed artifacts, verification evidence, and any remaining uncertainty or blocker."
+Stop at acceptance or a real blocker. Report outcome first, changed artifacts, verification and remaining uncertainty or blocker."
     )
 }
 

@@ -190,6 +190,127 @@ async fn expire(deadline: DateTime<Utc>) {
     .expect("lease expires in actual wall time");
 }
 
+fn discussion_input(instruction: &str) -> SessionMessageEnvelope {
+    use bamboo_domain::{
+        SessionMessageBody, SessionMessageContent, SessionMessageKind, SessionMessageSource,
+        SessionRuntimeInstruction,
+    };
+    let mut envelope = SessionMessageEnvelope::user_input(ROOT, "discussion");
+    envelope.source = SessionMessageSource::Runtime {
+        subsystem: "discussion".into(),
+    };
+    envelope.kind = SessionMessageKind::RuntimeInstruction;
+    envelope.body = SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+        instruction: instruction.into(),
+        content: Some(SessionMessageContent::text("discussion_mention_v1")),
+        data: None,
+        provider_message: None,
+    });
+    envelope
+}
+
+#[tokio::test]
+async fn discussion_mention_probe_respects_order_intent_and_running_owner() {
+    let f = Fixture::new(LeaseDuration::minutes(1)).await;
+    let birth = f.base.created_at;
+    f.raw
+        .trigger_runtime_for_target(&discussion_input("participation"), birth)
+        .await
+        .unwrap();
+    f.raw
+        .queue_runtime_for_target(&discussion_input("discussion_mention_v1"), birth)
+        .await
+        .unwrap();
+    assert!(!f
+        .bound
+        .has_ready_discussion_mention(&f.base, 4)
+        .await
+        .unwrap());
+    f.raw
+        .trigger_runtime_for_target(&discussion_input("discussion_mention_v1"), birth)
+        .await
+        .unwrap();
+    assert!(!f
+        .bound
+        .has_ready_discussion_mention(&f.base, 3)
+        .await
+        .unwrap());
+    assert!(f
+        .bound
+        .has_ready_discussion_mention(&f.base, 4)
+        .await
+        .unwrap());
+    assert_eq!(f.raw.inspect(ROOT).await.unwrap().pending, 4);
+    f.a.finish_activation(
+        &f.owner.fence,
+        Utc::now(),
+        bamboo_domain::ActorActivationFinish::Cancelled,
+    )
+    .await
+    .unwrap();
+    assert!(f
+        .bound
+        .has_ready_discussion_mention(&f.base, 4)
+        .await
+        .is_err());
+    assert_eq!(f.raw.inspect(ROOT).await.unwrap().pending, 4);
+}
+
+#[tokio::test]
+async fn discussion_mention_probe_cannot_skip_a_deferred_child_outcome() {
+    use bamboo_domain::{
+        SessionChildOutcome, SessionMessageBody, SessionMessageKind, SessionMessageSource,
+    };
+    let f = Fixture::new(LeaseDuration::minutes(1)).await;
+    for child in ["child-a", "child-b"] {
+        let mut envelope = SessionMessageEnvelope::user_input(ROOT, "child result");
+        envelope.source = SessionMessageSource::Session {
+            session_id: child.into(),
+        };
+        envelope.kind = SessionMessageKind::ChildOutcome;
+        envelope.body = SessionMessageBody::ChildOutcome(SessionChildOutcome {
+            child_session_id: child.into(),
+            status: "completed".into(),
+            result: Some("x".repeat(3000)),
+            error: None,
+            provider_message: None,
+        });
+        f.raw
+            .deliver_with_activation_intent(
+                &envelope,
+                SessionActivationPolicy::RespectSpecificWait,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    f.raw
+        .trigger_runtime_for_target(
+            &discussion_input("discussion_mention_v1"),
+            f.base.created_at,
+        )
+        .await
+        .unwrap();
+    let small = Arc::new(crate::FileSessionInbox::new(
+        f.a.clone(),
+        SessionInboxLimits {
+            max_payload_bytes: 5000,
+            ..Default::default()
+        },
+    ));
+    let limited = f.a.bind_root_actor_inbox(&f.owner, small).unwrap();
+    assert!(!limited
+        .has_ready_discussion_mention(&f.base, 4)
+        .await
+        .unwrap());
+    assert!(f
+        .bound
+        .has_ready_discussion_mention(&f.base, 4)
+        .await
+        .unwrap());
+    assert_eq!(f.raw.inspect(ROOT).await.unwrap().pending, 4);
+}
+
 #[tokio::test]
 async fn owned_user_handoff_writes_only_runtime_for_the_exact_committed_input() {
     use bamboo_domain::session::runtime_metadata_access::{
@@ -676,6 +797,57 @@ async fn ordinary_root_input_lease_starts_after_waiting_for_the_writer() {
     assert!(claim.lease.expires_at <= f.root_expires_at);
     f.checkpoint(&claim).await.unwrap();
     assert!(f.raw.was_admitted(ROOT, &f.input.id).await.unwrap());
+}
+
+#[tokio::test]
+async fn root_interjection_claim_skips_ordinary_and_deferred_inputs_under_the_writer() {
+    let f = Fixture::new(LeaseDuration::seconds(60)).await;
+    let consumer = SessionInboxConsumerId::new();
+    for marker in [
+        "session-guidance-after-run",
+        "session-guidance-after-run:other",
+        "session-guidance",
+    ] {
+        let mut input = SessionMessageEnvelope::user_input(ROOT, marker);
+        input.correlation_id = Some(marker.into());
+        f.raw
+            .deliver_with_activation_intent(
+                &input,
+                SessionActivationPolicy::InterruptSpecificWait,
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    assert!(f
+        .bound
+        .claim_root_interjection(ROOT, "wrong-run", &consumer)
+        .await
+        .is_err());
+    let claim = f
+        .bound
+        .claim_root_interjection(ROOT, "run-a", &consumer)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        claim.claim.envelope.correlation_id.as_deref(),
+        Some("session-guidance")
+    );
+    let other = SessionInboxConsumerId::new();
+    assert!(f
+        .bound
+        .claim_root_interjection(ROOT, "run-a", &other)
+        .await
+        .unwrap()
+        .is_none());
+    let ordinary = f
+        .bound
+        .claim_root_input(ROOT, "run-a", None, &other)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ordinary.claim.envelope.id, f.input.id);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

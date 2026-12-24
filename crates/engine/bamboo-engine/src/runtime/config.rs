@@ -469,6 +469,16 @@ pub trait SkillExecutionHost: Send + Sync {
         execution_id: &str,
     ) -> Result<String, bamboo_agent_core::AgentError>;
 
+    /// Hosts may omit automatic suggestions for an explicitly named tool.
+    /// Keep the normal prompt unless the host can still validate ownership.
+    async fn render_direct_tool_prompt(
+        &self,
+        session: &bamboo_agent_core::Session,
+        execution_id: &str,
+    ) -> Result<String, bamboo_agent_core::AgentError> {
+        self.render_skill_prompt(session, execution_id).await
+    }
+
     fn finish(&self, session_id: &str, execution_id: &str);
 }
 
@@ -1206,8 +1216,14 @@ pub struct AgentLoopConfig {
     /// the outgoing request see the same Host facts. Never persisted.
     pub(crate) capability_observations:
         bamboo_orchestration::session_capabilities::HostObservations,
+    pub(crate) team_observer:
+        Option<std::sync::Weak<dyn crate::session_app::child_session::ChildSessionPort>>,
+    pub(crate) prior_team:
+        Vec<crate::session_app::child_completion_coordinator::team_continuity::TeamMember>,
     /// Current round only. A schema cannot prove ownership of exec_command.
     pub(crate) native_exec_guidance: bool,
+    /// Advisory candidate for this round only. Revalidated at request construction.
+    pub(crate) team_recheck: Option<bamboo_orchestration::parent_work::TeamOpportunity>,
     /// Optional Gold observe-only evaluator configuration.
     ///
     /// When `None` or `enabled == false`, Gold evaluation is disabled and the
@@ -1266,12 +1282,9 @@ pub struct AgentLoopConfig {
     /// Re-resolved each round at the tool-schema filter, so disabling/re-enabling a
     /// tool mid-run takes effect on the next round. #136.
     pub(crate) disabled_filter_resolver: Option<DisabledFilterResolver>,
-    /// Server-level usage guidance contributed by the run's tool executor —
-    /// chiefly the `instructions` connected MCP servers return from `initialize`.
-    /// Captured once at config construction (from `ToolExecutor::tool_guidance`)
-    /// and appended to the tool-guide section of the system prompt, so a server's
-    /// own how-to-use notes appear only while that server is loaded for the run.
-    pub(crate) mcp_tool_guidance: Option<String>,
+    /// Resolve usage guidance against the current session and final request
+    /// surface, including changes made by capability discovery or fallback.
+    pub(crate) guidance_executor: Option<Arc<dyn bamboo_agent_core::ToolExecutor>>,
     /// Per-run resource guardrails (issue #221): already resolved — the
     /// per-request override merged over the config-level default (see
     /// [`AgentRuntime::execute`](crate::runtime::runtime::AgentRuntime::execute)).
@@ -1377,7 +1390,10 @@ impl Default for AgentLoopConfig {
             permission_mode: None,
             capability_settings: None,
             capability_observations: Default::default(),
+            team_observer: None,
+            prior_team: Vec::new(),
             native_exec_guidance: false,
+            team_recheck: None,
             gold_config: None,
             guardian_config: None,
             guardian_spawner: None,
@@ -1391,7 +1407,7 @@ impl Default for AgentLoopConfig {
             background_model_resolver: None,
             resume_auxiliary_resolver: None,
             disabled_filter_resolver: None,
-            mcp_tool_guidance: None,
+            guidance_executor: None,
             run_budget: bamboo_config::RunBudgetConfig::default(),
             run_deadline: None,
             counted_loop: None,

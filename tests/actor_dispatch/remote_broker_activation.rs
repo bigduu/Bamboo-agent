@@ -1822,8 +1822,8 @@ async fn fixture(scenario: Scenario) {
     assert_eq!(completed.root_session_id, "remote-root");
     assert!(completed.project_id_meta().is_none());
     assert_eq!(
-        completed.metadata.get("placement").unwrap(),
-        "{\"host\":\"remote\",\"kind\":\"remote\"}"
+        serde_json::from_str::<Value>(completed.metadata.get("placement").unwrap()).unwrap(),
+        json!({"host": "remote", "kind": "remote"})
     );
     turn(&client, &base, &p, 3, 0).await;
     p.hold.store(true, Ordering::SeqCst);

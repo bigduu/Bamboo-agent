@@ -226,7 +226,7 @@ struct IndexedMessage<'a> {
 #[derive(Debug)]
 struct LogicalGroup<'a> {
     messages: Vec<IndexedMessage<'a>>,
-    user_message_id: Option<String>,
+    user_message_id: Option<&'a str>,
     protocol_safe: bool,
     required: bool,
     protected: bool,
@@ -247,13 +247,43 @@ impl<'a> LogicalGroup<'a> {
 
     fn user_turn(message: IndexedMessage<'a>) -> Self {
         Self {
-            user_message_id: Some(message.message.id.clone()),
+            user_message_id: Some(&message.message.id),
             messages: vec![message],
             protocol_safe: true,
             required: false,
             protected: false,
             token_count: 0,
         }
+    }
+}
+
+struct RetainedWindow<'a> {
+    user_turn_count: usize,
+    recent_user_turn_count: usize,
+    oldest_message_id: Option<&'a str>,
+    oldest_user_message_id: Option<&'a str>,
+}
+
+fn retained_window<'a>(
+    groups: &[LogicalGroup<'a>],
+    selected_group_indexes: &HashSet<usize>,
+    min_recent_user_turns: usize,
+) -> RetainedWindow<'a> {
+    let retained = groups
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !selected_group_indexes.contains(index))
+        .map(|(_, group)| group);
+    let mut user_ids = retained.clone().filter_map(|group| group.user_message_id);
+    let user_turn_count = user_ids.clone().count();
+    RetainedWindow {
+        user_turn_count,
+        recent_user_turn_count: user_turn_count.min(min_recent_user_turns),
+        oldest_message_id: retained
+            .flat_map(|group| &group.messages)
+            .min_by_key(|indexed| indexed.session_index)
+            .map(|indexed| indexed.message.id.as_str()),
+        oldest_user_message_id: user_ids.next(),
     }
 }
 
@@ -574,27 +604,11 @@ fn build_retrieval_window_candidate_plan_with_counter(
         });
     }
 
-    let oldest_retained_message_id = groups
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| !selected_group_indexes.contains(index))
-        .flat_map(|(_, group)| group.messages.iter())
-        .min_by_key(|indexed| indexed.session_index)
-        .map(|indexed| indexed.message.id.clone());
-    let oldest_retained_user_message_id = groups
-        .iter()
-        .enumerate()
-        .find(|(index, group)| {
-            !selected_group_indexes.contains(index) && group.user_message_id.is_some()
-        })
-        .and_then(|(_, group)| group.user_message_id.clone());
-    let retained_user_turn_count = groups
-        .iter()
-        .enumerate()
-        .filter(|(index, group)| {
-            !selected_group_indexes.contains(index) && group.user_message_id.is_some()
-        })
-        .count();
+    let retained = retained_window(
+        &groups,
+        &selected_group_indexes,
+        policy.min_recent_user_turns,
+    );
     let mut plan = RetrievalWindowCandidatePlan {
         adaptive_retention,
         archive_message_count: message_ids_to_archive.len(),
@@ -624,10 +638,10 @@ fn build_retrieval_window_candidate_plan_with_counter(
             })
             .count(),
         protected_active_tokens,
-        retained_recent_user_turn_count: retained_user_turn_count.min(policy.min_recent_user_turns),
-        retained_user_turn_count,
-        oldest_retained_message_id,
-        oldest_retained_user_message_id,
+        retained_recent_user_turn_count: retained.recent_user_turn_count,
+        retained_user_turn_count: retained.user_turn_count,
+        oldest_retained_message_id: retained.oldest_message_id.map(str::to_owned),
+        oldest_retained_user_message_id: retained.oldest_user_message_id.map(str::to_owned),
         incomplete_protocol_group_count,
         message_ids_to_archive,
         evidence_sha256: String::new(),
@@ -1145,7 +1159,7 @@ fn validate_active_plan_structure(
     let incomplete_protocol_group_count =
         groups.iter().filter(|group| !group.protocol_safe).count();
 
-    let mut selected_group_indexes = Vec::new();
+    let mut selected_group_indexes = HashSet::new();
     for (group_index, group) in groups.iter().enumerate() {
         let selected_message_count = group
             .messages
@@ -1164,7 +1178,7 @@ fn validate_active_plan_structure(
         if group.protected {
             return Err(RetrievalWindowApplyError::CurrentRequestCandidate);
         }
-        selected_group_indexes.push(group_index);
+        selected_group_indexes.insert(group_index);
     }
 
     if incomplete_protocol_group_count != plan.incomplete_protocol_group_count {
@@ -1178,37 +1192,26 @@ fn validate_active_plan_structure(
             invariant: "archive_group_count",
         });
     }
-    let selected_group_index_set = selected_group_indexes
-        .iter()
-        .copied()
-        .collect::<HashSet<_>>();
     let selected_ids_in_session_order = groups
         .iter()
         .enumerate()
-        .filter(|(index, _)| selected_group_index_set.contains(index))
-        .flat_map(|(_, group)| group.messages.iter())
-        .map(|indexed| indexed.message.id.as_str())
-        .collect::<Vec<_>>();
-    if selected_ids_in_session_order
-        != plan
-            .message_ids_to_archive
-            .iter()
-            .map(String::as_str)
-            .collect::<Vec<_>>()
-    {
+        .filter(|(index, _)| selected_group_indexes.contains(index))
+        .flat_map(|(_, group)| &group.messages)
+        .map(|indexed| &indexed.message.id);
+    if selected_ids_in_session_order.ne(&plan.message_ids_to_archive) {
         return Err(RetrievalWindowApplyError::StalePlan {
             invariant: "candidate_group_order",
         });
     }
 
-    let Some(last_selected_group_index) = selected_group_indexes.last().copied() else {
+    let Some(&last_selected_group_index) = selected_group_indexes.iter().max() else {
         return Err(RetrievalWindowApplyError::IncompleteLogicalGroup);
     };
     if groups
         .iter()
         .enumerate()
         .take(last_selected_group_index + 1)
-        .any(|(index, group)| !group.protected && !selected_group_index_set.contains(&index))
+        .any(|(index, group)| !group.protected && !selected_group_indexes.contains(&index))
     {
         return Err(RetrievalWindowApplyError::StalePlan {
             invariant: "oldest_first_selection",
@@ -1224,46 +1227,24 @@ fn validate_active_plan_structure(
             invariant: "archive_user_turn_count",
         });
     }
-    let retained_user_turn_count = groups
-        .iter()
-        .enumerate()
-        .filter(|(index, group)| {
-            !selected_group_index_set.contains(index) && group.user_message_id.is_some()
-        })
-        .count();
-    if plan.retained_recent_user_turn_count
-        != retained_user_turn_count.min(plan.min_recent_user_turns)
-    {
+    let retained = retained_window(&groups, &selected_group_indexes, plan.min_recent_user_turns);
+    if plan.retained_recent_user_turn_count != retained.recent_user_turn_count {
         return Err(RetrievalWindowApplyError::InconsistentPlan {
             field: "retained_recent_user_turn_count",
         });
     }
-    if retained_user_turn_count != plan.retained_user_turn_count {
+    if retained.user_turn_count != plan.retained_user_turn_count {
         return Err(RetrievalWindowApplyError::StalePlan {
             invariant: "retained_user_turn_count",
         });
     }
 
-    let oldest_retained_message_id = groups
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| !selected_group_index_set.contains(index))
-        .flat_map(|(_, group)| group.messages.iter())
-        .min_by_key(|indexed| indexed.session_index)
-        .map(|indexed| indexed.message.id.as_str());
-    if oldest_retained_message_id != plan.oldest_retained_message_id.as_deref() {
+    if retained.oldest_message_id != plan.oldest_retained_message_id.as_deref() {
         return Err(RetrievalWindowApplyError::StalePlan {
             invariant: "oldest_retained_message_id",
         });
     }
-    let oldest_retained_user_message_id = groups
-        .iter()
-        .enumerate()
-        .find(|(index, group)| {
-            !selected_group_index_set.contains(index) && group.user_message_id.is_some()
-        })
-        .and_then(|(_, group)| group.user_message_id.as_deref());
-    if oldest_retained_user_message_id != plan.oldest_retained_user_message_id.as_deref() {
+    if retained.oldest_user_message_id != plan.oldest_retained_user_message_id.as_deref() {
         return Err(RetrievalWindowApplyError::StalePlan {
             invariant: "oldest_retained_user_message_id",
         });
@@ -1726,9 +1707,13 @@ fn group_rows<'a>(
 }
 
 fn mark_protocol_safety(groups: &mut [LogicalGroup<'_>]) {
-    let mut calls_by_id: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
-    let mut results_by_id: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
+    #[derive(Default)]
+    struct ToolOccurrences {
+        calls: Vec<(usize, usize)>,
+        results: Vec<(usize, usize)>,
+    }
 
+    let mut occurrences: HashMap<&str, ToolOccurrences> = HashMap::new();
     for (group_index, group) in groups.iter_mut().enumerate() {
         let mut pending_call_ids = HashSet::new();
 
@@ -1736,36 +1721,19 @@ fn mark_protocol_safety(groups: &mut [LogicalGroup<'_>]) {
             let message = indexed.message;
             match message.role {
                 Role::Assistant => {
-                    if message.tool_call_id.is_some() {
+                    if message.tool_call_id.is_some() || !pending_call_ids.is_empty() {
                         group.protocol_safe = false;
                     }
-                    let calls = message
-                        .tool_calls
-                        .as_ref()
-                        .filter(|calls| !calls.is_empty());
-                    match calls {
-                        Some(calls) => {
-                            if !pending_call_ids.is_empty() {
-                                group.protocol_safe = false;
-                                pending_call_ids.clear();
-                            }
-                            let mut local_call_ids = HashSet::new();
-                            for call in calls {
-                                if call.id.is_empty() || !local_call_ids.insert(call.id.clone()) {
-                                    group.protocol_safe = false;
-                                }
-                                pending_call_ids.insert(call.id.clone());
-                                calls_by_id
-                                    .entry(call.id.clone())
-                                    .or_default()
-                                    .push((group_index, indexed.session_index));
-                            }
-                        }
-                        None if !pending_call_ids.is_empty() => {
+                    pending_call_ids.clear();
+                    for call in message.tool_calls.iter().flatten() {
+                        if !pending_call_ids.insert(call.id.as_str()) || call.id.is_empty() {
                             group.protocol_safe = false;
-                            pending_call_ids.clear();
                         }
-                        None => {}
+                        occurrences
+                            .entry(&call.id)
+                            .or_default()
+                            .calls
+                            .push((group_index, indexed.session_index));
                     }
                 }
                 Role::Tool => {
@@ -1778,9 +1746,10 @@ fn mark_protocol_safety(groups: &mut [LogicalGroup<'_>]) {
                     }
                     match message.tool_call_id.as_deref() {
                         Some(call_id) if !call_id.is_empty() => {
-                            results_by_id
-                                .entry(call_id.to_string())
+                            occurrences
+                                .entry(call_id)
                                 .or_default()
+                                .results
                                 .push((group_index, indexed.session_index));
                             if !pending_call_ids.remove(call_id) {
                                 group.protocol_safe = false;
@@ -1810,17 +1779,7 @@ fn mark_protocol_safety(groups: &mut [LogicalGroup<'_>]) {
         }
     }
 
-    let call_ids = calls_by_id
-        .keys()
-        .chain(results_by_id.keys())
-        .cloned()
-        .collect::<HashSet<_>>();
-    for call_id in call_ids {
-        let calls = calls_by_id.get(&call_id).map(Vec::as_slice).unwrap_or(&[]);
-        let results = results_by_id
-            .get(&call_id)
-            .map(Vec::as_slice)
-            .unwrap_or(&[]);
+    for ToolOccurrences { calls, results } in occurrences.values() {
         let valid = calls.len() == 1
             && results.len() == 1
             && calls[0].0 == results[0].0
@@ -1829,9 +1788,7 @@ fn mark_protocol_safety(groups: &mut [LogicalGroup<'_>]) {
             continue;
         }
         for (group_index, _) in calls.iter().chain(results.iter()) {
-            if let Some(group) = groups.get_mut(*group_index) {
-                group.protocol_safe = false;
-            }
+            groups[*group_index].protocol_safe = false;
         }
     }
 }
@@ -2407,6 +2364,26 @@ mod tests {
                 incomplete_protocol_group_count: 1,
             }
         );
+    }
+
+    #[test]
+    fn reused_call_id_protects_both_complete_turns() {
+        let mut session = Session::new("reused-call", "test-model");
+        session.messages = vec![
+            user("first", 5),
+            tool_call("read", "shared", 5, "Read"),
+            tool_result("one", "shared", 5),
+            user("second", 5),
+            tool_call("retry", "shared", 5, "Read"),
+            tool_result("two", "shared", 5),
+            user("eligible", 30),
+            user("request", 10),
+        ];
+
+        let plan = plan_with_counter(&session, 50, 1, 0).unwrap();
+        assert_eq!(plan.message_ids_to_archive, ["eligible"]);
+        assert_eq!(plan.incomplete_protocol_group_count, 2);
+        assert_eq!(plan.protected_active_tokens, 40);
     }
 
     #[test]

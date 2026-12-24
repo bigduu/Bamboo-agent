@@ -62,6 +62,12 @@ Each run uses the session's current model, workspace, and permissions. If
 the session is busy or waiting for input, one scheduled run becomes due when
 the session is free. Missed occurrences do not accumulate.
 
+You can send messages during a scheduled run. Choose `after_round` to
+interject before the next model call, including after a tool finishes. This
+does not interrupt a model call already in progress. Choose `after_run` to
+wait for the scheduled run to finish. You can leave the timer running in
+either case.
+
 Ask “When will the loop run next?”, “Stop this loop”, or “Resume this loop”
 to manage it conversationally. The commands below do the same directly.
 

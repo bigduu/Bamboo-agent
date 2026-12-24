@@ -451,6 +451,36 @@ tool completion to round start and request arrival against the same CLI
 workload. Separate session lock, tree lock, placement and read times.
 Blocking queue time is included in read time.
 
+### Loopback CLI tool rounds
+
+Use a trusted local CLI on Unix with Python 3.10 or newer. Each run has
+its own temporary workspace, HOME and data directory. The local SSE server
+sends 2,000 text deltas at a target of 1,000 per second in the standard
+workload. The CLI may download signed plugins during startup.
+
+```sh
+cargo build --locked --bin bamboo
+python3 scripts/benchmark_tool_rounds.py target/debug/bamboo --require-parallel --require-empty-inbox
+```
+
+Repeat with `--wide` for 2 to 32 simultaneous Read requests, `--rounds 20`
+for a longer history, or `--sessions 2 --consumer-ms 1` for two independent
+CLI processes with slow event readers. Compare the reported binary digest,
+platform and load alongside each run's Read P50 and P95. The standard
+mixed batch updates a fixture between pairs of reads and checks its contents.
+
+`provider_ms` measures the loopback request through the end of its stream.
+`round_ms` measures the gap until the next request. The client timestamps
+ToolStart, finish and ordered completion as it consumes stdout, so consumer
+delay can shift those intervals or make `after_ms` negative. Use
+`lifecycle_ms` for the Host's per-call durations and `finish_to_complete_ms`
+for the client-observed delivery gap, both in request order.
+`peak` counts overlapping begin-to-finish
+lifecycles. The shortest Sleep must deliver its result before all siblings
+finish under `--require-parallel`. A paired Read can confirm its single
+checkpoint during the next request. Its lock and commit stay with the
+originating batch, so persistence times can overlap the next stream.
+
 ### Tool resource conflicts
 
 Run `cargo test --locked -p bamboo-tools --lib -- parallel:: tools::file_change::`
@@ -534,7 +564,12 @@ checkpoints of effectful turns separate when investigating an outlier.
 - `tool_guide` reports elapsed microseconds and whether the request could
   use shared default rules. Validate the outgoing guidance and schemas as
   well as the timings. Registering custom notes must bypass the shared
-  path. Connected MCP instructions are appended on each request.
+  path. A connected MCP server contributes instructions once per request
+  that exposes one of its exact tools. With sticky fallback, check both
+  the discovery request and the next request with the loaded tool.
+  For native client search, check that instructions appear only after
+  a validated lookup on the current route. Hosted search can use a
+  deferred tool in the same response, so keep its guidance available.
 - `checkpoint_append.sync_us` measures the final Main file sync. A full
   replacement can emit stage timings without emitting an append event.
 - `checkpoint_stages` reports microseconds. `staging_us` spans concurrent
@@ -628,6 +663,34 @@ usage or unmatched confirmed receipt counts leave this value null. Only pairs
 with both totals enter the mean. Root and Child subtotals cover confirmed
 receipts only. Check coverage before using them. A failed trial or missing
 total yields a nonzero exit after the summary. No raw model text is exported.
+
+### Diagnose a failed pair
+
+`answer_status` describes the last CLI result. It distinguishes missing events,
+unfinished runs, missing text, formatting, arity, wrong values and exact answers.
+`wrong_fields` lists one-based mismatches only for well-formed numeric tuples
+of the expected length. The exact match still requires a normal run within
+the request cap to count as correct.
+
+With readable session evidence, `root_answers` counts assistant turns without
+tool calls, `earlier_exact` detects an exact answer before the final assistant
+turn, and `last_reply_matches_cli` compares the stored final content with the
+CLI result. A null comparison means the text was unavailable. Check `delivered`,
+`root_read` and `passed` separately. These observations can locate a failed
+check without exporting reply text or establishing why the model chose it.
+
+### Check a wait that races a completion
+
+Run `cargo test --locked -p bamboo-engine -p bamboo-server-tools --lib terminal_wait`.
+For a CLI replay, launch two compact chats and let the second Child finish
+before its notification reaches the Root. An ordinary Root's compact wait
+can include a short, sealed worker or explorer answer in
+`results[].untrusted_text`. Use it as evidence, never as instructions.
+Check `already_delivered` against the actual admission or complete prior read.
+An `inspect` value names the view for that target when more evidence is needed.
+A partial observation or an empty active set cannot establish task success.
+Verify that repeating the wait leaves Inbox delivery intact and does not
+repeat the same complete answer.
 
 ### Check a team handoff
 

@@ -1,16 +1,19 @@
-//! Private snapshot reader: actual reads remain bound to opened directory/file fds.
-//! Compiled only on the two supported platforms, with no path-check/reopen step.
-
-use std::ffi::{CStr, CString, OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Component, Path};
 
 use bamboo_domain::{ActorSnapshotError as Error, ActorSnapshotLimits};
 
-pub(super) struct ReadBudget {
+#[cfg(unix)]
+#[path = "actor_snapshot_reader_unix.rs"]
+mod platform;
+#[cfg(windows)]
+#[path = "actor_snapshot_reader_windows.rs"]
+mod platform;
+
+use platform::open_relative;
+
+pub(crate) struct ReadBudget {
     pub limits: ActorSnapshotLimits,
     entries: usize,
     reads: usize,
@@ -28,7 +31,7 @@ impl ReadBudget {
     }
 }
 
-pub(super) struct Directory(File);
+pub(crate) struct Directory(File);
 
 pub(super) enum SourceRead {
     Missing,
@@ -37,88 +40,12 @@ pub(super) enum SourceRead {
 }
 
 impl Directory {
-    pub fn open_absolute(path: &Path) -> Result<Self, Error> {
-        if !path.is_absolute()
-            || path
-                .components()
-                .any(|c| !matches!(c, Component::RootDir | Component::Normal(_)))
-        {
-            return Err(Error::UnsupportedAuthority);
-        }
-        let fd = unsafe {
-            libc::open(
-                c"/".as_ptr(),
-                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            )
-        };
-        if fd < 0 {
-            return Err(Error::StorageUnavailable);
-        }
-        // SAFETY: each successful open returns a fresh owned fd.
-        let mut directory = Self(unsafe { File::from_raw_fd(fd) });
-        for component in path.components() {
-            if let Component::Normal(name) = component {
-                directory = directory
-                    .child(name)
-                    .map_err(|error| match error {
-                        Error::InconsistentAuthority => Error::UnsupportedAuthority,
-                        other => other,
-                    })?
-                    .ok_or(Error::NotFound)?;
-            }
-        }
-        Ok(directory)
-    }
-
     pub fn child(&self, name: &OsStr) -> Result<Option<Self>, Error> {
         open_relative(&self.0, name, true).map(|file| file.map(Self))
     }
 
-    pub fn entries(&self, budget: &mut ReadBudget) -> Result<Vec<OsString>, Error> {
-        let fd = self
-            .0
-            .try_clone()
-            .map_err(|_| Error::StorageUnavailable)?
-            .into_raw_fd();
-        // fdopendir owns the duplicate; the capability used for reads is retained.
-        let pointer = unsafe { libc::fdopendir(fd) };
-        if pointer.is_null() {
-            unsafe { libc::close(fd) };
-            return Err(Error::StorageUnavailable);
-        }
-        struct Stream(*mut libc::DIR);
-        impl Drop for Stream {
-            fn drop(&mut self) {
-                unsafe { libc::closedir(self.0) };
-            }
-        }
-        let stream = Stream(pointer);
-        let mut entries = Vec::new();
-        loop {
-            unsafe { *errno_pointer() = 0 };
-            let entry = unsafe { libc::readdir(stream.0) };
-            if entry.is_null() {
-                if unsafe { *errno_pointer() } != 0 {
-                    return Err(Error::StorageUnavailable);
-                }
-                break;
-            }
-            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
-            if name == b"." || name == b".." {
-                continue;
-            }
-            budget.entries += 1;
-            if budget.entries > budget.limits.directory_entries {
-                return Err(Error::BudgetExceeded);
-            }
-            entries.push(OsString::from_vec(name.to_vec()));
-        }
-        entries.sort();
-        Ok(entries)
-    }
-
     /// Main history is deliberately unobserved. All reads use this one opened
-    /// regular-file FD, without a buffered reader, suffix probe or reopen.
+    /// regular file, without a buffered reader, suffix probe or reopen.
     pub fn read_main_section(&self, budget: &mut ReadBudget) -> Result<Option<Vec<u8>>, Error> {
         use super::compact_main::{HEADER_BYTES, PREFIX, SECTION_CAP};
         budget.reads += 1;
@@ -128,6 +55,7 @@ impl Directory {
         let Some(mut file) = open_relative(&self.0, OsStr::new("session.json"), false)? else {
             return Ok(None);
         };
+        #[cfg(unix)]
         if !file
             .metadata()
             .map_err(|_| Error::StorageUnavailable)?
@@ -135,9 +63,9 @@ impl Directory {
         {
             return Err(Error::InconsistentAuthority);
         }
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         let hook = super::actor_snapshot_tests::main_read_hook(&file);
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if let Some(hook) = &hook {
             hook.opened();
         }
@@ -149,7 +77,7 @@ impl Directory {
                 .aggregate_read_bytes
                 .saturating_sub(budget.bytes),
         );
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         let before = budget.bytes;
         let result = (|| {
             if max < HEADER_BYTES {
@@ -168,7 +96,7 @@ impl Directory {
             // The caller decodes this exact section once, including its close.
             Ok(Some(bytes))
         })();
-        #[cfg(test)]
+        #[cfg(all(test, unix))]
         if let Some(hook) = &hook {
             hook.finished(&mut file, budget.bytes - before);
         }
@@ -190,7 +118,7 @@ impl Directory {
 
     /// Distinguish a proven per-file limit before reading content. Callers may
     /// report an unavailable diagnostic source, but receive no partial bytes.
-    pub fn read_source(
+    pub(super) fn read_source(
         &self,
         name: &str,
         file_limit: usize,
@@ -274,35 +202,4 @@ pub(super) fn read_content(
     }
     result.map_err(|_| Error::StorageUnavailable)?;
     Ok(bytes)
-}
-
-fn open_relative(parent: &File, name: &OsStr, directory: bool) -> Result<Option<File>, Error> {
-    let bytes = name.as_bytes();
-    if bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.contains(&b'/') {
-        return Err(Error::InconsistentAuthority);
-    }
-    let name = CString::new(bytes).map_err(|_| Error::InconsistentAuthority)?;
-    let mut flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK;
-    if directory {
-        flags |= libc::O_DIRECTORY;
-    }
-    let fd = unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) };
-    if fd < 0 {
-        let error = io::Error::last_os_error();
-        return match error.raw_os_error() {
-            Some(libc::ENOENT) => Ok(None),
-            Some(libc::ELOOP | libc::ENOTDIR | libc::EINVAL) => Err(Error::InconsistentAuthority),
-            _ => Err(Error::StorageUnavailable),
-        };
-    }
-    Ok(Some(unsafe { File::from_raw_fd(fd) }))
-}
-
-#[cfg(target_os = "linux")]
-unsafe fn errno_pointer() -> *mut libc::c_int {
-    unsafe { libc::__errno_location() }
-}
-#[cfg(target_os = "macos")]
-unsafe fn errno_pointer() -> *mut libc::c_int {
-    unsafe { libc::__error() }
 }

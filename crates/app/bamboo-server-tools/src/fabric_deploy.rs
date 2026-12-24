@@ -282,14 +282,15 @@ pub struct FabricDeployer {
 /// Auto-recovery state for one node (see [`FabricDeployer::recovery_decision`]).
 #[derive(Default)]
 struct RecoveryState {
+    /// A replacement worker starts with an independent retry budget.
+    worker_id: Option<String>,
+    deployed_at: Option<String>,
     /// Consecutive Unreachable observations (the debounce counter).
     consecutive_unreachable: u32,
     /// Redeploy attempts made this outage.
     attempts: u32,
     /// Earliest time the next attempt may fire (exponential backoff gate).
     next_eligible: Option<tokio::time::Instant>,
-    /// Set once the attempt cap is hit + the node marked Failed (don't repeat).
-    gave_up: bool,
     /// A redeploy is currently running — don't launch an overlapping one (a slow
     /// SSH deploy can outlast the sweep interval).
     in_flight: bool,
@@ -711,7 +712,7 @@ impl FabricDeployer {
             "cluster-fabric deploy",
             tokio::spawn(async move {
                 deployer
-                    .deploy_at_revision_inner(&node_id, echo, expected_revision)
+                    .deploy_at_revision_inner(&node_id, echo, expected_revision, None)
                     .await
             }),
         )
@@ -723,6 +724,7 @@ impl FabricDeployer {
         node_id: &str,
         echo: bool,
         expected_revision: u64,
+        recovery: Option<(u32, &NodeState)>,
     ) -> FabricResult<FabricActionResult<NodeState>> {
         let _io = self.config_io_lock.lock().await;
         let action_snapshot = self.snapshot_locked(expected_revision).await?;
@@ -733,6 +735,12 @@ impl FabricDeployer {
                 cfg.subagents().broker.clone(),
             )
         };
+        // Recheck under the deployment lock, before replacing any worker.
+        if let Some((_, observed)) = recovery {
+            if !Self::can_recover(&node, observed) {
+                return Err(FabricError::Internal("recovery superseded".into()));
+            }
+        }
         if !node.enabled {
             return Err(FabricError::BadRequest(format!(
                 "Node '{node_id}' is disabled"
@@ -832,6 +840,10 @@ impl FabricDeployer {
             .section
             .revision;
 
+        if recovery.is_none() {
+            self.recovery.lock().await.remove(node_id);
+        }
+
         // Release any prior worker FIRST so its reverse tunnel frees the broker
         // port before the new deploy requests the same forward. Remove under the
         // lock, shut down outside it: shutdown is graceful now (SIGTERM + drain
@@ -858,7 +870,7 @@ impl FabricDeployer {
                         .cluster_fabric
                         .node_mut(node_id)
                         .ok_or_else(|| FabricError::NotFound(format!("Node '{node_id}'")))?;
-                    node.state = Some(failed);
+                    node.state = Some(Self::deployment_failure(failed, recovery));
                     Ok(())
                 })
                 .await?;
@@ -947,7 +959,7 @@ impl FabricDeployer {
                     .cluster_fabric
                     .node_mut(node_id)
                     .ok_or_else(|| FabricError::NotFound(format!("Node '{node_id}'")))?;
-                node.state = Some(failed);
+                node.state = Some(Self::deployment_failure(failed, recovery));
                 Ok(())
             })
             .await?;
@@ -1085,6 +1097,7 @@ impl FabricDeployer {
             outcome @ (Ok(_) | Err(FabricError::Committed(_))) => outcome,
             Err(error) => return Err(error),
         };
+        self.recovery.lock().await.remove(node_id);
         // The durable CAS succeeds before the external worker is affected.
         // Remove under the registry lock and shut down outside that lock; the
         // configuration guard remains held so no later lifecycle mutation can
@@ -1292,7 +1305,12 @@ impl FabricDeployer {
         let next = NodeState {
             status: new_status,
             last_health: Some(chrono::Utc::now().to_rfc3339()),
-            last_error: new_error,
+            // Keep the launch diagnostic across repeated missed probes.
+            last_error: if from == NodeStatus::Unreachable && !alive {
+                live.last_error.clone().or(new_error)
+            } else {
+                new_error
+            },
             ..live.clone()
         };
         if from != new_status {
@@ -1364,6 +1382,35 @@ impl FabricDeployer {
         Ok(next)
     }
 
+    fn can_recover(node: &Node, observed: &NodeState) -> bool {
+        node.enabled
+            && node.deploy.auto_recover
+            && observed.status == NodeStatus::Unreachable
+            && node.state.as_ref().is_some_and(|current| {
+                current.status == NodeStatus::Unreachable
+                    && current.worker_id == observed.worker_id
+                    && current.deployed_at == observed.deployed_at
+            })
+    }
+
+    // Only a monitor-initiated launch or presence failure can remain
+    // probeable. Manual deployments keep their original terminal result.
+    fn deployment_failure(mut failed: NodeState, recovery: Option<(u32, &NodeState)>) -> NodeState {
+        if let Some((attempt, observed)) = recovery {
+            if attempt < RECOVERY_MAX_ATTEMPTS {
+                failed.status = NodeStatus::Unreachable;
+                failed.worker_id.clone_from(&observed.worker_id);
+                failed.deployed_at.clone_from(&observed.deployed_at);
+            } else {
+                let reason = failed.last_error.unwrap_or_default();
+                failed.last_error = Some(format!(
+                    "auto-recover gave up after {attempt} attempts: {reason}"
+                ));
+            }
+        }
+        failed
+    }
+
     /// Node ids whose persisted status is Running or Unreachable — the set the
     /// health monitor sweeps.
     async fn monitored_node_ids(&self) -> Vec<String> {
@@ -1392,19 +1439,26 @@ impl FabricDeployer {
             self.recovery.lock().await.remove(node_id);
             return None;
         }
-        let auto = {
-            let cfg = self.config.read().await;
-            cfg.cluster_fabric
-                .node(node_id)
-                .map(|n| n.deploy.auto_recover)
-                .unwrap_or(false)
-        };
-        if !auto {
+        let eligible = self
+            .config
+            .read()
+            .await
+            .cluster_fabric
+            .node(node_id)
+            .is_some_and(|node| Self::can_recover(node, state));
+        let mut map = self.recovery.lock().await;
+        if !eligible {
+            map.remove(node_id);
             return None;
         }
-
-        let mut map = self.recovery.lock().await;
         let rs = map.entry(node_id.to_string()).or_default();
+        if rs.worker_id != state.worker_id || rs.deployed_at != state.deployed_at {
+            *rs = RecoveryState {
+                worker_id: state.worker_id.clone(),
+                deployed_at: state.deployed_at.clone(),
+                ..Default::default()
+            };
+        }
         rs.consecutive_unreachable = rs.consecutive_unreachable.saturating_add(1);
         if rs.consecutive_unreachable < RECOVERY_DEBOUNCE {
             return None; // ride out a blip before touching a live node
@@ -1413,16 +1467,14 @@ impl FabricDeployer {
             return None; // a redeploy is still running — don't overlap it
         }
         if rs.attempts >= RECOVERY_MAX_ATTEMPTS {
-            let first_give_up = !rs.gave_up;
-            rs.gave_up = true;
             drop(map);
-            if first_give_up {
-                self.mark_failed(
-                    node_id,
-                    &format!("auto-recover gave up after {RECOVERY_MAX_ATTEMPTS} attempts"),
-                )
-                .await;
-            }
+            self.mark_failed(
+                node_id,
+                state,
+                self.current_cluster_revision().await.ok()?,
+                &format!("auto-recover gave up after {RECOVERY_MAX_ATTEMPTS} attempts"),
+            )
+            .await;
             return None;
         }
         if let Some(t) = rs.next_eligible {
@@ -1451,29 +1503,57 @@ impl FabricDeployer {
         Duration::from_secs((10u64 << shift).min(300))
     }
 
-    /// Persist a node as `Failed` with `reason`, preserving its other engine fields.
-    async fn mark_failed(&self, node_id: &str, reason: &str) {
-        let current = {
-            let cfg = self.config.read().await;
-            cfg.cluster_fabric
-                .node(node_id)
-                .and_then(|n| n.state.clone())
-                .unwrap_or_default()
-        };
-        let failed = NodeState {
-            status: NodeStatus::Failed,
-            last_error: Some(reason.to_string()),
-            ..current
-        };
-        if let Err(e) = self.persist_state(node_id, Some(failed)).await {
-            tracing::warn!(node = node_id, error = %e, "failed to persist Failed state");
+    /// Finalize only the still-unreachable worker observed by this sweep.
+    async fn mark_failed(
+        &self,
+        node_id: &str,
+        observed: &NodeState,
+        expected_revision: u64,
+        reason: &str,
+    ) {
+        let id = node_id.to_owned();
+        let observed = observed.clone();
+        let reason = reason.to_owned();
+        let result = self
+            .persist_node_update_at_revision(expected_revision, move |config| {
+                let node = config
+                    .cluster_fabric
+                    .node_mut(&id)
+                    .filter(|node| Self::can_recover(node, &observed))
+                    .ok_or_else(|| FabricError::Internal("recovery superseded".into()))?;
+                let state = node.state.get_or_insert_default();
+                state.status = NodeStatus::Failed;
+                state.last_error = Some(reason);
+                Ok(())
+            })
+            .await;
+        if let Err(error) = result {
+            tracing::warn!(node = node_id, %error, "failed to persist recovery result");
         }
-        tracing::warn!(
-            audit = "cluster_fabric.recover",
-            node = node_id,
-            reason,
-            "auto-recover exhausted → Failed",
-        );
+    }
+
+    async fn recover_worker(
+        &self,
+        node_id: &str,
+        state: &NodeState,
+        attempt: u32,
+        revision: u64,
+    ) -> FabricResult<NodeState> {
+        let result = self
+            .deploy_at_revision_inner(node_id, false, revision, Some((attempt, state)))
+            .await;
+        // Invalid deployment settings require an operator change.
+        if let Err(FabricError::BadRequest(reason)) = &result {
+            self.mark_failed(
+                node_id,
+                state,
+                revision,
+                &format!("auto-recover stopped: {reason}"),
+            )
+            .await;
+        }
+        self.clear_recovery_in_flight(node_id).await;
+        result.map(|action| action.value)
     }
 
     /// Spawn the background health monitor: every `cluster_fabric.health_interval`
@@ -1503,6 +1583,10 @@ impl FabricDeployer {
                                 // deploy doesn't stall other nodes' health checks;
                                 // the backoff gate was already advanced, so the next
                                 // tick won't re-trigger until it elapses.
+                                let Ok(revision) = self.current_cluster_revision().await else {
+                                    self.clear_recovery_in_flight(&id).await;
+                                    continue;
+                                };
                                 let this = self.clone();
                                 let node = id.clone();
                                 tokio::spawn(async move {
@@ -1512,7 +1596,10 @@ impl FabricDeployer {
                                         attempt,
                                         "auto-recovering unreachable node",
                                     );
-                                    match this.deploy(&node, false).await {
+                                    match this
+                                        .recover_worker(&node, &state, attempt, revision)
+                                        .await
+                                    {
                                         Ok(_) => tracing::info!(
                                             node = %node,
                                             attempt,
@@ -1525,7 +1612,6 @@ impl FabricDeployer {
                                             "auto-recover redeploy failed"
                                         ),
                                     }
-                                    this.clear_recovery_in_flight(&node).await;
                                 });
                             }
                         }
@@ -1537,6 +1623,7 @@ impl FabricDeployer {
     }
 
     /// Persist an engine-owned node state against a specific section revision.
+    #[cfg(test)]
     async fn persist_state_at_revision(
         &self,
         node_id: &str,
@@ -1553,18 +1640,6 @@ impl FabricDeployer {
             Ok(())
         })
         .await
-    }
-
-    /// Internal monitor/recovery writes adopt the current cluster revision at
-    /// the moment the mutation begins and still use the same durable CAS path.
-    async fn persist_state(
-        &self,
-        node_id: &str,
-        state: Option<NodeState>,
-    ) -> FabricResult<FabricCommitSnapshot> {
-        let expected_revision = self.current_cluster_revision().await?;
-        self.persist_state_at_revision(node_id, state, expected_revision)
-            .await
     }
 }
 
@@ -2068,6 +2143,13 @@ mod lifecycle_persistence_tests {
     }
 
     fn modular_running_fixture(bamboo_bin: &str) -> ModularFixture {
+        modular_running_fixture_with_recovery(bamboo_bin, false)
+    }
+
+    fn modular_running_fixture_with_recovery(
+        bamboo_bin: &str,
+        auto_recover: bool,
+    ) -> ModularFixture {
         modular_fixture_with_node(
             bamboo_bin,
             Node {
@@ -2075,7 +2157,10 @@ mod lifecycle_persistence_tests {
                 label: "node".to_string(),
                 placement: NodePlacement::Local,
                 trust_level: TrustLevel::Trusted,
-                deploy: DeployProfile::default(),
+                deploy: DeployProfile {
+                    auto_recover,
+                    ..Default::default()
+                },
                 state: Some(NodeState {
                     status: NodeStatus::Running,
                     worker_id: Some("cluster-node-n1".to_string()),
@@ -3118,6 +3203,116 @@ mod lifecycle_persistence_tests {
                 .status,
             NodeStatus::Stopped
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn monitor_retries_a_failed_launch_after_the_worker_returns() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (endpoint, _broker_dir) = start_broker().await;
+        let bin = tempfile::tempdir().unwrap();
+        let executable = bin.path().join("worker");
+        let fixture = modular_running_fixture_with_recovery(executable.to_str().unwrap(), true);
+        {
+            let mut cfg = fixture.config.write().await;
+            cfg.cluster_fabric.health_interval_secs = Some(1);
+            cfg.subagents_mut().broker.as_mut().unwrap().endpoint = endpoint.clone();
+        }
+        let monitor = fixture
+            .deployer
+            .clone()
+            .spawn_health_monitor()
+            .await
+            .unwrap();
+        let snapshot = || fixture.facade.registry().cluster_fabric.snapshot();
+        let state = || snapshot().data.0.node("n1").unwrap().state.clone().unwrap();
+        tokio::time::timeout(Duration::from_secs(45), async {
+            while snapshot().revision < 4 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("two missed probes and a failed launch");
+        assert_eq!(state().status, NodeStatus::Unreachable);
+        assert!(state().last_error.as_deref().unwrap().contains("spawn"));
+        assert_eq!(fixture.deployer.recovery.lock().await["n1"].attempts, 1);
+
+        // Supply the executable, then register the test broker client only
+        // after the second launch, so a probe alone cannot report recovery.
+        std::fs::write(&executable, "#!/bin/sh\ncat >/dev/null\n").unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        tokio::time::timeout(Duration::from_secs(45), async {
+            while fixture.registry.lock().await.is_empty() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("retry after the first backoff");
+        assert_eq!(fixture.deployer.recovery.lock().await["n1"].attempts, 2);
+        let _worker = join_expected_worker(&fixture, &endpoint).await;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while state().status != NodeStatus::Running {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("the monitor publishes the recovered worker");
+        monitor.abort();
+        assert!(state().last_error.is_none());
+        assert_eq!(snapshot().revision, 6);
+        fixture.deployer.stop("n1").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn recovery_exhaustion_persists_the_final_launch_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("missing");
+        let fixture = modular_running_fixture_with_recovery(bin.to_str().unwrap(), true);
+        let d = &fixture.deployer;
+        let mut observed = NodeState {
+            status: NodeStatus::Unreachable,
+            worker_id: Some("node-n1".into()),
+            deployed_at: Some(chrono::Utc::now().to_rfc3339()),
+            ..Default::default()
+        };
+        d.persist_state_at_revision("n1", Some(observed.clone()), 1)
+            .await
+            .unwrap();
+        for attempt in 1..=RECOVERY_MAX_ATTEMPTS {
+            let revision = d.current_cluster_revision().await.unwrap();
+            assert!(d
+                .recover_worker("n1", &observed, attempt, revision)
+                .await
+                .is_err());
+            let cfg = fixture.config.read().await;
+            let current = cfg
+                .cluster_fabric
+                .node("n1")
+                .unwrap()
+                .state
+                .clone()
+                .unwrap();
+            if attempt < RECOVERY_MAX_ATTEMPTS {
+                assert_eq!(current.status, NodeStatus::Unreachable);
+                assert_eq!(current.worker_id, observed.worker_id);
+                assert_eq!(current.deployed_at, observed.deployed_at);
+            }
+            observed = current;
+        }
+        let reopened = ConfigFacade::open(fixture._data_dir.path()).unwrap();
+        let config = reopened.effective_config();
+        let saved = config
+            .cluster_fabric
+            .node("n1")
+            .unwrap()
+            .state
+            .as_ref()
+            .unwrap();
+        assert_eq!(saved.status, NodeStatus::Failed);
+        let message = saved.last_error.as_deref().unwrap();
+        assert!(message.contains("gave up after 3 attempts") && message.contains("spawn"));
+        assert!(d.monitored_node_ids().await.is_empty());
     }
 
     #[tokio::test]
@@ -4484,6 +4679,62 @@ mod recovery_tests {
             .as_deref()
             .unwrap_or_default()
             .contains("gave up"));
+    }
+
+    #[tokio::test]
+    async fn queued_recovery_cannot_replace_a_changed_or_stopped_worker() {
+        let changes: [fn(&mut Node); 5] = [
+            |node| node.enabled = false,
+            |node| node.deploy.auto_recover = false,
+            |node| node.state.as_mut().unwrap().status = NodeStatus::Stopped,
+            |node| node.state.as_mut().unwrap().worker_id = Some("other".into()),
+            |node| node.state.as_mut().unwrap().deployed_at = Some("newer".into()),
+        ];
+        for change in changes {
+            let (d, _dir) = deployer(vec![recoverable_node("a")]);
+            let observed = unreachable();
+            assert_eq!(d.recovery_decision("a", &observed).await, None);
+            assert_eq!(d.recovery_decision("a", &observed).await, Some(1));
+            let updated = {
+                let mut cfg = d.config.write().await;
+                let node = cfg.cluster_fabric.node_mut("a").unwrap();
+                change(node);
+                node.clone()
+            };
+            // This fixture has a constant revision. Rechecking the node is essential.
+            let error = d.recover_worker("a", &observed, 1, 0).await.unwrap_err();
+            assert!(error.to_string().contains("superseded"));
+            assert_eq!(d.recovery_decision("a", &observed).await, None);
+            assert!(!d.recovery.lock().await.contains_key("a"));
+            assert_eq!(
+                d.config.read().await.cluster_fabric.node("a"),
+                Some(&updated)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn invalid_recovery_configuration_is_terminal() {
+        let (d, _dir) = deployer(vec![recoverable_node("a")]);
+        let error = d
+            .recover_worker("a", &unreachable(), 1, 0)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, FabricError::BadRequest(_)));
+        let cfg = d.config.read().await;
+        let state = cfg
+            .cluster_fabric
+            .node("a")
+            .unwrap()
+            .state
+            .as_ref()
+            .unwrap();
+        assert_eq!(state.status, NodeStatus::Failed);
+        assert!(state
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("No broker configured"));
     }
 
     #[tokio::test]

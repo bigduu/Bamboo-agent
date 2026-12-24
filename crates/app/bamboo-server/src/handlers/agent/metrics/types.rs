@@ -346,58 +346,6 @@ mod tests {
         assert_eq!(query.model, Some("claude-3".to_string()));
         assert_eq!(query.limit, Some(100));
     }
-
-    #[test]
-    fn test_metrics_summary_query_debug() {
-        let query = MetricsSummaryQuery {
-            start_date: None,
-            end_date: None,
-            model: None,
-        };
-
-        let debug_str = format!("{:?}", query);
-        assert!(debug_str.contains("MetricsSummaryQuery"));
-    }
-
-    #[test]
-    fn test_metrics_sessions_query_debug() {
-        let query = MetricsSessionsQuery {
-            start_date: None,
-            end_date: None,
-            model: None,
-            limit: None,
-        };
-
-        let debug_str = format!("{:?}", query);
-        assert!(debug_str.contains("MetricsSessionsQuery"));
-    }
-
-    #[test]
-    fn test_metrics_daily_query_debug() {
-        let query = MetricsDailyQuery {
-            days: Some(7),
-            end_date: None,
-            model: None,
-            granularity: Some("daily".to_string()),
-        };
-
-        let debug_str = format!("{:?}", query);
-        assert!(debug_str.contains("MetricsDailyQuery"));
-    }
-
-    #[test]
-    fn test_forward_metrics_query_debug() {
-        let query = ForwardMetricsQuery {
-            start_date: None,
-            end_date: None,
-            endpoint: None,
-            model: None,
-            limit: None,
-        };
-
-        let debug_str = format!("{:?}", query);
-        assert!(debug_str.contains("ForwardMetricsQuery"));
-    }
 }
 
 /// Combined aggregate metrics from both chat and forward sources

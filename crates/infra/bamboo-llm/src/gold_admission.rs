@@ -176,6 +176,10 @@ impl LLMProvider for GuardedGoldProvider {
     async fn vision_support_override(&self, model: &str) -> Option<bool> {
         self.delegate.vision_support_override(model).await
     }
+    async fn uses_client_tool_search(&self) -> bool {
+        self.delegate.uses_client_tool_search().await
+    }
+
     async fn capability_loading_mode(
         &self,
         model: &str,

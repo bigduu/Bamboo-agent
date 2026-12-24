@@ -48,7 +48,7 @@ pub use bamboo_config::{
 pub(crate) use bamboo_config::{magpie_handoff_available, spawn_magpie_follow};
 pub use cluster_fabric::{
     create_cluster, create_node, delete_cluster, delete_node, get_node, list_nodes, node_deploy,
-    node_logs, node_status, node_stop, node_test, update_cluster, update_node,
+    node_logs, node_status, node_stop, node_test, pool_decision, update_cluster, update_node,
 };
 pub use config_share::config_share_routes;
 pub use env_vars::{delete_env_var, list_env_vars, replace_env_vars, upsert_env_var};

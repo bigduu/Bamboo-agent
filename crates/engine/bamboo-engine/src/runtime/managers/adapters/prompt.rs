@@ -43,8 +43,9 @@ impl PromptManager for DefaultPromptManager {
             crate::runtime::runner::session_setup::prompt_setup::build_tool_guide_context(
                 config,
                 &tool_schemas,
+                &tool_schemas,
                 base_prompt,
-                &session.id,
+                session,
                 &activated,
             );
 

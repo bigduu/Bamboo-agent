@@ -93,4 +93,4 @@ flowchart TD
     Remote --> Checkout["Verify the assigned Git checkout"]
 ```
 
-The host owns Child identity and history. In the fixed remote setup, the broker routes messages and the worker checks its checkout before execution. [Remote topology and setup](./design/architecture-overview.md) · [Fixed remote acceptance](../tests/actor_dispatch/remote_broker_activation.rs) · [Server deployment](./guides/DEPLOY.md)
+The host owns Child identity and history. In the fixed remote setup, the broker routes messages and the worker checks its checkout before execution. [Remote sub-agent source and tests](./README.md#remote-sub-agents) · [Fixed remote acceptance](../tests/actor_dispatch/remote_broker_activation.rs) · [Server deployment](./guides/DEPLOY.md)

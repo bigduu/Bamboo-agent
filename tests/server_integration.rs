@@ -19,16 +19,6 @@ mod tests {
     }
 
     #[test]
-    fn test_bamboo_config_custom_port() {
-        let mut config = Config::default();
-        config.server.port = 9090;
-        config.server.bind = "127.0.0.1".to_string();
-
-        assert_eq!(config.server.port, 9090);
-        assert_eq!(config.server.bind, "127.0.0.1");
-    }
-
-    #[test]
     fn test_bamboo_server_creation() {
         let config = Config::default();
         let server = BambooServer::new(config);
@@ -165,6 +155,68 @@ mod startup_access_password {
         .await;
         assert_eq!(started.ok(), Some(true), "{:?}", fs::read_to_string(log));
         child
+    }
+
+    #[tokio::test]
+    async fn first_local_node_verifies_echo_without_restarting_the_host() {
+        let _startup = SERVER_STARTUP.lock().await;
+        let temp = tempfile::tempdir().unwrap();
+        let fixture = temp.path();
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(45))
+            .build()
+            .unwrap();
+        let (command, base) = command_with_bind(fixture, "127.0.0.1");
+        let mut host = ready(command, &client, &base, fixture).await;
+        let nodes = format!("{base}/api/v1/bamboo/settings/nodes");
+        let data = fixture.join("data");
+        assert!(!data.join("broker").exists());
+        let created = client
+            .post(&nodes)
+            .json(&json!({
+                "expected_revision": 0, "label": "First", "placement": {"type": "local"},
+                "credential_changes": {
+                    "password": {"action":"clear"}, "private_key": {"action":"clear"},
+                    "passphrase": {"action":"clear"}
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            created.status(),
+            StatusCode::CREATED,
+            "{}",
+            created.text().await.unwrap()
+        );
+        let created: Value = created.json().await.unwrap();
+        let node = format!("{nodes}/{}", created["node_id"].as_str().unwrap());
+        let revision = created["revision"].as_u64().unwrap();
+        let action = |path: String| {
+            let request = client.post(format!("{node}/{path}"));
+            async move {
+                let response = request.send().await.unwrap();
+                assert_eq!(
+                    response.status(),
+                    StatusCode::OK,
+                    "{}",
+                    response.text().await.unwrap()
+                );
+                response.json::<Value>().await.unwrap()
+            }
+        };
+        let test = action(format!("test?expected_revision={revision}")).await;
+        assert_eq!(test["ok"], true);
+        assert_eq!(test["revision"], revision);
+        // The host verifies a ping over the broker before returning Running.
+        let deployed = action(format!("deploy?echo=true&expected_revision={revision}")).await;
+        let stopped = action(format!("stop?expected_revision={}", deployed["revision"])).await;
+        host.kill().await.unwrap();
+        assert_eq!(deployed["state"]["status"], "running");
+        assert!(deployed["state"]["worker_id"].is_string());
+        assert_eq!(stopped["state"]["status"], "stopped");
+        assert!(!data.join("broker.json").exists());
     }
 
     #[tokio::test]

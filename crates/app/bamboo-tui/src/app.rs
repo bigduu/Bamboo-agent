@@ -4695,7 +4695,7 @@ pub enum CommandPaletteTrigger {
 #[derive(Clone, Debug, PartialEq)]
 pub enum CommandPaletteEntry {
     Builtin(ActionId),
-    Server(CommandItem),
+    Server(Box<CommandItem>),
 }
 
 impl CommandPaletteEntry {
@@ -4919,7 +4919,7 @@ fn merged_command_palette_entries(commands: Vec<CommandItem>) -> Vec<CommandPale
     for command in commands {
         let key = (command.command_type.to_lowercase(), command.name.clone());
         if seen.insert(key) {
-            entries.push(CommandPaletteEntry::Server(command));
+            entries.push(CommandPaletteEntry::Server(Box::new(command)));
         }
     }
     entries
@@ -18619,8 +18619,8 @@ impl App {
             CommandPaletteEntry::Builtin(action) => self.run_builtin_palette_action(action),
             CommandPaletteEntry::Server(command) => {
                 match command.command_type.to_ascii_lowercase().as_str() {
-                    "prompt" | "workflow" => self.resolve_command_into_composer(command),
-                    "skill" | "mcp" => self.insert_slash_command(command),
+                    "prompt" | "workflow" => self.resolve_command_into_composer(*command),
+                    "skill" | "mcp" => self.insert_slash_command(*command),
                     _ => {
                         if let Some(palette) = self.command_palette.as_mut() {
                             palette.error = Some("Unsupported server command type".to_string());
@@ -18656,7 +18656,7 @@ impl App {
         };
         let session_id = palette.session_id.clone();
         let arguments = palette.arguments().to_string();
-        let command_key = CommandPaletteEntry::Server(command.clone()).key();
+        let command_key = CommandPaletteEntry::Server(Box::new(command.clone())).key();
         palette.epoch = epoch;
         palette.resolving = true;
         palette.resolving_key = Some(command_key.clone());
@@ -19129,8 +19129,8 @@ mod command_palette_tests {
     fn slash_query_filters_live_while_preserving_arguments() {
         let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
         let entries = vec![
-            CommandPaletteEntry::Server(command("review", "prompt", "workspace")),
-            CommandPaletteEntry::Server(command("release", "workflow", "project")),
+            CommandPaletteEntry::Server(Box::new(command("review", "prompt", "workspace"))),
+            CommandPaletteEntry::Server(Box::new(command("release", "workflow", "project"))),
         ];
         install_test_palette(
             &mut app,
@@ -19450,7 +19450,7 @@ mod command_palette_tests {
         app.chat.textarea.insert_str("original");
         app.chat.textarea.move_cursor(CursorMove::Jump(0, 3));
         let workflow = command("release", "workflow", "project");
-        let entry = CommandPaletteEntry::Server(workflow.clone());
+        let entry = CommandPaletteEntry::Server(Box::new(workflow.clone()));
         install_test_palette(
             &mut app,
             CommandPaletteTrigger::Slash,
@@ -19494,7 +19494,7 @@ mod command_palette_tests {
         app.chat.textarea.insert_str("untouched");
         let before = ComposerSnapshot::capture(&app.chat);
         let prompt = command("review", "prompt", "workspace");
-        let entry = CommandPaletteEntry::Server(prompt.clone());
+        let entry = CommandPaletteEntry::Server(Box::new(prompt.clone()));
         install_test_palette(
             &mut app,
             CommandPaletteTrigger::Slash,
@@ -19534,7 +19534,7 @@ mod command_palette_tests {
         app.chat.textarea.move_cursor(CursorMove::Jump(0, 2));
         let before = ComposerSnapshot::capture(&app.chat);
         let prompt = command("review", "prompt", "workspace");
-        let entry = CommandPaletteEntry::Server(prompt);
+        let entry = CommandPaletteEntry::Server(Box::new(prompt));
         install_test_palette(
             &mut app,
             CommandPaletteTrigger::Slash,
@@ -19575,7 +19575,7 @@ mod command_palette_tests {
                 &mut app,
                 CommandPaletteTrigger::Slash,
                 "inspect src/main.rs",
-                vec![CommandPaletteEntry::Server(server)],
+                vec![CommandPaletteEntry::Server(Box::new(server))],
             );
 
             app.activate_command_palette_selection();
@@ -23346,13 +23346,6 @@ mod question_tests {
     }
 
     #[tokio::test]
-    async fn esc_in_option_mode_dismisses() {
-        let mut app = app_with_question(vec!["Approve", "Deny"]);
-        app.handle_question_key(key(KeyCode::Esc)).await.unwrap();
-        assert!(app.pending_question.is_none());
-    }
-
-    #[tokio::test]
     async fn submitting_without_matching_session_keeps_the_question() {
         // The modal is bound to sess-1. If the active chat no longer matches,
         // keep the draft/question and refuse to send it anywhere.
@@ -23366,12 +23359,6 @@ mod question_tests {
             .notifications
             .last()
             .is_some_and(|notice| notice.text.contains("different session")));
-    }
-
-    #[tokio::test]
-    async fn no_options_opens_in_free_text_mode() {
-        let app = app_with_question(vec![]);
-        assert!(app.pending_question.as_ref().unwrap().custom.is_some());
     }
 
     #[tokio::test]
@@ -23722,6 +23709,7 @@ mod question_tests {
     async fn replay_of_a_dismissed_question_keeps_it_dismissed() {
         let mut app = app_with_question(vec!["A", "B"]);
         app.handle_question_key(key(KeyCode::Esc)).await.unwrap();
+        assert!(app.pending_question.is_none());
 
         app.handle_sse_event(AgentEvent::NeedClarification {
             question: "Run this command?".to_string(),
@@ -24239,7 +24227,9 @@ mod question_tests {
         use ratatui::Terminal;
 
         let mut app = app_with_question(vec![]);
-        app.pending_question.as_mut().unwrap().custom = Some(format!(
+        let question = app.pending_question.as_mut().unwrap();
+        assert!(question.custom.is_some());
+        question.custom = Some(format!(
             "{}CUSTOM_TAIL_终点🧭e\u{301}",
             "long-unbroken-".repeat(20)
         ));
@@ -33813,10 +33803,8 @@ mod question_tests {
         assert!(last.text.contains("No pending question"));
     }
 
-    /// `PendingQuestionChecked` (Ctrl+Q's server round-trip when nothing was
-    /// cached) opens the modal when the server reports one waiting.
     #[tokio::test]
-    async fn pending_question_checked_opens_when_present() {
+    async fn ctrl_c_after_server_question_recovery_stops_instead_of_quitting() {
         let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
         app.chat.session_id = Some("sess-1".to_string());
         app.handle_event(AppEvent::PendingQuestionChecked {
@@ -33840,27 +33828,7 @@ mod question_tests {
         );
         assert!(app.chat.streaming);
         assert!(app.sse_task.is_some());
-    }
 
-    #[tokio::test]
-    async fn ctrl_c_after_server_question_recovery_stops_instead_of_quitting() {
-        let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));
-        app.chat.session_id = Some("sess-1".to_string());
-        app.handle_event(AppEvent::PendingQuestionChecked {
-            session_id: "sess-1".to_string(),
-            epoch: app.answer_epoch,
-            result: Ok(PendingQuestion {
-                has_pending_question: true,
-                question: "Still there?".to_string(),
-                options: Some(vec!["Yes".to_string()]),
-                allow_custom: false,
-                tool_call_id: Some("tool-1".to_string()),
-                interaction_kind: Some(PendingInteractionKind::Clarification),
-                ..Default::default()
-            }),
-        })
-        .await
-        .unwrap();
         let (event_tx, _event_rx) = mpsc::unbounded_channel();
         app.event_tx = Some(event_tx);
 
@@ -33872,7 +33840,6 @@ mod question_tests {
         assert_eq!(app.status_message, "Stopping...");
     }
 
-    /// ...and reports there's nothing to reopen when the server agrees.
     #[tokio::test]
     async fn pending_question_checked_notifies_when_absent() {
         let mut app = App::new(BambooClient::new("http://127.0.0.1:0"));

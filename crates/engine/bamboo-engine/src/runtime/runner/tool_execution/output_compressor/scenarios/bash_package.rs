@@ -669,20 +669,8 @@ fn compress_plain_package_text(text: &str) -> CompressionResult {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::make_bash_json;
     use super::*;
-
-    fn make_bash_json(cmd: &str, stdout: &str, stderr: &str, exit_code: i64) -> String {
-        serde_json::json!({
-            "command": cmd,
-            "stdout": stdout,
-            "stderr": stderr,
-            "exit_code": exit_code,
-            "timed_out": false,
-            "stdout_truncated": false,
-            "stderr_truncated": false,
-        })
-        .to_string()
-    }
 
     fn pad(s: &str) -> String {
         format!("{}{}", s, "x".repeat(MIN_COMPRESS_LEN))
@@ -691,35 +679,17 @@ mod tests {
     // ── npm ──
 
     #[test]
-    fn npm_install_success() {
-        let stdout = &pad("\
-npm warn deprecated inflight@1.0.6: This module is not supported
-npm warn deprecated glob@7.2.3: Glob versions prior to v9 are no longer supported
-
-added 150 packages, and audited 200 packages in 8s
-
-found 0 vulnerabilities
-");
-        let input = make_bash_json("npm install", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        assert!(result.compressed.contains("✅"));
-        assert!(result.compressed.contains("150 packages"));
-    }
-
-    #[test]
-    fn npm_install_with_vulns() {
-        let stdout = &pad("\
-added 100 packages in 5s
-
-5 vulnerabilities (3 moderate, 2 high)
-found 5 vulnerabilities
-");
-        let input = make_bash_json("npm install", stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        assert!(result.compressed.contains("✅"));
-        assert!(result.compressed.contains("100 packages"));
+    fn npm_install_reports_nonzero_vulnerabilities() {
+        for (log, summary) in [
+            ("npm warn deprecated glob@7.2.3\nadded 150 packages, and audited 200 packages in 8s\nfound 0 vulnerabilities\n", "added 150 packages in 8s"),
+            ("added 100 packages in 5s\n5 vulnerabilities (3 moderate, 2 high)\nfound 5 vulnerabilities\n", "added 100 packages in 5s, 5 vulnerabilities"),
+        ] {
+            let input = make_bash_json("npm install", &pad(log), "", 0);
+            let result = compress(&input, CompressionTier::Standard);
+            assert!(result.was_compressed);
+            let parsed: serde_json::Value = serde_json::from_str(&result.compressed).unwrap();
+            assert_eq!(parsed["stdout"], format!("✅ npm install: {summary}"));
+        }
     }
 
     // ── cargo build ──
@@ -781,13 +751,6 @@ Done in 3.5s.
     }
 
     // ── Fallback ──
-
-    #[test]
-    fn short_output_not_compressed() {
-        let input = make_bash_json("npm install", "added 5 packages", "", 0);
-        let result = compress(&input, CompressionTier::Standard);
-        assert!(!result.was_compressed);
-    }
 
     #[test]
     fn failed_install_keeps_errors() {

@@ -772,18 +772,20 @@ pub(super) fn literal_trigram_projection(value: &str) -> String {
     // Each ASCII byte folds to one scalar. At most len - 2 trigrams
     // can be emitted, so leave all possible truncation to the general path.
     if value.len().saturating_sub(2) < MAX_LITERAL_TRIGRAMS_PER_TEXT && value.is_ascii() {
-        let mut projection = String::new();
+        let mut projection = Vec::new();
         for run in value.as_bytes().split(|byte| !byte.is_ascii_alphanumeric()) {
-            for gram in run.array_windows::<3>() {
-                if !projection.is_empty() {
-                    projection.push(' ');
-                }
-                for byte in gram {
-                    projection.push(char::from(byte.to_ascii_lowercase()));
-                }
+            for [a, b, c] in run.array_windows::<3>() {
+                projection.extend_from_slice(&[
+                    a.to_ascii_lowercase(),
+                    b.to_ascii_lowercase(),
+                    c.to_ascii_lowercase(),
+                    b' ',
+                ]);
             }
         }
-        return projection;
+        // Append whole grams in one write, then drop the final separator.
+        projection.pop();
+        return String::from_utf8(projection).expect("ASCII trigrams are valid UTF-8");
     }
 
     let mut projection = String::new();
@@ -1122,22 +1124,24 @@ fn search_session_messages_snapshot(
             (revision, updated_at)
         });
     let plan = session_message_query_plan(query);
+    let fts_query = plan
+        .fts_query
+        .as_deref()
+        .filter(|_| !plan.needs_literal_fallback);
+    let query_backend = match fts_query {
+        None => "literal".to_string(),
+        Some(_) if plan.has_literal_trigrams => {
+            format!("{}+fts_literal_trigram", plan.fts_match_source)
+        }
+        Some(_) => plan.fts_match_source.to_string(),
+    };
 
     if limit == 0 {
-        let indexed_backend = if plan.has_literal_trigrams {
-            format!("{}+fts_literal_trigram", plan.fts_match_source)
-        } else {
-            plan.fts_match_source.to_string()
-        };
         return Ok(SessionMessageSearchPage {
             matches: Vec::new(),
             fts_match_count: 0,
             used_literal_fallback: false,
-            query_backend: if plan.needs_literal_fallback || plan.fts_query.is_none() {
-                "literal".to_string()
-            } else {
-                indexed_backend
-            },
+            query_backend,
             results_complete: true,
             indexed_source_revision,
             indexed_updated_at,
@@ -1156,168 +1160,103 @@ fn search_session_messages_snapshot(
         .iter()
         .map(String::as_str)
         .collect::<HashSet<_>>();
-    let mut matches = Vec::with_capacity(limit);
-    let mut seen = HashSet::new();
-    let mut candidate_cap_reached = false;
-
-    // Plans with an unrepresented one-character CJK, a leading one/two-char
-    // non-CJK infix, or such a run anywhere in a mixed CJK query use the
-    // literal path exclusively. Mixing an incomplete FTS
-    // page with literal hits could otherwise let lower-ranked prefix matches
-    // fill LIMIT before a higher-ranked literal match is considered.
-    if let (false, Some(fts_query)) = (plan.needs_literal_fallback, &plan.fts_query) {
+    let used_literal_fallback = fts_query.is_none();
+    let (sql, backend, [content_col, compressed_col, created_col, len_col]) =
+        if used_literal_fallback {
+            (SESSION_MESSAGE_LITERAL_SEARCH_SQL, "literal", [3, 4, 5, 6])
+        } else {
+            (SESSION_MESSAGE_SEARCH_SQL, "FTS", [4, 5, 6, 7])
+        };
+    let mut stmt = conn.prepare(sql).map_err(|error| {
+        to_io_error(format!(
+            "sqlite prepare session-scoped {backend} message search failed: {error}"
+        ))
+    })?;
+    let rows = if let Some(fts_query) = fts_query {
         let canonical_rank_query = current_session_unicode_prefix_terms(query).join(" AND ");
         debug_assert!(!canonical_rank_query.is_empty());
-        let mut fts_stmt = conn.prepare(SESSION_MESSAGE_SEARCH_SQL).map_err(|error| {
+        stmt.query(params![
+            fts_query,
+            session_id,
+            before_message_index,
+            query,
+            candidate_limit as i64,
+            canonical_rank_query
+        ])
+    } else {
+        stmt.query(params![
+            session_id,
+            before_message_index,
+            query,
+            candidate_limit as i64
+        ])
+    }
+    .map_err(|error| {
+        to_io_error(format!(
+            "sqlite run session-scoped {backend} message search failed: {error}"
+        ))
+    })?;
+    let candidates = rows.mapped(|row| {
+        let created_at_raw: String = row.get(created_col)?;
+        let created_at = DateTime::parse_from_rfc3339(&created_at_raw)
+            .map(|value| value.with_timezone(&Utc))
+            .map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    created_col,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })?;
+        let content: String = row.get(content_col)?;
+        let match_source = if used_literal_fallback {
+            "literal"
+        } else if row.get::<_, i64>(8)? == 2 && plan.has_literal_trigrams {
+            "fts_literal_trigram"
+        } else {
+            plan.fts_match_source
+        };
+        Ok(SessionMessageSearchMatch {
+            message_id: row.get(0)?,
+            message_index: row.get::<_, i64>(1)?.max(0) as usize,
+            role: row.get(2)?,
+            rank: if used_literal_fallback {
+                None
+            } else {
+                row.get(3)?
+            },
+            content_preview: literal_excerpt(&content, query, 600),
+            compressed: row.get::<_, i64>(compressed_col)? != 0,
+            created_at,
+            content_len: row.get::<_, i64>(len_col)?.max(0) as usize,
+            match_source: match_source.to_string(),
+        })
+    });
+
+    let mut matches = Vec::with_capacity(limit);
+    let mut seen = HashSet::new();
+    let mut candidate_count = 0;
+    for row in candidates {
+        candidate_count += 1;
+        let hit = row.map_err(|error| {
             to_io_error(format!(
-                "sqlite prepare session-scoped FTS message search failed: {error}"
+                "sqlite read session-scoped {backend} message match failed: {error}"
             ))
         })?;
-        let fts_rows = fts_stmt
-            .query_map(
-                params![
-                    fts_query,
-                    session_id,
-                    before_message_index,
-                    query,
-                    candidate_limit as i64,
-                    canonical_rank_query
-                ],
-                |row| {
-                    let created_at_raw: String = row.get(6)?;
-                    let created_at = DateTime::parse_from_rfc3339(&created_at_raw)
-                        .map(|value| value.with_timezone(&Utc))
-                        .map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                6,
-                                rusqlite::types::Type::Text,
-                                Box::new(error),
-                            )
-                        })?;
-                    let content: String = row.get(4)?;
-                    let match_class = row.get::<_, i64>(8)?;
-                    Ok(SessionMessageSearchMatch {
-                        message_id: row.get(0)?,
-                        message_index: row.get::<_, i64>(1)?.max(0) as usize,
-                        role: row.get(2)?,
-                        rank: row.get(3)?,
-                        content_preview: literal_excerpt(&content, query, 600),
-                        compressed: row.get::<_, i64>(5)? != 0,
-                        created_at,
-                        content_len: row.get::<_, i64>(7)?.max(0) as usize,
-                        match_source: if match_class == 2 && plan.has_literal_trigrams {
-                            "fts_literal_trigram".to_string()
-                        } else {
-                            plan.fts_match_source.to_string()
-                        },
-                    })
-                },
-            )
-            .map_err(|error| {
-                to_io_error(format!(
-                    "sqlite run session-scoped FTS message search failed: {error}"
-                ))
-            })?;
-        let mut candidate_count = 0usize;
-        for row in fts_rows {
-            candidate_count += 1;
-            let hit = row.map_err(|error| {
-                to_io_error(format!(
-                    "sqlite read session-scoped FTS message match failed: {error}"
-                ))
-            })?;
-            if excluded.contains(hit.message_id.as_str()) || !seen.insert(hit.message_id.clone()) {
-                continue;
-            }
-            matches.push(hit);
-            if matches.len() == limit {
-                break;
-            }
+        if excluded.contains(hit.message_id.as_str()) || !seen.insert(hit.message_id.clone()) {
+            continue;
         }
-        candidate_cap_reached |= candidate_count == candidate_limit && matches.len() < limit;
-    }
-    let fts_match_count = matches.len();
-
-    // One-character CJK, leading one/two-character non-CJK runs, short
-    // non-CJK runs in mixed CJK queries, and punctuation-only queries have no
-    // bounded low-fanout projection. Keep
-    // their explicit Session-scoped literal path; fully projected queries do
-    // not scan the ordinary content table merely because a page under-fills.
-    let used_literal_fallback = plan.needs_literal_fallback;
-    if used_literal_fallback {
-        let mut literal_stmt =
-            conn.prepare(SESSION_MESSAGE_LITERAL_SEARCH_SQL)
-                .map_err(|error| {
-                    to_io_error(format!(
-                        "sqlite prepare session-scoped literal message search failed: {error}"
-                    ))
-                })?;
-        let literal_rows = literal_stmt
-            .query_map(
-                params![
-                    session_id,
-                    before_message_index,
-                    query,
-                    candidate_limit as i64
-                ],
-                |row| {
-                    let created_at_raw: String = row.get(5)?;
-                    let created_at = DateTime::parse_from_rfc3339(&created_at_raw)
-                        .map(|value| value.with_timezone(&Utc))
-                        .map_err(|error| {
-                            rusqlite::Error::FromSqlConversionFailure(
-                                5,
-                                rusqlite::types::Type::Text,
-                                Box::new(error),
-                            )
-                        })?;
-                    let content: String = row.get(3)?;
-                    Ok(SessionMessageSearchMatch {
-                        message_id: row.get(0)?,
-                        message_index: row.get::<_, i64>(1)?.max(0) as usize,
-                        role: row.get(2)?,
-                        content_preview: literal_excerpt(&content, query, 600),
-                        compressed: row.get::<_, i64>(4)? != 0,
-                        created_at,
-                        content_len: row.get::<_, i64>(6)?.max(0) as usize,
-                        match_source: "literal".to_string(),
-                        rank: None,
-                    })
-                },
-            )
-            .map_err(|error| {
-                to_io_error(format!(
-                    "sqlite run session-scoped literal message search failed: {error}"
-                ))
-            })?;
-        let mut candidate_count = 0usize;
-        for row in literal_rows {
-            candidate_count += 1;
-            let hit = row.map_err(|error| {
-                to_io_error(format!(
-                    "sqlite read session-scoped literal message match failed: {error}"
-                ))
-            })?;
-            if excluded.contains(hit.message_id.as_str()) || !seen.insert(hit.message_id.clone()) {
-                continue;
-            }
-            matches.push(hit);
-            if matches.len() == limit {
-                break;
-            }
+        matches.push(hit);
+        if matches.len() == limit {
+            break;
         }
-        candidate_cap_reached |= candidate_count == candidate_limit && matches.len() < limit;
     }
 
-    let query_backend = match (&plan.fts_query, used_literal_fallback) {
-        (_, true) | (None, false) => "literal".to_string(),
-        (Some(_), false) if plan.has_literal_trigrams => {
-            format!("{}+fts_literal_trigram", plan.fts_match_source)
-        }
-        (Some(_), false) => plan.fts_match_source.to_string(),
+    let fts_match_count = if used_literal_fallback {
+        0
+    } else {
+        matches.len()
     };
-
-    let results_complete = matches.len() == limit || !candidate_cap_reached;
+    let results_complete = matches.len() == limit || candidate_count != candidate_limit;
     Ok(SessionMessageSearchPage {
         matches,
         fts_match_count,
@@ -1625,6 +1564,13 @@ mod tests {
         }
         for byte in 0..=127u8 {
             check(&format!("abC{}DeF", char::from(byte)));
+        }
+        for text in [
+            "a-b-c---1-2-3".repeat(4096),
+            "word ".repeat(13105),
+            "Ab9_cdE-fGH!iJk.LMno ".repeat(4096),
+        ] {
+            check(&text);
         }
         for extra in 1..=3 {
             check(&"A".repeat(MAX_LITERAL_TRIGRAMS_PER_TEXT + extra));
@@ -2416,23 +2362,39 @@ mod tests {
         }
         index.upsert_session(&session).await.unwrap();
 
-        let page = index
-            .search_messages_in_session(
-                &session.id,
+        for (query, backend, source, fts_count) in [
+            (
                 "release-checklist",
-                2,
-                &["generated".to_string()],
-                10,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            page.matches
-                .iter()
-                .map(|hit| hit.message_id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["prior"]
-        );
+                "fts_unicode+fts_literal_trigram",
+                "fts_literal_trigram",
+                1,
+            ),
+            ("el", "literal", "literal", 0),
+        ] {
+            let page = index
+                .search_messages_in_session(&session.id, query, 2, &["generated".to_string()], 10)
+                .await
+                .unwrap();
+            assert_eq!(page.matches.len(), 1);
+            let hit = &page.matches[0];
+            assert_eq!(hit.message_id, "prior");
+            assert_eq!(hit.match_source, source);
+            assert_eq!(hit.rank.is_some(), fts_count == 1);
+            assert_eq!(page.fts_match_count, fts_count);
+            assert_eq!(page.used_literal_fallback, backend == "literal");
+            assert_eq!(page.query_backend, backend);
+            assert!(page.results_complete);
+
+            let empty = index
+                .search_messages_in_session(&session.id, query, 2, &[], 0)
+                .await
+                .unwrap();
+            assert!(empty.matches.is_empty());
+            assert_eq!(empty.query_backend, backend);
+            assert!(!empty.used_literal_fallback);
+            assert_eq!(empty.fts_match_count, 0);
+            assert!(empty.results_complete);
+        }
     }
 
     async fn populate_rank_fixture(index: &SessionSearchIndex) -> Vec<Session> {

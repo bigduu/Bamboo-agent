@@ -22,6 +22,9 @@ use bamboo_llm::LLMProvider;
 use bamboo_metrics::{MetricsCollector, RoundStatus as MetricsRoundStatus};
 
 pub(super) use learning::relevance::LessonQuery;
+#[cfg(test)]
+pub(super) use learning::tests::{seed as seed_lesson, Fixture as LearningFixture};
+pub(super) use learning::with_repair_writer;
 pub(crate) use no_progress::quiet_poll_guard_active;
 pub(crate) use policy::{discovery_tool_fingerprint, ToolPolicyGuard};
 
@@ -350,6 +353,7 @@ async fn execute_and_apply_single_tool_call(
         .flatten();
     let mut stop_round = false;
     let tool_start_emitted = AtomicBool::new(false);
+    let mut repair_attempt = None;
     let outcome = match policy_guard.check_before_execution_for_name(
         tool_call,
         0,
@@ -374,6 +378,14 @@ async fn execute_and_apply_single_tool_call(
             tool_duration: std::time::Duration::ZERO,
         },
         Ok(()) => {
+            if admitted_execution_name.as_deref() == Some("exec_command")
+                && !session_flags.plan_read_only
+            {
+                repair_attempt = boxed_for_debug(|| {
+                    learning::Learning::begin_repair(session, config, tools.as_ref(), tool_call)
+                })
+                .await;
+            }
             let managed_parallel_call = crate::runtime::loop_control::suspension::active(config)
                 && is_shared_read(tool_call, tools);
             let dispatch = per_call::execute_model_requested_tool_call_only(
@@ -402,6 +414,13 @@ async fn execute_and_apply_single_tool_call(
                     session_flags,
                     available_tool_schemas,
                 },
+            );
+            let dispatch = bamboo_tools::tools::exec_command::with_start_observer(
+                repair_attempt.as_ref().map(|attempt| {
+                    attempt.clone()
+                        as std::sync::Arc<dyn bamboo_tools::tools::exec_command::StartObserver>
+                }),
+                dispatch,
             );
             if managed_parallel_call {
                 // Routing an active managed call through the sequential apply
@@ -467,16 +486,24 @@ async fn execute_and_apply_single_tool_call(
 
     // Compare raw output: changing evidence hidden by compression is still progress.
     let raw_fingerprint = policy::dispatched_tool_fingerprint(tool_call, &outcome);
-    policy_guard
-        .learning
-        .observe(
+    if let Some(attempt) = repair_attempt {
+        boxed_for_debug(|| {
+            policy_guard
+                .learning
+                .finish_repair(session, config, tools.as_ref(), attempt, &outcome)
+        })
+        .await;
+    }
+    boxed_for_debug(|| {
+        policy_guard.learning.observe(
             session,
             config,
             tools.as_ref(),
             session_flags.plan_read_only,
             &outcome,
         )
-        .await;
+    })
+    .await;
     policy_guard.observe_raw_observation(tool_call, &outcome.result);
     policy_guard.child_inspections.observe(
         tool_call,
@@ -1086,16 +1113,16 @@ async fn execute_round_tool_calls_inner(
                     let (completed_call, outcome, prepared, started, admitted_execution_name) =
                         completion?;
                     next_index += 1;
-                    policy_guard
-                        .learning
-                        .observe(
+                    boxed_for_debug(|| {
+                        policy_guard.learning.observe(
                             session,
                             config,
                             tools.as_ref(),
                             session_flags.plan_read_only,
                             &outcome,
                         )
-                        .await;
+                    })
+                    .await;
                     policy_guard.observe_raw_observation(completed_call, &outcome.result);
                     policy_guard.child_inspections.observe(
                         completed_call,

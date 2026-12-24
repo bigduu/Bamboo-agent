@@ -491,14 +491,12 @@ impl std::fmt::Debug for ResolvedRemotePlacement {
 /// resolved at runner-build time from `SubagentsConfig.schedulable_placements`.
 /// Names the logical `pool` (= the bus role) whose LIVE connected workers are the
 /// scheduling candidates — the runner picks one via the bus presence query
-/// (`BrokerClient::list_connected`). Phase 3 retired the old HTTP registry, so a
+/// (`BrokerClient::list_fenced_run_destinations`). Phase 3 retired the old HTTP registry, so a
 /// pool is now just a role on the bus.
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedSchedulablePlacement {
     pub pool: String,
-    /// Display name for the machine this pool's workers run on — the matching
-    /// cluster node's `label`/host, surfaced on the UI placement badge. `None` ⇒
-    /// fall back to the pool name.
+    /// Legacy configuration field. Role membership cannot identify a host.
     pub host_label: Option<String>,
     pub endpoint: String,
     pub token: Option<String>,
@@ -1516,14 +1514,11 @@ pub struct ActorChildRunner {
     /// role. A role present here (AND not already in `remote_placements`, which
     /// wins) routes through the dedicated SCHEDULABLE branch in
     /// `execute_external_child`: query the registry for live workers in the pool,
-    /// pick one (round-robin), connect over `wss://` — no spawn, no pool, no kill,
+    /// pick an eligible worker by load, connect over `wss://` — no spawn, no pool, no kill,
     /// and NO local-subprocess fallback (no live worker ⇒ a clear error). Empty
     /// (the default) = all-local behavior.
     schedulable_placements: HashMap<String, ResolvedSchedulablePlacement>,
-    /// Per-pool round-robin cursor for schedulable scheduling (#181, P2b). Bumped
-    /// once per pick so successive sibling spawns SPREAD across a pool's live
-    /// workers instead of all landing on the first candidate. Best-effort spread,
-    /// not a load balancer — the registry's live set can change between picks.
+    pool_decisions: super::pool_decision::Decisions,
     /// Optional server authority used only by `Codex` in `bamboo` auth mode.
     codex_run_tokens: Option<Arc<dyn CodexRunTokenAuthority>>,
     /// Canonical logical-session inbox resources, late-bound by each owning
@@ -1778,6 +1773,7 @@ impl ActorChildRunner {
             remote_placements: HashMap::new(),
             strict_remote_subscription: tokio::sync::Mutex::new(()),
             schedulable_placements: HashMap::new(),
+            pool_decisions: Default::default(),
             codex_run_tokens: None,
             session_inbox_runtime: Arc::new(std::sync::Mutex::new(None)),
             actor_directory_store: std::sync::Mutex::new(None),
@@ -2431,21 +2427,14 @@ impl ActorChildRunner {
         )
     }
 
-    /// The `metadata["placement"]` JSON to stamp on a child from its resolved
-    /// placement, preferring the matching cluster node's `host_label` (its
-    /// operator label/host) over the raw endpoint/pool. `None` for a Local child
-    /// (the DTO defaults it to the backend's own host). Split out of
-    /// `execute_external_child` so the role→placement→host resolution is unit-testable.
+    /// Only a fixed route has a display target before selection.
     fn placement_stamp_for(&self, spec: &ProvisionSpec) -> Option<String> {
         let host_label = match &spec.placement {
             Placement::Remote { .. } => self
                 .remote_placements
                 .get(spec.identity.role.as_str())
                 .and_then(|p| p.host_label.as_deref()),
-            Placement::Schedulable { .. } => self
-                .schedulable_placements
-                .get(spec.identity.role.as_str())
-                .and_then(|p| p.host_label.as_deref()),
+            Placement::Schedulable { .. } => return None,
             Placement::Local => None,
         };
         placement_metadata(&spec.placement, host_label)
@@ -2534,75 +2523,62 @@ impl ActorChildRunner {
         actor_id: &str,
         project_id: Option<bamboo_domain::ProjectId>,
         required_tools: &BTreeSet<String>,
+        attempt: &mut super::pool_decision::Attempt<'_>,
     ) -> Result<String, AgentError> {
         if let Some(mailbox) = &route.pinned_mailbox {
             return Ok(mailbox.clone());
         }
         let mut query = route.query().await?;
-        let candidates = query
-            .list_connected(&route.worker_role)
+        let now = chrono::Utc::now();
+        let request = HostPlacementRequest {
+            intent: HostPlacementIntent::Pool {
+                pool_id: route.worker_role.clone(),
+            },
+            actor_id: actor_id.to_owned(),
+            run_id: "selection".into(),
+            project_id,
+            trust_zone: route.requirements.trust_zone.clone(),
+            workspace_label: route.requirements.workspace_label.clone(),
+            executor: "bamboo-runtime".into(),
+            required_tools: required_tools.clone(),
+            network_zone: route.requirements.network_zone.clone(),
+            require_network_isolation: route.requirements.require_network_isolation,
+            preferred_host_ref: None,
+            now,
+            lease_expires_at: now + chrono::Duration::seconds(80),
+        };
+        PlacementScheduler::new(registry.clone())
+            .select_pool_worker(&mut query, request, attempt)
             .await
-            .map_err(|_| remote_broker_unavailable())?;
-        let scheduler = PlacementScheduler::new(registry.clone());
-        let mut selected: Option<(String, usize, u16)> = None;
-        for mailbox in candidates {
-            let Some(observed) = query
-                .observe_host_capacity(&mailbox, &route.worker_role)
-                .await
-                .map_err(|_| remote_broker_unavailable())?
-            else {
-                continue;
-            };
-            let Ok(host) = scheduler
-                .observe_scoped_host(
-                    &mut query,
-                    &observed.host_ref,
-                    &mailbox,
-                    &route.worker_role,
-                    chrono::Duration::seconds(110),
-                )
-                .await
-            else {
-                continue;
-            };
-            let now = chrono::Utc::now();
-            let request = HostPlacementRequest {
-                intent: HostPlacementIntent::Pool {
-                    pool_id: route.worker_role.clone(),
-                },
-                actor_id: actor_id.to_owned(),
-                run_id: "selection".into(),
-                project_id: project_id.clone(),
-                trust_zone: route.requirements.trust_zone.clone(),
-                workspace_label: route.requirements.workspace_label.clone(),
-                executor: "bamboo-runtime".into(),
-                required_tools: required_tools.clone(),
-                network_zone: route.requirements.network_zone.clone(),
-                require_network_isolation: route.requirements.require_network_isolation,
-                preferred_host_ref: None,
-                now,
-                lease_expires_at: now + chrono::Duration::seconds(80),
-            };
-            if host.capabilities.placement_class != bamboo_domain::ActorPlacementClass::Remote
-                || !request.eligible(&host)
-            {
-                continue;
-            }
-            let load = host.active_slots(now);
-            if selected.as_ref().is_none_or(|(_, old_load, old_slots)| {
-                load * usize::from(*old_slots) < *old_load * usize::from(host.max_slots)
-            }) {
-                selected = Some((mailbox, load, host.max_slots));
-            }
-        }
-        selected
-            .map(|(mailbox, _, _)| mailbox)
-            .ok_or_else(remote_broker_unavailable)
+            .map_err(|_| remote_broker_unavailable())
     }
 }
 
 #[async_trait]
 impl ExternalChildRunner for ActorChildRunner {
+    fn pool_bindings(&self) -> Option<std::collections::BTreeMap<String, String>> {
+        use super::runtime::valid_placement_identifier;
+        let mut bindings = std::collections::BTreeMap::new();
+        for (role, route) in &self.schedulable_placements {
+            // As in build_spec, a fixed remote route wins for this role.
+            if self.remote_placements.contains_key(role) {
+                continue;
+            }
+            if bindings.len() == super::pool_decision::MAX_BINDINGS
+                || !valid_placement_identifier(role)
+                || !valid_placement_identifier(&route.pool)
+            {
+                return None;
+            }
+            bindings.insert(role.clone(), route.pool.clone());
+        }
+        Some(bindings)
+    }
+
+    fn last_pool_decision(&self) -> Option<super::pool_decision::PoolDecision> {
+        self.pool_decisions.last()
+    }
+
     async fn validate_required_child_context_route(&self, session: &Session) -> Result<(), String> {
         let role = session
             .metadata
@@ -3054,6 +3030,12 @@ impl ExternalChildRunner for ActorChildRunner {
         // Reject before remote routing, Actor claims, provisioning or Ticket
         // Run admission: resident workers cannot produce local owned stop proof.
         ensure_ticket_placement_is_enforceable(session, &spec)?;
+        let mut decision = if let Placement::Schedulable { pool } = &spec.placement {
+            super::pool_decision::requested(session, pool);
+            Some(self.pool_decisions.begin(&spec.identity.role, pool))
+        } else {
+            None
+        };
         let scoped_route = self.scoped_placement_route(&spec)?;
         let strict_remote = scoped_route.as_ref();
         if strict_remote.is_some() && !matches!(spec.executor, ExecutorSpec::BambooRuntime) {
@@ -3398,11 +3380,7 @@ impl ExternalChildRunner for ActorChildRunner {
             tools
         });
 
-        // Stamp WHICH machine this child runs on onto its session metadata, so the
-        // UI can show it (mirrored into the session index → SessionSummary.placement).
-        // Only remote/scheduled placements need a stamp — a Local child falls through
-        // to the DTO default (this backend's own host). Persisted by the caller with
-        // the rest of the child session after we return.
+        // Fixed targets are known now. Pool assignment waits for a delivery receipt.
         if let Some(placement_meta) = self.placement_stamp_for(&spec) {
             session
                 .metadata
@@ -3480,6 +3458,7 @@ impl ExternalChildRunner for ActorChildRunner {
                             scoped_tools
                                 .as_ref()
                                 .ok_or_else(remote_broker_unavailable)?,
+                            decision.as_mut().ok_or_else(remote_broker_unavailable)?,
                         )
                         .await?;
                     let tls = bamboo_broker::client_config_trusting_cert(&route.ca_cert_file)
@@ -4069,6 +4048,21 @@ impl ExternalChildRunner for ActorChildRunner {
                     }
                 }
                 return Err(e);
+            }
+
+            // A slot lease alone does not prove broker admission. Only the
+            // FencedRun delivery receipt below this failure boundary does.
+            if let (Some(decision), Some(lease)) = (decision.take(), active_lease.as_ref()) {
+                let label = self.live_provider_config.as_ref().and_then(|config| {
+                    let config = config.try_read().ok()?;
+                    // Mailbox names are scoped to a broker. A matching name on
+                    // a separate inventory cannot establish this worker's alias.
+                    if config.subagents().broker.as_ref()?.endpoint != lease.route.endpoint {
+                        return None;
+                    }
+                    super::pool_decision::worker_label(&config.cluster_fabric.nodes, &lease.mailbox)
+                });
+                decision.dispatched(session, label);
             }
 
             // Register as a live actor so send_message (running, no interrupt) can
@@ -19618,6 +19612,7 @@ mod tests {
                     "{error}"
                 );
                 assert_eq!(serde_json::to_value(&session).unwrap(), before);
+                assert!(runner.last_pool_decision().is_none());
                 assert!(observations.try_recv().is_err());
             }
         }
@@ -19900,6 +19895,46 @@ mod tests {
     }
 
     #[test]
+    fn pool_bindings_report_only_scheduled_roles_without_implying_eligibility() {
+        use crate::external_agents::runtime::CompositeExternalChildRunner;
+        let mut scheduled = sched_placement("workers", "unused");
+        scheduled.endpoint = "wss://private.invalid".into();
+        scheduled.token = Some("fixture-secret".into());
+        let runner = bogus_sched_runner(
+            HashMap::from([("fixed".into(), ResolvedRemotePlacement::default())]),
+            HashMap::from([
+                ("fixed".into(), scheduled.clone()),
+                ("reviewer".into(), scheduled),
+            ]),
+        );
+        let router = CompositeExternalChildRunner::new(vec![Arc::new(runner)]);
+        assert_eq!(
+            serde_json::to_value(router.pool_bindings()).unwrap(),
+            serde_json::json!({"reviewer": "workers"})
+        );
+        assert!(router.last_pool_decision().is_none());
+    }
+
+    #[test]
+    fn pool_bindings_withhold_unsafe_or_oversized_maps() {
+        let runner = |roles: Vec<String>| {
+            bogus_sched_runner(
+                HashMap::new(),
+                roles
+                    .into_iter()
+                    .map(|role| (role, sched_placement("workers", "unused")))
+                    .collect(),
+            )
+        };
+        assert!(runner(vec![]).pool_bindings().unwrap().is_empty());
+        assert!(runner(vec!["mailbox@example.test".into()])
+            .pool_bindings()
+            .is_none());
+        let roles = (0..=32).map(|i| format!("role-{i}")).collect();
+        assert!(runner(roles).pool_bindings().is_none());
+    }
+
+    #[test]
     fn build_spec_sets_schedulable_placement_for_matching_role() {
         let mut sched = HashMap::new();
         sched.insert(
@@ -19964,12 +19999,8 @@ mod tests {
         assert!(spec.secrets.worker_auth_token.is_none());
     }
 
-    /// The full role → resolved-placement → badge-host chain: a child routed to a
-    /// remote/schedulable placement carrying a cluster node's `host_label` stamps
-    /// that label; without a label it falls back to the endpoint host / pool; a
-    /// Local child gets no stamp (the DTO defaults it to the backend host).
     #[test]
-    fn placement_stamp_uses_node_label_for_remote_and_schedulable() {
+    fn only_fixed_remote_placement_has_a_host_before_dispatch() {
         // Remote WITH a node label → {remote, <label>}, overriding the raw IP.
         let mut remote = HashMap::new();
         remote.insert(
@@ -20011,24 +20042,19 @@ mod tests {
             .unwrap()
             .contains(r#""host":"169.254.230.101""#));
 
-        // Schedulable WITH a node label → {remote, <label>} (a node, not a pool name).
+        // Even a legacy resolver's label cannot predict pool selection.
         let mut sched = HashMap::new();
         sched.insert(
-            "mac-mini-monitor".to_string(),
+            "worker".to_string(),
             ResolvedSchedulablePlacement {
-                pool: "mac-mini-monitor".into(),
-                host_label: Some("mini".into()),
-                requirements: None,
+                pool: "pool".into(),
+                host_label: Some("first".into()),
                 ..Default::default()
             },
         );
         let sr = bogus_sched_runner(HashMap::new(), sched);
-        let spec3 = sr.build_spec(&session_of_role("mac-mini-monitor", "go"), &job_for("c1"));
-        let stamp3 = sr
-            .placement_stamp_for(&spec3)
-            .expect("scheduled child is stamped");
-        assert!(stamp3.contains(r#""kind":"remote""#), "{stamp3}");
-        assert!(stamp3.contains(r#""host":"mini""#), "{stamp3}");
+        let spec3 = sr.build_spec(&session_of_role("worker", "go"), &job_for("c1"));
+        assert_eq!(sr.placement_stamp_for(&spec3), None);
 
         // A Local (unmatched) child gets NO stamp.
         let local = bogus_runner(HashMap::new());

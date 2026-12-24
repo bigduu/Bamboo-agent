@@ -4,12 +4,11 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
-use std::io::{self, Read};
+use std::io;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::{Component, Path, PathBuf, Prefix};
 
-use bamboo_domain::{ActorSnapshotError as Error, ActorSnapshotLimits};
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::{
     NtCreateFile, FILE_DIRECTORY_FILE, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
@@ -31,31 +30,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 
-pub(crate) struct ReadBudget {
-    pub limits: ActorSnapshotLimits,
-    entries: usize,
-    reads: usize,
-    bytes: usize,
-}
-
-pub(super) enum SourceRead {
-    Missing,
-    Bytes(Vec<u8>),
-    FileLimit { observed: u64, limit: usize },
-}
-
-impl ReadBudget {
-    pub fn new(limits: ActorSnapshotLimits) -> Self {
-        Self {
-            limits,
-            entries: 0,
-            reads: 0,
-            bytes: 0,
-        }
-    }
-}
-
-pub(crate) struct Directory(File);
+use super::{Directory, Error, ReadBudget};
 
 impl Directory {
     pub fn open_absolute(path: &Path) -> Result<Self, Error> {
@@ -89,10 +64,6 @@ impl Directory {
                 .ok_or(Error::NotFound)?;
         }
         Ok(directory)
-    }
-
-    pub fn child(&self, name: &OsStr) -> Result<Option<Self>, Error> {
-        open_relative(&self.0, name, true).map(|file| file.map(Self))
     }
 
     pub fn entries(&self, budget: &mut ReadBudget) -> Result<Vec<OsString>, Error> {
@@ -185,138 +156,11 @@ impl Directory {
             }
         }
     }
-
-    pub fn read_main_section(&self, budget: &mut ReadBudget) -> Result<Option<Vec<u8>>, Error> {
-        use super::compact_main::{HEADER_BYTES, PREFIX, SECTION_CAP};
-        budget.reads += 1;
-        if budget.reads > budget.limits.file_reads {
-            return Err(Error::BudgetExceeded);
-        }
-        let Some(mut file) = open_relative(&self.0, OsStr::new("session.json"), false)? else {
-            return Ok(None);
-        };
-        let max = SECTION_CAP.min(budget.limits.file_bytes).min(
-            budget
-                .limits
-                .aggregate_read_bytes
-                .saturating_sub(budget.bytes),
-        );
-        if max < HEADER_BYTES {
-            return Err(Error::BudgetExceeded);
-        }
-        let mut bytes = vec![0; HEADER_BYTES];
-        read_exact_counted(&mut file, &mut bytes[..PREFIX.len()], budget, Some(PREFIX))?;
-        read_exact_counted(&mut file, &mut bytes[PREFIX.len()..], budget, None)?;
-        let section_len = super::compact_main::section_length(&bytes)
-            .map_err(|_| Error::InconsistentAuthority)?;
-        if section_len > max {
-            return Err(Error::BudgetExceeded);
-        }
-        bytes.resize(section_len, 0);
-        read_exact_counted(&mut file, &mut bytes[HEADER_BYTES..], budget, None)?;
-        Ok(Some(bytes))
-    }
-
-    pub fn read(
-        &self,
-        name: &str,
-        file_limit: usize,
-        budget: &mut ReadBudget,
-    ) -> Result<Option<Vec<u8>>, Error> {
-        match self.read_source(name, file_limit, budget)? {
-            SourceRead::Missing => Ok(None),
-            SourceRead::Bytes(bytes) => Ok(Some(bytes)),
-            SourceRead::FileLimit { .. } => Err(Error::BudgetExceeded),
-        }
-    }
-
-    pub fn read_source(
-        &self,
-        name: &str,
-        file_limit: usize,
-        budget: &mut ReadBudget,
-    ) -> Result<SourceRead, Error> {
-        budget.reads += 1;
-        if budget.reads > budget.limits.file_reads {
-            return Err(Error::BudgetExceeded);
-        }
-        let Some(file) = open_relative(&self.0, OsStr::new(name), false)? else {
-            return Ok(SourceRead::Missing);
-        };
-        let metadata = file.metadata().map_err(|_| Error::StorageUnavailable)?;
-        if !metadata.is_file() {
-            return Err(Error::InconsistentAuthority);
-        }
-        let file_max = file_limit.min(budget.limits.file_bytes);
-        if metadata.len() > file_max as u64 {
-            return Ok(SourceRead::FileLimit {
-                observed: metadata.len(),
-                limit: file_max,
-            });
-        }
-        let max = file_max.min(
-            budget
-                .limits
-                .aggregate_read_bytes
-                .saturating_sub(budget.bytes),
-        );
-        if metadata.len() > max as u64 {
-            return Err(Error::BudgetExceeded);
-        }
-        read_content(file, max, budget).map(SourceRead::Bytes)
-    }
 }
 
 fn sorted(mut entries: Vec<OsString>) -> Vec<OsString> {
     entries.sort();
     entries
-}
-
-fn read_exact_counted(
-    file: &mut File,
-    mut destination: &mut [u8],
-    budget: &mut ReadBudget,
-    expected: Option<&[u8]>,
-) -> Result<(), Error> {
-    let mut offset = 0;
-    while !destination.is_empty() {
-        match file.read(destination) {
-            Ok(0) => return Err(Error::InconsistentAuthority),
-            Ok(count) => {
-                budget.bytes += count;
-                if expected.is_some_and(|prefix| {
-                    destination[..count] != prefix[offset..offset + count]
-                        && (prefix != super::compact_main::PREFIX
-                            || (destination[..count]
-                                != super::compact_main::PREFIX_V2[offset..offset + count]
-                                && destination[..count]
-                                    != super::compact_main::PREFIX_V3[offset..offset + count]))
-                }) {
-                    return Err(Error::UnsupportedAuthority);
-                }
-                offset += count;
-                destination = &mut destination[count..];
-            }
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => return Err(Error::StorageUnavailable),
-        }
-    }
-    Ok(())
-}
-
-pub(super) fn read_content(
-    mut file: File,
-    max: usize,
-    budget: &mut ReadBudget,
-) -> Result<Vec<u8>, Error> {
-    let mut bytes = Vec::new();
-    let result = file.by_ref().take(max as u64 + 1).read_to_end(&mut bytes);
-    budget.bytes += bytes.len();
-    if bytes.len() > max || budget.bytes > budget.limits.aggregate_read_bytes {
-        return Err(Error::BudgetExceeded);
-    }
-    result.map_err(|_| Error::StorageUnavailable)?;
-    Ok(bytes)
 }
 
 fn open_volume_root(path: &Path) -> Result<Directory, Error> {
@@ -340,7 +184,11 @@ fn open_volume_root(path: &Path) -> Result<Directory, Error> {
     Ok(Directory(file))
 }
 
-fn open_relative(parent: &File, name: &OsStr, directory: bool) -> Result<Option<File>, Error> {
+pub(super) fn open_relative(
+    parent: &File,
+    name: &OsStr,
+    directory: bool,
+) -> Result<Option<File>, Error> {
     let units: Vec<u16> = name.encode_wide().collect();
     if units.is_empty()
         || units == [b'.' as u16]

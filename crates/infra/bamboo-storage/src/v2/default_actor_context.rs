@@ -61,15 +61,19 @@ pub(super) struct DefaultWriterGuards {
 pub(crate) struct DefaultWriterPhysicalGuards {
     // Retain the complete acquired scope in canonical and Inbox jobs alike.
     tree: std::sync::Mutex<Option<ActorTreeWriteGuard>>,
-    _session: Option<SessionWriteGuard>,
-    _root_session: Option<SessionWriteGuard>,
-    _supervisor: Option<Arc<super::supervisor_management::SupervisorFollowupGuard>>,
-    authority: Option<RetainedWriterAuthority>,
-    _task: Option<TaskGuard>,
-    _lifecycle: Option<LifecycleGuard>,
+    authority: RetainedWriterAuthority,
 }
 
 enum RetainedWriterAuthority {
+    Session {
+        _session: SessionWriteGuard,
+        _root_session: Option<SessionWriteGuard>,
+        _task: TaskGuard,
+        lifecycle: LifecycleGuard,
+    },
+    ScopedLoop {
+        _guard: Arc<super::supervisor_management::SupervisorFollowupGuard>,
+    },
     SupervisedCreation {
         _guard: Arc<super::supervisor_management::SupervisorManagementGuards>,
     },
@@ -115,12 +119,15 @@ impl DefaultWriterGuards {
         session: SessionWriteGuard,
         root_actor: Option<super::root_actor_runtime::RootActorWriteProof>,
     ) -> Arc<Self> {
-        Self::with_shared_task(
-            LifecycleGuard::Shared { _guard: lifecycle },
-            task,
-            session,
+        Arc::new(Self {
             root_actor,
-        )
+            ..Self::new(RetainedWriterAuthority::Session {
+                _session: session,
+                _root_session: None,
+                _task: TaskGuard::Shared { _guard: task },
+                lifecycle: LifecycleGuard::Shared { _guard: lifecycle },
+            })
+        })
     }
 
     pub(super) fn root_birth(
@@ -128,63 +135,28 @@ impl DefaultWriterGuards {
         task: RuntimeTaskTransactionReadGuard,
         session: SessionWriteGuard,
     ) -> Arc<Self> {
-        Self::with_shared_task(
-            LifecycleGuard::Exclusive { _guard: lifecycle },
-            task,
-            session,
-            None,
-        )
-    }
-
-    fn with_shared_task(
-        lifecycle: LifecycleGuard,
-        task: RuntimeTaskTransactionReadGuard,
-        session: SessionWriteGuard,
-        root_actor: Option<super::root_actor_runtime::RootActorWriteProof>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            root_mode_context: None,
-            root_actor,
-            child_actor: None,
-            child_input: None,
-            child_steering_draft: None,
-            resident_idle_assignment: None,
-            root_origin: None,
-            parent_question_answer: None,
-            input: None,
-            root_outcome_finalized: false,
-            once_response_handoff: None,
-            _input_filesystem: None,
-            scoped_loop: None,
-            scoped_input: None,
-            physical: Arc::new(DefaultWriterPhysicalGuards {
-                tree: std::sync::Mutex::new(None),
-                _session: Some(session),
-                _root_session: None,
-                _supervisor: None,
-                authority: None,
-                _task: Some(TaskGuard::Shared { _guard: task }),
-                _lifecycle: Some(lifecycle),
-            }),
-        })
+        Arc::new(Self::new(RetainedWriterAuthority::Session {
+            _session: session,
+            _root_session: None,
+            _task: TaskGuard::Shared { _guard: task },
+            lifecycle: LifecycleGuard::Exclusive { _guard: lifecycle },
+        }))
     }
 
     /// Check the actual retained owner, including the creation scopes that
     /// enclose these physical guards. A preflight flag is never sufficient.
     pub(super) fn retains_exclusive_lifecycle(&self) -> bool {
-        self.physical
-            ._lifecycle
-            .as_ref()
-            .is_some_and(LifecycleGuard::retains_exclusive)
-            || match self.physical.authority.as_ref() {
-                Some(RetainedWriterAuthority::SupervisedCreation { _guard }) => {
-                    _guard.retains_exclusive_lifecycle()
-                }
-                Some(RetainedWriterAuthority::HostScopedCreation { _guard }) => {
-                    _guard.retains_exclusive_lifecycle()
-                }
-                _ => false,
+        match &self.physical.authority {
+            RetainedWriterAuthority::Session { lifecycle, .. } => lifecycle.retains_exclusive(),
+            RetainedWriterAuthority::SupervisedCreation { _guard } => {
+                _guard.retains_exclusive_lifecycle()
             }
+            RetainedWriterAuthority::HostScopedCreation { _guard } => {
+                _guard.retains_exclusive_lifecycle()
+            }
+            RetainedWriterAuthority::ScopedLoop { .. }
+            | RetainedWriterAuthority::SupervisorApproval { .. } => false,
+        }
     }
 
     pub(super) fn exclusive(
@@ -192,7 +164,58 @@ impl DefaultWriterGuards {
         task: RuntimeTaskTransactionWriteGuard,
         session: SessionWriteGuard,
     ) -> Arc<Self> {
+        Arc::new(Self::new(RetainedWriterAuthority::Session {
+            _session: session,
+            _root_session: None,
+            _task: TaskGuard::Exclusive { _guard: task },
+            lifecycle: LifecycleGuard::Exclusive { _guard: lifecycle },
+        }))
+    }
+
+    pub(super) fn scoped_loop(
+        authority: super::supervisor_management::SupervisorFollowupGuard,
+        root_actor: Option<super::root_actor_runtime::RootActorWriteProof>,
+        proof: super::scoped_loop_control::ScopedLoopWriteProof,
+    ) -> Arc<Self> {
         Arc::new(Self {
+            root_actor,
+            scoped_loop: Some(proof),
+            ..Self::new(RetainedWriterAuthority::ScopedLoop {
+                _guard: Arc::new(authority),
+            })
+        })
+    }
+
+    pub(super) fn supervisor_approval(
+        authority: super::CurrentUserTargetGuard,
+        root_actor: super::root_actor_runtime::RootActorWriteProof,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            root_actor: Some(root_actor),
+            ..Self::new(RetainedWriterAuthority::SupervisorApproval {
+                guard: Box::new(authority),
+            })
+        })
+    }
+
+    pub(super) fn supervised_creation(
+        authority: Arc<super::supervisor_management::SupervisorManagementGuards>,
+    ) -> Arc<Self> {
+        Arc::new(Self::new(RetainedWriterAuthority::SupervisedCreation {
+            _guard: authority,
+        }))
+    }
+
+    pub(super) fn host_creation(
+        authority: Arc<super::host_session_scope::HostScopedSessionGuards>,
+    ) -> Arc<Self> {
+        Arc::new(Self::new(RetainedWriterAuthority::HostScopedCreation {
+            _guard: authority,
+        }))
+    }
+
+    fn new(authority: RetainedWriterAuthority) -> Self {
+        Self {
             root_mode_context: None,
             root_actor: None,
             child_actor: None,
@@ -209,107 +232,9 @@ impl DefaultWriterGuards {
             scoped_input: None,
             physical: Arc::new(DefaultWriterPhysicalGuards {
                 tree: std::sync::Mutex::new(None),
-                _session: Some(session),
-                _root_session: None,
-                _supervisor: None,
-                authority: None,
-                _task: Some(TaskGuard::Exclusive { _guard: task }),
-                _lifecycle: Some(LifecycleGuard::Exclusive { _guard: lifecycle }),
+                authority,
             }),
-        })
-    }
-
-    pub(super) fn scoped_loop(
-        authority: super::supervisor_management::SupervisorFollowupGuard,
-        root_actor: Option<super::root_actor_runtime::RootActorWriteProof>,
-        proof: super::scoped_loop_control::ScopedLoopWriteProof,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            root_mode_context: None,
-            root_actor,
-            child_actor: None,
-            child_input: None,
-            child_steering_draft: None,
-            resident_idle_assignment: None,
-            root_origin: None,
-            parent_question_answer: None,
-            input: None,
-            root_outcome_finalized: false,
-            once_response_handoff: None,
-            _input_filesystem: None,
-            scoped_loop: Some(proof),
-            scoped_input: None,
-            physical: Arc::new(DefaultWriterPhysicalGuards {
-                tree: std::sync::Mutex::new(None),
-                _session: None,
-                _root_session: None,
-                _supervisor: Some(Arc::new(authority)),
-                authority: None,
-                _task: None,
-                _lifecycle: None,
-            }),
-        })
-    }
-
-    pub(super) fn supervisor_approval(
-        authority: super::CurrentUserTargetGuard,
-        root_actor: super::root_actor_runtime::RootActorWriteProof,
-    ) -> Arc<Self> {
-        Self::with_retained_authority(
-            RetainedWriterAuthority::SupervisorApproval {
-                guard: Box::new(authority),
-            },
-            Some(root_actor),
-        )
-    }
-
-    pub(super) fn supervised_creation(
-        authority: Arc<super::supervisor_management::SupervisorManagementGuards>,
-    ) -> Arc<Self> {
-        Self::with_retained_authority(
-            RetainedWriterAuthority::SupervisedCreation { _guard: authority },
-            None,
-        )
-    }
-
-    pub(super) fn host_creation(
-        authority: Arc<super::host_session_scope::HostScopedSessionGuards>,
-    ) -> Arc<Self> {
-        Self::with_retained_authority(
-            RetainedWriterAuthority::HostScopedCreation { _guard: authority },
-            None,
-        )
-    }
-
-    fn with_retained_authority(
-        authority: RetainedWriterAuthority,
-        root_actor: Option<super::root_actor_runtime::RootActorWriteProof>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            root_mode_context: None,
-            root_actor,
-            child_actor: None,
-            child_input: None,
-            child_steering_draft: None,
-            resident_idle_assignment: None,
-            root_origin: None,
-            parent_question_answer: None,
-            input: None,
-            root_outcome_finalized: false,
-            once_response_handoff: None,
-            _input_filesystem: None,
-            scoped_loop: None,
-            scoped_input: None,
-            physical: Arc::new(DefaultWriterPhysicalGuards {
-                tree: std::sync::Mutex::new(None),
-                _session: None,
-                _root_session: None,
-                _supervisor: None,
-                authority: Some(authority),
-                _task: None,
-                _lifecycle: None,
-            }),
-        })
+        }
     }
 
     pub(super) fn hold_tree(&self, tree: ActorTreeWriteGuard) {
@@ -317,11 +242,9 @@ impl DefaultWriterGuards {
     }
 
     pub(super) fn retains_tree_for(&self, root_id: &str) -> bool {
-        match self.physical.authority.as_ref() {
-            Some(RetainedWriterAuthority::HostScopedCreation { _guard }) => {
-                _guard.holds_tree(root_id)
-            }
-            Some(RetainedWriterAuthority::SupervisorApproval { guard }) => {
+        match &self.physical.authority {
+            RetainedWriterAuthority::HostScopedCreation { _guard } => _guard.holds_tree(root_id),
+            RetainedWriterAuthority::SupervisorApproval { guard } => {
                 guard._authority.holds_tree(root_id)
             }
             _ => false,
@@ -335,13 +258,15 @@ impl DefaultWriterGuards {
         root: Option<SessionWriteGuard>,
         origin: Option<super::root_actor_runtime::RootActorWriteProof>,
     ) -> Arc<Self> {
-        let mut guards = Self::shared(lifecycle, task, child);
-        let unique = Arc::get_mut(&mut guards).expect("fresh answer writer");
-        unique.root_origin = origin;
-        Arc::get_mut(&mut unique.physical)
-            .expect("fresh physical guards")
-            ._root_session = root;
-        guards
+        Arc::new(Self {
+            root_origin: origin,
+            ..Self::new(RetainedWriterAuthority::Session {
+                _session: child,
+                _root_session: root,
+                _task: TaskGuard::Shared { _guard: task },
+                lifecycle: LifecycleGuard::Shared { _guard: lifecycle },
+            })
+        })
     }
 }
 
@@ -1174,6 +1099,11 @@ impl SessionStoreV2 {
             {
                 if error.kind() != io::ErrorKind::NotFound {
                     tracing::warn!(%error, "could not remove invalidated summary segments");
+                }
+            }
+            if let Err(error) = std::fs::remove_file(directory.join(super::repair_cases::FILE)) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    tracing::warn!(%error, "could not remove invalidated repair cases");
                 }
             }
             // Main already carries the new epoch. The previous side chat is

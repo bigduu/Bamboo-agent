@@ -514,6 +514,26 @@ fn cluster_mutation_response(
 
 // ─── Node handlers ─────────────────────────────────────────────────────
 
+/// Operator-only, process-local snapshot of the last scheduled Child decision.
+/// Presence, inventory and test actions cannot create an assignment here.
+pub async fn pool_decision(
+    app_state: web::Data<AppState>,
+    req: actix_web::HttpRequest,
+) -> HttpResponse {
+    let config = app_state.config.read().await;
+    if !crate::handlers::agent::actor_snapshot::host_owner_for_config(&config, &req) {
+        return HttpResponse::Unauthorized().finish();
+    }
+    let last = app_state.external_child_runner.last_pool_decision();
+    HttpResponse::Ok()
+        .insert_header(("Cache-Control", "no-store"))
+        .json(json!({
+            "observed_at":chrono::Utc::now(),
+            "pool_bindings":app_state.external_child_runner.pool_bindings(),
+            "last_decision":last,
+        }))
+}
+
 /// `GET /v1/bamboo/settings/nodes` — list nodes (redacted) + clusters.
 pub async fn list_nodes(app_state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
     let config = app_state.config.read().await;
@@ -1326,6 +1346,35 @@ mod tests {
             "error"
         );
         drop(guard);
+    }
+
+    #[actix_web::test]
+    async fn placement_decision_is_owner_only_and_never_guessed_from_inventory() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let app = test::init_service(
+            App::new()
+                .app_data(state)
+                .configure(crate::routes::configure_routes),
+        )
+        .await;
+        for (addr, expected) in [
+            ("203.0.113.9:1234", StatusCode::UNAUTHORIZED),
+            ("127.0.0.1:1234", StatusCode::OK),
+        ] {
+            let req = test::TestRequest::get()
+                .uri("/api/v1/bamboo/settings/placement-decision")
+                .peer_addr(addr.parse().unwrap())
+                .to_request();
+            let response = test::call_service(&app, req).await;
+            assert_eq!(response.status(), expected);
+            if expected == StatusCode::OK {
+                assert_eq!(response.headers().get("cache-control").unwrap(), "no-store");
+                let body: Value = test::read_body_json(response).await;
+                assert!(body.get("last_decision").unwrap().is_null());
+                assert_eq!(body.get("pool_bindings"), Some(&json!({})));
+            }
+        }
     }
 
     #[actix_web::test]

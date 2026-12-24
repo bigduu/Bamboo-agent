@@ -258,8 +258,7 @@ async fn native_child_real_subagent_question_parent_reply_and_inbox_resume_witho
         HashMap::from([(PROVIDER.into(), provider as Arc<dyn LLMProvider>)]),
         PROVIDER.into(),
     ));
-    assert!(state.embedded_broker.is_none());
-    assert!(state.health_monitor.is_none());
+    assert!(state.cluster_runtime.lock().await.is_idle());
     assert!(state
         .process_registry
         .get_running_processes()
@@ -700,6 +699,7 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
     use bamboo_tools::permission::{PermissionMatcher, PermissionMatcherKind, PermissionType};
     for (kind, resource) in [
         (PermissionType::ExecuteCommand, "SubAgent create"),
+        (PermissionType::ExecuteCommand, "SubAgent send_message"),
         (PermissionType::WriteFile, "SubAgent cancel"),
     ] {
         state
@@ -784,10 +784,8 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
     }
     assert_eq!(running.last_run_status().as_deref(), Some("running"));
     let active = state.session_store.inspect_actor(&child_id).await.unwrap();
-    assert_eq!(
-        active.activation.unwrap().status,
-        ActorActivationStatus::Running
-    );
+    let activation = active.activation.unwrap();
+    assert_eq!(activation.status, ActorActivationStatus::Running);
 
     let inspected = installed_root_subagent(
         &state,
@@ -798,6 +796,68 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
     .await;
     assert_eq!(inspected["actor_id"], child_id);
     assert_eq!(inspected["observed_status"], "running");
+    // Hold the first provider call across an actual direct-parent correction.
+    // One read-only tool round gives the same owner a natural admission point.
+    let child_call =
+        if named_profile {
+            child_call
+        } else {
+            let receipt = installed_root_subagent(
+                &state,
+                &parent_id,
+                "native-entry-correct",
+                json!({"intent":"chat", "target":child_id, "message":ANSWER}),
+            )
+            .await;
+            assert_eq!(receipt["actor_id"], child_id);
+            assert_eq!(receipt["observed_status"], "message_delivered_live");
+            let message_id = receipt["delivery_message_id"].as_str().unwrap();
+            child_call.subagent(
+                "native-entry-tree",
+                json!({"intent":"inspect","message":"tree"}),
+            );
+            let next = next_request(&mut requests, &state, &parent_id, &child_id).await;
+            assert!(
+                next.messages
+                    .iter()
+                    .any(|m| m.content.contains(CHILD_INPUT)),
+                "the second call must retain the original assignment: {:?}",
+                next.messages
+            );
+            assert!(
+                next.messages.iter().any(|m| m.role == Role::Tool
+                    && m.tool_call_id.as_deref() == Some("native-entry-tree")),
+                "{:?}",
+                next.messages
+            );
+            assert_eq!(
+                next.messages
+                    .iter()
+                    .filter(|m| m.content.contains(ANSWER))
+                    .count(),
+                1,
+                "{:?}",
+                next.messages
+            );
+            let saved = state
+                .storage
+                .load_session(&child_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(saved.created_at, running.created_at);
+            assert_eq!(
+                saved
+                    .messages
+                    .iter()
+                    .filter(|m| m.id == message_id && m.content.contains(ANSWER))
+                    .count(),
+                1
+            );
+            let owner = state.session_store.inspect_actor(&child_id).await.unwrap();
+            assert_eq!(owner.activation.unwrap().run_id, activation.run_id);
+            next
+        };
     let cancelled = installed_root_subagent(
         &state,
         &parent_id,
@@ -857,8 +917,7 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
         requests.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
-    assert!(state.embedded_broker.is_none());
-    assert!(state.health_monitor.is_none());
+    assert!(state.cluster_runtime.lock().await.is_idle());
     assert!(state
         .process_registry
         .get_running_processes()

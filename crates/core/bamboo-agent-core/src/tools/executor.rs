@@ -338,6 +338,14 @@ pub trait ToolExecutor: Send + Sync {
         None
     }
 
+    /// Guidance for the exact function names exposed on one request, after
+    /// session filtering and provider projection. A wrapper that shadows names
+    /// must withhold them from its delegate. Legacy executors supply unscoped
+    /// guidance, even when the request has no tools.
+    fn tool_guidance_for(&self, _exposed: &[&str]) -> Option<String> {
+        self.tool_guidance()
+    }
+
     /// Returns mutability metadata for a tool name when available.
     /// Executors that can inspect concrete tools should override this.
     fn tool_mutability(&self, tool_name: &str) -> crate::tools::ToolMutability {

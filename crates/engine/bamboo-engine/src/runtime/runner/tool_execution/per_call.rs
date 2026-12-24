@@ -141,6 +141,7 @@ pub(super) struct PortableToolExecution {
     name: String,
     input: serde_json::Value,
     test_shell_receipt: Option<TestShellReceipt>,
+    pub(super) validation: Option<Box<super::learning::Attempt>>,
 }
 
 impl PortableToolExecution {
@@ -166,6 +167,7 @@ impl PortableToolExecution {
             name: execution_name.to_owned(),
             input,
             test_shell_receipt: None,
+            validation: None,
         }
     }
 }
@@ -196,6 +198,7 @@ pub(super) fn portable_tool_for_admitted_call(
             name,
             input: parse_tool_args_best_effort(&call.function.arguments).0,
             test_shell_receipt: None,
+            validation: None,
         }
     })
 }
@@ -1039,7 +1042,18 @@ async fn execute_tool_call_only_with_execution_name_inner(
             .and_then(bamboo_mcp::skill::Command::parse)
     })
     .flatten();
-    let dispatch = async {
+    let start = super::learning::Start::prepare(
+        ctx.hook_session.as_deref(),
+        ctx.config,
+        ctx.tools.as_ref(),
+        ctx.session_flags.plan_read_only,
+        execution_name,
+        &args,
+        &ctx.tool_call.id,
+    );
+    // Keep the tool future out of each nested task-local wrapper in debug
+    // builds. All observers still poll on the original task.
+    let dispatch = boxed_for_debug(|| async {
         if evaluation_history {
             // Recheck live Host configuration and bind invocation to this exact
             // instance across the permission await. Never resolve aliases here.
@@ -1086,7 +1100,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
         ctx.tools
             .execute_exact_with_context_outcome(ctx.tool_call, execution_name, tool_ctx)
             .await
-    };
+    });
     let human_receipt = if selected_session_loop && !ctx.session_flags.plan_read_only {
         ctx.hook_session.as_deref().and_then(|session| {
             crate::runtime::managers::lifecycle::root_human_input_receipt(ctx.config, session)
@@ -1147,6 +1161,12 @@ async fn execute_tool_call_only_with_execution_name_inner(
     } else {
         None
     };
+    let dispatch = bamboo_tools::tools::exec_command::with_start_observer(
+        start
+            .as_ref()
+            .map(|s| s.clone() as Arc<dyn bamboo_tools::tools::exec_command::StartObserver>),
+        dispatch,
+    );
     let observed_dispatch = if mcp_task_permit.is_some() {
         bamboo_agent_core::tools::with_mcp_task_handoff(&ctx.tool_call.id, dispatch).await
     } else {
@@ -1293,6 +1313,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
             name: execution_name.to_owned(),
             input: args,
             test_shell_receipt,
+            validation: start.and_then(|s| s.attempt.get().cloned()).map(Box::new),
         }),
         tool_duration,
     })
@@ -1772,6 +1793,36 @@ async fn apply_tool_execution_outcome_inner(
     }
 }
 
+/// Attribute only complete, direct Read output. Compare against dispatch
+/// before any compression, hook replacement or feedback was applied.
+fn current_child_read(
+    session: &Session,
+    call: &ToolCall,
+    outcome: &ToolExecutionOutcome,
+    raw_fingerprint: Option<[u8; 32]>,
+) -> Option<(usize, String)> {
+    use crate::session_app::child_session::result_projection::MAX_READ_RECEIPT_BYTES;
+    if session.kind != bamboo_domain::SessionKind::Child
+        || !outcome.post_tool_hook_eligible
+        || outcome.rejected_before_dispatch
+    {
+        return None;
+    }
+    let tool = outcome.portable_tool.as_ref()?;
+    let result = outcome.result.as_ref().ok()?;
+    if tool.execution_name() != "Read"
+        || !tool.input()["limit"].is_null()
+        || !(tool.input()["offset"].is_null() || tool.input()["offset"] == 0)
+        || !result.success
+        || !result.images.is_empty()
+        || result.result.len() > MAX_READ_RECEIPT_BYTES
+        || raw_fingerprint? != policy::dispatched_tool_fingerprint(call, outcome)?
+    {
+        return None;
+    }
+    Some((session.messages.len(), session.host_run_id()?.to_owned()))
+}
+
 async fn apply_completed_tool_execution_outcome(
     mut ctx: ToolExecutionApplyContext<'_>,
     mut outcome: ToolExecutionOutcome,
@@ -2044,6 +2095,7 @@ async fn apply_completed_tool_execution_outcome(
             .child_inspections
             .project(ctx.session, &mut outcome, feedback_cap);
     }
+    let read_activation = current_child_read(ctx.session, ctx.tool_call, &outcome, raw_fingerprint);
     // Exactly one common observation sees the final owner/compression result.
     // Raw observation remains at dispatch, before compression and owner apply.
     ctx.policy_guard.observe_execution_outcome(
@@ -2194,9 +2246,17 @@ async fn apply_completed_tool_execution_outcome(
     if !checkpointed_failure {
         use crate::session_app::child_completion_coordinator::{ready_ids, PARENT_READY_IDS};
         let ready_snapshot = considered_work.then(|| ready_ids(ctx.session));
-        if let Some(msg) = ctx.session.messages.iter_mut().rev().find(|m| {
-            m.role == Role::Tool && m.tool_call_id.as_deref() == Some(&tool_call_id_for_meta)
-        }) {
+        if let Some((index, msg)) =
+            ctx.session
+                .messages
+                .iter_mut()
+                .enumerate()
+                .rev()
+                .find(|(_, m)| {
+                    m.role == Role::Tool
+                        && m.tool_call_id.as_deref() == Some(&tool_call_id_for_meta)
+                })
+        {
             // Postprocessing can replace the dispatched result before this message is recorded.
             let metadata_value = serde_json::json!({
                 "elapsed_ms": tool_duration_ms,
@@ -2207,6 +2267,14 @@ async fn apply_completed_tool_execution_outcome(
             });
             let metadata = msg.metadata.get_or_insert_with(|| serde_json::json!({}));
             if let Some(object) = metadata.as_object_mut() {
+                if let Some((_, run)) = read_activation
+                    .filter(|(first, _)| index >= *first && msg.tool_success == Some(true))
+                {
+                    object.insert(
+                        crate::session_app::child_completion_coordinator::READ_ACTIVATION.into(),
+                        run.into(),
+                    );
+                }
                 if let Some(broad) = child_wait_scope {
                     object.insert(
                         crate::session_app::child_completion_coordinator::PARENT_WAIT_ALL.into(),
@@ -2323,6 +2391,7 @@ mod task_progress_tests {
                 name: execution_name.into(),
                 input,
                 test_shell_receipt: None,
+                validation: None,
             }),
             permission_replay_origin: None,
             result: Ok(result),
@@ -2496,6 +2565,7 @@ mod task_progress_tests {
                 name: "write_stdin".into(),
                 input: serde_json::json!({"session_id":"log", "output_offset":0}),
                 test_shell_receipt: None,
+                validation: None,
             }),
             permission_replay_origin: None,
             result: Ok(ToolResult::text(
@@ -2850,7 +2920,7 @@ mod hook_tests {
         }
     }
 
-    struct PostFeedbackHook;
+    struct PostFeedbackHook(&'static str);
 
     #[async_trait]
     impl AgentHook for PostFeedbackHook {
@@ -2870,7 +2940,7 @@ mod hook_tests {
                     tool_name,
                     outcome: HookToolOutcome { success: true, .. },
                     ..
-                } if tool_name == "probe"
+                } if tool_name == self.0
             ));
             HookResult::WithContext {
                 result: Box::new(HookResult::Deny {
@@ -3229,6 +3299,7 @@ mod hook_tests {
                             name: execution_name.into(),
                             input: serde_json::json!({}),
                             test_shell_receipt: None,
+                            validation: None,
                         }),
                         permission_replay_origin: None,
                         result: Ok(ToolResult::text(true, payload.to_string())),
@@ -4830,6 +4901,7 @@ mod hook_tests {
             .portable_tool
             .as_ref()
             .map(|tool| tool.execution_name().to_owned());
+        let raw_fingerprint = policy::dispatched_tool_fingerprint(tool_call, &outcome);
         apply_tool_execution_outcome(
             ToolExecutionApplyContext {
                 empty_running_poll: None,
@@ -4850,7 +4922,7 @@ mod hook_tests {
                 state: &mut state,
             },
             outcome,
-            None,
+            raw_fingerprint,
         )
         .await
     }
@@ -4918,6 +4990,7 @@ mod hook_tests {
                 name: "Task".into(),
                 input: args.clone(),
                 test_shell_receipt: None,
+                validation: None,
             }),
             permission_replay_origin: None,
             result: Ok(result),
@@ -6242,9 +6315,66 @@ mod hook_tests {
     }
 
     #[tokio::test]
+    async fn read_adoption_only_attributes_successful_child_dispatch_in_this_activation() {
+        let tools: Arc<dyn ToolExecutor> = Arc::new(RecordingExecutor(AtomicBool::new(false)));
+        let (event_tx, _event_rx) = mpsc::channel(32);
+        for (name, child, dispatched, feedback) in [
+            ("Read", true, true, false),
+            ("Read", false, true, false),
+            ("other", true, true, false),
+            ("Read", true, false, false),
+            ("Read", true, true, true),
+        ] {
+            let mut session = if child {
+                Session::new_child("reader", "parent", "model", "Reader")
+            } else {
+                Session::new("parent", "model")
+            };
+            session.set_host_run_id("this-run");
+            let call = probe_call("Read");
+            let mut outcome = ToolExecutionOutcome {
+                output_cap: dispatched.then_some(None),
+                permission_replay_origin: None,
+                result: Ok(ToolResult::text(true, "output")),
+                needs_human: None,
+                portable_tool: Some(PortableToolExecution::selected_identity_fixture(name)),
+                post_tool_hook_eligible: dispatched,
+                managed_running_violation: false,
+                rejected_before_dispatch: !dispatched,
+                tool_duration: std::time::Duration::from_millis(1),
+            };
+            if child && name == "Read" && dispatched && !feedback {
+                let raw = policy::dispatched_tool_fingerprint(&call, &outcome);
+                let original = std::mem::replace(
+                    &mut outcome.result,
+                    Ok(ToolResult::text(true, "compressed output")),
+                );
+                assert!(current_child_read(&session, &call, &outcome, raw).is_none());
+                outcome.result = original;
+            }
+            let mut runner = crate::runtime::hooks::HookRunner::new();
+            if feedback {
+                runner.register(Arc::new(PostFeedbackHook("Read")));
+            }
+            let config = AgentLoopConfig {
+                hook_runner: Arc::new(runner),
+                ..Default::default()
+            };
+            apply_test_outcome(&config, &tools, &call, &mut session, &event_tx, outcome)
+                .await
+                .unwrap();
+            let receipt = session.messages.last().unwrap().metadata.as_ref().unwrap();
+            assert_eq!(
+                receipt["direct_read_activation"].as_str(),
+                (child && name == "Read" && dispatched && !feedback).then_some("this-run")
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn post_tool_feedback_is_appended_to_persisted_tool_result() {
         let mut runner = crate::runtime::hooks::HookRunner::new();
-        runner.register(Arc::new(PostFeedbackHook));
+        runner.register(Arc::new(PostFeedbackHook("probe")));
         let config = AgentLoopConfig {
             hook_runner: Arc::new(runner),
             ..Default::default()

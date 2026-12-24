@@ -3,6 +3,7 @@
 use super::tool_schemas::{offers_session_control_action, resolve_tool_schemas_for_round};
 use crate::project_context::{ProjectContextResolver, SessionProjectIdentity};
 use crate::runtime::config::AgentLoopConfig;
+use crate::session_app::child_completion_coordinator::team_continuity;
 use crate::session_app::child_session::named_profile::{has_named_profile, NATIVE_LEAF_ROLE_HINT};
 use bamboo_agent_core::tools::{ToolExecutor, ToolSchema};
 use bamboo_agent_core::{
@@ -65,6 +66,24 @@ pub(crate) async fn round_schemas(
             )
             .await
             .unwrap_or(false);
+        }
+    }
+    config.prior_team.clear();
+    if let Some(port) = config
+        .team_observer
+        .as_ref()
+        .and_then(std::sync::Weak::upgrade)
+    {
+        if config.ticket_worker_plan.is_none()
+            && !config.capability_observations.project_worker
+            && schemas.iter().any(|s| s.function.name == "SubAgent")
+        {
+            config.prior_team = tokio::time::timeout(
+                std::time::Duration::from_millis(500),
+                team_continuity::reusable_team(port.as_ref(), session),
+            )
+            .await
+            .unwrap_or_default();
         }
     }
     schemas
@@ -470,7 +489,7 @@ pub(crate) fn guidance(
                 Callable | Discoverable
             )
         {
-            content.push_str(" For data handoffs, assign both workers (omit role if allowed) a fresh team_board key. Producer posts kind=finding with text. Consumer calls receive once by key.");
+            content.push_str(" Only for peer data handoffs, give both workers (omit role if allowed) a fresh team_board key. Producer posts kind=finding with text. Consumer calls receive once by key.");
         } else {
             content.push_str(" Search team_board for related work before duplicating it.");
         }
@@ -485,13 +504,31 @@ pub(crate) fn guidance(
     };
     if needs_discovery {
         content.push_str(if routes.fallback {
-            " Load a discoverable tool by exact name with discover_capabilities alone, then call it next round."
+            " For discoverable tools use discover_capabilities alone by exact name, then call the tool next round."
         } else {
             " Use native tool discovery by exact name before calling a discoverable tool."
         });
     }
     if !supervisor {
         content.push_str(" The Host checks each target and action.");
+    }
+    // Reuse existing guidance space before dropping candidate IDs. Never
+    // truncate an ID or remove discovery/permission facts to make it fit.
+    if !config.prior_team.is_empty()
+        && routes.policy.role == SessionRole::Root
+        && routes.route("SubAgent", Some("chat")) == Callable
+        && team_continuity::starts_request(session)
+    {
+        let mut label = " Prior reusable_targets by launch. Prefer related chat now, omit role.";
+        for member in &config.prior_team {
+            let item = format!(" {} target={}", member.role, member.target);
+            if content.len() - (board_end - board_position) + label.len() + item.len() > 768 {
+                break;
+            }
+            content.push_str(label);
+            content.push_str(&item);
+            label = "";
+        }
     }
     // Keep the live capability facts and discovery instructions intact when
     // a task or project already fills most of the 768-byte guide.
@@ -517,6 +554,58 @@ pub(crate) fn guidance(
             content,
         )),
     }
+}
+
+/// Compare the current plan once per reasoning round. No Host lookups or wakes.
+pub(crate) fn reconsider_team(
+    session: &Session,
+    schedule: &mut bamboo_orchestration::parent_work::TeamSchedule,
+) -> Option<bamboo_orchestration::parent_work::TeamOpportunity> {
+    let Some(list) = session
+        .task_list
+        .as_ref()
+        .filter(|list| list.session_id == session.id && !list.items.is_empty())
+    else {
+        *schedule = Default::default();
+        return None;
+    };
+    let release = crate::session_app::child_completion_coordinator::released_member_event(session);
+    let team = super::super::round_lifecycle::has_team_context(session)
+        || session.root_orchestration_prompt_enabled()
+        || session.root_orchestration_only_enabled();
+    schedule.opportunity(&list.items, team, release)
+}
+
+/// A compact conditional suggestion, never an assignment or a capacity grant.
+/// No Task names, user-provided identifiers, or unverified target handles.
+pub(crate) fn team_advisory(
+    session: &Session,
+    config: &AgentLoopConfig,
+    eligible: &[ToolSchema],
+    wire: &[ToolSchema],
+    mode: CapabilityLoadingMode,
+) -> Option<String> {
+    let work = config.team_recheck.as_ref()?;
+    let list = session.task_list.as_ref()?;
+    if list.session_id != session.id
+        || session.is_project_manager_session()
+        || !SessionCallerReference::from(session).is_ordinary_root()
+        || !work.still_matches(&list.items)
+    {
+        return None;
+    }
+    let routes = RequestRoutes::new(session, config, eligible, wire, mode);
+    (routes.policy.role == SessionRole::Root
+        && routes.route("Task", None) == Callable
+        && routes.route("SubAgent", Some("chat")) == Callable)
+        .then(|| {
+            let step = work.pending_step;
+            if let Some(running) = work.running_step {
+                format!("[Team scheduling] Leave active plan row #{running} with its owner. If independent, authorized and within capacity, delegate unassigned row #{step} now via SubAgent chat while #{running} runs. Reuse a suitable member. Avoid overlapping writes.")
+            } else {
+                format!("[Team scheduling] If authorized and capacity permits, send independent unassigned plan row #{step} via SubAgent chat before starting other local work. Prefer a suitable existing member. Avoid overlapping writes.")
+            }
+        })
 }
 
 #[cfg(test)]

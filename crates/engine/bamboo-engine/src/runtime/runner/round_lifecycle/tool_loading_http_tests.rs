@@ -609,6 +609,87 @@ fn coordination_schema() -> ToolSchema {
 }
 
 #[tokio::test]
+async fn chat_siblings_share_catalog_guidance_before_their_first_distinct_event() {
+    use bamboo_agent_core::tools::Tool;
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_string("fixture request captured"))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let provider: Arc<dyn LLMProvider> = Arc::new(
+        OpenAIProvider::new("fixture")
+            .with_base_url(server.uri())
+            .with_client(reqwest::Client::builder().no_proxy().build().unwrap()),
+    );
+    let catalog = [
+        schema("Read"),
+        bamboo_tools::tools::memory::SessionMemoryTool::new().to_schema(),
+        coordination_schema(),
+    ];
+    let send_chat = async |session: &mut Session| {
+        assert!(
+            run_round_for_model(session, &provider, &catalog, None, MODEL, Some("openai"))
+                .await
+                .is_err()
+        );
+    };
+    let parent = Session::new("parent", MODEL);
+    let child = |id: &str| {
+        let mut session = Session::new_child_of(id, &parent, MODEL, "Review");
+        session.add_message(Message::user(format!("Review {id}")));
+        session
+    };
+    let mut west = child("west-child");
+    send_chat(&mut child("east-child")).await;
+    send_chat(&mut west).await;
+    record_discovery(&mut west, &catalog[1..]);
+    send_chat(&mut west).await;
+    let bodies = capture(&server).await;
+    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies[0]["tools"], bodies[1]["tools"]);
+    assert_eq!(
+        tool_names(&bodies[0]),
+        ["Read", DISCOVERY_CONTROL_FALLBACK_TOOL_NAME]
+    );
+    let east = bodies[0]["messages"].as_array().unwrap();
+    let west = bodies[1]["messages"].as_array().unwrap();
+    let common = east.iter().zip(west).take_while(|(a, b)| a == b).count();
+    for (messages, id) in [(east, "east-child"), (west, "west-child")] {
+        let identity = messages[common]["content"].as_str().unwrap();
+        assert!(identity.contains("context_type: session_identity") && identity.contains(id));
+    }
+    for title in ["On-demand memory", COORDINATION_GUIDANCE_TITLE] {
+        for (i, body) in bodies.iter().enumerate() {
+            let messages = body["messages"].as_array().unwrap();
+            let mut hits = messages.iter().enumerate().filter(|(_, row)| {
+                row["content"]
+                    .as_str()
+                    .is_some_and(|text| text.contains(title))
+            });
+            let (index, guide) = hits.next().expect("current guide");
+            assert!(hits.next().is_none());
+            assert!(index < common);
+            assert_eq!(
+                guide["content"]
+                    .as_str()
+                    .unwrap()
+                    .contains("discover_capabilities"),
+                i < 2
+            );
+        }
+    }
+    let loaded = bodies[2]["messages"].as_array().unwrap();
+    let call = loaded
+        .iter()
+        .position(|row| row["role"] == "assistant")
+        .unwrap();
+    assert_eq!(loaded[call + 1]["role"], "tool");
+    assert_eq!(loaded[call + 1]["tool_call_id"], "discovery");
+}
+
+#[tokio::test]
 async fn running_coordination_guidance_precedes_the_user_without_disclosing_the_schema() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
@@ -656,6 +737,17 @@ async fn running_coordination_guidance_precedes_the_user_without_disclosing_the_
     assert!(messages[guide_index]["content"]
         .to_string()
         .contains("Call `discover_capabilities` by itself"));
+    let text = messages[guide_index]["content"].as_str().unwrap();
+    assert!(text.len() < 750);
+    for required in [
+        "action=list_running",
+        "action=send",
+        "same operation ID and arguments",
+        "Inbox admission only",
+        "your own instructions and permissions",
+    ] {
+        assert!(text.contains(required), "missing {required}");
+    }
 
     assert!(tool_names(&bodies[1]).contains(&SESSION_COORDINATION_TOOL_NAME));
     assert!(bodies[1].to_string().contains("list_running"));
@@ -694,7 +786,8 @@ async fn native_search_accounts_for_running_coordination_as_deferred() {
         ),
     ];
     let catalog = [schema("Read"), coordination_schema()];
-    for (provider, model) in providers {
+    for ((provider, model), client) in providers.into_iter().zip([true, false, false]) {
+        assert_eq!(provider.uses_client_tool_search().await, client);
         let mode = provider.capability_loading_mode(model, None).await;
         assert_eq!(mode, CapabilityLoadingMode::Progressive);
         let footprint = provider
@@ -1150,6 +1243,114 @@ async fn supervisor_rediscovers_history_after_compaction_before_reading_another_
     assert_eq!(calls[0].id, "read-history");
 }
 
+fn history_read(id: &str) -> Value {
+    wire_tool_call(
+        0,
+        id,
+        "session_history",
+        r#"{"action":"read_messages","session_id":"other"}"#,
+    )
+}
+
+fn repeated_history_replies() -> Vec<Value> {
+    vec![
+        json!({"tool_calls":[wire_tool_call(0,"ctrl",DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,SESSION_CONTROL_QUERY)]}),
+        json!({"tool_calls":[history_read("blocked-first")]}),
+        json!({"tool_calls":[history_read("blocked-second"),
+            wire_tool_call(1,"blocked-sibling","session_history",r#"{"action":"read_messages","session_id":"worker"}"#)]}),
+    ]
+}
+
+#[tokio::test]
+async fn supervisor_repeated_unloaded_rounds_request_only_discovery_then_resume() {
+    let mut replies = repeated_history_replies();
+    replies.push(json!({"tool_calls":[wire_tool_call(0,"find-history",
+        DISCOVERY_CONTROL_FALLBACK_TOOL_NAME, r#"{"query":"session_history"}"#)]}));
+    for n in 0..3 {
+        replies.push(json!({"tool_calls":[history_read(&format!("read-{n}"))]}));
+    }
+    replies.push(json!({"content":"Read the reports."}));
+    let run = run_supervisor_discovery_wire(12, replies).await;
+    run.outcome.unwrap();
+    assert_eq!(run.requests.len(), 9);
+    assert!(tool_names(&run.requests[3]).contains(&"session_control"));
+    assert_discovery_correction_request(&run.requests[4]);
+    assert!(run.requests[4]["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|message| message["content"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("Two consecutive rounds")
+                && text.contains(r#"{"query":"session_history"}"#))));
+    for id in ["blocked-first", "blocked-second", "blocked-sibling"] {
+        assert_discovery_wire_tool_result(&run.session, id, false);
+    }
+    assert_discovery_wire_tool_result(&run.session, "find-history", true);
+    assert_eq!(run.calls.len(), 3);
+    for n in 0..3 {
+        let names = tool_names(&run.requests[5 + n]);
+        assert!(names.contains(&"session_control"));
+        assert!(names.contains(&"session_history"));
+        assert_eq!(run.calls[n].id, format!("read-{n}"));
+        assert_discovery_wire_tool_result(&run.session, &run.calls[n].id, true);
+    }
+}
+
+#[tokio::test]
+async fn supervisor_repeated_unloaded_rounds_stop_if_correction_is_ignored() {
+    let mut replies = repeated_history_replies();
+    replies.push(json!({"tool_calls":[history_read("still-ignored")]}));
+    let run = run_supervisor_discovery_wire(10, replies).await;
+    assert_discovery_correction_request(&run.requests[4]);
+    assert!(
+        matches!(run.outcome, Err(super::AgentError::Tool(error)) if error.contains("correction round"))
+    );
+    assert!(run.calls.is_empty());
+    assert_discovery_wire_tool_result(&run.session, "still-ignored", false);
+}
+
+#[tokio::test]
+async fn supervisor_discovery_must_load_the_repeated_tool() {
+    let mut replies = repeated_history_replies();
+    replies.push(json!({"tool_calls":[wire_tool_call(0,"wrong-query",
+        DISCOVERY_CONTROL_FALLBACK_TOOL_NAME, SESSION_CONTROL_QUERY)]}));
+    let run = run_supervisor_discovery_wire(10, replies).await;
+    assert_discovery_correction_request(&run.requests[4]);
+    assert!(matches!(run.outcome, Err(super::AgentError::Tool(error))
+        if error.contains("did not load the requested tool")));
+    assert!(run.calls.is_empty());
+}
+
+#[tokio::test]
+async fn supervisor_mixed_refusals_interrupt_the_unloaded_streak() {
+    let mut replies = repeated_history_replies();
+    replies.insert(
+        2,
+        json!({"tool_calls":[history_read("blocked-mixed"),
+        wire_tool_call(1, "unavailable", "noop", "{}")]}),
+    );
+    replies.push(json!({"content":"I could not read the report."}));
+    let run = run_supervisor_discovery_wire(10, replies).await;
+    run.outcome.unwrap();
+    for request in &run.requests[2..] {
+        assert!(tool_names(request).contains(&"session_control"));
+    }
+    assert!(run.calls.is_empty());
+    assert_discovery_wire_tool_result(&run.session, "unavailable", false);
+}
+
+#[tokio::test]
+async fn supervisor_round_limit_overrides_repeated_unloaded_correction() {
+    let mut replies = repeated_history_replies();
+    replies.push(json!({"content":"Stopped before loading history."}));
+    let run = run_supervisor_discovery_wire(4, replies).await;
+    run.outcome.unwrap();
+    assert!(tool_names(&run.requests[4]).is_empty());
+    assert!(!run.requests[4].to_string().contains("discovery only"));
+    assert!(run.calls.is_empty());
+}
+
 #[tokio::test]
 async fn supervisor_resumes_live_session_control_and_recovers_parallel_discovery_on_wire() {
     let SupervisorDiscoveryWireRun { session, requests, calls, outcome } = run_supervisor_discovery_wire(6, vec![
@@ -1503,6 +1704,7 @@ async fn rejected_round_cap_summary_clears_responses_id_before_resume() {
             round_cap_summary: true,
             private_delivery_reply: false,
             immediate_update: None,
+            desktop: None,
         }),
     )
     .await
@@ -1637,6 +1839,7 @@ async fn output_limit_split_does_not_advertise_discovery_on_gemini_wires() {
                 standalone_discovery: false,
                 private_delivery_reply: false,
                 immediate_update: None,
+                desktop: None,
             }),
         )
         .await;

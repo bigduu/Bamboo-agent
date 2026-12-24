@@ -546,6 +546,16 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             "/sessions/{session_id}/project-dream/run",
             web::post().to(agent::sessions::run_project_dream),
         )
+        .service(
+            web::resource("/sessions/{session_id}/messages/{message_id}/corrections")
+                .route(web::get().to(agent::chat::corrections::list))
+                .route(web::post().to(agent::chat::corrections::apply)),
+        )
+        .service(
+            web::resource("/sessions/{session_id}/correction-shadow")
+                .route(web::get().to(agent::chat::corrections::shadow::preview))
+                .route(web::post().to(agent::chat::corrections::shadow::propose)),
+        )
         // Message management
         .route(
             "/sessions/{session_id}/messages/truncate",

@@ -3,6 +3,10 @@ use crate::{
     WorkflowCatalogDiagnostic, WorkflowCatalogEntry, WorkflowKind, WorkflowSource, WorkflowStatus,
 };
 
+/// A short discovery hint, without any catalog entries or Skill instructions.
+pub const DISCOVERY_ONLY_CONTEXT: &str =
+    "\n\n## Skill System\nDiscover a Skill when one could help.\n";
+
 /// Build system prompt context text from available skills.
 /// Only includes bounded metadata (id, name, summary, source, revision, policy).
 /// The detailed skill content (SKILL.md body) is NOT included to save context space.
@@ -57,7 +61,7 @@ pub fn build_workflow_catalog_context(
 ) -> String {
     if skills.is_empty() {
         if diagnostic.automatic_outcome.is_some() {
-            let guidance = "\n\n## Skill System\nDiscover a Skill when one could help.\n";
+            let guidance = DISCOVERY_ONLY_CONTEXT;
             if guidance.chars().count() <= diagnostic.char_budget {
                 return guidance.to_owned();
             }

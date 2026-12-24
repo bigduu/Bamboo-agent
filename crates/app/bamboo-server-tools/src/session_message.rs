@@ -1234,6 +1234,23 @@ mod tests {
         assert_eq!(accepted["terminal"], "not_observed");
         assert_eq!(accepted["activation"], "not_requested");
         registration.finish(0).await.unwrap();
+
+        // A fresh correction after release must neither replay the earlier
+        // receipt nor start work. Lack of a live owner proves no terminal result.
+        let before = f.inbox.inspect(&f.recipient.id).await.unwrap();
+        let mut late = args.clone();
+        late["operation_id"] = json!("late-correction");
+        let (success, rejected) = parse(tool.invoke(late, f.ctx()).await.unwrap());
+        assert!(!success);
+        assert_eq!(rejected["target_session_id"], f.recipient.id);
+        assert_eq!(rejected["expected_run_id"], "run-a");
+        assert_eq!(rejected["conflict"]["reason"], "no_active_run");
+        assert_eq!(rejected["admitted"], false);
+        assert_eq!(rejected["activation"], "not_requested");
+        let after = f.inbox.inspect(&f.recipient.id).await.unwrap();
+        assert_eq!(after.generation, before.generation);
+        assert_eq!(after.pending, before.pending);
+
         let replacement = router
             .register_session_run(&f.recipient, "run-b")
             .await

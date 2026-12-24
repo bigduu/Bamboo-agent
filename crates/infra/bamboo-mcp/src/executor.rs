@@ -152,9 +152,11 @@ impl McpToolExecutor {
         mut text: String,
         structured_content: &McpStructuredContent,
     ) -> String {
-        let Some(value) = structured_content.to_json_value() else {
+        let Some(mut value) = structured_content.to_json_value() else {
             return text;
         };
+        // Keep the text fallback stable when Cargo unifies serde_json/preserve_order.
+        value.sort_all_objects();
         let encoded = serde_json::to_string(&value)
             .unwrap_or_else(|error| format!("[unserializable structured content: {error}]"));
         if text.trim() == encoded {
@@ -385,28 +387,50 @@ impl ToolExecutor for McpToolExecutor {
             })
     }
 
-    /// Each connected MCP server's `instructions`, rendered as a labeled block.
-    /// Only ready servers contribute, so this guidance is automatically scoped to
-    /// whatever is loaded for the run.
     fn tool_guidance(&self) -> Option<String> {
+        self.server_guidance(None)
+    }
+
+    fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
+        self.server_guidance(Some(exposed))
+    }
+}
+
+impl McpToolExecutor {
+    fn server_guidance(&self, exposed: Option<&[&str]>) -> Option<String> {
         if !self.authority_matches {
             return None;
         }
-        let mut servers = self.manager.snapshot().connected_server_instructions();
-        servers.retain(|(server, _)| self.manager.skill_mode(server) == Some(false));
-        if servers.is_empty() {
+        // Resolve aliases and instructions against one publication. lookup()
+        // alone also accepts legacy aliases, which are not provider schemas.
+        let snapshot = self.manager.snapshot();
+        let selected = exposed.map(|names| {
+            names
+                .iter()
+                .filter(|name| snapshot.contains_exact_alias(name))
+                .filter_map(|name| snapshot.lookup(name).map(|alias| alias.server_id))
+                .collect::<HashSet<_>>()
+        });
+        if selected.as_ref().is_some_and(HashSet::is_empty) {
             return None;
         }
-        let blocks: Vec<String> = servers
+        let blocks: Vec<_> = snapshot
+            .connected_server_instructions()
             .into_iter()
+            .filter(|(server, _)| {
+                selected.as_ref().is_none_or(|ids| ids.contains(server))
+                    && self.manager.skill_mode(server) == Some(false)
+            })
             .map(|(server_id, instructions)| {
                 format!("### MCP server `{server_id}`\n\n{instructions}")
             })
             .collect();
-        Some(format!(
-            "## Connected MCP server instructions\n\n{}",
-            blocks.join("\n\n")
-        ))
+        (!blocks.is_empty()).then(|| {
+            format!(
+                "## Connected MCP server instructions\n\n{}",
+                blocks.join("\n\n")
+            )
+        })
     }
 }
 
@@ -719,15 +743,26 @@ impl ToolExecutor for CompositeToolExecutor {
     }
 
     fn tool_guidance(&self) -> Option<String> {
-        let parts: Vec<String> = [self.builtin.tool_guidance(), self.mcp.tool_guidance()]
-            .into_iter()
-            .flatten()
-            .collect();
-        if parts.is_empty() {
-            None
-        } else {
-            Some(parts.join("\n\n"))
-        }
+        join_guidance(self.builtin.tool_guidance(), self.mcp.tool_guidance())
+    }
+
+    fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
+        // Exact builtin ownership takes precedence over an identical MCP alias.
+        let (builtin, secondary): (Vec<_>, Vec<_>) = exposed
+            .iter()
+            .copied()
+            .partition(|name| self.builtin.owns_exact_tool(name));
+        join_guidance(
+            self.builtin.tool_guidance_for(&builtin),
+            self.mcp.tool_guidance_for(&secondary),
+        )
+    }
+}
+
+fn join_guidance(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(a), Some(b)) => Some(format!("{a}\n\n{b}")),
+        (a, b) => a.or(b),
     }
 }
 
@@ -857,6 +892,13 @@ mod tests {
 
         fn owns_exact_tool(&self, tool_name: &str) -> bool {
             self.exact_names.contains(&tool_name)
+        }
+
+        fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
+            exposed
+                .iter()
+                .any(|name| self.owns_exact_tool(name))
+                .then(|| self.label.to_owned())
         }
 
         fn call_parallel_classification(
@@ -1056,6 +1098,23 @@ mod tests {
     }
 
     #[test]
+    fn composite_tool_guidance_respects_exact_builtin_shadows() {
+        let tools = CompositeToolExecutor::new(
+            Arc::new(RoutingStub::new(vec!["opaque"], "builtin")),
+            Arc::new(RoutingStub::new(vec!["opaque", "other"], "server")),
+        );
+        assert_eq!(
+            tools.tool_guidance_for(&["opaque"]).as_deref(),
+            Some("builtin")
+        );
+        assert_eq!(
+            tools.tool_guidance_for(&["other"]).as_deref(),
+            Some("server")
+        );
+        assert!(tools.tool_guidance_for(&[]).is_none());
+    }
+
+    #[test]
     fn composite_tool_guidance_merges_builtin_and_mcp() {
         // Both present → joined with a blank line, builtin first.
         let both = CompositeToolExecutor::new(
@@ -1063,6 +1122,8 @@ mod tests {
             Arc::new(GuidanceStub(Some("MCP"))),
         );
         assert_eq!(both.tool_guidance().as_deref(), Some("BUILTIN\n\nMCP"));
+
+        assert_eq!(both.tool_guidance_for(&[]), both.tool_guidance());
 
         // Only MCP present → just that.
         let mcp_only = CompositeToolExecutor::new(

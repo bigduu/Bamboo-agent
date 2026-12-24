@@ -1016,3 +1016,6 @@ async fn init_keeps_all_accounts_in_a_legacy_hybrid_config() {
         Some("http://127.0.0.1:1/openai"),
     );
 }
+
+#[path = "headless_cli_config/acp.rs"]
+mod acp;

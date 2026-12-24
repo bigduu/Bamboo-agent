@@ -86,8 +86,7 @@ async fn native_app_state_never_connects_reachable_stale_broker_or_creates_worke
     .expect("native startup must not wait for any broker")
     .unwrap();
 
-    assert!(state.embedded_broker.is_none());
-    assert!(state.health_monitor.is_none());
+    assert!(state.cluster_runtime.lock().await.is_idle());
     assert!(state.config.read().await.subagents().broker.is_none());
     assert!(state.config.read().await.cluster_fabric.nodes.is_empty());
     assert!(state

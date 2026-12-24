@@ -2,101 +2,50 @@ use super::*;
 
 #[actix_web::test]
 async fn test_gemini_stream_generate_content_endpoint_exists() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(App::new().app_data(state).route(
-        "/gemini/v1beta/models/{model}:streamGenerateContent",
-        web::post().to(gemini::stream_generate_content),
-    ))
-    .await;
-
-    let req = test::TestRequest::post()
-        .uri("/gemini/v1beta/models/gemini-2.0-flash-exp:streamGenerateContent")
-        .set_json(json!({
+    let call = generate(
+        json!({
             "contents": [
                 {
                     "role": "user",
                     "parts": [{ "text": "Hello" }]
                 }
             ]
-        }))
-        .to_request();
-
-    let resp = test::call_service(&app, req).await;
-
-    assert!(
-        resp.status().is_client_error()
-            || resp.status().is_server_error()
-            || resp.status().is_success()
-    );
+        }),
+        MODEL,
+        true,
+    )
+    .await;
+    assert_eq!(call.messages[0].content, "Hello");
 }
 
 #[actix_web::test]
 async fn test_gemini_stream_generate_content_content_type() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(App::new().app_data(state).route(
-        "/gemini/v1beta/models/{model}:streamGenerateContent",
-        web::post().to(gemini::stream_generate_content),
-    ))
-    .await;
-
-    let req = test::TestRequest::post()
-        .uri("/gemini/v1beta/models/gemini-2.0-flash-exp:streamGenerateContent")
-        .set_json(json!({
+    let call = generate(
+        json!({
             "contents": [
                 {
                     "role": "user",
                     "parts": [{ "text": "Hello" }]
                 }
             ]
-        }))
-        .to_request();
-
-    let resp = test::call_service(&app, req).await;
-
-    if resp.status().is_success() {
-        let content_type = resp
-            .headers()
-            .get(actix_web::http::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok());
-
-        assert!(content_type.is_some());
-    }
+        }),
+        MODEL,
+        true,
+    )
+    .await;
+    assert_eq!(call.messages.len(), 1);
+    assert_eq!(call.messages[0].role, Role::User);
 }
 
 #[actix_web::test]
 async fn test_gemini_stream_generate_content_requires_json_body() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(App::new().app_data(state).route(
-        "/gemini/v1beta/models/{model}:streamGenerateContent",
-        web::post().to(gemini::stream_generate_content),
-    ))
-    .await;
-
-    let req = test::TestRequest::post()
-        .uri("/gemini/v1beta/models/gemini-2.0-flash-exp:streamGenerateContent")
-        .to_request();
-
-    let resp = test::call_service(&app, req).await;
-
-    assert!(resp.status().is_client_error() || resp.status().is_server_error());
+    rejects_missing_body("/gemini/v1beta/models/gemini-2.0-flash-exp:streamGenerateContent").await;
 }
 
 #[actix_web::test]
 async fn test_gemini_stream_with_tools() {
-    let state = crate::e2e::common::create_test_app().await;
-
-    let app = test::init_service(App::new().app_data(state).route(
-        "/gemini/v1beta/models/{model}:streamGenerateContent",
-        web::post().to(gemini::stream_generate_content),
-    ))
-    .await;
-
-    let req = test::TestRequest::post()
-        .uri("/gemini/v1beta/models/gemini-2.0-flash-exp:streamGenerateContent")
-        .set_json(json!({
+    let call = generate(
+        json!({
             "contents": [
                 {
                     "role": "user",
@@ -121,14 +70,11 @@ async fn test_gemini_stream_with_tools() {
                     ]
                 }
             ]
-        }))
-        .to_request();
-
-    let resp = test::call_service(&app, req).await;
-
-    assert!(
-        resp.status().is_client_error()
-            || resp.status().is_server_error()
-            || resp.status().is_success()
-    );
+        }),
+        MODEL,
+        true,
+    )
+    .await;
+    assert_eq!(call.tools, ["get_weather"]);
+    assert_eq!(call.messages[0].content, "What is the weather?");
 }

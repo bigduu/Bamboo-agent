@@ -780,6 +780,30 @@ impl SkillExecutionHost for NativeHost {
         session: &Session,
         execution_id: &str,
     ) -> Result<String, AgentError> {
+        self.prompt(session, execution_id, true).await
+    }
+    async fn render_direct_tool_prompt(
+        &self,
+        session: &Session,
+        execution_id: &str,
+    ) -> Result<String, AgentError> {
+        self.prompt(session, execution_id, false).await
+    }
+    fn finish(&self, _: &str, _: &str) {
+        self.run.revoke();
+        if let Some(handoffs) = &self.run.policy.state.workspace_handoffs {
+            handoffs.unregister(&self.run);
+        }
+    }
+}
+
+impl NativeHost {
+    async fn prompt(
+        &self,
+        session: &Session,
+        execution_id: &str,
+        suggestions: bool,
+    ) -> Result<String, AgentError> {
         let _source = self.run.source.read().await;
         self.run
             .check_ordinary_runtime_session(session.clone())
@@ -806,8 +830,9 @@ impl SkillExecutionHost for NativeHost {
             .check_ordinary_durable_session()
             .await
             .map_err(engine_error)?;
-        if self.run.skills_revoked.load(Ordering::Acquire) {
-            // A permission-revoked grant publishes no Skill bytes.
+        if !suggestions || self.run.skills_revoked.load(Ordering::Acquire) {
+            // No catalog access or Skill bytes. Retain the durable authority
+            // and epoch checks even when suggestions have been deferred.
             if self.run.check_owner().await.map_err(engine_error)? != epoch {
                 return Err(engine_error(denied("Native metadata owner changed")));
             }
@@ -861,12 +886,6 @@ impl SkillExecutionHost for NativeHost {
             return Err(engine_error(denied("Native metadata owner changed")));
         }
         Ok(rendered)
-    }
-    fn finish(&self, _: &str, _: &str) {
-        self.run.revoke();
-        if let Some(handoffs) = &self.run.policy.state.workspace_handoffs {
-            handoffs.unregister(&self.run);
-        }
     }
 }
 
@@ -1110,6 +1129,9 @@ impl ToolExecutor for NativeExecutor {
     }
     fn tool_guidance(&self) -> Option<String> {
         self.tools.tool_guidance()
+    }
+    fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
+        self.tools.tool_guidance_for(exposed)
     }
     fn tool_mutability(&self, name: &str) -> ToolMutability {
         self.tools.tool_mutability(name)

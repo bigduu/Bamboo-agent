@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 
-use super::prompt_envelope::StablePromptFrame;
 use crate::runtime::config::AgentLoopConfig;
 use bamboo_agent_core::tools::ToolSchema;
 use bamboo_agent_core::{
@@ -309,106 +308,66 @@ fn instruction_context_from_session(session: &Session) -> Option<String> {
         .and_then(crate::runtime::context::instruction::build_instruction_prompt_context)
 }
 
-/// One labeled assembly segment captured alongside the stable frame.
-///
-/// The runner relocates session-variable segments into typed context blocks and
-/// retains only the actual cacheable segments for prefix-drift diagnostics.
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize)]
 pub(crate) struct StablePrefixSection {
     pub name: &'static str,
     pub content: String,
 }
 
-/// Build the invariant prompt frame plus the per-section material used by the
-/// typed request assembler. `StablePromptFrame::stable_instructions` contains
-/// only base identity and core directives; mutable project/workspace/instruction
-/// material never enters that string, even as an intermediate representation.
-pub(crate) fn build_stable_prompt_frame_with_sections(
+pub(crate) struct StablePromptFrame {
+    pub base: String,
+    pub core_directives: String,
+    pub tool_guide: String,
+}
+
+impl StablePromptFrame {
+    pub fn instructions(&self) -> String {
+        append_core_agent_directives(&self.base, &self.core_directives)
+    }
+
+    pub fn into_sections(self) -> [StablePrefixSection; 3] {
+        [
+            ("base", self.base),
+            ("core_directives", self.core_directives),
+            ("tool_guide", self.tool_guide),
+        ]
+        .map(|(name, content)| StablePrefixSection { name, content })
+    }
+}
+
+pub(crate) fn build_stable_prompt_frame<'a>(
     session: &Session,
     config: &AgentLoopConfig,
     tool_schemas: &[ToolSchema],
+    exposed: impl IntoIterator<Item = &'a ToolSchema>,
     activated_discoverable_tools: &BTreeSet<String>,
-) -> (StablePromptFrame, Vec<StablePrefixSection>) {
-    let raw_base_prompt = resolve_base_prompt_for_language(config, session).to_string();
-    let project_context = project_context_from_session(session);
-    let workspace_context = workspace_context_from_session(session);
-    let instruction_context = instruction_context_from_session(session);
-    let env_context = crate::runtime::context::build_env_prompt_context();
-    // Base identity and the framework-invariant operating directives are kept as
-    // SEPARATE structured sections (`base` / `core_directives`) so downstream
-    // assembly can emit them as discrete content blocks instead of one glued
-    // string. Their folded form is the only content allowed in the legacy
-    // `stable_instructions` compatibility field.
-    let base_only = normalize_base_prompt(&raw_base_prompt);
-    let core_directives = crate::runtime::context::CORE_AGENT_DIRECTIVES.to_string();
-    let base_prompt = append_core_agent_directives(&base_only, &core_directives);
-
-    let skill_context = session
-        .metadata
-        .get("skill.context")
-        .map(String::as_str)
-        .unwrap_or_default();
-
-    let tool_guide_context = build_tool_guide_context(
-        config,
-        tool_schemas,
-        &raw_base_prompt,
-        session.id.as_str(),
-        activated_discoverable_tools,
-    );
-
-    let stable_instructions = base_prompt;
-
-    let sections = vec![
-        StablePrefixSection {
-            name: "base",
-            content: base_only,
-        },
-        StablePrefixSection {
-            name: "core_directives",
-            content: core_directives,
-        },
-        StablePrefixSection {
-            name: "project",
-            content: project_context.unwrap_or_default(),
-        },
-        StablePrefixSection {
-            name: "workspace",
-            content: workspace_context.unwrap_or_default(),
-        },
-        StablePrefixSection {
-            name: "instruction",
-            content: instruction_context.unwrap_or_default(),
-        },
-        StablePrefixSection {
-            name: "env",
-            content: env_context.unwrap_or_default(),
-        },
-        StablePrefixSection {
-            name: "skill",
-            content: skill_context.to_string(),
-        },
-        StablePrefixSection {
-            name: "tool_guide",
-            content: tool_guide_context,
-        },
-    ];
-
-    (
-        StablePromptFrame::new(stable_instructions, Vec::new()),
-        sections,
-    )
+) -> StablePromptFrame {
+    let raw_base = resolve_base_prompt_for_language(config, session);
+    StablePromptFrame {
+        base: normalize_base_prompt(raw_base),
+        core_directives: crate::runtime::context::CORE_AGENT_DIRECTIVES.to_owned(),
+        tool_guide: build_tool_guide_context(
+            config,
+            tool_schemas,
+            exposed,
+            raw_base,
+            session,
+            activated_discoverable_tools,
+        ),
+    }
 }
 
-pub(crate) fn build_tool_guide_context(
+pub(crate) fn build_tool_guide_context<'a>(
     config: &AgentLoopConfig,
     tool_schemas: &[ToolSchema],
+    exposed: impl IntoIterator<Item = &'a ToolSchema>,
     base_prompt_for_language: &str,
-    session_id: &str,
+    session: &Session,
     activated_discoverable_tools: &BTreeSet<String>,
 ) -> String {
     let guide_started = std::time::Instant::now();
     let shared = EnhancedPromptBuilder::shared_rules(&config.tool_registry, tool_schemas);
+    let selected = std::time::Instant::now();
     let mut tool_guide_context = if let Some(rules) = shared {
         rules.to_owned()
     } else {
@@ -424,11 +383,20 @@ pub(crate) fn build_tool_guide_context(
             &guide_context,
         )
     };
-    // Append connected MCP servers' own usage guidance (their `initialize`
-    // `instructions`), captured into the config when the executor was assembled.
-    // Present only for runs with a server that returned instructions, so it stays
-    // scoped to what is actually loaded.
-    if let Some(guidance) = config.mcp_tool_guidance.as_deref() {
+    // Keep registered rules on the full catalog. Only executor guidance
+    // follows the current request surface. Before provider selection the
+    // diagnostic setup snapshot describes the full eligible catalog.
+    if let Some(guidance) = config.guidance_executor.as_ref().and_then(|tools| {
+        let bound = tools.for_session(session);
+        let names: Vec<_> = exposed
+            .into_iter()
+            .map(|schema| schema.function.name.as_str())
+            .collect();
+        bound
+            .as_deref()
+            .unwrap_or(tools.as_ref())
+            .tool_guidance_for(&names)
+    }) {
         let guidance = guidance.trim();
         if !guidance.is_empty() {
             if !tool_guide_context.is_empty() {
@@ -437,12 +405,17 @@ pub(crate) fn build_tool_guide_context(
             tool_guide_context.push_str(guidance);
         }
     }
+    let finished = std::time::Instant::now();
+    // The rule check reads the live registry. Rendering includes any custom
+    // notes and the current MCP instructions, even on a shared-rules hit.
     tracing::debug!(
         phase = "tool_guide",
         shared_rules = shared.is_some(),
-        guide_us = guide_started.elapsed().as_micros() as u64,
+        guide_us = finished.duration_since(guide_started).as_micros() as u64,
+        rule_check_ns = selected.duration_since(guide_started).as_nanos() as u64,
+        render_ns = finished.duration_since(selected).as_nanos() as u64,
         "[{}] Tool guide context built, length: {} chars",
-        session_id,
+        session.id,
         tool_guide_context.len()
     );
     tool_guide_context

@@ -268,6 +268,13 @@ impl bamboo_llm::LLMProvider for ChildGoldPolicyProvider {
         }
     }
 
+    async fn uses_client_tool_search(&self) -> bool {
+        match self.select(&self.model) {
+            Ok(provider) => provider.uses_client_tool_search().await,
+            Err(_) => false,
+        }
+    }
+
     async fn capability_loading_mode(
         &self,
         model: &str,
@@ -1618,6 +1625,18 @@ impl Agent {
         &self,
     ) -> Option<&Arc<crate::session_activation::SessionActivationRouter>> {
         self.runtime.activation_router.as_ref()
+    }
+
+    /// Bind the Host's live child observer after its scheduler exists.
+    /// Runtime clones share the non-owning binding across resumes.
+    pub fn bind_team_observer(
+        &self,
+        port: Arc<dyn crate::session_app::child_session::ChildSessionPort>,
+    ) -> Result<(), &'static str> {
+        self.runtime
+            .team_observer
+            .set(Arc::downgrade(&port))
+            .map_err(|_| "team observer already bound")
     }
 
     pub fn session_messenger(&self) -> Option<&Arc<crate::SessionMessenger>> {

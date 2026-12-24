@@ -4713,32 +4713,7 @@ impl FileSessionInbox {
             let Some(body) = raw.get("body") else {
                 continue;
             };
-            if body.get("kind").and_then(serde_json::Value::as_str) != Some("runtime_instruction")
-                || body
-                    .pointer("/body/type")
-                    .and_then(serde_json::Value::as_str)
-                    != Some("runtime_instruction")
-                || body
-                    .pointer("/source/type")
-                    .and_then(serde_json::Value::as_str)
-                    != Some("runtime")
-                || body
-                    .pointer("/source/subsystem")
-                    .and_then(serde_json::Value::as_str)
-                    != Some(bamboo_domain::SCOPED_LOOP_SUBSYSTEM)
-                || body
-                    .pointer("/body/instruction")
-                    .and_then(serde_json::Value::as_str)
-                    != Some(bamboo_domain::SCOPED_LOOP_INSTRUCTION)
-            {
-                continue;
-            }
-            let Some(raw_binding) = body.pointer("/body/data/binding") else {
-                continue;
-            };
-            let Ok(candidate) = serde_json::from_value::<bamboo_domain::ScopedLoopControlBinding>(
-                raw_binding.clone(),
-            ) else {
+            let Some(candidate) = scoped_retirement::scoped_transport_binding(body) else {
                 continue;
             };
             if candidate != *binding {
@@ -4801,6 +4776,62 @@ impl FileSessionInbox {
                 .map_err(|error| SessionInboxError::Storage(error.to_string()))?;
         }
         Ok(())
+    }
+
+    async fn claim_root_selected(
+        &self,
+        target: &str,
+        run: &str,
+        receipt: Option<&SessionInboxReceipt>,
+        consumer: &bamboo_domain::SessionInboxConsumerId,
+        filter: owned::InputFilter,
+    ) -> Result<Option<bamboo_domain::SessionInboxOwnedClaim>, SessionInboxError> {
+        if !self
+            .root_owner
+            .as_ref()
+            .is_some_and(|owner| owner.fence.run_id == run)
+        {
+            return Err(SessionInboxError::InvalidClaim(
+                "Root Inbox run differs from its execution capability".into(),
+            ));
+        }
+        let inbox = self.clone();
+        let target = target.to_owned();
+        let run = run.to_owned();
+        let receipt = receipt.cloned();
+        let consumer = consumer.clone();
+        owned::complete_owned(async move {
+            let claim = async |receipt: Option<&SessionInboxReceipt>| {
+                let mut selected = None;
+                let result = inbox
+                    .claim_owned_impl(
+                        &target,
+                        1,
+                        Some(&run),
+                        owned::LeaseTiming::ActorInput {
+                            consumer: &consumer,
+                            selected: receipt.is_none().then_some(&mut selected),
+                        },
+                        receipt,
+                        filter,
+                    )
+                    .await
+                    .map(|mut claims| claims.pop());
+                (result, selected)
+            };
+            match claim(receipt.as_ref()).await {
+                (Err(SessionInboxError::OwnedLeaseExpired), Some(receipt)) => {
+                    // Reacquire the writer and Inbox guards for the same input. A
+                    // missing receipt cannot turn a selected input into an empty run.
+                    let (recovered, _) = claim(Some(&receipt)).await;
+                    Ok(Some(
+                        recovered?.ok_or(SessionInboxError::OwnedLeaseExpired)?,
+                    ))
+                }
+                (result, _) => result,
+            }
+        })
+        .await
     }
 }
 
@@ -4920,7 +4951,7 @@ impl SessionInboxPort for FileSessionInbox {
                     run.as_deref(),
                     owned::LeaseTiming::Absolute(&request),
                     None,
-                    true,
+                    owned::InputFilter::ScopedControl,
                 )
                 .await
         })
@@ -4946,7 +4977,7 @@ impl SessionInboxPort for FileSessionInbox {
                     run.as_deref(),
                     owned::LeaseTiming::Absolute(&request),
                     None,
-                    false,
+                    owned::InputFilter::Ordinary,
                 )
                 .await
         })
@@ -4973,12 +5004,20 @@ impl SessionInboxPort for FileSessionInbox {
                     run.as_deref(),
                     owned::LeaseTiming::Absolute(&request),
                     Some(&receipt),
-                    false,
+                    owned::InputFilter::Ordinary,
                 )
                 .await
                 .map(|mut claims| claims.pop())
         })
         .await
+    }
+
+    async fn has_ready_discussion_mention(
+        &self,
+        session: &bamboo_domain::Session,
+        limit: usize,
+    ) -> Result<bool, SessionInboxError> {
+        self.ready_discussion_mention(session, limit).await
     }
 
     async fn claim_root_input(
@@ -4988,51 +5027,23 @@ impl SessionInboxPort for FileSessionInbox {
         receipt: Option<&SessionInboxReceipt>,
         consumer: &bamboo_domain::SessionInboxConsumerId,
     ) -> Result<Option<bamboo_domain::SessionInboxOwnedClaim>, SessionInboxError> {
-        if !self
-            .root_owner
-            .as_ref()
-            .is_some_and(|owner| owner.fence.run_id == run)
-        {
-            return Err(SessionInboxError::InvalidClaim(
-                "Root Inbox run differs from its execution capability".into(),
-            ));
-        }
-        let inbox = self.clone();
-        let target = target.to_owned();
-        let run = run.to_owned();
-        let receipt = receipt.cloned();
-        let consumer = consumer.clone();
-        owned::complete_owned(async move {
-            let claim = async |receipt: Option<&SessionInboxReceipt>| {
-                let mut selected = None;
-                let result = inbox
-                    .claim_owned_impl(
-                        &target,
-                        1,
-                        Some(&run),
-                        owned::LeaseTiming::ActorInput {
-                            consumer: &consumer,
-                            selected: receipt.is_none().then_some(&mut selected),
-                        },
-                        receipt,
-                        false,
-                    )
-                    .await
-                    .map(|mut claims| claims.pop());
-                (result, selected)
-            };
-            match claim(receipt.as_ref()).await {
-                (Err(SessionInboxError::OwnedLeaseExpired), Some(receipt)) => {
-                    // Reacquire the writer and Inbox guards for the same input. A
-                    // missing receipt cannot turn a selected input into an empty run.
-                    let (recovered, _) = claim(Some(&receipt)).await;
-                    Ok(Some(
-                        recovered?.ok_or(SessionInboxError::OwnedLeaseExpired)?,
-                    ))
-                }
-                (result, _) => result,
-            }
-        })
+        self.claim_root_selected(target, run, receipt, consumer, owned::InputFilter::Ordinary)
+            .await
+    }
+
+    async fn claim_root_interjection(
+        &self,
+        target: &str,
+        run: &str,
+        consumer: &bamboo_domain::SessionInboxConsumerId,
+    ) -> Result<Option<bamboo_domain::SessionInboxOwnedClaim>, SessionInboxError> {
+        self.claim_root_selected(
+            target,
+            run,
+            None,
+            consumer,
+            owned::InputFilter::Interjection,
+        )
         .await
     }
 
@@ -5066,7 +5077,7 @@ impl SessionInboxPort for FileSessionInbox {
                         selected: None,
                     },
                     None,
-                    false,
+                    owned::InputFilter::Ordinary,
                 )
                 .await
                 .map(|mut claims| claims.pop())

@@ -179,220 +179,92 @@ pub(crate) fn collapse_duplicate_lines(input: &str, window: usize) -> String {
 mod tests {
     use super::*;
 
-    // ── strip_ansi ──
-
     #[test]
-    fn strip_ansi_removes_colors() {
-        let input = "\x1b[31mERROR\x1b[0m: something failed";
-        assert_eq!(strip_ansi(input), "ERROR: something failed");
+    fn strip_ansi_keeps_visible_text() {
+        for (input, expected) in [
+            ("", ""),
+            ("plain text", "plain text"),
+            (
+                "\x1b[31mERROR\x1b[0m: something failed",
+                "ERROR: something failed",
+            ),
+            ("\x1b[1m\x1b[32mPASSED\x1b[0m", "PASSED"),
+            (
+                "\x1b[38;5;196mred\x1b[0m \x1b[48;2;0;128;0mgreen bg\x1b[0m",
+                "red green bg",
+            ),
+            (
+                "\x1b[1;32;40mbold green on black\x1b[0m normal",
+                "bold green on black normal",
+            ),
+        ] {
+            assert_eq!(strip_ansi(input), expected, "{input:?}");
+        }
     }
 
     #[test]
-    fn strip_ansi_removes_bold() {
-        let input = "\x1b[1m\x1b[32mPASSED\x1b[0m";
-        assert_eq!(strip_ansi(input), "PASSED");
-    }
-
-    #[test]
-    fn strip_ansi_no_sequences() {
-        let input = "plain text with no escapes";
-        assert_eq!(strip_ansi(input), input);
-    }
-
-    #[test]
-    fn strip_ansi_complex_sequence() {
-        let input = "\x1b[38;5;196mred\x1b[0m \x1b[48;2;0;128;0mgreen bg\x1b[0m";
-        assert_eq!(strip_ansi(input), "red green bg");
-    }
-
-    // ── cap_lines ──
-
-    #[test]
-    fn cap_lines_under_limit() {
-        let input = "line1\nline2\nline3\n";
-        let (result, capped) = cap_lines(input, 10);
-        assert!(!capped);
-        assert_eq!(result, input);
+    fn caps_preserve_inputs_up_to_and_including_the_limit() {
+        for input in ["", "line1\nline2\nline3\n", "中文\n🔥"] {
+            for extra in [0, 1] {
+                assert_eq!(
+                    cap_lines(input, input.lines().count() + extra),
+                    (input.to_owned(), false)
+                );
+                assert_eq!(
+                    cap_bytes(input, input.len() + extra),
+                    (input.to_owned(), false)
+                );
+            }
+        }
     }
 
     #[test]
     fn cap_lines_over_limit() {
-        let lines: Vec<String> = (0..20).map(|i| format!("line {i}")).collect();
-        let input = lines.join("\n");
+        let input = (0..20).map(|i| format!("line {i}\n")).collect::<String>();
         let (result, capped) = cap_lines(&input, 6);
         assert!(capped);
-        assert!(result.contains("line 0"));
-        assert!(result.contains("line 1"));
-        assert!(result.contains("line 2"));
-        assert!(result.contains("14 lines omitted"));
-        assert!(result.contains("line 17"));
-        assert!(result.contains("line 18"));
-        assert!(result.contains("line 19"));
+        assert_eq!(
+            result,
+            "line 0\nline 1\nline 2\n\n... (14 lines omitted) ...\n\nline 17\nline 18\nline 19"
+        );
     }
 
     #[test]
-    fn cap_lines_exact_limit() {
-        let lines: Vec<String> = (0..5).map(|i| format!("line {i}")).collect();
-        let input = lines.join("\n");
-        let (_, capped) = cap_lines(&input, 5);
-        assert!(!capped);
-    }
-
-    // ── cap_bytes ──
-
-    #[test]
-    fn cap_bytes_under_limit() {
-        let input = "short text";
-        let (result, capped) = cap_bytes(input, 1024);
-        assert!(!capped);
-        assert_eq!(result, input);
-    }
-
-    #[test]
-    fn cap_bytes_over_limit() {
-        let input = "a".repeat(1000);
-        let (result, capped) = cap_bytes(&input, 200);
-        assert!(capped);
-        assert!(result.len() <= 300); // 200 + marker overhead
-        assert!(result.contains("output truncated"));
-    }
-
-    #[test]
-    fn cap_bytes_multibyte_chars() {
-        // Ensure we don't split a multi-byte UTF-8 character
-        let input = "🔥".repeat(100); // Each emoji is 4 bytes
-        let (result, capped) = cap_bytes(&input, 100);
-        assert!(capped);
-        // Result should be valid UTF-8
-        assert!(result.is_char_boundary(result.len()));
-    }
-
-    // ── collapse_blank_lines ──
-
-    #[test]
-    fn collapse_blank_lines_basic() {
-        let input = "a\n\n\n\n\nb\n";
-        let result = collapse_blank_lines(input);
-        assert_eq!(result, "a\n\n\nb\n");
-    }
-
-    #[test]
-    fn collapse_blank_lines_keeps_single() {
-        let input = "a\n\nb\n";
-        let result = collapse_blank_lines(input);
-        assert_eq!(result, "a\n\nb\n");
-    }
-
-    #[test]
-    fn collapse_blank_lines_no_blanks() {
-        let input = "a\nb\nc\n";
-        let result = collapse_blank_lines(input);
-        assert_eq!(result, "a\nb\nc\n");
-    }
-
-    // ── collapse_duplicate_lines ──
-
-    #[test]
-    fn collapse_duplicate_lines_basic() {
-        let input = "frame 1\nframe 1\nframe 1\nframe 2\n";
-        let result = collapse_duplicate_lines(input, 3);
-        assert!(result.contains("2 identical lines collapsed"));
-        assert!(result.contains("frame 1\n"));
-        assert!(result.contains("frame 2"));
-    }
-
-    #[test]
-    fn collapse_duplicate_lines_below_window() {
-        let input = "a\na\nb\n";
-        let result = collapse_duplicate_lines(input, 3);
-        assert!(!result.contains("collapsed"));
-        assert_eq!(result, input);
-    }
-
-    #[test]
-    fn collapse_duplicate_lines_no_duplicates() {
-        let input = "a\nb\nc\n";
-        let result = collapse_duplicate_lines(input, 2);
-        assert!(!result.contains("collapsed"));
-    }
-
-    #[test]
-    fn collapse_duplicate_lines_stacked_frames() {
-        let mut input = String::new();
-        for _ in 0..50 {
-            input.push_str("    at foo::bar::baz (src/lib.rs:42)\n");
+    fn cap_bytes_preserves_both_ends_within_budget() {
+        for (body, limit) in [("a".repeat(1000), 200), ("🔥".repeat(100), 100)] {
+            let (result, capped) = cap_bytes(&format!("head{body}tail"), limit);
+            assert!(capped);
+            assert!(result.len() <= limit);
+            assert!(result.starts_with("head") && result.ends_with("tail"));
+            assert!(result.contains("output truncated"));
         }
-        input.push_str("    at main (src/main.rs:10)\n");
-        let result = collapse_duplicate_lines(&input, 3);
-        assert!(result.contains("49 identical lines collapsed"));
-        assert!(result.contains("at main"));
-    }
-
-    // ── Edge cases ──
-
-    #[test]
-    fn collapse_duplicate_lines_empty_input() {
-        let result = collapse_duplicate_lines("", 3);
-        assert!(result.is_empty());
     }
 
     #[test]
-    fn collapse_duplicate_lines_single_line() {
-        let result = collapse_duplicate_lines("hello\n", 3);
-        assert_eq!(result, "hello\n");
+    fn collapse_blank_lines_limits_runs_to_two() {
+        for input in ["a\nb\nc\n", "a\n\nb\n", "a\n\n\nb\n"] {
+            assert_eq!(collapse_blank_lines(input), input);
+        }
+        assert_eq!(collapse_blank_lines("a\n\n\n\n\nb\n"), "a\n\n\nb\n");
     }
 
     #[test]
-    fn collapse_duplicate_lines_window_1() {
-        // Window < 2 is a no-op (guard clause)
-        let result = collapse_duplicate_lines("a\na\n", 1);
-        assert_eq!(result, "a\na\n");
+    fn duplicate_filter_preserves_short_runs_and_disabled_windows() {
+        for (input, window) in [
+            ("", 3),
+            ("hello\n", 3),
+            ("a\na\nb\n", 3),
+            ("a\nb\nc\n", 2),
+            ("a\na\n", 1),
+        ] {
+            assert_eq!(collapse_duplicate_lines(input, window), input);
+        }
     }
 
     #[test]
-    fn collapse_duplicate_lines_multiple_groups() {
-        let input = "x\nx\nx\ny\nz\nz\nz\n";
-        let result = collapse_duplicate_lines(input, 3);
-        assert!(result.contains("2 identical lines collapsed"));
-        assert!(result.contains("x\n"));
-        assert!(result.contains("y"));
-        assert!(result.contains("z\n"));
-    }
-
-    #[test]
-    fn collapse_duplicate_lines_preserves_non_duplicate_content() {
-        let input = "line 1\nline 2\nline 3\nline 4\n";
-        let result = collapse_duplicate_lines(input, 3);
-        assert_eq!(result, input);
-    }
-
-    #[test]
-    fn strip_ansi_empty() {
-        assert_eq!(strip_ansi(""), "");
-    }
-
-    #[test]
-    fn strip_ansi_no_ansi() {
-        assert_eq!(strip_ansi("plain text"), "plain text");
-    }
-
-    #[test]
-    fn strip_ansi_mixed_codes() {
-        let input = "\x1b[1;32;40mbold green on black\x1b[0m normal";
-        assert_eq!(strip_ansi(input), "bold green on black normal");
-    }
-
-    #[test]
-    fn cap_lines_empty() {
-        let (result, capped) = cap_lines("", 10);
-        assert!(!capped);
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn cap_bytes_empty() {
-        let (result, capped) = cap_bytes("", 100);
-        assert!(!capped);
-        assert!(result.is_empty());
+    fn duplicate_filter_counts_each_run_including_the_last() {
+        let input = format!("x\nx\nx\ny\n{}", "    at foo::bar\n".repeat(50));
+        assert_eq!(collapse_duplicate_lines(&input, 3),
+            "x\n  ... (2 identical lines collapsed)\ny\n    at foo::bar\n  ... (49 identical lines collapsed)\n");
     }
 }

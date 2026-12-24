@@ -12,6 +12,10 @@ use bamboo_memory::memory_store::{
 use std::{collections::HashMap, path::PathBuf};
 
 pub(super) mod relevance;
+mod start;
+pub(super) use start::{Attempt, Start};
+mod repair;
+pub(in crate::runtime::runner) use repair::with_repair_writer;
 
 // Only literals from this table can enter a lesson, never arguments, stdout,
 // paths, environment, or the user's query. No wrappers or command composition.
@@ -50,25 +54,35 @@ impl Binding {
     async fn current(session: &Session, config: &AgentLoopConfig) -> Option<Self> {
         let project = ProjectContextResolver::memory_read_identity_for_session(session)?;
         let caller = SessionCallerReference::from(session);
+        Self::resolve(
+            project,
+            &caller,
+            config.storage.as_deref()?,
+            config.project_context_resolver.as_deref()?,
+        )
+        .await
+    }
+
+    async fn resolve(
+        project: ProjectId,
+        caller: &SessionCallerReference,
+        storage: &dyn bamboo_agent_core::storage::Storage,
+        resolver: &ProjectContextResolver,
+    ) -> Option<Self> {
         if !caller.is_ordinary_root() {
             return None;
         }
         let live = ProjectContextResolver::live_memory_root(
-            config.storage.as_deref()?,
+            storage,
             &project,
-            &session.id,
-            Some(&caller),
+            &caller.session_id,
+            Some(caller),
         )
         .await?;
         if !live.allows_model_tool_execution("memory") {
             return None;
         }
-        let context = config
-            .project_context_resolver
-            .as_deref()?
-            .resolve(&live, None)
-            .await
-            .ok()??;
+        let context = resolver.resolve(&live, None).await.ok()??;
         let workspace = context.workspace?;
         if context.binding_status != WorkspaceBindingStatus::Registered
             || context.project.project_path.as_ref() != Some(&workspace)
@@ -89,14 +103,25 @@ impl Binding {
         })
     }
 
-    async fn record(&self, store: &MemoryStore, check: Check, passed: bool) -> std::io::Result<()> {
-        let (store, scope) = match &self.section {
+    fn scoped(&self, store: &MemoryStore) -> (MemoryStore, MemoryScope) {
+        match &self.section {
             Some(section) => (
                 store.for_section(&self.project, section),
                 MemoryScope::Section,
             ),
             None => (store.for_project(&self.project), MemoryScope::Project),
-        };
+        }
+    }
+}
+
+impl Attempt {
+    async fn record(
+        &self,
+        store: &MemoryStore,
+        session: &Session,
+        passed: bool,
+    ) -> std::io::Result<()> {
+        let (store, scope) = self.binding.scoped(store);
         // Retries in one Root can supply at most one success and one failure.
         // A later failure still suspends a rule even after a successful retry.
         let (suffix, feedback) = if passed {
@@ -104,10 +129,12 @@ impl Binding {
         } else {
             ("fail", Feedback::Failed)
         };
-        let event = format!("shell_{}_{suffix}", self.birth);
-        let proposal = store.reflect(scope, &self.birth, procedure(check)).await?;
+        let event = format!("shell_{}_{suffix}", self.binding.birth);
+        if store.skipped_for_input(session, scope, &self.id, &self.generation)? {
+            return Ok(());
+        }
         store
-            .record_feedback(scope, &proposal.id, &event, feedback)
+            .record_feedback_guarded(scope, &self.id, &self.generation, &event, feedback)
             .await?;
         Ok(())
     }
@@ -117,7 +144,8 @@ impl Binding {
 /// produce feedback, even when a poll returns a successful terminal reply.
 #[derive(Default, Debug, Clone)]
 pub(super) struct Learning {
-    pending: HashMap<String, (Binding, Check)>,
+    repair: Option<Box<repair::Failure>>,
+    pending: HashMap<String, Attempt>,
 }
 
 impl Learning {
@@ -128,6 +156,23 @@ impl Learning {
         tools: &dyn ToolExecutor,
         plan_read_only: bool,
         outcome: &ToolExecutionOutcome,
+    ) {
+        let start = outcome
+            .portable_tool
+            .as_ref()
+            .and_then(|t| t.validation.as_deref().cloned());
+        self.finish(session, config, tools, plan_read_only, outcome, start)
+            .await;
+    }
+
+    async fn finish(
+        &mut self,
+        session: &Session,
+        config: &AgentLoopConfig,
+        tools: &dyn ToolExecutor,
+        plan_read_only: bool,
+        outcome: &ToolExecutionOutcome,
+        start: Option<Attempt>,
     ) {
         let Some(tool) = outcome.portable_tool.as_ref() else {
             return;
@@ -174,26 +219,30 @@ impl Learning {
         else {
             return;
         };
-        let (binding, check) = match (receipt.invocation, check) {
+        let attempt = match (receipt.invocation, check) {
             (
                 ShellInvocation::Start {
                     directory: Some(path),
                 },
                 Some(check),
             ) => {
-                let Some(binding) = Binding::current(session, config).await else {
+                let Some(attempt) = start else {
                     return;
                 };
-                if bamboo_config::paths::path_to_display_string(&binding.workspace) != path {
+                if attempt.check != check
+                    || Binding::current(session, config).await.as_ref() != Some(&attempt.binding)
+                    || bamboo_config::paths::path_to_display_string(&attempt.binding.workspace)
+                        != path
+                {
                     return;
                 }
                 if let Some(handle) = receipt.pending_handle {
                     if self.pending.len() < 32 {
-                        self.pending.insert(handle, (binding, check));
+                        self.pending.insert(handle, attempt);
                     }
                     return;
                 }
-                (binding, check)
+                attempt
             }
             (ShellInvocation::Poll(handle), None) => {
                 if receipt.pending_handle.as_ref() == Some(&handle) {
@@ -202,7 +251,7 @@ impl Learning {
                 let Some(attempt) = self.pending.remove(&handle) else {
                     return;
                 };
-                if Binding::current(session, config).await.as_ref() != Some(&attempt.0) {
+                if Binding::current(session, config).await.as_ref() != Some(&attempt.binding) {
                     return;
                 }
                 attempt
@@ -210,7 +259,7 @@ impl Learning {
             _ => return,
         };
         if let TestCommandStopOutcome::Exited { exit_code } = receipt.outcome {
-            if let Err(error) = binding.record(store, check, exit_code == 0).await {
+            if let Err(error) = attempt.record(store, session, exit_code == 0).await {
                 tracing::warn!(kind = ?error.kind(), "could not record validation evidence");
             }
         }
@@ -218,4 +267,4 @@ impl Learning {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

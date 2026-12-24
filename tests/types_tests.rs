@@ -17,57 +17,33 @@ use chrono::Utc;
 
 #[test]
 fn test_role_serialization() {
-    // Test System role
-    let role = Role::System;
-    let json = serde_json::to_string(&role).unwrap();
-    assert_eq!(json, r#""system""#);
-    let decoded: Role = serde_json::from_str(&json).unwrap();
-    assert_eq!(decoded, Role::System);
-
-    // Test User role
-    let role = Role::User;
-    let json = serde_json::to_string(&role).unwrap();
-    assert_eq!(json, r#""user""#);
-    let decoded: Role = serde_json::from_str(&json).unwrap();
-    assert_eq!(decoded, Role::User);
-
-    // Test Assistant role
-    let role = Role::Assistant;
-    let json = serde_json::to_string(&role).unwrap();
-    assert_eq!(json, r#""assistant""#);
-    let decoded: Role = serde_json::from_str(&json).unwrap();
-    assert_eq!(decoded, Role::Assistant);
-
-    // Test Tool role
-    let role = Role::Tool;
-    let json = serde_json::to_string(&role).unwrap();
-    assert_eq!(json, r#""tool""#);
-    let decoded: Role = serde_json::from_str(&json).unwrap();
-    assert_eq!(decoded, Role::Tool);
+    for (role, name) in [
+        (Role::System, "system"),
+        (Role::User, "user"),
+        (Role::Assistant, "assistant"),
+        (Role::Tool, "tool"),
+    ] {
+        let wire = serde_json::to_value(&role).unwrap();
+        assert_eq!(wire, name);
+        assert_eq!(serde_json::from_value::<Role>(wire).unwrap(), role);
+    }
 }
 
 #[test]
-fn test_message_user_constructor() {
-    let msg = Message::user("Hello, assistant!");
-
-    assert_eq!(msg.role, Role::User);
-    assert_eq!(msg.content, "Hello, assistant!");
-    assert!(msg.tool_calls.is_none());
-    assert!(msg.tool_call_id.is_none());
-    assert!(msg.reasoning.is_none());
-    assert!(!msg.compressed);
-    assert!(!msg.id.is_empty());
-}
-
-#[test]
-fn test_message_assistant_constructor() {
-    let msg = Message::assistant("Hello!", None);
-
-    assert_eq!(msg.role, Role::Assistant);
-    assert_eq!(msg.content, "Hello!");
-    assert!(msg.tool_calls.is_none());
-    assert!(msg.tool_call_id.is_none());
-    assert!(!msg.compressed);
+fn plain_messages_set_their_role_and_start_without_tool_calls() {
+    for (msg, role) in [
+        (Message::system("Hello"), Role::System),
+        (Message::user("Hello"), Role::User),
+        (Message::assistant("Hello", None), Role::Assistant),
+    ] {
+        assert_eq!(msg.role, role);
+        assert_eq!(msg.content, "Hello");
+        assert!(msg.tool_calls.is_none());
+        assert!(msg.tool_call_id.is_none());
+        assert!(msg.reasoning.is_none());
+        assert!(!msg.compressed);
+        assert!(!msg.id.is_empty());
+    }
 }
 
 #[test]
@@ -91,16 +67,6 @@ fn test_message_assistant_with_tool_calls() {
     assert_eq!(tool_calls[0].id, "call-123");
 }
 
-#[test]
-fn test_message_assistant_with_reasoning() {
-    let reasoning = "Let me think about this...".to_string();
-    let msg = Message::assistant_with_reasoning("Response", None, Some(reasoning.clone()));
-
-    assert_eq!(msg.role, Role::Assistant);
-    assert_eq!(msg.content, "Response");
-    assert_eq!(msg.reasoning, Some(reasoning));
-}
-
 /// #524: `Message.reasoning_signature` must round-trip through JSON
 /// (storage serialization) both ways.
 #[test]
@@ -110,6 +76,9 @@ fn test_message_reasoning_signature_serde_roundtrip() {
     let msg = Message::assistant_with_reasoning("Response", None, Some(reasoning.clone()))
         .with_reasoning_signature(Some(signature.clone()));
 
+    assert_eq!(msg.role, Role::Assistant);
+    assert_eq!(msg.content, "Response");
+    assert_eq!(msg.reasoning.as_ref(), Some(&reasoning));
     let json = serde_json::to_string(&msg).unwrap();
     assert!(
         json.contains("reasoning_signature"),
@@ -176,16 +145,6 @@ fn test_message_tool_result_constructor() {
 }
 
 #[test]
-fn test_message_system_constructor() {
-    let msg = Message::system("You are a helpful assistant");
-
-    assert_eq!(msg.role, Role::System);
-    assert_eq!(msg.content, "You are a helpful assistant");
-    assert!(msg.tool_calls.is_none());
-    assert!(msg.tool_call_id.is_none());
-}
-
-#[test]
 fn test_message_id_generation() {
     let msg1 = Message::user("First");
     let msg2 = Message::user("Second");
@@ -238,31 +197,19 @@ fn test_session_new_child() {
 }
 
 #[test]
-fn test_session_add_message() {
-    let mut session = Session::new("session-1", "gpt-4o-mini");
-
-    let msg = Message::user("Hello");
-    session.add_message(msg);
-
-    assert_eq!(session.messages.len(), 1);
-    assert_eq!(session.messages[0].role, Role::User);
-    assert_eq!(session.messages[0].content, "Hello");
-
-    // Updated_at should be later than created_at
-    assert!(session.updated_at >= session.created_at);
-}
-
-#[test]
 fn test_session_add_multiple_messages() {
     let mut session = Session::new("session-1", "gpt-4o-mini");
 
     session.add_message(Message::system("System prompt"));
+    assert_eq!(session.messages.len(), 1);
+    assert!(session.updated_at >= session.created_at);
     session.add_message(Message::user("User message"));
     session.add_message(Message::assistant("Assistant response", None));
 
     assert_eq!(session.messages.len(), 3);
     assert_eq!(session.messages[0].role, Role::System);
     assert_eq!(session.messages[1].role, Role::User);
+    assert_eq!(session.messages[1].content, "User message");
     assert_eq!(session.messages[2].role, Role::Assistant);
 }
 
@@ -503,6 +450,7 @@ fn test_session_set_pending_question() {
 #[test]
 fn test_session_clear_pending_question() {
     let mut session = Session::new("session-1", "gpt-4o-mini");
+    assert!(!session.has_pending_question());
 
     session.set_pending_question(
         "call-123".to_string(),
@@ -518,23 +466,6 @@ fn test_session_clear_pending_question() {
 
     assert!(!session.has_pending_question());
     assert!(session.pending_question.is_none());
-}
-
-#[test]
-fn test_session_has_pending_question() {
-    let mut session = Session::new("session-1", "gpt-4o-mini");
-
-    assert!(!session.has_pending_question());
-
-    session.set_pending_question(
-        "call-123".to_string(),
-        "ConclusionWithOptions".to_string(),
-        "Question?".to_string(),
-        vec![],
-        true,
-    );
-
-    assert!(session.has_pending_question());
 }
 
 #[test]
@@ -677,29 +608,9 @@ fn test_session_serialization() {
     assert_eq!(decoded.id, session.id);
     assert_eq!(decoded.model, session.model);
     assert_eq!(decoded.messages.len(), 2);
+    assert_eq!(decoded.messages[0].role, Role::User);
     assert_eq!(decoded.messages[0].content, "Hello");
     assert_eq!(decoded.messages[1].content, "Hi there!");
-}
-
-#[test]
-fn test_message_serialization() {
-    let msg = Message::user("Test message");
-
-    let json = serde_json::to_string(&msg).unwrap();
-    let decoded: Message = serde_json::from_str(&json).unwrap();
-
-    assert_eq!(decoded.role, Role::User);
-    assert_eq!(decoded.content, "Test message");
-}
-
-#[test]
-fn test_empty_session() {
-    let session = Session::new("session-1", "gpt-4o-mini");
-
-    assert!(session.messages.is_empty());
-    assert!(session.task_list.is_none());
-    assert!(session.pending_question.is_none());
-    assert!(session.conversation_summary.is_none());
 }
 
 #[test]

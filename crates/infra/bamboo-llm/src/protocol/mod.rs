@@ -65,28 +65,3 @@ impl ToProviderBatch<crate::api::models::ChatMessage> for Vec<Message> {
         self.iter().map(|msg| msg.to_provider()).collect()
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_trait_bounds() {
-        // This test just verifies the trait design compiles
-        fn assert_from_provider<T, U>()
-        where
-            T: FromProvider<U>,
-        {
-        }
-
-        fn assert_to_provider<T, U>()
-        where
-            T: ToProvider<U>,
-        {
-        }
-
-        // Ensure at least one concrete spoke type satisfies the bounds.
-        assert_from_provider::<Message, crate::api::models::ChatMessage>();
-        assert_to_provider::<Message, crate::api::models::ChatMessage>();
-    }
-}

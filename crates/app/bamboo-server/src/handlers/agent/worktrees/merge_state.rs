@@ -729,20 +729,32 @@ mod tests {
 
     #[test]
     fn a_hung_git_is_killed_and_answered_within_the_deadline() {
-        // Simulates a checkout on slow/offline storage (#2402) without needing
-        // one: the bounded runner must kill the child and return, not park.
-        let dir = std::env::temp_dir().join(format!(
-            "bodhi-merge-hang-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&dir).unwrap();
+        // Hold a ref lock in a disposable files-based repository. Git has a
+        // longer retry budget than the runner, so only the runner should time out.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        git(
+            repo,
+            &["-c", "init.defaultRefFormat=files", "init", "-b", "main"],
+        );
+        git(repo, &["commit", "--allow-empty", "-m", "initial"]);
+        let lock = repo.join(".git/refs/heads/blocked.lock");
+        fs::write(&lock, b"").unwrap();
+        let args = [
+            "-c",
+            "core.filesRefLockTimeout=10000",
+            "update-ref",
+            "refs/heads/blocked",
+            "HEAD",
+        ];
         let started = Instant::now();
-        let result = run_bounded(&dir, &["-c", "core.pager=cat", "log"], started);
-        // A missing repository exits quickly; the assertion here is only that
-        // the call returns and never exceeds the deadline by much.
-        assert!(result.is_ok() || result.is_err());
+        let deadline = started + Duration::from_millis(250);
+        assert!(matches!(run_bounded(repo, &args, deadline), Err("timeout")));
         assert!(started.elapsed() < Duration::from_secs(5));
-        let _ = fs::remove_dir_all(&dir);
+
+        // The same operation must succeed once the lock is gone.
+        fs::remove_file(lock).unwrap();
+        let result = run_bounded(repo, &args, Instant::now() + Duration::from_secs(5)).unwrap();
+        assert!(result.success);
     }
 }

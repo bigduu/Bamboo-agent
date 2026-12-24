@@ -2614,11 +2614,11 @@ impl SkillStore {
         HashMap<SkillId, Arc<CapturedSkill>>,
     ) {
         #[derive(Debug)]
-        enum Candidate {
-            Valid(LoadedSkillRecord),
-            Invalid(FailedSkillRecord),
+        enum Candidate<'a> {
+            Valid(&'a LoadedSkillRecord),
+            Invalid(&'a FailedSkillRecord),
         }
-        impl Candidate {
+        impl Candidate<'_> {
             fn source(&self) -> SkillDirectorySource {
                 match self {
                     Self::Valid(record) => record.source,
@@ -2702,14 +2702,14 @@ impl SkillStore {
             }
         }
 
-        let mut grouped: HashMap<String, Vec<Candidate>> = HashMap::new();
-        for record in loaded {
+        let mut grouped: HashMap<String, Vec<Candidate<'_>>> = HashMap::new();
+        for record in &loaded {
             grouped
                 .entry(record.skill.id.clone())
                 .or_default()
                 .push(Candidate::Valid(record));
         }
-        for record in failed {
+        for record in &failed {
             if let Some(id) = record.skill_id.clone() {
                 grouped
                     .entry(id)
@@ -5718,14 +5718,14 @@ mod tests {
             "readiness probe write",
         )
         .await;
-        assert!(
-            !batch.relevant,
-            "watcher readiness probe must stay catalog-irrelevant; {}",
-            watcher_test_diagnostics(
-                store,
-                "catalog-irrelevant readiness probe",
-                &observed_batches
-            )
+        // A probe can arrive in the same batch as initial catalog writes.
+        let plan = store.catalog_watch_plan();
+        assert!(!plan.is_relevant(&normalize_watcher_test_path(probe_path)));
+        assert_eq!(
+            batch.relevant,
+            batch.paths.iter().any(|path| plan.is_relevant(path)),
+            "{}",
+            watcher_test_diagnostics(store, "readiness probe batch", &observed_batches)
         );
     }
 

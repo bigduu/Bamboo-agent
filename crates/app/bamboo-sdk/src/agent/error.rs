@@ -78,7 +78,7 @@ pub enum SdkError {
     /// [`AgentBuilder::mcp_server`](super::AgentBuilder::mcp_server)).
     #[error("MCP server '{server_id}' failed to start: {source}")]
     McpServerStart {
-        server_id: String,
+        server_id: Box<str>,
         #[source]
         source: bamboo_mcp::McpError,
     },
@@ -150,5 +150,26 @@ impl From<RespondError> for SdkError {
             }
             RespondError::InvalidResponse(message) => SdkError::InvalidResponse(message),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SdkError;
+    use bamboo_mcp::McpError;
+    use std::error::Error;
+
+    #[test]
+    fn server_start_reports_the_original_mcp_error_as_its_source() {
+        let error = SdkError::McpServerStart {
+            server_id: "example".into(),
+            source: McpError::Disconnected,
+        };
+        assert!(matches!(
+            error
+                .source()
+                .and_then(|cause| cause.downcast_ref::<McpError>()),
+            Some(McpError::Disconnected)
+        ));
     }
 }

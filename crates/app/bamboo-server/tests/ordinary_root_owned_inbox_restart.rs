@@ -1,7 +1,10 @@
-//! Actual AppState/HTTP runtimes, stopped after owned claim before checkpoint.
+//! Actual AppState/HTTP runtimes, stopped before checkpoint or during a provider call.
 //! The provider lives outside both Hosts; no Actor lease is manufactured here.
 use actix_web::{web, App, HttpResponse, HttpServer};
-use bamboo_domain::{ActorDirectoryEntry, Session, SessionInboxPort, SessionMessageId, Storage};
+use bamboo_domain::{
+    ActorActivation, ActorDirectoryEntry, Role, Session, SessionInboxPort, SessionMessageId,
+    Storage,
+};
 use bamboo_server::{configure_routes, AppState};
 use bamboo_storage::{FileSessionInbox, SessionStoreV2};
 use chrono::Utc;
@@ -67,10 +70,16 @@ struct Probe {
     home: PathBuf,
     workspace: PathBuf,
     calls: AtomicUsize,
+    partial_sent: Option<tokio::sync::Notify>,
 }
 
 async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpResponse {
     if body["model"] == "owned-root" {
+        assert_eq!(
+            probe.calls.fetch_add(1, Ordering::SeqCst),
+            0,
+            "duplicate Root request"
+        );
         let count = body["messages"]
             .as_array()
             .unwrap()
@@ -120,11 +129,24 @@ async fn provider(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 .unwrap(),
             "actual owned ACK must precede provider execution"
         );
-        assert_eq!(
-            probe.calls.fetch_add(1, Ordering::SeqCst),
-            0,
-            "the stopped Host never enters provider and B enters once"
-        );
+        if probe.partial_sent.is_some() {
+            let chunk = json!({
+                "id":"unfinished", "object":"chat.completion.chunk",
+                "choices":[{"index":0,"delta":{"tool_calls":[{
+                    "index":0,"id":"partial-read","type":"function",
+                    "function":{"name":"Read","arguments":"{\"file_path\":"}
+                }]},"finish_reason":null}]
+            });
+            return HttpResponse::Ok()
+                .content_type("text/event-stream")
+                .streaming(async_stream::stream! {
+                    yield Ok::<_, std::io::Error>(web::Bytes::from(format!("data: {chunk}\n\n")));
+                    // Actix has taken the fragment. Never supply a closing
+                    // argument, finish reason, usage report or DONE frame.
+                    probe.partial_sent.as_ref().unwrap().notify_one();
+                    std::future::pending::<()>().await;
+                });
+        }
     }
     let answer = if body["model"] == "owned-root" {
         REPLY
@@ -554,15 +576,27 @@ async fn deliver(client: &reqwest::Client, host: &Host) {
 
 #[actix_web::test]
 async fn claimed_owned_input_survives_real_host_process_loss_and_restarts_once() {
-    assert_owned_input_restart(false).await;
+    assert_owned_input_restart(Restart::Claimed).await;
 }
 
 #[actix_web::test]
 async fn claimed_owned_restart_preserves_canonical_workspace_over_stale_legacy_path() {
-    assert_owned_input_restart(true).await;
+    assert_owned_input_restart(Restart::ClaimedCanonical).await;
 }
 
-async fn assert_owned_input_restart(canonical_workspace: bool) {
+#[actix_web::test]
+async fn cold_reads_do_not_replay_an_unfinished_provider_request_after_host_loss() {
+    assert_owned_input_restart(Restart::DuringProvider).await;
+}
+
+enum Restart {
+    Claimed,
+    ClaimedCanonical,
+    DuringProvider,
+}
+
+async fn assert_owned_input_restart(cut: Restart) {
+    let canonical_workspace = matches!(cut, Restart::ClaimedCanonical);
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().join("data");
     std::fs::create_dir_all(&home).unwrap();
@@ -575,6 +609,7 @@ async fn assert_owned_input_restart(canonical_workspace: bool) {
         home: home.clone(),
         workspace: workspace.clone(),
         calls: AtomicUsize::new(0),
+        partial_sent: matches!(cut, Restart::DuringProvider).then(tokio::sync::Notify::new),
     });
     let factory_probe = probe.clone();
     let provider_server = HttpServer::new(move || {
@@ -629,6 +664,11 @@ async fn assert_owned_input_restart(canonical_workspace: bool) {
         .timeout(WAIT)
         .build()
         .unwrap();
+    if let Some(partial) = &probe.partial_sent {
+        assert_provider_restart(&client, &probe, partial).await;
+        provider_handle.stop(false).await;
+        return;
+    }
     let mut a = Host::start(&home, true).await;
     // A cold guidance request can await activation. Keep that actual HTTP
     // request in flight while observing the deliberately held checkpoint.
@@ -669,9 +709,7 @@ async fn assert_owned_input_restart(canonical_workspace: bool) {
     assert!(lease["epoch"].as_u64().unwrap() > 0);
     let input_expiry: chrono::DateTime<Utc> =
         serde_json::from_value(lease["expires_at"].clone()).unwrap();
-    let a_owner: ActorDirectoryEntry =
-        serde_json::from_slice(&std::fs::read(directory.join("actor-authority.json")).unwrap())
-            .unwrap();
+    let a_owner = owner(&home);
     let a_activation = a_owner.activation.unwrap();
     assert!(input_expiry <= a_activation.lease_expires_at);
     eprintln!(
@@ -752,9 +790,7 @@ async fn assert_owned_input_restart(canonical_workspace: bool) {
         Utc::now() >= input_expiry,
         "recovery uses actual Inbox expiry"
     );
-    let b_owner: ActorDirectoryEntry =
-        serde_json::from_slice(&std::fs::read(directory.join("actor-authority.json")).unwrap())
-            .unwrap();
+    let b_owner = owner(&home);
     assert!(b_owner.activation.unwrap().attempt > a_activation.attempt);
     let admitted: Vec<_> = std::fs::read_dir(directory.join("inbox/admitted"))
         .unwrap()
@@ -787,4 +823,125 @@ async fn assert_owned_input_restart(canonical_workspace: bool) {
     );
     b.stop().await;
     provider_handle.stop(false).await;
+}
+
+fn owner(home: &Path) -> ActorDirectoryEntry {
+    let directory = home.join("sessions").join(ROOT);
+    serde_json::from_slice(&std::fs::read(directory.join("actor-authority.json")).unwrap()).unwrap()
+}
+
+async fn read_json(client: &reqwest::Client, host: &Host, route: &str) -> Value {
+    client
+        .get(format!("{}/{route}", host.base))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap()
+}
+
+async fn assert_unfinished(probe: &Probe) -> ActorActivation {
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
+    let activation = owner(&probe.home).activation.unwrap();
+    assert!(activation.finished_at.is_none());
+    let store = Arc::new(SessionStoreV2::new(probe.home.clone()).await.unwrap());
+    let session = store.load_session(ROOT).await.unwrap().unwrap();
+    assert_eq!(session.messages.iter().filter(|m| m.id == ID).count(), 1);
+    assert!(session
+        .messages
+        .iter()
+        .all(|m| matches!(m.role, Role::User | Role::System)
+            && m.tool_calls.as_ref().is_none_or(Vec::is_empty)
+            && m.tool_call_id.is_none()));
+    let runtime = session
+        .agent_runtime_state
+        .as_ref()
+        .expect("checkpointed run");
+    assert!(!runtime.run_id.is_empty());
+    assert_eq!(runtime.round.total_tool_calls, 0);
+    assert_eq!(runtime.tools.active_tool_calls, 0);
+    assert_ne!(session.last_run_status().as_deref(), Some("completed"));
+    let inbox = FileSessionInbox::new(store.clone(), Default::default());
+    let backlog = inbox.inspect(ROOT).await.unwrap();
+    assert_eq!((backlog.pending, backlog.claimed), (0, 0));
+    assert!(inbox
+        .was_admitted(ROOT, &SessionMessageId::parse(ID).unwrap())
+        .await
+        .unwrap());
+    // A lone Root has no Child completion or parent-question outbox to wake it.
+    assert!(store
+        .list_child_run_statuses(ROOT)
+        .await
+        .unwrap()
+        .is_empty());
+    // The engine can use the session ID for a fresh run while the Host
+    // records its activation separately. Check both receipt scopes.
+    for run in [&runtime.run_id, &activation.run_id] {
+        let usage = store
+            .load_root_run_model_usage(ROOT, session.created_at, run)
+            .await
+            .unwrap();
+        assert_eq!(
+            usage.total.calls, 0,
+            "no terminal call was observed for {run}"
+        );
+        assert_eq!(
+            usage.total.confirmed_calls, 0,
+            "no measured usage, including zero"
+        );
+    }
+    eprintln!(
+        "unfinished run={} engine={} attempt={} requests=1 pending=0 claimed=0 messages={} confirmed_calls=0",
+        activation.run_id, runtime.run_id, activation.attempt, session.messages.len()
+    );
+    activation
+}
+
+async fn assert_provider_restart(
+    client: &reqwest::Client,
+    probe: &Probe,
+    partial: &tokio::sync::Notify,
+) {
+    let home = &probe.home;
+    let mut a = Host::start(home, false).await;
+    deliver(client, &a).await;
+    tokio::time::timeout(WAIT, partial.notified())
+        .await
+        .expect("provider emitted a fragment");
+    let live = assert_unfinished(probe).await;
+    assert!(live.lease_expires_at > Utc::now());
+    a.stop().await;
+
+    // A could have renewed between the snapshot and process loss.
+    let stopped = assert_unfinished(probe).await;
+    assert_eq!(stopped.activation_id, live.activation_id);
+    assert_eq!(stopped.run_id, live.run_id);
+    while let Ok(remaining) = (stopped.lease_expires_at - Utc::now()).to_std() {
+        tokio::time::sleep(remaining).await;
+    }
+
+    let mut b = Host::start(home, false).await;
+    for _ in 0..2 {
+        let listing = read_json(client, &b, "sessions").await;
+        assert!(listing["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == ROOT));
+        let history = read_json(client, &b, &format!("sessions/{ROOT}/history")).await;
+        let messages = history["messages"].as_array().unwrap();
+        assert_eq!(messages.iter().filter(|m| m["id"] == ID).count(), 1);
+        assert!(!messages
+            .iter()
+            .any(|m| m["role"] == "tool" || m["role"] == "assistant"));
+        let reopened = assert_unfinished(probe).await;
+        assert_eq!(reopened.activation_id, stopped.activation_id);
+        assert_eq!(reopened.attempt, stopped.attempt);
+        assert_eq!(reopened.run_id, stopped.run_id);
+    }
+    b.stop().await;
+    assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
 }

@@ -2204,13 +2204,18 @@ async fn real_sticky_fallback_runner_discovers_only_pinned_instruction_skills() 
                     }),
                 ),
                 2 => (
+                    "unadvertised-load",
+                    "load_skill",
+                    serde_json::json!({"skill_id":"later-zircon"}),
+                ),
+                3 => (
                     "skill-load",
                     "load_skill",
                     serde_json::json!({
                         "skill_id":"startup-cranberry"
                     }),
                 ),
-                3 => {
+                4 => {
                     return Ok(Box::pin(stream::iter([
                         Ok(LLMChunk::Token("Finished the discovery probe.".to_string())),
                         Ok(LLMChunk::Done),
@@ -2310,7 +2315,7 @@ async fn real_sticky_fallback_runner_discovers_only_pinned_instruction_skills() 
         .unwrap();
 
     let requests = provider.requests.lock().await;
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 5);
     let initial = serde_json::to_string(&requests[0].0).unwrap();
     assert!(
         initial.contains("startup-cranberry"),
@@ -2339,7 +2344,18 @@ async fn real_sticky_fallback_runner_discovers_only_pinned_instruction_skills() 
     assert_eq!(advertised.tool_success, Some(true));
     assert!(advertised.content.contains("startup-cranberry"));
     assert!(!advertised.content.contains("later-zircon"));
-    let loaded = requests[3]
+    let denied = requests[3]
+        .0
+        .iter()
+        .find(|message| message.tool_call_id.as_deref() == Some("unadvertised-load"))
+        .unwrap();
+    assert_eq!(denied.tool_success, Some(false));
+    assert!(
+        denied.content.contains("not callable"),
+        "{}",
+        denied.content
+    );
+    let loaded = requests[4]
         .0
         .iter()
         .find(|message| message.tool_call_id.as_deref() == Some("skill-load"))
@@ -2350,7 +2366,7 @@ async fn real_sticky_fallback_runner_discovers_only_pinned_instruction_skills() 
         "provider received {}",
         loaded.content
     );
-    let continuation = serde_json::to_string(&requests[3].0).unwrap();
+    let continuation = serde_json::to_string(&requests[4].0).unwrap();
     assert!(continuation.contains("STARTUP_CRANBERRY_BODY"));
     assert!(!continuation.contains("LATER_ZIRCON_BODY"));
 }

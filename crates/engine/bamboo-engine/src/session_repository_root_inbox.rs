@@ -85,9 +85,16 @@ enum InputAdmission {
     New(Box<bamboo_domain::Message>),
 }
 
+pub(super) enum Admission<'a> {
+    Initial,
+    Continuing,
+    Work(&'a bamboo_domain::SessionMessageId),
+}
+
 #[derive(Clone, Copy)]
 enum RootInputSelection<'a> {
     Any,
+    Interjections,
     Bound(&'a RootInboxSelection),
     Work(&'a bamboo_domain::SessionMessageId),
     Runtime(&'a SessionInboxReceipt),
@@ -98,21 +105,32 @@ impl RootInputSelection<'_> {
         match self {
             Self::Bound(selection) => Some(selection.receipt()),
             Self::Runtime(receipt) => Some(receipt),
-            Self::Any | Self::Work(_) => None,
+            Self::Any | Self::Interjections | Self::Work(_) => None,
         }
     }
 }
 
 impl SessionRepository {
+    pub(crate) const ROOT_INBOX_BATCH: usize = 128;
+
     pub(super) async fn admit_owned_root_inbox(
         &self,
         session: &mut Session,
         inbox: Arc<dyn SessionInboxPort>,
         active_run_id: Option<&str>,
-        expected_work_input: Option<&bamboo_domain::SessionMessageId>,
+        boundary: Admission<'_>,
     ) -> io::Result<Option<RootInboxAdmission>> {
+        if !matches!(boundary, Admission::Work(_))
+            && crate::ticket_runtime::is_managed_work_root(session)
+        {
+            return Ok(Some(RootInboxAdmission::default()));
+        }
         let Some((_, owner)) = &self.root_actor_owner else {
             return Ok(None);
+        };
+        let expected_work_input = match boundary {
+            Admission::Work(id) => Some(id),
+            _ => None,
         };
         if session.id != owner.fence.actor_id
             || active_run_id.is_some_and(|id| id != owner.fence.run_id)
@@ -128,15 +146,35 @@ impl SessionRepository {
         let consumer = SessionInboxConsumerId::new();
         let mut admission = RootInboxAdmission::default();
         let selection = match (self.root_inbox_receipt.as_ref(), expected_work_input) {
+            // The startup receipt still scopes tool authority. Only the
+            // Inbox read changes once this exact iteration has started.
+            (Some(RootInboxSelection::PacedLoop(receipt)), None)
+                if matches!(boundary, Admission::Continuing)
+                    && active_run_id == Some(owner.fence.run_id.as_str())
+                    && crate::runtime::paced_loop_wakeup::admitted_paced_loop(
+                        session,
+                        receipt,
+                        &owner.fence.run_id,
+                    ) =>
+            {
+                RootInputSelection::Interjections
+            }
             (Some(selection), _) => RootInputSelection::Bound(selection),
             (None, Some(id)) => RootInputSelection::Work(id),
             (None, None) => RootInputSelection::Any,
         };
-        let admits_batch = matches!(selection, RootInputSelection::Any);
+        let admits_batch = matches!(
+            selection,
+            RootInputSelection::Any | RootInputSelection::Interjections
+        );
         let mut outcome_budget =
             admits_batch.then(|| ChildOutcomeBudget::from_inbox(inbox.as_ref()));
         let mut confirmed_input = false;
-        let limit = if admits_batch { 128 } else { 1 };
+        let limit = if admits_batch {
+            Self::ROOT_INBOX_BATCH
+        } else {
+            1
+        };
         for _ in 0..limit {
             match self
                 .admit_one_root_input(
@@ -260,9 +298,18 @@ impl SessionRepository {
         }
         let run_id = &owner.fence.run_id;
         let receipt = selection.receipt();
-        let mut claim = inbox
-            .claim_root_input(&session.id, run_id, receipt, consumer)
-            .await;
+        let mut claim = match selection {
+            RootInputSelection::Interjections => {
+                inbox
+                    .claim_root_interjection(&session.id, run_id, consumer)
+                    .await
+            }
+            _ => {
+                inbox
+                    .claim_root_input(&session.id, run_id, receipt, consumer)
+                    .await
+            }
+        };
         // Even when the claim expired after a transport write, replaying the
         // selected receipt cannot accidentally admit a neighboring input.
         if receipt.is_some() && matches!(claim, Err(SessionInboxError::OwnedLeaseExpired)) {
@@ -281,6 +328,11 @@ impl SessionRepository {
         };
         let envelope = &claim.claim.envelope;
         match selection {
+            RootInputSelection::Interjections if !envelope.is_round_guidance() => {
+                return Err(io::Error::other(
+                    "Expected an after-round user interjection",
+                ));
+            }
             RootInputSelection::Work(expected) if &envelope.id != expected => {
                 return Err(io::Error::other(
                     "Root input differs from the reserved Work dispatch",

@@ -87,20 +87,6 @@ mod tests {
     }
 
     #[test]
-    fn test_command_type_clone() {
-        let cmd = CommandType::Workflow;
-        let cloned = cmd.clone();
-        assert!(matches!(cloned, CommandType::Workflow));
-    }
-
-    #[test]
-    fn test_command_type_debug() {
-        let cmd = CommandType::Skill;
-        let debug_str = format!("{:?}", cmd);
-        assert!(debug_str.contains("Skill"));
-    }
-
-    #[test]
     fn test_command_item_serialization() {
         let item = CommandItem {
             id: "cmd-1".to_string(),
@@ -141,23 +127,6 @@ mod tests {
     }
 
     #[test]
-    fn test_command_item_debug() {
-        let item = CommandItem {
-            id: "id".to_string(),
-            name: "name".to_string(),
-            display_name: "Display".to_string(),
-            description: "desc".to_string(),
-            command_type: "mcp".to_string(),
-            category: None,
-            tags: None,
-            metadata: serde_json::json!({}),
-        };
-
-        let debug_str = format!("{:?}", item);
-        assert!(debug_str.contains("CommandItem"));
-    }
-
-    #[test]
     fn test_command_list_response_serialization() {
         let response = CommandListResponse {
             commands: vec![],
@@ -189,16 +158,5 @@ mod tests {
 
         let json = serde_json::to_string(&response).unwrap();
         assert!(json.contains("\"total\":1"));
-    }
-
-    #[test]
-    fn test_command_list_response_debug() {
-        let response = CommandListResponse {
-            commands: vec![],
-            total: 0,
-        };
-
-        let debug_str = format!("{:?}", response);
-        assert!(debug_str.contains("CommandListResponse"));
     }
 }

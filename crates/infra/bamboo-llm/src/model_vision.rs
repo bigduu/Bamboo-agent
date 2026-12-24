@@ -56,6 +56,10 @@ impl LLMProvider for ModelVisionProvider {
     async fn vision_support_override(&self, model: &str) -> Option<bool> {
         self.overrides.get(model).copied()
     }
+    async fn uses_client_tool_search(&self) -> bool {
+        self.inner.uses_client_tool_search().await
+    }
+
     async fn capability_loading_mode(
         &self,
         model: &str,

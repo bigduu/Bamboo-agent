@@ -40,6 +40,7 @@ struct Probe {
     requests: Mutex<Vec<Vec<Message>>>,
     scripted_loop: bool,
     scripted_adaptive: bool,
+    pause_loop: bool,
     first_entered: Notify,
     release_first: Notify,
 }
@@ -73,6 +74,28 @@ impl LLMProvider for Probe {
             adaptive.is_some(),
             "wakeup tool belongs to adaptive turns"
         );
+        if self.pause_loop && (paced || adaptive.is_some()) {
+            assert!(!tools
+                .iter()
+                .any(|tool| tool.function.name == "session_loop"));
+            if ordinal == 2 {
+                self.first_entered.notify_one();
+                self.release_first.notified().await;
+                if paced {
+                    return Ok(Box::pin(futures::stream::iter([
+                        Ok(LLMChunk::ToolCalls(vec![ToolCall {
+                            id: "fixed-loop-read".into(),
+                            tool_type: "function".into(),
+                            function: FunctionCall {
+                                name: "Read".into(),
+                                arguments: json!({"file_path": "build.txt"}).to_string(),
+                            },
+                        }])),
+                        Ok(LLMChunk::Done),
+                    ])));
+                }
+            }
+        }
         if self.scripted_adaptive {
             if let Some(message) = adaptive {
                 assert!(!tools
@@ -189,6 +212,98 @@ impl LLMProvider for Probe {
             Ok(LLMChunk::Token(SUCCESS.into())),
             Ok(LLMChunk::Done),
         ])))
+    }
+}
+
+#[actix_web::test]
+async fn host_paced_loop_admits_interjections_before_the_next_call_only() {
+    assert_loop_interjections(true, false).await;
+    assert_loop_interjections(true, true).await;
+    assert_loop_interjections(false, false).await;
+}
+
+async fn assert_loop_interjections(adaptive: bool, ultra: bool) {
+    let fixture = Fixture::with_probe(
+        Probe {
+            scripted_adaptive: adaptive,
+            pause_loop: true,
+            ..Probe::default()
+        },
+        ultra,
+    )
+    .await;
+    std::fs::write(fixture._home.path().join("workspace/build.txt"), "ready").unwrap();
+    fixture.human_turn(CONTEXT).await;
+    fixture.settled(1).await;
+    let initial = if adaptive {
+        fixture
+            .state
+            .apply_paced_loop(
+                SESSION_ID,
+                PacedLoopCommand::StartAdaptive {
+                    prompt: PROMPT.into(),
+                },
+            )
+            .await
+            .unwrap();
+        fixture.loop_state().await
+    } else {
+        fixture.start().await
+    };
+    fixture.state.paced_loops.tick(initial.next_fire_at).await;
+    tokio::time::timeout(
+        Duration::from_secs(20),
+        fixture.probe.first_entered.notified(),
+    )
+    .await
+    .expect("scheduled provider call");
+
+    let app = test::init_service(
+        App::new()
+            .app_data(fixture.state.clone())
+            .configure(crate::routes::agent_routes),
+    )
+    .await;
+    for (id, mode) in [
+        ("deferred-message", "after_run"),
+        ("first-interjection", "after_round"),
+        ("second-interjection", "after_round"),
+    ] {
+        let request = test::TestRequest::post()
+            .peer_addr("127.0.0.1:5700".parse().unwrap())
+            .uri(&format!("/api/v1/sessions/{SESSION_ID}/guidance"))
+            .set_json(json!({"id": id, "text": id, "mode": mode}))
+            .to_request();
+        let ack: Value = test::call_and_read_body_json(&app, request).await;
+        assert_eq!(ack["id"], id, "{ack}");
+    }
+    fixture.probe.release_first.notify_one();
+    let session = fixture.settled(4).await;
+    let requests = fixture.probe.requests.lock().unwrap();
+    let next = &requests[2];
+    let guidance = if adaptive {
+        ADAPTIVE_SYSTEM_GUIDANCE
+    } else {
+        SYSTEM_GUIDANCE
+    };
+    assert!(next.iter().any(|m| m.content.contains(guidance)));
+    assert!(!requests[3].iter().any(|m| m.content.contains(guidance)));
+    let queued = next
+        .iter()
+        .filter(|m| m.role == Role::User && m.content.contains("interjection"))
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(queued, ["first-interjection", "second-interjection"]);
+    assert!(!next.iter().any(|m| m.content.contains("deferred-message")));
+    assert!(requests[3]
+        .iter()
+        .any(|m| m.content.contains("deferred-message")));
+    for id in [
+        "first-interjection",
+        "second-interjection",
+        "deferred-message",
+    ] {
+        assert_eq!(session.messages.iter().filter(|m| m.id == id).count(), 1);
     }
 }
 
@@ -741,7 +856,7 @@ async fn assert_loop_resumes_without_replaying_offline_ticks(ultra: bool) {
     let offline = original.next_fire_at + TimeDelta::minutes(5);
     new_service.tick(offline).await;
     let projected = new_service
-        .apply(SESSION_ID, PacedLoopCommand::Status)
+        .status(SESSION_ID, &fixture.state.session_activation_router)
         .await
         .unwrap()
         .unwrap();
@@ -759,5 +874,115 @@ async fn assert_loop_resumes_without_replaying_offline_ticks(ultra: bool) {
     assert_eq!(resumed.iteration, 0);
     assert!(resumed.next_fire_at.is_some());
     old_service.tick(offline).await;
+    assert!(fixture.probe.requests.lock().unwrap().is_empty());
+}
+
+#[actix_web::test]
+async fn stopped_loop_reports_only_blocked_pending_inbox_work() {
+    use bamboo_domain::{ActorActivationClaim, ActorDirectoryPort, SessionMessageEnvelope};
+
+    let fixture = Fixture::new().await;
+    let state = &fixture.state;
+    fixture.start().await;
+    state
+        .apply_paced_loop(SESSION_ID, PacedLoopCommand::Stop)
+        .await
+        .unwrap();
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(crate::routes::agent_routes),
+    )
+    .await;
+    let status = || async {
+        let request = test::TestRequest::get()
+            .uri(&format!("/api/v1/sessions/{SESSION_ID}/loop"))
+            .to_request();
+        let body: Value = test::call_and_read_body_json(&app, request).await;
+        assert_eq!(body["loop"]["state"], "stopped");
+        assert!(body["loop"]["next_fire_at"].is_null());
+        body["loop"].clone()
+    };
+    let stopped = status().await;
+    assert!(stopped.get("inbox_attention").is_none());
+    let session = fixture.session().await;
+    let now = chrono::Utc::now() - TimeDelta::minutes(2);
+    let lease = state
+        .session_store
+        .claim_root_activation_observed(
+            &ActorActivationClaim {
+                actor_id: SESSION_ID.into(),
+                run_id: "interrupted-loop-run".into(),
+                lease_owner: "fixture".into(),
+                lease_expires_at: now + TimeDelta::minutes(1),
+                inbox_generation: 0,
+                placement_ref: None,
+                now,
+            },
+            &session,
+        )
+        .await
+        .unwrap();
+    state
+        .session_store
+        .start_activation(&lease.fence(), now)
+        .await
+        .unwrap();
+
+    let directory = state.app_data_dir.join("sessions").join(SESSION_ID);
+    let presentation = directory.join("metadata.json");
+    let original = tokio::fs::read(&presentation).await.unwrap();
+    let mut gap: Value = serde_json::from_slice(&original).unwrap();
+    gap["base_metadata_version"] = session.metadata_version.into();
+    gap["metadata_version"] = (session.metadata_version + 2).into();
+    let gap = serde_json::to_vec(&gap).unwrap();
+    tokio::fs::write(&presentation, &gap).await.unwrap();
+    assert_eq!(status().await, stopped, "no pending wake");
+
+    tokio::fs::write(&presentation, &original).await.unwrap();
+    let inbox = &state.session_inbox;
+    inbox
+        .deliver_with_activation_intent(
+            &SessionMessageEnvelope::user_input(SESSION_ID, "queued follow-up"),
+            bamboo_domain::SessionActivationPolicy::RespectSpecificWait,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(status().await, stopped, "no revision gap");
+    tokio::fs::write(&presentation, &gap).await.unwrap();
+    let before = inbox.inspect(SESSION_ID).await.unwrap();
+    assert!(before.activation_pending());
+    let observed = fixture.session().await;
+    let loop_id = fixture.loop_state().await.id;
+    for (generation, at) in [(loop_id, now), (uuid::Uuid::new_v4(), chrono::Utc::now())] {
+        assert!(
+            state
+                .paced_loops
+                .inbox_attention(&observed, generation, &state.session_activation_router, at,)
+                .await
+                .is_none(),
+            "a live lease or superseded loop must not report a block"
+        );
+    }
+    let mut expected = stopped.clone();
+    expected["inbox_attention"] = json!("blocked_activation");
+    assert_eq!(status().await, expected);
+    assert_eq!(status().await, expected);
+    assert_eq!(inbox.inspect(SESSION_ID).await.unwrap(), before);
+    assert_eq!(tokio::fs::read(&presentation).await.unwrap(), gap);
+    tokio::fs::write(&presentation, &original).await.unwrap();
+    assert_eq!(status().await, stopped, "repair cleared the indication");
+    tokio::fs::write(&presentation, &gap).await.unwrap();
+    let _owner = state
+        .session_activation_router
+        .register_run(SESSION_ID, "local-owner")
+        .await
+        .unwrap();
+    assert_eq!(
+        status().await,
+        stopped,
+        "a local owner can consume the message"
+    );
     assert!(fixture.probe.requests.lock().unwrap().is_empty());
 }

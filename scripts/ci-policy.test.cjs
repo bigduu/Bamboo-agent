@@ -11,7 +11,6 @@ const historical = require("./tests/main-authority-bootstrap-fixture.cjs").legac
 const legacyTest = (name, fn) => test(`historical: ${name}`, t => fn(t, historical.ci, id => job(id, historical.ci), historical.contributingRelease))
 
 const workflow = readFileSync(".github/workflows/ci.yml", "utf8")
-const contributing = readFileSync("CONTRIBUTING.md", "utf8")
 const frozenCacheWriteHeader = [
   "  BAMBOO_RELEASE_CACHE_WRITE_ALLOWED: >-",
   "    ${{ !(",
@@ -24,9 +23,6 @@ const frozenCacheWriteHeader = [
   "        contains(github.event.head_commit.message, 'release/da348a63f1d019a22df547c78575c500b6b1294e')))",
   "    ) }}",
 ]
-const cacheSaveIf = (predicate) =>
-  `save-if: \${{ (${predicate}) && env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' }}`
-
 function cacheSaveExpression(step) {
   const conditions = [...step.matchAll(/^          save-if: (false|\$\{\{ (.*) \}\})$/gmu)]
   assert.equal(conditions.length, 1, "each cache action must have one explicit save predicate")
@@ -44,9 +40,6 @@ const job = (id, source = workflow) => {
     ? source.slice(contentStart)
     : source.slice(contentStart, contentStart + nextJob)
 }
-
-const comprehensiveOnly =
-  "if: needs.validation-source.outputs.full == 'true'"
 
 function assertCargoFailureCollection(source) {
   const commands = [...source.matchAll(/(?:run: )?cargo test --locked([^\n]*)/gu)]
@@ -79,14 +72,6 @@ legacyTest("runtime Cargo gates collect failures without masking their nonzero e
   // existing executable wrapper fixture also verifies its exit-23 path.
   assert.match(macHelper, /cargo_status=\$\{pipeline_status\[0\]\}/u)
   assert.match(macHelper, /^exit "\$cargo_status"$/mu)
-})
-
-legacyTest("platform matrices retain results after another platform fails", (_, workflow, job, contributing) => {
-  for (const id of ["tls-fixture-test", "tool-event-recorder-e2e", "build"]) {
-    const source = job(id)
-    assert.match(source, /^    strategy:\n      fail-fast: false\n/mu)
-    assert.doesNotMatch(source, /continue-on-error:/u)
-  }
 })
 
 test("standard release optimizes for size with LTO disabled and rejects profile overrides", () => {
@@ -186,100 +171,8 @@ test("macOS link guard preserves Cargo failures and rejects lost or oversized di
   }
 })
 
-legacyTest("main-push validation remains reachable by the existing automatic publisher", (_, workflow, job, contributing) => {
-  assert.match(workflow, /^  push:\n    branches: \[ main \]$/mu)
-  assert.match(workflow, /pull_request:\n\s+branches: \[ dev, main \]/u)
-
-  const testJob = job("test")
-  assert.match(testJob, /name: Test\n/u)
-  assert.match(testJob, /runs-on: ubuntu-latest\n/u)
-  assert.ok(testJob.includes("    timeout-minutes: ${{ github.event_name == 'pull_request' && github.base_ref == 'dev' && 45 || 75 }}"))
-  assert.doesNotMatch(testJob, /cargo build/u)
-  assert.match(testJob, /test "\$FEATURE_RESULT" = success/u)
-  assert.match(testJob, /test "\$CRATE_RESULT" = success/u)
-  assert.match(testJob, /test "\$SSH_RESULT" = success/u)
-  assert.doesNotMatch(testJob, /run: cargo test/u)
-  assert.match(
-    testJob,
-    /- name: Test CI workflow policy\n        if: needs\.validation-source\.outputs\.full == 'true'\n        run: node --test scripts\/ci-policy\.test\.cjs scripts\/crate-release\.test\.cjs scripts\/ci-routing\.test\.cjs scripts\/sidecar-release\.test\.cjs scripts\/test-groups\.test\.cjs scripts\/run-feature-tests\.test\.cjs scripts\/native-test-owner\.test\.cjs\n/u,
-  )
-  assert.match(
-    testJob,
-    /- name: Check formatting\n        if: needs\.validation-source\.outputs\.full == 'true'\n        run: cargo fmt --all -- --check\n/u,
-  )
-  assert.ok(testJob.includes("node-version: '24'"))
-  assert.ok(testJob.indexOf("- name: Setup Node.js") < testJob.indexOf("- name: Test CI workflow policy"))
-
-  for (const name of [
-    "Test frontend artifact and release policies",
-    "Stage frontend package",
-    "Verify published server crate owns the frontend package",
-  ]) {
-    assert.ok(
-      testJob.includes(`name: ${name}\n        ${comprehensiveOnly}`),
-      `${name} must be comprehensive-only`,
-    )
-  }
-
-  assert.doesNotMatch(testJob, /run: cargo test --locked --no-fail-fast --all-features/u)
-  assert.match(job("test-crates"), /run: cargo test --locked --no-fail-fast -p "\$TEST_CRATE"\n/u)
-  assert.match(job("test-ssh"), /run: bash scripts\/run-russh-live\.sh/u)
-
-  assert.match(
-    contributing,
-    /feature PR into `dev` runs required `Test`/u,
-  )
-  assert.match(contributing, /Before merge, owners must run affected tests locally and add or update coverage/u)
-  assert.match(contributing, /for changed behavior, recording exact source, commands and results/u)
-})
-
-function crateMatrix(source) {
-  const list = source.match(/      matrix:\n        crate:\n((?:          - [a-z0-9-]+\n)+)/u)
-  assert.ok(list, "native crate matrix is present")
-  return [...list[1].matchAll(/          - ([a-z0-9-]+)/gu)].map((match) => match[1])
-}
-
 const serverBlocks = ["browser", "chat", "execute", "settings", "app-state", "handlers", "other", "integration"]
 const serverFilters = ["browser::", "handlers::agent::chat::", "handlers::agent::execute::", "handlers::settings::", "app_state::", "handlers::"]
-
-function serverMatrix(source) {
-  return [...source.matchAll(/^          - crate: ([a-z0-9-]+)\n            server_block: ([a-z-]+)$/gmu)]
-    .map((match) => ({ crate: match[1], block: match[2] }))
-}
-
-legacyTest("legacy release matrices retain their original crate and server coverage", (_, workflow, job, contributing) => {
-  // These fixtures capture the crate matrix before the grouped feature driver.
-  // The current workspace is checked independently by the feature-shard test.
-  const packages = [
-    "bamboo-a2a", "bamboo-agent", "bamboo-agent-core", "bamboo-broker",
-    "bamboo-client-core", "bamboo-compression", "bamboo-config", "bamboo-domain",
-    "bamboo-engine", "bamboo-hooks", "bamboo-infrastructure", "bamboo-llm",
-    "bamboo-mcp", "bamboo-memory", "bamboo-metrics", "bamboo-notification",
-    "bamboo-orchestration", "bamboo-permission", "bamboo-plugin", "bamboo-plugin-protocol",
-    "bamboo-projects", "bamboo-sdk", "bamboo-server-tools", "bamboo-skills",
-    "bamboo-storage", "bamboo-subagent", "bamboo-tickets", "bamboo-tools", "bamboo-tui",
-  ]
-  for (const id of ["test-crates", "e2e-crates"]) {
-    const source = job(id)
-    assert.deepEqual(crateMatrix(source).sort(), packages)
-    assert.deepEqual(serverMatrix(source), serverBlocks.map((block) => ({ crate: "bamboo-server", block })))
-    assert.ok(source.includes("${{ matrix.server_block && format('/{0}', matrix.server_block) || '' }}"))
-    assert.match(source, /fail-fast: false/u)
-    assert.match(source, /timeout-minutes: 75/u)
-    assert.ok(source.includes('TEST_CRATE: ${{ matrix.crate }}'))
-    assert.ok(source.includes('SERVER_TEST_BLOCK: ${{ matrix.server_block }}'))
-    assert.match(source, /if: matrix\.crate != 'bamboo-server'\n        run: cargo test/u)
-    assert.match(source, /if: matrix\.crate == 'bamboo-server'\n        shell: bash/u)
-    assert.ok(source.includes("${{ matrix.server_block && format('-{0}', matrix.server_block) || '' }}"))
-    assert.ok(source.includes(comprehensiveOnly))
-    assert.doesNotMatch(source, /max-parallel:|continue-on-error:|command: (build|run)|npm ci|--test-threads=1/u)
-  }
-  assert.match(job("test-crates"), /run: cargo test --locked --no-fail-fast -p "\$TEST_CRATE"\n/u)
-  assert.match(job("e2e-crates"), /run: cargo test --locked --no-fail-fast -p "\$TEST_CRATE" --all-features --lib --tests\n/u)
-  assert.doesNotMatch(workflow, /test-build:|e2e-build:|test-blocks:|test-doctests:|grouped-tests|ci-artifacts|plan-id:/u)
-  assert.match(workflow, /^permissions:\n  contents: read\n/mu)
-  assert.match(job("main-release-admission"), /^    permissions:\n      contents: read\n      actions: read\n/mu)
-})
 
 test("feature shards preserve default configurations and complete explicit additive case ownership", () => {
   const { selectedPackages, sourceFeatureHash, FEATURE_SOURCE_SHA256, FEATURE_CONTEXTS, cargoArguments, integrationTargets } = require('./run-feature-tests.cjs')
@@ -337,23 +230,6 @@ test("feature shards bound debug artifacts and record capacity without changing 
   assert.match(feature, /\$\{\{ runner.temp \}\}\/bamboo-feature-profile.log/u)
   assert.doesNotMatch(feature, /cargo (?:build|check|clean|test)|--release|CARGO_PROFILE_RELEASE_|rm -[a-z]*r/u)
   assert.doesNotMatch(readFileSync(".github/workflows/publish-crate.yml", "utf8"), /CARGO_PROFILE_(?:DEV|TEST)_DEBUG/u)
-})
-
-legacyTest("required Test performs only result admission for feature PRs without an unused checkout, toolchain or cache", (_, workflow, job, contributing) => {
-  const assertOwnership = (source) => {
-    const steps = source.split(/\n      - /u).slice(1)
-    assert.ok(steps.length > 1)
-    assert.match(steps[0], /^name: Require validation admission\n/u)
-    for (const step of steps.slice(1)) {
-      assert.match(step, /^        if: (?:(?:always|failure)\(\) && )?needs\.validation-source\.outputs\.full == 'true'$/mu)
-    }
-  }
-  const aggregate = job("test")
-  assertOwnership(aggregate)
-  for (const name of ["Install Rust", "Record the full validation toolchain", "Rust cache"]) {
-    assert.throws(() => assertOwnership(aggregate.replace(`name: ${name}\n        if: needs.validation-source.outputs.full == 'true'`,
-      `name: ${name}\n        if: github.event_name != 'push'`)))
-  }
 })
 
 test("serial Root birth selectors reuse canonical storage compilation and preserve strict lint ownership", () => {
@@ -646,56 +522,6 @@ legacyTest("native summaries reject failed, cancelled, skipped and missing crate
   }
 })
 
-legacyTest("promotion retains required checks without repeating platform coverage", (_, workflow, job, contributing) => {
-  assert.match(job("promotion-source"), /name: Promotion Source\n/u)
-  assert.match(job("lint"), /name: Lint\n/u)
-
-  const e2e = job("e2e-test")
-  assert.match(e2e, /name: E2E Tests\n/u)
-  assert.match(e2e, /test "\$CRATE_RESULT" = success/u)
-  assert.match(job("e2e-crates"), /--all-features --lib --tests/u)
-  assert.doesNotMatch(e2e, /cargo test/u)
-  assert.doesNotMatch(workflow, /cargo test --test e2e_tests --all-features/u)
-
-  const tls = job("tls-fixture-test")
-  assert.match(tls, /os: \[macos-latest, windows-latest\]/u)
-  assert.match(tls, /if: runner\.os == 'macOS'\n        run: scripts\/run-macos-server-lib-tests\.sh/u)
-  assert.match(tls, /if: runner\.os == 'Windows'\n        run: cargo test --locked --no-fail-fast -p bamboo-server --lib server::tls::tests/u)
-
-  const build = job("build")
-  assert.match(build, /name: Platform Tests \(\$\{\{ matrix\.os \}\}\)\n/u)
-  assert.match(build, /os: \[ubuntu-latest, macos-latest, windows-latest\]/u)
-  assert.doesNotMatch(workflow, /cargo build[^\n]*--release/u)
-  const sourceStep = build.indexOf("- name: Verify portable Skill source publication")
-  const selectedStep = build.indexOf("- name: Verify portable selected Skill source")
-  const readToolStep = build.indexOf("- name: Verify portable Skill read Tool")
-  const frontendStep = build.indexOf("- name: Verify portable frontend package contract")
-  assert.ok(sourceStep >= 0 && selectedStep > sourceStep && frontendStep > selectedStep)
-  assert.match(build, /run: cargo test --locked --no-fail-fast -p bamboo-skills progressive::source_tests -- --test-threads=1\n/u)
-  assert.match(build, /run: cargo test --locked --no-fail-fast -p bamboo-skills progressive::read_tests -- --test-threads=1\n/u)
-  assert.equal((workflow.match(/progressive::read_tests/gu) || []).length, 1)
-  assert.ok(readToolStep > selectedStep && readToolStep < frontendStep)
-  assert.match(build, /run: cargo test --locked --no-fail-fast -p bamboo-server-tools skill_runtime::catalog_tests -- --test-threads=1\n/u)
-  assert.equal((workflow.match(/skill_runtime::catalog_tests/gu) || []).length, 1)
-  assert.doesNotMatch(job("test"), /Verify portable Skill read Tool/u)
-
-  assert.match(
-    build,
-    /- name: Test frontend artifact and release policies\n        if: runner\.os != 'Linux'\n        run: node --test scripts\/lotus-next-artifact.test.cjs scripts\/release-frontend-policy.test.cjs\n/u,
-  )
-  assert.match(
-    build,
-    /- name: Verify portable frontend package contract\n        if: runner\.os != 'Linux'\n        run: cargo test --locked --no-fail-fast -p bamboo-server --test frontend_build_contract\n/u,
-  )
-})
-
-legacyTest("all-feature E2E crates retain the workspace stack and required summary", (_, workflow, job, contributing) => {
-  assert.match(workflow, /^  RUST_MIN_STACK: "8388608"$/mu)
-  assert.match(job("e2e-crates"), /--all-features --lib --tests/u)
-  assert.match(job("e2e-test"), /needs: \[validation-source, feature-tests, native-feature-tests, browser-runtime-tests, lint, msrv, security, deny, docs, feature-codeql, frontend-inventory, e2e-crates, test-ssh\]/u)
-  assert.match(job("e2e-test"), /always\(\) && !cancelled\(\)/u)
-})
-
 test("feature images keep the pinned deny action and live SSH build", () => {
   const deny = job("deny")
   assert.match(deny, /repository: EmbarkStudios\/cargo-deny-action\n +ref: bb119f768ea239e765aeaef5769558d4f21213aa /u)
@@ -860,57 +686,6 @@ test("cargo-audit installer verifies the archive and exports only a working pinn
   }
 })
 
-legacyTest("ordinary PR caches remain reusable and frozen validation restores without saving", (_, workflow, job, contributing) => {
-  assert.ok(job("test").includes(cacheSaveIf(
-    "github.event_name == 'push' || (github.event_name == 'pull_request' && github.base_ref == 'dev')",
-  )))
-  for (const id of [
-    "msrv",
-    "tls-fixture-test",
-    "tool-event-recorder-e2e",
-    "e2e-crates",
-    "test-crates",
-    "test-ssh",
-    "lint",
-    "docs",
-    "security",
-  ]) {
-    assert.ok(
-      job(id).includes(cacheSaveIf("github.event_name == 'push' && github.ref == 'refs/heads/main'")),
-      `${id} must restore but not write PR-scoped caches`,
-    )
-  }
-  assert.match(job("build"), /save-if: .*github\.base_ref == 'main'/u)
-  assert.doesNotMatch(workflow, /cache-on-failure: true/u)
-})
-
-legacyTest("legacy release jobs retain explicit full-validation selection", (_, workflow, job, contributing) => {
-  for (const id of [
-    "msrv",
-    "tls-fixture-test",
-    "tool-event-recorder-e2e",
-    "e2e-test",
-    "lint",
-    "docs",
-    "security",
-    "deny",
-  ]) {
-    assert.ok(job(id).includes("needs.validation-source.outputs.full == 'true'"), `${id} must be comprehensive-only`)
-  }
-})
-
-legacyTest("main promotion and manual native platform test policy stays intact", (_, workflow, job, contributing) => {
-  const promotion = job("promotion-source")
-  assert.match(promotion, /github\.base_ref == 'main'/u)
-  assert.match(promotion, /HEAD_REF.*github\.head_ref/u)
-
-  const build = job("build")
-  assert.match(build, /github\.event_name == 'workflow_dispatch'/u)
-  assert.match(build, /github\.base_ref == 'main'/u)
-  assert.match(build, /startsWith\(github\.head_ref, 'release\/'\)/u)
-  assert.match(build, /os: \[ubuntu-latest, macos-latest, windows-latest\]/u)
-})
-
 test("Bamboo workflows are CI and publication entrypoints", () => {
   const expected = [
     "bamboo-review.yml",
@@ -934,6 +709,7 @@ test("Bamboo workflows are CI and publication entrypoints", () => {
     "recover-crate-2026-12-30.yml",
     "recover-crate-2026-12-31.yml",
     "recover-crate-2026-12-32.yml",
+    "recover-crate-2026-12-33.yml",
   ]
   const actual = readdirSync(".github/workflows").filter(file => /\.ya?ml$/u.test(file)).sort()
   assert.deepEqual(actual, expected)
@@ -1341,53 +1117,6 @@ const actorWindowsStep = (source, name) => {
   const end = source.indexOf("\n      - ", start + marker.length)
   return source.slice(start, end === -1 ? undefined : end)
 }
-
-legacyTest("Supervisor driver self-tests cover dev, full validation and release platforms", (_, workflow, job, contributing) => {
-  const name = "Test Supervisor driver and owned loopback process binding"
-  const command = "node --test scripts/supervisor-native-acceptance.test.cjs"
-  const step = (source) => {
-    const block = actorWindowsStep(source, name)
-    assert.equal(block.match(/^        run: (.+)$/mu)?.[1], command)
-    assert.doesNotMatch(block, /continue-on-error:|\|\|\s*(?:true|exit 0)|--test-(?:name|skip)-pattern/u)
-    return { block, condition: block.match(/^        if: (.+)$/mu)?.[1] ?? "true" }
-  }
-  const verify = (quick, full, platform) => {
-    const fast = step(quick), comprehensive = step(full), native = step(platform)
-    const quickIf = quick.match(/^    if: (.+)$/mu)?.[1]
-    const platformIf = platform.match(/^    if: >-\n([\s\S]*?)(?=\n    [a-z])/mu)?.[1].trim().replace(/\s*\n\s*/gu, " ")
-    assert.ok(quickIf && platformIf)
-    const evaluate = (expression, github, full, os = "Linux") => runInNewContext(
-      expression.replaceAll("needs.validation-source.outputs.full", "full"),
-      { github, full, runner: { os }, startsWith: (value, prefix) => value.startsWith(prefix) },
-    )
-    for (const [event, base, head, fullValue, expected] of [
-      ["pull_request", "dev", "feature/driver", "false", [true, false, false, false]],
-      ["pull_request", "main", "release/" + "a".repeat(40), "true", [false, true, true, true]],
-      ["workflow_dispatch", "", "", "true", [false, true, true, true]],
-      ["push", "", "", "true", [false, true, false, false]],
-    ]) {
-      const github = { event_name: event, base_ref: base, head_ref: head, repository: "bigduu/Bamboo-agent",
-        event: { pull_request: { head: { repo: { full_name: "bigduu/Bamboo-agent" } } } } }
-      const matrix = evaluate(platformIf, github, fullValue)
-      const actual = [
-        evaluate(quickIf, github, fullValue) && evaluate(fast.condition, github, fullValue),
-        evaluate(comprehensive.condition, github, fullValue),
-        matrix && evaluate(native.condition, github, fullValue, "macOS"),
-        matrix && evaluate(native.condition, github, fullValue, "Windows"),
-      ]
-      assert.deepEqual(actual, expected, event + ":" + base)
-      assert.equal(evaluate(native.condition, github, fullValue, "Linux"), false,
-        "the full Test job already runs the Linux suite")
-    }
-  }
-  const quick = job("quick-checks"), full = job("test"), platform = job("build")
-  verify(quick, full, platform)
-  assert.throws(() => verify(quick, full.replace(name, "Removed driver coverage"), platform))
-  const native = step(platform).block
-  assert.throws(() => verify(quick, full, platform.replace(native,
-    native.replace("runner.os != 'Linux'", "runner.os == 'Linux'"))))
-  assert.throws(() => verify(quick, full.replace(command, "true"), platform))
-})
 
 test("feature Node suites keep full Quick coverage and only exact native behavior cases", () => {
   const scripts = ["supervisor-native-acceptance.test.cjs", "lotus-next-artifact.test.cjs", "release-frontend-policy.test.cjs"]

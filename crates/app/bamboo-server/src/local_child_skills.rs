@@ -610,6 +610,9 @@ impl ToolExecutor for ChildExecutor {
     fn tool_guidance(&self) -> Option<String> {
         self.tools.tool_guidance()
     }
+    fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
+        self.tools.tool_guidance_for(exposed)
+    }
     fn tool_mutability(&self, name: &str) -> ToolMutability {
         self.tools.tool_mutability(name)
     }

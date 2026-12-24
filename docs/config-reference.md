@@ -1109,8 +1109,38 @@ creating a run. The parent can retry with a new launch generation.
 | `codex_approval_policy` | Exec mode accepts optional `"never"` \| `"on-failure"`; app-server mode accepts unset or `"on-request"`. Cross-mode combinations are rejected. |
 | `codex_network_access` | Enables network access inside `workspace-write`; incompatible with an explicit `read-only` sandbox. |
 | `codex_allow_danger_bypass` | Second gate for disabling the OS sandbox. The live parent must also be in bypass mode; root workers always downgrade and warn. |
-| `remote_placements` / `schedulable_placements` | Where a sub-agent may run (local / a named Cluster Fabric node) and whether schedules may target it. |
+| `remote_placements` / `schedulable_placements` | Pin a role to a remote route or select an eligible worker from a scoped pool. A fixed route takes precedence. |
 | `mcp_role_allowlist` | Restrict which MCP servers a sub-agent role may see. |
+
+### Scheduled Child placement
+
+Upgrade the broker before the Host. The Host asks for connected workers that
+the parent may send a fenced Run to. An older broker that cannot answer this
+request leaves the route unavailable. A role subscription alone grants no
+dispatch rights. Check the parent’s presence grant, fenced Run destinations,
+worker capabilities and available slots.
+
+Host owners can read `GET /api/v1/bamboo/settings/placement-decision`. The
+response includes the server time in `observed_at` and `last_decision`, which
+is null until this Host makes a scheduling decision. Restarting clears it.
+Check the decision’s own timestamp, role and pool before using the result.
+
+- `pool_bindings` maps roles to pools on the active runner, including roles
+  with no eligible workers. Fixed routes take precedence and are excluded.
+  An empty object means no pool mappings. A missing or null field means
+  unknown, including unsafe identifiers, conflicting runners or more than
+  32 bindings. No worker identity or dispatch is implied by a mapping.
+- `candidates` counts permitted destinations and `eligible` counts those that
+  passed the placement checks. A successful dispatch can still have rejected
+  candidates. Their reasons appear in `blockers`.
+- `missing_tools` lists up to 16 required tool names. If it includes
+  `session_message.send`, review the operator policy for the intended worker.
+- `dispatched` means the broker acknowledged the fenced Run. Completion and
+  model activity are separate events. An unconfirmed delivery can still be
+  pending. Check the original Run before considering another submission.
+- `worker_label` is optional. A confirmed placement without a unique safe
+  alias uses the pool name in the session list. An unassigned session has
+  an empty placement host.
 
 ### Managed Worker adapters
 

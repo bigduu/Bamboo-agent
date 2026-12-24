@@ -1918,14 +1918,6 @@ mod tests {
     }
 
     #[test]
-    fn blockquote_and_inline() {
-        let out = render("> quoted **bold**");
-        assert!(out[0].contains("│ "));
-        assert!(out[0].contains("quoted"));
-        assert!(out[0].contains("bold"));
-    }
-
-    #[test]
     fn compact_and_tab_blockquotes_match_spaced_styled_text_at_each_width() {
         const CONTENT: &str = "复核 **重点** 🧭 and `code`";
         for width in [60, 80, 120] {

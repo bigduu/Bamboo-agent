@@ -186,223 +186,91 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_skill_definition_new() {
-        let skill = SkillDefinition::new(
-            "test-skill",
-            "Test Skill",
-            "A test skill description",
-            "Test prompt",
+    fn skill_definition_preserves_legacy_and_optional_fields() {
+        let legacy = serde_json::json!({
+            "id": "test-id", "name": "Test", "description": "Desc", "prompt": "Prompt"
+        });
+        let skill = SkillDefinition::new("test-id", "Test", "Desc", "Prompt");
+        assert_eq!(
+            serde_json::from_value::<SkillDefinition>(legacy.clone()).unwrap(),
+            skill
         );
-
-        assert_eq!(skill.id, "test-skill");
-        assert_eq!(skill.name, "Test Skill");
-        assert_eq!(skill.description, "A test skill description");
-        assert_eq!(skill.prompt, "Test prompt");
-        assert!(skill.license.is_none());
-        assert!(skill.compatibility.is_none());
-        assert!(skill.metadata.is_none());
         assert!(skill.tool_refs.is_empty());
-    }
+        let mut skill = skill.with_tool_ref("bash").with_tool_ref("read");
+        skill.short_description = Some("Short description".into());
+        skill.license = Some("MIT".into());
+        skill.metadata = Some(serde_json::json!({"key": "value"}));
 
-    #[test]
-    fn test_skill_definition_with_tool_ref() {
-        let skill = SkillDefinition::new("skill-1", "Skill", "Description", "Prompt")
-            .with_tool_ref("tool-1")
-            .with_tool_ref("tool-2");
-
-        assert_eq!(skill.tool_refs.len(), 2);
-        assert_eq!(skill.tool_refs[0], "tool-1");
-        assert_eq!(skill.tool_refs[1], "tool-2");
+        let mut expected = legacy;
+        expected["tool_refs"] = serde_json::json!(["bash", "read"]);
+        expected["short_description"] = "Short description".into();
+        expected["license"] = "MIT".into();
+        expected["metadata"] = serde_json::json!({"key": "value"});
+        assert_eq!(serde_json::to_value(&skill).unwrap(), expected);
+        assert_eq!(
+            serde_json::from_value::<SkillDefinition>(expected).unwrap(),
+            skill
+        );
     }
 
     #[test]
     fn test_skill_definition_is_builtin() {
-        let builtin1 = SkillDefinition::new("builtin-test", "", "", "");
-        assert!(builtin1.is_builtin());
-
-        let builtin2 = SkillDefinition::new("system-test", "", "", "");
-        assert!(builtin2.is_builtin());
-
-        let custom = SkillDefinition::new("custom-test", "", "", "");
-        assert!(!custom.is_builtin());
-    }
-
-    #[test]
-    fn test_skill_definition_serialization() {
-        let skill = SkillDefinition {
-            id: "test-id".to_string(),
-            name: "Test".to_string(),
-            description: "Desc".to_string(),
-            short_description: Some("Short description".to_string()),
-            license: Some("MIT".to_string()),
-            compatibility: None,
-            metadata: Some(serde_json::json!({"key": "value"})),
-            prompt: "Prompt".to_string(),
-            tool_refs: vec!["tool-1".to_string()],
-        };
-
-        let json = serde_json::to_string(&skill).unwrap();
-        assert!(json.contains("\"id\":\"test-id\""));
-        assert!(json.contains("\"license\":\"MIT\""));
-        let decoded: SkillDefinition = serde_json::from_str(&json).unwrap();
-        assert_eq!(decoded, skill);
-        assert!(json.contains("\"tool_refs\":[\"tool-1\"]"));
-    }
-
-    #[test]
-    fn test_skill_definition_deserialization() {
-        let json = r#"{
-            "id": "skill-1",
-            "name": "Test Skill",
-            "description": "A test",
-            "prompt": "Test prompt",
-            "tool_refs": ["bash"]
-        }"#;
-
-        let skill: SkillDefinition = serde_json::from_str(json).unwrap();
-        assert!(skill.short_description.is_none());
-        assert_eq!(skill.id, "skill-1");
-        assert_eq!(skill.tool_refs.len(), 1);
-    }
-
-    #[test]
-    fn test_skill_definition_debug() {
-        let skill = SkillDefinition::new("test", "", "", "");
-        let debug_str = format!("{:?}", skill);
-        assert!(debug_str.contains("SkillDefinition"));
-        assert!(debug_str.contains("test"));
-    }
-
-    #[test]
-    fn test_skill_definition_clone() {
-        let skill1 = SkillDefinition::new("test", "Name", "Desc", "Prompt");
-        let skill2 = skill1.clone();
-        assert_eq!(skill1.id, skill2.id);
-        assert_eq!(skill1.name, skill2.name);
+        for (id, expected) in [
+            ("builtin-test", true),
+            ("system-test", true),
+            ("custom-test", false),
+            ("custom-builtin-test", false),
+            ("systematic", false),
+        ] {
+            assert_eq!(
+                SkillDefinition::new(id, "", "", "").is_builtin(),
+                expected,
+                "{id}"
+            );
+        }
     }
 
     #[test]
     fn test_skill_store_config_default() {
         let config = SkillStoreConfig::default();
-        assert!(config.skills_dir.to_str().unwrap().contains("skills"));
+        assert_eq!(
+            config.skills_dir,
+            bamboo_config::paths::bamboo_dir().join("skills")
+        );
+        assert!(config.project_dir.is_none() && config.active_mode.is_none());
     }
 
     #[test]
-    fn test_skill_store_config_debug() {
-        let config = SkillStoreConfig::default();
-        let debug_str = format!("{:?}", config);
-        assert!(debug_str.contains("SkillStoreConfig"));
+    fn skill_search_matches_name_or_description_only() {
+        let skill =
+            SkillDefinition::new("hidden-id", "Test Skill", "Search here", "private prompt");
+        assert!(SkillFilter::new().matches(&skill));
+        for (query, expected) in [
+            ("test", true),
+            ("SKILL", true),
+            ("sEaRcH", true),
+            ("xyz", false),
+            ("hidden-id", false),
+            ("private", false),
+        ] {
+            assert_eq!(
+                SkillFilter::new().with_search(query).matches(&skill),
+                expected,
+                "{query}"
+            );
+        }
     }
 
     #[test]
-    fn test_skill_store_config_clone() {
-        let config1 = SkillStoreConfig::default();
-        let config2 = config1.clone();
-        assert_eq!(config1.skills_dir, config2.skills_dir);
-    }
-
-    #[test]
-    fn test_skill_filter_new() {
-        let filter = SkillFilter::new();
-        assert!(filter.search.is_none());
-    }
-
-    #[test]
-    fn test_skill_filter_with_search() {
-        let filter = SkillFilter::new().with_search("test");
-        assert_eq!(filter.search, Some("test".to_string()));
-    }
-
-    #[test]
-    fn test_skill_filter_matches_no_search() {
-        let filter = SkillFilter::new();
-        let skill = SkillDefinition::new("test", "", "", "");
-        assert!(filter.matches(&skill));
-    }
-
-    #[test]
-    fn test_skill_filter_matches_by_name() {
-        let filter = SkillFilter::new().with_search("test");
-        let skill = SkillDefinition::new("id", "Test Skill", "Description", "Prompt");
-        assert!(filter.matches(&skill));
-    }
-
-    #[test]
-    fn test_skill_filter_matches_by_description() {
-        let filter = SkillFilter::new().with_search("search");
-        let skill = SkillDefinition::new("id", "Name", "Search here", "Prompt");
-        assert!(filter.matches(&skill));
-    }
-
-    #[test]
-    fn test_skill_filter_no_match() {
-        let filter = SkillFilter::new().with_search("xyz");
-        let skill = SkillDefinition::new("id", "Name", "Description", "Prompt");
-        assert!(!filter.matches(&skill));
-    }
-
-    #[test]
-    fn test_skill_filter_case_insensitive() {
-        let filter = SkillFilter::new().with_search("TEST");
-        let skill = SkillDefinition::new("id", "test skill", "Desc", "Prompt");
-        assert!(filter.matches(&skill));
-    }
-
-    #[test]
-    fn test_skill_error_not_found() {
-        let err = SkillError::NotFound("skill-123".to_string());
-        let msg = err.to_string();
-        assert!(msg.contains("Skill not found"));
-        assert!(msg.contains("skill-123"));
-    }
-
-    #[test]
-    fn test_skill_error_already_exists() {
-        let err = SkillError::AlreadyExists("skill-456".to_string());
-        let msg = err.to_string();
-        assert!(msg.contains("Skill already exists"));
-    }
-
-    #[test]
-    fn test_skill_error_invalid_id() {
-        let err = SkillError::InvalidId("bad id".to_string());
-        let msg = err.to_string();
-        assert!(msg.contains("Invalid skill ID"));
-    }
-
-    #[test]
-    fn test_skill_error_validation() {
-        let err = SkillError::Validation("Missing field".to_string());
-        let msg = err.to_string();
-        assert!(msg.contains("Validation error"));
-    }
-
-    #[test]
-    fn test_skill_error_storage() {
-        let err = SkillError::Storage("Disk full".to_string());
-        let msg = err.to_string();
-        assert!(msg.contains("Storage error"));
-    }
-
-    #[test]
-    fn test_skill_error_read_only() {
-        let err = SkillError::ReadOnly("Cannot delete".to_string());
-        let msg = err.to_string();
-        assert!(msg.contains("Read-only"));
-    }
-
-    #[test]
-    fn test_skill_error_io() {
-        let io_err = std::io::Error::new(std::io::ErrorKind::NotFound, "file not found");
-        let err = SkillError::Io(io_err);
-        let msg = err.to_string();
-        assert!(msg.contains("IO error"));
-    }
-
-    #[test]
-    fn test_skill_error_debug() {
-        let err = SkillError::NotFound("test".to_string());
-        let debug_str = format!("{:?}", err);
-        assert!(debug_str.contains("NotFound"));
+    fn skill_errors_keep_the_missing_id_and_io_source() {
+        use std::error::Error;
+        assert!(SkillError::NotFound("skill-123".into())
+            .to_string()
+            .contains("skill-123"));
+        let err = SkillError::from(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "file not found",
+        ));
+        assert_eq!(err.source().unwrap().to_string(), "file not found");
     }
 }

@@ -194,15 +194,19 @@ impl BrokerServer {
     /// over-the-cap flood costs us only an `accept()` + drop, not a full
     /// handshake dance. #53.
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> BrokerResult<()> {
+        // Scope connections to this listener. Cancelling a Host-owned broker
+        // also closes accepted sockets, including unfinished handshakes.
+        let mut connections = tokio::task::JoinSet::new();
         loop {
             let (stream, peer) = listener
                 .accept()
                 .await
                 .map_err(|e| BrokerError::Transport(format!("accept: {e}")))?;
+            while connections.try_join_next().is_some() {}
             let server = Arc::clone(&self);
             match Arc::clone(&server.connection_slots).try_acquire_owned() {
                 Ok(permit) => {
-                    tokio::spawn(async move {
+                    connections.spawn(async move {
                         let _permit = permit; // held for the connection's lifetime
                                               // The TLS handshake (when configured) runs inside this
                                               // spawned task, not on the accept loop, so a slow/hostile
@@ -490,6 +494,16 @@ impl BrokerServer {
                         Ok(Some(ClientFrame::ListConnected { role })) => {
                             let ids = self.core.connected_by_role(&role).await;
                             if send_scoped(&mut sink, captured_peer.as_ref(), BrokerFrame::Connected { ids }).await.is_err() {
+                                break Ok(());
+                            }
+                        }
+                        Ok(Some(ClientFrame::ListFencedRunDestinations { role })) => {
+                            let Some(peer) = captured_peer.as_ref() else {
+                                break Err(scoped_error());
+                            };
+                            let mut ids = self.core.connected_by_role(&role).await;
+                            ids.retain(|id| peer.permits_fenced_run(id));
+                            if send_scoped(&mut sink, Some(peer), BrokerFrame::Connected { ids }).await.is_err() {
                                 break Ok(());
                             }
                         }
