@@ -1800,6 +1800,26 @@ async fn apply_completed_tool_execution_outcome(
     loop_result_checkpointed: bool,
     raw_fingerprint: Option<[u8; 32]>,
 ) -> Result<bool, AgentError> {
+    // Bind a Child Read receipt to this Host activation before hooks or
+    // projection can replace the result. The displayed tool name alone is
+    // not evidence of an actual, successful dispatch.
+    let read_activation = if ctx.session.kind == bamboo_domain::SessionKind::Child
+        && outcome.output_cap.is_some()
+        && outcome.post_tool_hook_eligible
+        && !outcome.rejected_before_dispatch
+        && outcome.needs_human.is_none()
+        && outcome
+            .portable_tool
+            .as_ref()
+            .is_some_and(|t| t.execution_name() == "Read")
+        && outcome.result.as_ref().is_ok_and(|result| result.success)
+    {
+        ctx.session
+            .host_run_id()
+            .map(|run| (ctx.session.messages.len(), run.to_owned()))
+    } else {
+        None
+    };
     let mut post_tool_feedback = Vec::new();
     let mut deferred_hook_control = None;
     if outcome.post_tool_hook_eligible
@@ -2215,9 +2235,17 @@ async fn apply_completed_tool_execution_outcome(
     if !checkpointed_failure {
         use crate::session_app::child_completion_coordinator::{ready_ids, PARENT_READY_IDS};
         let ready_snapshot = considered_work.then(|| ready_ids(ctx.session));
-        if let Some(msg) = ctx.session.messages.iter_mut().rev().find(|m| {
-            m.role == Role::Tool && m.tool_call_id.as_deref() == Some(&tool_call_id_for_meta)
-        }) {
+        if let Some((index, msg)) =
+            ctx.session
+                .messages
+                .iter_mut()
+                .enumerate()
+                .rev()
+                .find(|(_, m)| {
+                    m.role == Role::Tool
+                        && m.tool_call_id.as_deref() == Some(&tool_call_id_for_meta)
+                })
+        {
             // Postprocessing can replace the dispatched result before this message is recorded.
             let metadata_value = serde_json::json!({
                 "elapsed_ms": tool_duration_ms,
@@ -2228,6 +2256,14 @@ async fn apply_completed_tool_execution_outcome(
             });
             let metadata = msg.metadata.get_or_insert_with(|| serde_json::json!({}));
             if let Some(object) = metadata.as_object_mut() {
+                if let Some((_, run)) = read_activation
+                    .filter(|(first, _)| index >= *first && msg.tool_success == Some(true))
+                {
+                    object.insert(
+                        crate::session_app::child_completion_coordinator::READ_ACTIVATION.into(),
+                        run.into(),
+                    );
+                }
                 if let Some(broad) = child_wait_scope {
                     object.insert(
                         crate::session_app::child_completion_coordinator::PARENT_WAIT_ALL.into(),
@@ -6264,6 +6300,52 @@ mod hook_tests {
             "browser"
         );
         assert_eq!(tool_start_name_for_display("other"), "other");
+    }
+
+    #[tokio::test]
+    async fn read_adoption_only_attributes_successful_child_dispatch_in_this_activation() {
+        let tools: Arc<dyn ToolExecutor> = Arc::new(RecordingExecutor(AtomicBool::new(false)));
+        let (event_tx, _event_rx) = mpsc::channel(32);
+        for (name, child, dispatched) in [
+            ("Read", true, true),
+            ("Read", false, true),
+            ("other", true, true),
+            ("Read", true, false),
+        ] {
+            let mut session = if child {
+                Session::new_child("reader", "parent", "model", "Reader")
+            } else {
+                Session::new("parent", "model")
+            };
+            session.set_host_run_id("this-run");
+            let call = probe_call("Read");
+            let outcome = ToolExecutionOutcome {
+                output_cap: dispatched.then_some(None),
+                permission_replay_origin: None,
+                result: Ok(ToolResult::text(true, "output")),
+                needs_human: None,
+                portable_tool: Some(PortableToolExecution::selected_identity_fixture(name)),
+                post_tool_hook_eligible: dispatched,
+                managed_running_violation: false,
+                rejected_before_dispatch: !dispatched,
+                tool_duration: std::time::Duration::from_millis(1),
+            };
+            apply_test_outcome(
+                &AgentLoopConfig::default(),
+                &tools,
+                &call,
+                &mut session,
+                &event_tx,
+                outcome,
+            )
+            .await
+            .unwrap();
+            let receipt = session.messages.last().unwrap().metadata.as_ref().unwrap();
+            assert_eq!(
+                receipt["read_activation"].as_str(),
+                (child && name == "Read" && dispatched).then_some("this-run")
+            );
+        }
     }
 
     #[tokio::test]
