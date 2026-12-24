@@ -85,11 +85,18 @@ The [native Bamboo desktop preview](https://github.com/bigduu/Bodhi-AI/tree/dev/
 
 | Workload | Observed result |
 | --- | --- |
+| [Nova desktop tasks on macOS](https://github.com/bigduu/Nova/blob/e308dc8c7f1598ef90a68bef8fae7024ebbadd84/README.md#macos-desktop-benchmark) | In six local pairs, median time from Send to app process creation fell from 3.97 s to **0.97 s**. Three parallel launches took under one second. Verified replies rose from 5/6 to 6/6. |
 | [Terminal-Bench 2.1 local subset](./docs/benchmarks/terminal-bench-2.1-2026-11-15/README.md) | 60 of 78 tasks passed (76.92%) with DS Flash high and Auto permissions. 51 exited normally and 9 passed verification after timeout. |
 | [Literal Grep over 1,854 Rust files](https://github.com/bigduu/Bamboo-agent/pull/3014) | P95 latency dropped from 2.07–2.35 s to 135–140 ms. |
 | [History page, 100 of 20,000 synthetic messages](https://github.com/bigduu/Bamboo-agent/pull/3663) | Across 50 in-process requests, warm P95 fell from 14.832 to **0.143 ms**. Cold read with replay took 60.402 ms. Excludes model latency. |
 
 [Evaluate Bamboo with Harbor](./docs/guides/GETTING_STARTED.md#evaluate-bamboo-with-harbor)
+
+### Desktop startup with Nova
+
+For explicit app commands, Bamboo can start the app while DeepSeek Flash plans the next steps. In the [12 timed runs](https://github.com/bigduu/Nova/blob/e308dc8c7f1598ef90a68bef8fae7024ebbadd84/docs/demos/desktop-task-macos.csv), median request preparation fell from 1.41 s to 0.70 s. The model still took about 1.7 s to return its first output. All six parallel launches started before that output arrived.
+
+We tested Calculator, Dictionary and App Store with reasoning disabled on one Mac using a Bamboo development build. Median time to the first captured window frame fell from 4.45 s to 1.61 s across five pairs with recordings. Median time to the final reply fell from 10.54 s to 9.40 s across five pairs where both runs succeeded.
 
 ### Local memory
 
