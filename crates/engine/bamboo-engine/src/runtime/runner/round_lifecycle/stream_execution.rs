@@ -1272,6 +1272,14 @@ fn comparison_available(session: &Session, config: &AgentLoopConfig, wire: &[Too
         })
 }
 
+fn team_outcome(msg: &Message) -> bool {
+    msg.role == Role::User
+        && msg
+            .metadata
+            .as_ref()
+            .is_some_and(|m| m["runtime_kind"] == "child_completion_resume")
+}
+
 /// Placement only. A retained team turn never grants permission or restores
 /// a target. Read the same bounded source window as the roster, including
 /// compressed messages that a budget refit can omit from the provider view.
@@ -1287,10 +1295,7 @@ fn has_team_history(session: &Session) -> bool {
                 .iter()
                 .flatten()
                 .any(|call| call.function.name == "SubAgent"),
-            Role::User => msg
-                .metadata
-                .as_ref()
-                .is_some_and(|m| m["runtime_kind"] == "child_completion_resume"),
+            Role::User => team_outcome(msg),
             _ => false,
         })
 }
@@ -1700,6 +1705,7 @@ fn build_request_envelope_with_context_hashes<'a>(
     let mut tool_guidance = Vec::new();
     let mut trimmed_history_reference = None;
     let mut live_routes = None;
+    let mut wake_routes = None;
     if !standalone_discovery {
         let permission_mode = config.permission_mode.unwrap_or_default();
         let guidance = crate::runtime::runner::session_setup::capabilities::guidance(
@@ -1723,6 +1729,19 @@ fn build_request_envelope_with_context_hashes<'a>(
             || requested_family == Some(ProviderFamily::Anthropic)
         {
             live_routes = guidance.routes;
+            // Pending results are the Parent's current input. Keep the guide
+            // before the first of them, after any prior reply or tool batch.
+            if live_team {
+                if let Some(first) = real_transcript
+                    .iter()
+                    .rev()
+                    .take_while(|m| m.role == Role::User && !bamboo_domain::is_new_user_request(m))
+                    .filter(|m| team_outcome(m))
+                    .last()
+                {
+                    wake_routes = live_routes.take().map(|guide| (&first.id, guide));
+                }
+            }
         } else {
             tool_guidance.extend(guidance.routes);
         }
@@ -1775,6 +1794,11 @@ fn build_request_envelope_with_context_hashes<'a>(
             hash_projection_context_blocks(fixed, &trimmed_history_reference);
         }
         hash_projection_context_blocks(&mut hashes.live, &catalog_guidance);
+        if let Some((anchor, guide)) = &wake_routes {
+            hash_projection_part(&mut hashes.live, b"team-wake");
+            hash_projection_part(&mut hashes.live, anchor.as_bytes());
+            hash_projection_context_blocks(&mut hashes.live, [guide]);
+        }
         hash_projection_context_blocks(
             &mut hashes.live,
             current_context.iter().chain(&tool_guidance),
@@ -2067,6 +2091,16 @@ fn build_request_envelope_with_context_hashes<'a>(
         // Tail advisories can be user-role rows. They are not new turns and
         // cannot participate in validating or projecting a historical pair.
         history.apply(&mut transcript.messages[..live_tail_start]);
+        if let Some((anchor, guide)) = wake_routes {
+            let index = transcript
+                .messages
+                .iter()
+                .rposition(|m| &m.id == anchor)
+                .unwrap_or(0);
+            transcript
+                .messages
+                .insert(index, guide.render_runtime_context_message());
+        }
     }
 
     (

@@ -1788,7 +1788,7 @@ async fn check_team_followup_prefix(responses: bool) {
         s.add_message(Message::tool_result_with_status(name, "ok", true));
     };
     let (tx, _rx) = tokio::sync::mpsc::channel(128);
-    for round in 0..4 {
+    for round in 0..6 {
         match round {
             1 => {
                 append_pair(&mut session, "SubAgent");
@@ -1802,6 +1802,17 @@ async fn check_team_followup_prefix(responses: bool) {
             3 => {
                 config.prior_team.clear();
                 append_pair(&mut session, "Read");
+            }
+            4 | 5 => {
+                // A second wake must leave the previous outcome in its history.
+                session.add_message(Message::assistant(format!("ack {round}"), None));
+                for member in ["west", "east"] {
+                    let mut notice = Message::user(format!("outcome {round} {member}"));
+                    notice.metadata = Some(json!({
+                        "runtime_kind":"child_completion_resume", "hidden_from_ui":true,
+                    }));
+                    session.add_message(notice);
+                }
             }
             _ => {}
         }
@@ -1822,7 +1833,7 @@ async fn check_team_followup_prefix(responses: bool) {
         .is_err());
     }
     let requests = capture(&server).await;
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 6);
     let key = if responses { "input" } else { "messages" };
     let messages = |i: usize| requests[i][key].as_array().unwrap().as_slice();
     let title = "Current Session capabilities: ";
@@ -1832,7 +1843,7 @@ async fn check_team_followup_prefix(responses: bool) {
         .iter()
         .take_while(|m| !m.to_string().contains("First batch"))
         .any(|m| m.to_string().contains(title)));
-    for i in 0..4 {
+    for i in 0..6 {
         assert_eq!(requests[i]["tools"], requests[0]["tools"]);
         assert_eq!(requests[i].to_string().matches(title).count(), 1);
         assert_eq!(requests[i].to_string().contains(roster), i == 2);
@@ -1841,8 +1852,20 @@ async fn check_team_followup_prefix(responses: bool) {
         .iter()
         .position(|m| m.to_string().contains("Second batch"))
         .unwrap();
-    for i in [2, 3] {
+    for i in 2..6 {
         assert_eq!(&messages(1)[..=end], &messages(i)[..=end]);
+    }
+    for i in [4, 5] {
+        let index = |name: &str| {
+            messages(i)
+                .iter()
+                .position(|m| m.to_string().contains(name))
+                .unwrap()
+        };
+        let guide = index(title);
+        assert!(index(&format!("ack {i}")) < guide);
+        assert!(guide < index(&format!("outcome {i} west")));
+        assert!(guide < index(&format!("outcome {i} east")));
     }
     assert!(messages(2)[end + 1..]
         .iter()
