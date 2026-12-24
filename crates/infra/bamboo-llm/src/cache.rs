@@ -119,23 +119,14 @@ impl PromptCachePlan {
 /// Streaming parsers use [`provider_usage_from_openai_usage`] instead so input,
 /// output, reasoning, and cache fields from one terminal event remain atomic.
 pub fn cache_usage_from_openai_usage(usage: &Value) -> Option<LLMChunk> {
+    let prompt = usage
+        .get("prompt_tokens")
+        .or_else(|| usage.get("input_tokens"));
     let cached = usage
         .get("prompt_tokens_details")
         .or_else(|| usage.get("input_tokens_details"))
-        .and_then(|details| details.get("cached_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    // Non-cached fresh input = total prompt input minus the cached portion.
-    let prompt = usage
-        .get("prompt_tokens")
-        .or_else(|| usage.get("input_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    (cached > 0).then_some(LLMChunk::CacheUsage {
-        cache_creation_input_tokens: 0,
-        cache_read_input_tokens: cached,
-        input_tokens: prompt.saturating_sub(cached),
-    })
+        .and_then(|details| details.get("cached_tokens"));
+    cache_hit_usage(prompt, cached)
 }
 
 /// Preserve every authoritative token field reported by an OpenAI-compatible
@@ -194,14 +185,15 @@ pub fn provider_usage_from_openai_usage(usage: &Value) -> Option<LLMChunk> {
 /// Normalize a Gemini `usageMetadata` object into a [`LLMChunk::CacheUsage`], if
 /// it reports cached content tokens (`cachedContentTokenCount`).
 pub fn cache_usage_from_gemini_usage(usage_metadata: &Value) -> Option<LLMChunk> {
-    let cached = usage_metadata
-        .get("cachedContentTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let prompt = usage_metadata
-        .get("promptTokenCount")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+    cache_hit_usage(
+        usage_metadata.get("promptTokenCount"),
+        usage_metadata.get("cachedContentTokenCount"),
+    )
+}
+
+fn cache_hit_usage(prompt: Option<&Value>, cached: Option<&Value>) -> Option<LLMChunk> {
+    let cached = cached?.as_u64()?;
+    let prompt = prompt.and_then(Value::as_u64).unwrap_or(0);
     (cached > 0).then_some(LLMChunk::CacheUsage {
         cache_creation_input_tokens: 0,
         cache_read_input_tokens: cached,
@@ -249,25 +241,51 @@ mod tests {
         assert_eq!(CacheTtl::Default.anthropic_ttl(), None);
     }
 
+    fn assert_cache_hit(chunk: Option<LLMChunk>, cached: u64, fresh: u64) {
+        match chunk {
+            Some(LLMChunk::CacheUsage {
+                cache_creation_input_tokens: 0,
+                cache_read_input_tokens,
+                input_tokens,
+            }) => assert_eq!((cache_read_input_tokens, input_tokens), (cached, fresh)),
+            other => panic!("expected CacheUsage without writes, got {other:?}"),
+        }
+    }
+
     #[test]
     fn openai_cache_usage_reads_prompt_and_input_details() {
-        let chat = serde_json::json!({"prompt_tokens_details": {"cached_tokens": 1234}});
-        match cache_usage_from_openai_usage(&chat) {
-            Some(LLMChunk::CacheUsage {
-                cache_read_input_tokens,
-                ..
-            }) => assert_eq!(cache_read_input_tokens, 1234),
-            other => panic!("expected CacheUsage, got {other:?}"),
-        }
+        let chat = serde_json::json!({
+            "prompt_tokens": 100,
+            "prompt_tokens_details": {"cached_tokens": 70}
+        });
+        assert_cache_hit(cache_usage_from_openai_usage(&chat), 70, 30);
 
-        let responses = serde_json::json!({"input_tokens_details": {"cached_tokens": 99}});
-        match cache_usage_from_openai_usage(&responses) {
-            Some(LLMChunk::CacheUsage {
-                cache_read_input_tokens,
+        let responses = serde_json::json!({
+            "input_tokens": 80,
+            "input_tokens_details": {"cached_tokens": 99}
+        });
+        assert_cache_hit(cache_usage_from_openai_usage(&responses), 99, 0);
+    }
+
+    #[test]
+    fn only_provider_usage_falls_back_on_invalid_chat_fields() {
+        let mut usage = serde_json::json!({
+            "prompt_tokens": null,
+            "input_tokens": 80,
+            "input_tokens_details": {"cached_tokens": 24}
+        });
+        assert_cache_hit(cache_usage_from_openai_usage(&usage), 24, 0);
+
+        usage["prompt_tokens_details"] = serde_json::json!({"cached_tokens": null});
+        assert!(cache_usage_from_openai_usage(&usage).is_none());
+        assert!(matches!(
+            provider_usage_from_openai_usage(&usage),
+            Some(LLMChunk::ProviderUsage {
+                input_tokens: Some(80),
+                cache_read_input_tokens: Some(24),
                 ..
-            }) => assert_eq!(cache_read_input_tokens, 99),
-            other => panic!("expected CacheUsage, got {other:?}"),
-        }
+            })
+        ));
     }
 
     #[test]
@@ -348,14 +366,14 @@ mod tests {
 
     #[test]
     fn gemini_cache_usage_reads_cached_content_tokens() {
-        let usage = serde_json::json!({"cachedContentTokenCount": 555});
-        match cache_usage_from_gemini_usage(&usage) {
-            Some(LLMChunk::CacheUsage {
-                cache_read_input_tokens,
-                ..
-            }) => assert_eq!(cache_read_input_tokens, 555),
-            other => panic!("expected CacheUsage, got {other:?}"),
-        }
+        let usage = serde_json::json!({"promptTokenCount": 600, "cachedContentTokenCount": 555});
+        assert_cache_hit(cache_usage_from_gemini_usage(&usage), 555, 45);
+
+        let missing_total = serde_json::json!({"cachedContentTokenCount": 555});
+        assert_cache_hit(cache_usage_from_gemini_usage(&missing_total), 555, 0);
+
+        let zero = serde_json::json!({"cachedContentTokenCount": 0});
+        assert!(cache_usage_from_gemini_usage(&zero).is_none());
         assert!(cache_usage_from_gemini_usage(&serde_json::json!({})).is_none());
     }
 }
