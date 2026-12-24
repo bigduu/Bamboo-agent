@@ -375,6 +375,24 @@ consumer checkpoints and acknowledges the input, it becomes visible in history.
 Subscribe to `stream_url` after submission. A fast reply that completed before
 subscription can be read from session history. [HTTP quickstart](./GETTING_STARTED.md#b-http-server--curl)
 
+#### Review a JSON reply correction
+
+`GET /api/v1/sessions/{session_id}/correction-shadow` replays the saved conversation on demand. Only the host owner can review an ordinary Root with memory enabled and a registered project workspace. The server selects the current section when present. The endpoint does not change the conversation, write a lesson or invoke a provider.
+
+For example, a user asks “Return JSON only.” The assistant wraps an object in a Markdown JSON code block. The user says “No code block, return raw JSON only.” The assistant returns the same object without the fence. The review compares the payload byte for byte after removing surrounding JSON whitespace. A changed value, repeating “Return JSON only” without a specific format correction, or an ambiguous correction supplies no evidence.
+
+A match returns `revision` and a `candidate` containing the fixed procedure, its destination and two sets of counts, `before` and `after`. All recognized training exchanges are excluded. The latest qualifying correction separates the two periods. Each period includes the following counts.
+
+- `evaluated` counts eligible JSON-only replies. Divide `errors` and `shadow_errors` by this count only when it is nonzero.
+- `errors` counts actual format failures. `shadow_errors` counts failures remaining after locally removing a single JSON fence. Malformed JSON stays wrong. This measures format only.
+- `regressions` counts correct replies made incorrect by replay. `abstained` counts eligible exchanges the rule could not score.
+
+The server returns `{"candidate":null}` if there is no match or the snapshot is ineligible. Analysis requires completed text turns, at most 256 messages, 64 KiB of text per message and a 4 MiB replay snapshot. Ineligible messages, including tool calls and replies without final turn statistics, are excluded before scoring.
+
+After reviewing the destination and rule, the owner can send `POST` to the same URL with only `{"revision":"<revision from GET>"}`. The server loads the session again, checks the revision and submits the fixed procedure to a validation-capable Jiandu plugin. A successful response contains `{"status":"pending","id":"<lesson id>"}`. No transcript or scores are sent. Repeating the request on the same snapshot does not add another observation. Confirmation, independent checks and rollout remain separate.
+
+A stale preview, unavailable scope, replay regression or unsupported plugin returns HTTP 409. Refresh the preview before retrying. A worker token cannot authorize either operation.
+
 #### Read Output for a Selected Root Run
 
 `GET /api/v1/sessions/{session_id}/runs/{run_id}/output` returns a replacement
