@@ -16,12 +16,13 @@ pub const OFFICIAL_JIANDU_JSON: &str = include_str!("../official-jiandu.json");
 
 mod corrections;
 mod dedup;
-mod learning;
+pub mod learning;
 mod preview;
 pub use corrections::{CorrectionAction, CorrectionItem, CorrectionStatus};
 pub use preview::{
     LessonCheck, LessonDecision, LessonExamples, LessonPreview, LessonValidation, OutputComparison,
-    PreviewAction, PreviewOutcome, ProcedureCorrection, SkillPreview, ValidationTier,
+    PreviewAction, PreviewOutcome, ProcedureCorrection, SkillIntent, SkillPreview, SkillRef,
+    SkillRollout, ValidationTier,
 };
 mod exposure;
 pub use exposure::{ExposedLesson, LessonExposure};
