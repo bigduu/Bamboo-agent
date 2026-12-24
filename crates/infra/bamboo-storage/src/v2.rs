@@ -1726,6 +1726,11 @@ impl SaveKind {
     }
 }
 
+enum MetadataEdit {
+    Presentation(SessionPresentationMutation),
+    ExecutionProfile,
+}
+
 struct FullSaveState {
     current_main: PathBuf,
     candidate: Session,
@@ -7924,7 +7929,7 @@ impl SessionStoreV2 {
                 "paced loop Session authority or record changed",
             ));
         }
-        self.save_session_after_lock_with_presentation_intent(
+        self.save_session_after_lock_with_metadata_edit(
             &current,
             started,
             &guards,
@@ -9614,7 +9619,7 @@ impl SessionStoreV2 {
         guards: &Arc<DefaultWriterGuards>,
         answer_permit: Option<&ParentQuestion>,
     ) -> io::Result<()> {
-        self.save_session_after_lock_with_presentation_intent(
+        self.save_session_after_lock_with_metadata_edit(
             session,
             total_started,
             guards,
@@ -9638,13 +9643,13 @@ impl SessionStoreV2 {
 
     // Each phase borrows the same writer guards. Keep their futures out of
     // the caller's frame and drop one before constructing the next.
-    async fn save_session_after_lock_with_presentation_intent(
+    async fn save_session_after_lock_with_metadata_edit(
         &self,
         session: &Session,
         total_started: Instant,
         guards: &Arc<DefaultWriterGuards>,
         answer_permit: Option<&ParentQuestion>,
-        mutation: Option<SessionPresentationMutation>,
+        mutation: Option<MetadataEdit>,
         paced_loop: Option<String>,
     ) -> io::Result<Option<Session>> {
         let save = boxed_for_debug(|| {
@@ -9666,7 +9671,7 @@ impl SessionStoreV2 {
         mut save: Box<FullSaveState>,
         total_started: Instant,
         guards: &Arc<DefaultWriterGuards>,
-        mutation: Option<SessionPresentationMutation>,
+        mutation: Option<MetadataEdit>,
     ) -> io::Result<Option<Session>> {
         boxed_for_debug(|| Self::reconcile_full_save(&mut save, guards)).await?;
         boxed_for_debug(|| self.publish_full_save(&mut save, total_started, guards, mutation)).await
@@ -10114,12 +10119,26 @@ impl SessionStoreV2 {
         save: &mut FullSaveState,
         total_started: Instant,
         guards: &Arc<DefaultWriterGuards>,
-        mutation: Option<SessionPresentationMutation>,
+        edit: Option<MetadataEdit>,
     ) -> io::Result<Option<Session>> {
         let publication_started = Instant::now();
         let persisted = &mut save.candidate;
         let previous_main = &save.previous_main;
         let previous_sidecar = &save.previous_sidecar;
+        let profile = matches!(edit, Some(MetadataEdit::ExecutionProfile));
+        let mutation = match edit {
+            Some(MetadataEdit::Presentation(mutation)) => Some(mutation),
+            _ => None,
+        };
+        // Stamp only the reconciled candidate. The profile itself still needs
+        // the full Main and runtime commit, unlike a presentation-only edit.
+        let profile_observation = if profile {
+            guards.hold_tree(self.acquire_actor_tree_write_guard(&persisted.id).await?);
+            self.prepare_root_profile_observation(previous_sidecar.as_ref(), persisted)
+                .await?
+        } else {
+            None
+        };
         // A presentation-only commit validates the unpruned transcript and
         // leaves Main alone. The full-save candidate below owns any pruning.
         let mut presentation_candidate = mutation.map(|_| persisted.clone());
@@ -10147,7 +10166,7 @@ impl SessionStoreV2 {
         } else {
             session.root_session_id.as_str()
         };
-        if !guards.retains_tree_for(root_id) {
+        if !profile && !guards.retains_tree_for(root_id) {
             let tree = self.acquire_actor_tree_write_guard(root_id).await?;
             guards.hold_tree(tree);
         }
@@ -10449,6 +10468,9 @@ impl SessionStoreV2 {
         if supervisor_proof_prepared {
             self.maybe_fail_supervisor_proof(supervisor_proof::SupervisorProofFault::Committed)?;
         }
+        if let Some((path, bytes)) = profile_observation {
+            self.write_default_bytes(&path, bytes, guards).await?;
+        }
         if mutation.is_some() || previous_main.is_none() {
             self.write_default_bytes(
                 &abs_dir.join(session_metadata::FILE_NAME),
@@ -10531,7 +10553,7 @@ impl SessionStoreV2 {
             total_ms = total.as_millis() as u64,
             "session durable commit completed; search indexing deferred"
         );
-        Ok(mutation.map(|_| session.clone()))
+        Ok((profile || mutation.is_some()).then(|| session.clone()))
     }
 }
 
@@ -10722,12 +10744,12 @@ impl Storage for SessionStoreV2 {
             .await?;
         let guards = DefaultWriterGuards::shared(lifecycle, runtime_task, session_write);
         let committed = self
-            .save_session_after_lock_with_presentation_intent(
+            .save_session_after_lock_with_metadata_edit(
                 session,
                 total_started,
                 &guards,
                 None,
-                Some(mutation),
+                Some(MetadataEdit::Presentation(mutation)),
                 None,
             )
             .await?;
