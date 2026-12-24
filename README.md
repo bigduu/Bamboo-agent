@@ -129,7 +129,7 @@ flowchart LR
     Magpie["Magpie messaging"] -.->|Optional connector| Bamboo
 ```
 
-[Architecture guide](./docs/architecture.md)
+[Architecture guide](./docs/architecture.md) · [Tool discovery and replay](./docs/design/tool-definition-loading.md)
 
 ## Docs
 
