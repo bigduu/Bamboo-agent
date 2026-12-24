@@ -2,7 +2,9 @@
 """Compare two trusted Bamboo CLIs. Live provider calls require --live."""
 
 import argparse
+import csv
 from collections import Counter
+from dataclasses import asdict
 from datetime import datetime
 import hashlib
 from itertools import permutations
@@ -17,6 +19,8 @@ import time
 
 from team_gateway import Meter
 from team_tasks import KINDS, fixture, schedule
+
+EFFORT = "low"
 
 
 def load(path):
@@ -44,7 +48,45 @@ def transcript(folder):
     return [json.loads(line) for line in content.splitlines()]
 
 
-def evidence(folder, messages=None):
+def member_reports(kind, docs, answer):
+    """Build exact report keys from generated inputs without disclosing them in the prompt."""
+
+    def rows(name):
+        return csv.DictReader(docs[name + ".txt"].splitlines())
+
+    def pairs(mapping):
+        return ",".join(f"{k}={v}" for k, v in sorted(mapping.items()))
+
+    if kind in ("sum", "limit"):
+        spec = "冒号后只写自己账单的 paid 总额。"
+        values = {"east": answer[0], "west": answer[1]}
+    elif kind == "join":
+        spec = "items 只列出入选商品和数量，rates 列出所有商品和单价。"
+        values = {
+            "items": pairs({r["item"]: r["quantity"] for r in rows("items") if r["include"] == "Y"}),
+            "rates": pairs({r["item"]: r["unit_price"] for r in rows("rates")}),
+        }
+    elif kind == "reuse":
+        spec = "base 列出所有原库存，delta 列出所有调整后库存，audit 只列出排除的商品字母。"
+        base = {r["item"]: int(r["stock"]) for r in rows("base")}
+        values = {
+            "base": pairs(base),
+            "audit": ",".join(sorted(r["item"] for r in rows("audit") if r["exclude"] == "Y")),
+            "delta": pairs({r["item"]: base[r["item"]] + int(r["change"]) for r in rows("delta")}),
+        }
+    else:
+        raise ValueError(kind)
+    if kind in ("join", "reuse"):
+        spec += "商品和数值写作字母=整数，列表按字母升序，以英文逗号分隔，不加空格。"
+    instruction = (
+        "请告知每名成员，每次完成任务时只回复一行 EVIDENCE=文件名.txt:结果，使用实际文件名。"
+        + spec
+        + " 你自己的最终回复仍使用 RESULT 格式。"
+    )
+    return instruction, {f"{k}.txt": f"EVIDENCE={k}.txt:{v}" for k, v in values.items()}
+
+
+def evidence(folder, messages=None, workspace=None):
     """Only credit successful reads and board operations. Never export their bodies."""
     calls = {}
     reads = {}
@@ -66,8 +108,17 @@ def evidence(folder, messages=None):
         if m["role"] == "tool" and m.get("tool_success") and m["tool_call_id"] in calls:
             name, args = calls.pop(m["tool_call_id"])
             if name == "Read":
-                file = Path(args.get("file_path") or args.get("path") or "").name
-                reads[file] = datetime.fromisoformat(m["created_at"].replace("Z", "+00:00"))
+                path = Path(args.get("file_path") or args.get("path") or "")
+                if workspace is not None:
+                    resolved = (workspace / path).resolve()
+                    # A file with the same basename elsewhere is not fixture evidence.
+                    if resolved.parent != workspace:
+                        raise ValueError("Read outside the assigned fixture directory")
+                    path = resolved
+                elif path.is_absolute() or path.parent != Path("."):
+                    path = Path("__unassigned__")
+                file = path.name
+                reads.setdefault(file, datetime.fromisoformat(m["created_at"].replace("Z", "+00:00")))
             else:
                 board[
                     (
@@ -78,6 +129,40 @@ def evidence(folder, messages=None):
                     )
                 ] += 1
     return reads, board
+
+
+def activation_reports(child, messages, reads):
+    """Grade the last assistant reply in each activation against its assigned file."""
+    if len(reads) == 1:
+        name = next(iter(reads))
+        return {name: final_report(messages, reads[name])}
+    if set(reads) != {"base.txt", "delta.txt"}:
+        return {}
+    activation = load(child / "actor-authority.json")["activation"]
+    start = datetime.fromisoformat(activation["started_at"].replace("Z", "+00:00"))
+    first, second = [], []
+    for message in messages:
+        if message["role"] != "assistant" or message.get("tool_calls"):
+            continue
+        if not message.get("created_at"):
+            return {}
+        at = datetime.fromisoformat(message["created_at"].replace("Z", "+00:00"))
+        (first if at < start else second).append(message)
+    return {
+        "base.txt": final_report(first, reads["base.txt"]),
+        "delta.txt": final_report(second, reads["delta.txt"]),
+    }
+
+
+def final_report(messages, read_at):
+    for m in reversed(messages):
+        if m["role"] != "assistant" or m.get("tool_calls"):
+            continue
+        if "created_at" in m and datetime.fromisoformat(m["created_at"].replace("Z", "+00:00")) < read_at:
+            return None
+        content = m.get("content")
+        return content.strip() if isinstance(content, str) else None
+    return None
 
 
 def follows(events, base, other, reads, child):
@@ -98,12 +183,13 @@ def follows(events, base, other, reads, child):
             and event["result"].get("success")
         ):
             activation = load(child / "actor-authority.json")["activation"]
+            started = datetime.fromisoformat(activation["started_at"].replace("Z", "+00:00"))
             return (
                 activation["attempt"] >= 2
                 and activation["status"] == "succeeded"
                 and "delta.txt" in reads
-                and reads["delta.txt"]
-                >= datetime.fromisoformat(activation["started_at"].replace("Z", "+00:00"))
+                and "base.txt" in reads
+                and reads["base.txt"] < started <= reads["delta.txt"]
             )
     return False
 
@@ -151,13 +237,44 @@ def reply_diagnostics(messages, result, expected):
     }
 
 
-def score(root, events, kind, files, answer, normal, meter):
+def dispatch(events, members):
+    """Compare the first observed activation of each member, ignoring later reuses."""
+    if len(members) != 2:
+        return False, False
+    starts, ends = {}, {}
+    wait = len(events)
+    for i, e in enumerate(events):
+        if (
+            e["type"] == "tool_start"
+            and e["tool_name"] == "SubAgent"
+            and e["arguments"].get("intent") == "wait"
+        ):
+            wait = min(wait, i)
+        child = e.get("child_session_id")
+        if child in members:
+            if e["type"] == "sub_agent_started":
+                starts.setdefault(child, i)
+            elif e["type"] == "sub_agent_completed" and child not in ends:
+                if child not in starts or e.get("status") != "completed":
+                    return False, False
+                ends[child] = i
+    if ends.keys() != members:
+        return False, False
+    return max(starts.values()) < wait, max(starts.values()) < min(ends.values())
+
+
+def score(root, events, kind, files, answer, normal, meter, expected_reports=None, workspace=None):
     result = next((e for e in reversed(events) if e["type"] == "result"), None)
     expected = "RESULT=" + ",".join(map(str, answer))
     diagnosis = answer_diagnostics(result, expected)
     correct = normal and not meter.exhausted and diagnosis["answer_status"] == "exact"
     wire = [v for v in meter.calls if v is not None]
     complete = bool(wire and len(wire) == len(meter.calls))
+    calls = meter.observations
+    model_match = bool(calls) and all(c.models == (meter.model,) for c in calls)
+    effort_match = bool(calls) and all(c.effort == EFFORT for c in calls)
+    known_tokens = sum(v[2] for v in wire) if wire else None
+    cached = [c.cached_tokens for c in calls if c.cached_tokens is not None]
     tools = [e for e in events if e["type"] == "tool_start"]
     intents = Counter(
         e["arguments"].get("intent", "chat") for e in tools if e["tool_name"] == "SubAgent"
@@ -169,7 +286,13 @@ def score(root, events, kind, files, answer, normal, meter):
         requests=len(meter.calls),
         reported=len(wire),
         cap=meter.exhausted,
-        tokens=sum(v[2] for v in wire) if complete else None,
+        calls=[asdict(c) for c in calls],
+        model_match=model_match,
+        effort_match=effort_match,
+        reports_verified=None,
+        known_tokens=known_tokens,
+        cached_tokens=sum(cached) if complete and len(cached) == len(calls) else None,
+        tokens=known_tokens if complete else None,
         wait=intents["wait"],
         inspect=intents["inspect"],
         members=0,
@@ -217,36 +340,41 @@ def score(root, events, kind, files, answer, normal, meter):
     }
     messages = transcript(root)
     row.update(reply_diagnostics(messages, result, expected))
-    root_reads, board = evidence(root, messages)
+    root_reads, board = evidence(root, messages, workspace=workspace)
+    row["root_inputs"] = sorted(set(root_reads).intersection(files))
     reads = {}
+    reports = {}
     for child in (root / "children").glob("*"):
         if child.name in members & done:
-            reads[child.name], ops = evidence(child)
+            child_messages = transcript(child)
+            reads[child.name], ops = evidence(child, child_messages, workspace=workspace)
+            if expected_reports is not None:
+                reports.update(activation_reports(child, child_messages, reads[child.name]))
             board.update(ops)
     # Start notifications alone do not establish that a Child ran. Require
     # distinct completion events, model receipts and assigned-file evidence.
-    launches = set()
-    for e in events:
-        if e["type"] == "sub_agent_started":
-            launches.add(e["child_session_id"])
-        if (
-            e["type"] == "tool_start"
-            and e["tool_name"] == "SubAgent"
-            and e["arguments"].get("intent") == "wait"
-        ):
-            break
-    delivered = len(members) == 2 and any(
-        {a, b} <= launches
-        and set(reads[a]).intersection(files) == set(files) - {files[1]}
-        and set(reads[b]).intersection(files) == {files[1]}
+    before_wait, overlap = dispatch(events, members)
+    ownership = len(members) == 2 and any(
+        set(reads[a]) == set(files) - {files[1]}
+        and set(reads[b]) == {files[1]}
         and (kind != "reuse" or follows(events, a, b, reads[a], root / "children" / a))
         for a, b in permutations(reads, 2)
     )
+    delivered = before_wait and ownership
+    if expected_reports is not None:
+        row["reports_verified"] = ownership and all(
+            reports.get(name) == value for name, value in expected_reports.items()
+        )
     row.update(
         delivered=delivered,
+        overlap=overlap,
         root_read=bool(root_reads),
         passed=correct
+        and model_match
+        and effort_match
         and delivered
+        and (kind == "limit" or overlap)
+        and row["reports_verified"] is not False
         and not root_reads
         and all(e["tool_name"] not in ("Grep", "Glob", "exec_command", "Bash") for e in tools),
         board_reads=board["reads"],
@@ -255,8 +383,20 @@ def score(root, events, kind, files, answer, normal, meter):
     return row
 
 
-def trial(exe, kind, seed, model, meter, timeout):
+def trial(
+    exe, kind, seed, model, meter, timeout, require_reports=False, *, mode=None, background=False
+):
     docs, prompt, answer = fixture(kind, seed)
+    expected = None
+    if mode is not None:
+        from team_tasks import paired_prompt
+
+        prompt = paired_prompt(kind, mode)
+        if require_reports and mode == "solo":
+            raise ValueError("Member reports require a team")
+    if require_reports:
+        instruction, expected = member_reports(kind, docs, answer)
+        prompt += instruction
     with tempfile.TemporaryDirectory(prefix="bamboo-team-") as temp, meter.listen() as endpoint:
         home = Path(temp).resolve()
         work, data, tmp = home / "work", home / "data", home / "tmp"
@@ -275,7 +415,7 @@ def trial(exe, kind, seed, model, meter, timeout):
                     "runtime_models": [model],
                 }
             },
-            "defaults": {"chat": {"provider": "openai", "model": model, "reasoning_effort": "low"}},
+            "defaults": {"chat": {"provider": "openai", "model": model, "reasoning_effort": EFFORT}},
             "tools": {
                 "disabled": [
                     "Bash",
@@ -311,7 +451,7 @@ def trial(exe, kind, seed, model, meter, timeout):
             "--permission-mode",
             "auto",
             "--reasoning-effort",
-            "low",
+            EFFORT,
             "--timeout",
             str(timeout),
             "--log-level",
@@ -327,6 +467,8 @@ def trial(exe, kind, seed, model, meter, timeout):
             RUST_MIN_STACK="8388608",
             TOKIO_WORKER_THREADS="4",
         )
+        if background:
+            env["BAMBOO_PLUGIN_STARTUP"] = "background"
         start = time.monotonic()
         with (home / "events").open("w+b") as out, (home / "log").open("w+b") as log:
             proc = subprocess.Popen(
@@ -359,9 +501,9 @@ def trial(exe, kind, seed, model, meter, timeout):
                 if isinstance(event, dict) and "type" in event:
                     events.append(event)
         root = next((p.parent for p in (data / "sessions").glob("*/actor-authority.json")), None)
-        snapshot = meter.snapshot()
+        snapshot = meter.snapshot(drain_seconds=3 if code == 0 else 0)
         try:
-            row = score(root, events, kind, list(docs), answer, code == 0, snapshot)
+            row = score(root, events, kind, list(docs), answer, code == 0, snapshot, expected, work)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             # Incomplete stores after a kill are failures, not missing samples.
             # Preserve the terminal condition even if the session store is incomplete.
@@ -369,6 +511,9 @@ def trial(exe, kind, seed, model, meter, timeout):
             row = score(None, terminal, kind, list(docs), answer, False, snapshot)
             row["evidence_error"] = True
         row.update(
+            first_request_s=(
+                round(meter.first_request_at - start, 3) if meter.first_request_at is not None else None
+            ),
             routes=snapshot.routes,
             seconds=seconds,
             exit_code=code,
@@ -376,11 +521,23 @@ def trial(exe, kind, seed, model, meter, timeout):
             timeout=code == 124
             or any(e["type"] == "result" and "timed out" in str(e.get("error")) for e in events),
         )
+        if mode == "solo":
+            row["passed"] = (
+                row["correct"]
+                and row["model_match"]
+                and row["effort_match"]
+                and row["members"] == 0
+                and row.get("root_inputs") == sorted(docs)
+                and all(e["tool_name"] == "Read" for e in events if e["type"] == "tool_start")
+            )
         return row
 
 
 def compare(pairs):
-    valid = [p for p in pairs if all(r["tokens"] is not None for r in p.values())]
+    valid = [
+        p for p in pairs
+        if all(r["model_match"] and r["effort_match"] and r["tokens"] is not None for r in p.values())
+    ]
     passed = [p for p in pairs if all(r["passed"] for r in p.values())]
 
     def average(rows, arm, key):
@@ -412,6 +569,11 @@ def main():
     cli.add_argument("--pairs", type=int, default=1)
     cli.add_argument("--timeout", type=int, default=180)
     cli.add_argument("--max-requests", type=int, default=22)
+    cli.add_argument(
+        "--require-reports",
+        action="store_true",
+        help="Request and check exact member reports in addition to the final answer",
+    )
     args = cli.parse_args()
     if os.name != "posix" or min(args.pairs, args.timeout, args.max_requests) < 1:
         cli.error("Requires POSIX and positive counts")
@@ -432,6 +594,8 @@ def main():
         record(
             binaries={arm: fingerprint(p) for arm, p in binaries.items()},
             model=model,
+            reasoning_effort=EFFORT,
+            require_reports=args.require_reports,
             timeout=args.timeout,
             max_requests=args.max_requests,
             cases=cases,
@@ -441,7 +605,7 @@ def main():
             pair = {}
             for arm in order:
                 meter = Meter(url, model, key, args.max_requests)
-                row = trial(binaries[arm], kind, seed, model, meter, args.timeout)
+                row = trial(binaries[arm], kind, seed, model, meter, args.timeout, args.require_reports)
                 record(kind=kind, seed=seed, arm=arm, **row)
                 print(kind, seed, arm, row["passed"], row["seconds"], row["tokens"], flush=True)
                 pair[arm] = row
