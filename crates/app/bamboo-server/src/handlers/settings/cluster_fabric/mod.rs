@@ -803,22 +803,51 @@ pub async fn delete_cluster(
 
 // ─── Lifecycle ─────────────────────────────────────────────────────────
 
-/// `GET /v1/bamboo/settings/nodes/{id}/status` — persisted state (no live probe yet).
+/// `GET /v1/bamboo/settings/nodes/{id}/status` — persisted state and observed ownership.
 pub async fn node_status(
     app_state: web::Data<AppState>,
     path: web::Path<String>,
 ) -> Result<HttpResponse, AppError> {
     let id = path.into_inner();
-    let config = app_state.config.read().await;
-    let node = config
+    let node = app_state
+        .config
+        .read()
+        .await
         .cluster_fabric
         .node(&id)
+        .cloned()
         .ok_or_else(|| AppError::NotFound(format!("Node '{id}'")))?;
-    Ok(HttpResponse::Ok().json(json!({
-        "id": node.id,
-        "enabled": node.enabled,
-        "state": node.state,
-    })))
+    let ownership = if app_state
+        .fabric_deployer
+        .managed_node_ids()
+        .await
+        .contains(&id)
+    {
+        "managed"
+    } else {
+        let pool = node.deploy.worker_role();
+        let observed = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            app_state
+                .external_child_runner
+                .observes_pool_worker(&id, pool),
+        )
+        .await
+        .unwrap_or(false);
+        if observed {
+            "external"
+        } else {
+            "unknown"
+        }
+    };
+    Ok(HttpResponse::Ok()
+        .insert_header(("Cache-Control", "no-store"))
+        .json(json!({
+            "ownership": ownership,
+            "id": node.id,
+            "enabled": node.enabled,
+            "state": node.state,
+        })))
 }
 
 /// Query params for `node_deploy`.
@@ -1661,13 +1690,10 @@ mod tests {
         .await;
         let stopped_status = stopped.status();
         let stopped_body = String::from_utf8(test::read_body(stopped).await.to_vec()).unwrap();
-        assert_eq!(stopped_status, StatusCode::OK, "{stopped_body}");
+        assert_eq!(stopped_status, StatusCode::BAD_REQUEST, "{stopped_body}");
         assert!(!stopped_body.contains(create_secret));
         assert!(!stopped_body.contains("credential_ref"));
         assert!(!stopped_body.contains("****"));
-        let stopped: Value = serde_json::from_str(&stopped_body).unwrap();
-        assert_eq!(stopped["revision"], 6);
-        assert_eq!(stopped["state"]["status"], "stopped");
-        assert_eq!(stopped["data"]["nodes"][0]["state"]["status"], "stopped");
+        assert!(stopped_body.contains("no deployment managed by this server"));
     }
 }

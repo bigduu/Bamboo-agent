@@ -98,6 +98,15 @@ impl ExternalChildRunner for CompositeExternalChildRunner {
         Some(bindings)
     }
 
+    async fn observes_pool_worker(&self, id: &str, pool: &str) -> bool {
+        for runner in &self.runners {
+            if runner.observes_pool_worker(id, pool).await {
+                return true;
+            }
+        }
+        false
+    }
+
     fn last_pool_decision(&self) -> Option<super::pool_decision::PoolDecision> {
         self.runners
             .iter()

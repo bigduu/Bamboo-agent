@@ -151,7 +151,7 @@ use bamboo_plugin::{
 use crate::app_state::{AppState, ConfigUpdateEffects};
 use crate::error::AppError;
 use crate::handlers::agent::mcp::upsert_server_by_id;
-use crate::handlers::agent::plugin::OfficialRelease;
+use crate::handlers::agent::plugin::{NovaRegistration, OfficialRelease};
 use crate::handlers::agent::prompt_presets::{
     ensure_unique_preset_id, load_store, save_store, store_file_path, StoredPromptPreset,
 };
@@ -164,6 +164,7 @@ use crate::tool_event_router::ToolEventRouter;
 use bamboo_plugin::registry::PLUGIN_OPERATION_LOCK as PLUGIN_OP_LOCK;
 
 mod nova_prompt;
+mod nova_upgrade;
 
 const PLUGIN_MUTATION_LOCK: &str = ".plugin-mutation.lock";
 
@@ -181,7 +182,7 @@ pub struct ServerPluginInstaller {
     state: actix_web::web::Data<AppState>,
     official: Option<OfficialRelease>,
     automatic: bool,
-    nova_defaults: Vec<bamboo_plugin::PluginPromptPreset>,
+    pub(crate) nova_registration: Option<NovaRegistration>,
 }
 
 /// Mutations already applied by a not-yet-committed `install()`, so a hard
@@ -190,6 +191,7 @@ pub struct ServerPluginInstaller {
 #[derive(Default)]
 struct InstallRollback {
     mcp_ids_added: Vec<String>,
+    retired_nova_server: Option<(usize, McpServerConfig)>,
     preset_ids_added: Vec<String>,
     /// Service ids this install claimed ownership of (whether or not the
     /// actual `start_service` call succeeded — best-effort).
@@ -212,7 +214,7 @@ impl ServerPluginInstaller {
             state,
             official: None,
             automatic: false,
-            nova_defaults: Vec::new(),
+            nova_registration: None,
         }
     }
 
@@ -224,7 +226,7 @@ impl ServerPluginInstaller {
             state,
             official: Some(release.clone()),
             automatic: true,
-            nova_defaults: Vec::new(),
+            nova_registration: None,
         }
     }
 
@@ -653,6 +655,9 @@ impl ServerPluginInstaller {
     /// Best-effort undo of an `install()` that failed partway through steps
     /// 1-3. See the module docs.
     async fn rollback_partial_install(&self, rollback: &InstallRollback) {
+        if let Some((index, server)) = &rollback.retired_nova_server {
+            self.restore_nova_server(*index, server).await;
+        }
         for id in &rollback.mcp_ids_added {
             self.remove_mcp_server(id).await;
         }
@@ -719,6 +724,7 @@ impl ServerPluginInstaller {
         manifest: &PluginManifest,
         resolved_mcp_servers: Vec<McpServerConfig>,
         previously_owned: &[String],
+        retire_nova_server: bool,
         rollback: &mut InstallRollback,
     ) -> PluginResult<Vec<String>> {
         if resolved_mcp_servers.is_empty() {
@@ -760,12 +766,12 @@ impl ServerPluginInstaller {
         let owned_for_recheck: Vec<String> = previously_owned.to_vec();
         let plugin_id_for_recheck = manifest.id.clone();
         let official = self.official.as_ref();
-        let auto_upgrade_nova =
-            self.automatic && manifest.id == "nova" && !previously_owned.is_empty();
+        let managed_nova = self.nova_registration.as_ref();
+        let mut retired = None;
         let forced_mcp_replacements = reconciliation.to_register.iter().cloned().collect();
         self.state
             .update_config_with_forced_mcp_replacements(
-                move |config| {
+                |config| {
                     // The publisher may have been revoked since the download
                     // and bundle preflight. Recheck under the same config lock
                     // that commits the MCP command and starts its process.
@@ -777,12 +783,12 @@ impl ServerPluginInstaller {
                             "official plugin authorization changed for '{plugin_id_for_recheck}'"
                         )));
                     }
-                    if auto_upgrade_nova
-                        && !OfficialRelease::nova_servers_match(&config.mcp.servers, &owned_configs)
-                    {
-                        return Err(AppError::BadRequest(
-                            "Nova MCP configuration changed during automatic upgrade".into(),
-                        ));
+                    if let Some(old) = managed_nova {
+                        retired = old.reconcile_servers(
+                            &mut config.mcp.servers,
+                            &owned_configs,
+                            retire_nova_server,
+                        )?;
                     }
                     // TOCTOU guard: re-run the ownership pre-check against the
                     // LIVE config while holding config_io_lock, so a foreign
@@ -827,7 +833,8 @@ impl ServerPluginInstaller {
         // claimed. Runtime activation is generation-serialized and reports
         // degraded MCP health on failure, preserving the installer's existing
         // best-effort activation contract without an out-of-lock start.
-        if !auto_upgrade_nova {
+        rollback.retired_nova_server = retired;
+        if managed_nova.is_none() {
             rollback.mcp_ids_added = reconciliation.to_register.clone();
         }
 
@@ -1266,19 +1273,18 @@ impl ServerPluginInstaller {
             event_sink_grants: event_sink_grants.clone(),
         };
 
-        let retained_nova = previous
-            .as_ref()
-            .filter(|_| self.automatic && manifest.id == "nova");
-        let nova_prompt = match retained_nova {
-            Some(old) if old.registered == intended => {
-                self.prepare_nova_prompt(&manifest.provides.prompts).await?
-            }
-            Some(_) => {
-                return Err(PluginError::Registration(
-                    "Nova registration differs from the reviewed defaults".into(),
-                ))
-            }
-            None => None,
+        // Direct installer and non-official sources must never reach the
+        // generic drop-diff for this transition without verified defaults.
+        let retained_nova = previous.as_ref().filter(|old| {
+            (self.automatic && manifest.id == "nova")
+                || nova_upgrade::retires_sidecar(old, manifest)
+        });
+        let (retire_nova_server, nova_prompt) = match retained_nova {
+            Some(old) => (
+                self.validate_nova_upgrade(&old.registered, &intended)?,
+                self.prepare_nova_prompt(&manifest.provides.prompts).await?,
+            ),
+            None => (false, None),
         };
 
         // Step 0: upgrade drop-diff. Computed from the NEW manifest's plain
@@ -1289,7 +1295,9 @@ impl ServerPluginInstaller {
         // is diffed the same way, so a crashed attempt's extra ids get cleaned.
         if let Some(previous) = &previous {
             let dropped = intended.removed_since(&previous.registered);
-            if !dropped.is_empty() {
+            // Retire the disabled legacy connector atomically with the desktop
+            // registration below, after rechecking both under the config lock.
+            if !retire_nova_server && !dropped.is_empty() {
                 tracing::info!(
                     plugin_id = %manifest.id,
                     recovering = previous.status == PluginInstallStatus::Installing,
@@ -1336,6 +1344,7 @@ impl ServerPluginInstaller {
                 manifest,
                 resolved_mcp_servers,
                 &previously_owned_mcp,
+                retire_nova_server,
                 &mut rollback,
             )
             .await

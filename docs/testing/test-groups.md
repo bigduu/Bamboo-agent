@@ -618,6 +618,143 @@ filesystem metadata and device write amplification. Full saves still
 serialize and compare history. Use the checkpoint benchmark above for
 end-to-end latency.
 
+## Reproduce the CLI benchmarks
+
+Run the offline checks with Python 3.9 or later. These check the stored counts
+and exercise scoring on synthetic messages without calling a provider.
+
+```sh
+python3 -B -m unittest discover -s scripts/tests -p 'test_*benchmark.py'
+python3 -B docs/benchmarks/deepseek-2026-12-24/check.py
+```
+
+### Delegation and cold startup
+
+Use a trusted POSIX CLI, a new output path and a dedicated environment. The
+following commands make live requests. Set `BAMBOO_OPENAI_API_KEY` privately.
+This example uses a loopback gateway configured for OpenCode Go with fallback
+disabled. Verify the actual provider and served model from its usage records.
+
+```sh
+export BAMBOO_OPENAI_BASE_URL=http://127.0.0.1:3425/v1
+export BAMBOO_OPENAI_MODEL=opencode-go/deepseek-v4.1-flash
+python3 -B scripts/paired_benchmark.py --live --binary ./bamboo \
+  --scenario delegation --pairs 5 --output delegation.jsonl
+python3 -B scripts/paired_benchmark.py --live --binary ./bamboo \
+  --scenario startup --baseline ./previous-bamboo --pairs 6 --output startup.jsonl
+```
+
+Each trial uses a fresh home, synthetic workspace and data directory, allows
+180 seconds and caps requests at 22. Delegation runs ten inputs twice. Compare
+`correct` for the same answer criterion and `passed` for mode-specific behavior.
+Solo reads both files directly. Team requires two workers and assigned reads.
+The [strict team runner](#paired-agent-team-runs) can also check worker answers.
+
+Startup uses ledger seeds starting at 11. Use identical build profiles.
+Without `--baseline`, it alternates the current binary's default and
+[background installation](../guides/PLUGINS.md) settings. Adding a previous
+binary covers all six orderings of three arms in six inputs, for 18 launches.
+This is cold application state. Disk, DNS and provider caches can remain warm.
+`first_request_s` measures launch to the first local meter reservation,
+including service initialization and request preparation. `seconds` ends at
+CLI exit. A post-exit wait of up to 20 seconds to collect outstanding
+receipts is excluded. Exit 1 indicates a failed check or missing usage.
+An unverified route or effort stops the run with exit 2. Keep every row.
+
+### Cold-start results
+
+On 2026-12-25 we ran [18 launches](../benchmarks/deepseek-2026-12-24/startup.csv)
+on a busy macOS ARM64 machine with DeepSeek V4.1 Flash at low effort.
+Both builds used `57cf44823` with the same build settings. The candidate
+added the headless plugin and SubAgent changes from this comparison.
+To match the unoptimized profile, use the following command in each checkout.
+
+```sh
+BAMBOO_FRONTEND_BUILD_MODE=api-only CARGO_PROFILE_DEV_DEBUG=0 \
+  CARGO_PROFILE_TEST_DEBUG=0 cargo build --locked --profile test --bin bamboo
+```
+
+| Mode | Median first request (range) | Median CLI exit | Requests | Strict passes |
+| --- | ---: | ---: | ---: | ---: |
+| Previous default | 15.32 s (13.66–17.52) | 24.39 s | 25 | 5/6 |
+| Candidate default | 14.55 s (12.71–18.54) | 24.13 s | 24 | 5/6 |
+| Candidate background | 4.86 s (3.03–7.11) | 13.35 s | 12 | 6/6 |
+
+With background installation, the median first request came 9.69 s earlier
+than with the candidate default (66.6%). It was earlier on all six inputs.
+The new default beat the previous one on only three inputs. The median of
+the six paired differences was a 0.03 s slowdown, so a consistent default
+speedup remains unproven. Different request counts also affect exit time.
+
+All 18 answers were exact. Two runs recorded a successful read outside the
+fixture directory (previous seed 11 and default seed 15). They failed the
+strict check and remain in the timings. The runner returned exit 1. All 61
+requests matched OpenCode Go receipts with no model swap.
+
+The first local request can be an auxiliary call. We did not measure time
+to first token. The default still waits for missing plugins. Choose
+`BAMBOO_PLUGIN_STARTUP=background` only when the first turn can run without
+them. A short process can exit before they are ready. These small samples
+do not establish release performance or latency with installed plugins.
+
+### Two-project recovery
+
+Run `python3 -B scripts/supervisor_benchmark.py --binary ./bamboo` for an
+offline rehearsal using scripted answers, two temporary Git repositories
+and a disposable loopback Host. To repeat with a live DeepSeek route, set
+`BAMBOO_BENCH_API_KEY` privately if needed and run the following command.
+
+```sh
+BAMBOO_BENCH_BASE_URL=http://127.0.0.1:3425/v1 \
+BAMBOO_BENCH_MODEL=opencode-go/deepseek-v4.1-flash \
+python3 -B scripts/supervisor_benchmark.py --binary ./bamboo --live > recovery.json
+```
+
+An early A2 dispatch must return HTTP 423. The driver injects a bad A1 submission,
+rejects it, restarts the Host and replays the initial operation without creating
+a duplicate. A new A1 submission must be accepted before A2 can use its artifact
+hash. B1 belongs to a second project. Acceptance requires a stopped, current
+assignment with the expected submission and SHA-256. Four distinct Child sessions
+and seven metered completions are required. Four decisions choose among board
+actions and three solve ledgers after a verified Read. The driver owns dispatch,
+tool selection and acceptance. This does not measure autonomous Supervisor tool
+choice, mid-execution crashes or long-running unattended work.
+
+### Interpret the DeepSeek results
+
+The [per-input data](../benchmarks/deepseek-2026-12-24/trials.csv) use
+Bamboo 2026.12.33 on macOS ARM64 with low effort. Timings include failures.
+`areal` uses AReaL-Harness 0.1.34, `unnamed` disables its session naming,
+and `codex` uses Codex CLI 0.177.3 with a read-only shell and Responses.
+Process lifetimes, protocols and cache histories differ. Use these observations
+to diagnose request volume, not to rank harnesses. The original `offline`
+arm disables plugin installs. It predates background installation.
+
+[Strict reports](../benchmarks/deepseek-2026-12-24/strict.csv) and the
+[rerun after tightening read and reply checks](../benchmarks/deepseek-2026-12-24/strict-recheck.csv)
+use seed 1 and a 240-second timeout. [Recovery records](../benchmarks/deepseek-2026-12-24/recovery.json)
+use local indices for session and submission IDs. The
+[meter smoke test](../benchmarks/deepseek-2026-12-24/meter-check.csv)
+retains the aborted trial with missing response evidence and its separate rerun.
+
+[External task digests and results](../benchmarks/deepseek-2026-12-24/public.csv)
+cover one local attempt per selected task at high effort, Auto permissions and
+no container network. Only the model bridge could reach the provider.
+[Request counts](../benchmarks/deepseek-2026-12-24/usage.csv) include cached
+input. Receipts matched time window, effort, status, token total, provider and
+served model with no swap. These files allow offline arithmetic checks only.
+
+- [Terminal-Bench 4.1](https://github.com/harbor-framework/terminal-bench/blob/4070d6cef56a7d20cb5dc98d5e10ada88a6b9440/tasks/dataset.toml)
+  used Linux ARM64, two CPUs, 4 GiB and original independent test entrypoints.
+  The WAL pilot used 900 seconds. Its ten verifier repetitions checked the same
+  submission. The session task retained its 28,800-second limit.
+- [FrontierHarness v1.1](https://github.com/frontier-harness-eval/eval/blob/main/datasets/dataset.toml)
+  used emulated Linux amd64, one CPU, 2 GiB and 900 seconds. Offline ARM64
+  verification ran packaged tests with Python 3.13, pytest 8.4.1 and
+  pytest-json-ctrf 0.3.5. Restoring the missing async test helper fixed a
+  reference setup failure before the agent ran. These samples cannot be used
+  as [official evaluation](https://frontierharness.org/about/) scores.
+
 ## Paired Agent Team runs
 
 Run the offline checks on Python 3.9+ with
@@ -656,11 +793,37 @@ The output must be a new file. JSON lines contain the binary fingerprints,
 one row per run and a per-case summary. `correct` checks normal completion and
 the exact RESULT line. `passed` also requires two members dispatched before
 the first wait, with successful model receipts, completion events and separate
-ownership of the input reads. A successful Root Read fails this check. CLI wall time includes startup and shutdown. Compare
+ownership of the input reads. A successful Root Read fails this check.
+For `sum`, `join` and `reuse`, both initial start events must precede either
+member's first completion. This `overlap` flag only describes the observed
+events. It cannot prove simultaneous computation. The one-slot `limit`
+case allows sequential execution. CLI wall time includes startup and shutdown. Compare
 `both_passed_seconds` to avoid treating early failures as speedups.
+
+The default prompt preserves the original tasks. With that prompt
+`reports_verified` is null, even when `delivered` confirms the assigned
+reads. To check what the members answered, add `--require-reports` to
+both arms of a new experiment. The prompt now requests exact per-file
+`EVIDENCE=` lines. The checker compares each member's stored reply after
+the successful workspace read with the expected subtotal, item list, prices or stock
+adjustments. In the reuse case, the two activations are scored separately. A later correction cannot replace the first report. An absent or wrong report prevents a pass even with an exact
+Root answer. This checks stored answers only. It cannot prove how the Root
+used them. Compare only runs with the same prompt mode.
+
+Each row's `calls` lists the requested effort, upstream HTTP status, observed
+model IDs, usage counts (input, output, total) and cached input per request.
+Unknown counts are null. The CLI requests `low` effort. The meter cannot
+verify how the provider applies it or which model runs behind an alias.
+`passed` requires each request to carry that effort and each response to name
+only the configured model. Missing or differing model IDs or effort fail
+`model_match` or `effort_match` and exclude the pair from the token mean.
+
 `tokens` includes auxiliary calls and cached input exactly once. Missing gateway
-usage or unmatched confirmed receipt counts leave this value null. Only pairs
-with both totals enter the mean. Root and Child subtotals cover confirmed
+usage or unmatched confirmed receipt counts leave this value null.
+`known_tokens` sums available wire counts, a lower bound for incomplete runs.
+`cached_tokens` requires valid cache counts on every request and is already
+included in the total. Only pairs with both totals and matching model and effort
+enter the token mean. Root and Child subtotals cover confirmed
 receipts only. Check coverage before using them. A failed trial or missing
 total yields a nonzero exit after the summary. No raw model text is exported.
 
