@@ -5,7 +5,7 @@ use std::sync::Arc;
 use bamboo_domain::ProviderModelRef;
 
 use crate::provider::{LLMError, LLMProvider};
-use crate::provider_registry::{ManagedProviderOrigin, ProviderRegistry};
+use crate::provider_registry::{ProviderRegistry, ProviderWithOrigin};
 
 /// Given a [`ProviderModelRef`], resolve the correct [`LLMProvider`].
 pub struct ProviderModelRouter {
@@ -39,7 +39,7 @@ impl ProviderModelRouter {
     pub fn route_with_origin(
         &self,
         target: &ProviderModelRef,
-    ) -> Result<(Arc<dyn LLMProvider>, Option<Arc<ManagedProviderOrigin>>), LLMError> {
+    ) -> Result<ProviderWithOrigin, LLMError> {
         self.registry.provider_for_model_with_origin(target)
     }
 

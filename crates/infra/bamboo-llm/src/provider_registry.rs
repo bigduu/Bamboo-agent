@@ -88,6 +88,9 @@ pub struct ManagedProviderOrigin {
     selected: Arc<dyn LLMProvider>,
 }
 
+#[doc(hidden)]
+pub type ProviderWithOrigin = (Arc<dyn LLMProvider>, Option<Arc<ManagedProviderOrigin>>);
+
 impl ManagedProviderOrigin {
     fn validate_legacy_vision_source(
         &self,
@@ -192,6 +195,21 @@ fn gold_factory_identity_is_static(config: &Config, id: &str) -> bool {
             .as_ref()
             .is_some_and(|entry| static_extra(&entry.extra)),
         _ => false,
+    }
+}
+
+impl RegistryState {
+    fn invalidate_provider_binding(&mut self, key: &str) {
+        self.managed_direct_pristine = false;
+        if let RegistryOrigin::Managed {
+            bindings,
+            legacy_memory_implicit,
+            ..
+        } = &mut self.origin
+        {
+            bindings.remove(key);
+            legacy_memory_implicit.remove(key);
+        }
     }
 }
 
@@ -497,7 +515,7 @@ impl ProviderRegistry {
     pub fn provider_for_model_with_origin(
         self: &Arc<Self>,
         target: &bamboo_domain::ProviderModelRef,
-    ) -> Result<(Arc<dyn LLMProvider>, Option<Arc<ManagedProviderOrigin>>), LLMError> {
+    ) -> Result<ProviderWithOrigin, LLMError> {
         let state = self.state.read().recover_poison();
         let provider = Self::provider_for_model_in_snapshot(&state, target)?;
         let origin = self.managed_origin_for_snapshot(&state, &target.provider, &provider);
@@ -650,7 +668,7 @@ impl ProviderRegistry {
         self: &Arc<Self>,
         config: &Config,
         target: &bamboo_domain::ProviderModelRef,
-    ) -> Result<(Arc<dyn LLMProvider>, Option<Arc<ManagedProviderOrigin>>), LLMError> {
+    ) -> Result<ProviderWithOrigin, LLMError> {
         let state = self.state.read().recover_poison();
         let provider = Self::configured_model_in_snapshot(&state, config, target)?;
         let origin = self.managed_origin_for_snapshot(&state, &target.provider, &provider);
@@ -847,10 +865,7 @@ impl ProviderRegistry {
 
     /// The same unvalidated `get` route and origin, from one generation.
     #[doc(hidden)]
-    pub fn get_with_origin(
-        self: &Arc<Self>,
-        name: &str,
-    ) -> Option<(Arc<dyn LLMProvider>, Option<Arc<ManagedProviderOrigin>>)> {
+    pub fn get_with_origin(self: &Arc<Self>, name: &str) -> Option<ProviderWithOrigin> {
         let state = self.state.read().recover_poison();
         let provider = state.providers.get(name)?.clone();
         let origin = self.managed_origin_for_snapshot(&state, name, &provider);
@@ -892,19 +907,7 @@ impl ProviderRegistry {
     /// Insert or replace a provider at runtime (used by instance CRUD / tests).
     pub fn insert(&self, key: String, provider: Arc<dyn LLMProvider>) {
         let mut state = self.state.write().recover_poison();
-        state.managed_direct_pristine = false;
-        // An arbitrary inserted handle has no proven configuration binding.
-        // Invalidate first: if dropping a replaced provider panics, poison
-        // recovery must never pair its replacement with the old binding.
-        if let RegistryOrigin::Managed {
-            bindings,
-            legacy_memory_implicit,
-            ..
-        } = &mut state.origin
-        {
-            bindings.remove(&key);
-            legacy_memory_implicit.remove(&key);
-        }
+        state.invalidate_provider_binding(&key);
         let replaced = state.providers.insert(key.clone(), provider);
         state
             .metadata
@@ -916,19 +919,10 @@ impl ProviderRegistry {
     /// Remove a provider by key at runtime (used by instance CRUD / tests).
     pub fn remove(&self, key: &str) -> Option<Arc<dyn LLMProvider>> {
         let mut state = self.state.write().recover_poison();
-        state.managed_direct_pristine = false;
+        state.invalidate_provider_binding(key);
         state.metadata.remove(key);
         if let Some(models) = state.runtime_models.as_mut() {
             models.remove(key);
-        }
-        if let RegistryOrigin::Managed {
-            bindings,
-            legacy_memory_implicit,
-            ..
-        } = &mut state.origin
-        {
-            bindings.remove(key);
-            legacy_memory_implicit.remove(key);
         }
         state.providers.remove(key)
     }
