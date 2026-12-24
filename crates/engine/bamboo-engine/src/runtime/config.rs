@@ -1213,7 +1213,7 @@ pub struct AgentLoopConfig {
     /// Current round only. A schema cannot prove ownership of exec_command.
     pub(crate) native_exec_guidance: bool,
     /// Advisory candidate for this round only. Revalidated at request construction.
-    pub(crate) team_recheck: Option<bamboo_orchestration::parent_work::ParentWork>,
+    pub(crate) team_recheck: Option<bamboo_orchestration::parent_work::TeamOpportunity>,
     /// Optional Gold observe-only evaluator configuration.
     ///
     /// When `None` or `enabled == false`, Gold evaluation is disabled and the
