@@ -3,7 +3,8 @@ use super::*;
 use crate::prompt_ir::{Segment, SegmentRole};
 use crate::providers::common::openai_compat::parse_openai_compat_sse_data_strict;
 use bamboo_config::{
-    BodyPatch, BodyPatchOp, PatchValue, RequestOverridesConfig, RequestScopeOverride,
+    BodyPatch, BodyPatchOp, OpenAiWireProtocol, PatchValue, RequestOverridesConfig,
+    RequestScopeOverride,
 };
 use bamboo_domain::Message;
 use bamboo_domain::{

@@ -5,12 +5,13 @@
 
 mod cache_usage;
 mod execution;
+mod routing;
 mod stream;
-use super::Inference;
+use routing::InferenceRoute;
 
 const LOG_TARGET: &str = module_path!();
 
-use super::ProviderCore;
+use super::{Inference, ProviderCore};
 use crate::providers::common::log_identity;
 use async_trait::async_trait;
 use reqwest::{
@@ -26,7 +27,7 @@ use crate::provider::{
 };
 #[cfg(test)]
 use crate::types::LLMChunk;
-use bamboo_config::{KeywordMaskingConfig, OpenAiWireProtocol, RequestOverridesConfig};
+use bamboo_config::{KeywordMaskingConfig, RequestOverridesConfig};
 use bamboo_domain::{
     CapabilityLoadingMode, ContextBlockType, Message, ReasoningEffort, ToolSchema,
 };
@@ -43,62 +44,6 @@ use super::common::openai_responses::{
 };
 use super::common::request_overrides;
 
-/// A reference to the Chat endpoint in an unrelated parameter error is
-/// insufficient. Look for an instruction to use it or an explicit requirement.
-fn requests_chat_completions(body: &str) -> bool {
-    let parsed = serde_json::from_str::<Value>(body).ok();
-    let message = match parsed.as_ref() {
-        Some(value) => {
-            let error = value.get("error").unwrap_or(value);
-            if error
-                .get("param")
-                .and_then(Value::as_str)
-                .is_some_and(|param| !param.is_empty() && param != "model")
-            {
-                return false;
-            }
-            error
-                .get("message")
-                .unwrap_or(error)
-                .as_str()
-                .unwrap_or_default()
-        }
-        None => body,
-    };
-    let lower = message.to_ascii_lowercase();
-    lower
-        .split(['.', ';', ':', '\n', '?', '!'])
-        .any(|sentence| {
-            let sentence = sentence.trim();
-            let target = [
-                "use ",
-                "please use ",
-                "did you mean to use ",
-                "this model only supports ",
-                "this model requires ",
-                "this model is only supported on ",
-                "only supports ",
-            ]
-            .into_iter()
-            .find_map(|prefix| sentence.strip_prefix(prefix));
-            let Some(target) = target else { return false };
-            let target = target.strip_prefix("the ").unwrap_or(target);
-            let target = target.strip_suffix(" instead").unwrap_or(target);
-            let target = target
-                .strip_suffix(" endpoint")
-                .or_else(|| target.strip_suffix(" api"))
-                .unwrap_or(target);
-            matches!(
-                target.trim_matches('`'),
-                "chat completions"
-                    | "chat_completions"
-                    | "/chat/completions"
-                    | "v1/chat/completions"
-                    | "/v1/chat/completions"
-            )
-        })
-}
-
 /// OpenAI model ID shared by first-run setup and the model's protocol rules.
 pub const GPT_6_3_ASTRA: &str = "gpt-6.3-astra";
 
@@ -110,8 +55,7 @@ pub struct OpenAIProvider {
     #[cfg(feature = "litellm-wire-types")]
     litellm_responses_events: bool,
     responses_only_models: Vec<String>,
-    wire_protocol: OpenAiWireProtocol,
-    pinned_inference_client: Option<Client>,
+    route: InferenceRoute,
     tool_search_execution: Option<ResponsesToolSearchExecution>,
     explicit_prompt_cache: bool,
     wire_prefix_tracker: ResponsesWirePrefixTracker,
@@ -158,19 +102,6 @@ fn observe_output_limits(
 impl OpenAIProvider {
     pub(crate) const DEFAULT_BASE_URL: &'static str = "https://api.openai.com/v1";
 
-    /// Only log known effort labels from the final request body. Overrides can
-    /// contain arbitrary values, which must not be copied into payload-free logs.
-    fn wire_reasoning_effort_label(body: &Value, pointer: &str) -> &'static str {
-        match body.pointer(pointer) {
-            None => "unset",
-            Some(value) => value
-                .as_str()
-                .and_then(ReasoningEffort::parse)
-                .map(ReasoningEffort::as_str)
-                .unwrap_or("invalid"),
-        }
-    }
-
     /// Creates a new OpenAI provider with an API key.
     pub fn new(api_key: impl Into<String>) -> Self {
         Self::from_core(ProviderCore::new(api_key, Self::DEFAULT_BASE_URL))
@@ -184,8 +115,7 @@ impl OpenAIProvider {
             #[cfg(feature = "litellm-wire-types")]
             litellm_responses_events: false,
             responses_only_models: vec![],
-            wire_protocol: OpenAiWireProtocol::Legacy,
-            pinned_inference_client: None,
+            route: InferenceRoute::Legacy,
             tool_search_execution: None,
             explicit_prompt_cache: true,
             wire_prefix_tracker: ResponsesWirePrefixTracker::default(),
@@ -246,44 +176,6 @@ impl OpenAIProvider {
             return parser.with_litellm_wire_types();
         }
         parser
-    }
-
-    /// Pin inference without changing redirect behavior for model discovery.
-    pub(crate) fn with_pinned_inference_protocol(
-        mut self,
-        protocol: OpenAiWireProtocol,
-        client: Client,
-    ) -> Self {
-        debug_assert_ne!(protocol, OpenAiWireProtocol::Legacy);
-        self.wire_protocol = protocol;
-        self.pinned_inference_client = Some(client);
-        self
-    }
-
-    fn inference_client(&self) -> &Client {
-        self.pinned_inference_client
-            .as_ref()
-            .unwrap_or(&self.core.client)
-    }
-
-    fn pinned_redirect_error(&self, status: reqwest::StatusCode) -> Option<LLMError> {
-        (self.pinned_inference_client.is_some() && status.is_redirection()).then(|| {
-            LLMError::RequestFailed(format!(
-                "The pinned OpenAI inference endpoint returned HTTP {status}. Redirects are disabled for explicit protocols; configure the final base URL."
-            ))
-        })
-    }
-
-    fn responses_error(&self, status: reqwest::StatusCode, body: &str) -> LLMError {
-        if self.wire_protocol == OpenAiWireProtocol::Responses
-            && matches!(status.as_u16(), 400 | 404 | 405 | 409 | 415 | 422)
-            && requests_chat_completions(body)
-        {
-            return LLMError::RequestFailed(
-                "This provider instance is pinned to responses, but the upstream requires Chat Completions. Select chat_completions explicitly for this instance or choose a model that supports Responses.".into(),
-            );
-        }
-        LLMError::Api(format!("HTTP {status}: {body}"))
     }
 
     /// Configure models that must use Responses API upstream in legacy mode.
@@ -349,22 +241,6 @@ impl OpenAIProvider {
         Ok(headers)
     }
 
-    fn matches_model_pattern(pattern: &str, model: &str) -> bool {
-        let p = pattern.trim().to_ascii_lowercase();
-        if p.is_empty() {
-            return false;
-        }
-
-        let m = model.trim().to_ascii_lowercase();
-
-        // Support a single trailing wildcard for simple prefix matching: "gpt-5*"
-        if let Some(prefix) = p.strip_suffix('*') {
-            return m.starts_with(prefix);
-        }
-
-        m == p
-    }
-
     fn observe_responses_wire(
         &self,
         body: &Value,
@@ -409,46 +285,6 @@ impl OpenAIProvider {
                 .map(String::as_str)
                 .unwrap_or("empty"),
         );
-    }
-
-    fn uses_responses_api(&self, model: &str) -> bool {
-        match self.wire_protocol {
-            OpenAiWireProtocol::ChatCompletions => false,
-            OpenAiWireProtocol::Responses => true,
-            // Astra requires Responses for tool calls. Choose the same protocol
-            // for the whole conversation, including turns without tools.
-            OpenAiWireProtocol::Legacy if model == GPT_6_3_ASTRA => true,
-            OpenAiWireProtocol::Legacy => self
-                .responses_only_models
-                .iter()
-                .any(|p| Self::matches_model_pattern(p, model)),
-        }
-    }
-
-    fn is_official_base_url(&self) -> bool {
-        let normalized = self.core.base_url.trim_end_matches('/');
-        normalized.eq_ignore_ascii_case("https://api.openai.com")
-            || normalized.eq_ignore_ascii_case("https://api.openai.com/v1")
-    }
-
-    fn uses_native_chat_token_limit(&self) -> bool {
-        reqwest::Url::parse(&self.core.base_url).is_ok_and(|url| {
-            url.scheme() == "https"
-                && url.host_str().is_some_and(|host| {
-                    host == "api.openai.com" || host.ends_with(".openai.azure.com")
-                })
-        })
-    }
-
-    fn uses_legacy_compression_limit(&self, model: &str) -> bool {
-        !self.uses_responses_api(model)
-            && !self.uses_native_chat_token_limit()
-            && self.core.default_reasoning_effort.is_none()
-            && !request_overrides::chat_completions_controls_overridden(
-                self.core.request_overrides.as_ref(),
-                model,
-            )
-            && !crate::retry::work_request_budget_active()
     }
 }
 
@@ -714,7 +550,7 @@ impl LLMProvider for OpenAIProvider {
             |model| {
                 if self.uses_responses_api(model) {
                     &[request_overrides::ENDPOINT_RESPONSES]
-                } else if self.wire_protocol == OpenAiWireProtocol::ChatCompletions {
+                } else if matches!(self.route, InferenceRoute::Chat(_)) {
                     &[request_overrides::ENDPOINT_CHAT_COMPLETIONS]
                 } else {
                     &[

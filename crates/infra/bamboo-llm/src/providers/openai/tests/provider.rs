@@ -140,33 +140,23 @@ async fn catalog_drops_limits_only_for_models_with_different_generation_headers(
 
 #[test]
 fn wire_reasoning_effort_label_reports_final_body_without_arbitrary_values() {
-    for (body, pointer, expected) in [
-        (
-            json!({"reasoning_effort": "max"}),
-            "/reasoning_effort",
-            "max",
-        ),
+    use execution::Endpoint;
+    for (body, endpoint, expected) in [
+        (json!({"reasoning_effort": "max"}), Endpoint::Chat, "max"),
         (
             json!({"reasoning": {"effort": "xhigh"}}),
-            "/reasoning/effort",
+            Endpoint::Responses(CapabilityLoadingMode::LegacyFullCatalog),
             "xhigh",
         ),
-        (json!({}), "/reasoning_effort", "unset"),
+        (json!({}), Endpoint::Chat, "unset"),
         (
             json!({"reasoning_effort": "private-override-value"}),
-            "/reasoning_effort",
+            Endpoint::Chat,
             "invalid",
         ),
-        (
-            json!({"reasoning_effort": null}),
-            "/reasoning_effort",
-            "invalid",
-        ),
+        (json!({"reasoning_effort": null}), Endpoint::Chat, "invalid"),
     ] {
-        assert_eq!(
-            OpenAIProvider::wire_reasoning_effort_label(&body, pointer),
-            expected
-        );
+        assert_eq!(endpoint.wire_reasoning_effort_label(&body), expected);
     }
 }
 

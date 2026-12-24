@@ -1,3 +1,4 @@
+use super::routing::InferenceRoute;
 use super::{observe_output_limits, stream, OpenAIProvider};
 use crate::provider::{LLMError, LLMProvider, LLMStream, Result};
 use crate::providers::common::{
@@ -7,24 +8,41 @@ use crate::providers::common::{
         ChatCompletionsCorrection, ChatCompletionsResponse,
     },
     openai_responses::{
-        retain_provider_transcript_family, scope_agent_tool_search_history, ResponsesInputSource,
-        ResponsesRequest, ResponsesToolSearchExecution,
+        retain_provider_transcript_family, scope_agent_tool_search_history,
+        ResponsesInputSelection, ResponsesInputSource, ResponsesRequest,
+        ResponsesToolSearchExecution,
     },
     request_overrides::{self, ENDPOINT_CHAT_COMPLETIONS, ENDPOINT_RESPONSES},
 };
-use bamboo_config::OpenAiWireProtocol;
 use bamboo_domain::{CapabilityLoadingMode, ProviderFamily, ReasoningEffort};
 use serde_json::{json, Value};
 
 use crate::providers::Inference;
 
 #[derive(Clone, Copy)]
-enum Endpoint {
+pub(super) enum Endpoint {
     Chat,
     Responses(CapabilityLoadingMode),
 }
 
 impl Endpoint {
+    /// Only log known effort labels from the final request body. Overrides can
+    /// contain arbitrary values, which must not be copied into payload-free logs.
+    pub(super) fn wire_reasoning_effort_label(self, body: &Value) -> &'static str {
+        let pointer = match self {
+            Self::Chat => "/reasoning_effort",
+            Self::Responses(_) => "/reasoning/effort",
+        };
+        match body.pointer(pointer) {
+            None => "unset",
+            Some(value) => value
+                .as_str()
+                .and_then(ReasoningEffort::parse)
+                .map(ReasoningEffort::as_str)
+                .unwrap_or("invalid"),
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Chat => ENDPOINT_CHAT_COMPLETIONS,
@@ -86,6 +104,43 @@ impl Inference<'_, OpenAIProvider> {
         })
     }
 
+    fn log_responses_request(
+        &self,
+        endpoint: Endpoint,
+        body: &Value,
+        input_selection: &ResponsesInputSelection<'_>,
+    ) {
+        let input_source = match input_selection.source {
+            ResponsesInputSource::Explicit => "explicit",
+            ResponsesInputSource::Generic => "generic",
+        };
+        let prompt_cache_affinity_hint = body
+            .get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty());
+        tracing::info!(target: super::LOG_TARGET,
+            "[session_hash={}] OpenAI request protocol=responses model_hash={} reasoning_effort={} wire_reasoning_effort={} reasoning_source={} request_reasoning_enabled={} planned_max_output_tokens={} input_source={} input_messages_before={} input_messages_after={} duplicate_system_fallback={} explicit_prompt_cache={} prompt_cache_affinity_hint={} cache_hit_guaranteed=false purpose_hash={}",
+            log_identity(self.session()),
+            log_identity(self.model),
+            self.effort
+                .map(ReasoningEffort::as_str)
+                .unwrap_or("none"),
+            endpoint.wire_reasoning_effort_label(body),
+            self.provider.core.reasoning_source(self.options),
+            self.effort.is_some(),
+            self.limit
+                .map(|tokens| tokens.to_string())
+                .unwrap_or_else(|| "none".to_string()),
+            input_source,
+            input_selection.original_len,
+            input_selection.effective_len,
+            input_selection.fallback_removed_duplicate_system,
+            self.provider.explicit_prompt_cache,
+            prompt_cache_affinity_hint,
+            log_identity(self.purpose())
+        );
+    }
+
     pub(super) async fn responses(&self, mode: CapabilityLoadingMode) -> Result<LLMStream> {
         let mut options = self.options.and_then(|o| o.responses.clone());
         if let Some(opts) = &mut options {
@@ -117,35 +172,7 @@ impl Inference<'_, OpenAIProvider> {
             self.provider
                 .observe_responses_wire(&body, options.as_ref(), self.session());
             if initial {
-                let input_source = match input_selection.source {
-                    ResponsesInputSource::Explicit => "explicit",
-                    ResponsesInputSource::Generic => "generic",
-                };
-                let prompt_cache_affinity_hint = body
-                    .get("prompt_cache_key")
-                    .and_then(Value::as_str)
-                    .is_some_and(|value| !value.trim().is_empty());
-                tracing::info!(target: super::LOG_TARGET,
-                    "[session_hash={}] OpenAI request protocol=responses model_hash={} reasoning_effort={} wire_reasoning_effort={} reasoning_source={} request_reasoning_enabled={} planned_max_output_tokens={} input_source={} input_messages_before={} input_messages_after={} duplicate_system_fallback={} explicit_prompt_cache={} prompt_cache_affinity_hint={} cache_hit_guaranteed=false purpose_hash={}",
-                    log_identity(self.session()),
-                    log_identity(self.model),
-                    self.effort
-                        .map(ReasoningEffort::as_str)
-                        .unwrap_or("none"),
-                    OpenAIProvider::wire_reasoning_effort_label(&body, "/reasoning/effort"),
-                    self.provider.core.reasoning_source(self.options),
-                    self.effort.is_some(),
-                    self.limit
-                        .map(|tokens| tokens.to_string())
-                        .unwrap_or_else(|| "none".to_string()),
-                    input_source,
-                    input_selection.original_len,
-                    input_selection.effective_len,
-                    input_selection.fallback_removed_duplicate_system,
-                    self.provider.explicit_prompt_cache,
-                    prompt_cache_affinity_hint,
-                    log_identity(self.purpose())
-                );
+                self.log_responses_request(endpoint, &body, &input_selection);
             }
             let send = self.sender(endpoint)?;
             let response =
@@ -211,7 +238,7 @@ impl Inference<'_, OpenAIProvider> {
             self.effort
                 .map(ReasoningEffort::as_str)
                 .unwrap_or("none"),
-            OpenAIProvider::wire_reasoning_effort_label(&body, "/self.effort"),
+            Endpoint::Chat.wire_reasoning_effort_label(&body),
             self.provider.core.reasoning_source(self.options),
             self.effort.is_some(),
             self.limit
@@ -232,26 +259,30 @@ impl Inference<'_, OpenAIProvider> {
         };
 
         let send = self.sender(Endpoint::Chat)?;
-        match send_chat_completions(&crate::retry::global(),"OpenAI",send,body,correction).await?{
-            ChatCompletionsResponse::Streaming(response)=>Ok(stream::chat(response,model,reasoning_effort)),
+        let response =
+            send_chat_completions(&crate::retry::global(), "OpenAI", send, body, correction)
+                .await?;
+        match response {
+            ChatCompletionsResponse::Streaming(response) => {
+                Ok(stream::chat(response, model, reasoning_effort))
+            }
             ChatCompletionsResponse::Rejected {
                 status,
                 body,
                 corrected_disable: false,
-            } if self.provider.wire_protocol == OpenAiWireProtocol::Legacy
+            } if matches!(self.provider.route, InferenceRoute::Legacy)
                 && looks_like_responses_only_error(status, &body) =>
             {
-
-            self.check_tool_choice().await?;
+                self.check_tool_choice().await?;
                 tracing::info!(target: super::LOG_TARGET,
                     "OpenAI chat/completions rejected model_hash {}; retrying via /responses",
                     log_identity(model)
                 );
 
-            self.responses(CapabilityLoadingMode::LegacyFullCatalog).await
+                self.responses(CapabilityLoadingMode::LegacyFullCatalog).await
             }
             ChatCompletionsResponse::Rejected { status, body, .. }
-                if self.provider.wire_protocol == OpenAiWireProtocol::ChatCompletions
+                if matches!(self.provider.route, InferenceRoute::Chat(_))
                     && looks_like_responses_only_error(status, &body) =>
             {
                 Err(LLMError::RequestFailed(
@@ -264,7 +295,6 @@ impl Inference<'_, OpenAIProvider> {
                 }
                 Err(LLMError::Api(format!("HTTP {status}: {body}")))
             }
-
         }
     }
 
@@ -283,8 +313,8 @@ impl Inference<'_, OpenAIProvider> {
             })
         {
             return Err(LLMError::RequestFailed(
-                        "OpenAI protocol fallback would change the configured tool choice; configure this model for Responses explicitly".into(),
-                    ));
+                "OpenAI protocol fallback would change the configured tool choice; configure this model for Responses explicitly".into(),
+            ));
         }
 
         Ok(())

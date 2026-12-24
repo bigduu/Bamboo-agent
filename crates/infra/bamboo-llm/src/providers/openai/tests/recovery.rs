@@ -58,7 +58,8 @@ fn chat_only_guidance_requires_an_explicit_instruction_on_a_pinned_responses_ins
         provider.responses_error(status, hint),
         LLMError::Api(_)
     ));
-    provider.wire_protocol = OpenAiWireProtocol::Responses;
+    provider =
+        provider.with_pinned_inference_protocol(OpenAiWireProtocol::Responses, Client::new());
     assert!(matches!(
         provider.responses_error(reqwest::StatusCode::TOO_MANY_REQUESTS, hint),
         LLMError::Api(_)
