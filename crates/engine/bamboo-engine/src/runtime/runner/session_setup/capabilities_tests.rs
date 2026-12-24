@@ -704,6 +704,53 @@ fn supervised_worker_observation_ends_with_its_own_run() {
 }
 
 #[test]
+fn team_advice_is_for_the_current_ready_plan_and_exact_callable_surface() {
+    let now = chrono::Utc::now();
+    let mut session = Session::new("parent", "test");
+    let mut schedule = bamboo_orchestration::parent_work::TeamSchedule::default();
+    let mut cfg = config(2);
+    let tools = [schema("Task", &[]), schema("SubAgent", &["chat", "wait"])];
+    let hint = |session: &Session, cfg: &AgentLoopConfig, wire: &[ToolSchema]| {
+        team_advisory(
+            session,
+            cfg,
+            &tools,
+            wire,
+            CapabilityLoadingMode::StickyFallback,
+        )
+    };
+    assert!(reconsider_team(&session, &mut schedule).is_none());
+    session.set_task_list(bamboo_domain::TaskList {
+        session_id: session.id.clone(),
+        created_at: now,
+        updated_at: now,
+        title: "PRIVATE".into(),
+        items: ["PRIVATE_A", "PRIVATE_B"]
+            .map(|id| bamboo_domain::TaskItem {
+                id: id.into(),
+                ..Default::default()
+            })
+            .to_vec(),
+    });
+    cfg.team_recheck = reconsider_team(&session, &mut schedule);
+    let note = hint(&session, &cfg, &tools).expect("two ready leaves");
+    assert!(note.contains("SubAgent") && !note.contains("PRIVATE") && note.len() <= 256);
+    assert!(reconsider_team(&session, &mut schedule).is_none());
+    assert!(hint(&session, &cfg, &tools[..1]).is_none());
+    assert!(hint(&session, &cfg, &tools[1..]).is_none());
+    cfg.permission_mode = Some(PermissionMode::Plan);
+    assert!(hint(&session, &cfg, &tools).is_none());
+    cfg.permission_mode = None;
+    cfg.capability_observations.max_spawn_depth = Some(0);
+    assert!(hint(&session, &cfg, &tools).is_none());
+    cfg.capability_observations.max_spawn_depth = Some(2);
+    session.task_list.as_mut().unwrap().items[1].status = bamboo_domain::TaskItemStatus::Completed;
+    assert!(hint(&session, &cfg, &tools).is_none());
+    session.task_list.as_mut().unwrap().session_id = "foreign".into();
+    assert!(reconsider_team(&session, &mut schedule).is_none());
+}
+
+#[test]
 fn task_replanning_does_not_advertise_managed_command_waits() {
     let now = chrono::Utc::now();
     let mut session = Session::new("PRIVATE_ROOT", "test");

@@ -5,7 +5,7 @@ use bamboo_domain::{TaskGraph, TaskItem, TaskItemStatus, TaskPriority};
 /// Bound the observation independently of parallelism and the number of Tasks.
 const PREVIEW: usize = 4;
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParentWork {
     pub ready_task_ids: Vec<String>,
     pub blocked_task_ids: Vec<String>,
@@ -45,6 +45,14 @@ pub fn select_parent_work(items: &[TaskItem]) -> Option<ParentWork> {
 }
 
 pub(crate) fn select_with_graph(items: &[TaskItem], graph: &TaskGraph<'_>) -> Option<ParentWork> {
+    select_and_observe(items, graph, |_| {})
+}
+
+fn select_and_observe(
+    items: &[TaskItem],
+    graph: &TaskGraph<'_>,
+    mut observe: impl FnMut(&str),
+) -> Option<ParentWork> {
     let mut ready = Vec::new();
     let mut blocked = Vec::new();
     for item in items {
@@ -60,6 +68,9 @@ pub(crate) fn select_with_graph(items: &[TaskItem], graph: &TaskGraph<'_>) -> Op
     }
     if ready.is_empty() {
         return None;
+    }
+    for item in &ready {
+        observe(&item.id);
     }
     ready.sort_by_key(|item| match item.priority {
         TaskPriority::Critical => 0,
@@ -80,6 +91,38 @@ pub(crate) fn select_with_graph(items: &[TaskItem], graph: &TaskGraph<'_>) -> Op
         ready_task_ids: preview(&ready),
         blocked_task_ids: preview(&blocked),
     })
+}
+
+/// Compare selectable leaf IDs for this run, including those beyond the
+/// bounded model preview. A result is an opportunity
+/// to reconsider scheduling, never proof that a Task is done or a slot is free.
+#[derive(Default)]
+pub struct TeamSchedule {
+    ready: std::collections::HashSet<String>,
+    last_release: Option<String>,
+}
+
+impl TeamSchedule {
+    pub fn reconsider(
+        &mut self,
+        tasks: &[TaskItem],
+        team_active: bool,
+        release: Option<&str>,
+    ) -> Option<ParentWork> {
+        let released = release.is_some_and(|id| self.last_release.as_deref() != Some(id));
+        if released {
+            self.last_release = release.map(str::to_owned);
+        }
+        let mut ready = std::collections::HashSet::new();
+        let selection = select_and_observe(tasks, &TaskGraph::new(tasks), |id| {
+            ready.insert(id.to_owned());
+        });
+        let new_work = !ready.is_subset(&self.ready);
+        self.ready = ready;
+        let work = selection?;
+        ((new_work || released) && (work.ready_count > 1 || team_active || released))
+            .then_some(work)
+    }
 }
 
 #[cfg(test)]
@@ -121,6 +164,59 @@ mod tests {
             decide_parent_wait(Some(&[task("x"), task("x")]), true),
             Wait
         );
+    }
+
+    #[test]
+    fn team_schedule_rechecks_stages_dependencies_and_released_capacity_once() {
+        let mut schedule = TeamSchedule::default();
+        let mut plan = [task("write"), task("audit"), task("publish")];
+        plan[2].depends_on = vec!["write".into(), "audit".into()];
+        assert_eq!(
+            schedule
+                .reconsider(&plan, false, None)
+                .unwrap()
+                .ready_task_ids,
+            ["write", "audit"]
+        );
+        plan[1].priority = TaskPriority::Critical;
+        assert!(schedule.reconsider(&plan, true, None).is_none());
+        plan[0].status = TaskItemStatus::Completed;
+        assert_eq!(
+            schedule
+                .reconsider(&plan, true, Some("first"))
+                .unwrap()
+                .ready_task_ids,
+            ["audit"]
+        );
+        assert!(schedule.reconsider(&plan, true, Some("first")).is_none());
+        plan[1].status = TaskItemStatus::InProgress;
+        assert!(schedule.reconsider(&plan, true, Some("last")).is_none());
+        plan[1].status = TaskItemStatus::Completed;
+        assert_eq!(
+            schedule
+                .reconsider(&plan, true, None)
+                .unwrap()
+                .ready_task_ids,
+            ["publish"]
+        );
+        assert!(schedule.reconsider(&plan, true, None).is_none());
+        assert!(TeamSchedule::default()
+            .reconsider(&[task("solo")], false, None)
+            .is_none());
+    }
+
+    #[test]
+    fn readiness_tracks_changes_outside_the_preview_not_priority_churn() {
+        let mut schedule = TeamSchedule::default();
+        let mut plan = ["a", "b", "c", "d", "e", "f"].map(task);
+        plan[5].depends_on.push("e".into());
+        let before = schedule.reconsider(&plan, true, None).unwrap();
+        plan[4].status = TaskItemStatus::Completed;
+        let after = schedule.reconsider(&plan, true, None).unwrap();
+        assert_eq!(before.ready_task_ids, after.ready_task_ids);
+        assert_eq!(before.ready_count, after.ready_count);
+        plan[5].priority = TaskPriority::Critical;
+        assert!(schedule.reconsider(&plan, true, None).is_none());
     }
 
     #[test]

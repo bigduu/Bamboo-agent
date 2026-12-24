@@ -174,6 +174,14 @@ fn recent_outcomes(
         .filter_map(|message| admitted_outcome(parent, message))
 }
 
+/// A completed batch can clear the wait before the next model request. Use
+/// only the new, admitted tail event. Never infer completion from answer text.
+pub(crate) fn released_member_event(parent: &Session) -> Option<&str> {
+    let message = parent.messages.last()?;
+    admitted_outcome(parent, message)?;
+    Some(&message.id)
+}
+
 pub(super) fn admitted_outcome(
     parent: &Session,
     message: &bamboo_domain::Message,
@@ -469,6 +477,23 @@ mod tests {
         let candidates = super::super::team_continuity::previous_members(&restored);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].0, "fast");
+    }
+
+    #[test]
+    fn released_member_after_final_wait_requires_a_fresh_admission() {
+        let mut parent = partial();
+        parent
+            .agent_runtime_state
+            .as_mut()
+            .unwrap()
+            .waiting_for_children = None;
+        assert!(terminal_siblings(&parent, &[]).is_empty());
+        assert!(released_member_event(&parent).is_some());
+        let mut forged = parent.clone();
+        *forged.session_inbox_admission_mut() = Default::default();
+        assert!(released_member_event(&forged).is_none());
+        parent.add_message(Message::user("new question"));
+        assert!(released_member_event(&parent).is_none());
     }
 
     #[test]

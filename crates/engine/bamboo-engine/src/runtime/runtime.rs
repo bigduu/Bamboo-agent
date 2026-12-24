@@ -1390,6 +1390,7 @@ impl AgentRuntime {
             team_observer: self.team_observer.get().cloned(),
             prior_team: Vec::new(),
             native_exec_guidance: false,
+            team_recheck: None,
             permission_mode: Some(if active_plan_gate {
                 PermissionMode::Plan
             } else {
