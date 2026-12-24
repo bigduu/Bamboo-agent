@@ -2297,7 +2297,7 @@ async fn native_result_startup_recovers_before_any_provider_or_child_activation(
     assert_eq!(snapshot.submissions.len(), 1);
     assert!(snapshot.assignments[&f.assignment_id].process_stopped);
     assert!(state.agent_runners.read().await.is_empty());
-    assert!(state.embedded_broker.is_none());
+    assert!(state.cluster_runtime.lock().await.is_idle());
     state.shutdown().await;
     assert_eq!(provider.0.load(std::sync::atomic::Ordering::SeqCst), 0);
 }

@@ -98,6 +98,7 @@ impl AppState {
                 tracing::warn!(%error, "Child runtime shutdown did not complete cleanly");
             }
         }
+        self.cluster_runtime.lock().await.stop().await;
         self.mcp_manager.shutdown_all().await;
         self.browser.shutdown().await;
         self.tickets.drain_cancellation_tasks().await;

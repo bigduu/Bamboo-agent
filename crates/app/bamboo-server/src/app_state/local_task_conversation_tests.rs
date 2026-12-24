@@ -258,8 +258,7 @@ async fn native_child_real_subagent_question_parent_reply_and_inbox_resume_witho
         HashMap::from([(PROVIDER.into(), provider as Arc<dyn LLMProvider>)]),
         PROVIDER.into(),
     ));
-    assert!(state.embedded_broker.is_none());
-    assert!(state.health_monitor.is_none());
+    assert!(state.cluster_runtime.lock().await.is_idle());
     assert!(state
         .process_registry
         .get_running_processes()
@@ -918,8 +917,7 @@ async fn assert_installed_root_child_lifecycle(named_profile: bool) {
         requests.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
-    assert!(state.embedded_broker.is_none());
-    assert!(state.health_monitor.is_none());
+    assert!(state.cluster_runtime.lock().await.is_idle());
     assert!(state
         .process_registry
         .get_running_processes()
