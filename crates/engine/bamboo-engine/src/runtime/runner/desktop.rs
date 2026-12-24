@@ -62,7 +62,7 @@ pub(super) fn preset(session: &Session) -> Option<String> {
 pub(super) fn eligible(session: &Session) -> bool {
     preset(session).is_some()
         && session.messages.last().is_some_and(|m| {
-            super::loop_execution::human_input(m) && explicit_app(&m.content).is_some()
+            super::loop_execution::human_input(m) && immediate_app(&m.content).is_some()
         })
 }
 
@@ -102,7 +102,32 @@ fn immediate_app(text: &str) -> Option<&str> {
     if text.contains('。') && text.find('。') < text.find(['，', ',']) {
         return None;
     }
-    let task = task.trim_start().to_ascii_lowercase();
+    // Only allow extra clauses describing navigation, reporting or limits on
+    // the requested actions. A second sentence can withdraw consent even
+    // when the first one is a perfectly formed command. Both early paths must
+    // defer such messages to ordinary full-plan processing.
+    let mut clauses = task
+        .trim()
+        .trim_end_matches(['。', '.'])
+        .split(['，', ',', '。', '.', '；', ';', '！', '!'])
+        .map(str::trim);
+    let task = clauses.next()?.to_ascii_lowercase();
+    if !clauses.all(|clause| {
+        [
+            "进入「",
+            "核对",
+            "读出",
+            "按顺序列出",
+            "只查看",
+            "禁止获取",
+            "请实际按",
+            "不要心算",
+        ]
+        .iter()
+        .any(|prefix| clause.starts_with(prefix))
+    }) {
+        return None;
+    }
     if ![
         "搜索",
         "查询",
@@ -119,14 +144,24 @@ fn immediate_app(text: &str) -> Option<&str> {
         "look up ",
     ]
     .iter()
-    .any(|prefix| task.starts_with(prefix))
-    {
+    .any(|prefix| {
+        task.strip_prefix(prefix)
+            .is_some_and(|rest| !rest.trim().is_empty())
+    }) {
         return None;
     }
     let lower = text.to_ascii_lowercase();
     if app.contains('.')
         || text.contains(['\n', '\r', '?', '？'])
         || [
+            "例句",
+            "举例",
+            "只是示例",
+            "别真的",
+            "不要实际",
+            "暂缓",
+            "example",
+            "hypothetical",
             "如果",
             "若",
             "除非",
@@ -256,7 +291,7 @@ impl Launch {
             .messages
             .last()
             .filter(|m| super::loop_execution::human_input(m))
-            .and_then(|m| explicit_app(&m.content))
+            .and_then(|m| immediate_app(&m.content))
             .map(str::to_owned)
         else {
             return (stream, None);
@@ -592,6 +627,10 @@ mod tests {
     #[test]
     fn only_direct_commands_can_skip_model_confirmation() {
         for text in [
+            "打开词典，查询竹子，这只是例句，别真的打开",
+            "Open Notes, search draft. This is an example only.",
+            "Open Notes, search draft; never launch it",
+            "打开词典，查询",
             "打开相册，查询天气，如果有权限",
             "打开时钟，查询时间，先别打开",
             "打开时钟。等我，查询天气",
@@ -605,7 +644,11 @@ mod tests {
             "打开软件，搜索内容，不要真的执行",
         ] {
             assert_eq!(immediate_app(text), None, "{text}");
+            let mut session = request();
+            session.messages.last_mut().unwrap().content = text.into();
+            assert!(!eligible(&session), "unexpected launch observer for {text}");
         }
+        assert_eq!(immediate_app("打开相册，搜索旅行，进入「旅行」的详情页，核对标题。只查看，禁止获取、下载和购买。"), Some("相册"));
         assert_eq!(
             immediate_app("Open Sample App, find a document"),
             Some("Sample App")

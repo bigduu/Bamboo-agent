@@ -16927,6 +16927,7 @@ mod tests {
             &CancellationToken::new(),
             false,
             &super::RoundToolDispatch {
+                desktop_error: None,
                 reads: early.completed,
                 mode: CapabilityLoadingMode::LegacyFullCatalog,
                 catalog: tools.list_tools(),
@@ -16987,6 +16988,7 @@ mod tests {
         let mut task = None;
         let cancel = CancellationToken::new();
         let dispatch = super::RoundToolDispatch {
+            desktop_error: None,
             reads: Vec::new(),
             mode: CapabilityLoadingMode::LegacyFullCatalog,
             catalog: tools.list_tools(),
@@ -17099,6 +17101,7 @@ mod tests {
                 &cancel_token,
                 false,
                 &super::RoundToolDispatch {
+                    desktop_error: None,
                     reads: Vec::new(),
                     mode: CapabilityLoadingMode::LegacyFullCatalog,
                     catalog: tools.list_tools(),
@@ -17417,6 +17420,7 @@ mod tests {
                 &cancel_token,
                 false,
                 &super::RoundToolDispatch {
+                    desktop_error: None,
                     reads: Vec::new(),
                     mode: CapabilityLoadingMode::LegacyFullCatalog,
                     catalog: tools.list_tools(),

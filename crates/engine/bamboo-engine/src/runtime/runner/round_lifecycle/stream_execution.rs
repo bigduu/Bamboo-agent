@@ -2943,6 +2943,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             output_plan,
             required_tool,
             RoundToolDispatch {
+                desktop_error: None,
                 reads: Vec::new(),
                 mode: loading_mode,
                 catalog: effective_schemas.into_owned(),
@@ -3892,7 +3893,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     };
 
     if let Some((launch, window)) = launched {
-        launch.bind(&mut stream_output.tool_calls, window?)?;
+        // The provider completed even when the launch was cancelled or the
+        // final call changed. Settle its receipt and return the original error
+        // alongside the attempt usage, before admission of any further input.
+        tool_dispatch.desktop_error = window
+            .and_then(|window| launch.bind(&mut stream_output.tool_calls, window))
+            .err();
     }
     let finish_reason = completion.finish_reason();
     let incomplete_recovery = recovery.is_some() && !completion.has_recovery_completion();
@@ -3908,7 +3914,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 bamboo_infrastructure::telemetry::Outcome::Success,
             )
         };
-    let response_rejected = finish_reason == REASONING_REPETITION_FINISH_REASON
+    let response_rejected = tool_dispatch.desktop_error.is_some()
+        || finish_reason == REASONING_REPETITION_FINISH_REASON
         || super::rejected_output_limit(
             &stream_output,
             finish_reason,
