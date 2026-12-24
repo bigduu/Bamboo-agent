@@ -44,14 +44,8 @@ const MAX_DUMPS_PER_SESSION: usize = 20;
 const DRIFT_SUBDIR: &str = "prompt-cache-drift";
 const LAST_SECTIONS_FILE: &str = "_last_sections.json";
 
-fn sha256_hex(content: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(content.as_bytes());
-    hex::encode(hasher.finalize())
-}
-
 /// Per-section state persisted between rounds for cheap change detection.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct SectionState {
     name: String,
     len: usize,
@@ -64,7 +58,7 @@ fn capture_state(sections: &[StablePrefixSection]) -> Vec<SectionState> {
         .map(|section| SectionState {
             name: section.name.to_string(),
             len: section.content.len(),
-            sha: sha256_hex(&section.content),
+            sha: hex::encode(Sha256::digest(section.content.as_bytes())),
         })
         .collect()
 }
@@ -130,16 +124,15 @@ pub(super) fn record_prefix_drift(
         return;
     }
 
-    let shrunk: Vec<&SectionChange> = changes.iter().filter(|c| c.delta < 0).collect();
     tracing::warn!(
         "[{}] prefix-cache DRIFT at obs_round={}: changed={:?} shrunk={:?} (shrinks drop cached content and break the prefix cache)",
         session_id,
         obs_round,
         changes
             .iter()
-            .map(|c| format!("{}({:+})", c.name, c.delta))
+            .map(|c| format!("{}({:+})", c.name, c.delta()))
             .collect::<Vec<_>>(),
-        shrunk.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        changes.iter().filter(|c| c.delta() < 0).map(|c| c.name).collect::<Vec<_>>(),
     );
 
     let Some(dir) = drift_dir else {
@@ -165,31 +158,35 @@ pub(super) fn record_prefix_drift(
         .insert(DUMP_COUNT_KEY.to_string(), (dumps + 1).to_string());
 }
 
-struct SectionChange {
-    name: String,
+struct SectionChange<'a> {
+    name: &'a str,
     old_len: usize,
     new_len: usize,
-    /// `new_len - old_len`; negative means the section shrank.
-    delta: i64,
-    old_sha: String,
-    new_sha: String,
+    old_sha: &'a str,
+    new_sha: &'a str,
 }
 
-fn diff_sections(previous: &[SectionState], current: &[SectionState]) -> Vec<SectionChange> {
+impl SectionChange<'_> {
+    fn delta(&self) -> i64 {
+        self.new_len as i64 - self.old_len as i64
+    }
+}
+
+fn diff_sections<'a>(
+    previous: &'a [SectionState],
+    current: &'a [SectionState],
+) -> Vec<SectionChange<'a>> {
     let mut changes = Vec::new();
     for cur in current {
         let prev = previous.iter().find(|p| p.name == cur.name);
-        let (old_len, old_sha) = prev
-            .map(|p| (p.len, p.sha.clone()))
-            .unwrap_or((0, String::new()));
+        let (old_len, old_sha) = prev.map(|p| (p.len, p.sha.as_str())).unwrap_or_default();
         if old_sha != cur.sha {
             changes.push(SectionChange {
-                name: cur.name.clone(),
+                name: &cur.name,
                 old_len,
                 new_len: cur.len,
-                delta: cur.len as i64 - old_len as i64,
                 old_sha,
-                new_sha: cur.sha.clone(),
+                new_sha: &cur.sha,
             });
         }
     }
@@ -197,12 +194,11 @@ fn diff_sections(previous: &[SectionState], current: &[SectionState]) -> Vec<Sec
     for prev in previous {
         if !current.iter().any(|c| c.name == prev.name) {
             changes.push(SectionChange {
-                name: prev.name.clone(),
+                name: &prev.name,
                 old_len: prev.len,
                 new_len: 0,
-                delta: -(prev.len as i64),
-                old_sha: prev.sha.clone(),
-                new_sha: String::new(),
+                old_sha: &prev.sha,
+                new_sha: "",
             });
         }
     }
@@ -223,7 +219,7 @@ fn read_last_sections(dir: &Path) -> Option<Vec<StoredSection>> {
 fn write_drift_report(
     dir: &Path,
     obs_round: usize,
-    changes: &[SectionChange],
+    changes: &[SectionChange<'_>],
     current_sections: &[StablePrefixSection],
     old_sections: Option<&[StoredSection]>,
 ) {
@@ -243,8 +239,8 @@ fn write_drift_report(
                 "name": c.name,
                 "old_len": c.old_len,
                 "new_len": c.new_len,
-                "delta": c.delta,
-                "shrunk": c.delta < 0,
+                "delta": c.delta(),
+                "shrunk": c.delta() < 0,
                 "old_sha": c.old_sha,
                 "new_sha": c.new_sha,
                 "old_content": old_content,
@@ -260,7 +256,7 @@ fn write_drift_report(
         "changed_total_old_len": total_old,
         "changed_total_new_len": total_new,
         "changed_total_delta": total_new as i64 - total_old as i64,
-        "any_shrunk": changes.iter().any(|c| c.delta < 0),
+        "any_shrunk": changes.iter().any(|c| c.delta() < 0),
         "old_content_available": old_sections.is_some(),
         "sections": section_reports,
     });
