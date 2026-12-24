@@ -6910,6 +6910,55 @@ impl bamboo_agent_core::ToolExecutor for ScopedGuidance {
 }
 
 #[test]
+fn team_followups_respect_compression_discovery_and_route_changes() {
+    use bamboo_domain::CapabilityLoadingMode::StickyFallback;
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let mut session = Session::new("team", "test-model");
+    let mut completed = Message::user("earlier result");
+    completed.compressed = true;
+    completed.metadata = Some(serde_json::json!({"runtime_kind":"child_completion_resume"}));
+    session.add_message(completed);
+    session.add_message(Message::user("visible request"));
+    let prepared = prefix_context(session.messages[1..].to_vec());
+    let catalog = [provider_visible_schema(
+        "SubAgent",
+        "team chat",
+        serde_json::json!({"properties":{"intent":{"enum":["chat"]}}}),
+    )];
+    let discovery = [bamboo_domain::discovery_control_fallback_schema()];
+    let mut project = |provider: &str, wire: &[ToolSchema], standalone| {
+        let mut config = test_config("system");
+        config.provider_type = Some(provider.into());
+        config.capability_observations.max_spawn_depth = Some(2);
+        let envelope = super::build_request_envelope_reconciled_for_loading_mode(
+            &mut session,
+            &prepared,
+            &config,
+            &catalog,
+            wire,
+            "test-model",
+            StickyFallback,
+            None,
+            standalone,
+            None,
+        );
+        let messages = envelope.ir.flatten();
+        let user = messages
+            .iter()
+            .position(|m| m.content == "visible request")
+            .unwrap();
+        messages
+            .iter()
+            .position(|m| m.content.contains("Current Session capabilities: "))
+            .map(|i| i > user)
+    };
+    assert_eq!(project("openai", &catalog, false), Some(true));
+    assert_eq!(project("openai", &discovery, false), Some(false));
+    assert_eq!(project("openai", &discovery, true), None);
+    assert_eq!(project("copilot", &catalog, false), Some(false));
+}
+
+#[test]
 fn tool_guidance_tracks_wire_exposure_without_resetting_an_unrelated_prefix() {
     use bamboo_domain::CapabilityLoadingMode::{LegacyFullCatalog, Progressive, StickyFallback};
 

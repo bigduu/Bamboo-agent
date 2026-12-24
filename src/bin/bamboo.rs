@@ -1180,6 +1180,11 @@ enum BrokerAgentCommands {
         #[arg(long = "spec-stdin")]
         spec_stdin: bool,
 
+        /// Join a scoped WSS scheduling pool using this machine's model.
+        /// Enforce per-run Host permission policies on a dedicated checkout.
+        #[arg(long, requires_all = ["workspace", "role"], conflicts_with_all = ["echo","spec_stdin","spec_file","mcp_proxy"])]
+        scoped_worker: bool,
+
         /// Print the non-secret worker capability document and exit before
         /// reading a provision spec or connecting to the broker.
         #[arg(long, hide = true)]
@@ -2201,6 +2206,7 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
                 echo,
                 mcp_proxy,
                 spec_stdin,
+                scoped_worker,
                 print_capabilities,
                 spec_file,
                 tls_ca_cert,
@@ -2243,6 +2249,7 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
                     echo,
                     mcp_proxy,
                     spec_stdin,
+                    scoped_worker,
                     spec_file,
                     tls_ca_cert,
                 })
