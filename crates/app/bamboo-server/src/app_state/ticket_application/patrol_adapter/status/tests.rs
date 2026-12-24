@@ -317,3 +317,37 @@ fn saved_incident_distinguishes_pending_diagnostic_usage_until_cleared() {
         assert_eq!(summary(sample, 4, 4).unwrap().1, baseline);
     }
 }
+
+#[test]
+fn earlier_escalation_keeps_its_source_after_later_checks() {
+    use bamboo_orchestration::patrol::{Escalation, SupervisorReason};
+
+    for (facts, state, queued) in [(8, "available", false), (9, "stale", true)] {
+        let mut sample = stored();
+        let cp = &mut sample.checkpoint;
+        cp.last_check_ms = 150;
+        cp.cursor = 12;
+        cp.source_revision = 8;
+        let incident = cp.incident.as_mut().unwrap();
+        incident.escalation = Some(Escalation {
+            operation: OperationId {
+                incident: incident.id.clone(),
+                kind: OperationKind::Escalation,
+            },
+            reason: SupervisorReason::PersistentAnomaly,
+            source_revision: 5,
+            cursor: 7,
+            deliveries: 1,
+            queued,
+            next_delivery_ms: 170,
+        });
+
+        let (actual, value) = summary(sample, 12, facts).unwrap();
+        assert_eq!(actual, state);
+        let saved = &value["incident"];
+        assert_eq!(saved["escalation"]["cursor"], 7);
+        assert_eq!(saved["escalation"]["source_revision"], 5);
+        assert_eq!(saved["escalation"]["queued"], queued);
+        assert!(saved.get("resolution").is_none());
+    }
+}
