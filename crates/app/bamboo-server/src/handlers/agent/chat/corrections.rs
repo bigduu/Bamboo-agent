@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::io;
 
+pub(crate) mod evidence;
 pub(crate) mod shadow;
 
 #[derive(Deserialize)]

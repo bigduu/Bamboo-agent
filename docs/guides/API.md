@@ -387,11 +387,25 @@ A match returns `revision` and a `candidate` containing the fixed procedure, its
 - `errors` counts actual format failures. `shadow_errors` counts failures remaining after locally removing a single JSON fence. Malformed JSON stays wrong. This measures format only.
 - `regressions` counts correct replies made incorrect by replay. `abstained` counts eligible exchanges the rule could not score.
 
-The server returns `{"candidate":null}` if there is no match or the snapshot is ineligible. Analysis requires completed text turns, at most 256 messages, 64 KiB of text per message and a 4 MiB replay snapshot. Ineligible messages, including tool calls and replies without final turn statistics, are excluded before scoring.
+The server returns `{"candidate":null}` if there is no match or the snapshot is ineligible. Analysis requires completed text turns, at most 256 messages, 64 KiB of text per message and a 4 MiB replay snapshot. A turn may include complete tool batches with uniquely matched calls, ordered receipts and native lifecycle metadata. Tool outputs are never scored. Missing receipts, compressed steps or missing final statistics break adjacency.
 
 After reviewing the destination and rule, the owner can send `POST` to the same URL with only `{"revision":"<revision from GET>"}`. The server loads the session again, checks the revision and submits the fixed procedure to a validation-capable Jiandu plugin. A successful response contains `{"status":"pending","id":"<lesson id>"}`. No transcript or scores are sent. Repeating the request on the same snapshot does not add another observation. Confirmation, independent checks and rollout remain separate.
 
 A stale preview, unavailable scope, replay regression or unsupported plugin returns HTTP 409. Refresh the preview before retrying. A worker token cannot authorize either operation.
+#### Review a possible correction across tool calls
+
+`GET /api/v1/sessions/{session_id}/correction-evidence` uses the same owner, session and workspace restrictions. It returns `{"candidate":null}` or a revision and the latest unambiguous mechanical change between adjacent completed turns. Inspect the two user messages at `request_index` and `correction_index` (zero-based positions in the persisted message list) before deciding whether the second request corrected the first. The response includes the destination and fixed rule, omitting transcripts, commands, filenames, hashes of the tests and tool output.
+
+- `raw_json` requires identical JSON after removing one code fence as above. This review allows paraphrases. A wrapper change alone cannot establish user intent.
+- `go_repair` requires a host-recorded failing and passing `go test -json -count=1 .` pair in the second turn, a changed source snapshot, unchanged tests, one fixed regression and passing controls. The receipt must match the project, section, session generation, user message and ordered call IDs. `changed_files` counts distinct modified, added or deleted source paths in the supported flat package. A claimed success in chat is insufficient. Older receipts without a count are excluded.
+
+Both actions use `POST` to the same resource. They are independent.
+
+1. Optional classification with `{"action":"classify","revision":"<revision>","send_user_text":true}` authorizes sending **both indexed user messages** (up to 512 UTF-8 bytes each) to the configured fast model, which may be remote. Avoid this action for sensitive text. The response gives `nominated`, `abstained` or `unavailable`. Only a label matching the mechanical change can be nominated. A Go nomination also requires English or Chinese wording about repairing the implementation and rerunning tests. Short paraphrases and other languages may be missed. The server discards stale responses and writes no lesson.
+2. If you independently agree with the interpretation, destination and rule, submit `{"action":"propose","revision":"<revision>","confirm":"go_repair"}` or use `raw_json` for a wrapper change. This sends only the fixed procedure to Jiandu for pending review. It does not contact a model, confirm a lesson, add validation credit or install a skill.
+
+Refresh after HTTP 409. Evidence storage errors return HTTP 503. The endpoints do not measure Go recurrence rates because successful repairs alone omit the total number of attempts.
+
 
 #### Read Output for a Selected Root Run
 
