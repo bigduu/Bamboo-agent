@@ -334,11 +334,12 @@ impl AnthropicProvider {
                     .headers(headers.clone())
                     .json(&body)
             },
-            move || AnthropicStreamState {
-                requested_reasoning_effort: applied_reasoning_effort,
-                request_thinking_enabled: thinking_enabled,
-                completion_diagnostics: completion_diagnostics.clone(),
-                ..Default::default()
+            move || {
+                AnthropicStreamState::for_request(
+                    applied_reasoning_effort,
+                    thinking_enabled,
+                    completion_diagnostics.clone(),
+                )
             },
         )
         .await

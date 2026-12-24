@@ -12,8 +12,8 @@ use wiremock::{
 };
 
 use super::super::{
-    request::serialize_anthropic_request, turns::PreparedAnthropicTurn, AnthropicProvider,
-    MessagesPrompt, ANTHROPIC_TOOL_SEARCH_TYPE, EXTENDED_CACHE_TTL_BETA,
+    request::serialize_anthropic_request, tools::ANTHROPIC_TOOL_SEARCH_TYPE,
+    turns::PreparedAnthropicTurn, AnthropicProvider, MessagesPrompt, EXTENDED_CACHE_TTL_BETA,
 };
 use super::{clamp_thinking_budget, messages_request, PreparedAnthropicContent, ReasoningEffort};
 use crate::cache::{CacheTtl, PromptCachePlan};

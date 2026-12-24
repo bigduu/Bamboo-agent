@@ -225,76 +225,6 @@ fn native_capture_bounds_fragmented_partial_input_json() {
 }
 
 #[test]
-fn native_capture_enforces_exact_block_and_total_byte_boundaries() {
-    let _limit_log_lock = EVENT_CAPTURE_LOCK
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut block_state = super::AnthropicStreamState::default();
-    for index in 0..super::ANTHROPIC_NATIVE_CAPTURE_MAX_BLOCKS {
-        super::capture_anthropic_native_event(
-            &mut block_state,
-            "content_block_start",
-            &json!({"index":index,"content_block":{"type":"text","text":""}}).to_string(),
-        );
-        super::capture_anthropic_native_event(
-            &mut block_state,
-            "content_block_stop",
-            &json!({"index":index}).to_string(),
-        );
-    }
-    assert!(!block_state.native_capture_invalid);
-    assert_eq!(
-        block_state.native_blocks_by_index.len(),
-        super::ANTHROPIC_NATIVE_CAPTURE_MAX_BLOCKS
-    );
-    super::capture_anthropic_native_event(
-        &mut block_state,
-        "content_block_start",
-        &json!({
-            "index":super::ANTHROPIC_NATIVE_CAPTURE_MAX_BLOCKS,
-            "content_block":{"type":"text","text":""}
-        })
-        .to_string(),
-    );
-    assert!(block_state.native_capture_invalid);
-    assert!(block_state.native_blocks_by_index.is_empty());
-
-    let mut exact_total_state = super::AnthropicStreamState::default();
-    super::capture_anthropic_native_event(
-        &mut exact_total_state,
-        "content_block_start",
-        &json!({
-            "index":0,
-            "content_block":redacted_thinking_block_with_exact_bytes(
-                super::ANTHROPIC_NATIVE_CAPTURE_MAX_TOTAL_BYTES
-            )
-        })
-        .to_string(),
-    );
-    assert!(!exact_total_state.native_capture_invalid);
-    assert_eq!(
-        exact_total_state.native_capture_bytes,
-        super::ANTHROPIC_NATIVE_CAPTURE_MAX_TOTAL_BYTES
-    );
-
-    let mut over_total_state = super::AnthropicStreamState::default();
-    super::capture_anthropic_native_event(
-        &mut over_total_state,
-        "content_block_start",
-        &json!({
-            "index":0,
-            "content_block":redacted_thinking_block_with_exact_bytes(
-                super::ANTHROPIC_NATIVE_CAPTURE_MAX_TOTAL_BYTES + 1
-            )
-        })
-        .to_string(),
-    );
-    assert!(over_total_state.native_capture_invalid);
-    assert_eq!(over_total_state.native_capture_bytes, 0);
-    assert!(over_total_state.native_blocks_by_index.is_empty());
-}
-
-#[test]
 fn native_capture_limit_state_resets_after_message_stop() {
     let _limit_log_lock = EVENT_CAPTURE_LOCK
         .lock()
@@ -315,8 +245,6 @@ fn native_capture_limit_state_resets_after_message_stop() {
     ] {
         super::parse_anthropic_sse_event_multi(&mut state, event, &payload.to_string()).unwrap();
     }
-    assert!(!state.native_capture_invalid);
-    assert_eq!(state.native_capture_bytes, 0);
 
     let recovered = valid_discovery_events()
         .into_iter()

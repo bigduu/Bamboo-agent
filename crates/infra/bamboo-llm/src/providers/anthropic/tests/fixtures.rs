@@ -17,30 +17,30 @@ pub(super) fn tool_schema(name: &str) -> ToolSchema {
 }
 
 pub(super) fn native_item(
-    author: super::ProviderTranscriptAuthor,
+    author: bamboo_domain::ProviderTranscriptAuthor,
     payload: Value,
-) -> super::ProviderTranscriptItem {
-    super::ProviderTranscriptItem::try_from_payload(
-        super::ProviderFamily::Anthropic,
-        super::ProviderProtocol::AnthropicMessages2023_06_01,
-        super::ProviderTranscriptOrigin::Provider,
+) -> bamboo_domain::ProviderTranscriptItem {
+    bamboo_domain::ProviderTranscriptItem::try_from_payload(
+        bamboo_domain::ProviderFamily::Anthropic,
+        bamboo_domain::ProviderProtocol::AnthropicMessages2023_06_01,
+        bamboo_domain::ProviderTranscriptOrigin::Provider,
         author,
         payload,
     )
     .unwrap()
 }
 
-pub(super) fn discovery_items() -> Vec<super::ProviderTranscriptItem> {
+pub(super) fn discovery_items() -> Vec<bamboo_domain::ProviderTranscriptItem> {
     vec![
         native_item(
-            super::ProviderTranscriptAuthor::Model,
+            bamboo_domain::ProviderTranscriptAuthor::Model,
             json!({
                 "type":"server_tool_use","id":"srv_1",
                 "name":"tool_search_tool_regex","input":{"pattern":"weather"}
             }),
         ),
         native_item(
-            super::ProviderTranscriptAuthor::ToolResult,
+            bamboo_domain::ProviderTranscriptAuthor::ToolResult,
             json!({
                 "type":"tool_search_tool_result","tool_use_id":"srv_1",
                 "content":{"type":"tool_search_tool_search_result","tool_references":[
@@ -49,7 +49,7 @@ pub(super) fn discovery_items() -> Vec<super::ProviderTranscriptItem> {
             }),
         ),
         native_item(
-            super::ProviderTranscriptAuthor::Model,
+            bamboo_domain::ProviderTranscriptAuthor::Model,
             json!({
                 "type":"tool_use","id":"tool_1","name":"get_weather","input":{}
             }),
@@ -60,12 +60,12 @@ pub(super) fn discovery_items() -> Vec<super::ProviderTranscriptItem> {
 pub(super) fn host_reference_item(
     tool_use_id: &str,
     references: &[&str],
-) -> super::ProviderTranscriptItem {
-    super::ProviderTranscriptItem::try_from_payload(
-        super::ProviderFamily::Anthropic,
-        super::ProviderProtocol::AnthropicMessages2023_06_01,
-        super::ProviderTranscriptOrigin::HostToolSearch,
-        super::ProviderTranscriptAuthor::ToolResult,
+) -> bamboo_domain::ProviderTranscriptItem {
+    bamboo_domain::ProviderTranscriptItem::try_from_payload(
+        bamboo_domain::ProviderFamily::Anthropic,
+        bamboo_domain::ProviderProtocol::AnthropicMessages2023_06_01,
+        bamboo_domain::ProviderTranscriptOrigin::HostToolSearch,
+        bamboo_domain::ProviderTranscriptAuthor::ToolResult,
         json!({
             "type":"tool_result",
             "tool_use_id":tool_use_id,
@@ -106,8 +106,8 @@ pub(super) fn anthropic_ir_with_reference_groups(groups: &[(&str, &[&str])]) -> 
 pub(super) fn activate_native_route(session: &mut bamboo_domain::Session) {
     session
         .activate_provider_transcript_route(
-            super::ProviderFamily::Anthropic,
-            super::ProviderProtocol::AnthropicMessages2023_06_01,
+            bamboo_domain::ProviderFamily::Anthropic,
+            bamboo_domain::ProviderProtocol::AnthropicMessages2023_06_01,
             TEST_PROVIDER_BOUNDARY,
         )
         .unwrap();
@@ -115,12 +115,12 @@ pub(super) fn activate_native_route(session: &mut bamboo_domain::Session) {
 
 pub(super) fn replayable_native_groups(
     session: &bamboo_domain::Session,
-) -> Vec<super::ProviderTranscriptGroup> {
+) -> Vec<bamboo_domain::ProviderTranscriptGroup> {
     session
         .provider_transcript
         .replayable_groups(
-            super::ProviderFamily::Anthropic,
-            super::ProviderProtocol::AnthropicMessages2023_06_01,
+            bamboo_domain::ProviderFamily::Anthropic,
+            bamboo_domain::ProviderProtocol::AnthropicMessages2023_06_01,
             TEST_PROVIDER_BOUNDARY,
         )
         .into_iter()
@@ -133,7 +133,8 @@ pub(super) fn parse_native_events(events: &[(&str, Value)]) -> Vec<super::LLMChu
     events
         .iter()
         .flat_map(|(event, payload)| {
-            super::parse_anthropic_sse_event_multi(&mut state, event, &payload.to_string()).unwrap()
+            super::sse::parse_anthropic_sse_event_multi(&mut state, event, &payload.to_string())
+                .unwrap()
         })
         .collect()
 }

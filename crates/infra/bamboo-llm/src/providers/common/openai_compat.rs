@@ -608,7 +608,7 @@ pub fn parse_openai_compat_chunk(chunk: OpenAICompatStreamChunk) -> Result<LLMCh
 /// If the error object has a human-readable `"message"` string we surface it
 /// directly; otherwise we fall back to the JSON form of the whole error
 /// object so no detail is lost. Mirrors the error-event handling already used
-/// by the Gemini (`gemini/stream.rs`) and Anthropic (`anthropic/mod.rs`)
+/// by the Gemini (`gemini/stream.rs`) and Anthropic (`anthropic/sse.rs`)
 /// parsers.
 fn openai_compat_error_to_llm_error(error: &Value) -> LLMError {
     let message = error

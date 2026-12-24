@@ -1,6 +1,7 @@
 use super::*;
 use crate::retry::{observe_initial_http_retries, InitialHttpRetryObserver};
 use futures::StreamExt;
+use serde_json::json;
 use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
 
 #[test]
