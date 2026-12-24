@@ -671,10 +671,14 @@ pub(in crate::runtime::runner) fn validated_sticky_fallback_loaded_tool_names(
 ) -> Vec<String> {
     let history = validated_sticky_fallback_results(session);
     let latest = latest_sticky_fallback_definitions(session, &history);
+    let desktop = super::super::desktop::preset(session);
     eligible
         .iter()
         .filter_map(|schema| {
             let name = schema.function.name.as_str();
+            if desktop.as_deref() == Some(name) && session.allows_model_tool_execution(name) {
+                return Some(name.to_owned());
+            }
             let definition = latest.get(name).copied()?;
             (legacy_scoped_gateway(name)
                 || serde_json::to_value(schema).as_ref().ok() == Some(definition))
@@ -4375,7 +4379,27 @@ async fn run_pipeline_inner(
         let (round_result, current_inputs) =
             crate::runtime::managers::lifecycle::scope_input_request_data(current_inputs, boxed_for_debug(|| async {
         if let Some(host) = config.sdk_skill_execution_host.as_ref() {
-            let context = host.render_skill_prompt(session, &state.execution_id).await?;
+            // A preset-bound direct call already has its tool. Avoid ranking
+            // unrelated automatic suggestions on this one request. Explicit
+            // selections, active workflows and other hosts keep their prompt.
+            let direct = delivery_eligible
+                && !buffer_acceptance
+                && config.selected_skill_ids.as_ref().is_none_or(Vec::is_empty)
+                && !session.metadata.contains_key("selected_skill_ids")
+                && !session.metadata.contains_key(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
+                && super::super::desktop::eligible(session)
+                && super::super::desktop::Launch::immediate(
+                    session,
+                    &super::super::session_setup::tool_schemas::resolve_available_tool_schemas_for_session(
+                        config, tools.as_ref(), session,
+                    ),
+                ).is_some();
+            let context = if direct {
+                tracing::debug!(target:"bamboo_engine::runtime::runner::desktop",session_id=%session.id,"Nova direct tool prompt");
+                host.render_direct_tool_prompt(session, &state.execution_id).await?
+            } else {
+                host.render_skill_prompt(session, &state.execution_id).await?
+            };
             if context.is_empty() {
                 session.metadata.remove("skill.context");
             } else {
@@ -4449,13 +4473,32 @@ async fn run_pipeline_inner(
                 round_activity.apply_to_round(&mut spent);
                 limit.saturating_sub(run_tokens_used(&spent))
             });
+            let ordinary = attempt == 1
+                && split_request.is_none()
+                && output_limit_recovery.is_none()
+                && !standalone_discovery
+                && !max_rounds_summary_used
+                && !delivery.private_reply
+                && !reporting_only;
+            // Both consumers borrow the turn's policy guard. A foreground
+            // launch needs it exclusively to apply normal tool policy.
+            let (desktop, observation_tools) = if ordinary
+                && pending_observation.is_none()
+                && !buffer_acceptance
+                && super::super::desktop::eligible(session)
+            {
+                tracing::debug!(target:"bamboo_engine::runtime::runner::desktop",session_id=%session.id,"Nova round admitted");
+                (Some((&tools, &mut tool_policy_guard, turn_counter as usize)), None)
+            } else {
+                (None, ordinary.then_some(super::super::round_lifecycle::ObservationPlan {
+                    tools: &tools,
+                    policy: &tool_policy_guard,
+                    receipt,
+                }))
+            };
             let recovery_policy = RoundRecoveryPolicy {
-                observation_tools: (attempt == 1 && split_request.is_none()
-                    && output_limit_recovery.is_none() && !standalone_discovery
-                    && !max_rounds_summary_used && !delivery.private_reply && !reporting_only)
-                    .then_some(super::super::round_lifecycle::ObservationPlan {
-                        tools: &tools, policy: &tool_policy_guard, receipt,
-                    }),
+                desktop: None,
+                observation_tools,
                 pending_observation,
                 acceptance: acceptance_stage,
                 disconnect: (may_resume && output_limit_recovery.is_none()
@@ -4500,6 +4543,7 @@ async fn run_pipeline_inner(
                     },
                 ),
                 Some(recovery_policy),
+                desktop,
             ))
             .await
             {
@@ -4638,6 +4682,7 @@ async fn run_pipeline_inner(
                                     private_delivery_reply: delivery.private_reply,
                                     ..Default::default()
                                 }),
+                                None,
                             ))
                             .await
                             {

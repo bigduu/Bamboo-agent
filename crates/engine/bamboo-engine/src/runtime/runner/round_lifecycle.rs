@@ -515,6 +515,7 @@ pub(crate) struct ObservationPlan<'a> {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RoundRecoveryPolicy<'a> {
+    pub(super) desktop: Option<&'a dyn super::desktop::EarlyDispatch>,
     /// Only normal requests can prepare private reads or relax usage accounting.
     pub observation_tools: Option<ObservationPlan<'a>>,
     /// In-memory start of the previous native observation, never reconstructed

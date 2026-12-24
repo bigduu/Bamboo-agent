@@ -469,6 +469,16 @@ pub trait SkillExecutionHost: Send + Sync {
         execution_id: &str,
     ) -> Result<String, bamboo_agent_core::AgentError>;
 
+    /// Hosts may omit automatic suggestions for an explicitly named tool.
+    /// Keep the normal prompt unless the host can still validate ownership.
+    async fn render_direct_tool_prompt(
+        &self,
+        session: &bamboo_agent_core::Session,
+        execution_id: &str,
+    ) -> Result<String, bamboo_agent_core::AgentError> {
+        self.render_skill_prompt(session, execution_id).await
+    }
+
     fn finish(&self, session_id: &str, execution_id: &str);
 }
 
