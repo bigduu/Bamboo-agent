@@ -63,8 +63,10 @@ fn repair(session: &mut Session) -> RepairCase {
     }
 }
 
-async fn fast(state: &AppState, provider: Arc<dyn LLMProvider>) {
-    let mut config = state.config.write().await;
+async fn fast(state: &mut AppState, provider: Arc<dyn LLMProvider>) {
+    // Startup tasks retain the original registry and config. Only the HTTP
+    // fixture should be able to reach the classifier under observation.
+    let mut config = state.config.read().await.clone();
     config.provider = "fixture".into();
     config.defaults = Some(
         serde_json::from_value(json!({
@@ -73,7 +75,8 @@ async fn fast(state: &AppState, provider: Arc<dyn LLMProvider>) {
         }))
         .unwrap(),
     );
-    state.provider_registry.replace_with(ProviderRegistry::new(
+    state.config = Arc::new(tokio::sync::RwLock::new(config));
+    state.provider_registry = Arc::new(ProviderRegistry::new(
         HashMap::from([("fixture".into(), provider)]),
         "fixture".into(),
     ));
@@ -185,7 +188,7 @@ async fn go_requires_an_ordered_scoped_receipt_and_explicit_owner_decision() {
 #[actix_web::test]
 async fn only_send_the_indexed_user_pair_with_current_consent() {
     use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
-    let server = MockServer::start().await;
+    let server = MockServer::builder().start().await;
     let root = tempfile::tempdir().unwrap();
     let store = MemoryStore::new(root.path().join("data"));
     let (state, mut session) = fixture(root.path(), store).await;
@@ -198,11 +201,15 @@ async fn only_send_the_indexed_user_pair_with_current_consent() {
         r#"{"private_record":42}"#,
     );
     state.storage.save_session(&session).await.unwrap();
+    let mut state = Arc::into_inner(state.into_inner()).expect("unshared fixture before mounting");
+    let background = state.provider_registry.clone();
     fast(
-        &state,
+        &mut state,
         Arc::new(OpenAIProvider::new("synthetic").with_base_url(server.uri())),
     )
     .await;
+    assert!(background.get("fixture").is_none());
+    let state = actix_web::web::Data::new(state);
     let app = test::init_service(
         App::new()
             .app_data(state.clone())
@@ -224,8 +231,16 @@ async fn only_send_the_indexed_user_pair_with_current_consent() {
             test::call_service(&app, req).await.status(),
             StatusCode::CONFLICT
         );
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests.is_empty(),
+            "unexpected classifier traffic after rejection: {:?}",
+            requests
+                .iter()
+                .map(|r| (r.method.as_str(), r.url.path()))
+                .collect::<Vec<_>>()
+        );
     }
-    assert!(server.received_requests().await.unwrap().is_empty());
     for (label, expected) in [("GO_REPAIR", "abstained"), ("RAW_JSON", "nominated")] {
         let body = format!(
             "data: {}\n\ndata: [DONE]\n\n",
