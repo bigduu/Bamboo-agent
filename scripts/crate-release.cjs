@@ -428,23 +428,37 @@ async function publishCrates(context, release, receipt, timing = publicationTimi
       validateReceipt(receipt, context.identity, context.crates)
       assert.equal(receipt.automatic, true, 'Manual history cannot authorize automatic receipt recovery')
       assert.equal(release.target_commitish, receipt.identity.sourceRevision)
+      if (Object.hasOwn(receipt, 'uploadInterruption')) {
+        assert.ok(context.cratePublisher, 'Only the original frozen publisher may resume an interrupted upload')
+      }
       await assertAutomaticVersionOrder(context, release, receipt)
     })
+    let publisher
     for (const crate of receipt.crates) {
-      await timing.span(crate, 'crate', () => publishCrate(context, release, receipt, crate, timing))
+      if (context.cratePublisher && !publisher &&
+          (Object.hasOwn(receipt, 'uploadInterruption') || !receipt.packageChecksums[crate])) {
+        const { env, read } = context.cratePublisher
+        publisher = await timing.span(crate, 'preparation_authority', () =>
+          assertCrateCompilationAllowed(receipt, env, read, release))
+      }
+      await timing.span(crate, 'crate', () => publishCrate(context, release, receipt, crate, timing, publisher))
     }
   })
 }
 
-async function publishCrate(context, release, receipt, crate, timing) {
+async function publishCrate(context, release, receipt, crate, timing, publisher) {
   let existing = await timing.span(crate, 'registry_lookup', () => context.registry(crate, receipt.version))
   if (!existing) {
+    if (receipt.uploadInterruption && receipt.packageChecksums[crate]) {
+      assert.equal(crate, receipt.uploadInterruption.crate, 'Previously verified registry prefix disappeared')
+    }
     const checksum = await timing.span(crate, 'preparation',
-      () => context.package(crate, receipt.version, receipt.packageChecksums[crate], release))
+      () => context.package(crate, receipt.version, receipt.packageChecksums[crate], release, receipt))
     assert.match(checksum, DIGEST)
     if (receipt.packageChecksums[crate]) {
       assert.equal(checksum, receipt.packageChecksums[crate], `Previously reserved package bytes changed for ${crate}`)
     }
+    delete receipt.uploadInterruption
     receipt.packageChecksums[crate] = checksum
     // Persist the exact package checksum before cargo can make the upload
     // irreversible, including a crash between upload and registry visibility.
@@ -452,6 +466,14 @@ async function publishCrate(context, release, receipt, crate, timing) {
     for (let attempt = 1; attempt <= 25; attempt++) {
       const result = await timing.span(crate, 'upload', () => context.cargoPublish(crate), { attempt })
       if (result.status === 0 || /already exists on crates.io index/i.test(result.output)) break
+      if (publisher && result.output === 'crates.io upload transport or response validation failed') {
+        const current = context.cratePublisher.read(`releases/${publisher.releaseId}`)
+        context.verifyReceipt(receipt)
+        assertDraftReservation(current, publisher.releaseId, receipt)
+        receipt.uploadInterruption = uploadInterruption(receipt, publisher, crate)
+        await timing.span(crate, 'receipt_persistence', () => context.saveReceipt(release, receipt))
+        assert.fail(`Failed to publish ${crate}: ${result.output}`)
+      }
       assert.ok(/429 Too Many Requests/i.test(result.output) && attempt < 25,
         `Failed to publish ${crate}: ${result.output}`)
       const advertised = result.output.match(/try again after ([A-Za-z0-9:, ]*GMT)/i)?.[1]
@@ -478,6 +500,7 @@ async function publish(context, release, receipt) {
   return timing.run(receipt.version, async () => {
     await publishCrates(context, release, receipt, timing)
     if (!receipt.completed || release.draft) {
+      delete receipt.uploadInterruption
       receipt.completed = true
       await timing.span(null, 'completion_receipt', () => context.saveReceipt(release, receipt))
       await timing.span(null, 'completion', async () =>
@@ -849,14 +872,29 @@ async function currentMainWrite(guard, write) {
   return write()
 }
 
-// Without a retained signed checksum, previous entry into the crate publisher
-// cannot prove which package finished compiling. Do not compile that ambiguity.
-function assertCrateCompilationAllowed(receipt, env, read) {
+function assertDraftReservation(current, releaseId, receipt) {
+  assert.equal(current.id, releaseId)
+  assert.equal(current.draft, true)
+  assert.equal(current.target_commitish, receipt.identity.sourceRevision)
+  assert.equal(current.tag_name, `v${receipt.version}`)
+  assert.deepEqual(readBodyReceipt(current), receipt, 'Signed reservation changed')
+}
+
+function uploadInterruption(receipt, publisher, crate) {
+  const count = Object.keys(receipt.packageChecksums).length
+  assert.ok(count > 0 && receipt.crates[count - 1] === crate &&
+    receipt.crates.slice(0, count).every(name => Object.hasOwn(receipt.packageChecksums, name)),
+    'Interrupted upload must end the exact reserved prefix')
+  return { ...publisher, crate }
+}
+
+function assertCrateCompilationAllowed(receipt, env, read, release) {
   assert.equal(receipt.validation?.kind, 'bamboo-frozen-dev-release/v1')
   assertFrozenPublisherRun(receipt, env.GITHUB_RUN_ID, false)
   const runId = Number(env.GITHUB_RUN_ID), attempt = Number(env.GITHUB_RUN_ATTEMPT)
   assert.ok(Number.isSafeInteger(runId) && runId > 0 && Number.isSafeInteger(attempt) && attempt > 0)
   assert.match(env.GITHUB_SHA || '', SHA); assert.equal(env.GITHUB_WORKFLOW_SHA, env.GITHUB_SHA)
+  let failedAttempt
   for (let prior = 1; prior < attempt; prior++) {
     const data = read(`actions/runs/${runId}/attempts/${prior}/jobs?per_page=100`)
     assert.equal(data.total_count, data.jobs.length, 'Incomplete prior crate jobs')
@@ -871,8 +909,24 @@ function assertCrateCompilationAllowed(receipt, env, read) {
     const steps = job.steps.filter(step => step.name === 'Publish verified crates and complete the GitHub Release')
     assert.equal(steps.length, 1, 'Unknown prior crate compilation')
     assert.equal(steps[0].status, 'completed')
-    assert.equal(steps[0].conclusion, 'skipped', 'Prior crate compilation started; require its retained signed original')
+    if (steps[0].conclusion === 'skipped') continue
+    assert.equal(job.conclusion, 'failure')
+    assert.equal(steps[0].conclusion, 'failure')
+    failedAttempt = prior
   }
+  if (failedAttempt) assert.ok(release && receipt.uploadInterruption,
+    'Prior crate compilation started; require its retained signed original and terminal upload checkpoint')
+  if (!release) return
+  assert.ok(Number.isSafeInteger(release.id) && release.id > 0 && !receipt.completed)
+  assertDraftReservation(release, release.id, receipt)
+  const publisher = { releaseId: release.id, workflowRevision: env.GITHUB_WORKFLOW_SHA,
+    runId: env.GITHUB_RUN_ID, runAttempt: attempt }
+  if (Object.hasOwn(receipt, 'uploadInterruption')) {
+    assert.ok(failedAttempt && receipt.uploadInterruption, 'Missing failed crate publisher')
+    assert.deepEqual(receipt.uploadInterruption, uploadInterruption(receipt,
+      { ...publisher, runAttempt: failedAttempt }, receipt.uploadInterruption.crate), 'Wrong interrupted publisher')
+  }
+  return publisher
 }
 
 async function prepareFrozenCrateOriginal(expected, assets, { load, compile, persist }) {
@@ -973,8 +1027,13 @@ function makeVerifiedContext(env, repository, sourceRevision, run, automatic, re
     ? () => require('./release-source.cjs').frozenGuard(JSON.parse(env.SOURCE_VALIDATION), env)
     : () => assertCurrentMain(repository, sourceRevision) : async () => {}
   const write = (action) => currentMainWrite(guard, action)
+  const { GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GITHUB_SHA, GITHUB_WORKFLOW_SHA } = env
   const context = { automatic, identity, frontendBytes, crates, receiptFile, timing,
     ...(frozen ? { publisherRunId: recovery ? recovery.receipt.publisherRunId : env.GITHUB_RUN_ID } : {}),
+    ...(frozen && !recovery ? { cratePublisher: {
+      env: { GITHUB_RUN_ID, GITHUB_RUN_ATTEMPT, GITHUB_SHA, GITHUB_WORKFLOW_SHA },
+      read: route => github(repository, route),
+    } } : {}),
     assertCurrentMain: guard,
     ciRun: run.html_url,
     releases: async () => paginated('releases?per_page=100'),
@@ -1054,10 +1113,11 @@ function makeVerifiedContext(env, repository, sourceRevision, run, automatic, re
       const response = await readRegistry(`https://crates.io/api/v1/crates/${name}/${version}`, true)
       return response ? (await response.json()).version : null
     },
-    package: async (name, version, expected, release) => {
+    package: async (name, version, expected, release, receipt) => {
       const filename = `${name}-${version}.crate`
       if (frozen) {
         const current = await timing.span(name, 'retained_lookup', () => github(repository, 'releases/' + release.id))
+        if (!recovery) assertDraftReservation(current, release.id, receipt)
         const assets = current.assets.filter(asset => asset.name === filename), file = path.join(directory, filename)
         const seal = bytes => {
           const metadata = require('./release-cargo-upload.cjs').describeArchive(bytes, name, version)
@@ -1073,10 +1133,8 @@ function makeVerifiedContext(env, repository, sourceRevision, run, automatic, re
             const reservation = authenticateReceipt(readBodyReceipt(current), env.BAMBOO_RELEASE_SIGNING_KEY)
             validateReceipt(reservation, identity, crates, version)
             assert.equal(reservation.packageChecksums[name], expected, 'Crate checksum advanced; reread the signed reservation')
-            await timing.span(name, 'preparation_authority', async () => {
-              if (recovery) await recovery.beforeCompile(name, reservation, context)
-              else assertCrateCompilationAllowed(reservation, env, route => github(repository, route))
-            })
+            if (recovery) await timing.span(name, 'preparation_authority', () =>
+              recovery.beforeCompile(name, reservation, context))
             assert.ok(!fs.existsSync(file), 'Unexplained crate original in scratch; do not rebuild')
             await timing.span(name, 'verification_compile', () =>
               command(['cargo', 'package', '--locked', '--allow-dirty', '-p', name])) // One isolated verification compile.
