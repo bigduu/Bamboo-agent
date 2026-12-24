@@ -40,11 +40,12 @@ struct Pipe {
     learning: Option<LearningCapabilities>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum LearningCapabilities {
     Legacy,
     Guarded,
     Applicability,
+    Validation,
 }
 
 #[derive(Debug, PartialEq)]
@@ -351,10 +352,12 @@ impl Client {
         let reply = Self::exchange(slot, &frame).await?;
         let supported = match Self::decode::<Value>(reply) {
             Ok(caps) if caps["feedback_generation"] == 1 => {
-                if caps["lesson_applicability"] == 1 {
-                    LearningCapabilities::Applicability
-                } else {
+                if caps["lesson_applicability"] != 1 {
                     LearningCapabilities::Guarded
+                } else if caps["lesson_validation"] == 1 {
+                    LearningCapabilities::Validation
+                } else {
+                    LearningCapabilities::Applicability
                 }
             }
             Err(e)
@@ -397,9 +400,15 @@ impl Client {
         args: impl Serialize,
     ) -> io::Result<Vec<u8>> {
         let method = match method {
+            "propose_correction" | "lesson_validation" | "record_lesson_check"
+                if self.learning_capabilities(slot).await? < LearningCapabilities::Validation =>
+            {
+                return Err(io::ErrorKind::Unsupported.into())
+            }
+            "propose_correction" => "reflect_guarded",
             "set_lesson_examples" | "preview_lesson"
                 if self.learning_capabilities(slot).await?
-                    != LearningCapabilities::Applicability =>
+                    < LearningCapabilities::Applicability =>
             {
                 return Err(io::ErrorKind::Unsupported.into())
             }

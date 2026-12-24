@@ -55,7 +55,7 @@ impl MemoryStore {
 }
 
 impl GuardedReflection {
-    fn validate(self, id: Option<&str>) -> io::Result<Self> {
+    pub(super) fn validate(self, id: Option<&str>) -> io::Result<Self> {
         if self.generation.trim().is_empty()
             || self.reflection.id.trim().is_empty()
             || id.is_some_and(|id| id != self.reflection.id)
