@@ -4097,3 +4097,186 @@ async fn observation_receipt_can_overlap_read_but_failure_blocks_the_next_reques
         assert_eq!(provider.requested_messages.lock().await.len(), 1);
     }).await.expect("Read blocked on observation usage");
 }
+
+#[tokio::test]
+async fn child_outcome_at_read_checkpoint_replans_before_the_next_dispatch() {
+    run_team_read_checkpoint(false).await;
+}
+
+#[tokio::test]
+async fn child_outcome_at_read_checkpoint_respects_cancellation() {
+    run_team_read_checkpoint(true).await;
+}
+
+async fn run_team_read_checkpoint(cancel_during_save: bool) {
+    use bamboo_domain::{
+        RootActorRuntimeWrite, RuntimeSessionPersistence, SessionChildOutcome, SessionMessageBody,
+        SessionMessageEnvelope, SessionMessageId, SessionMessageKind, SessionMessageSource,
+    };
+    struct ChildArrival {
+        inner: Arc<dyn RuntimeSessionPersistence>,
+        delivered: std::sync::atomic::AtomicBool,
+        stop: Option<CancellationToken>,
+    }
+    #[async_trait]
+    impl RuntimeSessionPersistence for ChildArrival {
+        fn root_actor_writer(&self) -> Option<RootActorRuntimeWrite> {
+            self.inner.root_actor_writer()
+        }
+        async fn save_runtime_session(&self, session: &mut Session) -> std::io::Result<()> {
+            self.inner.save_runtime_session(session).await
+        }
+        async fn checkpoint_runtime_session(&self, session: &mut Session) -> std::io::Result<()> {
+            if session
+                .messages
+                .last()
+                .and_then(|m| m.tool_call_id.as_deref())
+                == Some("team-read")
+                && !self
+                    .delivered
+                    .swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                let event = SessionMessageEnvelope {
+                    id: SessionMessageId::new(),
+                    source: SessionMessageSource::Runtime {
+                        subsystem: "child_completion_coordinator".into(),
+                    },
+                    target_session_id: session.id.clone(),
+                    kind: SessionMessageKind::ChildOutcome,
+                    body: SessionMessageBody::ChildOutcome(SessionChildOutcome {
+                        child_session_id: "member".into(),
+                        status: "completed".into(),
+                        result: Some("member-finished-4768".into()),
+                        error: None,
+                        provider_message: None,
+                    }),
+                    created_at: Utc::now(),
+                    thread_id: None,
+                    in_reply_to: None,
+                    attempt: None,
+                    correlation_id: Some("child_completion:member".into()),
+                };
+                session.add_message(event.to_provider_message().unwrap());
+                session.add_message(Message::user("new input during team read"));
+                if let Some(stop) = &self.stop {
+                    stop.cancel();
+                }
+            }
+            self.inner.checkpoint_runtime_session(session).await
+        }
+    }
+
+    let mut session = Session::new("team-read-root", "test-model");
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    session.set_workspace_path_meta(path.to_string_lossy().into_owned());
+    let input = path.join("file");
+    std::fs::write(&input, "file content").unwrap();
+    let call = |id: &str, name: &str, args: serde_json::Value| bamboo_agent_core::tools::ToolCall {
+        id: id.into(),
+        tool_type: "function".into(),
+        function: FunctionCall {
+            name: name.into(),
+            arguments: args.to_string(),
+        },
+    };
+    session.add_message(Message::user("start a team"));
+    session.add_message(Message::assistant(
+        "",
+        Some(vec![call(
+            "launch",
+            "SubAgent",
+            serde_json::json!({"intent":"chat","message":"check billing"}),
+        )]),
+    ));
+    let mut receipt = Message::tool_result(
+        "launch",
+        r#"{"actor_id":"member","observed_status":"running_in_background"}"#,
+    );
+    receipt.metadata = Some(serde_json::json!({"tool_name":"SubAgent"}));
+    session.add_message(receipt);
+    let root = PersistedUsageRoot::new(&session).await;
+    let stop = CancellationToken::new();
+    let persistence = Arc::new(ChildArrival {
+        inner: root.binding.persistence.clone(),
+        delivered: Default::default(),
+        stop: cancel_during_save.then(|| stop.clone()),
+    });
+    let provider = Arc::new(MetricsQueueProvider {
+        queue: Mutex::new(vec![
+            vec![
+                Ok(LLMChunk::ToolCalls(vec![call(
+                    "team-read",
+                    "Read",
+                    serde_json::json!({"file_path":input}),
+                )])),
+                Ok(LLMChunk::Done),
+            ],
+            vec![
+                Ok(LLMChunk::Token("team answer".into())),
+                Ok(LLMChunk::Done),
+            ],
+        ]),
+        requested_messages: Mutex::new(Vec::new()),
+    });
+    let config = AgentLoopConfig {
+        permission_mode: Some(bamboo_domain::PermissionMode::BypassPermissions),
+        persistence: Some(persistence.clone()),
+        storage: Some(root.store.clone()),
+        guidance_active_run_id: Some(root.binding.owner.fence.run_id.clone()),
+        model_name: Some("test-model".into()),
+        ..Default::default()
+    };
+    let (events, _rx) = mpsc::channel(128);
+    let result = super::run_agent_loop_with_config(
+        &mut session,
+        "read and check".into(),
+        events,
+        provider.clone(),
+        Arc::new(bamboo_tools::BuiltinToolExecutor::new()),
+        stop,
+        config,
+    )
+    .await;
+    assert!(persistence
+        .delivered
+        .load(std::sync::atomic::Ordering::SeqCst));
+    let requests = provider.requested_messages.lock().await;
+    if cancel_during_save {
+        assert_eq!(requests.len(), 1);
+        assert!(!session.messages.iter().any(|m| m.content == "team answer"));
+        return;
+    }
+    result.expect("concurrent Child completion must replan this Root observation");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(
+        requests[1]
+            .iter()
+            .filter(|m| m.content == "new input during team read")
+            .count(),
+        1
+    );
+    assert_eq!(
+        requests[1]
+            .iter()
+            .filter(|m| m.content.contains("member-finished-4768"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        session
+            .messages
+            .iter()
+            .filter(|m| m.tool_call_id.as_deref() == Some("team-read"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        session
+            .messages
+            .iter()
+            .filter(|m| m.content == "team answer")
+            .count(),
+        1
+    );
+}

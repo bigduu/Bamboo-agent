@@ -68,6 +68,33 @@ pub(super) enum RequestChange {
     Unchanged,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CheckpointFit {
+    Rebuild,
+    Reusable,
+    TeamObservation,
+}
+
+fn same_observation_request(before: &Session, committed: &Session) -> bool {
+    before.id == committed.id
+        && before.created_at == committed.created_at
+        && before.kind == committed.kind
+        && before.model == committed.model
+        && before.model_ref == committed.model_ref
+        && before.host_run_id() == committed.host_run_id()
+        && before
+            .agent_runtime_state
+            .as_ref()
+            .map(|state| &state.run_id)
+            == committed
+                .agent_runtime_state
+                .as_ref()
+                .map(|state| &state.run_id)
+        && before.conversation_reset == committed.conversation_reset
+        && before.provider_transcript == committed.provider_transcript
+        && committed.messages.starts_with(&before.messages)
+}
+
 impl RequestDraft<'_> {
     pub(super) fn accept(&mut self) {
         self.prior = None;
@@ -75,11 +102,18 @@ impl RequestDraft<'_> {
     pub(super) async fn checkpoint(
         &mut self,
         writer: &dyn RuntimeSessionPersistence,
-        reusable_fit: bool,
+        fit: CheckpointFit,
     ) -> std::io::Result<RequestChange> {
         let mut candidate = Box::new(self.session.clone());
         writer.checkpoint_runtime_session(&mut candidate).await?;
-        let change = request_change(self.session, &candidate, reusable_fit);
+        if fit == CheckpointFit::TeamObservation
+            && !same_observation_request(self.session, &candidate)
+        {
+            return Err(std::io::Error::other(
+                "team observation request was replaced",
+            ));
+        }
+        let change = request_change(self.session, &candidate, fit != CheckpointFit::Rebuild);
         *self.session = *candidate;
         self.accept();
         Ok(change)
@@ -152,7 +186,7 @@ mod tests {
                 let mut draft = RequestDraft::begin(&mut live);
                 draft.session.model_context_state = Some(Default::default());
                 activate(draft.session);
-                let mut saving = Box::pin(draft.checkpoint(&outcome, true));
+                let mut saving = Box::pin(draft.checkpoint(&outcome, CheckpointFit::Reusable));
                 match outcome {
                     Outcome::Wait => assert!(futures::poll!(&mut saving).is_pending()),
                     _ => assert!(saving.await.is_err()),
@@ -165,7 +199,10 @@ mod tests {
             let mut draft = RequestDraft::begin(&mut live);
             draft.session.model_context_state = Some(Default::default());
             assert_eq!(
-                draft.checkpoint(&Outcome::Commit, true).await.unwrap(),
+                draft
+                    .checkpoint(&Outcome::Commit, CheckpointFit::Reusable)
+                    .await
+                    .unwrap(),
                 RequestChange::Transcript
             );
         }
@@ -173,6 +210,41 @@ mod tests {
         assert_eq!(live.messages[0].id, id);
         assert_eq!(live.messages[0].content, "changed in place");
         assert_eq!(live.title, "adopted");
+    }
+
+    #[tokio::test]
+    async fn team_reprepare_rejects_an_in_place_edit_before_adoption() {
+        let mut live = Session::new("parent", "model");
+        live.add_message(Message::user("original"));
+        let mut draft = RequestDraft::begin(&mut live);
+        let error = draft
+            .checkpoint(&Outcome::Commit, CheckpointFit::TeamObservation)
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("team observation request was replaced"));
+        assert_eq!(draft.session.messages[0].content, "original");
+    }
+
+    #[test]
+    fn team_reprepare_preserves_only_an_append_to_the_same_request() {
+        let mut live = Session::new("parent", "model");
+        live.add_message(Message::user("original"));
+        let mut appended = live.clone();
+        appended.add_message(Message::user("pending user input"));
+        assert!(same_observation_request(&live, &appended));
+        for edit in [
+            |s: &mut Session| s.messages[0].content = "changed".into(),
+            |s: &mut Session| s.created_at += chrono::Duration::seconds(1),
+            |s: &mut Session| s.id = "other".into(),
+            |s: &mut Session| s.model = "other".into(),
+            activate,
+        ] {
+            let mut changed = appended.clone();
+            edit(&mut changed);
+            assert!(!same_observation_request(&live, &changed));
+        }
     }
 
     #[test]
