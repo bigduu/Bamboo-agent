@@ -346,6 +346,72 @@ mod tests {
     }
 
     #[test]
+    fn drift_reports_changed_and_added_sections_before_removals_in_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new("mixed", "model");
+        let observe = |session: &mut Session, sections: &[StablePrefixSection]| {
+            record_prefix_drift(session, Some(dir.path()), sections);
+        };
+        observe(&mut session, &[section("gone", "旧"), section("base", "a")]);
+        let current = [section("base", "b"), section("added", "好")];
+        observe(&mut session, &current);
+        let path = dir.path().join(DRIFT_SUBDIR).join("mixed");
+        let read = |file: &str| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(path.join(file)).unwrap()).unwrap()
+        };
+        let report = read("round-2.json");
+        assert_eq!(report["changed_total_old_len"], 4);
+        assert_eq!(report["changed_total_new_len"], 4);
+        assert_eq!(report["changed_total_delta"], 0);
+        assert_eq!(report["any_shrunk"], true);
+        let changes = &report["sections"];
+        assert_eq!(changes[0]["name"], "base");
+        assert_eq!(changes[0]["delta"], 0);
+        assert_eq!(changes[0]["old_content"], "a");
+        assert_eq!(changes[0]["new_content"], "b");
+        assert_eq!(changes[1]["name"], "added");
+        assert_eq!(changes[1]["old_sha"], "");
+        assert_eq!(changes[1]["old_content"], serde_json::Value::Null);
+        assert_eq!(changes[1]["delta"], 3);
+        assert_eq!(changes[2]["name"], "gone");
+        assert_eq!(changes[2]["new_sha"], "");
+        assert_eq!(changes[2]["new_content"], serde_json::Value::Null);
+        assert_eq!(changes[2]["delta"], -3);
+        assert_eq!(
+            read("_last_sections.json"),
+            serde_json::json!([
+                {"name": "base", "content": "b"}, {"name": "added", "content": "好"}
+            ])
+        );
+        observe(&mut session, &current);
+        assert!(!path.join("round-3.json").exists());
+    }
+
+    #[test]
+    fn dump_cap_stops_files_but_keeps_tracking_the_latest_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = Session::new("capped", "model");
+        session.metadata.insert(DUMP_COUNT_KEY.into(), "19".into());
+        record_prefix_drift(&mut session, None, &[section("base", "one")]);
+        record_prefix_drift(&mut session, Some(dir.path()), &[section("base", "two")]);
+        let path = dir.path().join(DRIFT_SUBDIR).join("capped");
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(path.join("round-2.json")).unwrap()).unwrap();
+        assert_eq!(report["old_content_available"], false);
+        assert_eq!(
+            report["sections"][0]["old_content"],
+            serde_json::Value::Null
+        );
+        let before = session.metadata[STATE_KEY].clone();
+        record_prefix_drift(&mut session, Some(dir.path()), &[section("base", "three")]);
+        assert_ne!(session.metadata[STATE_KEY], before);
+        assert_eq!(session.metadata[OBS_ROUND_KEY], "3");
+        assert_eq!(session.metadata[DUMP_COUNT_KEY], "20");
+        assert!(!path.join("round-3.json").exists());
+        assert!(!path.join("session-3.json").exists());
+    }
+
+    #[test]
     fn shrink_is_detected_and_recorded_with_old_and_new_content() {
         let dir = std::env::temp_dir().join("bamboo-prefix-drift-shrink-test");
         let _ = std::fs::remove_dir_all(&dir);
