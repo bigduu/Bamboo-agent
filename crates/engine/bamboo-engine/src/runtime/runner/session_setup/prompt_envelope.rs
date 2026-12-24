@@ -1,29 +1,11 @@
 use bamboo_agent_core::tools::{ToolExecutionSessionFlags, ToolSchema};
 use bamboo_agent_core::{
-    ContextBlock, ContextBlockPriority, ContextBlockStability, ContextBlockType, Message, Session,
+    ContextBlock, ContextBlockPriority, ContextBlockStability, ContextBlockType, Session,
 };
 use bamboo_domain::{
     CapabilityLoadingMode, PermissionMode, SessionKind, DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
     SESSION_COORDINATION_TOOL_NAME,
 };
-
-#[derive(Debug, Clone)]
-pub struct StablePromptFrame {
-    pub stable_instructions: String,
-    pub stable_prefix_messages: Vec<Message>,
-}
-
-impl StablePromptFrame {
-    pub fn new(
-        stable_instructions: impl Into<String>,
-        stable_prefix_messages: Vec<Message>,
-    ) -> Self {
-        Self {
-            stable_instructions: stable_instructions.into(),
-            stable_prefix_messages,
-        }
-    }
-}
 
 /// Tell the model which authoritative Session is executing this request.
 ///
@@ -968,7 +950,7 @@ pub(crate) fn build_conversation_summary_context_block(session: &Session) -> Opt
 mod tests {
     use super::*;
     use bamboo_agent_core::agent::types::{TaskItem, TaskItemStatus, TaskList};
-    use bamboo_agent_core::Role;
+    use bamboo_agent_core::{Message, Role};
     use chrono::Utc;
 
     #[test]

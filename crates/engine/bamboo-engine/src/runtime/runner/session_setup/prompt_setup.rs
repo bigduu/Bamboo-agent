@@ -1,6 +1,5 @@
 use std::collections::BTreeSet;
 
-use super::prompt_envelope::StablePromptFrame;
 use crate::runtime::config::AgentLoopConfig;
 use bamboo_agent_core::tools::ToolSchema;
 use bamboo_agent_core::{
@@ -309,82 +308,53 @@ fn instruction_context_from_session(session: &Session) -> Option<String> {
         .and_then(crate::runtime::context::instruction::build_instruction_prompt_context)
 }
 
-/// One labeled assembly segment captured alongside the stable frame.
-///
-/// The runner relocates session-variable segments into typed context blocks and
-/// retains only the actual cacheable segments for prefix-drift diagnostics.
 #[derive(serde::Serialize)]
 pub(crate) struct StablePrefixSection {
     pub name: &'static str,
     pub content: String,
 }
 
-/// Build the invariant prompt frame plus the per-section material used by the
-/// typed request assembler. `StablePromptFrame::stable_instructions` contains
-/// only base identity and core directives; mutable project/workspace/instruction
-/// material never enters that string, even as an intermediate representation.
-pub(crate) fn build_stable_prompt_frame_with_sections<'a>(
+pub(crate) struct StablePromptFrame {
+    pub base: String,
+    pub core_directives: String,
+    pub tool_guide: String,
+}
+
+impl StablePromptFrame {
+    pub fn instructions(&self) -> String {
+        append_core_agent_directives(&self.base, &self.core_directives)
+    }
+
+    pub fn into_sections(self) -> [StablePrefixSection; 3] {
+        [
+            ("base", self.base),
+            ("core_directives", self.core_directives),
+            ("tool_guide", self.tool_guide),
+        ]
+        .map(|(name, content)| StablePrefixSection { name, content })
+    }
+}
+
+pub(crate) fn build_stable_prompt_frame<'a>(
     session: &Session,
     config: &AgentLoopConfig,
     tool_schemas: &[ToolSchema],
     exposed: impl IntoIterator<Item = &'a ToolSchema>,
     activated_discoverable_tools: &BTreeSet<String>,
-) -> (StablePromptFrame, Vec<StablePrefixSection>) {
-    let raw_base_prompt = resolve_base_prompt_for_language(config, session).to_string();
-    let env_context = crate::runtime::context::build_env_prompt_context();
-    // Base identity and the framework-invariant operating directives are kept as
-    // SEPARATE structured sections (`base` / `core_directives`) so downstream
-    // assembly can emit them as discrete content blocks instead of one glued
-    // string. Their folded form is the only content allowed in the legacy
-    // `stable_instructions` compatibility field.
-    let base_only = normalize_base_prompt(&raw_base_prompt);
-    let core_directives = crate::runtime::context::CORE_AGENT_DIRECTIVES.to_string();
-    let base_prompt = append_core_agent_directives(&base_only, &core_directives);
-
-    let skill_context = session
-        .metadata
-        .get("skill.context")
-        .map(String::as_str)
-        .unwrap_or_default();
-
-    let tool_guide_context = build_tool_guide_context(
-        config,
-        tool_schemas,
-        exposed,
-        &raw_base_prompt,
-        session,
-        activated_discoverable_tools,
-    );
-
-    let stable_instructions = base_prompt;
-
-    let sections = vec![
-        StablePrefixSection {
-            name: "base",
-            content: base_only,
-        },
-        StablePrefixSection {
-            name: "core_directives",
-            content: core_directives,
-        },
-        StablePrefixSection {
-            name: "env",
-            content: env_context.unwrap_or_default(),
-        },
-        StablePrefixSection {
-            name: "skill",
-            content: skill_context.to_string(),
-        },
-        StablePrefixSection {
-            name: "tool_guide",
-            content: tool_guide_context,
-        },
-    ];
-
-    (
-        StablePromptFrame::new(stable_instructions, Vec::new()),
-        sections,
-    )
+) -> StablePromptFrame {
+    let raw_base = resolve_base_prompt_for_language(config, session);
+    StablePromptFrame {
+        base: normalize_base_prompt(raw_base),
+        core_directives: crate::runtime::context::CORE_AGENT_DIRECTIVES.to_owned(),
+        tool_guide: build_tool_guide_context(
+            config,
+            tool_schemas,
+            exposed,
+            raw_base,
+            session,
+            activated_discoverable_tools,
+        ),
+    }
 }
 
 pub(crate) fn build_tool_guide_context<'a>(
