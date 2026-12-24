@@ -341,14 +341,10 @@ pub(crate) async fn resolve_prior_chat(
         return None;
     }
     let parent = &current;
-    let tail = parent
-        .messages
-        .iter()
-        .rev()
-        .take(MAX_CANDIDATES)
-        .take_while(|m| m.role == Role::Tool)
-        .count();
-    let (assistant, prefix) = parent.messages[..parent.messages.len() - tail].split_last()?;
+    // The tool batch can be wider than the roster preview. Stop at the first
+    // non-tool message so we never cross into an earlier assistant turn.
+    let end = parent.messages.iter().rposition(|m| m.role != Role::Tool)?;
+    let (assistant, prefix) = parent.messages[..=end].split_last()?;
     if assistant.role != Role::Assistant || assistant.compressed {
         return None;
     }
@@ -647,6 +643,43 @@ mod tests {
         // Explicit actor IDs retain the existing correction semantics.
         assert!(send(&port, &parent, "west").await.is_ok());
         assert_eq!(port.deliveries.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn prior_chat_after_a_wide_result_suffix_stays_in_the_same_batch() {
+        let (mut parent, child) = fixture();
+        let mut port = Port {
+            parent: None,
+            child,
+            busy: false,
+            unavailable: false,
+            deliveries: Default::default(),
+        };
+        let hint = reusable_team(&port, &parent).await.pop().unwrap();
+        let mut reads = Vec::new();
+        let mut results = Vec::new();
+        for index in 0..6 {
+            let id = format!("read-{index}");
+            let mut read = call(&id, "");
+            read.function.name = "Read".into();
+            read.function.arguments = json!({"file_path": format!("part-{index}")}).to_string();
+            reads.push(read);
+            let mut result = Message::user("ok");
+            result.role = Role::Tool;
+            result.tool_call_id = Some(id);
+            results.push(result);
+        }
+        reads.push(call("chat", &hint.target));
+        parent.add_message(Message::assistant("", Some(reads)));
+        for result in results {
+            parent.add_message(result);
+        }
+        for valid in [true, false] {
+            port.parent = Some(parent.clone());
+            let resolved = resolve_prior_chat(&port, &parent, &hint.target, "next", "chat").await;
+            assert_eq!(resolved.is_some(), valid);
+            parent.add_message(Message::user("new request"));
+        }
     }
 
     #[tokio::test]
