@@ -219,7 +219,7 @@ pub(super) fn parameters_schema() -> Value {
             "max_total_secs":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"New local Bamboo chat Worker only. May shorten the Host total per run. Omit for Host limit. Idle timeout unchanged."},
             "write_paths":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","maxLength":512},"description":"Declare known workspace-relative write paths for a new chat Worker. Overlap defers launch. Grants no permissions."},
             "intent": {"type":"string", "enum":["chat","inspect","control","ask_parent","wait"], "description":"Default chat. For wait omit message, role, model and reply_to. Child-only ask_parent suspends for the canonical parent's answer to a bounded question in message."},
-            "target": {"type":"string", "description":"Exact logical Child ActorId. Chat continues or corrects it. Omit to create. Control requires target. Wait for one direct Child or omit for all active children. For commands use write_stdin with session_id from exec_command."},
+            "target": {"type":"string", "description":"Child ActorId. For related chat prefer shown prior/... now without role. Omit to create. Control needs ID. Wait by ID or omit for all. For commands use write_stdin with session_id from exec_command."},
             "role": {
                 "type": "string",
                 "description": concat!(
@@ -395,6 +395,16 @@ pub(super) fn normalize(mut args: Value) -> Result<NormalizedCall, ToolError> {
         if role.trim().is_empty() || role.trim() != role || role.len() > 128 {
             return Err(invalid("role must be an exact non-empty catalog name"));
         }
+    }
+    if parsed.intent != Intent::Chat
+        && parsed
+            .target
+            .as_deref()
+            .is_some_and(|target| target.starts_with("prior/"))
+    {
+        return Err(invalid(
+            "A prior/ target is for related chat only. Use the Child ActorId from its receipt.",
+        ));
     }
     if parsed.target.as_ref().is_some_and(|target| {
         target.trim().is_empty() || target.trim() != target || target.len() > 128
@@ -1716,6 +1726,30 @@ mod tests {
         let inspect = normalize(json!({"intent":"inspect", "target":"child"})).unwrap();
         assert_eq!(inspect.args["action"], "get");
         assert_eq!(inspect.projection, Some(Projection::Overview));
+    }
+
+    #[test]
+    fn prior_team_route_is_only_an_explicit_compact_followup() {
+        let alias = "prior/1234567890abcdef";
+        let request = normalize(json!({"target":alias,"message":"next"})).unwrap();
+        assert_eq!(
+            request.args,
+            json!({"action":"send_message","child_session_id":alias,"message":"next"})
+        );
+        for invalid in [
+            json!({"intent":"wait","target":alias}),
+            json!({"intent":"inspect","target":alias}),
+            json!({"intent":"control","target":alias,"message":"retry"}),
+            json!({"target":alias,"role":"worker","message":"next"}),
+            json!({"target":alias,"max_total_secs":10,"message":"next"}),
+            json!({"target":alias,"write_paths":["file"],"message":"next"}),
+        ] {
+            assert!(normalize(invalid).is_err());
+        }
+        assert_eq!(
+            normalize(json!({"message":"next"})).unwrap().args["action"],
+            "create"
+        );
     }
 
     #[test]

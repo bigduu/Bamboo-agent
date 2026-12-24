@@ -2847,6 +2847,18 @@ fn commit_tool_call_checkpoint(
     } else {
         // Keep usable calls adjacent to their results, including when native
         // replay replaces their assistant. Commit both messages as one unit.
+        // Bind the synthetic row from this Assistant. The user row alone
+        // must not be able to opt into mixed-checkpoint handling.
+        if let Some(metadata) = assistant
+            .metadata
+            .get_or_insert_with(|| serde_json::json!({}))
+            .as_object_mut()
+        {
+            metadata.insert(
+                "invalid_tool_notice_id".into(),
+                serde_json::json!(failure_message.id),
+            );
+        }
         let previous_updated_at = session.updated_at;
         session.add_message(failure_message);
         if let Err(error) = commit_assistant_message(session, assistant, native_items) {
@@ -9734,6 +9746,10 @@ mod tests {
         .unwrap();
         assert_eq!(mixed.messages[0].role, bamboo_agent_core::Role::User);
         assert_eq!(mixed.messages[1].id, anchor);
+        assert_eq!(
+            mixed.messages[1].metadata.as_ref().unwrap()["invalid_tool_notice_id"],
+            mixed.messages[0].id
+        );
         assert_eq!(
             mixed.provider_transcript.groups()[0].anchor_message_id(),
             anchor
