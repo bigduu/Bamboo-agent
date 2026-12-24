@@ -37,7 +37,14 @@ struct Pipe {
     child: Child,
     output: BufReader<ChildStdout>,
     installation: Installation,
-    guarded_learning: Option<bool>,
+    learning: Option<LearningCapabilities>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LearningCapabilities {
+    Legacy,
+    Guarded,
+    Applicability,
 }
 
 #[derive(Debug, PartialEq)]
@@ -240,7 +247,7 @@ impl Client {
             child,
             output,
             installation,
-            guarded_learning: None,
+            learning: None,
         })
     }
 
@@ -333,25 +340,38 @@ impl Client {
 
     // Cache only for the lifetime of one verified pipe. A replacement
     // installation must negotiate again, including after a downgrade.
-    async fn guarded(&self, slot: &mut Option<Pipe>) -> io::Result<bool> {
-        if let Some(supported) = slot.as_ref().and_then(|p| p.guarded_learning) {
+    async fn learning_capabilities(
+        &self,
+        slot: &mut Option<Pipe>,
+    ) -> io::Result<LearningCapabilities> {
+        if let Some(supported) = slot.as_ref().and_then(|p| p.learning) {
             return Ok(supported);
         }
         let frame = self.frame("learning_capabilities", [] as [u8; 0])?;
         let reply = Self::exchange(slot, &frame).await?;
         let supported = match Self::decode::<Value>(reply) {
-            Ok(caps) if caps["feedback_generation"] == 1 => true,
+            Ok(caps) if caps["feedback_generation"] == 1 => {
+                if caps["lesson_applicability"] == 1 {
+                    LearningCapabilities::Applicability
+                } else {
+                    LearningCapabilities::Guarded
+                }
+            }
             Err(e)
                 if e.kind() == io::ErrorKind::InvalidInput
                     && e.to_string() == "unsupported host-v1 operation" =>
             {
-                false
+                LearningCapabilities::Legacy
             }
             Err(e) => return Err(e),
             _ => return Err(io::ErrorKind::Unsupported.into()),
         };
-        slot.as_mut().expect("complete reply").guarded_learning = Some(supported);
+        slot.as_mut().expect("complete reply").learning = Some(supported);
         Ok(supported)
+    }
+
+    async fn guarded(&self, slot: &mut Option<Pipe>) -> io::Result<bool> {
+        Ok(self.learning_capabilities(slot).await? != LearningCapabilities::Legacy)
     }
 
     #[cfg(test)]
@@ -377,6 +397,12 @@ impl Client {
         args: impl Serialize,
     ) -> io::Result<Vec<u8>> {
         let method = match method {
+            "set_lesson_examples" | "preview_lesson"
+                if self.learning_capabilities(slot).await?
+                    != LearningCapabilities::Applicability =>
+            {
+                return Err(io::ErrorKind::Unsupported.into())
+            }
             "recall_lessons" if self.guarded(slot).await? => "recall_lessons_guarded",
             "reflect" if self.guarded(slot).await? => "reflect_guarded",
             "reflect_guarded" | "record_feedback_guarded" | "read_lesson"
@@ -595,7 +621,7 @@ echo '{"ok":42}'"#,
             child,
             output,
             installation,
-            guarded_learning: Some(false),
+            learning: Some(LearningCapabilities::Legacy),
         });
         let mut line = String::new();
         tokio::select! {
