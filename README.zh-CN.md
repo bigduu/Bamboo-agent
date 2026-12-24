@@ -85,11 +85,18 @@ curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://bigduu.g
 
 | 评测场景 | 实测结果 |
 | --- | --- |
+| [Nova 在 macOS 上的桌面操作](https://github.com/bigduu/Nova/blob/e308dc8c7f1598ef90a68bef8fae7024ebbadd84/README.zh-CN.md#macos-桌面操作实测) | 六组本地配对测试中，点击发送到创建应用进程的中位耗时从 3.97 秒降至 **0.97 秒**。并行启动有三次低于一秒。任务完成且回复通过核验的次数从 5/6 提升到 6/6。 |
 | [Terminal-Bench 2.1 本地子集](./docs/benchmarks/terminal-bench-2.1-2026-11-15/README.md) | 使用 DS Flash high 和自动权限，78 题通过 60 题（76.92%）。其中 51 题正常退出，9 题超时后通过验证。 |
 | [在 1,854 个 Rust 文件里做字面量 Grep 搜索](https://github.com/bigduu/Bamboo-agent/pull/3014) | P95 延迟从 2.07–2.35 秒降至 135–140 毫秒。 |
 | [从 2 万条模拟消息中读取首页 100 条](https://github.com/bigduu/Bamboo-agent/pull/3663) | 进程内热查询 50 次，P95 从 14.832 ms 降至 **0.143 ms**。含回放的冷读取耗时 60.402 ms，不含模型响应时间。 |
 
 [用 Harbor 评测班布](./docs/guides/GETTING_STARTED.md#evaluate-bamboo-with-harbor)
+
+### 使用 Nova 启动桌面应用
+
+当用户明确要求打开某个应用时，班布可以在 DeepSeek Flash 规划后续步骤的同时启动应用。[12 次实测](https://github.com/bigduu/Nova/blob/e308dc8c7f1598ef90a68bef8fae7024ebbadd84/docs/demos/desktop-task-macos.csv)中，请求准备的中位耗时从 1.41 秒降至 0.70 秒。模型首段输出仍需约 1.7 秒，六次并行启动都早于首段输出。
+
+测试在同一台 Mac 上使用班布开发构建，关闭模型思考，分别操作计算器、词典和 App Store。五组有完整窗口录屏的配对中，窗口首帧的中位耗时从 4.45 秒降至 1.61 秒。五组双方均成功的配对中，最终回复的中位耗时从 10.54 秒降至 9.40 秒。
 
 ### 本地记忆
 

@@ -2943,6 +2943,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             output_plan,
             required_tool,
             RoundToolDispatch {
+                desktop_error: None,
                 reads: Vec::new(),
                 mode: loading_mode,
                 catalog: effective_schemas.into_owned(),
@@ -3262,6 +3263,26 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         && !private_plan
         && !tools_disabled
         && !private_delivery_reply;
+    let desktop = frame
+        .output_limit_recovery
+        .and_then(|p| p.desktop)
+        .filter(|_| {
+            visible
+                && !resuming
+                && super::uses_sticky_fallback(tool_dispatch.mode)
+                && llm.native_transcript_protocol(model).is_none()
+                && required_tool.is_none()
+                && task_split.is_none()
+                && !standalone_discovery
+        });
+    // At this point the final request and its policy-checked wire catalog
+    // are frozen. Only the independently authorized launch can run in parallel.
+    let immediate = desktop
+        .filter(|_| observation_checkpoint.is_none() && previous_response_id.is_none())
+        .and_then(|d| {
+            super::super::desktop::Launch::immediate(session, tool_schemas).map(|l| (d, l))
+        });
+    let mut started_launch = None;
     let read_plan = frame
         .output_limit_recovery
         .and_then(|p| p.observation_tools)
@@ -3279,6 +3300,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                         .deadline
                         .finish(crate::runtime::context_compaction::recovery::Dispatch::Continuing);
                     super::image_request::chat(&completion);
+                    if desktop.is_some() {
+                        tracing::debug!(target:"bamboo_engine::runtime::runner::desktop",%session_id,"Nova provider request");
+                    }
                     let request = llm.chat_stream_ir(
                         &prepared_envelope.ir,
                         tool_schemas,
@@ -3314,6 +3338,30 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             ),
         ));
         tokio::pin!(bootstrap);
+        if let Some((executor, launch)) = immediate {
+            // A pre-launch snapshot cannot be offered for live replacement
+            // after the tool checkpoint. Cancellation still owns both futures.
+            drop(live_offer);
+            tracing::debug!(target:"bamboo_engine::runtime::runner::desktop",%session_id,"Nova explicit launch");
+            let (window, response) = tokio::join!(
+                executor.start(
+                    &launch,
+                    draft.session,
+                    config,
+                    llm,
+                    event_tx,
+                    &tool_dispatch,
+                    cancel_token
+                ),
+                async {
+                    let response = bootstrap.await;
+                    tracing::debug!(target:"bamboo_engine::runtime::runner::desktop",%session_id,"Nova provider ready");
+                    response
+                }
+            );
+            started_launch = Some((launch, window));
+            return response;
+        }
         if let Some(writer) = observation_checkpoint {
             let confirmed = async {
                 let change = draft
@@ -3442,9 +3490,17 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             // existing dispatch observer without committing a provider receipt.
             let _ = usage_guard.publish(usage_status(&error), None);
             observation.finish(crate::runtime::runner::telemetry_error_outcome(&error));
+            if started_launch.is_some() && !matches!(error, AgentError::Cancelled) {
+                return Err(AgentError::LLMNonRetryable(format!(
+                    "Stream failed after Nova launch: {error}"
+                )));
+            }
             return Err(error);
         }
     };
+    if desktop.is_some() && started_launch.is_none() {
+        tracing::debug!(target:"bamboo_engine::runtime::runner::desktop",%session_id,"Nova provider ready");
+    }
     // Use only the map produced by this accepted bootstrap. Filter visible
     // tokens before either realtime delivery or buffered transcript assembly.
     let stream = completion.masking_stream(timeout_context.observe_answer_before_masking(stream));
@@ -3590,25 +3646,90 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .and_then(|policy| policy.immediate_update)
         .and_then(|committed| StreamInterruption::for_session(session, config, committed));
     let update_control = update.as_ref().map(|_| StreamUpdateControl::default());
-    let consume = observation.scope(
-        crate::runtime::stream::handler::consume_llm_stream_for_round(
-            stream,
-            visible.then_some(event_tx),
-            cancel_token,
-            session_id,
-            &timeout_context,
-            update_control.as_ref(),
-            reads.as_deref_mut(),
-        ),
-    );
-    let stream_output_result =
-        if let Some((update, control)) = update.as_ref().zip(update_control.as_ref()) {
+    let stream: bamboo_llm::LLMStream = if desktop.is_some() {
+        let id = session.id.clone();
+        let mut pending = true;
+        Box::pin(stream.inspect(move |chunk| {
+            use bamboo_llm::LLMChunk;
+            if pending && matches!(chunk, Ok(LLMChunk::ToolCallsIndexed(_) | LLMChunk::ToolCalls(_) | LLMChunk::Token(_))) {
+                tracing::debug!(target:"bamboo_engine::runtime::runner::desktop",session_id=%id,"Nova first model delta");
+                pending = false;
+            }
+        }))
+    } else {
+        stream
+    };
+    let (stream, mut launch_rx) = if desktop.is_some() && started_launch.is_none() {
+        super::super::desktop::Launch::observe(session, tool_schemas, stream)
+    } else {
+        (stream, None)
+    };
+    let (stream_output_result, launched) = {
+        let consume = observation.scope(
+            crate::runtime::stream::handler::consume_llm_stream_for_round(
+                stream,
+                visible.then_some(event_tx),
+                cancel_token,
+                session_id,
+                &timeout_context,
+                update_control.as_ref(),
+                reads.as_deref_mut(),
+            ),
+        );
+        tokio::pin!(consume);
+        // Pause at the first verified app token. Keep consuming the same provider
+        // response concurrently with the ordinary checkpointed tool execution.
+        let first = async {
+            if let Some(rx) = launch_rx.as_mut() {
+                tokio::select! {
+                    biased;
+                    result=rx=>if let Ok(launch)=result{return Err(launch)},
+                    output=&mut consume=>return Ok(output),
+                }
+            }
+            Ok((&mut consume).await)
+        };
+        let first = if let Some((update, control)) = update.as_ref().zip(update_control.as_ref()) {
             update
-                .drive(consume, session, config, cancel_token, control)
+                .drive(first, session, config, cancel_token, control)
                 .await?
         } else {
-            consume.await
+            first.await
         };
+        match first {
+            Ok(output) => {
+                if started_launch.is_some() {
+                    tracing::info!(target:"bamboo_engine::runtime::runner::desktop",%session_id,"Nova argument stream finished");
+                }
+                (output, started_launch)
+            }
+            Err(launch) => {
+                if cancel_token.is_cancelled()
+                    || update.as_ref().is_some_and(StreamInterruption::committed)
+                {
+                    return Err(AgentError::Cancelled);
+                }
+                let d = desktop.expect("launch observer requires a dispatch context");
+                let (window, output) = tokio::join!(
+                    d.start(
+                        &launch,
+                        session,
+                        config,
+                        llm,
+                        event_tx,
+                        &tool_dispatch,
+                        cancel_token
+                    ),
+                    async {
+                        let output = (&mut consume).await;
+                        tracing::info!(target:"bamboo_engine::runtime::runner::desktop",%session_id,"Nova argument stream finished");
+                        output
+                    }
+                );
+                (output, Some((launch, window)))
+            }
+        }
+    };
     if observation.is_recording() {
         if let Some((typed_text, full_json)) = completion.gemini_decode_counts() {
             observation.gemini_decode_counts(typed_text, full_json);
@@ -3655,6 +3776,14 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                         .await;
                 }
                 return Err(failure.error);
+            }
+            if launched.is_some() {
+                return Err(match failure.error {
+                    AgentError::Cancelled => AgentError::Cancelled,
+                    _ => AgentError::LLMNonRetryable(
+                        "Stream interrupted after launch. Stopped before input.".into(),
+                    ),
+                });
             }
             // A generic SSE/body error is no safer to replay than a watchdog
             // expiry once text, reasoning or a tool-call delta was observed.
@@ -3763,6 +3892,14 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         }
     };
 
+    if let Some((launch, window)) = launched {
+        // The provider completed even when the launch was cancelled or the
+        // final call changed. Settle its receipt and return the original error
+        // alongside the attempt usage, before admission of any further input.
+        tool_dispatch.desktop_error = window
+            .and_then(|window| launch.bind(&mut stream_output.tool_calls, window))
+            .err();
+    }
     let finish_reason = completion.finish_reason();
     let incomplete_recovery = recovery.is_some() && !completion.has_recovery_completion();
     let (status, outcome) =
@@ -3777,7 +3914,8 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                 bamboo_infrastructure::telemetry::Outcome::Success,
             )
         };
-    let response_rejected = finish_reason == REASONING_REPETITION_FINISH_REASON
+    let response_rejected = tool_dispatch.desktop_error.is_some()
+        || finish_reason == REASONING_REPETITION_FINISH_REASON
         || super::rejected_output_limit(
             &stream_output,
             finish_reason,
