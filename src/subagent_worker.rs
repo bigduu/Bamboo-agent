@@ -12,6 +12,8 @@
 //! spec's isolated `storage_dir`, and `agent.execute()` streams `AgentEvent`s back over
 //! the WebSocket verbatim (zero mapping).
 
+mod checkout;
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -429,6 +431,8 @@ pub struct BambooRuntimeExecutor {
     >,
     model: Option<String>,
     workspace: Option<String>,
+    checkout_cache: Option<PathBuf>,
+    checkout_slots: PathBuf,
     disabled_tools: Option<BTreeSet<String>>,
     child_id: String,
     /// Per-run tool executor that ADDS the real `SubAgent` tool (Phase 6: direct
@@ -532,6 +536,26 @@ fn validate_native_startup(spec: &ProvisionSpec) -> Result<(), String> {
 }
 
 impl BambooRuntimeExecutor {
+    /// Keep the operator's cache out of project skills, default paths and
+    /// run-time workspace fallback. Each private checkout borrows only local
+    /// objects and retains the existing read-only tool policy.
+    pub(crate) async fn build_with_checkout_cache(mut spec: ProvisionSpec) -> Result<Self, String> {
+        let cache = spec
+            .workspace
+            .take()
+            .ok_or("remote_environment_worker_workspace_missing")?;
+        let cache = tokio::fs::canonicalize(cache)
+            .await
+            .map_err(|_| "remote_environment_workspace_unavailable")?;
+        spec.capabilities.read_only = true;
+        spec.disabled_tools
+            .get_or_insert_with(Default::default)
+            .extend(bamboo_engine::runtime::guardian_state::read_only_child_disabled_tools());
+        let mut executor = Self::build(&spec).await?;
+        executor.checkout_cache = Some(cache);
+        Ok(executor)
+    }
+
     /// Assemble the isolated runtime: in-memory config + scoped credentials, provider,
     /// isolated storage/skills/metrics, builtin tools — never touching the user's
     /// `~/.bamboo` or persisting any secret.
@@ -961,6 +985,8 @@ impl BambooRuntimeExecutor {
             worker_event_senders,
             model: spec.model.as_ref().map(|m| m.model.clone()),
             workspace: spec.workspace.clone(),
+            checkout_cache: None,
+            checkout_slots: storage_dir.join("bamboo-worker-checkouts-v1"),
             disabled_tools: spec
                 .disabled_tools
                 .as_ref()
@@ -1439,26 +1465,10 @@ impl ChildExecutor for BambooRuntimeExecutor {
         mut steer: SteerInbox,
         cancel: CancellationToken,
     ) -> ChildOutcome {
-        let remote_workspace = if let Some(context) = run.permission_policy.as_ref() {
-            if let Some(lease) = context.environment_lease.as_ref() {
-                if context.workspace_path.is_some()
-                    || context.inherit_session_grants
-                    || context.session_id != lease.actor_id
-                {
-                    return ChildOutcome::error("remote_environment_host_path_or_grants_rejected");
-                }
-                let Some(workspace) = self.workspace.as_deref() else {
-                    return ChildOutcome::error("remote_environment_worker_workspace_missing");
-                };
-                match lease.validate(workspace, &run).await {
-                    Ok(path) => Some(path.to_string_lossy().into_owned()),
-                    Err(error) => return ChildOutcome::error(error),
-                }
-            } else {
-                None
-            }
-        } else {
-            None
+        // The guard lives until this entire run returns, including cancellation.
+        let remote_workspace = match self.remote_workspace(&run).await {
+            Ok(workspace) => workspace,
+            Err(error) => return ChildOutcome::error(error),
         };
         if self
             .native_tool_ceiling
@@ -1635,7 +1645,10 @@ impl ChildExecutor for BambooRuntimeExecutor {
             .as_ref()
             .map(|config| config.policy_revision())
             .unwrap_or_default();
-        let mut effective_workspace = remote_workspace.clone().or_else(|| self.workspace.clone());
+        let mut effective_workspace = remote_workspace
+            .as_ref()
+            .map(|workspace| workspace.path.clone())
+            .or_else(|| self.workspace.clone());
         if let Some(context) = run.permission_policy.as_ref() {
             permission_resolution = match context.resolved_modes() {
                 Ok((requested, effective)) => bamboo_domain::PermissionModeResolution {
@@ -1709,6 +1722,14 @@ impl ChildExecutor for BambooRuntimeExecutor {
             )
             .to_string_lossy()
             .into_owned();
+            if let Some(verified) = remote_workspace.as_ref() {
+                if workspace != verified.path {
+                    return ChildOutcome::error("remote_environment_snapshot_changed");
+                }
+                // The prompt envelope reads typed metadata, while pathless
+                // tools read the process-local workspace registry.
+                session.set_workspace_path_meta(workspace.clone());
+            }
             session.workspace = Some(workspace.clone());
             if let Some(config) = self.permission_config.as_ref() {
                 config.register_session_workspace(session.id.clone(), workspace);
@@ -2843,6 +2864,8 @@ mod tests {
             worker_event_senders: Arc::default(),
             model: Some("test-model".to_string()),
             workspace: None,
+            checkout_cache: None,
+            checkout_slots: store.bamboo_home_dir().join("bamboo-worker-checkouts-v1"),
             disabled_tools: None,
             child_id: "worker-transport".to_string(),
             run_tools: None,
@@ -3470,7 +3493,7 @@ mod tests {
         assert!(request.is_none());
     }
 
-    fn protocol_run(
+    pub(super) fn protocol_run(
         session_id: &str,
         activation_run_id: &str,
         deliveries: Vec<SessionMessageDelivery>,
@@ -4749,6 +4772,76 @@ mod tests {
             let (outcome, _) = execute_protocol_run(&executor, run).await;
             assert_eq!(outcome.status, bamboo_subagent::TerminalStatus::Error);
         }
+        assert!(provider.calls.lock().unwrap().is_empty());
+        assert!(store.list_index_entries().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn isolated_checkout_presents_the_validated_path_to_the_model() {
+        let provider = Arc::new(RecordingWorkerProvider::default());
+        let (_temp, mut executor, _store, _inbox) = worker_protocol_fixture(provider.clone()).await;
+        let (cache, lease, mut run) = super::checkout::tests::fixture().await;
+        executor.checkout_cache = Some(cache.path().to_owned());
+        executor.read_only_child = true;
+        executor.permission_config =
+            Some(Arc::new(bamboo_tools::permission::PermissionConfig::new()));
+        run.permission_policy = Some(
+            serde_json::from_value(serde_json::json!({
+                "revision":1, "bypass_permissions":false,"session_id":"child",
+                "policy":{"whitelist":[],"enabled":true,"session_grant_duration_secs":60},
+                "environment_lease":lease
+            }))
+            .unwrap(),
+        );
+        let (outcome, _) = execute_protocol_run(&executor, run).await;
+        assert!(outcome.error.is_none(), "{:?}", outcome.error);
+        let requests = provider.calls.lock().unwrap();
+        let prompt = requests
+            .first()
+            .expect("provider sees the validated checkout");
+        assert!(prompt
+            .iter()
+            .any(|m| m.content.contains("bamboo-worker-") && m.content.contains("src")));
+        assert!(!prompt
+            .iter()
+            .any(|m| m.content.contains(cache.path().to_str().unwrap())));
+    }
+
+    #[tokio::test]
+    async fn isolated_checkout_never_falls_back_to_cache_or_host_without_a_valid_lease() {
+        let provider = Arc::new(RecordingWorkerProvider::default());
+        let (temp, mut executor, store, _inbox) = worker_protocol_fixture(provider.clone()).await;
+        executor.checkout_cache = Some(temp.path().to_owned());
+        let mut run = protocol_run("lease-child", "run", vec![]);
+        let (outcome, _) = execute_protocol_run(&executor, run.clone()).await;
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some("remote_environment_lease_missing_or_host_path_present")
+        );
+        run.permission_policy = Some(
+            serde_json::from_value(serde_json::json!({
+                "revision": 1, "bypass_permissions": false, "session_id": "lease-child",
+                "workspace_path": temp.path(), "policy": {},
+                "environment_lease": {
+                    "version": 1, "actor_id": "lease-child", "activation_run_id": "stale",
+                    "execution_epoch": 1, "admit_before": Utc::now() + ChronoDuration::seconds(30),
+                    "git_commit": "1".repeat(40), "content_sha256": "0".repeat(64),
+                    "workspace_relpath": "."
+                }
+            }))
+            .unwrap(),
+        );
+        let (outcome, _) = execute_protocol_run(&executor, run.clone()).await;
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some("remote_environment_host_path_or_grants_rejected")
+        );
+        run.permission_policy.as_mut().unwrap().workspace_path = None;
+        let (outcome, _) = execute_protocol_run(&executor, run).await;
+        assert_eq!(
+            outcome.error.as_deref(),
+            Some("remote_environment_lease_invalid")
+        );
         assert!(provider.calls.lock().unwrap().is_empty());
         assert!(store.list_index_entries().await.is_empty());
     }
