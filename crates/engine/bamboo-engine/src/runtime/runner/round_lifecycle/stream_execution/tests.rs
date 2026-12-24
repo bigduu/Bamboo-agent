@@ -6934,6 +6934,25 @@ fn client_search_guidance_requires_a_usable_lookup_on_the_current_route() {
     session
         .append_provider_transcript_group(&anchor, None, vec![output])
         .unwrap();
+    assert!(
+        !project(&mut session, &config, &catalog, true),
+        "a name-only historical match cannot expose the current guide"
+    );
+    let assistant = Message::assistant("refresh", None);
+    let anchor = assistant.id.clone();
+    session.add_message(assistant);
+    let output = ProviderTranscriptItem::try_from_openai_client_search(
+        "refresh_browser",
+        &catalog,
+        bamboo_llm::providers::common::openai_responses::loaded_tool_to_responses_json,
+    )
+    .unwrap();
+    session
+        .append_provider_transcript_group(&anchor, None, vec![output])
+        .unwrap();
+    let mut replacement = catalog.clone();
+    replacement[0].function.description = "changed".into();
+    assert!(!project(&mut session.clone(), &config, &replacement, true));
     assert!(project(&mut session, &config, &catalog, true));
     assert!(!project(&mut session.clone(), &config, &[], true));
     config.provider_name = Some("route-b".into());
