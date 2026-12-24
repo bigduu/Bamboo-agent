@@ -288,6 +288,45 @@ fn unique_assignment(
     matched
 }
 
+/// A mixed checkpoint may put one failed-call notice between the user
+/// request and this Assistant. Never scan past a turn or trust a user
+/// row on its own, even one carrying the runtime kind.
+fn before_checkpoint<'a>(
+    prefix: &'a [Message],
+    assistant: &Message,
+    tool_call_id: &str,
+) -> Option<&'a [Message]> {
+    let Some(bound) = assistant
+        .metadata
+        .as_ref()
+        .and_then(|m| m.get("invalid_tool_notice_id"))
+    else {
+        return Some(prefix);
+    };
+    let (notice, earlier) = prefix.split_last()?;
+    let meta = notice.metadata.as_ref()?;
+    (notice.role == Role::User
+        && !notice.compressed
+        && !notice.id.is_empty()
+        && notice.tool_calls.is_none()
+        && notice.tool_call_id.is_none()
+        && bound.as_str() == Some(notice.id.as_str())
+        && meta["runtime_kind"] == bamboo_domain::INVALID_TOOL_CALLS_RUNTIME_KIND
+        && meta["hidden_from_ui"] == true
+        && meta.get("session_message").is_none()
+        && meta["invalid_tool_calls"].as_array().is_some_and(|rows| {
+            !rows.is_empty()
+                && rows.iter().all(|r| {
+                    r["reason"] == "invalid_arguments"
+                        // A rejected sibling with the same ID makes the
+                        // remaining call ambiguous even after filtering.
+                        && r["id"].as_str().is_some_and(|id| id != tool_call_id)
+                        && r["name"].is_string()
+                })
+        }))
+    .then_some(earlier)
+}
+
 pub(crate) async fn resolve_prior_chat(
     port: &dyn ChildSessionPort,
     parent: &Session,
@@ -314,6 +353,7 @@ pub(crate) async fn resolve_prior_chat(
         return None;
     }
     let calls = assistant.tool_calls.as_deref()?;
+    let prefix = before_checkpoint(prefix, assistant, tool_call_id)?;
     let mut selected = None;
     let mut matches = 0;
     visit_team(port, parent, prefix, |member, child| {
@@ -607,6 +647,89 @@ mod tests {
         // Explicit actor IDs retain the existing correction semantics.
         assert!(send(&port, &parent, "west").await.is_ok());
         assert_eq!(port.deliveries.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn prior_team_skips_only_the_bound_mixed_checkpoint_notice() {
+        let (mut parent, child) = fixture();
+        let mut port = Port {
+            parent: None,
+            child,
+            busy: false,
+            unavailable: false,
+            deliveries: Default::default(),
+        };
+        let alias = reusable_team(&port, &parent).await.pop().unwrap().target;
+        let mut notice = Message::user("Invalid JSON arguments for tool 'Read'");
+        notice.metadata = Some(json!({
+            "runtime_kind": bamboo_domain::INVALID_TOOL_CALLS_RUNTIME_KIND,
+            "hidden_from_ui": true,
+            "invalid_tool_calls": [{"id":"broken","name":"Read","reason":"invalid_arguments"}]
+        }));
+        let mut assistant = Message::assistant("", Some(vec![call("chat", &alias)]));
+        assistant.metadata = Some(json!({"invalid_tool_notice_id":notice.id}));
+        parent.add_message(notice.clone());
+        parent.add_message(assistant);
+        let index = parent.messages.len() - 2;
+        port.parent = Some(parent.clone());
+        assert!(resolve_prior_chat(&port, &parent, &alias, "next", "chat")
+            .await
+            .is_some());
+        for case in [
+            "unbound",
+            "other",
+            "visible",
+            "envelope",
+            "compressed",
+            "collision",
+            "tool",
+            "empty",
+            "kind",
+            "human",
+            "retry",
+            "second",
+        ] {
+            let mut changed = parent.clone();
+            match case {
+                "unbound" => changed.messages[index + 1].metadata = None,
+                "other" => changed.messages[index].id = "unrelated".into(),
+                "visible" => {
+                    changed.messages[index].metadata.as_mut().unwrap()["hidden_from_ui"] =
+                        json!(false)
+                }
+                "envelope" => {
+                    changed.messages[index].metadata.as_mut().unwrap()["session_message"] =
+                        json!({})
+                }
+                "compressed" => changed.messages[index].compressed = true,
+                "collision" => {
+                    changed.messages[index].metadata.as_mut().unwrap()["invalid_tool_calls"][0]
+                        ["id"] = json!("chat")
+                }
+                "tool" => changed.messages[index].tool_call_id = Some("broken".into()),
+                "empty" => {
+                    changed.messages[index].metadata.as_mut().unwrap()["invalid_tool_calls"] =
+                        json!([])
+                }
+                "kind" => {
+                    changed.messages[index].metadata.as_mut().unwrap()["runtime_kind"] =
+                        json!("retry_resume")
+                }
+                "human" => changed.messages.insert(index, Message::user("new input")),
+                "retry" => changed
+                    .messages
+                    .insert(index, Message::assistant("previous round", None)),
+                "second" => changed.messages.insert(index, notice.clone()),
+                _ => unreachable!(),
+            };
+            port.parent = Some(changed);
+            assert!(
+                resolve_prior_chat(&port, &parent, &alias, "next", "chat")
+                    .await
+                    .is_none(),
+                "{case}"
+            );
+        }
     }
 
     #[test]
