@@ -102,7 +102,12 @@ If a command is unavailable, check both switches, the server status and
 session permissions. Plan mode cannot invoke these commands. Do not bypass
 a denial by sending a raw MCP request.
 
-## Nova desktop tasks on macOS and Windows
+## Nova desktop tasks
+
+Use Bamboo's built-in `browser` first for web pages. If tools are deferred,
+discover `browser` by name. If unavailable, report the blocker. Launch an
+external browser or pair a page only on explicit request. Use Nova for
+desktop applications, window controls and native dialogs.
 
 For “先点开始，再点下一页的完成” or “click Start, then Finish”, check the
 connected Nova tools. If tools are deferred, use `discover_capabilities`
