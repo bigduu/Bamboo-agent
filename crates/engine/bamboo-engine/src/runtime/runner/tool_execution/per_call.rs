@@ -1793,6 +1793,36 @@ async fn apply_tool_execution_outcome_inner(
     }
 }
 
+/// Attribute only complete, direct Read output. Compare against dispatch
+/// before any compression, hook replacement or feedback was applied.
+fn current_child_read(
+    session: &Session,
+    call: &ToolCall,
+    outcome: &ToolExecutionOutcome,
+    raw_fingerprint: Option<[u8; 32]>,
+) -> Option<(usize, String)> {
+    use crate::session_app::child_session::result_projection::MAX_READ_RECEIPT_BYTES;
+    if session.kind != bamboo_domain::SessionKind::Child
+        || !outcome.post_tool_hook_eligible
+        || outcome.rejected_before_dispatch
+    {
+        return None;
+    }
+    let tool = outcome.portable_tool.as_ref()?;
+    let result = outcome.result.as_ref().ok()?;
+    if tool.execution_name() != "Read"
+        || !tool.input()["limit"].is_null()
+        || !(tool.input()["offset"].is_null() || tool.input()["offset"] == 0)
+        || !result.success
+        || !result.images.is_empty()
+        || result.result.len() > MAX_READ_RECEIPT_BYTES
+        || raw_fingerprint? != policy::dispatched_tool_fingerprint(call, outcome)?
+    {
+        return None;
+    }
+    Some((session.messages.len(), session.host_run_id()?.to_owned()))
+}
+
 async fn apply_completed_tool_execution_outcome(
     mut ctx: ToolExecutionApplyContext<'_>,
     mut outcome: ToolExecutionOutcome,
@@ -1800,26 +1830,6 @@ async fn apply_completed_tool_execution_outcome(
     loop_result_checkpointed: bool,
     raw_fingerprint: Option<[u8; 32]>,
 ) -> Result<bool, AgentError> {
-    // Bind a Child Read receipt to this Host activation before hooks or
-    // projection can replace the result. The displayed tool name alone is
-    // not evidence of an actual, successful dispatch.
-    let read_activation = if ctx.session.kind == bamboo_domain::SessionKind::Child
-        && outcome.output_cap.is_some()
-        && outcome.post_tool_hook_eligible
-        && !outcome.rejected_before_dispatch
-        && outcome.needs_human.is_none()
-        && outcome
-            .portable_tool
-            .as_ref()
-            .is_some_and(|t| t.execution_name() == "Read")
-        && outcome.result.as_ref().is_ok_and(|result| result.success)
-    {
-        ctx.session
-            .host_run_id()
-            .map(|run| (ctx.session.messages.len(), run.to_owned()))
-    } else {
-        None
-    };
     let mut post_tool_feedback = Vec::new();
     let mut deferred_hook_control = None;
     if outcome.post_tool_hook_eligible
@@ -2085,6 +2095,7 @@ async fn apply_completed_tool_execution_outcome(
             .child_inspections
             .project(ctx.session, &mut outcome, feedback_cap);
     }
+    let read_activation = current_child_read(ctx.session, ctx.tool_call, &outcome, raw_fingerprint);
     // Exactly one common observation sees the final owner/compression result.
     // Raw observation remains at dispatch, before compression and owner apply.
     ctx.policy_guard.observe_execution_outcome(
@@ -2909,7 +2920,7 @@ mod hook_tests {
         }
     }
 
-    struct PostFeedbackHook;
+    struct PostFeedbackHook(&'static str);
 
     #[async_trait]
     impl AgentHook for PostFeedbackHook {
@@ -2929,7 +2940,7 @@ mod hook_tests {
                     tool_name,
                     outcome: HookToolOutcome { success: true, .. },
                     ..
-                } if tool_name == "probe"
+                } if tool_name == self.0
             ));
             HookResult::WithContext {
                 result: Box::new(HookResult::Deny {
@@ -4890,6 +4901,7 @@ mod hook_tests {
             .portable_tool
             .as_ref()
             .map(|tool| tool.execution_name().to_owned());
+        let raw_fingerprint = policy::dispatched_tool_fingerprint(tool_call, &outcome);
         apply_tool_execution_outcome(
             ToolExecutionApplyContext {
                 empty_running_poll: None,
@@ -4910,7 +4922,7 @@ mod hook_tests {
                 state: &mut state,
             },
             outcome,
-            None,
+            raw_fingerprint,
         )
         .await
     }
@@ -6306,11 +6318,12 @@ mod hook_tests {
     async fn read_adoption_only_attributes_successful_child_dispatch_in_this_activation() {
         let tools: Arc<dyn ToolExecutor> = Arc::new(RecordingExecutor(AtomicBool::new(false)));
         let (event_tx, _event_rx) = mpsc::channel(32);
-        for (name, child, dispatched) in [
-            ("Read", true, true),
-            ("Read", false, true),
-            ("other", true, true),
-            ("Read", true, false),
+        for (name, child, dispatched, feedback) in [
+            ("Read", true, true, false),
+            ("Read", false, true, false),
+            ("other", true, true, false),
+            ("Read", true, false, false),
+            ("Read", true, true, true),
         ] {
             let mut session = if child {
                 Session::new_child("reader", "parent", "model", "Reader")
@@ -6319,7 +6332,7 @@ mod hook_tests {
             };
             session.set_host_run_id("this-run");
             let call = probe_call("Read");
-            let outcome = ToolExecutionOutcome {
+            let mut outcome = ToolExecutionOutcome {
                 output_cap: dispatched.then_some(None),
                 permission_replay_origin: None,
                 result: Ok(ToolResult::text(true, "output")),
@@ -6330,20 +6343,30 @@ mod hook_tests {
                 rejected_before_dispatch: !dispatched,
                 tool_duration: std::time::Duration::from_millis(1),
             };
-            apply_test_outcome(
-                &AgentLoopConfig::default(),
-                &tools,
-                &call,
-                &mut session,
-                &event_tx,
-                outcome,
-            )
-            .await
-            .unwrap();
+            if child && name == "Read" && dispatched && !feedback {
+                let raw = policy::dispatched_tool_fingerprint(&call, &outcome);
+                let original = std::mem::replace(
+                    &mut outcome.result,
+                    Ok(ToolResult::text(true, "compressed output")),
+                );
+                assert!(current_child_read(&session, &call, &outcome, raw).is_none());
+                outcome.result = original;
+            }
+            let mut runner = crate::runtime::hooks::HookRunner::new();
+            if feedback {
+                runner.register(Arc::new(PostFeedbackHook("Read")));
+            }
+            let config = AgentLoopConfig {
+                hook_runner: Arc::new(runner),
+                ..Default::default()
+            };
+            apply_test_outcome(&config, &tools, &call, &mut session, &event_tx, outcome)
+                .await
+                .unwrap();
             let receipt = session.messages.last().unwrap().metadata.as_ref().unwrap();
             assert_eq!(
-                receipt["read_activation"].as_str(),
-                (child && name == "Read" && dispatched).then_some("this-run")
+                receipt["direct_read_activation"].as_str(),
+                (child && name == "Read" && dispatched && !feedback).then_some("this-run")
             );
         }
     }
@@ -6351,7 +6374,7 @@ mod hook_tests {
     #[tokio::test]
     async fn post_tool_feedback_is_appended_to_persisted_tool_result() {
         let mut runner = crate::runtime::hooks::HookRunner::new();
-        runner.register(Arc::new(PostFeedbackHook));
+        runner.register(Arc::new(PostFeedbackHook("probe")));
         let config = AgentLoopConfig {
             hook_runner: Arc::new(runner),
             ..Default::default()
