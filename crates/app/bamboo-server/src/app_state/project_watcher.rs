@@ -36,7 +36,8 @@ impl ProjectResourceWatcher {
             notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
                 #[cfg(test)]
                 if let Ok(event) = &event {
-                    if observed.receiver_count() > 0 {
+                    // Reading the manifest before CAS can emit ACCESS_OPEN on Linux.
+                    if !event.kind.is_access() && observed.receiver_count() > 0 {
                         let _ = observed.send(event.clone());
                     }
                 }
