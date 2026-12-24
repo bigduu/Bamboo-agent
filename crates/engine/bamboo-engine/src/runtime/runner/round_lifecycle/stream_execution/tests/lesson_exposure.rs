@@ -4,11 +4,17 @@ use crate::runtime::runner::{
     tool_execution::{seed_lesson, LearningFixture as Fixture},
 };
 use bamboo_llm::providers::OpenAIProvider;
-use bamboo_memory::memory_store::{Experience, Feedback, LearningKind, MemoryScope, SectionId};
+use bamboo_memory::memory_store::{
+    CorrectionAction, CorrectionStatus, Experience, Feedback, LearningKind, MemoryScope,
+    MemoryStore, SectionId,
+};
 use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+mod shadow;
+
+const MODEL: &str = "gpt-5.4";
 const QUERY: &str = "修一下基准解析器，它现在会把缺少耗时字段的记录当成有效结果。";
 
 async fn lessons(f: &Fixture) -> [String; 2] {
@@ -56,21 +62,12 @@ async fn lesson_exposure_latency() {
 async fn run(samples: usize) {
     let _env_lock = isolate_prompt_safe_env_cache().await;
     let server = loopback().await;
-    let model = "gpt-5.4";
-    let provider: Arc<dyn LLMProvider> = Arc::new(
-        OpenAIProvider::new("fixture-key")
-            .with_base_url(server.uri())
-            .with_responses_only_models(vec![model.into()]),
-    );
-    let tools = memory_tools();
+    let provider = fixture_provider(&server);
     let mut times = vec![];
     let mut expected = vec![];
     for (section, index) in [("other", 0), ("team", 1)] {
-        let mut f = Fixture::new(Some(section));
+        let f = configured_fixture(Some(section));
         let ids = lessons(&f).await;
-        f.config.provider_type = Some("openai".into());
-        f.config.model_name = Some(model.into());
-        f.config.system_prompt = Some("Stable system identity".into());
         let mut input = f.root().await;
         let question = if samples == 1 {
             Message::user_with_parts(
@@ -83,55 +80,9 @@ async fn run(samples: usize) {
         input.add_message(question);
         for n in 0..samples {
             let mut session = input.clone();
-            let session_id = session.id.clone();
-            let prepared = prefix_context(session.messages.clone());
-            let start = std::time::Instant::now();
-            let provenance = refresh_external_memory_context(
-                &mut session,
-                Default::default(),
-                f.config.project_context_resolver.as_deref(),
-                None,
-                Some(&f.store),
-                f.config.storage.as_deref(),
-            )
-            .await;
-            std::hint::black_box(super::super::build_request_envelope(
-                &session, &prepared, &f.config, &tools,
-            ));
-            times.push(start.elapsed().as_micros());
-            let (event_tx, _event_rx) = mpsc::channel(64);
             let round = format!("{section}-{n}");
-            let frame = LlmStreamFrame {
-                event_tx: &event_tx,
-                cancel_token: &CancellationToken::new(),
-                session_id: &session_id,
-                model,
-                provider_name: Some("local-openai-fixture"),
-                provider_type: Some("openai"),
-                reasoning_effort: None,
-                output_limit_recovery: None,
-                budget: &TokenBudget::new(400_000, 128, Default::default()),
-                observation_progress_hint: None,
-                prompt_memory_exposure: Some(PromptMemoryExposureFrame {
-                    round_id: &round,
-                    provenance: &provenance,
-                }),
-            };
-            let (output, ..) = execute_llm_stream(
-                &mut session,
-                &f.config,
-                &provider,
-                &prepared,
-                &tools,
-                &frame,
-            )
-            .await
-            .unwrap();
-            let reply = output
-                .visible_message
-                .unwrap()
-                .apply_to(Message::assistant(output.content, None));
-            session.add_message(reply.clone());
+            let (reply, elapsed) = submit(&f, &provider, &mut session, &round).await;
+            times.push(elapsed);
             let snapshot = f
                 .store
                 .lesson_exposure_for_reply(&session, &reply.id)
@@ -172,7 +123,6 @@ async fn run(samples: usize) {
             assert!(!item.generation.as_deref().is_some_and(str::is_empty));
             expected.push(item.lesson_id.clone());
             if samples == 1 {
-                use bamboo_memory::memory_store::{CorrectionAction, CorrectionStatus};
                 let view = f
                     .store
                     .for_section(&f.project, &SectionId::parse(section).unwrap());
@@ -198,43 +148,22 @@ async fn run(samples: usize) {
                 assert!(!f.prompt(&mut next).await.contains(&item.lesson_id));
                 next.add_message(Message::user(QUERY));
                 assert!(f.prompt(&mut next).await.contains(&item.lesson_id));
-                let result = view
-                    .apply_correction(
-                        &session,
-                        &reply.id,
-                        &preview[0].target,
-                        CorrectionAction::Withdraw,
-                    )
-                    .await;
                 let mut fresh = f.root().await;
                 fresh.add_message(Message::user(QUERY));
                 if item.generation.is_some() {
-                    let mut status = result.unwrap();
-                    for _ in 0..10 {
-                        if status != CorrectionStatus::Pending {
-                            break;
-                        }
-                        assert!(view
-                            .model_suppressed_lessons(Some(&session))
-                            .await
-                            .unwrap()
-                            .contains(&(item.scope, item.lesson_id.clone())));
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                        status = view
-                            .apply_correction(
-                                &session,
-                                &reply.id,
-                                &preview[0].target,
-                                CorrectionAction::Withdraw,
-                            )
-                            .await
-                            .unwrap();
-                    }
-                    assert_eq!(status, CorrectionStatus::Withdrawn);
+                    withdraw(&view, &session, &reply.id, &preview[0].target).await;
                     assert!(!f.prompt(&mut next).await.contains(&item.lesson_id));
                     assert!(!f.prompt(&mut fresh).await.contains(&item.lesson_id));
                 } else {
-                    assert!(result.is_err());
+                    assert!(view
+                        .apply_correction(
+                            &session,
+                            &reply.id,
+                            &preview[0].target,
+                            CorrectionAction::Withdraw
+                        )
+                        .await
+                        .is_err());
                     assert!(f.prompt(&mut fresh).await.contains(&item.lesson_id));
                 }
             }
@@ -244,15 +173,8 @@ async fn run(samples: usize) {
     assert_eq!(requests.len(), 2 * samples);
     for (request, id) in requests.iter().zip(&expected) {
         let body: Value = request.body_json().unwrap();
-        let shown = body["input"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|row| row["content"].as_str())
-            .flat_map(str::lines)
-            .filter_map(|line| line.strip_prefix("> "))
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .filter(|item| item.get("lesson").is_some())
+        let shown = wire_lessons(&body)
+            .into_iter()
             .map(|item| item["id"].as_str().unwrap().to_owned())
             .collect::<Vec<_>>();
         assert_eq!(shown, [id.clone()]);
@@ -266,6 +188,117 @@ async fn run(samples: usize) {
         times[0],
         times.last().unwrap()
     );
+}
+
+fn fixture_provider(server: &MockServer) -> Arc<dyn LLMProvider> {
+    Arc::new(
+        OpenAIProvider::new("fixture-key")
+            .with_base_url(server.uri())
+            .with_responses_only_models(vec![MODEL.into()]),
+    )
+}
+
+fn configured_fixture(section: Option<&'static str>) -> Fixture {
+    let mut f = Fixture::new(section);
+    f.config.provider_type = Some("openai".into());
+    f.config.model_name = Some(MODEL.into());
+    f.config.system_prompt = Some("Stable system identity".into());
+    f
+}
+
+async fn submit(
+    f: &Fixture,
+    provider: &Arc<dyn LLMProvider>,
+    session: &mut Session,
+    round: &str,
+) -> (Message, u128) {
+    let tools = memory_tools();
+    let session_id = session.id.clone();
+    let prepared = prefix_context(session.messages.clone());
+    let start = std::time::Instant::now();
+    let provenance = refresh_external_memory_context(
+        session,
+        Default::default(),
+        f.config.project_context_resolver.as_deref(),
+        None,
+        Some(&f.store),
+        f.config.storage.as_deref(),
+    )
+    .await;
+    std::hint::black_box(super::super::build_request_envelope(
+        session, &prepared, &f.config, &tools,
+    ));
+    let elapsed = start.elapsed().as_micros();
+    assert_eq!(
+        provenance
+            .observation(round, &session_id, Utc::now())
+            .project_id,
+        session.project_id_meta()
+    );
+    let (event_tx, _event_rx) = mpsc::channel(64);
+    let frame = LlmStreamFrame {
+        event_tx: &event_tx,
+        cancel_token: &CancellationToken::new(),
+        session_id: &session_id,
+        model: MODEL,
+        provider_name: Some("local-openai-fixture"),
+        provider_type: Some("openai"),
+        reasoning_effort: None,
+        output_limit_recovery: None,
+        budget: &TokenBudget::new(400_000, 128, Default::default()),
+        observation_progress_hint: None,
+        prompt_memory_exposure: Some(PromptMemoryExposureFrame {
+            round_id: round,
+            provenance: &provenance,
+        }),
+    };
+    let (output, ..) = execute_llm_stream(session, &f.config, provider, &prepared, &tools, &frame)
+        .await
+        .unwrap();
+    let reply = output
+        .visible_message
+        .unwrap()
+        .apply_to(Message::assistant(output.content, None));
+    session.add_message(reply.clone());
+    (reply, elapsed)
+}
+
+fn wire_lessons(body: &Value) -> Vec<Value> {
+    body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["content"].as_str())
+        .flat_map(str::lines)
+        .filter_map(|line| line.strip_prefix("> "))
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|item| item.get("lesson").is_some())
+        .collect()
+}
+
+async fn withdraw(view: &MemoryStore, session: &Session, reply: &str, target: &str) {
+    for _ in 0..=10 {
+        let status = view
+            .apply_correction(session, reply, target, CorrectionAction::Withdraw)
+            .await
+            .unwrap();
+        if status != CorrectionStatus::Pending {
+            assert_eq!(status, CorrectionStatus::Withdrawn);
+            return;
+        }
+        let item = view
+            .lesson_exposure_for_reply(session, reply)
+            .unwrap()
+            .items
+            .remove(0);
+        assert!(view
+            .model_suppressed_lessons(Some(session))
+            .await
+            .unwrap()
+            .contains(&(item.scope, item.lesson_id)));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    panic!("withdrawal is still pending");
 }
 
 fn memory_tools() -> [ToolSchema; 1] {
