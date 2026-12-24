@@ -32,6 +32,9 @@ use std::{
 const HOST: &str = "remote-host-opaque-credential-000000001";
 const WORKER: &str = "remote-worker-opaque-credential-0000001";
 const OBSERVER: &str = "remote-observer-opaque-credential-00001";
+const SECOND_HOST: &str = "other-host-opaque-credential-00000000001";
+const SECOND_WORKER: &str = "other-worker-opaque-credential-000000001";
+const SECOND_ROLE: &str = "independent-remote-native";
 const ROLE: &str = "legacy-remote-native";
 fn diagnostic_text(value: &str) -> String {
     let mut value = value.to_owned();
@@ -150,6 +153,7 @@ fn broker_discovery_waits_for_a_complete_local_announcement() {
 }
 
 struct Probe {
+    independent_calls: AtomicUsize,
     data: PathBuf,
     ids: Mutex<Vec<String>>,
     calls: AtomicUsize,
@@ -378,6 +382,9 @@ async fn response(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
                 .get(p.target.load(Ordering::SeqCst))
                 .cloned();
             let args = match op {
+                0 if p.target.load(Ordering::SeqCst) == usize::MAX => {
+                    json!({"message":"INDEPENDENT_TASK: return a separate reply", "role":SECOND_ROLE})
+                }
                 0 => json!({"message":"REMOTE_NATIVE_TASK: return one plain reply", "role":ROLE}),
                 1 => json!({"intent":"control","target":target.unwrap(),"message":"retry"}),
                 2 => json!({"intent":"control","target":target.unwrap(),"message":"cancel"}),
@@ -713,6 +720,9 @@ async fn host(data: &Path, config: &Value, mode: &str) -> (Process, String) {
     let mut c = fixture_environment(crate::actor_host::serve(data, 0), data);
     c.args(["--workers", crate::HOST_HTTP_WORKERS])
         .env("RUST_LOG", "warn,bamboo_server::server::entrypoints=info");
+    if mode == "independent" {
+        c.env("BAMBOO_SECOND_HOST_TOKEN", SECOND_HOST);
+    }
     if mode == "missing" {
         c.env_remove("BAMBOO_REMOTE_HOST_TOKEN");
     } else {
@@ -766,9 +776,14 @@ fn worker(data: &Path, spec: &ProvisionSpec, url: &str, cert: &Path, label: &str
     let mut c = command(data);
     c.args(["broker-agent", "serve", "--broker"])
         .arg(url)
-        .args(["--id", "remote-worker", "--spec-stdin", "--tls-ca-cert"])
+        .args([
+            "--id",
+            &spec.identity.child_id,
+            "--spec-stdin",
+            "--tls-ca-cert",
+        ])
         .arg(cert)
-        .env("BAMBOO_BROKER_TOKEN", WORKER);
+        .env("BAMBOO_BROKER_TOKEN", &spec.bus.as_ref().unwrap().token);
     spawn(
         c,
         Some(spec.to_json().unwrap()),
@@ -1275,8 +1290,57 @@ async fn external_worker_pause_survives_reconnect_without_aborting_accepted_work
     Box::pin(fixture(Scenario::Pause)).await;
 }
 
+#[actix_web::test]
+async fn independent_subscriptions_progress_while_a_shared_parent_waits_over_wss() {
+    Box::pin(fixture(Scenario::Independent)).await;
+}
+
+async fn independent_reply(body: web::Json<Value>, p: web::Data<Probe>) -> HttpResponse {
+    assert_eq!(body["model"], "remote-child");
+    assert!(body["messages"].to_string().contains("INDEPENDENT_TASK"));
+    p.independent_calls.fetch_add(1, Ordering::SeqCst);
+    completion_response(json!({"content":"SECOND_ROUTE_REPLY"}), "stop")
+}
+
+async fn exercise_subscriptions(client: &reqwest::Client, base: &str, p: &Probe) {
+    p.hold.store(true, Ordering::SeqCst);
+    turn(client, base, p, 0, 0).await;
+    wait_calls(p, 1).await;
+    turn(client, base, p, 0, 0).await;
+    let original = p.ids.lock().unwrap().clone();
+    assert_eq!(original.len(), 2);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        turn(client, base, p, 0, usize::MAX).await;
+        let other = p.ids.lock().unwrap()[2].clone();
+        let reply = wait_child(&p.data, &other, "completed").await;
+        assert!(reply
+            .messages
+            .iter()
+            .any(|m| m.content == "SECOND_ROUTE_REPLY"));
+    })
+    .await
+    .expect("independent route blocked behind a different parent");
+    assert_eq!(p.independent_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(p.held_closed.load(Ordering::SeqCst), 0);
+    turn(client, base, p, 2, 1).await;
+    wait_child(&p.data, &original[1], "cancelled").await;
+    assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+    p.hold.store(false, Ordering::SeqCst);
+    let first = wait_child(&p.data, &original[0], "completed").await;
+    assert!(!first
+        .messages
+        .iter()
+        .any(|m| m.content.contains("SECOND_ROUTE_REPLY")));
+    turn(client, base, p, 0, 0).await;
+    let last = p.ids.lock().unwrap()[3].clone();
+    wait_child(&p.data, &last, "completed").await;
+    assert_eq!(p.calls.load(Ordering::SeqCst), 2);
+    assert_eq!(p.independent_calls.load(Ordering::SeqCst), 1);
+}
+
 enum Scenario {
     Pause,
+    Independent,
     Replacement,
     ForwardedDraft,
     PeerSend,
@@ -1418,11 +1482,11 @@ async fn fixture(scenario: Scenario) {
         worker_kinds.push(InboxKind::PeerMessageRequest);
     }
     let worker_tools = match scenario {
-        Scenario::Replacement | Scenario::Pause => Vec::new(),
+        Scenario::Replacement | Scenario::Pause | Scenario::Independent => Vec::new(),
         Scenario::ForwardedDraft => vec!["session_message"],
         Scenario::PeerSend => vec!["session_message", "session_message.send"],
     };
-    let policy = json!({"peers":[{"credential":HOST,"mailbox":"remote-parent","role":"host","host":"host-node","expires_at":expiry,
+    let mut policy = json!({"peers":[{"credential":HOST,"mailbox":"remote-parent","role":"host","host":"host-node","expires_at":expiry,
         "destinations":[{"mailbox":"remote-worker","kinds":host_kinds}],"cancel":["remote-worker"],"presence":["worker"]},
         {"credential":WORKER,"mailbox":"remote-worker","role":"worker","host":"worker-node","expires_at":expiry,
         "destinations":[{"mailbox":"remote-parent","kinds":worker_kinds}],
@@ -1432,6 +1496,18 @@ async fn fixture(scenario: Scenario) {
             "tools":worker_tools,"network_zones":["internal"],"network_isolation":true}},
         {"credential":OBSERVER,"mailbox":"remote-observer","role":"observer","host":"observer-node","expires_at":expiry,
         "destinations":[],"presence":["worker"]}]});
+    let independent = matches!(scenario, Scenario::Independent);
+    if independent {
+        let peers = policy["peers"].as_array_mut().unwrap();
+        let mut second = peers[1].clone();
+        second["mailbox"] = json!("second-worker");
+        second["host"] = json!("second-node");
+        second["credential"] = json!(SECOND_WORKER);
+        second["destinations"][0]["mailbox"] = json!("second-parent");
+        peers.push(second);
+        peers.push(json!({"credential":SECOND_HOST, "mailbox":"second-parent", "role":"host", "host":"host-node", "expires_at":expiry,
+            "destinations":[{"mailbox":"second-worker","kinds":host_kinds}],"cancel":["second-worker"],"presence":["worker"]}));
+    }
     let mut c = command(&data);
     c.args(["broker", "serve", "--bind", "127.0.0.1:0"])
         .env("RUST_LOG", "warn,bamboo=info")
@@ -1445,6 +1521,7 @@ async fn fixture(scenario: Scenario) {
         .arg(&key);
     let mut _broker = spawn(c, Some(policy.to_string()), &data.join("broker.log"));
     let p = web::Data::new(Probe {
+        independent_calls: AtomicUsize::new(0),
         data: data.clone(),
         ids: Mutex::new(vec![]),
         calls: AtomicUsize::new(0),
@@ -1465,6 +1542,10 @@ async fn fixture(scenario: Scenario) {
     let http = HttpServer::new(move || {
         App::new()
             .app_data(clone.clone())
+            .route(
+                "/second/v1/chat/completions",
+                web::post().to(independent_reply),
+            )
             .route("/v1/chat/completions", web::post().to(response))
             .route(
                 "/v1/models",
@@ -1628,12 +1709,57 @@ async fn fixture(scenario: Scenario) {
     })
     .await
     .unwrap();
+    let _other = if independent {
+        replacement_spec.identity.child_id = "second-worker".into();
+        replacement_spec.bus.as_mut().unwrap().token = SECOND_WORKER.into();
+        replacement_spec.secrets.provider_credentials[0].base_url =
+            Some(provider.replace("/v1", "/second/v1"));
+        let process = worker(&data, &replacement_spec, &url, &cert, "independent");
+        let mut observer = BrokerClient::connect_with_tls(
+            &url,
+            AgentRef {
+                session_id: "second-parent".into(),
+                role: Some("host".into()),
+            },
+            SECOND_HOST,
+            Some(client_config_trusting_cert(&cert).unwrap()),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while !observer
+                .observe_host("second-worker", "worker")
+                .await
+                .unwrap()
+                .is_some_and(|h| h.environment_lease_v1)
+            {
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .expect("second worker registered");
+        Some(process)
+    } else {
+        None
+    };
     drop(observer); // Fixed parent identity cannot have concurrent subscribers.
     let mut config = json!({"provider":"openai","features":{"provider_model_ref":true},"providers":{"openai":{"api_key":"fixture-key","base_url":provider,"model":"remote-root"}},
         "defaults":{"chat":{"provider":"openai","model":"remote-root"},"subagent_models":{"worker":{"provider":"openai","model":"remote-child"}}},
         "subagents":{"runtime":"actor","executor":"bamboo_runtime","max_concurrent":2,"max_admitted_per_root":1,"remote_placements":[{"role":ROLE,"endpoint":url,
             "token_env":"BAMBOO_REMOTE_HOST_TOKEN","ca_cert_file":cert,"broker_peer":{"parent_mailbox":"remote-parent","parent_role":"host","worker_mailbox":"remote-worker","worker_role":"worker"},
             "placement_requirements":{"trust_zone":"trusted","workspace_label":"clean-git","network_zone":"internal","require_network_isolation":true}}]}});
+    if independent {
+        config["subagents"]["max_admitted_per_root"] = json!(4);
+        let mut other = config["subagents"]["remote_placements"][0].clone();
+        other["role"] = json!(SECOND_ROLE);
+        other["token_env"] = json!("BAMBOO_SECOND_HOST_TOKEN");
+        other["broker_peer"]["parent_mailbox"] = json!("second-parent");
+        other["broker_peer"]["worker_mailbox"] = json!("second-worker");
+        config["subagents"]["remote_placements"]
+            .as_array_mut()
+            .unwrap()
+            .push(other);
+    }
     if !worker_tools.is_empty() {
         config["subagents"]["remote_placements"][0]["placement_requirements"]["required_tools"] =
             json!(worker_tools);
@@ -1797,6 +1923,17 @@ async fn fixture(scenario: Scenario) {
         assert_eq!(p.calls.load(Ordering::SeqCst), 2);
         h.stop();
         resident.stop();
+        handle.stop(false).await;
+        drop(_broker);
+        std::fs::remove_dir_all(&data).unwrap();
+        return;
+    }
+    if independent {
+        let (mut h, base) = host(&data, &config, "independent").await;
+        exercise_subscriptions(&client, &base, &p).await;
+        h.stop();
+        resident.stop();
+        drop(_other);
         handle.stop(false).await;
         drop(_broker);
         std::fs::remove_dir_all(&data).unwrap();
