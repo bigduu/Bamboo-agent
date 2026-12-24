@@ -3094,33 +3094,65 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_provider_is_configured() {
+    #[tokio::test]
+    async fn legacy_registry_skips_empty_keys_and_retired_aliases_but_keeps_bodhi() {
         let mut config = Config::default();
-        *config.providers_mut() = bamboo_config::ProviderConfigs {
-            openai: Some(test_openai_config()),
-            ..bamboo_config::ProviderConfigs::default()
-        };
+        config.provider = "bodhi".into();
+        let slots = config.providers_mut();
+        slots.openai = Some(test_openai_config());
+        slots.anthropic = Some(Default::default());
+        slots.gemini = Some(bamboo_config::GeminiConfig {
+            api_key: "fixture".into(),
+            ..Default::default()
+        });
+        slots.retired_provider_aliases.insert("gemini".into());
+        slots.bodhi =
+            Some(serde_json::from_value(serde_json::json!({"api_key": "fixture"})).unwrap());
 
-        assert!(!provider_is_configured(&config, "copilot"));
-        assert!(provider_is_configured(&config, "openai"));
-        assert!(!provider_is_configured(&config, "anthropic"));
-        assert!(!provider_is_configured(&config, "gemini"));
+        let registry = ProviderRegistry::from_config(&config, PathBuf::new())
+            .await
+            .unwrap();
+        assert_eq!(registry.len(), 2);
+        assert!(registry.get_default().is_some());
+        assert_eq!(
+            registry.get_metadata("bodhi").unwrap().display_name,
+            "Bodhi"
+        );
+        assert_eq!(
+            registry.get_metadata("openai").unwrap().display_name,
+            "OpenAI"
+        );
+        assert!(registry.get("anthropic").is_none());
+        assert!(registry.get("gemini").is_none());
     }
 
-    #[test]
-    fn test_provider_is_configured_empty_key() {
+    #[tokio::test]
+    async fn disabled_instance_shadows_legacy_default_and_labels_belong_to_instances() {
         let mut config = Config::default();
-        *config.providers_mut() = bamboo_config::ProviderConfigs {
-            openai: Some(OpenAIConfig {
-                api_key: String::new(),
-                api_key_from_env: false,
-                ..test_openai_config()
-            }),
-            ..bamboo_config::ProviderConfigs::default()
-        };
-
-        assert!(!provider_is_configured(&config, "openai"));
+        config.default_provider_instance = Some("openai".into());
+        config.providers_mut().openai = Some(test_openai_config());
+        for (id, label, enabled) in [
+            ("openai", "Disabled", false),
+            ("work", "Work", true),
+            ("other", "  ", true),
+        ] {
+            config.provider_instances.insert(
+                id.into(),
+                serde_json::from_value(serde_json::json!({
+                    "provider_type": "gemini", "api_key": "fixture", "label": label, "enabled": enabled
+                })).unwrap(),
+            );
+        }
+        let registry = ProviderRegistry::from_config(&config, PathBuf::new())
+            .await
+            .unwrap();
+        assert!(registry.get_default().is_none());
+        assert!(registry.get_metadata("openai").is_none());
+        assert_eq!(registry.get_metadata("work").unwrap().display_name, "Work");
+        assert_eq!(
+            registry.get_metadata("other").unwrap().display_name,
+            "Gemini"
+        );
     }
 
     #[test]
