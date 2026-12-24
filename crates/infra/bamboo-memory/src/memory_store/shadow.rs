@@ -1,12 +1,15 @@
 //! Read-only replay over one authoritative, saved Root transcript.
 use bamboo_domain::{
-    is_matching_session_message, is_new_user_request, Message, Role, Session,
+    is_matching_session_message, is_new_user_request, Message, MessagePhase, Role, Session,
     SessionConversationFence, SessionKind, SessionMessageBody, SessionMessageEnvelope,
     SessionMessageId,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::HashSet, io};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+};
 
 const MAX_MESSAGES: usize = 256;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
@@ -42,6 +45,135 @@ pub struct Report<T> {
     pub revision: String,
 }
 
+/// Private transcript references for a trusted host. Never serialize these rows.
+pub struct Snapshot<'a> {
+    pub revision: String,
+    pub turns: Vec<Turn<'a>>,
+}
+
+/// A human request through its completed final reply, in original [start, end)
+/// coordinates. Only contiguous turns (`first.end == second.start`) are adjacent.
+pub struct Turn<'a> {
+    pub request: &'a Message,
+    pub reply: &'a Message,
+    /// Complete tool batches between request and reply. Outputs are untrusted.
+    pub steps: &'a [Message],
+    pub start: usize,
+    pub end: usize,
+}
+
+/// Parse an authoritative, committed transcript after host permission and scope
+/// checks. A skipped row always leaves a gap, including an interrupted batch.
+pub fn exchanges(session: &Session) -> Option<Snapshot<'_>> {
+    let revision = revision(session)?;
+    let rows = &session.messages;
+    // One declaration and one receipt per ID across the entire snapshot.
+    // Even an excluded row can make a later reference ambiguous.
+    let mut uses = HashMap::new();
+    for row in rows {
+        for call in row.tool_calls.iter().flatten() {
+            *uses.entry(call.id.as_str()).or_default() += 1;
+        }
+        if let Some(id) = row.tool_call_id.as_deref() {
+            *uses.entry(id).or_default() += 1;
+        }
+    }
+    let mut turns = Vec::new();
+    for (start, request) in rows.iter().enumerate() {
+        if !human_request(request, &session.id) || start > 0 && rows[start - 1].role == Role::User {
+            continue;
+        }
+        let following = &rows[start + 1..];
+        let len = following
+            .iter()
+            .take_while(|m| matches!(m.role, Role::Assistant | Role::Tool))
+            .count();
+        let Some((reply, steps)) = following[..len].split_last() else {
+            continue;
+        };
+        if reply.has_only_final_reply_turn_stats()
+            && plain_text(reply)
+            && complete_batches(steps, &uses)
+        {
+            turns.push(Turn {
+                request,
+                reply,
+                steps,
+                start,
+                end: start + 1 + len,
+            });
+        }
+    }
+    Some(Snapshot { revision, turns })
+}
+
+fn complete_batches(mut steps: &[Message], uses: &HashMap<&str, usize>) -> bool {
+    while let Some((assistant, rest)) = steps.split_first() {
+        let Some(calls) = assistant.tool_calls.as_deref() else {
+            return false;
+        };
+        if assistant.role != Role::Assistant
+            || assistant.phase != Some(MessagePhase::Commentary)
+            || !uncompressed_text(assistant)
+            || assistant.metadata.is_some()
+            || assistant.tool_call_id.is_some()
+            || assistant.tool_success.is_some()
+            || calls.is_empty()
+            || calls.len() > rest.len()
+        {
+            return false;
+        }
+        // The runner persists parallel results in declaration order.
+        let (results, remaining) = rest.split_at(calls.len());
+        for (call, result) in calls.iter().zip(results) {
+            if uses.get(call.id.as_str()) != Some(&2)
+                || SessionMessageId::parse(&call.id).is_err()
+                || call.tool_type != "function"
+                || call.function.name.trim().is_empty()
+                || !serde_json::from_str::<serde_json::Value>(&call.function.arguments)
+                    .is_ok_and(|v| v.is_object())
+                || result.tool_call_id.as_ref() != Some(&call.id)
+                || !native_result(result, &call.function.name)
+            {
+                return false;
+            }
+        }
+        steps = remaining;
+    }
+    true
+}
+
+// Match per_call's persisted lifecycle fields exactly. Both successful and
+// failed dispatches are complete. Never interpret the text of a tool result.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Lifecycle<'a> {
+    tool_name: &'a str,
+    #[serde(rename = "elapsed_ms")]
+    _elapsed_ms: u64,
+    is_mutating: bool,
+    auto_approved: bool,
+    success: bool,
+}
+
+fn native_result(row: &Message, name: &str) -> bool {
+    let Some(metadata) = row.metadata.as_ref().filter(|value| value.is_object()) else {
+        return false;
+    };
+    let Ok(fields) = Lifecycle::deserialize(metadata) else {
+        return false;
+    };
+    row.role == Role::Tool
+        && uncompressed_text(row)
+        && row.phase.is_none()
+        && row.reasoning.is_none()
+        && row.reasoning_signature.is_none()
+        && row.tool_calls.is_none()
+        && fields.tool_name == name
+        && fields.auto_approved != fields.is_mutating
+        && row.tool_success == Some(fields.success)
+}
+
 /// The host supplies a committed snapshot and owns permission and scope checks.
 /// Only eligible non-training turns reach replay. An abstention is recorded
 /// separately and never increases the denominator for either error count.
@@ -50,50 +182,36 @@ pub fn analyze<'a, T>(
     identify: impl Fn(&'a str, &'a str, &'a str, &'a str) -> Option<T>,
     replay: impl Fn(&str, &str) -> Option<(bool, bool)>,
 ) -> Option<Report<T>> {
-    let revision = revision(session)?;
-    let rows = &session.messages;
+    let Snapshot { revision, turns } = exchanges(session)?;
     let mut training = [false; MAX_MESSAGES];
     let mut latest = None;
-    let mut turns = Vec::new();
-    for (index, pair) in rows.windows(2).enumerate() {
-        let (user, reply) = (&pair[0], &pair[1]);
-        // Multiple consecutive inputs or replies make attribution ambiguous.
-        if index > 0 && rows[index - 1].role == Role::User
-            || rows
-                .get(index + 2)
-                .is_some_and(|row| matches!(row.role, Role::Assistant | Role::Tool))
-            || !reply.has_only_final_reply_turn_stats()
-            || !plain_text(reply)
-            || !human_request(user, &session.id)
-        {
-            continue;
-        }
-        turns.push((index, user.content.as_str(), reply.content.as_str()));
-    }
 
-    // Keep original offsets. Even one skipped message breaks adjacency.
     for pair in turns.windows(2) {
-        let (i, request, original) = pair[0];
-        let (j, correction, repaired) = pair[1];
-        if j == i + 2 {
-            if let Some(candidate) = identify(request, original, correction, repaired) {
-                training[i] = true;
-                training[j] = true;
-                latest = Some((i, candidate));
+        let (first, second) = (&pair[0], &pair[1]);
+        if first.end == second.start {
+            if let Some(candidate) = identify(
+                &first.request.content,
+                &first.reply.content,
+                &second.request.content,
+                &second.reply.content,
+            ) {
+                training[first.start] = true;
+                training[second.start] = true;
+                latest = Some((first.start, candidate));
             }
         }
     }
     let (split, candidate) = latest?;
     let mut before = Counts::default();
     let mut after = Counts::default();
-    for (index, request, reply) in turns {
-        if !training[index] {
-            let counts = if index < split {
+    for turn in turns {
+        if !training[turn.start] {
+            let counts = if turn.start < split {
                 &mut before
             } else {
                 &mut after
             };
-            counts.record(replay(request, reply));
+            counts.record(replay(&turn.request.content, &turn.reply.content));
         }
     }
     Some(Report {
@@ -104,15 +222,19 @@ pub fn analyze<'a, T>(
     })
 }
 
-fn plain_text(row: &Message) -> bool {
+fn uncompressed_text(row: &Message) -> bool {
     !row.compressed
         && row.compressed_by_event_id.is_none()
         && row.compression_level == 0
+        && row.content_parts.is_none()
+        && row.image_ocr.is_none()
+}
+
+fn plain_text(row: &Message) -> bool {
+    uncompressed_text(row)
         && row.tool_calls.is_none()
         && row.tool_call_id.is_none()
         && row.tool_success.is_none()
-        && row.content_parts.is_none()
-        && row.image_ocr.is_none()
         && !row.content.trim().is_empty()
 }
 

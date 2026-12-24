@@ -6,6 +6,7 @@ pub mod chat;
 pub mod child_completion_coordinator;
 pub mod child_session;
 pub(crate) mod child_wait_policy;
+pub mod correction_intent;
 pub mod delivery;
 pub mod errors;
 pub mod execute;
