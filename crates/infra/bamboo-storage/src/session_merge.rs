@@ -1319,6 +1319,12 @@ pub struct LockedSessionStore {
     task_pair_transaction_lock: Arc<Mutex<()>>,
 }
 
+enum RewriteKind {
+    Context,
+    MessageSummary,
+    ManualArchive,
+}
+
 impl LockedSessionStore {
     /// Wrap an existing storage backend.
     pub fn new(storage: Arc<dyn Storage>) -> Self {
@@ -2781,38 +2787,15 @@ impl LockedSessionStore {
             .compression_events
             .last()
             .is_some_and(|event| event.kind == bamboo_domain::CompressionEventKind::MessageSummary);
-        if is_message_summary {
+        let kind = if is_message_summary {
             validate_staged_message_summary_transition(expected_base, staged)?;
+            RewriteKind::MessageSummary
         } else {
             validate_staged_retrieval_window_transition(expected_base, staged)?;
-        }
-        let _guard = self.acquire_lock(&staged.id).await;
-        let latest = self.storage.load_session(&staged.id).await?;
-
-        if let Some(latest) = latest.as_ref() {
-            ensure_conversation_generation_is_current(expected_base, latest)?;
-            ensure_conversation_generation_is_current(staged, latest)?;
-            if is_message_summary && bamboo_domain::message_summary_tool_work_pending(latest) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::WouldBlock,
-                    "message-summary checkpoint found pending tool work",
-                ));
-            }
-            if !retrieval_window_base_matches(expected_base, latest)? {
-                *staged = rebase_retrieval_window_base(expected_base, latest);
-                apply_authoritative_metadata(staged, latest);
-                adopt_fresher_disk_permission_posture(staged, latest);
-                return Ok(RetrievalWindowCheckpointOutcome::Rebased);
-            }
-            ensure_model_context_checkpoint_is_current(staged, latest)?;
-            bamboo_domain::merge_session_inbox_admission(staged, latest);
-            apply_authoritative_metadata(staged, latest);
-            adopt_fresher_disk_permission_posture(staged, latest);
-        }
-
-        self.save_session_rebasing_task_conflicts(staged).await?;
-        publish(staged);
-        Ok(RetrievalWindowCheckpointOutcome::Committed)
+            RewriteKind::Context
+        };
+        self.checkpoint_rewrite_and_publish(expected_base, staged, kind, publish)
+            .await
     }
 
     /// Commit a bounded System-prompt rewrite without routing it through the
@@ -2827,28 +2810,8 @@ impl LockedSessionStore {
         F: FnOnce(&Session) + Send,
     {
         validate_staged_prompt_rewrite_transition(expected_base, staged)?;
-        let _guard = self.acquire_lock(&staged.id).await;
-        let latest = self.storage.load_session(&staged.id).await?;
-
-        if let Some(latest) = latest.as_ref() {
-            ensure_conversation_generation_is_current(expected_base, latest)?;
-            ensure_conversation_generation_is_current(staged, latest)?;
-            if !retrieval_window_base_matches(expected_base, latest)? {
-                *staged = rebase_retrieval_window_base(expected_base, latest);
-                apply_authoritative_metadata(staged, latest);
-                adopt_fresher_disk_permission_posture(staged, latest);
-                return Ok(RetrievalWindowCheckpointOutcome::Rebased);
-            }
-
-            ensure_model_context_checkpoint_is_current(staged, latest)?;
-            bamboo_domain::merge_session_inbox_admission(staged, latest);
-            apply_authoritative_metadata(staged, latest);
-            adopt_fresher_disk_permission_posture(staged, latest);
-        }
-
-        self.save_session_rebasing_task_conflicts(staged).await?;
-        publish(staged);
-        Ok(RetrievalWindowCheckpointOutcome::Committed)
+        self.checkpoint_rewrite_and_publish(expected_base, staged, RewriteKind::Context, publish)
+            .await
     }
 
     /// Commit one bounded `archive_context` rejection rewrite.
@@ -2865,28 +2828,13 @@ impl LockedSessionStore {
         F: FnOnce(&Session) + Send,
     {
         validate_staged_manual_archive_rejection_transition(expected_base, staged)?;
-        let _guard = self.acquire_lock(&staged.id).await;
-        let latest = self.storage.load_session(&staged.id).await?;
-
-        if let Some(latest) = latest.as_ref() {
-            ensure_conversation_generation_is_current(expected_base, latest)?;
-            ensure_conversation_generation_is_current(staged, latest)?;
-            if !retrieval_window_base_matches(expected_base, latest)? {
-                *staged = latest.clone();
-                apply_authoritative_metadata(staged, latest);
-                adopt_fresher_disk_permission_posture(staged, latest);
-                return Ok(RetrievalWindowCheckpointOutcome::Rebased);
-            }
-
-            ensure_model_context_checkpoint_is_current(staged, latest)?;
-            bamboo_domain::merge_session_inbox_admission(staged, latest);
-            apply_authoritative_metadata(staged, latest);
-            adopt_fresher_disk_permission_posture(staged, latest);
-        }
-
-        self.save_session_rebasing_task_conflicts(staged).await?;
-        publish(staged);
-        Ok(RetrievalWindowCheckpointOutcome::Committed)
+        self.checkpoint_rewrite_and_publish(
+            expected_base,
+            staged,
+            RewriteKind::ManualArchive,
+            publish,
+        )
+        .await
     }
 
     /// Commit the consumed marker for a successful no-op `archive_context`.
@@ -2905,23 +2853,53 @@ impl LockedSessionStore {
         F: FnOnce(&Session) + Send,
     {
         validate_staged_manual_archive_consumption_transition(expected_base, staged)?;
+        self.checkpoint_rewrite_and_publish(
+            expected_base,
+            staged,
+            RewriteKind::ManualArchive,
+            publish,
+        )
+        .await
+    }
+
+    async fn checkpoint_rewrite_and_publish(
+        &self,
+        expected_base: &Session,
+        staged: &mut Session,
+        kind: RewriteKind,
+        publish: impl FnOnce(&Session) + Send,
+    ) -> std::io::Result<RetrievalWindowCheckpointOutcome> {
         let _guard = self.acquire_lock(&staged.id).await;
         let latest = self.storage.load_session(&staged.id).await?;
 
         if let Some(latest) = latest.as_ref() {
             ensure_conversation_generation_is_current(expected_base, latest)?;
             ensure_conversation_generation_is_current(staged, latest)?;
-            if !retrieval_window_base_matches(expected_base, latest)? {
-                *staged = latest.clone();
-                apply_authoritative_metadata(staged, latest);
-                adopt_fresher_disk_permission_posture(staged, latest);
-                return Ok(RetrievalWindowCheckpointOutcome::Rebased);
+            if matches!(kind, RewriteKind::MessageSummary)
+                && bamboo_domain::message_summary_tool_work_pending(latest)
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "message-summary checkpoint found pending tool work",
+                ));
             }
-
-            ensure_model_context_checkpoint_is_current(staged, latest)?;
-            bamboo_domain::merge_session_inbox_admission(staged, latest);
+            let current = retrieval_window_base_matches(expected_base, latest)?;
+            if current {
+                ensure_model_context_checkpoint_is_current(staged, latest)?;
+                bamboo_domain::merge_session_inbox_admission(staged, latest);
+            } else {
+                *staged = match kind {
+                    RewriteKind::ManualArchive => latest.clone(),
+                    RewriteKind::Context | RewriteKind::MessageSummary => {
+                        rebase_retrieval_window_base(expected_base, latest)
+                    }
+                };
+            }
             apply_authoritative_metadata(staged, latest);
             adopt_fresher_disk_permission_posture(staged, latest);
+            if !current {
+                return Ok(RetrievalWindowCheckpointOutcome::Rebased);
+            }
         }
 
         self.save_session_rebasing_task_conflicts(staged).await?;
