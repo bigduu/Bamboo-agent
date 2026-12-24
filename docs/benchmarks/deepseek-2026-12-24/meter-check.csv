@@ -1,0 +1,6 @@
+run,arm,kind,seed,correct,passed,exit_code,model_match,effort_match,seconds,first_request_s,requests,reported,tokens
+1,solo,sum,1,True,False,0,False,True,35.746,23.99,4,3,
+2,solo,sum,1,True,True,0,True,True,50.337,37.451,3,3,16491
+2,team,sum,1,True,True,0,True,True,69.66,23.585,10,10,54478
+2,team,join,1,True,True,0,True,True,80.554,24.157,13,13,104243
+2,solo,join,1,True,True,0,True,True,39.146,21.938,5,5,25686

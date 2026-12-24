@@ -4,10 +4,22 @@ import http.client
 import json
 import secrets
 import threading
+import time
 from contextlib import contextmanager
+from dataclasses import dataclass, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlsplit
 from types import SimpleNamespace
+from typing import Optional
+from urllib.parse import urlsplit
+
+
+@dataclass(frozen=True)
+class Call:
+    effort: Optional[str]
+    status: Optional[int] = None
+    models: tuple = ()
+    counts: Optional[tuple] = None
+    cached_tokens: Optional[int] = None
 
 
 def usage(line, routes):
@@ -15,16 +27,26 @@ def usage(line, routes):
     try:
         chunk = json.loads(line.removeprefix(b"data:").strip())
     except (ValueError, UnicodeError):
-        return None
+        return None, None
     if isinstance(chunk, dict) and isinstance(chunk.get("model"), str):
         routes.add(chunk["model"])
     if not isinstance(chunk, dict) or not isinstance(chunk.get("usage"), dict):
-        return None
+        return None, None
     item = chunk["usage"]
     counts = [item.get(k) for k in ("prompt_tokens", "completion_tokens", "total_tokens")]
     if any(type(n) is not int or n < 0 for n in counts) or sum(counts[:2]) != counts[2]:
-        return None
-    return tuple(counts)
+        return None, None
+    details = item.get("prompt_tokens_details")
+    cache = item.get("prompt_cache_hit_tokens")
+    if isinstance(details, dict) and "cached_tokens" in details:
+        value = details["cached_tokens"]
+        if cache is None or (type(cache) is int and value == cache):
+            cache = value
+        else:
+            cache = None
+    if type(cache) is not int or not 0 <= cache <= counts[0]:
+        cache = None
+    return tuple(counts), cache
 
 
 class Meter:
@@ -42,24 +64,48 @@ class Meter:
         self.endpoint, self.model, self.key = parsed, model, key
         self.limit = limit
         self.token = secrets.token_hex(24)
-        self.lock = threading.Lock()
-        self.routes = set()
-        self.calls = []
+        self.lock = threading.Condition()
+        self.pending = set()
+        self.observations = []
         self.exhausted = False
+        self.first_request_at = None
 
-    def snapshot(self):
+    @property
+    def calls(self):
+        return tuple(c.counts for c in self.observations)
+
+    def snapshot(self, drain_seconds=0):
         with self.lock:
+            # A one-shot CLI may exit while its last auxiliary request is in flight.
+            # Never extend CLI wall time, retry, or invent a missing response.
+            self.lock.wait_for(lambda: not self.pending, timeout=drain_seconds)
             return SimpleNamespace(
-                calls=tuple(self.calls), routes=sorted(self.routes), exhausted=self.exhausted
+                model=self.model,
+                calls=self.calls,
+                observations=tuple(self.observations),
+                routes=sorted({m for c in self.observations for m in c.models}),
+                exhausted=self.exhausted,
             )
 
     def reserve(self):
         with self.lock:
-            if len(self.calls) >= self.limit:
+            if len(self.observations) >= self.limit:
                 self.exhausted = True
                 return None
-            self.calls.append(None)
-            return len(self.calls) - 1
+            if not self.observations:
+                self.first_request_at = time.monotonic()
+            self.pending.add(len(self.observations))
+            self.observations.append(Call(None))
+            return len(self.observations) - 1
+
+    def finish(self, index):
+        with self.lock:
+            self.pending.remove(index)
+            self.lock.notify_all()
+
+    def observe(self, index, **fields):
+        with self.lock:
+            self.observations[index] = replace(self.observations[index], **fields)
 
     @contextmanager
     def listen(self):
@@ -90,11 +136,11 @@ class Handler(BaseHTTPRequestHandler):
     def authorized(self):
         return self.headers.get("Authorization") == "Bearer " + self.server.meter.token
 
-    def publish(self, index, counts, routes):
-        meter = self.server.meter
-        with meter.lock:
-            meter.routes.update(routes)
-            meter.calls[index] = counts
+    def publish(self, index, measurement, routes):
+        counts, cached_tokens = measurement
+        self.server.meter.observe(
+            index, counts=counts, cached_tokens=cached_tokens, models=tuple(sorted(routes))
+        )
 
     def do_POST(self):
         meter = self.server.meter
@@ -113,6 +159,17 @@ class Handler(BaseHTTPRequestHandler):
         index = meter.reserve()
         if index is None:
             return self.send_error(400, "Trial request cap reached")
+        try:
+            self.forward(index, message, body)
+        finally:
+            meter.finish(index)
+
+    def forward(self, index, message, body):
+        meter = self.server.meter
+        effort = message.get("reasoning_effort")
+        if effort not in (None, "none", "minimal", "low", "medium", "high", "xhigh", "max"):
+            effort = "other"
+        meter.observe(index, effort=effort)
         # No redirects, caller-chosen upstream paths or pass-through headers.
         base = meter.endpoint
         client = (
@@ -128,24 +185,46 @@ class Handler(BaseHTTPRequestHandler):
                 {"Authorization": "Bearer " + meter.key, "Content-Type": "application/json"},
             )
             reply = conn.getresponse()
+            meter.observe(index, status=reply.status)
             if reply.status != 200:
                 return self.send_error(reply.status)
+            media_type = reply.getheader("Content-Type", "")
             self.send_response(200)
-            self.send_header("Content-Type", reply.getheader("Content-Type", "text/event-stream"))
+            self.send_header("Content-Type", media_type or "text/event-stream")
             self.end_headers()
             sent = True
             routes = set()
-            final = None
-            for line in reply:
-                if line.startswith(b"data:") and line[5:].strip() == b"[DONE]":
-                    self.publish(index, final, routes)
-                    self.wfile.write(line)
-                    return
-                if line.startswith((b"data:", b"{")):
-                    final = usage(line, routes)
-                self.wfile.write(line)
+            if not message.get("stream") and "text/event-stream" not in media_type.lower():
+                payload = reply.read()
+                self.publish(index, usage(payload, routes), routes)
+                self.wfile.write(payload)
+                return
+
+            # Observe complete SSE events without changing the bytes sent to the CLI.
+            data = []
+            connected = True
+            final = None, None
+            # HTTPResponse splits on LF. SSE also allows a bare CR separator.
+            for line in (part for raw in reply for part in raw.splitlines(keepends=True)):
+                if line.startswith(b"data:"):
+                    data.append(line[5:].removeprefix(b" ").rstrip(b"\r\n"))
+                elif line in (b"\n", b"\r", b"\r\n") and data:
+                    payload = b"\n".join(data)
+                    data.clear()
+                    if payload.strip() == b"[DONE]":
+                        self.publish(index, final, routes)
+                        if connected:
+                            self.wfile.write(line)
+                        return
+                    final = usage(payload, routes)
+                if connected:
+                    try:
+                        self.wfile.write(line)
+                    except (BrokenPipeError, ConnectionResetError):
+                        # Finish metering this existing response after a client exit.
+                        connected = False
             # A truncated stream can contain earlier cumulative counts.
-            self.publish(index, None if message.get("stream") else final, routes)
+            self.publish(index, (None, None), routes)
         except (OSError, http.client.HTTPException):
             if not sent:
                 self.send_error(502)
