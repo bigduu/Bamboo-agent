@@ -3,6 +3,9 @@
 use super::{Experience, Feedback, GuardedReflection, MemoryScope, MemoryStore};
 use std::io;
 
+mod repair;
+pub use repair::{RepairCase, RepairPlan, RepairProgram};
+
 impl MemoryStore {
     pub async fn supports_guarded_feedback(&self) -> io::Result<bool> {
         self.store.supports_feedback().await
