@@ -172,6 +172,39 @@ impl MemoryStore {
         let (input, _) = self
             .preview_input(session, scope)
             .ok_or(io::ErrorKind::PermissionDenied)?;
+        self.submit_procedure(scope, input.birth, correction).await
+    }
+
+    /// Recheck a saved exchange against the reviewed snapshot. Later turns
+    /// need not qualify as live preview queries for this historical repair.
+    pub async fn propose_saved_format_correction(
+        &self,
+        session: &Session,
+        scope: MemoryScope,
+        revision: &str,
+    ) -> io::Result<GuardedReflection> {
+        use crate::{
+            memory_store::shadow,
+            response_format::{candidate, replay},
+        };
+        if !self.allows_preview_scope(session, scope) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let report = shadow::analyze(session, candidate, replay)
+            .filter(|r| {
+                r.revision == revision && r.before.regressions == 0 && r.after.regressions == 0
+            })
+            .ok_or(io::ErrorKind::PermissionDenied)?;
+        self.submit_procedure(scope, session.root_mode_birth_token(), report.candidate)
+            .await
+    }
+
+    async fn submit_procedure(
+        &self,
+        scope: MemoryScope,
+        birth: String,
+        correction: ProcedureCorrection<'_>,
+    ) -> io::Result<GuardedReflection> {
         let mut procedure = Experience {
             kind: LearningKind::Procedure,
             title: correction.title.trim().to_owned(),
@@ -189,7 +222,7 @@ impl MemoryStore {
         procedure.triggers = triggers;
         let proposal = self
             .store
-            .call::<GuardedReflection>("propose_correction", (scope, input.birth, &procedure))
+            .call::<GuardedReflection>("propose_correction", (scope, birth, &procedure))
             .await?
             .validate(None)?;
         if proposal.reflection.status.is_some() || proposal.reflection.experience != procedure {

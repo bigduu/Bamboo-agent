@@ -3,11 +3,15 @@
 use crate::{app_state::AppState, error::json_error, handlers::agent::sessions::owner_authorized};
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
 use bamboo_domain::{Session, SessionCallerReference};
-use bamboo_engine::project_context::{ProjectContextResolver, SessionProjectIdentity};
+use bamboo_engine::project_context::{
+    ProjectContextResolver, SessionProjectIdentity, WorkspaceBindingStatus,
+};
 use bamboo_memory::memory_store::{CorrectionAction, MemoryStore, SectionId};
 use serde::Deserialize;
 use serde_json::json;
 use std::io;
+
+pub(crate) mod shadow;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -38,10 +42,14 @@ impl CorrectionError {
     }
 }
 
-async fn resolve(
-    state: &AppState,
-    session_id: &str,
-) -> Result<(Session, MemoryStore), CorrectionError> {
+struct Resolved {
+    session: Session,
+    store: MemoryStore,
+    section: Option<SectionId>,
+    registered: bool,
+}
+
+async fn resolve(state: &AppState, session_id: &str) -> Result<Resolved, CorrectionError> {
     let session = state
         .storage
         .load_session(session_id)
@@ -65,27 +73,41 @@ async fn resolve(
         return Err(CorrectionError::Stale);
     }
     let store = &state.memory_store;
-    let view = match ProjectContextResolver::session_project_identity(&session) {
-        SessionProjectIdentity::Unassigned => store.clone(),
-        SessionProjectIdentity::Invalid { .. } => return Err(CorrectionError::Stale),
-        SessionProjectIdentity::Assigned(project) => {
-            let context = state
-                .project_context_resolver
-                .resolve(&session, None)
-                .await
-                .map_err(|_| CorrectionError::Stale)?
-                .filter(|ctx| ctx.project.id == project)
-                .ok_or(CorrectionError::Stale)?;
-            match context.descriptions.section {
-                Some(section) => store.for_section(
-                    &project,
-                    &SectionId::parse(section.id).map_err(|_| CorrectionError::Stale)?,
-                ),
-                None => store.for_project(&project),
+    let (store, section, registered) =
+        match ProjectContextResolver::session_project_identity(&session) {
+            SessionProjectIdentity::Unassigned => (store.clone(), None, false),
+            SessionProjectIdentity::Invalid { .. } => return Err(CorrectionError::Stale),
+            SessionProjectIdentity::Assigned(project) => {
+                let context = state
+                    .project_context_resolver
+                    .resolve(&session, None)
+                    .await
+                    .map_err(|_| CorrectionError::Stale)?
+                    .filter(|ctx| ctx.project.id == project)
+                    .ok_or(CorrectionError::Stale)?;
+                let section = context
+                    .descriptions
+                    .section
+                    .map(|s| SectionId::parse(s.id))
+                    .transpose()
+                    .map_err(|_| CorrectionError::Stale)?;
+                let view = match &section {
+                    Some(id) => store.for_section(&project, id),
+                    None => store.for_project(&project),
+                };
+                (
+                    view,
+                    section,
+                    context.binding_status == WorkspaceBindingStatus::Registered,
+                )
             }
-        }
-    };
-    Ok((session, view))
+        };
+    Ok(Resolved {
+        session,
+        store,
+        section,
+        registered,
+    })
 }
 
 pub(crate) async fn list(
@@ -100,7 +122,7 @@ pub(crate) async fn list(
         );
     }
     let (id, reply) = path.into_inner();
-    let (session, store) = match resolve(&state, &id).await {
+    let Resolved { session, store, .. } = match resolve(&state, &id).await {
         Ok(context) => context,
         Err(error) => return error.response(),
     };
@@ -126,7 +148,7 @@ pub(crate) async fn apply(
     }
     let (id, reply) = path.into_inner();
     let _guard = state.persistence.acquire_lock(&id).await;
-    let (session, store) = match resolve(&state, &id).await {
+    let Resolved { session, store, .. } = match resolve(&state, &id).await {
         Ok(context) => context,
         Err(error) => return error.response(),
     };
