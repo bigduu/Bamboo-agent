@@ -24,6 +24,10 @@ ARMS = ("baseline", "raw", "preview")
 HOST_ERRORS = (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError)
 
 
+class InvalidInput(ValueError):
+    """The host rejected a request, such as a stale lesson generation."""
+
+
 def call(binary, root, method, *args):
     request = {"project": "workshop", "method": method, "args": args}
     result = subprocess.run(
@@ -37,12 +41,15 @@ def call(binary, root, method, *args):
         check=True,
     )
     reply = json.loads(result.stdout)
+    if isinstance(reply, dict) and set(reply) == {"kind", "error"}:
+        if reply["kind"] == "InvalidInput":
+            raise InvalidInput(f"{method} rejected")
     if not isinstance(reply, dict) or set(reply) != {"ok"}:
         raise ValueError(f"{method} rejected")
     return reply["ok"]
 
 
-def seed(rpc, family, history):
+def seed(rpc, family, history, *, kind="preference"):
     active = None
     for i, advice in enumerate(history):
         if advice is None:
@@ -58,7 +65,7 @@ def seed(rpc, family, history):
             "project",
             f"prior{i}",
             {
-                "kind": "preference",
+                "kind": kind,
                 "title": family.subject,
                 "content": advice,
                 "triggers": [family.subject],
@@ -97,6 +104,17 @@ def recall(rpc, active, request):
     return hit
 
 
+def preview(rpc, hit, request, latest=None):
+    if not hit:
+        return "miss"
+    if latest:
+        return "veto"
+    verdict = rpc("preview_lesson", "project", hit["id"], hit["generation"], request)
+    if verdict not in ("applicable", "excluded", "unknown"):
+        raise ValueError("invalid preview verdict")
+    return verdict
+
+
 def measure(rpc, active, family, profile, history, task, error):
     latest = task.decisions[-1] if task.decisions else None
     outputs = {"baseline": execute(family.subject, latest)}
@@ -106,20 +124,7 @@ def measure(rpc, active, family, profile, history, task, error):
             hit = recall(rpc, active, task.request)
             advice = hit["content"] if hit else None
             outputs["raw"] = execute(family.subject, latest or advice)
-            if not hit:
-                verdict = "miss"
-            elif latest:
-                verdict = "veto"
-            else:
-                verdict = rpc(
-                    "preview_lesson",
-                    "project",
-                    hit["id"],
-                    hit["generation"],
-                    task.request,
-                )
-                if verdict not in ("applicable", "excluded", "unknown"):
-                    raise ValueError("invalid preview verdict")
+            verdict = preview(rpc, hit, task.request, latest)
             outputs["preview"] = execute(
                 family.subject, advice if verdict == "applicable" else latest
             )
@@ -146,17 +151,17 @@ def measure(rpc, active, family, profile, history, task, error):
     }
 
 
-def summarize(rows):
+def summarize(rows, arms=ARMS):
     summary = {
         "n": len(rows),
         "errors": sum(bool(row["error"]) for row in rows),
         "verdicts": dict(Counter(row["verdict"] for row in rows)),
         "recalled": sum(row["recalled"] is not None for row in rows),
         "policy": {},
-        "execution": {arm: sum(row["success"][arm] for row in rows) for arm in ARMS},
+        "execution": {arm: sum(row["success"][arm] for row in rows) for arm in arms},
     }
     needed = sum(row["needs_lesson"] for row in rows)
-    for arm in ("raw", "preview"):
+    for arm in arms[1:]:
         used = [row for row in rows if row["used_lesson"][arm]]
         relevant = sum(row["needs_lesson"] for row in used)
         summary["policy"][arm] = {
