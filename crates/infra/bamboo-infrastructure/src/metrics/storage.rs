@@ -3654,7 +3654,10 @@ fn load_session_command_polls(
         [session_id],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    Ok((polls > 0).then(|| SessionCommandPollUsage {
+    if polls <= 0 {
+        return Ok(None);
+    }
+    Ok(Some(SessionCommandPollUsage {
         polls: polls as u64,
         empty_running_polls: empty as u64,
         empty_poll_ratio: empty as f64 / polls as f64,
