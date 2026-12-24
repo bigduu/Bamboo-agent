@@ -671,7 +671,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // The test-utils gates and additive cases are unchanged.
 // #4829 keeps repair tests in Storage (packages-0) and Engine (packages-3).
 // Native Go cases require --include-ignored. All 22 additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "0b8fd6eaa96657278c7442ba8e5cdc8f4d2630c4f7907e1011646810f6044da8";
+const FEATURE_SOURCE_SHA256 = "44f47af170a009b6562b6c177ccf4fd3702c1e8aaedaa55da1f5e699b51dfd55";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

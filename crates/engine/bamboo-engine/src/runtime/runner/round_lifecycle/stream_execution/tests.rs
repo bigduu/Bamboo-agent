@@ -9424,3 +9424,123 @@ async fn dispatch_fit_rejects_oversized_latest_input_without_committing_the_draf
     assert!(!*mock.ir_invoked.lock().unwrap());
     assert_eq!(serde_json::to_value(session).unwrap(), before);
 }
+
+#[tokio::test]
+async fn completed_desktop_attempt_keeps_usage_on_binding_failure_or_cancellation() {
+    use crate::runtime::runner::desktop::{self, EarlyDispatch, Launch};
+    use bamboo_domain::{ProviderModelCallUsage, ProviderUsageEvidence, RuntimeSessionPersistence};
+
+    struct Fixture {
+        cancelled: bool,
+        receipts: Mutex<Vec<ProviderUsageEvidence>>,
+    }
+
+    #[async_trait]
+    impl RuntimeSessionPersistence for Fixture {
+        async fn save_runtime_session(&self, _: &mut Session) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn records_model_call_usage(&self) -> bool {
+            true
+        }
+
+        async fn commit_model_call_usage(
+            &self,
+            _: &str,
+            _: chrono::DateTime<Utc>,
+            call: ProviderModelCallUsage,
+        ) -> std::io::Result<()> {
+            self.receipts.lock().unwrap().push(call.usage);
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl EarlyDispatch for Fixture {
+        async fn start(
+            &self,
+            _: &Launch,
+            _: &mut Session,
+            _: &super::AgentLoopConfig,
+            _: &Arc<dyn LLMProvider>,
+            _: &mpsc::Sender<AgentEvent>,
+            _: &super::RoundToolDispatch,
+            _: &CancellationToken,
+        ) -> Result<serde_json::Value, AgentError> {
+            if self.cancelled {
+                Err(AgentError::Cancelled)
+            } else {
+                Ok(serde_json::json!({"pid": 1, "window": 2}))
+            }
+        }
+    }
+
+    let _env_lock = isolate_prompt_safe_env_cache().await;
+    for cancelled in [false, true] {
+        let fixture = Arc::new(Fixture {
+            cancelled,
+            receipts: Mutex::default(),
+        });
+        let preset = "Nova launch stream v1 [nova]. Start explicit launches immediately.";
+        let mut config = test_config(preset);
+        config.persistence = Some(fixture.clone());
+        let id = "desktop-usage";
+        let mut session = Session::new(id, "test-model");
+        session.add_message(Message::system(preset));
+        session.add_message(Message::user("请用 Nova 打开词典，查询竹子"));
+        let schema = provider_visible_schema(
+            &desktop::preset(&session).unwrap(),
+            "Desktop task",
+            serde_json::json!({"type":"object","properties":{"resume":{"type":"object"}}}),
+        );
+        // Text instead of a tool call cannot bind to the launched window.
+        let mut llm = mock_llm(vec![
+            LLMChunk::Token("clarification".into()),
+            LLMChunk::ProviderUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(8),
+                total_tokens: Some(108),
+                reasoning_tokens: None,
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: None,
+                cache_write_input_tokens: None,
+            },
+            LLMChunk::Done,
+        ]);
+        Arc::get_mut(&mut llm).unwrap().loading_mode =
+            bamboo_domain::CapabilityLoadingMode::StickyFallback;
+        let provider: Arc<dyn LLMProvider> = llm;
+        let (events, _receiver) = mpsc::channel(64);
+        let round = super::super::execute_llm_round(
+            &mut session,
+            &config,
+            &provider,
+            &events,
+            &CancellationToken::new(),
+            id,
+            "test-model",
+            &[schema],
+            None,
+            None,
+            Some(super::RoundRecoveryPolicy {
+                desktop: Some(fixture.as_ref()),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            (cancelled, round.terminal_validation_error),
+            (true, Some(AgentError::Cancelled)) | (false, Some(AgentError::LLMNonRetryable(_)))
+        ));
+        assert_eq!(round.attempt_usage.total_tokens, 108);
+        assert!(matches!(
+            fixture.receipts.lock().unwrap().as_slice(),
+            [ProviderUsageEvidence::Confirmed {
+                total_tokens: Some(108),
+                ..
+            }]
+        ));
+    }
+}
