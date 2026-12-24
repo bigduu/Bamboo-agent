@@ -92,7 +92,6 @@ mod actor_snapshot;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod actor_snapshot_reader;
 #[cfg(windows)]
-#[path = "v2/actor_snapshot_reader_windows.rs"]
 pub(crate) mod actor_snapshot_reader;
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod actor_snapshot_tests;

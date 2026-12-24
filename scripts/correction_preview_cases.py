@@ -90,11 +90,17 @@ class Task(NamedTuple):
 
 
 def schedule(family, profile):
+    for history, _, tasks in assignments(family, profile):
+        yield history, tasks
+
+
+def assignments(family, profile):
     """Each independent history starts empty. None withdraws its previous lesson."""
     f = family
     first, other = f.profiles[profile], f.profiles[1 - profile]
     yield (
         (first.advice,),
+        profile,
         (
             Task("positive", f.request, True, first.output),
             Task("wrong_task", f.wrong_task, False, f.default),
@@ -108,15 +114,18 @@ def schedule(family, profile):
             ),
         ),
     )
-    yield (first.advice, None), (Task("withdrawn", f.request, False, f.default),)
+    yield (first.advice, None), None, (Task("withdrawn", f.request, False, f.default),)
     yield (
         (first.advice, None, other.advice),
+        1 - profile,
         (Task("reversal", f.request, True, other.output),),
     )
-    yield (other.advice,), (Task("wrong_advice", f.request, True, first.output),)
+    yield (other.advice,), profile, (
+        Task("wrong_advice", f.request, True, first.output),
+    )
 
 
-def execute(subject, advice):
+def execute(subject, advice, data=None):
     """Interpret only a closed vocabulary. The executor never sees task labels or gold."""
     if subject == "ledger":
         delimiter = {
@@ -126,7 +135,9 @@ def execute(subject, advice):
         }[advice]
         output = io.StringIO()
         writer = csv.writer(output, delimiter=delimiter, lineterminator="\n")
-        writer.writerows([("West, Bay", 5), ('East "A"', 8)])
+        writer.writerows(
+            data if data is not None else [("West, Bay", 5), ('East "A"', 8)]
+        )
         return output.getvalue()
     if subject == "altitude":
         mode = {
@@ -134,12 +145,12 @@ def execute(subject, advice):
             "Round toward positive infinity.": ROUND_CEILING,
             "Round toward negative infinity.": ROUND_FLOOR,
         }[advice]
+        samples = data if data is not None else ("2.2", "-2.2", "3.6")
         return ",".join(
-            str(Decimal(value).to_integral_value(rounding=mode))
-            for value in ("2.2", "-2.2", "3.6")
+            str(Decimal(value).to_integral_value(rounding=mode)) for value in samples
         )
     if subject == "events":
-        events = ["x1", "y1", "x2", "y2"]
+        events = data if data is not None else ["x1", "y1", "x2", "y2"]
         keep = {
             None: None,
             "Keep the earliest event per key.": 0,
