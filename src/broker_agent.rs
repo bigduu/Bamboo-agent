@@ -90,6 +90,8 @@ pub struct BrokerAgentArgs {
     /// a local subprocess worker gets (model/creds/MCP/identity/bus all decided by
     /// the parent). Unifies the deployed-actor bootstrap with the local one.
     pub spec_stdin: bool,
+    /// Self-resolve an isolated, permission-enforcing scheduled worker.
+    pub scoped_worker: bool,
     /// Like `spec_stdin`, but read the spec from a FILE the orchestrator uploaded
     /// (the delivery a remote deployer uses — it SFTP/scp-uploads the spec next to
     /// the binary rather than piping a TTY'd stdin).
@@ -104,6 +106,19 @@ pub struct BrokerAgentArgs {
 /// Connect to the broker and serve until the connection drops or a graceful
 /// stop signal (SIGTERM/ctrl_c) has been received and in-flight work drained.
 pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
+    if args.scoped_worker
+        && (!args.broker.starts_with("wss://")
+            || args.role.as_deref().is_none_or(|r| r.trim().is_empty())
+            || args.workspace.as_deref().is_none_or(|w| {
+                !std::path::Path::new(w).is_absolute() || !std::path::Path::new(w).is_dir()
+            })
+            || args.spec_stdin
+            || args.spec_file.is_some()
+            || args.echo
+            || args.mcp_proxy.is_some())
+    {
+        return Err("scoped workers require WSS, a role, an absolute checkout directory and local model resolution".into());
+    }
     // Graceful stop (#49): SIGTERM/ctrl_c trips this token; the serve loop then
     // stops pulling new work, finishes + replies to the in-flight Ask/Task/Run,
     // and returns — instead of the process dying mid-answer.
@@ -316,17 +331,77 @@ pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
     }
 
     let spec = build_spec(&args)?;
-    let executor = BambooRuntimeExecutor::build(&spec).await?;
+    let isolated = args
+        .scoped_worker
+        .then(|| std::env::var_os("BAMBOO_WORKER_ISOLATED_CHECKOUT"))
+        .flatten();
+    let executor: Arc<dyn bamboo_subagent::ChildExecutor> = match isolated
+        .as_deref()
+        .map(|mode| {
+            mode.to_str()
+                .ok_or("invalid BAMBOO_WORKER_ISOLATED_CHECKOUT")
+        })
+        .transpose()?
+    {
+        Some("1") => Arc::new(BambooRuntimeExecutor::build_with_checkout_cache(spec).await?),
+        Some("projects") => {
+            let unscoped = BambooRuntimeExecutor::build(&spec).await?;
+            let mut project = spec;
+            project.storage_dir = Some(
+                std::path::Path::new(&project.fabric_dir)
+                    .join("isolated-projects-v1")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+            Arc::new(ProjectExecutor {
+                unscoped,
+                isolated: BambooRuntimeExecutor::build_with_checkout_cache(project).await?,
+            })
+        }
+        None | Some("0") => Arc::new(BambooRuntimeExecutor::build(&spec).await?),
+        _ => return Err("unsupported BAMBOO_WORKER_ISOLATED_CHECKOUT".into()),
+    };
     bamboo_broker::serve_executor_full(
         &args.broker,
         me,
         &args.token,
-        Arc::new(executor),
+        executor,
         shutdown,
         tls_config,
     )
     .await
     .map_err(|e| format!("broker-agent failed: {e}"))
+}
+
+/// Existing unscoped mailboxes keep their fixed workspace. A project run
+/// cannot retry against that executor if its isolated checkout fails.
+struct ProjectExecutor {
+    unscoped: BambooRuntimeExecutor,
+    isolated: BambooRuntimeExecutor,
+}
+
+#[async_trait::async_trait]
+impl bamboo_subagent::ChildExecutor for ProjectExecutor {
+    fn supports_environment_lease_v1(&self) -> bool {
+        true
+    }
+    fn requires_contiguous_events(&self) -> bool {
+        self.unscoped.requires_contiguous_events() || self.isolated.requires_contiguous_events()
+    }
+    async fn run(
+        &self,
+        run: bamboo_subagent::proto::RunSpec,
+        events: bamboo_subagent::EventSink,
+        steer: bamboo_subagent::SteerInbox,
+        cancel: CancellationToken,
+    ) -> bamboo_subagent::ChildOutcome {
+        let executor = if run.project_id.is_some() {
+            &self.isolated
+        } else {
+            &self.unscoped
+        };
+        executor.run(run, events, steer, cancel).await
+    }
 }
 
 /// Build a `ProvisionSpec` from the local config + CLI args — the standalone
@@ -381,6 +456,27 @@ fn build_spec(args: &BrokerAgentArgs) -> Result<ProvisionSpec, String> {
     });
     spec.workspace = args.workspace.clone();
     spec.secrets.provider_credentials = credentials;
+
+    if args.scoped_worker {
+        let model = spec
+            .model
+            .as_ref()
+            .filter(|m| !m.provider.trim().is_empty() && !m.model.trim().is_empty())
+            .ok_or("scoped worker requires a local provider and model")?;
+        spec.secrets
+            .provider_credentials
+            .retain(|c| c.provider == model.provider);
+        if spec.secrets.provider_credentials.len() != 1 {
+            return Err("scoped worker requires the selected local model provider".into());
+        }
+        // The pool serves direct Children of the Host root. A standalone
+        // mailbox has depth zero and fails the activation lineage check.
+        spec.identity.depth = 1;
+        // Do not inherit unrelated local MCP connections or user skills.
+        spec.capabilities.enforce_permissions = true;
+        spec.capabilities.child_creation_identity = true;
+        return Ok(spec);
+    }
 
     // Sync the orchestrator's capabilities so the deployed worker matches its
     // toolset: the portable (URL-based) MCP servers + the user skills dir. This
