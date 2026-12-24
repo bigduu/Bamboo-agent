@@ -188,7 +188,16 @@ async fn only_send_the_indexed_user_pair_with_current_consent() {
     let server = MockServer::start().await;
     let root = tempfile::tempdir().unwrap();
     let store = MemoryStore::new(root.path().join("data"));
-    let (state, session) = fixture(root.path(), store).await;
+    let (state, mut session) = fixture(root.path(), store).await;
+    // Both labels pass the adapter's wording checks. Only the wrapper
+    // change is supported by the transcript, so the host must veto Go.
+    session.messages.truncate(4);
+    exchange(
+        &mut session,
+        "Fix the Go source and rerun tests. Return raw JSON without fences.",
+        r#"{"private_record":42}"#,
+    );
+    state.storage.save_session(&session).await.unwrap();
     fast(
         &state,
         Arc::new(OpenAIProvider::new("synthetic").with_base_url(server.uri())),
