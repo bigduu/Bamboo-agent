@@ -258,7 +258,11 @@ fn unique_assignment(
 ) -> bool {
     let mut matched = false;
     for call in calls {
-        if call.function.name != "SubAgent" {
+        // Sibling calls may use a qualified or legacy spelling even though
+        // they execute through the same logical SubAgent tool.
+        if call.id != tool_call_id
+            && bamboo_domain::canonical_tool_name(&call.function.name) != "SubAgent"
+        {
             continue;
         }
         let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) else {
@@ -266,6 +270,7 @@ fn unique_assignment(
         };
         if call.id == tool_call_id {
             if matched
+                || call.function.name != "SubAgent"
                 || args["target"] != alias
                 || args["message"] != message
                 || args.get("intent").is_some_and(|v| v != "chat")
@@ -290,6 +295,13 @@ pub(crate) async fn resolve_prior_chat(
     message: &str,
     tool_call_id: &str,
 ) -> Option<Session> {
+    // The facade may have loaded this parent before waiting for the launch
+    // lock. Resolve against the latest checkpoint under that lock.
+    let current = port.load_parent_session(&parent.id).await.ok()?;
+    if !SessionCallerReference::from(parent).matches_session(&current) {
+        return None;
+    }
+    let parent = &current;
     let tail = parent
         .messages
         .iter()
@@ -413,6 +425,7 @@ mod tests {
     };
 
     struct Port {
+        parent: Option<Session>,
         child: Session,
         busy: bool,
         unavailable: bool,
@@ -422,7 +435,7 @@ mod tests {
     #[async_trait::async_trait]
     impl ChildSessionPort for Port {
         async fn load_root_session(&self, _: &str) -> Result<Session, ChildSessionError> {
-            unreachable!("the parent is already loaded")
+            Ok(self.parent.clone().expect("current checkpoint"))
         }
         async fn load_child_for_parent(
             &self,
@@ -544,6 +557,7 @@ mod tests {
     async fn prior_team_chat_only_routes_a_selected_current_idle_member() {
         let (mut parent, child) = fixture();
         let mut port = Port {
+            parent: None,
             child,
             busy: false,
             unavailable: false,
@@ -573,6 +587,9 @@ mod tests {
             )
             .await
         }
+        port.parent = Some(changed_input);
+        assert!(send(&port, &parent, target).await.is_err());
+        port.parent = Some(parent.clone());
         let receipt = send(&port, &parent, target).await.unwrap();
         assert_eq!(receipt["child_session_id"], "west");
         assert!(send(&port, &parent, "prior/not-a-code").await.is_err());
@@ -604,6 +621,15 @@ mod tests {
         ]));
         for other in [alias, "west"] {
             assert!(!permitted(&[call("chat", alias), call("sibling", other)]));
+        }
+        for name in ["sub_agent", "teamAgent", "default::SubAgent"] {
+            let mut sibling = call("sibling", "west");
+            sibling.function.name = name.into();
+            assert!(!permitted(&[call("chat", alias), sibling.clone()]));
+            sibling.function.arguments =
+                json!({"action":"send_message", "child_session_id":"west", "message":"next"})
+                    .to_string();
+            assert!(!permitted(&[sibling, call("chat", alias)]));
         }
         assert!(!permitted(&[call("different", alias)]));
         assert!(!permitted(&[call("chat", "west")]));
