@@ -17,6 +17,15 @@ pub enum Kind {
     Evidence,
 }
 
+impl Kind {
+    fn handoff(self) -> bool {
+        matches!(
+            self,
+            Self::Finding | Self::Evidence | Self::Contract | Self::Blocker
+        )
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Note {
     pub author: String,
@@ -37,6 +46,7 @@ pub enum Action {
     },
     Receive {
         key: String,
+        kind: Option<Kind>,
         after: Option<u64>,
         seconds: Option<u32>,
     },
@@ -84,6 +94,7 @@ pub enum Action {
     },
     Edit {
         key: String,
+        kind: Option<Kind>,
         revision: u64,
         text: String,
     },
@@ -220,12 +231,41 @@ impl Board {
             Action::History { key, after } => {
                 return Ok(page(self.recent.iter().filter(|n| n.key == key), after))
             }
-            Action::Post { key, kind, text } => (key, None, Some(kind), Some(text)),
+            Action::Post { key, kind, text } => {
+                // Keys are unique across kinds. Do not invite a search/edit loop
+                // when the producer has already published a current handoff.
+                if kind.handoff()
+                    && self.current.get(&key).is_some_and(|n| {
+                        n.kind.handoff()
+                            && n.author == actor.session_id
+                            && n.author_created_at == actor.created_at
+                    })
+                {
+                    return Err(other_io_error(
+                        "Board revision conflict. You already posted a handoff at this key. Stop posting. Use a different key for independent evidence.",
+                    ));
+                }
+                (key, None, Some(kind), Some(text))
+            }
             Action::Edit {
                 key,
+                kind,
                 revision,
                 text,
-            } => (key, Some(revision), None, Some(text)),
+            } => {
+                // A supplied kind is a precondition, never a conversion.
+                // Keep the revision and ownership checks in update.
+                if kind.is_some_and(|expected| {
+                    self.current
+                        .get(&key)
+                        .is_some_and(|n| n.revision == revision && n.kind != expected)
+                }) {
+                    return Err(other_io_error(
+                        "Board kind conflict. Stop. Edit cannot change a note's kind.",
+                    ));
+                }
+                (key, Some(revision), None, Some(text))
+            }
             Action::Withdraw { key, revision } => (key, Some(revision), None, None),
         };
         self.update(actor, key, expected, kind, text)
@@ -394,10 +434,16 @@ impl SessionStoreV2 {
         &self,
         caller: &SessionCallerReference,
         key: String,
+        kind: Option<Kind>,
         after: u64,
         seconds: u32,
     ) -> io::Result<serde_json::Value> {
         use tokio::time::{sleep_until, Duration, Instant};
+        if kind.is_some_and(|expected| !expected.handoff()) {
+            return Err(other_io_error(
+                "Receive requires a handoff kind. Search for offers or claims.",
+            ));
+        }
         if !valid_key(&key) || !(1..=60).contains(&seconds) {
             return Err(other_io_error(
                 "Expected a key of 1–128 bytes and 1–60 seconds",
@@ -419,7 +465,7 @@ impl SessionStoreV2 {
                     note.author != actor
                         && !note.withdrawn
                         && note.revision > after
-                        && !matches!(note.kind, Kind::Offer | Kind::Claim)
+                        && note.kind.handoff()
                 });
                 Ok((board.scope.clone(), note.cloned()))
             });
@@ -431,6 +477,14 @@ impl SessionStoreV2 {
                 break;
             }
             if let Some(note) = note {
+                // One current note per key. A mismatch is not a timeout and
+                // must never deliver a different peer payload as a match.
+                if kind.is_some_and(|expected| expected != note.kind) {
+                    return Ok(
+                        serde_json::json!({"received":false,"current_kind":note.kind,
+                        "next":"Report the kind conflict. Do not poll or overwrite this key."}),
+                    );
+                }
                 return Ok(serde_json::json!({"received":true,"note":note}));
             }
             scope = Some(current);
@@ -440,7 +494,7 @@ impl SessionStoreV2 {
             sleep_until(deadline.min(now + interval)).await;
         }
         Ok(serde_json::json!({"received":false,"timed_out":true,
-            "next":"Report the missing handoff or use another available source."}))
+            "next":"Report the missing handoff to the parent. Do not poll or read outside your assignment."}))
     }
 
     pub async fn team_board(
@@ -450,12 +504,13 @@ impl SessionStoreV2 {
     ) -> io::Result<serde_json::Value> {
         if let Action::Receive {
             key,
+            kind,
             after,
             seconds,
         } = action
         {
             return self
-                .receive_note(caller, key, after.unwrap_or(0), seconds.unwrap_or(15))
+                .receive_note(caller, key, kind, after.unwrap_or(0), seconds.unwrap_or(15))
                 .await;
         }
         let write = !matches!(
@@ -506,6 +561,79 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn team_board_handoff_allows_kind_assertions_without_changing_the_type() -> io::Result<()>
+    {
+        use serde_json::{from_value, json};
+        let home = tempfile::tempdir()?;
+        let store = SessionStoreV2::new(home.path().to_owned()).await?;
+        let root = Session::new("root", "m");
+        let child = Session::new_child_of("child", &root, "m", "producer");
+        let peer = Session::new_child_of("peer", &root, "m", "consumer");
+        for s in [&root, &child, &peer] {
+            store.save_session(s).await?;
+        }
+        let a = SessionCallerReference::from(&child);
+        let b = SessionCallerReference::from(&peer);
+        let sent = store.team_board(&a, post(Kind::Finding)).await?;
+        // The second post in a duplicate batch must not replace the first,
+        // even if a producer repeats it under a different evidence kind.
+        let conflict = store
+            .team_board(&a, post(Kind::Evidence))
+            .await
+            .unwrap_err();
+        assert!(conflict.to_string().contains("Stop posting"));
+        assert!(!conflict.to_string().contains("cursor"));
+        let foreign = store.team_board(&b, post(Kind::Finding)).await.unwrap_err();
+        assert!(!foreign.to_string().contains("You already posted"));
+        let receive = |kind| {
+            from_value::<Action>(json!({
+                "action":"receive","key":"task/api","kind":kind,"seconds":1
+            }))
+        };
+        let read = store.team_board(&b, receive("finding")?).await?;
+        assert_eq!(read["received"], true);
+        assert_eq!(read["note"], sent["note"]);
+        let mismatch = store.team_board(&b, receive("evidence")?).await?;
+        assert_eq!(mismatch["received"], false);
+        assert_eq!(mismatch["current_kind"], "finding");
+        assert!(mismatch.get("note").is_none());
+        assert!(!mismatch.to_string().contains("cursor"));
+        for kind in ["claim", "offer"] {
+            assert!(store.team_board(&b, receive(kind)?).await.is_err());
+        }
+
+        let edit = |kind, revision| {
+            from_value::<Action>(json!({
+                "action":"edit","key":"task/api","kind":kind,"revision":revision,"text":"new"
+            }))
+        };
+        assert!(store.team_board(&a, edit("evidence", 1)?).await.is_err());
+        assert!(store.team_board(&a, edit("finding", 2)?).await.is_err());
+        let revised = store.team_board(&a, edit("finding", 1)?).await?;
+        assert_eq!(revised["note"]["kind"], "finding");
+        assert_eq!(revised["note"]["revision"], 2);
+        assert_eq!(revised["note"]["text"], "new");
+        assert!(store.team_board(&a, edit("finding", 1)?).await.is_err());
+        // Passing an exact kind and revision cannot let a peer take a claim.
+        store
+            .team_board(
+                &a,
+                Action::Withdraw {
+                    key: "task/api".into(),
+                    revision: 2,
+                },
+            )
+            .await?;
+        store.team_board(&a, post(Kind::Claim)).await?;
+        assert!(store.team_board(&b, edit("claim", 4)?).await.is_err());
+        let held = &store.team_notes(&a).await?[0];
+        assert_eq!(held.kind, Kind::Claim);
+        assert_eq!(held.author, child.id);
+        assert_eq!(held.revision, 4);
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn team_board_receive_matches_current_peer_evidence_without_mutating_membership(
     ) -> io::Result<()> {
         let home = tempfile::tempdir()?;
@@ -522,6 +650,7 @@ mod tests {
         let outside = SessionCallerReference::from(&other);
         let receive = |key: &str, after, seconds| Action::Receive {
             key: key.into(),
+            kind: None,
             after,
             seconds,
         };
@@ -573,6 +702,7 @@ mod tests {
                 &a,
                 Action::Edit {
                     key: "task/api".into(),
+                    kind: None,
                     revision,
                     text: "new".into(),
                 },
@@ -792,6 +922,7 @@ mod tests {
                 owner,
                 Action::Edit {
                     key: "task/api".into(),
+                    kind: None,
                     revision: 3,
                     text: "new".into(),
                 },
