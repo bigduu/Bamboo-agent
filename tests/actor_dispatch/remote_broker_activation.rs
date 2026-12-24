@@ -1270,7 +1270,13 @@ fn peer_provider_verdict_requires_one_message_in_the_delivery_turn() {
     }
 }
 
+#[actix_web::test]
+async fn external_worker_pause_survives_reconnect_without_aborting_accepted_work() {
+    Box::pin(fixture(Scenario::Pause)).await;
+}
+
 enum Scenario {
+    Pause,
     Replacement,
     ForwardedDraft,
     PeerSend,
@@ -1311,6 +1317,7 @@ async fn check_cli_launch(data: &Path) {
 async fn fixture(scenario: Scenario) {
     let forwarded_idle_draft = matches!(scenario, Scenario::ForwardedDraft);
     let peer_send = matches!(scenario, Scenario::PeerSend);
+    let pause = matches!(scenario, Scenario::Pause);
     let temp = tempfile::tempdir().unwrap();
     let data = temp.keep().canonicalize().unwrap();
     eprintln!("remote broker native evidence: {}", data.display());
@@ -1411,7 +1418,7 @@ async fn fixture(scenario: Scenario) {
         worker_kinds.push(InboxKind::PeerMessageRequest);
     }
     let worker_tools = match scenario {
-        Scenario::Replacement => Vec::new(),
+        Scenario::Replacement | Scenario::Pause => Vec::new(),
         Scenario::ForwardedDraft => vec!["session_message"],
         Scenario::PeerSend => vec!["session_message", "session_message.send"],
     };
@@ -1631,6 +1638,22 @@ async fn fixture(scenario: Scenario) {
         config["subagents"]["remote_placements"][0]["placement_requirements"]["required_tools"] =
             json!(worker_tools);
     }
+    if pause {
+        let pinned = config["subagents"]["remote_placements"][0].take();
+        config["subagents"]["remote_placements"] = json!([]);
+        config["subagents"]["schedulable_placements"] = json!([{
+            "role":ROLE,"pool":"worker","registry_url":url,
+            "token_env":"BAMBOO_REMOTE_HOST_TOKEN","ca_cert_file":cert,
+            "broker_parent":{"parent_mailbox":"remote-parent","parent_role":"host"},
+            "placement_requirements":pinned["placement_requirements"]
+        }]);
+        config["cluster_fabric"] = json!({
+            "clusters":[{"name":"pair","node_ids":["worker-node"]}],
+            "nodes":[{"label":"Laptop","id":"worker-node","enabled":true,"trust_level":"trusted",
+            "placement":{"type":"ssh","host":"worker.example.test","port":22,"username":"fixture","auth":{"method":"system_ssh_config"}},
+            "deploy":{"default_role":"worker"}}]
+        });
+    }
     // Initialize provider/defaults once; restarts update only the selected route.
     {
         let mut candidate =
@@ -1661,6 +1684,124 @@ async fn fixture(scenario: Scenario) {
         .timeout(Duration::from_secs(15))
         .build()
         .unwrap();
+    if pause {
+        let (mut h, base) = host(&data, &config, "pause").await;
+        let section = format!("{base}/bamboo/config/sections/cluster-fabric");
+        let read = || async {
+            client
+                .get(&section)
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        };
+        let node = format!("{base}/bamboo/settings/nodes/worker-node");
+        let status = || async {
+            client
+                .get(format!("{node}/status"))
+                .send()
+                .await
+                .unwrap()
+                .error_for_status()
+                .unwrap()
+                .json::<Value>()
+                .await
+                .unwrap()
+        };
+        let set_enabled = |endpoint: &str, enabled: bool, rev: u64| {
+            client.put(endpoint).json(&json!({
+                    "expected_revision":rev,"enabled":enabled,
+                    "label":"Laptop", "trust_level":"trusted", "deploy":{"default_role":"worker"},
+                    "placement":config["cluster_fabric"]["nodes"][0]["placement"],
+                    "credential_changes":{"password":{"action":"clear"},"private_key":{"action":"clear"},"passphrase":{"action":"clear"}}
+                })).send()
+        };
+        let rev = read().await["revision"].as_u64().unwrap();
+        let stop = client
+            .post(format!("{node}/stop?expected_revision={rev}"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(stop.status().as_u16(), 400);
+        assert_eq!(read().await["revision"], rev);
+        assert_eq!(status().await["ownership"], "external");
+        p.hold.store(true, Ordering::SeqCst);
+        turn(&client, &base, &p, 0, 0).await;
+        wait_calls(&p, 1).await;
+        set_enabled(&node, false, rev)
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        assert_eq!(
+            set_enabled(&node, true, rev)
+                .await
+                .unwrap()
+                .status()
+                .as_u16(),
+            409
+        );
+        p.hold.store(false, Ordering::SeqCst);
+        let child_id = |index: usize| p.ids.lock().unwrap()[index].clone();
+        wait_child(&data, &child_id(0), "completed").await;
+        resident.stop();
+        for expected in ["unknown", "external"] {
+            if expected == "external" {
+                resident = worker(&data, &spec, &url, &cert, "reconnected");
+            }
+            tokio::time::timeout(Duration::from_secs(25), async {
+                loop {
+                    let state = status().await;
+                    assert_eq!(state["enabled"], false);
+                    if state["ownership"] == expected {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("worker presence while paused");
+        }
+        turn(&client, &base, &p, 0, 0).await;
+        let refused = wait_child(&data, &child_id(1), "error").await;
+        let placement: Value = serde_json::from_str(&refused.metadata["placement"]).unwrap();
+        assert_eq!(placement["kind"], "unassigned");
+        assert_eq!(p.calls.load(Ordering::SeqCst), 1);
+        let decision = client
+            .get(format!("{base}/bamboo/settings/placement-decision"))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert_eq!(decision["last_decision"]["dispatched"], false);
+        assert_eq!(decision["last_decision"]["blockers"], json!(["paused"]));
+        let now = read().await;
+        set_enabled(&node, true, now["revision"].as_u64().unwrap())
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+        turn(&client, &base, &p, 0, 0).await;
+        let resumed = wait_child(&data, &child_id(2), "completed").await;
+        let placement: Value = serde_json::from_str(&resumed.metadata["placement"]).unwrap();
+        assert_eq!(placement["kind"], "remote");
+        assert_eq!(p.calls.load(Ordering::SeqCst), 2);
+        h.stop();
+        resident.stop();
+        handle.stop(false).await;
+        drop(_broker);
+        std::fs::remove_dir_all(&data).unwrap();
+        return;
+    }
     if peer_send {
         let (mut h, base) = host(&data, &config, "peer-send").await;
         turn(&client, &base, &p, 0, 0).await;
