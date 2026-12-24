@@ -1646,29 +1646,7 @@ impl LockedSessionStore {
             };
             match result {
                 Ok(()) => return Ok(()),
-                Err(error)
-                    if is_task_control_plane_save_conflict(&error)
-                        && attempt < MAX_TASK_CONTROL_PLANE_REBASE_RETRIES =>
-                {
-                    let Some(durable) =
-                        self.storage.load_runtime_control_plane(&session.id).await?
-                    else {
-                        return Err(error);
-                    };
-                    ensure_conversation_generation_is_current(session, &durable)?;
-                    adopt_durable_task_control_plane(session, &durable);
-                }
-                Err(error) => {
-                    if is_task_control_plane_save_conflict(&error) {
-                        if let Some(durable) =
-                            self.storage.load_runtime_control_plane(&session.id).await?
-                        {
-                            ensure_conversation_generation_is_current(session, &durable)?;
-                            adopt_durable_task_control_plane(session, &durable);
-                        }
-                    }
-                    return Err(error);
-                }
+                Err(error) => self.rebase_task_conflict(session, error, attempt).await?,
             }
         }
         unreachable!("bounded Task conflict retry loop always returns")
@@ -1683,32 +1661,30 @@ impl LockedSessionStore {
         for attempt in 0..=MAX_TASK_CONTROL_PLANE_REBASE_RETRIES {
             match self.save_runtime_snapshot(session, true).await {
                 Ok(()) => return Ok(()),
-                Err(error)
-                    if is_task_control_plane_save_conflict(&error)
-                        && attempt < MAX_TASK_CONTROL_PLANE_REBASE_RETRIES =>
-                {
-                    let Some(durable) =
-                        self.storage.load_runtime_control_plane(&session.id).await?
-                    else {
-                        return Err(error);
-                    };
-                    ensure_conversation_generation_is_current(session, &durable)?;
-                    adopt_durable_task_control_plane(session, &durable);
-                }
-                Err(error) => {
-                    if is_task_control_plane_save_conflict(&error) {
-                        if let Some(durable) =
-                            self.storage.load_runtime_control_plane(&session.id).await?
-                        {
-                            ensure_conversation_generation_is_current(session, &durable)?;
-                            adopt_durable_task_control_plane(session, &durable);
-                        }
-                    }
-                    return Err(error);
-                }
+                Err(error) => self.rebase_task_conflict(session, error, attempt).await?,
             }
         }
         unreachable!("bounded Task conflict retry loop always returns")
+    }
+
+    async fn rebase_task_conflict(
+        &self,
+        session: &mut Session,
+        error: std::io::Error,
+        attempt: usize,
+    ) -> std::io::Result<()> {
+        if !is_task_control_plane_save_conflict(&error) {
+            return Err(error);
+        }
+        let Some(durable) = self.storage.load_runtime_control_plane(&session.id).await? else {
+            return Err(error);
+        };
+        ensure_conversation_generation_is_current(session, &durable)?;
+        adopt_durable_task_control_plane(session, &durable);
+        if attempt == MAX_TASK_CONTROL_PLANE_REBASE_RETRIES {
+            return Err(error);
+        }
+        Ok(())
     }
 
     /// Runtime-only save: persist the control-plane (`agent_runtime_state`,
