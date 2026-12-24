@@ -2,7 +2,7 @@ mod headless_receipts;
 mod prompt_frame;
 mod request_draft;
 
-use request_draft::{RequestChange, RequestDraft};
+use request_draft::{CheckpointFit, RequestChange, RequestDraft};
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
@@ -2439,6 +2439,22 @@ fn completed_mcp_batch(messages: &[Message], catalog: &[ToolSchema]) -> bool {
     })
 }
 
+// A Child can finish while its parent is reading. The run counter resets
+// between turns, so also consider retained calls to existing members. This
+// hint only affects timing. The checkpoint still decides what changed.
+fn child_may_report(session: &Session) -> bool {
+    super::has_team_context(session)
+        || session.agent_runtime_state.as_ref().is_some_and(|state| {
+            state.waiting_for_children.is_some() || !state.children.active_ids.is_empty()
+        })
+        || session.messages.iter().rev().any(|message| {
+            message
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| calls.iter().any(|call| call.function.name == "SubAgent"))
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_llm_stream_with_summary_deadline(
     session: &mut Session,
@@ -2783,17 +2799,35 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                         !m.compressed && m.content_parts.is_none() && m.image_ocr.is_none()
                     })
                     && draft.transcript_extension();
-                if reusable_fit
+                let paired_read = reusable_fit
                     && previous_response_id.is_none()
                     && task_split.is_none()
-                    && pending.is_some_and(|round| round.complete(draft.session))
-                {
+                    && pending.is_some_and(|round| round.complete(draft.session));
+                if paired_read && !child_may_report(draft.session) {
                     observation_checkpoint = Some(persistence.as_ref());
                 } else {
-                    let change = draft.checkpoint(persistence.as_ref(), reusable_fit)
-                        .await.map_err(|error| AgentError::LLM(format!(
-                            "model-context ledger checkpoint failed before provider dispatch: {error}"
-                        )))?;
+                    // Settle a team observation before starting the provider.
+                    // An append then uses the same bounded reprepare as any
+                    // other pre-dispatch checkpoint, without replaying Read.
+                    let fit = if paired_read {
+                        CheckpointFit::TeamObservation
+                    } else if reusable_fit {
+                        CheckpointFit::Reusable
+                    } else {
+                        CheckpointFit::Rebuild
+                    };
+                    let change = draft.checkpoint(persistence.as_ref(), fit)
+                        .await.map_err(|error| {
+                            let message = format!("model-context ledger checkpoint failed before provider dispatch: {error}");
+                            if paired_read {
+                                AgentError::LLMNonRetryable(message)
+                            } else {
+                                AgentError::LLM(message)
+                            }
+                        })?;
+                    if cancel_token.is_cancelled() {
+                        return Err(AgentError::Cancelled);
+                    }
                     let session = &mut *draft.session;
                     checkpoint_reprepares += 1;
                     // Changed input invalidates both text fitting and paid descriptions.
@@ -3243,11 +3277,14 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         tokio::pin!(bootstrap);
         if let Some(writer) = observation_checkpoint {
             let confirmed = async {
-                let change = draft.checkpoint(writer, true).await.map_err(|error| {
-                    AgentError::LLMNonRetryable(format!(
-                        "observation checkpoint failed before response: {error}"
-                    ))
-                })?;
+                let change = draft
+                    .checkpoint(writer, CheckpointFit::Reusable)
+                    .await
+                    .map_err(|error| {
+                        AgentError::LLMNonRetryable(format!(
+                            "observation checkpoint failed before response: {error}"
+                        ))
+                    })?;
                 if change != RequestChange::Unchanged {
                     return Err(AgentError::LLMNonRetryable(
                         "observation checkpoint adopted a different request source; response discarded".into()
