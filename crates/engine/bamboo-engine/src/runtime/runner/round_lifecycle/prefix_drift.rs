@@ -102,13 +102,13 @@ pub(super) fn record_prefix_drift(
         session.metadata.insert(STATE_KEY.to_string(), raw);
     }
 
-    let session_id = session.id.clone();
-    let drift_dir = app_data_dir.map(|dir| dir.join(DRIFT_SUBDIR).join(&session_id));
+    let session_id = &session.id;
+    let drift_dir = app_data_dir.map(|dir| dir.join(DRIFT_SUBDIR).join(session_id));
 
     let Some(previous) = previous else {
         // First observed round: establish a content baseline for later diffs.
         if let Some(dir) = drift_dir.as_ref() {
-            write_last_sections(dir, sections);
+            write_json(&dir.join(LAST_SECTIONS_FILE), sections);
         }
         tracing::debug!(
             "[{}] prefix-cache baseline established at obs_round={} ({} sections, {} bytes)",
@@ -159,7 +159,7 @@ pub(super) fn record_prefix_drift(
     let old_sections = read_last_sections(&dir);
     write_drift_report(&dir, obs_round, &changes, sections, old_sections.as_deref());
     write_session_snapshot(&dir, obs_round, session);
-    write_last_sections(&dir, sections);
+    write_json(&dir.join(LAST_SECTIONS_FILE), sections);
     session
         .metadata
         .insert(DUMP_COUNT_KEY.to_string(), (dumps + 1).to_string());
@@ -209,21 +209,10 @@ fn diff_sections(previous: &[SectionState], current: &[SectionState]) -> Vec<Sec
     changes
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(serde::Deserialize)]
 struct StoredSection {
     name: String,
     content: String,
-}
-
-fn write_last_sections(dir: &Path, sections: &[StablePrefixSection]) {
-    let stored: Vec<StoredSection> = sections
-        .iter()
-        .map(|s| StoredSection {
-            name: s.name.to_string(),
-            content: s.content.clone(),
-        })
-        .collect();
-    write_json(&dir.join(LAST_SECTIONS_FILE), &stored);
 }
 
 fn read_last_sections(dir: &Path) -> Option<Vec<StoredSection>> {
@@ -246,10 +235,10 @@ fn write_drift_report(
             let new_content = current_sections
                 .iter()
                 .find(|s| s.name == c.name)
-                .map(|s| s.content.clone());
+                .map(|s| &s.content);
             let old_content = old_sections
                 .and_then(|olds| olds.iter().find(|s| s.name == c.name))
-                .map(|s| s.content.clone());
+                .map(|s| &s.content);
             serde_json::json!({
                 "name": c.name,
                 "old_len": c.old_len,
@@ -285,7 +274,7 @@ fn write_session_snapshot(dir: &Path, obs_round: usize, session: &Session) {
     write_json(&dir.join(format!("session-{obs_round}.json")), &redacted);
 }
 
-fn write_json<T: serde::Serialize>(path: &Path, value: &T) {
+fn write_json<T: serde::Serialize + ?Sized>(path: &Path, value: &T) {
     if let Some(parent) = path.parent() {
         if let Err(err) = std::fs::create_dir_all(parent) {
             tracing::debug!(

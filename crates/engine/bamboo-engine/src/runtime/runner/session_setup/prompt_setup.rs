@@ -313,7 +313,7 @@ fn instruction_context_from_session(session: &Session) -> Option<String> {
 ///
 /// The runner relocates session-variable segments into typed context blocks and
 /// retains only the actual cacheable segments for prefix-drift diagnostics.
-#[derive(Debug, Clone)]
+#[derive(serde::Serialize)]
 pub(crate) struct StablePrefixSection {
     pub name: &'static str,
     pub content: String,
