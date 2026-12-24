@@ -30,20 +30,21 @@ pub struct SkillIntent<'a> {
 }
 
 fn role<'a>(text: &'a str, aliases: &[&str], spaced: bool) -> Option<&'a str> {
-    let mut suffixes = aliases.iter().filter_map(|alias| {
-        let rest = text.strip_prefix(&alias.to_lowercase())?;
-        if spaced && !rest.is_empty() {
-            rest.strip_prefix(' ')
-        } else {
-            Some(rest)
-        }
-    });
-    let rest = suffixes.next()?;
-    suffixes.next().is_none().then_some(rest)
+    aliases
+        .iter()
+        .filter_map(|alias| {
+            let rest = text.strip_prefix(&alias.to_lowercase())?;
+            if spaced && !rest.is_empty() {
+                rest.strip_prefix(' ')
+            } else {
+                Some(rest)
+            }
+        })
+        .min_by_key(|suffix| suffix.len())
 }
 
-fn article(text: &str) -> &str {
-    text.strip_prefix("the ").unwrap_or(text)
+fn noun(text: &str) -> &str {
+    role(text, &["the", "this", "these"], true).unwrap_or(text)
 }
 
 impl SkillIntent<'_> {
@@ -80,14 +81,17 @@ impl SkillIntent<'_> {
     fn english<'a>(&self, text: &'a str) -> Option<&'a str> {
         let text = text.strip_prefix("please ").unwrap_or(text);
         let text = role(text, self.actions, true)?;
-        let text = role(article(text), self.objects, true)?;
+        let text = role(noun(text), self.objects, true)?;
         let text = role(text, &["for", "to", "on"], true)?;
-        let text = role(article(text), self.purposes, true)?;
+        let text = role(noun(text), self.purposes, true)?;
         if self.contexts.is_empty() {
-            return Some(text);
+            return Some(match text {
+                "today" | "now" => "",
+                _ => text,
+            });
         }
         let text = role(text, &["in", "at", "under", "during"], true)?;
-        role(article(text), self.contexts, true)
+        role(noun(text), self.contexts, true)
     }
 
     fn chinese<'a>(&self, text: &'a str) -> Option<&'a str> {
@@ -100,8 +104,13 @@ impl SkillIntent<'_> {
             text = role(text, self.actions, false)?;
             return role(text, self.objects, false);
         }
-        text = role(text, self.actions, false)?;
-        text = role(text, self.objects, false)?;
+        if let Some(rest) = text.strip_prefix(['把', '将']) {
+            text = role(rest, self.objects, false)?;
+            text = role(text, self.actions, false)?;
+        } else {
+            text = role(text, self.actions, false)?;
+            text = role(text, self.objects, false)?;
+        }
         text = role(text, &["给", "到", "用于"], false)?;
         role(text, self.purposes, false)
     }
@@ -122,11 +131,13 @@ mod tests {
     #[test]
     fn requires_one_complete_affirmative_frame() {
         for query in [
-            "Export new ledger items to receiving.",
+            "Export new ledger items to receiving today.",
+            "Send this ledger to receiving now.",
             "Export the ledger for the intake team.",
             "Please send the ledger to receiving!",
             "导出账本给收货处",
             "请为收货处导出账本。",
+            "请把账本导出给收货处。",
         ] {
             assert!(INTENT.matches(query), "{query}");
         }
@@ -157,6 +168,13 @@ mod tests {
 
     #[test]
     fn requires_context_and_unambiguous_aliases() {
+        let expanded = SkillIntent {
+            objects: &["ledger", "ledger entries"],
+            purposes: &["receiving", "receiving staff"],
+            ..INTENT
+        };
+        assert!(expanded.matches("send ledger entries to receiving staff"));
+        assert!(!expanded.matches("send ledger entries to receiving staff or press"));
         let context = SkillIntent {
             contexts: &["staging", "测试环境"],
             ..INTENT

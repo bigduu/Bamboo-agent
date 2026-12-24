@@ -251,40 +251,36 @@ impl MemoryStore {
         lesson: &Lesson,
         decisions: &[LessonDecision],
     ) -> io::Result<Option<SkillPreview<'a>>> {
-        let scope = lesson.scope;
+        let Some(generation) = lesson.generation.as_deref() else {
+            return Ok(None);
+        };
+        self.preview_skill_revision(session, lesson.scope, &lesson.id, generation, decisions)
+            .await
+    }
+
+    pub(super) async fn preview_skill_revision<'a>(
+        &'a self,
+        session: &'a Session,
+        scope: MemoryScope,
+        id: &str,
+        generation: &str,
+        decisions: &[LessonDecision],
+    ) -> io::Result<Option<SkillPreview<'a>>> {
         let Some(candidate) = self
             .preview_lessons(session, scope, decisions)
             .await?
             .into_iter()
             .filter_map(|preview| preview.into_applicable())
-            .find(|l| l.id == lesson.id && l.generation == lesson.generation)
+            .find(|l| l.id == id && l.generation.as_deref() == Some(generation))
         else {
             return Ok(None);
         };
-        let current = self.read_lesson(scope, &candidate.id).await?;
-        let procedure = current.reflection.experience;
-        let generation = &current.generation;
-        if candidate.generation.as_ref() != Some(generation)
-            || current.reflection.status != Some(DurableMemoryStatus::Active)
-            || !valid_procedure(&procedure)
-            || procedure.content != candidate.content
-            || procedure.title != candidate.title
-        {
+        let Some((procedure, validation)) = self.ready_skill(scope, id, generation).await? else {
             return Ok(None);
-        }
-        let validation = match self
-            .store
-            .call("lesson_validation", (scope, &candidate.id, generation))
-            .await
-        {
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => return Ok(None),
-            result => LessonValidation::decode(result?)?,
         };
-        if validation.tier != ValidationTier::SkillReady
-            || self
-                .pending_withdrawal(scope, &candidate.id, Some(generation))
-                .await?
-            || self.skipped_for_input(session, scope, &candidate.id, generation)?
+        if procedure.content != candidate.content
+            || procedure.title != candidate.title
+            || self.skipped_for_input(session, scope, id, generation)?
         {
             return Ok(None);
         }
@@ -303,6 +299,36 @@ impl MemoryStore {
             procedure,
             validation,
         }))
+    }
+
+    pub(super) async fn ready_skill(
+        &self,
+        scope: MemoryScope,
+        id: &str,
+        generation: &str,
+    ) -> io::Result<Option<(Experience, LessonValidation)>> {
+        let current = self.read_lesson(scope, id).await?;
+        let procedure = current.reflection.experience;
+        if current.generation != generation
+            || current.reflection.status != Some(DurableMemoryStatus::Active)
+            || !valid_procedure(&procedure)
+        {
+            return Ok(None);
+        }
+        let validation = match self
+            .store
+            .call("lesson_validation", (scope, id, generation))
+            .await
+        {
+            Err(e) if e.kind() == io::ErrorKind::Unsupported => return Ok(None),
+            result => LessonValidation::decode(result?)?,
+        };
+        if validation.tier != ValidationTier::SkillReady
+            || self.pending_withdrawal(scope, id, Some(generation)).await?
+        {
+            return Ok(None);
+        }
+        Ok(Some((procedure, validation)))
     }
 }
 
