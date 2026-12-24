@@ -1,6 +1,6 @@
 use super::*;
 use crate::runtime::runner::{
-    prompt_context::refresh_external_memory_context,
+    prompt_context::{refresh_external_memory_context, PromptMemoryExposureProvenance},
     tool_execution::{seed_lesson, LearningFixture as Fixture},
 };
 use bamboo_llm::providers::OpenAIProvider;
@@ -12,6 +12,7 @@ use serde_json::{json, Value};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+mod preview;
 mod shadow;
 
 const MODEL: &str = "gpt-5.4";
@@ -212,19 +213,34 @@ async fn submit(
     session: &mut Session,
     round: &str,
 ) -> (Message, u128) {
+    submit_with_preview(f, provider, session, round, None).await
+}
+
+async fn submit_with_preview(
+    f: &Fixture,
+    provider: &Arc<dyn LLMProvider>,
+    session: &mut Session,
+    round: &str,
+    preview: Option<Vec<bamboo_memory::memory_store::Lesson>>,
+) -> (Message, u128) {
     let tools = memory_tools();
     let session_id = session.id.clone();
     let prepared = prefix_context(session.messages.clone());
     let start = std::time::Instant::now();
-    let provenance = refresh_external_memory_context(
-        session,
-        Default::default(),
-        f.config.project_context_resolver.as_deref(),
-        None,
-        Some(&f.store),
-        f.config.storage.as_deref(),
-    )
-    .await;
+    let provenance = match preview {
+        Some(items) => PromptMemoryExposureProvenance::render_preview_for_test(session, items),
+        None => {
+            refresh_external_memory_context(
+                session,
+                Default::default(),
+                f.config.project_context_resolver.as_deref(),
+                None,
+                Some(&f.store),
+                f.config.storage.as_deref(),
+            )
+            .await
+        }
+    };
     std::hint::black_box(super::super::build_request_envelope(
         session, &prepared, &f.config, &tools,
     ));
