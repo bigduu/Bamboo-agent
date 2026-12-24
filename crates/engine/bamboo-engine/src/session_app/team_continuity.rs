@@ -291,7 +291,11 @@ fn unique_assignment(
 /// A mixed checkpoint may put one failed-call notice between the user
 /// request and this Assistant. Never scan past a turn or trust a user
 /// row on its own, even one carrying the runtime kind.
-fn before_checkpoint<'a>(prefix: &'a [Message], assistant: &Message) -> Option<&'a [Message]> {
+fn before_checkpoint<'a>(
+    prefix: &'a [Message],
+    assistant: &Message,
+    tool_call_id: &str,
+) -> Option<&'a [Message]> {
     let Some(bound) = assistant
         .metadata
         .as_ref()
@@ -304,6 +308,8 @@ fn before_checkpoint<'a>(prefix: &'a [Message], assistant: &Message) -> Option<&
     (notice.role == Role::User
         && !notice.compressed
         && !notice.id.is_empty()
+        && notice.tool_calls.is_none()
+        && notice.tool_call_id.is_none()
         && bound.as_str() == Some(notice.id.as_str())
         && meta["runtime_kind"] == bamboo_domain::INVALID_TOOL_CALLS_RUNTIME_KIND
         && meta["hidden_from_ui"] == true
@@ -312,7 +318,9 @@ fn before_checkpoint<'a>(prefix: &'a [Message], assistant: &Message) -> Option<&
             !rows.is_empty()
                 && rows.iter().all(|r| {
                     r["reason"] == "invalid_arguments"
-                        && r["id"].is_string()
+                        // A rejected sibling with the same ID makes the
+                        // remaining call ambiguous even after filtering.
+                        && r["id"].as_str().is_some_and(|id| id != tool_call_id)
                         && r["name"].is_string()
                 })
         }))
@@ -345,7 +353,7 @@ pub(crate) async fn resolve_prior_chat(
         return None;
     }
     let calls = assistant.tool_calls.as_deref()?;
-    let prefix = before_checkpoint(prefix, assistant)?;
+    let prefix = before_checkpoint(prefix, assistant, tool_call_id)?;
     let mut selected = None;
     let mut matches = 0;
     visit_team(port, parent, prefix, |member, child| {
@@ -673,6 +681,8 @@ mod tests {
             "visible",
             "envelope",
             "compressed",
+            "collision",
+            "tool",
             "empty",
             "kind",
             "human",
@@ -692,6 +702,11 @@ mod tests {
                         json!({})
                 }
                 "compressed" => changed.messages[index].compressed = true,
+                "collision" => {
+                    changed.messages[index].metadata.as_mut().unwrap()["invalid_tool_calls"][0]
+                        ["id"] = json!("chat")
+                }
+                "tool" => changed.messages[index].tool_call_id = Some("broken".into()),
                 "empty" => {
                     changed.messages[index].metadata.as_mut().unwrap()["invalid_tool_calls"] =
                         json!([])
