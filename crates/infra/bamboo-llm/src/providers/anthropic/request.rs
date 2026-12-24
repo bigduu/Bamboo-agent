@@ -110,6 +110,7 @@ pub(super) struct PreparedAnthropicContent {
     pub(super) tools: Vec<Value>,
     pub(super) tool_choice: Option<Value>,
 }
+
 pub(super) fn serialize_anthropic_request(
     content: PreparedAnthropicContent,
     model: &str,
@@ -233,6 +234,7 @@ pub(in crate::providers) fn build_anthropic_proxy_request(
         use_litellm_controls,
     )
 }
+
 #[cfg(feature = "litellm-wire-types")]
 pub(in crate::providers) fn finalize_litellm_anthropic_proxy_request(
     body: &mut Value,

@@ -82,7 +82,6 @@ fn add_explicit_breakpoint(content: &mut Value) -> bool {
     }
 }
 
-/// Returns the wire items and whether we generated any explicit cache markers.
 pub(super) fn render_input(
     messages: &[Message],
     cache_plan: Option<&PromptCachePlan>,
@@ -184,7 +183,6 @@ fn tool_result(m: &Message) -> (Value, &'static str) {
             "output",
         );
     }
-    // Without a call ID, retain images alongside the user-visible fallback.
     let prefixed = format!("[tool_result]\n{}", m.content);
     let content = if message_has_images(m) {
         let mut parts = vec![json!({"type": "input_text", "text": prefixed})];

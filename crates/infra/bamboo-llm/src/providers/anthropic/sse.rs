@@ -4,8 +4,15 @@ use crate::providers::common::log_identity;
 use crate::types::LLMChunk;
 use bamboo_domain::ReasoningEffort;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+
+#[derive(PartialEq, Eq)]
+enum ThinkingPhase {
+    Streaming,
+    Signed,
+    Invalid,
+}
 
 /// Stateful parser for Anthropic SSE streaming events.
 ///
@@ -14,9 +21,9 @@ use std::sync::{Arc, Mutex};
 pub struct AnthropicStreamState {
     pub(super) opening_error: Option<reqwest::StatusCode>,
     pub(super) response_started: bool,
-    pub(crate) completion_diagnostics: Option<crate::provider::CompletionDiagnostics>,
+    pub(crate) completion_diagnostics: Option<CompletionDiagnostics>,
     tool_uses_by_index: HashMap<usize, (String, String)>, // (id, name)
-    thinking_blocks_by_index: HashSet<usize>,
+    thinking: HashMap<usize, ThinkingPhase>,
     thinking_blocks_started: usize,
     /// `redacted_thinking` blocks started (also counted in
     /// `thinking_blocks_started`). Their content is encrypted and cannot be
@@ -33,14 +40,10 @@ pub struct AnthropicStreamState {
     saw_thinking_signal: bool,
     requested_reasoning_effort: Option<ReasoningEffort>,
     request_thinking_enabled: bool,
-    /// Thinking blocks that have received a signature delta. This ordering
-    /// guard intentionally outlives native transcript invalidation so the
-    /// normalized reasoning lane still rejects deltas after a signature.
-    thinking_signature_indices: HashSet<usize>,
-    invalid_thinking_signature_indices: HashSet<usize>,
     native: NativeCapture,
     usage_snapshot: AnthropicUsageSnapshot,
 }
+
 pub(in crate::providers) fn anthropic_response_stream(
     response: reqwest::Response,
     state: Arc<Mutex<AnthropicStreamState>>,
@@ -96,6 +99,7 @@ pub(super) fn finish_anthropic_stream(
         },
     ))
 }
+
 impl AnthropicStreamState {
     pub(super) fn for_request(
         requested_reasoning_effort: Option<ReasoningEffort>,
@@ -116,35 +120,22 @@ impl AnthropicStreamState {
             .and_then(Value::as_u64)
             .and_then(|value| usize::try_from(value).ok());
 
-        // Signature ordering protects normalized reasoning replay as well as the
-        // optional native transcript. Keep tracking this small control-plane state
-        // even after the native lane has exceeded a resource limit.
         if event_type == "content_block_delta" {
-            if let Some(index) = index {
-                if self.thinking_signature_indices.contains(&index) {
-                    self.native.invalidate();
-                    self.invalid_thinking_signature_indices.insert(index);
+            if let Some(phase) = index.and_then(|index| self.thinking.get_mut(&index)) {
+                if *phase != ThinkingPhase::Streaming {
+                    *phase = ThinkingPhase::Invalid;
                     self.thinking_signature.clear();
+                    self.native.invalidate();
                     return;
                 }
-                if value
-                    .get("delta")
-                    .and_then(|delta| delta.get("type"))
-                    .and_then(Value::as_str)
-                    == Some("signature_delta")
-                    && self.thinking_blocks_by_index.contains(&index)
-                {
-                    self.thinking_signature_indices.insert(index);
+                if value["delta"]["type"] == "signature_delta" {
+                    *phase = ThinkingPhase::Signed;
                 }
             }
-        } else if event_type == "content_block_stop" {
-            if let Some(index) = index {
-                self.thinking_signature_indices.remove(&index);
-            }
         }
-
         self.native.observe(event_type, index, value);
     }
+
     /// A captured signature is replayable only when the turn produced exactly
     /// ONE `thinking` block and no `redacted_thinking`: `Message.reasoning`
     /// concatenates every block's text, and a signature covers only its own
@@ -154,6 +145,7 @@ impl AnthropicStreamState {
         self.thinking_blocks_started == 1 && self.redacted_thinking_blocks_started == 0
     }
 }
+
 pub(super) fn parse_anthropic_sse_event_multi(
     state: &mut AnthropicStreamState,
     event_type: &str,
@@ -162,8 +154,6 @@ pub(super) fn parse_anthropic_sse_event_multi(
     let normalized = parse_event(state, event_type, data, true)?;
     let mut chunks = Vec::new();
     if event_type == "message_stop" {
-        state.thinking_signature_indices.clear();
-        state.invalid_thinking_signature_indices.clear();
         chunks = state.native.take_items();
         chunks.extend(state.usage_snapshot.take_terminal());
     }
@@ -220,7 +210,7 @@ fn parse_event(
                 state.tool_uses_by_index.clear();
             }
 
-            state.thinking_blocks_by_index.clear();
+            state.thinking.clear();
             Ok(Some(LLMChunk::Done))
         }
         "error" => Err(LLMError::Api(format!("Anthropic error event: {data}"))),
@@ -241,11 +231,11 @@ fn parse_event(
             if capture_native {
                 state.capture_block(event_type, &value);
             }
-            match event_type {
+            Ok(match event_type {
                 "content_block_start" => block_start(state, &value, data.len()),
                 "content_block_delta" => block_delta(state, &value, data.len()),
                 _ => block_stop(state, &value),
-            }
+            })
         }
         _ => Ok(None),
     }
@@ -255,7 +245,7 @@ fn block_start(
     state: &mut AnthropicStreamState,
     v: &Value,
     payload_len: usize,
-) -> Result<Option<LLMChunk>> {
+) -> Option<LLMChunk> {
     // Tolerate benign shape deviations (common with Anthropic→OpenAI
     // aggregators): skip the malformed event instead of returning a
     // stream error, which would discard the whole already-streamed
@@ -265,7 +255,7 @@ fn block_start(
             "Anthropic content_block_start missing index; skipping payload_len={}",
             payload_len
         );
-        return Ok(None);
+        return None;
     };
     let Some(content_block) = v.get("content_block") else {
         tracing::warn!(target: super::LOG_TARGET,
@@ -273,7 +263,7 @@ fn block_start(
             index,
             payload_len
         );
-        return Ok(None);
+        return None;
     };
 
     let block_type = content_block
@@ -294,7 +284,10 @@ fn block_start(
             state.redacted_thinking_blocks_started =
                 state.redacted_thinking_blocks_started.saturating_add(1);
         }
-        state.thinking_blocks_by_index.insert(index);
+        state
+            .thinking
+            .entry(index)
+            .or_insert(ThinkingPhase::Streaming);
         tracing::info!(target: super::LOG_TARGET,
             "Anthropic thinking block started: index={} type={}",
             index,
@@ -307,13 +300,13 @@ fn block_start(
         if state.thinking_signature_emitted && !state.thinking_signature_replayable() {
             state.thinking_signature_emitted = false;
             state.thinking_signature.clear();
-            return Ok(Some(LLMChunk::ReasoningSignature(String::new())));
+            return Some(LLMChunk::ReasoningSignature(String::new()));
         }
-        return Ok(None);
+        return None;
     }
 
     if block_type != "tool_use" {
-        return Ok(None);
+        return None;
     }
 
     let Some(id) = content_block.get("id").and_then(|s| s.as_str()) else {
@@ -322,7 +315,7 @@ fn block_start(
             index,
             payload_len
         );
-        return Ok(None);
+        return None;
     };
     let Some(name) = content_block.get("name").and_then(|s| s.as_str()) else {
         tracing::warn!(target: super::LOG_TARGET,
@@ -330,7 +323,7 @@ fn block_start(
             index,
             payload_len
         );
-        return Ok(None);
+        return None;
     };
 
     let index = index as usize;
@@ -344,21 +337,21 @@ fn block_start(
         log_identity(name)
     );
 
-    Ok(Some(LLMChunk::ToolCalls(vec![bamboo_domain::ToolCall {
+    Some(LLMChunk::ToolCalls(vec![bamboo_domain::ToolCall {
         id: id.to_string(),
         tool_type: "function".to_string(),
         function: bamboo_domain::FunctionCall {
             name: name.to_string(),
             arguments: String::new(),
         },
-    }])))
+    }]))
 }
 
 fn block_delta(
     state: &mut AnthropicStreamState,
     v: &Value,
     payload_len: usize,
-) -> Result<Option<LLMChunk>> {
+) -> Option<LLMChunk> {
     if let Some(diagnostics) = state
         .completion_diagnostics
         .as_ref()
@@ -366,10 +359,7 @@ fn block_delta(
     {
         diagnostics.observe_event("content_block_delta", v);
     }
-    let Some(delta) = v.get("delta") else {
-        return Ok(None);
-    };
-
+    let delta = v.get("delta")?;
     let delta_type = delta
         .get("type")
         .and_then(|t| t.as_str())
@@ -381,7 +371,7 @@ fn block_delta(
                 .get("text")
                 .and_then(|t| t.as_str())
                 .unwrap_or_default();
-            Ok(Some(LLMChunk::Token(text.to_string())))
+            Some(LLMChunk::Token(text.to_string()))
         }
         "input_json_delta" => {
             // Skip (don't abort the turn) on benign deviations — e.g. an
@@ -397,7 +387,7 @@ fn block_delta(
                         .map(str::len)
                         .unwrap_or(0)
                 );
-                return Ok(None);
+                return None;
             };
             let partial = delta
                 .get("partial_json")
@@ -407,7 +397,7 @@ fn block_delta(
             let index = index as usize;
 
             if state.native.is_server_tool(index) {
-                return Ok(None);
+                return None;
             }
             let Some((id, name)) = state.tool_uses_by_index.get(&index) else {
                 tracing::warn!(target: super::LOG_TARGET,
@@ -415,7 +405,7 @@ fn block_delta(
                     payload_len,
                     partial.len()
                 );
-                return Ok(None);
+                return None;
             };
             tracing::trace!(target: super::LOG_TARGET,
                 "Anthropic tool_use input_json_delta: index={}, tool_call_hash={}, tool_name_hash={}, chunk_len={}",
@@ -425,101 +415,59 @@ fn block_delta(
                 partial.len()
             );
 
-            Ok(Some(LLMChunk::ToolCalls(vec![bamboo_domain::ToolCall {
+            Some(LLMChunk::ToolCalls(vec![bamboo_domain::ToolCall {
                 id: id.clone(),
                 tool_type: "function".to_string(),
                 function: bamboo_domain::FunctionCall {
                     name: name.clone(),
                     arguments: partial.to_string(),
                 },
-            }])))
+            }]))
         }
         "thinking_delta" => {
-            let Some(index) = v.get("index").and_then(|i| i.as_u64()) else {
-                return Ok(None);
-            };
-            let index = index as usize;
-
-            if state.thinking_blocks_by_index.contains(&index) {
-                state.saw_thinking_signal = true;
-                let delta_len = delta
-                    .get("thinking")
-                    .and_then(|value| value.as_str())
-                    .map(str::len)
-                    .or_else(|| {
-                        delta
-                            .get("text")
-                            .and_then(|value| value.as_str())
-                            .map(str::len)
-                    })
-                    .unwrap_or(0);
-                state.thinking_chars_streamed =
-                    state.thinking_chars_streamed.saturating_add(delta_len);
-                tracing::trace!(target: super::LOG_TARGET,
-                    "Anthropic thinking_delta: index={}, chunk_len={}",
-                    index,
-                    delta_len
-                );
-
-                let reasoning_chunk = delta
-                    .get("thinking")
-                    .and_then(|value| value.as_str())
-                    .or_else(|| delta.get("text").and_then(|value| value.as_str()))
-                    .unwrap_or("");
-                if !reasoning_chunk.is_empty() {
-                    return Ok(Some(LLMChunk::ReasoningToken(reasoning_chunk.to_string())));
-                }
-            }
-            Ok(None)
+            let index = usize::try_from(v.get("index")?.as_u64()?).ok()?;
+            state.thinking.get(&index)?;
+            let text = delta
+                .get("thinking")
+                .and_then(Value::as_str)
+                .or_else(|| delta.get("text").and_then(Value::as_str))
+                .unwrap_or_default();
+            state.saw_thinking_signal = true;
+            state.thinking_chars_streamed =
+                state.thinking_chars_streamed.saturating_add(text.len());
+            tracing::trace!(target: super::LOG_TARGET,
+                "Anthropic thinking_delta: index={}, chunk_len={}", index, text.len());
+            (!text.is_empty()).then(|| LLMChunk::ReasoningToken(text.to_owned()))
         }
         "signature_delta" => {
-            // Provider-minted signature over the thinking block's exact
-            // text — required to replay the block to real Anthropic
-            // (#520). Accumulate defensively (the real API delivers it
-            // in one delta); emitted at this block's content_block_stop.
-            let Some(index) = v.get("index").and_then(|i| i.as_u64()) else {
-                return Ok(None);
-            };
-            let index = index as usize;
-            if state.invalid_thinking_signature_indices.contains(&index) {
-                state.thinking_signature.clear();
-                return Ok(None);
+            let index = usize::try_from(v.get("index")?.as_u64()?).ok()?;
+            if *state.thinking.get(&index)? != ThinkingPhase::Invalid {
+                state
+                    .thinking_signature
+                    .push_str(delta.get("signature")?.as_str()?);
             }
-            if state.thinking_blocks_by_index.contains(&index) {
-                if let Some(signature) = delta.get("signature").and_then(|s| s.as_str()) {
-                    state.thinking_signature.push_str(signature);
-                }
-            }
-            Ok(None)
+            None
         }
-        _ => Ok(None),
+        _ => None,
     }
 }
-fn block_stop(state: &mut AnthropicStreamState, v: &Value) -> Result<Option<LLMChunk>> {
-    if let Some(index) = v.get("index").and_then(|i| i.as_u64()) {
-        let index = index as usize;
-        state.tool_uses_by_index.remove(&index);
-        let was_thinking_block = state.thinking_blocks_by_index.remove(&index);
-        if state.invalid_thinking_signature_indices.remove(&index) {
-            let signature_was_emitted = state.thinking_signature_emitted;
-            state.thinking_signature_emitted = false;
-            state.thinking_signature.clear();
-            return Ok(signature_was_emitted.then(|| LLMChunk::ReasoningSignature(String::new())));
-        }
-        // The turn's single thinking block just closed with a captured
-        // signature → surface it so the engine can persist it alongside
-        // the accumulated reasoning text (#520). Multi-block/redacted
-        // turns never emit (and retract on the extra block's start).
-        if was_thinking_block
-            && !state.thinking_signature_emitted
-            && !state.thinking_signature.is_empty()
-            && state.thinking_signature_replayable()
-        {
-            state.thinking_signature_emitted = true;
-            return Ok(Some(LLMChunk::ReasoningSignature(
-                state.thinking_signature.clone(),
-            )));
-        }
+
+fn block_stop(state: &mut AnthropicStreamState, v: &Value) -> Option<LLMChunk> {
+    let index = usize::try_from(v.get("index")?.as_u64()?).ok()?;
+    state.tool_uses_by_index.remove(&index);
+    if state.thinking.remove(&index)? == ThinkingPhase::Invalid {
+        state.thinking_signature.clear();
+        return std::mem::take(&mut state.thinking_signature_emitted)
+            .then(|| LLMChunk::ReasoningSignature(String::new()));
     }
-    Ok(None)
+    if state.thinking_signature_emitted
+        || state.thinking_signature.is_empty()
+        || !state.thinking_signature_replayable()
+    {
+        return None;
+    }
+    state.thinking_signature_emitted = true;
+    Some(LLMChunk::ReasoningSignature(std::mem::take(
+        &mut state.thinking_signature,
+    )))
 }

@@ -4,11 +4,33 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub(super) struct Answer {
-    // A missing content index covers every part of the same output. Empty
-    // sets record a message snapshot without claiming any individual part.
-    outputs: HashMap<i64, HashSet<Option<i64>>>,
+    outputs: HashMap<i64, SeenOutput>,
     items: HashSet<String>,
     unkeyed_delta: bool,
+}
+
+enum SeenOutput {
+    MessageSnapshot,
+    IndexedParts(HashSet<i64>),
+    AllParts,
+}
+
+impl SeenOutput {
+    fn accept_part(&mut self, index: Option<i64>, done: bool) -> bool {
+        match (self, index) {
+            (Self::AllParts, _) => !done,
+            (Self::IndexedParts(parts), Some(index)) => parts.insert(index) || !done,
+            (Self::IndexedParts(_), None) if done => false,
+            (slot, None) => {
+                *slot = Self::AllParts;
+                true
+            }
+            (slot @ Self::MessageSnapshot, Some(index)) => {
+                *slot = Self::IndexedParts(HashSet::from([index]));
+                true
+            }
+        }
+    }
 }
 
 impl Answer {
@@ -28,15 +50,13 @@ impl Answer {
                 .get("content_index")
                 .and_then(Value::as_i64)
                 .or_else(|| event.pointer("/part/index").and_then(Value::as_i64));
-            let parts = self.outputs.entry(output).or_default();
-            if done
-                && (parts.contains(&None)
-                    || parts.contains(&index)
-                    || (index.is_none() && !parts.is_empty()))
-            {
+            let seen = self
+                .outputs
+                .entry(output)
+                .or_insert(SeenOutput::MessageSnapshot);
+            if !seen.accept_part(index, done) {
                 return None;
             }
-            parts.insert(index);
         } else if !self.accept_item(super::item_id(event), done) {
             return None;
         }
@@ -74,7 +94,7 @@ impl Answer {
             return None;
         }
         if let Some(index) = index {
-            self.outputs.entry(index).or_default();
+            self.outputs.insert(index, SeenOutput::MessageSnapshot);
         }
         Some(LLMChunk::Token(text))
     }

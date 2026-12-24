@@ -47,7 +47,6 @@ impl Default for ResponsesSseParser {
 }
 
 impl ResponsesSseParser {
-    #[allow(dead_code)] // Used in tests and retained for backward compatibility.
     pub fn new() -> Self {
         Self::new_with_context("Responses", "", None)
     }
@@ -365,7 +364,6 @@ impl ResponsesSseParser {
     /// Responses provider streams use [`Self::handle_event_multi`]. Returning an
     /// explicit error here prevents a multi-output terminal frame from being
     /// silently truncated by legacy callers.
-    #[allow(dead_code)]
     pub fn handle_event(&mut self, event: &str, data: &str) -> Result<Option<LLMChunk>> {
         let mut chunks = self.handle_event_multi(event, data)?;
         match chunks.len() {

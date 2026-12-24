@@ -13,6 +13,7 @@ pub(super) fn max_tokens_summary(stops: &AtomicU64) -> Option<u64> {
     let total = stops.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     (total == 1 || total.is_multiple_of(32)).then_some(total)
 }
+
 /// Anthropic reports uncached input, cache read and cache creation as disjoint
 /// fields. Keep their presence until the terminal event; omitted is not zero.
 #[derive(Default)]

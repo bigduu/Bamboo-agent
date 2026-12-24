@@ -187,6 +187,7 @@ fn history_block_size_hint(block: &Value) -> usize {
         _ => 1,
     }
 }
+
 /// Build a `cache_control` value, honoring an optional extended TTL.
 fn cache_control_value(ttl: CacheTtl) -> Value {
     match ttl.anthropic_ttl() {

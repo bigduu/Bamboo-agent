@@ -10,7 +10,6 @@ mod prefix;
 mod request;
 mod tools;
 
-// Keep the provider's log target stable across submodules.
 const LOG_TARGET: &str = module_path!();
 
 pub use input::messages_to_responses_input_json;

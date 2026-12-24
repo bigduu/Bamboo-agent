@@ -321,3 +321,23 @@ fn parser_emits_single_token_when_done_channels_repeat_same_text_with_different_
         .collect();
     assert_eq!(tokens, vec!["Hi! What can I help you with?".to_string()]);
 }
+
+#[test]
+fn unindexed_done_does_not_hide_a_later_distinct_part() {
+    let mut parser = ResponsesSseParser::new();
+    let mut text = String::new();
+    for frame in [
+        r#"{"output_index":0,"content_index":0,"text":"first"}"#,
+        r#"{"output_index":0,"text":"first"}"#,
+        r#"{"output_index":0,"content_index":1,"text":"second"}"#,
+        r#"{"output_index":0,"content_index":1,"text":"second"}"#,
+    ] {
+        if let Some(LLMChunk::Token(token)) = parser
+            .handle_event("response.output_text.done", frame)
+            .unwrap()
+        {
+            text.push_str(&token);
+        }
+    }
+    assert_eq!(text, "firstsecond");
+}

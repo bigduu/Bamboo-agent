@@ -19,6 +19,7 @@ pub(super) const ANTHROPIC_NATIVE_CAPTURE_MAX_TEXT_BYTES_PER_BLOCK: usize = 1024
 pub(super) const ANTHROPIC_NATIVE_CAPTURE_MAX_THINKING_BYTES_PER_BLOCK: usize = 1024 * 1024;
 pub(super) const ANTHROPIC_NATIVE_CAPTURE_MAX_INPUT_JSON_BYTES_PER_BLOCK: usize = 1024 * 1024;
 pub(super) const ANTHROPIC_NATIVE_CAPTURE_MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+
 #[derive(Clone, Copy)]
 enum Limit {
     BlockCount,
@@ -65,6 +66,7 @@ impl Limit {
         None
     }
 }
+
 #[derive(Default)]
 pub(super) struct NativeCapture {
     blocks: BTreeMap<usize, Block>,
@@ -77,6 +79,7 @@ struct Block {
     partial_input: Option<String>,
     closed: bool,
 }
+
 impl Block {
     fn kind(&self) -> Option<&str> {
         self.payload.get("type")?.as_str()
@@ -133,6 +136,7 @@ impl Block {
         Some(())
     }
 }
+
 impl NativeCapture {
     pub(super) fn is_server_tool(&self, index: usize) -> bool {
         self.blocks.get(&index).and_then(Block::kind) == Some("server_tool_use")
