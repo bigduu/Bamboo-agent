@@ -1783,6 +1783,9 @@ impl AppState {
         workflow_runs
             .bind_child_adapter(child_adapter.clone())
             .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?;
+        agent
+            .bind_team_observer(child_adapter.clone())
+            .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?;
         let guardian_spawner: Arc<dyn bamboo_engine::GuardianSpawner> = child_adapter.clone();
         tickets.bind_adapter(child_adapter.clone());
         tickets.bind_messenger(session_messenger.clone());

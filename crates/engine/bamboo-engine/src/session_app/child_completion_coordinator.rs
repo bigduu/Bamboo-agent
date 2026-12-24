@@ -94,6 +94,8 @@ mod child_progress;
 use child_progress::{ProgressCheck, WaitNotice};
 #[path = "parent_work.rs"]
 mod parent_work;
+#[path = "team_continuity.rs"]
+pub(crate) mod team_continuity;
 use child_completion_recovery::{
     can_replay_after_child_wait, ordinary_child_replay_candidate, ReleasedChildReplay,
     ReleasedWaitEvidence,
