@@ -669,7 +669,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Engine owner. No feature expressions or additive cases change.
 // #4788 keeps search and Task retry coverage in default Storage (packages-0).
 // The test-utils gates and additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "e33ce3c653e7074d7ccf9b293f143f04710408b6a6d1ff224b37d161cb5dfcca";
+const FEATURE_SOURCE_SHA256 = "bb234d89f254a363b51d27fa2d16671e082a06b26598fc373104bed830b8c08c";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

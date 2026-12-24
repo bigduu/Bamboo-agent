@@ -2,9 +2,7 @@ use super::cache_usage;
 use crate::provider::LLMStream;
 use crate::providers::common::{
     log_identity,
-    openai_compat::{
-        openai_compat_chat_stream_from_sse, parse_openai_compat_sse_data_strict_multi,
-    },
+    openai_compat::{openai_compat_chat_stream_from_sse, parse_chat_frame},
     openai_responses::ResponsesSseParser,
     request_overrides,
     responses_debug::append_responses_sse_record,
@@ -24,10 +22,8 @@ pub(super) fn responses(
     let stream = llm_stream_from_sse_multi_requiring_done(
         response,
         move |event, data| {
-            if let Some(diagnostics) = &completion_diagnostics {
-                diagnostics.observe_sse(event, data);
-            }
-            let parsed = parser.handle_event_multi(event, data);
+            let parsed =
+                parser.handle_with_diagnostics(event, data, completion_diagnostics.as_ref());
             append_responses_sse_record("OpenAI", &model_for_debug, event, data, &parsed);
             parsed
         },
@@ -35,6 +31,7 @@ pub(super) fn responses(
     );
     cache_usage::observe(stream, request_overrides::ENDPOINT_RESPONSES)
 }
+
 pub(super) fn chat(
     response: reqwest::Response,
     model: &str,
@@ -50,37 +47,32 @@ pub(super) fn chat(
         if data.trim().is_empty() {
             return Ok(Vec::new());
         }
-        if let Some(diagnostics) = &completion_diagnostics {
-            diagnostics.observe_sse(event, data);
-        }
-
-        let mut reasoning_chunk_to_emit: Option<String> = None;
-        if let Ok(v) = serde_json::from_str::<Value>(data) {
-            if let Some(delta) = v
-                .get("choices")
-                .and_then(|choices| choices.get(0))
-                .and_then(|choice| choice.get("delta"))
-            {
-                let has_answer_content = delta
-                    .get("content")
-                    .and_then(|value| value.as_str())
-                    .is_some_and(|value| !value.is_empty());
-                let reasoning_chunk = delta
-                    .get("reasoning_content")
-                    .and_then(|value| value.as_str())
-                    .or_else(|| delta.get("reasoning").and_then(|value| value.as_str()));
-
-                if let Some(reasoning_chunk) = reasoning_chunk {
-                    observed_reasoning_signal = true;
-                    reasoning_chars = reasoning_chars.saturating_add(reasoning_chunk.len());
-                    if !reasoning_chunk.is_empty() && !has_answer_content {
-                        reasoning_chunk_to_emit = Some(reasoning_chunk.to_string());
-                    }
-                }
+        let mut reasoning_chunk_to_emit = None;
+        let mut chunks = parse_chat_frame(data, |frame| {
+            if let Some(diagnostics) = &completion_diagnostics {
+                diagnostics.observe_event(event, frame);
             }
-        }
-
-        let mut chunks = parse_openai_compat_sse_data_strict_multi(data)?;
+            let Some(delta) = frame.pointer("/choices/0/delta") else {
+                return;
+            };
+            let Some(reasoning) = delta
+                .get("reasoning_content")
+                .and_then(Value::as_str)
+                .or_else(|| delta.get("reasoning").and_then(Value::as_str))
+            else {
+                return;
+            };
+            observed_reasoning_signal = true;
+            reasoning_chars = reasoning_chars.saturating_add(reasoning.len());
+            if !reasoning.is_empty()
+                && delta
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+            {
+                reasoning_chunk_to_emit = Some(reasoning.to_owned());
+            }
+        })?;
         if let Some(reasoning_chunk) = reasoning_chunk_to_emit {
             chunks.retain(|chunk| !matches!(chunk, LLMChunk::Token(token) if token.is_empty()));
             chunks.insert(0, LLMChunk::ReasoningToken(reasoning_chunk));
