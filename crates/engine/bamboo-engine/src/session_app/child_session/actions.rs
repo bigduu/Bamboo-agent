@@ -1420,9 +1420,25 @@ async fn send_message_to_child(
     wait: DeliveryWait,
     admission_gate: Option<&AdmissionGate>,
 ) -> Result<serde_json::Value, ChildSessionError> {
-    let child = port
-        .load_child_for_parent(&parent.id, &child_session_id)
-        .await?;
+    // A slash cannot occur in a stored ActorId. Only compact chat (already
+    // serialized by the Host launch guard) recognizes an explicit prior route.
+    let prior = wait == DeliveryWait::BackgroundChat && child_session_id.starts_with("prior/");
+    let child = if prior {
+        use crate::session_app::child_completion_coordinator::team_continuity::resolve_prior_chat;
+        let unavailable = || ChildSessionError::NotChildSession(child_session_id.clone());
+        let call_id = idempotency_key.ok_or_else(unavailable)?;
+        tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            resolve_prior_chat(port, parent, &child_session_id, &message, call_id),
+        )
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(unavailable)?
+    } else {
+        port.load_child_for_parent(&parent.id, &child_session_id)
+            .await?
+    };
 
     // Reject before an interrupt can stop the admitted Ticket run, or a
     // draft can append instructions outside the assignment.
@@ -1472,6 +1488,9 @@ async fn send_message_to_child(
         }
     }
     let is_running = port.is_child_running(&child.id).await;
+    if prior && is_running {
+        return Err(ChildSessionError::NotChildSession(child_session_id));
+    }
     if is_running && interrupt_running == Some(true) {
         return Err(ChildSessionError::Execution(
             "Child started while preparing steering; retry the interruption".into(),

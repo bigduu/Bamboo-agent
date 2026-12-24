@@ -519,9 +519,9 @@ pub(crate) fn guidance(
         && routes.route("SubAgent", Some("chat")) == Callable
         && team_continuity::starts_request(session)
     {
-        let mut label = " Prior reusable_targets (launch order, related chat only).";
+        let mut label = " Prior reusable_targets by launch. Prefer related chat now, omit role.";
         for member in &config.prior_team {
-            let item = format!(" {}={}", member.role, member.target);
+            let item = format!(" {} target={}", member.role, member.target);
             if content.len() - (board_end - board_position) + label.len() + item.len() > 768 {
                 break;
             }

@@ -915,13 +915,13 @@ fn prior_team_is_request_local_and_needs_a_callable_chat_route() {
         let _ = facts(&view);
         view.routes.unwrap().content
     };
-    assert!(hint(&session, &config, &tools).contains("worker=west"));
-    assert!(!hint(&session, &config, &[]).contains("worker=west"));
+    assert!(hint(&session, &config, &tools).contains("worker target=west"));
+    assert!(!hint(&session, &config, &[]).contains("worker target=west"));
     config.permission_mode = Some(PermissionMode::Plan);
-    assert!(!hint(&session, &config, &tools).contains("worker=west"));
+    assert!(!hint(&session, &config, &tools).contains("worker target=west"));
     config.permission_mode = None;
     session.add_message(Message::assistant("working", None));
-    assert!(!hint(&session, &config, &tools).contains("worker=west"));
+    assert!(!hint(&session, &config, &tools).contains("worker target=west"));
 }
 
 #[test]
