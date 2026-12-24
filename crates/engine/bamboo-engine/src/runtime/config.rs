@@ -1206,8 +1206,14 @@ pub struct AgentLoopConfig {
     /// the outgoing request see the same Host facts. Never persisted.
     pub(crate) capability_observations:
         bamboo_orchestration::session_capabilities::HostObservations,
+    pub(crate) team_observer:
+        Option<std::sync::Weak<dyn crate::session_app::child_session::ChildSessionPort>>,
+    pub(crate) prior_team:
+        Vec<crate::session_app::child_completion_coordinator::team_continuity::TeamMember>,
     /// Current round only. A schema cannot prove ownership of exec_command.
     pub(crate) native_exec_guidance: bool,
+    /// Advisory candidate for this round only. Revalidated at request construction.
+    pub(crate) team_recheck: Option<bamboo_orchestration::parent_work::ParentWork>,
     /// Optional Gold observe-only evaluator configuration.
     ///
     /// When `None` or `enabled == false`, Gold evaluation is disabled and the
@@ -1374,7 +1380,10 @@ impl Default for AgentLoopConfig {
             permission_mode: None,
             capability_settings: None,
             capability_observations: Default::default(),
+            team_observer: None,
+            prior_team: Vec::new(),
             native_exec_guidance: false,
+            team_recheck: None,
             gold_config: None,
             guardian_config: None,
             guardian_spawner: None,

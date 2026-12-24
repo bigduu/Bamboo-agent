@@ -4116,6 +4116,7 @@ async fn run_pipeline_inner(
     // across rounds, so resetting it per iteration would make the guard unable
     // to ever fire (#2425).
     let mut no_tool_call_continuation_streak: u32 = 0;
+    let mut team_schedule = bamboo_orchestration::parent_work::TeamSchedule::default();
     let mut mention_continuation_available = true;
     // One runner-local handoff. No detached saves can outlive this owner.
     let mut pending_observation = None;
@@ -4471,6 +4472,17 @@ async fn run_pipeline_inner(
                 session.metadata.insert("skill.context".into(), context);
             }
             super::super::session_setup::refresh_prompt_snapshot(session);
+        }
+        config.team_recheck = None;
+        if delivery_eligible && !standalone_discovery && !buffer_acceptance && !reporting_only
+            && !delivery.private_reply && !delivery.pending() && session.pending_question.is_none()
+        {
+            if fresh_human_input {
+                team_schedule = Default::default();
+            }
+            config.team_recheck = super::super::session_setup::capabilities::reconsider_team(
+                session, &mut team_schedule,
+            );
         }
         let tool_schemas = super::super::session_setup::capabilities::round_schemas(
             session, config, tools.as_ref(),

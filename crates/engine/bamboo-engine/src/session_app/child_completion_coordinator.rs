@@ -94,14 +94,16 @@ mod child_progress;
 use child_progress::{ProgressCheck, WaitNotice};
 #[path = "parent_work.rs"]
 mod parent_work;
+#[path = "team_continuity.rs"]
+pub(crate) mod team_continuity;
 use child_completion_recovery::{
     can_replay_after_child_wait, ordinary_child_replay_candidate, ReleasedChildReplay,
     ReleasedWaitEvidence,
 };
 pub use parent_work::{parent_work_before_wait, worker_parent_work};
 pub(crate) use parent_work::{
-    ready_ids, MAX_CANDIDATES as MAX_PARENT_WORK_OUTCOMES, PARENT_READY_IDS, PARENT_WAIT_ALL,
-    PARENT_WORK_CONSIDERED,
+    ready_ids, released_member_event, MAX_CANDIDATES as MAX_PARENT_WORK_OUTCOMES, PARENT_READY_IDS,
+    PARENT_WAIT_ALL, PARENT_WORK_CONSIDERED,
 };
 
 enum ResumeOrigin {
