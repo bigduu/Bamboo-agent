@@ -242,7 +242,7 @@ pub(super) fn description() -> &'static str {
     concat!(
         "Delegate bounded parallel or context-heavy work to durable children. ",
         "Prefer matching reusable_targets for follow-ups. ",
-        "For new children use role=explorer for independent read-only work. For handoffs use default workers (omit role) and a fresh authorized team_board key. Pass paths directly without directory probes or board setup. ",
+        "For new children use role=explorer for independent read-only investigation. For data handoffs use default workers (omit role) and a fresh team_board key when authorized. Pass assigned paths directly without directory probes or board setup. ",
         "Ordinary Sessions handle simple work directly. Trusted Supervisors delegate execution even for simple implementation, retaining orchestration and necessary read-only acquisition. ",
         "Without an authorized worker, Supervisors report the blocker without self-execution or unchanged retries. ",
         "Each child uses only tools and permissions exposed to it by the runtime. Explicitly authorize nested delegation within scope. ",
