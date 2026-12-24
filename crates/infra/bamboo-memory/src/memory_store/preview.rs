@@ -3,7 +3,9 @@ use bamboo_domain::{is_new_user_request, Message, MessagePart, Session};
 use serde::{Deserialize, Serialize};
 use std::io;
 
+mod rollout;
 mod validation;
+pub use rollout::*;
 pub use validation::*;
 
 #[derive(Serialize)]

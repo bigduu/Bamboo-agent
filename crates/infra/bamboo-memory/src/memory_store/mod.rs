@@ -21,7 +21,7 @@ mod preview;
 pub use corrections::{CorrectionAction, CorrectionItem, CorrectionStatus};
 pub use preview::{
     LessonCheck, LessonDecision, LessonExamples, LessonPreview, LessonValidation, OutputComparison,
-    PreviewAction, PreviewOutcome, ProcedureCorrection, SkillPreview, ValidationTier,
+    PreviewAction, PreviewOutcome, ProcedureCorrection, SkillIntent, SkillPreview, ValidationTier,
 };
 mod exposure;
 pub use exposure::{ExposedLesson, LessonExposure};
