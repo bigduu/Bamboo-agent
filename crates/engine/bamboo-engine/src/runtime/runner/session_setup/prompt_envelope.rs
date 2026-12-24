@@ -7,18 +7,6 @@ use bamboo_domain::{
     SESSION_COORDINATION_TOOL_NAME,
 };
 
-/// Structured request envelope separating the stable instructions, the
-/// session-stable prefix messages, and the per-round dynamic context blocks. The
-/// engine reads these three runs straight into the canonical [`PromptIR`]; the
-/// conversation window and the wire-specific projections live on the IR, not here.
-#[derive(Debug, Clone, Default)]
-#[cfg(test)]
-pub struct PromptEnvelope {
-    pub stable_instructions: String,
-    pub stable_prefix_messages: Vec<Message>,
-    pub dynamic_context_messages: Vec<Message>,
-}
-
 #[derive(Debug, Clone)]
 pub struct StablePromptFrame {
     pub stable_instructions: String,
@@ -710,31 +698,6 @@ pub(crate) fn build_instruction_overlay_context_block(session: &Session) -> Opti
     ))
 }
 
-#[cfg(test)]
-pub(crate) fn render_context_block_message(block: &ContextBlock) -> Message {
-    block.render_runtime_context_message()
-}
-
-/// Assemble a [`PromptEnvelope`] from the stable frame and the per-round dynamic
-/// context blocks. The conversation window is threaded directly into the IR by the
-/// caller, so it is not stored here.
-#[cfg(test)]
-pub(crate) fn assemble_prompt_envelope(
-    stable: StablePromptFrame,
-    dynamic_blocks: Vec<ContextBlock>,
-) -> PromptEnvelope {
-    let dynamic_context_messages: Vec<Message> = dynamic_blocks
-        .iter()
-        .map(render_context_block_message)
-        .collect();
-
-    PromptEnvelope {
-        stable_instructions: stable.stable_instructions,
-        stable_prefix_messages: stable.stable_prefix_messages,
-        dynamic_context_messages,
-    }
-}
-
 pub(crate) fn build_task_list_context_block(session: &Session) -> Option<ContextBlock> {
     let content = session.format_task_list_for_prompt();
     let trimmed = content.trim();
@@ -1018,7 +981,7 @@ mod tests {
             "- task: build prompt envelope skeleton",
         );
 
-        let rendered = render_context_block_message(&block);
+        let rendered = block.render_runtime_context_message();
 
         assert_eq!(rendered.role, Role::User);
         assert!(rendered.content.contains("BAMBOO_CONTEXT_BLOCK_START"));
@@ -1176,27 +1139,6 @@ mod tests {
             PermissionMode::Default,
         )
         .is_none());
-    }
-
-    #[test]
-    fn assemble_prompt_envelope_renders_dynamic_blocks_into_messages() {
-        let stable = StablePromptFrame::new("stable instructions", vec![Message::user("stable")]);
-        let blocks = vec![ContextBlock::new(
-            ContextBlockType::ConversationSummary,
-            ContextBlockPriority::Medium,
-            ContextBlockStability::RoundDynamic,
-            "Summary",
-            "old context",
-        )];
-
-        let envelope = assemble_prompt_envelope(stable, blocks);
-
-        assert_eq!(envelope.stable_instructions, "stable instructions");
-        assert_eq!(envelope.stable_prefix_messages.len(), 1);
-        assert_eq!(envelope.dynamic_context_messages.len(), 1);
-        assert!(envelope.dynamic_context_messages[0]
-            .content
-            .contains("BAMBOO_CONTEXT_BLOCK_START"));
     }
 
     #[test]
