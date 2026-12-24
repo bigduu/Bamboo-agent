@@ -1,0 +1,220 @@
+[
+  {
+    "schema": "supervisor-work-v1",
+    "binary_sha256": "6ad98f8a79f1ee3c98fa8704213394e3c318bc034d261b57c821bd8bceb6f097",
+    "passed": true,
+    "attempts": [
+      {
+        "work": "A1",
+        "assignment_id": 1,
+        "submission_id": 1,
+        "sha256": [
+          "ac829f1e51d5c7759762b4f7c15a772fd428f14d2e7e8e2c7abbca1e993e8541"
+        ],
+        "worker_session": 1,
+        "decision": "reject",
+        "injected_fault": true
+      },
+      {
+        "work": "A1",
+        "assignment_id": 2,
+        "submission_id": 2,
+        "sha256": [
+          "8b4ad675135bb095eddb4dab52ce395910a3a2b3681566328d3ac77fe59117c9"
+        ],
+        "worker_session": 2,
+        "decision": "accept",
+        "injected_fault": false
+      },
+      {
+        "work": "A2",
+        "assignment_id": 3,
+        "submission_id": 3,
+        "sha256": [
+          "64b6cacc3119fe1e88392815c6cc31d2a1e11790828cb71637d197d8720618b1"
+        ],
+        "worker_session": 3,
+        "decision": "accept",
+        "injected_fault": false
+      },
+      {
+        "work": "B1",
+        "assignment_id": 4,
+        "submission_id": 4,
+        "sha256": [
+          "7f853284524a65cc155c40a6fc965f530a8caaa64520de9c7f7e3a4696864fbf"
+        ],
+        "worker_session": 4,
+        "decision": "accept",
+        "injected_fault": false
+      }
+    ],
+    "calls": [
+      {
+        "role": "supervisor",
+        "served_model": "opencode-go/deepseek-v4.1-flash",
+        "prompt_tokens": 161,
+        "completion_tokens": 71,
+        "total_tokens": 232
+      },
+      {
+        "role": "supervisor",
+        "served_model": "opencode-go/deepseek-v4.1-flash",
+        "prompt_tokens": 161,
+        "completion_tokens": 211,
+        "total_tokens": 372
+      },
+      {
+        "role": "worker",
+        "served_model": "opencode-go/deepseek-v4.1-flash",
+        "prompt_tokens": 59,
+        "completion_tokens": 46,
+        "total_tokens": 105
+      },
+      {
+        "role": "supervisor",
+        "served_model": "opencode-go/deepseek-v4.1-flash",
+        "prompt_tokens": 162,
+        "completion_tokens": 95,
+        "total_tokens": 257
+      },
+      {
+        "role": "worker",
+        "served_model": "opencode-go/deepseek-v4.1-flash",
+        "prompt_tokens": 61,
+        "completion_tokens": 40,
+        "total_tokens": 101
+      },
+      {
+        "role": "supervisor",
+        "served_model": "opencode-go/deepseek-v4.1-flash",
+        "prompt_tokens": 163,
+        "completion_tokens": 90,
+        "total_tokens": 253
+      },
+      {
+        "role": "worker",
+        "served_model": "opencode-go/deepseek-v4.1-flash",
+        "prompt_tokens": 61,
+        "completion_tokens": 61,
+        "total_tokens": 122
+      }
+    ],
+    "live": true,
+    "requested_model": "opencode-go/deepseek-v4.1-flash",
+    "dependency_blocked": true,
+    "restart_replay": true,
+    "wall_seconds": 138.249,
+    "total_tokens": 1442,
+    "matched_receipts": 7
+  },
+  {
+    "schema": "supervisor-work-v1",
+    "binary_sha256": "6ad98f8a79f1ee3c98fa8704213394e3c318bc034d261b57c821bd8bceb6f097",
+    "passed": true,
+    "attempts": [
+      {
+        "work": "A1",
+        "assignment_id": 1,
+        "submission_id": 1,
+        "sha256": [
+          "ac829f1e51d5c7759762b4f7c15a772fd428f14d2e7e8e2c7abbca1e993e8541"
+        ],
+        "worker_session": 1,
+        "decision": "reject",
+        "injected_fault": true
+      },
+      {
+        "work": "A1",
+        "assignment_id": 2,
+        "submission_id": 2,
+        "sha256": [
+          "8b4ad675135bb095eddb4dab52ce395910a3a2b3681566328d3ac77fe59117c9"
+        ],
+        "worker_session": 2,
+        "decision": "accept",
+        "injected_fault": false
+      },
+      {
+        "work": "A2",
+        "assignment_id": 3,
+        "submission_id": 3,
+        "sha256": [
+          "64b6cacc3119fe1e88392815c6cc31d2a1e11790828cb71637d197d8720618b1"
+        ],
+        "worker_session": 3,
+        "decision": "accept",
+        "injected_fault": false
+      },
+      {
+        "work": "B1",
+        "assignment_id": 4,
+        "submission_id": 4,
+        "sha256": [
+          "7f853284524a65cc155c40a6fc965f530a8caaa64520de9c7f7e3a4696864fbf"
+        ],
+        "worker_session": 4,
+        "decision": "accept",
+        "injected_fault": false
+      }
+    ],
+    "calls": [
+      {
+        "role": "supervisor",
+        "served_model": "opencode-go/deepseek-v4.1-flash",
+        "prompt_tokens": 161,
+        "completion_tokens": 33,
+        "total_tokens": 194
+      },
+      {
+        "role": "supervisor",
+        "served_model": "opencode-go/deepseek-v4.1-flash",
+        "prompt_tokens": 161,
+        "completion_tokens": 148,
+        "total_tokens": 309
+      },
+      {
+        "role": "worker",
+        "served_model": "opencode-go/deepseek-v4.1-flash",
+        "prompt_tokens": 59,
+        "completion_tokens": 31,
+        "total_tokens": 90
+      },
+      {
+        "role": "supervisor",
+        "served_model": "opencode-go/deepseek-v4.1-flash",
+        "prompt_tokens": 162,
+        "completion_tokens": 103,
+        "total_tokens": 265
+      },
+      {
+        "role": "worker",
+        "served_model": "opencode-go/deepseek-v4.1-flash",
+        "prompt_tokens": 61,
+        "completion_tokens": 58,
+        "total_tokens": 119
+      },
+      {
+        "role": "supervisor",
+        "served_model": "opencode-go/deepseek-v4.1-flash",
+        "prompt_tokens": 163,
+        "completion_tokens": 101,
+        "total_tokens": 264
+      },
+      {
+        "role": "worker",
+        "served_model": "opencode-go/deepseek-v4.1-flash",
+        "prompt_tokens": 61,
+        "completion_tokens": 65,
+        "total_tokens": 126
+      }
+    ],
+    "live": true,
+    "requested_model": "opencode-go/deepseek-v4.1-flash",
+    "dependency_blocked": true,
+    "restart_replay": true,
+    "wall_seconds": 85.436,
+    "total_tokens": 1367,
+    "matched_receipts": 7
+  }
+]

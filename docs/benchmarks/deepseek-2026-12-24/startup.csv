@@ -1,0 +1,19 @@
+seed,arm,first_request_s,seconds,correct,passed,exit_code,timeout,requests,reported,matched_receipts,model_match,effort_match,tokens,root_inputs,evidence_failure
+11,previous,13.663,24.587,True,False,0,False,5,5,5,True,True,21748,,outside_workspace
+11,default,14.908,38.187,True,True,0,False,3,3,3,True,True,13930,east.txt west.txt,
+11,background,6.148,15.688,True,True,0,False,2,2,2,True,True,13163,east.txt west.txt,
+12,previous,14.718,24.193,True,True,0,False,4,4,4,True,True,15147,east.txt west.txt,
+12,background,4.415,12.136,True,True,0,False,2,2,2,True,True,13014,east.txt west.txt,
+12,default,12.709,19.829,True,True,0,False,4,4,4,True,True,14938,east.txt west.txt,
+13,background,3.028,12.75,True,True,0,False,2,2,2,True,True,13035,east.txt west.txt,
+13,previous,14.2,21.963,True,True,0,False,4,4,4,True,True,15066,east.txt west.txt,
+13,default,14.197,21.808,True,True,0,False,4,4,4,True,True,14698,east.txt west.txt,
+14,background,3.364,11.966,True,True,0,False,2,2,2,True,True,12976,east.txt west.txt,
+14,default,13.349,21.749,True,True,0,False,4,4,4,True,True,14833,east.txt west.txt,
+14,previous,16.031,25.169,True,True,0,False,4,4,4,True,True,15095,east.txt west.txt,
+15,default,15.981,27.659,True,False,0,False,5,5,5,True,True,23250,,outside_workspace
+15,background,5.31,13.953,True,True,0,False,2,2,2,True,True,13211,east.txt west.txt,
+15,previous,15.919,23.852,True,True,0,False,4,4,4,True,True,15180,east.txt west.txt,
+16,default,18.537,26.456,True,True,0,False,4,4,4,True,True,14979,east.txt west.txt,
+16,previous,17.519,25.871,True,True,0,False,4,4,4,True,True,15095,east.txt west.txt,
+16,background,7.107,16.552,True,True,0,False,2,2,2,True,True,12958,east.txt west.txt,

@@ -33,10 +33,13 @@ class LocalProvider(BaseHTTPRequestHandler):
         ):
             return self.send_error(403)
         self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
+        media_type = "application/json" if args.get("test") == "json" else "text/event-stream"
+        self.send_header("Content-Type", media_type)
         self.end_headers()
+        if args.get("test") in ("framing", "json"):
+            return self.wfile.write(self.server.upstream_body)
         self.wfile.write(
-            b'data: {"model":"provider","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\n'
+            b'data: {"model":"test","usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\n'
         )
         if args.get("test") == "truncated":
             return
@@ -51,14 +54,16 @@ class LocalProvider(BaseHTTPRequestHandler):
 FAKE = r"""
 import json, os, sys
 from pathlib import Path
-from urllib.request import Request, urlopen
+from urllib.request import Request, ProxyHandler, build_opener
+urlopen = build_opener(ProxyHandler({})).open
+serial = False
 
 def emit(**e):
     print(json.dumps(e))
 def store(p,**v):
     p.write_text(json.dumps(v))
 def call():
-    req=Request(cfg["base_url"]+"/chat/completions",b'{"model":"test","stream":true}',
+    req=Request(cfg["base_url"]+"/chat/completions",b'{"model":"test","stream":true,"reasoning_effort":"low"}',
                 {"Authorization":"Bearer "+cfg["api_key"]})
     urlopen(req,timeout=5).read()
 data=Path(sys.argv[sys.argv.index("--data-dir")+1])
@@ -70,10 +75,13 @@ root.mkdir(parents=True)
 store(root/"actor-authority.json")
 store(root/"session.json",messages=[])
 call()
+if not serial:
+    for name in ("east","west"):
+        emit(type="sub_agent_started",child_session_id=name)
+    emit(type="tool_start",tool_name="SubAgent",arguments={"intent":"wait"})
 for name in ("east","west"):
-    emit(type="sub_agent_started",child_session_id=name)
-emit(type="tool_start",tool_name="SubAgent",arguments={"intent":"wait"})
-for name in ("east","west"):
+    if serial:
+        emit(type="sub_agent_started",child_session_id=name)
     call()
     child=root/"children"/name
     child.mkdir(parents=True)
@@ -83,13 +91,118 @@ for name in ("east","west"):
     fn=dict(name="Read",arguments=json.dumps(dict(file_path=name+".txt")))
     store(child/"session.json",messages=[
         dict(role="assistant",tool_calls=[dict(id="c",function=fn)]),
-        dict(role="tool",tool_success=True,tool_call_id="c",created_at="2026-01-01T00:00:00Z")])
+        dict(role="tool",tool_success=True,tool_call_id="c",created_at="2026-01-01T00:00:00Z"),
+        dict(role="assistant",content="EVIDENCE="+name+".txt:"+("271" if name=="east" else "237"))])
     emit(type="sub_agent_completed",status="completed",child_session_id=name)
 emit(type="result",status="finished",result="RESULT=271,237,508",usage={"total_tokens":999999})
 """
 
 
 class TeamBenchmark(unittest.TestCase):
+    def test_launch_order_and_overlap_are_distinct(self):
+        a, b = [dict(type="sub_agent_started", child_session_id=c) for c in "ab"]
+        x, y = [dict(type="sub_agent_completed", child_session_id=c, status="completed") for c in "ab"]
+        wait = dict(type="tool_start", tool_name="SubAgent", arguments={"intent": "wait"})
+        self.assertEqual(bench.dispatch([a, b, wait, y, x], {"a", "b"}), (True, True))
+        self.assertEqual(bench.dispatch([a, x, b, y], {"a", "b"}), (True, False))
+        self.assertEqual(bench.dispatch([a, wait, b, y, x], {"a", "b"}), (False, True))
+        self.assertEqual(bench.dispatch([a, x, b, a, y, x], {"a", "b"}), (True, False))
+        self.assertEqual(bench.dispatch([x, y, a, b], {"a", "b"}), (False, False))
+
+    def test_machine_checkable_member_reports(self):
+        for kind, keys in [
+            ("sum", {"east.txt", "west.txt"}),
+            ("join", {"items.txt", "rates.txt"}),
+            ("reuse", {"base.txt", "audit.txt", "delta.txt"}),
+            ("limit", {"east.txt", "west.txt"}),
+        ]:
+            docs, _, answer = fixture(kind, 1)
+            _, targets = bench.member_reports(kind, docs, answer)
+            self.assertEqual(set(targets), keys)
+            self.assertTrue(all(v.startswith("EVIDENCE=" + k + ":") for k, v in targets.items()))
+            if kind == "sum":
+                self.assertEqual(targets["west.txt"], "EVIDENCE=west.txt:237")
+            elif kind == "join":
+                self.assertEqual(len(targets["items.txt"].split(",")), 5)
+                self.assertEqual(len(targets["rates.txt"].split(",")), 8)
+            elif kind == "reuse":
+                self.assertEqual(len(targets["audit.txt"].split(",")), 2)
+                self.assertNotEqual(targets["base.txt"].split(":")[1], targets["delta.txt"].split(":")[1])
+
+    def test_each_call_needs_its_own_model_and_effort_observation(self):
+        with ThreadingHTTPServer(("127.0.0.1", 0), LocalProvider) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                meter = Meter(
+                    f"http://127.0.0.1:{server.server_port}/v1", "test", "upstream-only", 4
+                )
+                with meter.listen() as url:
+                    for model, effort, cache in (
+                        ("test", "low", {"prompt_tokens_details": {"cached_tokens": 2}}),
+                        (None, "low", {"prompt_cache_hit_tokens": 1}),
+                        ("other", "high", {"prompt_cache_hit_tokens": 5}),
+                        ("test", "PRIVATE", {}),
+                    ):
+                        payload = dict(
+                            model=model,
+                            usage=dict(prompt_tokens=3, completion_tokens=1, total_tokens=4, **cache),
+                        )
+                        server.upstream_body = json.dumps(payload, indent=2).encode()
+                        body = dict(model="test", reasoning_effort=effort, test="json")
+                        req = Request(
+                            url + "/chat/completions",
+                            json.dumps(body).encode(),
+                            {"Authorization": "Bearer " + meter.token},
+                        )
+                        with urlopen(req, timeout=5) as reply:
+                            self.assertEqual(reply.read(), server.upstream_body)
+                        r = bench.score(None, [], "sum", [], [], False, meter.snapshot())
+                        if model == "test" and effort == "low":
+                            self.assertTrue(r["model_match"] and r["effort_match"])
+                            self.assertEqual((r["tokens"], r["cached_tokens"]), (4, 2))
+                        elif not model:
+                            self.assertFalse(r["model_match"])
+                            self.assertTrue(r["effort_match"])
+                self.assertFalse(r["model_match"] or r["effort_match"])
+                self.assertNotIn("PRIVATE", json.dumps(r))
+                self.assertEqual([call["cached_tokens"] for call in r["calls"]], [2, 1, None, None])
+                self.assertEqual([call["effort"] for call in r["calls"]], ["low", "low", "high", "other"])
+                self.assertIsNone(r["cached_tokens"])
+                self.assertEqual(r["known_tokens"], 16)
+                r["seconds"] = 1
+                self.assertEqual(bench.compare([dict(old=r, new=r)])["complete_usage_pairs"], 0)
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_forwards_complete_sse_events_and_does_not_complete_partial_ones(self):
+        with ThreadingHTTPServer(("127.0.0.1", 0), LocalProvider) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                meter = Meter(
+                    f"http://127.0.0.1:{server.server_port}/v1", "test", "upstream-only", 4
+                )
+                with meter.listen() as url:
+                    for end in (b"\n\n", b"\r\n\r\n", b"\r\r", b"\n"):
+                        server.upstream_body = (
+                            b'data: {"model":"test","usage":{"prompt_tokens":3,\n'
+                            b'data: "completion_tokens":1,"total_tokens":4}}\n\n'
+                            b': keepalive\n\ndata: [DONE]' + end
+                        )
+                        req = Request(
+                            url + "/chat/completions",
+                            b'{"model":"test","stream":true,"test":"framing"}',
+                            {"Authorization": "Bearer " + meter.token},
+                        )
+                        with urlopen(req, timeout=5) as reply:
+                            self.assertEqual(reply.read(), server.upstream_body)
+                self.assertEqual(meter.snapshot().calls, ((3, 1, 4), (3, 1, 4), (3, 1, 4), None))
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_receive_is_a_read_even_when_no_note_arrives(self):
         messages = []
         for i, (action, ok) in enumerate(
@@ -211,17 +324,18 @@ class TeamBenchmark(unittest.TestCase):
             b'{"usage":{"prompt_tokens":true,"completion_tokens":1,"total_tokens":2}}',
             b'{"usage":{"prompt_tokens":0,"completion_tokens":1,"total_tokens":7}}',
         ]:
-            self.assertIsNone(usage(line, set()))
+            self.assertEqual(usage(line, set()), (None, None))
 
     def test_incomplete_usage_and_failure_preserve_pairs(self):
         meter = Meter("https://example.invalid", "test", "dummy", 2)
-        meter.calls = [(3, 1, 4), None]
+        meter.observe(meter.reserve(), counts=(3, 1, 4), models=("test",), status=200, effort="low")
+        meter.reserve()
         self.assertTrue(meter.reserve() is None)
         row = bench.score(None, [], "sum", [], [], False, meter)
         self.assertIsNone(row["tokens"])
         self.assertTrue(row["cap"])
         self.assertEqual((row["reported"], row["requests"]), (1, 2))
-        ok = dict(passed=True, tokens=4, seconds=10)
+        ok = dict(passed=True, tokens=4, seconds=10, model_match=True, effort_match=True)
         bad = dict(row, seconds=1)
         report = bench.compare([dict(old=ok, new=bad), dict(old=ok, new=ok)])
         self.assertEqual(report["complete_usage_pairs"], 1)
@@ -256,8 +370,9 @@ class TeamBenchmark(unittest.TestCase):
                 dict(type="tool_complete", tool_call_id="c", result={"success": True}),
             ]
 
-            def check(events, minute):
+            def check(events, minute, first=1):
                 reads = {
+                    "base.txt": bench.datetime.fromisoformat(f"2026-01-01T00:0{first}:00+00:00"),
                     "delta.txt": bench.datetime.fromisoformat(f"2026-01-01T00:0{minute}:00+00:00")
                 }
                 return bench.follows(events, "a", "b", reads, child)
@@ -265,6 +380,7 @@ class TeamBenchmark(unittest.TestCase):
             self.assertFalse(check(follow + done, 3))
             self.assertFalse(check(done + follow, 1))
             self.assertTrue(check(done + follow, 3))
+            self.assertFalse(check(done + follow, 3, first=2))
 
     def test_meter_rejects_insecure_remote_and_untrusted_requests(self):
         with self.assertRaises(ValueError):
@@ -335,14 +451,44 @@ class TeamBenchmark(unittest.TestCase):
                 header, left, right, summary = map(json.loads, raw.splitlines())
                 self.assertNotEqual(header["binaries"]["old"], header["binaries"]["new"])
                 self.assertEqual((left["tokens"], left["matched"], left["members"]), (12, 2, 2))
-                self.assertEqual(left["routes"], ["provider"])
+                self.assertEqual(left["routes"], ["test"])
+                self.assertTrue(left["model_match"] and left["effort_match"])
+                self.assertTrue(all(c["status"] == 200 for c in left["calls"]))
                 self.assertTrue(left["passed"])
                 self.assertTrue(right["correct"])
                 self.assertFalse(right["passed"])
                 self.assertTrue(left["delivered"])
+                self.assertTrue(left["overlap"])
+                self.assertIsNone(left["reports_verified"])
                 self.assertFalse(right["delivered"])
                 self.assertEqual(right["answer_status"], "exact")
                 self.assertEqual(summary["summary"]["sum"]["both_passed"], 0)
+
+                def strict(source):
+                    old.write_text("#!" + sys.executable + "\n" + source)
+                    meter = Meter(env["BAMBOO_OPENAI_BASE_URL"], "test", "upstream-only", 4)
+                    return bench.trial(old, "sum", 1, "test", meter, 10, require_reports=True)
+
+                verified = strict(FAKE)
+                self.assertTrue(verified["passed"] and verified["reports_verified"])
+                missing = strict(FAKE.replace("EVIDENCE=", "unable to report"))
+                self.assertTrue(missing["correct"] and missing["delivered"])
+                self.assertFalse(missing["passed"] or missing["reports_verified"])
+                self.assertNotIn("unable to report", json.dumps(missing))
+                serial = strict(FAKE.replace("serial = False", "serial = True"))
+                self.assertTrue(serial["correct"] and serial["delivered"])
+                self.assertFalse(serial["passed"] or serial["overlap"])
+                wait = 'emit(type="tool_start",tool_name="SubAgent",arguments={"intent":"wait"})'
+                early = strict(FAKE.replace("if not serial:", wait + "\nif not serial:"))
+                self.assertTrue(early["reports_verified"] and early["overlap"])
+                self.assertFalse(early["delivered"] or early["passed"])
+
+                changed = FAKE.replace('"reasoning_effort":"low"', '"reasoning_effort":"high"')
+                old.write_text("#!" + sys.executable + "\n" + changed)
+                meter = Meter(env["BAMBOO_OPENAI_BASE_URL"], "test", "upstream-only", 4)
+                row = bench.trial(old, "sum", 1, "test", meter, 10)
+                self.assertTrue(row["correct"])
+                self.assertFalse(row["effort_match"] or row["passed"])
 
                 # Losing the persisted evidence must not hide the CLI answer status.
                 damaged = FAKE.replace('store(root/"session.json",messages=[])', 'pass')
@@ -350,9 +496,98 @@ class TeamBenchmark(unittest.TestCase):
                 meter = Meter(env["BAMBOO_OPENAI_BASE_URL"], "test", "upstream-only", 4)
                 row = bench.trial(old, "sum", 1, "test", meter, 10)
                 self.assertTrue(row["evidence_error"])
+                self.assertEqual(row["evidence_failure"], "incomplete_store")
                 self.assertEqual(row["answer_status"], "exact")
-                self.assertFalse(row["correct"])
+                self.assertTrue(row["correct"])
                 self.assertFalse(row["passed"])
             finally:
                 provider.shutdown()
                 forward.join()
+
+    @unittest.skipUnless(os.name == "posix", "POSIX CLI")
+    def test_solo_requires_both_reads_and_scopes_background_to_the_child(self):
+        source = FAKE.split("if not serial:")[0] + r'''
+assert os.getenv("BAMBOO_PLUGIN_STARTUP") == "background"
+assert "禁止派出成员" in sys.argv[sys.argv.index("-p")+1]
+messages = []
+for name in ("east", "west"):
+    fn=dict(name="Read",arguments=dict(file_path=name+".txt"))
+    messages.extend([
+        dict(role="assistant",tool_calls=[dict(id=name,function=fn)]),
+        dict(role="tool",tool_success=True,tool_call_id=name,created_at="2026-01-01T00:00:00Z")])
+store(root/"session.json",messages=messages)
+emit(type="result",status="finished",result="RESULT=271,237,508")
+'''
+        with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(
+            ("127.0.0.1", 0), LocalProvider
+        ) as provider:
+            thread = threading.Thread(target=provider.serve_forever, daemon=True)
+            thread.start()
+            try:
+                exe = Path(tmp) / "cli"
+                for success, failure, body in (
+                    (True, None, source),
+                    (False, None, source.replace("tool_success=True", "tool_success=False")),
+                    (False, "outside_workspace", source.replace("file_path=name", 'file_path="../"+name')),
+                ):
+                    exe.write_text("#!" + sys.executable + "\n" + body)
+                    exe.chmod(0o700)
+                    meter = Meter(f"http://127.0.0.1:{provider.server_port}/v1", "test", "upstream-only", 2)
+                    row = bench.trial(exe, "sum", 1, "test", meter, 20, mode="solo", background=True)
+                    self.assertTrue(row["correct"])
+                    self.assertEqual(row["passed"], success)
+                    self.assertEqual(row.get("evidence_failure"), failure)
+                    self.assertLessEqual(0, row["first_request_s"])
+                    self.assertLessEqual(row["first_request_s"], row["seconds"])
+            finally:
+                provider.shutdown()
+                thread.join()
+
+    def test_late_receipt_is_bounded_and_never_rewrites_prior_snapshot(self):
+        meter = Meter("http://127.0.0.1:1/v1", "test", "unused", 1)
+        index = meter.reserve()
+        missing = meter.snapshot(drain_seconds=0.001)
+        self.assertEqual(missing.calls, (None,))
+
+        def complete():
+            meter.observe(index, models=("test",), counts=(3, 1, 4))
+            meter.finish(index)
+
+        delivery = threading.Timer(0.05, complete)
+        delivery.start()
+        try:
+            self.assertEqual(meter.snapshot(drain_seconds=3).calls, ((3, 1, 4),))
+            self.assertEqual(missing.calls, (None,))
+        finally:
+            delivery.join()
+
+    def test_fixture_paths_must_resolve_to_the_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp).resolve()
+            def reads(path):
+                fn = dict(name="Read", arguments={"file_path": str(path)})
+                messages = [
+                    dict(role="assistant", tool_calls=[dict(id="read", function=fn)]),
+                    dict(role="tool", tool_call_id="read", tool_success=True, created_at="2026-01-01T00:00:00Z"),
+                ]
+                return bench.evidence(workspace, messages, workspace=workspace)[0]
+
+            self.assertEqual(reads("east.txt"), reads(workspace / "east.txt"))
+            for path in ("other/east.txt", workspace.parent / "east.txt"):
+                with self.assertRaisesRegex(ValueError, "outside"):
+                    reads(path)
+
+    def test_later_activation_cannot_rewrite_first_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            child = Path(tmp)
+            (child / "actor-authority.json").write_text(json.dumps({
+                "activation": {"started_at": "2026-01-01T00:02:00Z"}
+            }))
+            def at(minute):
+                return f"2026-01-01T00:0{minute}:00+00:00"
+            def message(minute, text):
+                return {"role": "assistant", "created_at": at(minute), "content": text}
+            reads = {"base.txt": bench.datetime.fromisoformat(at(0)), "delta.txt": bench.datetime.fromisoformat(at(4))}
+            replies = [message(1, "incorrect"), message(3, "corrected"), message(5, "delta")]
+            self.assertEqual(bench.activation_reports(child, replies, reads), {"base.txt": "incorrect", "delta.txt": "delta"})
+            self.assertIsNone(bench.activation_reports(child, replies[1:], reads)["base.txt"])
