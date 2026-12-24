@@ -221,18 +221,8 @@ pub struct AppState {
     /// HTTP operator handlers and the `cluster` agent tool).
     pub fabric_deployer: Arc<bamboo_server_tools::FabricDeployer>,
 
-    /// Legacy mailbox bus, enabled only for explicit process/remote routes.
-    /// Held for the server lifetime (dropping it aborts the bus). `None` for
-    /// native Tokio Children, an external broker, or a bind failure. Never read
-    /// — its only job is to keep the bus task alive until AppState drops.
-    #[allow(dead_code)]
-    embedded_broker: Option<builder::EmbeddedBroker>,
-
-    /// The cluster health monitor sweep. Lives for the server's lifetime (dropping
-    /// it aborts the sweep). `None` when the monitor is disabled
-    /// (`health_interval_secs = 0`). Never read — held only to keep the task alive.
-    #[allow(dead_code)]
-    health_monitor: Option<builder::HealthMonitor>,
+    /// Owned runtime for embedded and external broker services.
+    cluster_runtime: Arc<tokio::sync::Mutex<cluster_runtime::ClusterRuntime>>,
 
     /// Hot-reloadable LLM provider with direct access
     ///
@@ -609,6 +599,7 @@ impl AppState {
 pub(crate) mod actor_events;
 mod agent_session_context;
 mod builder;
+mod cluster_runtime;
 mod config_application;
 pub(crate) mod fresh_sync;
 pub(crate) mod host_gold_origin;

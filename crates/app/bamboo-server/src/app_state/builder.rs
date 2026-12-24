@@ -1,3 +1,4 @@
+use super::cluster_runtime::EmbeddedBroker;
 use super::init::{
     build_connect_manager, build_provider_handles_with_injected,
     build_schedule_manager_with_shutdown, build_spawn_scheduler, init_mcp_manager,
@@ -1133,87 +1134,6 @@ impl AppState {
             }
         });
 
-        // When a broker is configured, run the MCP proxy service under a
-        // supervisor (issue #47): deployed workers forward their (host-bound)
-        // MCP tool calls here, and we execute them against this orchestrator's
-        // real MCP servers (single MCP host). The supervisor restarts the proxy
-        // with bounded backoff after a transient WebSocket drop instead of
-        // permanently disabling proxied tools for the worker's lifetime.
-        if let Some(broker) = config_snapshot.subagents().broker.clone() {
-            if !broker.endpoint.trim().is_empty() {
-                let backend: std::sync::Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
-                    std::sync::Arc::new(bamboo_mcp::executor::McpToolExecutor::new(
-                        mcp_manager.clone(),
-                        mcp_manager.tool_index(),
-                    ));
-                let shutdown = mcp_proxy_shutdown.clone();
-
-                // Build the orchestrator-side per-role MCP tool allowlist from
-                // config (issue #54). Enforcement lives HERE — never in the
-                // worker-facing `McpProxyConfig` a deployed worker receives —
-                // because a worker self-declaring its own allowlist would be
-                // insecure (it could simply claim to be unrestricted). Validate
-                // configured tool names against THIS backend's real, live tool
-                // set so a typo in `config.json` is surfaced at boot instead of
-                // silently granting nothing for the intended tool.
-                let role_entries: Vec<(String, Vec<String>)> = config_snapshot
-                    .subagents()
-                    .mcp_role_allowlist
-                    .iter()
-                    .map(|e| (e.role.clone(), e.tools.clone()))
-                    .collect();
-                if role_entries.is_empty() {
-                    // Default behavior unchanged (issue #54 item 5): no policy
-                    // configured -> every role sees/can call every proxied
-                    // tool. Logged once here at boot (not per-request) so an
-                    // operator can tell the restriction is opt-in rather than
-                    // silently absent.
-                    tracing::info!(
-                        "mcp proxy: no subagents.mcp_role_allowlist configured — every worker \
-                         role sees/can call the full host-bound MCP tool set (opt in a role \
-                         policy in config.json to scope tools per role; see issue #54)"
-                    );
-                }
-                // NOTE: `init_mcp_manager` connects MCP servers in a background
-                // task so the HTTP API stays responsive at boot — this backend's
-                // `list_tools()` can legitimately be empty here if that task
-                // hasn't finished yet. `from_config` treats an empty set as "skip
-                // tool-name validation" rather than flagging every configured
-                // tool as an unknown typo, so warn separately here when that
-                // race means validation was effectively skipped.
-                let known_tools: std::collections::HashSet<String> = backend
-                    .list_tools()
-                    .into_iter()
-                    .map(|t| t.function.name)
-                    .collect();
-                if !role_entries.is_empty() && known_tools.is_empty() {
-                    tracing::warn!(
-                        "mcp role allowlist: the orchestrator's MCP tool set was empty at \
-                         policy-load time (servers may still be connecting in the background) — \
-                         skipped tool-name typo validation for subagents.mcp_role_allowlist"
-                    );
-                }
-                let allowlist = std::sync::Arc::new(bamboo_broker::RoleToolAllowlist::from_config(
-                    role_entries,
-                    &known_tools,
-                ));
-                tokio::spawn(async move {
-                    let me = bamboo_broker::AgentRef {
-                        session_id: bamboo_broker::ORCHESTRATOR_ID.to_string(),
-                        role: Some("orchestrator".into()),
-                    };
-                    bamboo_broker::serve_mcp_proxy_supervised(
-                        &broker.endpoint,
-                        me,
-                        &broker.token,
-                        backend,
-                        allowlist,
-                        shutdown,
-                    )
-                    .await;
-                });
-            }
-        }
         let parent_question_coordinator = Arc::new(
             super::parent_question_reconcile::ParentQuestionCoordinator::new(
                 session_store.clone(),
@@ -1511,25 +1431,14 @@ impl AppState {
             }
         }
         let fabric_deployer = Arc::new(fabric_deployer);
-        // Cluster health monitor: periodically probe deployed workers on the bus and
-        // flip node status live (Running↔Unreachable) + auto-recover. Server-scoped
-        // — it runs under BOTH the embedded and an external broker (it reads the
-        // broker endpoint lazily each tick), and is aborted when the server drops.
-        let health_monitor = if config_snapshot
-            .subagents()
-            .broker
-            .as_ref()
-            .is_some_and(|broker| !broker.endpoint.trim().is_empty())
-            && !config_snapshot.cluster_fabric.nodes.is_empty()
-        {
-            fabric_deployer
-                .clone()
-                .spawn_health_monitor()
-                .await
-                .map(HealthMonitor)
-        } else {
-            None
-        };
+        let mut cluster_runtime = cluster_runtime::ClusterRuntime::new(
+            embedded_broker,
+            mcp_manager.clone(),
+            fabric_deployer.clone(),
+            mcp_proxy_shutdown.clone(),
+        );
+        cluster_runtime.start_services(&config_snapshot).await;
+        let cluster_runtime = Arc::new(tokio::sync::Mutex::new(cluster_runtime));
 
         let browser = Arc::new(startup.browser_manager(data_dir.join("browser-profiles")));
         let fresh_sync = Arc::new(super::fresh_sync::FreshSyncRegistry::default());
@@ -1899,8 +1808,7 @@ impl AppState {
             project_resource_watcher,
             credential_store,
             fabric_deployer,
-            embedded_broker,
-            health_monitor,
+            cluster_runtime,
             provider: provider_lock,
             provider_handle,
             initial_injected_provider,
@@ -1979,36 +1887,11 @@ impl AppState {
     }
 }
 
-/// A handle to the in-process mailbox bus (broker) so it can be shut down with
-/// the server. Dropping it aborts the serve task.
-pub struct EmbeddedBroker {
-    task: tokio::task::JoinHandle<()>,
-    gc_task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for EmbeddedBroker {
-    fn drop(&mut self) {
-        self.task.abort();
-        self.gc_task.abort();
-    }
-}
-
-/// Server-scoped handle to the cluster health monitor. Kept separate from
-/// [`EmbeddedBroker`] so the monitor runs under BOTH the embedded broker and an
-/// external (`broker.json`) one; aborts the sweep on drop.
-pub struct HealthMonitor(tokio::task::JoinHandle<()>);
-
-impl Drop for HealthMonitor {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
-}
-
 /// Enable the mailbox bus only for existing explicit process/remote routes.
 /// Native Children return without opening a socket or reading legacy broker
 /// credentials. An explicit external broker is honored without a reachability
 /// fallback: an unavailable or invalid endpoint never starts another broker.
-async fn maybe_embed_broker(
+pub(super) async fn maybe_embed_broker(
     config: &mut bamboo_llm::Config,
     data_dir: &std::path::Path,
 ) -> Option<EmbeddedBroker> {
@@ -2070,7 +1953,7 @@ async fn maybe_embed_broker(
         configured: false,
     });
     tracing::info!(port, "embedded mailbox bus (broker) started in-process");
-    Some(EmbeddedBroker { task, gc_task })
+    Some(EmbeddedBroker::new(task, gc_task))
 }
 
 /// Load a user-managed EXTERNAL broker from `<data_dir>/broker.json`, if present.
@@ -2498,8 +2381,7 @@ mod broker_embed_tests {
         )
         .await
         .unwrap();
-        assert!(state.embedded_broker.is_none());
-        assert!(state.health_monitor.is_none());
+        assert!(state.cluster_runtime.lock().await.is_idle());
         assert!(state.config.read().await.subagents().broker.is_none());
         assert!(!dir.path().join("broker").exists());
         let child_tools = state.tools_for(crate::tools::ToolSurface::Child);

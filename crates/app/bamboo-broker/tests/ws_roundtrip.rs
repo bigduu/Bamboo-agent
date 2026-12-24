@@ -63,6 +63,25 @@ async fn wait_for_active_connections(server: &BrokerServer, expected: usize) {
     });
 }
 
+/// The Host may stop the embedded broker while a client still holds a socket.
+#[tokio::test]
+async fn stopping_listener_releases_live_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = Arc::new(BrokerCore::new(dir.path()));
+    let server = Arc::new(BrokerServer::new(core, TOKEN));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+    let serving = tokio::spawn(server.clone().serve(listener));
+    let client = BrokerClient::connect(&endpoint, agent("held"), TOKEN)
+        .await
+        .unwrap();
+    wait_for_active_connections(&server, 1).await;
+    serving.abort();
+    assert!(serving.await.unwrap_err().is_cancelled());
+    wait_for_active_connections(&server, 0).await;
+    drop(client);
+}
+
 fn agent(id: &str) -> AgentRef {
     AgentRef {
         session_id: id.into(),
@@ -269,7 +288,11 @@ async fn unacked_messages_redelivered_after_broker_crash_and_restart() {
         let got = recv(&mut worker).await;
         seen.insert(got.id.clone());
         if got.id == m1.id {
-            worker.ack(got.id.clone()).await.expect("worker acks m1");
+            // A socket write alone can still be in flight when we crash the listener.
+            worker
+                .ack_confirmed(got.id.clone())
+                .await
+                .expect("broker persisted the ACK for m1");
         }
     }
     assert_eq!(seen.len(), 3, "worker received all three deliveries");

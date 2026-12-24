@@ -6928,6 +6928,7 @@ impl AppState {
         let app_data_dir = self.app_data_dir.clone();
         let account_sink = self.account_sink.clone();
         let config_facade = self.config_facade.clone();
+        let cluster_runtime = self.cluster_runtime.clone();
         let deployed_registry = self.fabric_deployer.registry();
         let transaction = tokio::spawn(async move {
             let _io = config_io_lock.lock().await;
@@ -7075,7 +7076,19 @@ impl AppState {
                     Err(error)
                 }
             };
-            *config.write().await = candidate.clone();
+            // Keep runtime admission in the detached transaction under config_io_lock.
+            // A concurrent deploy cannot see the new revision without its broker.
+            {
+                let mut services = cluster_runtime.lock().await;
+                let activate = runtime.is_ok() && matches!(adoption, Some(Ok(_)));
+                if activate {
+                    services.prepare_nodes(&mut candidate, &app_data_dir).await;
+                }
+                *config.write().await = candidate.clone();
+                if activate {
+                    services.start_services(&candidate).await;
+                }
+            }
             let event = match adoption {
                 Some(Ok(event)) => Some(event),
                 Some(Err(error)) => {
@@ -7990,7 +8003,7 @@ for line in sys.stdin:
     async fn config_update_keeps_native_backend_brokerless() {
         let dir = tempfile::tempdir().unwrap();
         let state = AppState::new(dir.path().to_path_buf()).await.unwrap();
-        assert!(state.embedded_broker.is_none());
+        assert!(state.cluster_runtime.lock().await.is_idle());
         assert!(state.config.read().await.subagents().broker.is_none());
 
         let updated = state
@@ -8006,7 +8019,7 @@ for line in sys.stdin:
 
         assert!(updated.subagents().broker.is_none());
         assert!(state.config.read().await.subagents().broker.is_none());
-        assert!(state.embedded_broker.is_none());
+        assert!(state.cluster_runtime.lock().await.is_idle());
         state.shutdown().await;
     }
 
