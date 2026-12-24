@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 mod protocol;
 pub mod receipt;
+pub mod shadow;
 mod transport;
 pub use protocol::*;
 pub const OFFICIAL_JIANDU_JSON: &str = include_str!("../official-jiandu.json");
