@@ -232,7 +232,9 @@ mod definition_replay {
                     0 => 0,
                     1..=4 => 1,
                     _ => 2,
-                }
+                },
+                "step {step}, active transcript groups {}",
+                ir.provider_transcript_groups.len()
             );
             for (index, output) in outputs.iter().enumerate() {
                 assert_eq!(output["call_id"], ["search_a", "search_b"][index]);
