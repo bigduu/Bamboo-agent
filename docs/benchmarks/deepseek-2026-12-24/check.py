@@ -108,7 +108,13 @@ def check_work():
     print(
         "meter rerun", sum(int(r["reported"]) for r in meter[1:]), "complete responses"
     )
-    strict = rows("strict.csv")
+    for name in ("strict.csv", "strict-recheck.csv"):
+        check_strict(name)
+    check_recovery()
+
+
+def check_strict(name):
+    strict = rows(name)
     require(
         len(strict) == 3 and {r["kind"] for r in strict} == {"sum", "join", "reuse"},
         "strict roster",
@@ -135,9 +141,10 @@ def check_work():
             ),
             r["kind"],
         )
-    print(
-        "strict", len(strict), "passed", sum(int(r["tokens"]) for r in strict), "tokens"
-    )
+    print(name, len(strict), "passed", sum(int(r["tokens"]) for r in strict), "tokens")
+
+
+def check_recovery():
     work = json.loads((HERE / "recovery.json").read_text())
     require(len(work) == 2, "recovery runs")
     for run in work:
@@ -175,6 +182,60 @@ def check_work():
         )
         require(sum(c["total_tokens"] for c in calls) == run["total_tokens"], "total")
         print("recovery", run["wall_seconds"], "s", run["total_tokens"], "tokens")
+
+
+def check_startup():
+    launches = rows("startup.csv")
+    arms = ("previous", "default", "background")
+    expected = {(str(seed), arm) for seed in range(11, 17) for arm in arms}
+    require(
+        len(launches) == 18 and {(r["seed"], r["arm"]) for r in launches} == expected,
+        "startup roster",
+    )
+    orders = set()
+    for start in range(0, 18, 3):
+        block = launches[start : start + 3]
+        require(len({r["seed"] for r in block}) == 1, "mixed startup inputs")
+        orders.add(tuple(r["arm"] for r in block))
+    require(len(orders) == 6, "startup order")
+    for r in launches:
+        require(0 < float(r["first_request_s"]) <= float(r["seconds"]), "clock")
+        require(r["exit_code"] == "0" and r["timeout"] == "False", "startup exit")
+        require(
+            r["matched_receipts"] == r["reported"] == r["requests"]
+            and 0 < int(r["requests"]) <= 22
+            and int(r["tokens"]) > 0
+            and r["model_match"] == r["effort_match"] == "True",
+            "startup receipts",
+        )
+        require(r["correct"] == "True", "startup answer")
+        require(
+            (r["passed"], r["root_inputs"], r["evidence_failure"])
+            in {
+                ("True", "east.txt west.txt", ""),
+                ("False", "", "outside_workspace"),
+            },
+            "startup evidence",
+        )
+    require(
+        {(r["arm"], r["seed"]) for r in launches if r["passed"] == "False"}
+        == {("previous", "11"), ("default", "15")},
+        "startup failures",
+    )
+    for arm, requests in zip(arms, (25, 24, 12)):
+        runs = [r for r in launches if r["arm"] == arm]
+        require(sum(int(r["requests"]) for r in runs) == requests, "startup volume")
+        print(
+            arm,
+            "startup",
+            sum(r["passed"] == "True" for r in runs),
+            "of 6",
+            "median first request / exit s",
+            *(
+                round(median(float(r[k]) for r in runs), 4)
+                for k in ("first_request_s", "seconds")
+            ),
+        )
 
 
 def check_public():
@@ -225,4 +286,5 @@ def check_public():
 if __name__ == "__main__":
     check_trials()
     check_work()
+    check_startup()
     check_public()

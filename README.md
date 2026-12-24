@@ -96,7 +96,7 @@ Bamboo 2026.12.33 ran each input once per mode. Across the nine pairs with compl
 
 In a local pilot, [two Terminal-Bench 4.1 tasks and four FrontierHarness v1.1 tasks](./docs/benchmarks/deepseek-2026-12-24/public.csv) passed independent checks. Each selected task ran once, with a shorter time limit for WAL. Results apply only to the listed tasks.
 
-[Per-run data, public tasks and limitations](./docs/testing/test-groups.md#interpret-the-deepseek-results) · [Two-project recovery](./docs/testing/test-groups.md#two-project-recovery) · [Reproduction guide](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
+[Per-run data, public tasks and limitations](./docs/testing/test-groups.md#interpret-the-deepseek-results) · [Cold-start measurements](./docs/testing/test-groups.md#cold-start-results) · [Two-project recovery](./docs/testing/test-groups.md#two-project-recovery) · [Reproduction guide](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
 
 ### Historical and component results
 

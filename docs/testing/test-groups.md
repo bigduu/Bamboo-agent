@@ -661,6 +661,42 @@ CLI exit. A post-exit wait of up to 20 seconds to collect outstanding
 receipts is excluded. Exit 1 indicates a failed check or missing usage.
 An unverified route or effort stops the run with exit 2. Keep every row.
 
+### Cold-start results
+
+On 2026-12-25 we ran [18 launches](../benchmarks/deepseek-2026-12-24/startup.csv)
+on a busy macOS ARM64 machine with DeepSeek V4.1 Flash at low effort.
+Both builds used `57cf44823` with the same build settings. The candidate
+added the headless plugin and SubAgent changes from this comparison.
+To match the unoptimized profile, use the following command in each checkout.
+
+```sh
+BAMBOO_FRONTEND_BUILD_MODE=api-only CARGO_PROFILE_DEV_DEBUG=0 \
+  CARGO_PROFILE_TEST_DEBUG=0 cargo build --locked --profile test --bin bamboo
+```
+
+| Mode | Median first request (range) | Median CLI exit | Requests | Strict passes |
+| --- | ---: | ---: | ---: | ---: |
+| Previous default | 15.32 s (13.66–17.52) | 24.39 s | 25 | 5/6 |
+| Candidate default | 14.55 s (12.71–18.54) | 24.13 s | 24 | 5/6 |
+| Candidate background | 4.86 s (3.03–7.11) | 13.35 s | 12 | 6/6 |
+
+With background installation, the median first request came 9.69 s earlier
+than with the candidate default (66.6%). It was earlier on all six inputs.
+The new default beat the previous one on only three inputs. The median of
+the six paired differences was a 0.03 s slowdown, so a consistent default
+speedup remains unproven. Different request counts also affect exit time.
+
+All 18 answers were exact. Two runs recorded a successful read outside the
+fixture directory (previous seed 11 and default seed 15). They failed the
+strict check and remain in the timings. The runner returned exit 1. All 61
+requests matched OpenCode Go receipts with no model swap.
+
+The first local request can be an auxiliary call. We did not measure time
+to first token. The default still waits for missing plugins. Choose
+`BAMBOO_PLUGIN_STARTUP=background` only when the first turn can run without
+them. A short process can exit before they are ready. These small samples
+do not establish release performance or latency with installed plugins.
+
 ### Two-project recovery
 
 Run `python3 -B scripts/supervisor_benchmark.py --binary ./bamboo` for an
@@ -694,8 +730,9 @@ Process lifetimes, protocols and cache histories differ. Use these observations
 to diagnose request volume, not to rank harnesses. The original `offline`
 arm disables plugin installs. It predates background installation.
 
-[Strict reports](../benchmarks/deepseek-2026-12-24/strict.csv) use seed 1 and a
-240-second timeout. [Recovery records](../benchmarks/deepseek-2026-12-24/recovery.json)
+[Strict reports](../benchmarks/deepseek-2026-12-24/strict.csv) and the
+[rerun after tightening read and reply checks](../benchmarks/deepseek-2026-12-24/strict-recheck.csv)
+use seed 1 and a 240-second timeout. [Recovery records](../benchmarks/deepseek-2026-12-24/recovery.json)
 use local indices for session and submission IDs. The
 [meter smoke test](../benchmarks/deepseek-2026-12-24/meter-check.csv)
 retains the aborted trial with missing response evidence and its separate rerun.

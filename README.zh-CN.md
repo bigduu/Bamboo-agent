@@ -96,7 +96,7 @@ Bamboo 2026.12.33，每组只跑一次。只看双方用量完整的 9 对，团
 
 公开题库本地抽测中，[Terminal-Bench 4.1 的两题和 FrontierHarness v1.1 的四题](./docs/benchmarks/deepseek-2026-12-24/public.csv)均通过了独立验证。每题只跑一次，WAL 题缩短了时限。结果仅适用于列出的题目。
 
-[逐次数据、公开题目与限制](./docs/testing/test-groups.md#interpret-the-deepseek-results) · [双项目恢复流程](./docs/testing/test-groups.md#two-project-recovery) · [复测命令](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
+[逐次数据、公开题目与限制](./docs/testing/test-groups.md#interpret-the-deepseek-results) · [冷启动实测](./docs/testing/test-groups.md#cold-start-results) · [双项目恢复流程](./docs/testing/test-groups.md#two-project-recovery) · [复测命令](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
 
 ### 历史结果与组件性能
 
