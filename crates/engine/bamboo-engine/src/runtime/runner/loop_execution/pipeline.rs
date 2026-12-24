@@ -3601,6 +3601,38 @@ async fn suspend_for_conditions(
     Ok(())
 }
 
+struct ToolTurn {
+    outcome: TurnOutcome,
+    observation: Option<Observation>,
+    unloaded: Option<String>,
+}
+
+enum DiscoveryCorrection {
+    MixedBatch,
+    Unloaded(String),
+}
+
+// Count only whole rounds refused by the same admission snapshot. An
+// unrelated success, a disabled name or a native search must not redirect
+// the next request. Multiple calls in one batch still count as one round.
+fn unloaded_fallback_batch(
+    session: &Session,
+    callable: &EffectiveCallableSet,
+    calls: &[bamboo_domain::ToolCall],
+) -> Option<String> {
+    session.supervisor_incarnation_id()?;
+    let target = |call: &bamboo_domain::ToolCall| {
+        let (name, search) =
+            callable.unloaded_deferred_tool(session.session_version, &call.function.name)?;
+        (search == bamboo_domain::DeferredToolSearch::Fallback).then_some(name)
+    };
+    let (first, rest) = calls.split_first()?;
+    let name = target(first)?;
+    rest.iter()
+        .all(|call| target(call).as_ref() == Some(&name))
+        .then_some(name)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_tool_calls_path(
     frame: &crate::runtime::runner::round_frame::RoundFrame<'_>,
@@ -3616,7 +3648,7 @@ async fn handle_tool_calls_path(
     output_limit_recovery: bool,
     tool_dispatch: &RoundToolDispatch,
     mut observation: Option<&mut ObservationReceipt>,
-) -> Result<(TurnOutcome, Option<Observation>), AgentError> {
+) -> Result<ToolTurn, AgentError> {
     use crate::runtime::runner::tool_execution::ToolBoundary;
     // The receipt policy is only about statistics. Decide transcript durability
     // here, against the actual response and the current permission posture.
@@ -3883,14 +3915,15 @@ async fn handle_tool_calls_path(
                     .await;
             }
         }
-        return Ok((
-            TurnOutcome {
+        return Ok(ToolTurn {
+            outcome: TurnOutcome {
                 should_break: true,
                 sent_complete: ticket_question_yield
                     && !super::defers_terminal_complete(frame.config),
             },
-            recoverable,
-        ));
+            observation: recoverable,
+            unloaded: None,
+        });
     }
 
     if frame.debug_enabled {
@@ -3971,13 +4004,20 @@ async fn handle_tool_calls_path(
         round_error,
     );
 
-    Ok((
-        TurnOutcome {
+    let unloaded =
+        if rejected.is_empty() && !output_limit_recovery && tool_dispatch.fallback_discovery {
+            unloaded_fallback_batch(session, &effective_callable_set, &stream_output.tool_calls)
+        } else {
+            None
+        };
+    Ok(ToolTurn {
+        outcome: TurnOutcome {
             should_break: waiting_for_conditions,
             sent_complete: false,
         },
-        recoverable,
-    ))
+        observation: recoverable,
+        unloaded,
+    })
 }
 
 // ---- Core pipeline ----
@@ -4285,7 +4325,8 @@ async fn run_pipeline_inner(
     let mut acceptance = super::acceptance::AcceptanceReview::new(session);
     let mut disconnect_retried = false;
     let mut discovery_correction_used = false;
-    let mut discovery_correction_pending = false;
+    let mut discovery_correction_pending = None;
+    let mut last_unloaded = None;
     // One-shot sentinel for the max_rounds summary turn (see the guard at the
     // bottom of the loop). Cleared per-run. We also drop any stale
     // `runtime.completion_reason` carried over from a previous run on this
@@ -4322,7 +4363,7 @@ async fn run_pipeline_inner(
     let recovery_token_limit = config.run_budget.max_total_tokens;
 
     loop {
-        let standalone_discovery = std::mem::take(&mut discovery_correction_pending);
+        let mut correction = discovery_correction_pending.take();
         crate::runtime::goal_restart::disarm_before_round(session, config).await?;
         if split_recovery.is_none()
             && crate::runtime::planned_update::pause_before_model_round(
@@ -4526,9 +4567,16 @@ async fn run_pipeline_inner(
             &mut state.runtime_state,
         );
         if fresh_human_input || resumed_progress_question {
+            last_unloaded = None;
+            if matches!(correction, Some(DiscoveryCorrection::Unloaded(_))) {
+                correction = None;
+            }
             acceptance = super::acceptance::AcceptanceReview::new(session);
             tool_policy_guard.reset_observation_progress();
         }
+        // Any intervening round breaks the streak, even one without tool calls.
+        let previous_unloaded = last_unloaded.take();
+        let standalone_discovery = correction.is_some();
         for message in admitted_messages {
             let Some(handle) =
                 tool_policy_guard.observe_background_exec_completion(&session.id, &message)
@@ -4588,8 +4636,13 @@ async fn run_pipeline_inner(
         );
         let buffer_acceptance = acceptance_stage.buffers_reply();
         let reporting_only = acceptance_stage == AcceptanceStage::Review;
-        let observation_progress_hint =
-            tool_policy_guard.feedback_for_next_round(quiet_poll_active, delivery_eligible);
+        let observation_progress_hint = match &correction {
+            Some(DiscoveryCorrection::Unloaded(name)) => Some(format!(
+                "Two consecutive rounds requested the same unloaded tool. Call discover_capabilities alone with {}.",
+                serde_json::json!({"query": name}),
+            )),
+            _ => tool_policy_guard.feedback_for_next_round(quiet_poll_active, delivery_eligible),
+        };
 
         // --- Task round state ---
         if let Some(ctx) = state.task_context.as_mut() {
@@ -5650,6 +5703,19 @@ async fn run_pipeline_inner(
                             ));
                             break;
                         }
+                        if let Some(DiscoveryCorrection::Unloaded(name)) = &correction {
+                            let current = effective_callable_set_for_round(
+                                session,
+                                &llm_output.tool_dispatch.catalog,
+                                llm_output.tool_dispatch.mode,
+                            );
+                            if !current.contains_execution_name(name) {
+                                terminal_error = Some(AgentError::Tool(
+                                    "Supervisor discovery correction did not load the requested tool".into(),
+                                ));
+                                break;
+                            }
+                        }
                         if mixed_discovery && session.supervisor_incarnation_id().is_some()
                             && !max_rounds_summary_used && !budget_summary_used
                         {
@@ -5660,7 +5726,7 @@ async fn run_pipeline_inner(
                                 break;
                             }
                             discovery_correction_used = true;
-                            discovery_correction_pending = true;
+                            discovery_correction_pending = Some(DiscoveryCorrection::MixedBatch);
                         }
                         tool_policy_guard.begin_repeated_tool_round(turn_counter as usize);
                         tool_policy_guard.observe_repeated_call(
@@ -5734,8 +5800,19 @@ async fn run_pipeline_inner(
             // shell receipts can drive host guidance or a reporting-only turn.
             acceptance.observe_tool_batch(if config.native_exec_guidance { batch } else { &[] });
             match handler_result {
-                Ok((outcome, observation)) => {
+                Ok(ToolTurn { outcome, observation, unloaded }) => {
                     pending_observation = observation;
+                    if !outcome.should_break && split_request.is_none()
+                        && !max_rounds_summary_used && !budget_summary_used
+                    {
+                        if let Some(name) = unloaded {
+                            if previous_unloaded.as_ref() == Some(&name) {
+                                discovery_correction_pending = Some(DiscoveryCorrection::Unloaded(name));
+                            } else {
+                                last_unloaded = Some(name);
+                            }
+                        }
+                    }
                     if let Some(attempt) = activation_attempt.as_ref() {
                         if !outcome.should_break {
                             if let Err(error) =
@@ -6223,7 +6300,7 @@ async fn run_pipeline_inner(
                     })
                     .await;
                 budget_summary_used = true;
-                discovery_correction_pending = false;
+                discovery_correction_pending = None;
                 continue;
             }
 
@@ -6288,7 +6365,7 @@ async fn run_pipeline_inner(
                 summary.metadata = Some(serde_json::json!({"runtime_kind": "max_rounds_summary"}));
                 session.add_message(summary);
                 max_rounds_summary_used = true;
-                discovery_correction_pending = false;
+                discovery_correction_pending = None;
                 continue;
             }
         }
