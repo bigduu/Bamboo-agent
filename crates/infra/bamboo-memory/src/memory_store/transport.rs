@@ -46,6 +46,7 @@ enum LearningCapabilities {
     Guarded,
     Applicability,
     Validation,
+    Rollout,
 }
 
 #[derive(Debug, PartialEq)]
@@ -354,10 +355,12 @@ impl Client {
             Ok(caps) if caps["feedback_generation"] == 1 => {
                 if caps["lesson_applicability"] != 1 {
                     LearningCapabilities::Guarded
-                } else if caps["lesson_validation"] == 1 {
-                    LearningCapabilities::Validation
-                } else {
+                } else if caps["lesson_validation"] != 1 {
                     LearningCapabilities::Applicability
+                } else if caps["skill_rollout"] == 1 {
+                    LearningCapabilities::Rollout
+                } else {
+                    LearningCapabilities::Validation
                 }
             }
             Err(e)
@@ -400,6 +403,11 @@ impl Client {
         args: impl Serialize,
     ) -> io::Result<Vec<u8>> {
         let method = match method {
+            "skill_rollout" | "set_skill_rollout"
+                if self.learning_capabilities(slot).await? < LearningCapabilities::Rollout =>
+            {
+                return Err(io::ErrorKind::Unsupported.into())
+            }
             "propose_correction" | "lesson_validation" | "record_lesson_check"
                 if self.learning_capabilities(slot).await? < LearningCapabilities::Validation =>
             {
