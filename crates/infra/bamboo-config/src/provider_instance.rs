@@ -107,18 +107,26 @@ fn insert_optional_extra(
 /// This allows the instance-keyed registry to fall back to legacy config
 /// without requiring user migration.
 pub fn synthesize_legacy_instances(config: &Config) -> Vec<(String, ProviderInstanceConfig)> {
-    let mut result = Vec::new();
+    PROVIDER_ALIASES
+        .iter()
+        .copied()
+        .filter(|id| !config.provider_instances.contains_key(*id))
+        .filter_map(|id| Some((id.to_owned(), config.providers().legacy_instance(id)?)))
+        .collect()
+}
 
-    if let Some(openai) = &config.providers.openai {
-        let id = "openai".to_string();
-        if !config.provider_instances.contains_key(&id) && !config.is_retired_provider_alias(&id) {
-            let mut extra = openai.extra.clone();
-            copy_runtime_env_marker(&mut extra, openai.api_key_from_env);
-            result.push((
-                id,
+impl super::config::ProviderConfigs {
+    /// Read one legacy slot independently of named instances. Retired aliases stay unavailable.
+    pub fn legacy_instance(&self, provider_type: &str) -> Option<ProviderInstanceConfig> {
+        if self.retired_provider_aliases.contains(provider_type) {
+            return None;
+        }
+        let mut instance = match provider_type {
+            "openai" => {
+                let openai = self.openai.as_ref()?;
+                let mut extra = openai.extra.clone();
+                copy_runtime_env_marker(&mut extra, openai.api_key_from_env);
                 ProviderInstanceConfig {
-                    provider_type: "openai".to_string(),
-                    label: Some("OpenAI".to_string()),
                     api_key: openai.api_key.clone(),
                     api_key_encrypted: openai.api_key_encrypted.clone(),
                     credential_ref: openai.credential_ref.clone(),
@@ -129,33 +137,25 @@ pub fn synthesize_legacy_instances(config: &Config) -> Vec<(String, ProviderInst
                     reasoning_effort: openai.reasoning_effort,
                     responses_only_models: openai.responses_only_models.clone(),
                     request_overrides: openai.request_overrides.clone(),
-                    enabled: true,
                     extra,
-                },
-            ));
-        }
-    }
-
-    if let Some(anthropic) = &config.providers.anthropic {
-        let id = "anthropic".to_string();
-        if !config.provider_instances.contains_key(&id) && !config.is_retired_provider_alias(&id) {
-            let mut extra = anthropic.extra.clone();
-            copy_runtime_env_marker(&mut extra, anthropic.api_key_from_env);
-            insert_optional_extra(
-                &mut extra,
-                "max_tokens",
-                anthropic.max_tokens.map(Value::from),
-            );
-            insert_optional_extra(
-                &mut extra,
-                "thinking_replay_always",
-                anthropic.thinking_replay_always.map(Value::Bool),
-            );
-            result.push((
-                id,
+                    ..empty_provider_instance(provider_type)
+                }
+            }
+            "anthropic" => {
+                let anthropic = self.anthropic.as_ref()?;
+                let mut extra = anthropic.extra.clone();
+                copy_runtime_env_marker(&mut extra, anthropic.api_key_from_env);
+                insert_optional_extra(
+                    &mut extra,
+                    "max_tokens",
+                    anthropic.max_tokens.map(Value::from),
+                );
+                insert_optional_extra(
+                    &mut extra,
+                    "thinking_replay_always",
+                    anthropic.thinking_replay_always.map(Value::Bool),
+                );
                 ProviderInstanceConfig {
-                    provider_type: "anthropic".to_string(),
-                    label: Some("Anthropic".to_string()),
                     api_key: anthropic.api_key.clone(),
                     api_key_encrypted: anthropic.api_key_encrypted.clone(),
                     credential_ref: anthropic.credential_ref.clone(),
@@ -164,25 +164,16 @@ pub fn synthesize_legacy_instances(config: &Config) -> Vec<(String, ProviderInst
                     fast_model: anthropic.fast_model.clone(),
                     vision_model: anthropic.vision_model.clone(),
                     reasoning_effort: anthropic.reasoning_effort,
-                    responses_only_models: vec![],
                     request_overrides: anthropic.request_overrides.clone(),
-                    enabled: true,
                     extra,
-                },
-            ));
-        }
-    }
-
-    if let Some(gemini) = &config.providers.gemini {
-        let id = "gemini".to_string();
-        if !config.provider_instances.contains_key(&id) && !config.is_retired_provider_alias(&id) {
-            let mut extra = gemini.extra.clone();
-            copy_runtime_env_marker(&mut extra, gemini.api_key_from_env);
-            result.push((
-                id,
+                    ..empty_provider_instance(provider_type)
+                }
+            }
+            "gemini" => {
+                let gemini = self.gemini.as_ref()?;
+                let mut extra = gemini.extra.clone();
+                copy_runtime_env_marker(&mut extra, gemini.api_key_from_env);
                 ProviderInstanceConfig {
-                    provider_type: "gemini".to_string(),
-                    label: Some("Gemini".to_string()),
                     api_key: gemini.api_key.clone(),
                     api_key_encrypted: gemini.api_key_encrypted.clone(),
                     credential_ref: gemini.credential_ref.clone(),
@@ -191,47 +182,34 @@ pub fn synthesize_legacy_instances(config: &Config) -> Vec<(String, ProviderInst
                     fast_model: gemini.fast_model.clone(),
                     vision_model: gemini.vision_model.clone(),
                     reasoning_effort: gemini.reasoning_effort,
-                    responses_only_models: vec![],
                     request_overrides: gemini.request_overrides.clone(),
-                    enabled: true,
                     extra,
-                },
-            ));
-        }
-    }
-
-    if let Some(bodhi) = &config.providers.bodhi {
-        let id = "bodhi".to_string();
-        if !config.provider_instances.contains_key(&id) && !config.is_retired_provider_alias(&id) {
-            let mut extra = bodhi.extra.clone();
-            insert_optional_extra(
-                &mut extra,
-                "target_provider",
-                bodhi.target_provider.clone().map(Value::String),
-            );
-            result.push((
-                id,
+                    ..empty_provider_instance(provider_type)
+                }
+            }
+            "bodhi" => {
+                let bodhi = self.bodhi.as_ref()?;
+                let mut extra = bodhi.extra.clone();
+                insert_optional_extra(
+                    &mut extra,
+                    "target_provider",
+                    bodhi.target_provider.clone().map(Value::String),
+                );
                 ProviderInstanceConfig {
-                    provider_type: "bodhi".to_string(),
-                    label: Some("Bodhi".to_string()),
                     api_key: bodhi.api_key.clone(),
                     api_key_encrypted: bodhi.api_key_encrypted.clone(),
                     credential_ref: bodhi.credential_ref.clone(),
                     base_url: bodhi.base_url.clone(),
-                    model: None,
-                    fast_model: None,
-                    vision_model: None,
                     reasoning_effort: bodhi.reasoning_effort,
-                    responses_only_models: vec![],
-                    request_overrides: None,
-                    enabled: true,
                     extra,
-                },
-            ));
-        }
+                    ..empty_provider_instance(provider_type)
+                }
+            }
+            _ => return None,
+        };
+        instance.label = Some(provider_display_label(provider_type).to_owned());
+        Some(instance)
     }
-
-    result
 }
 
 /// Drop retired provider configuration while preserving unresolved model
@@ -268,8 +246,10 @@ pub(crate) fn retire_copilot(config: &mut Config) -> bool {
         || before != config.provider_instances.len()
 }
 
-pub(crate) fn is_provider_alias(id: &str) -> bool {
-    matches!(id, "openai" | "anthropic" | "gemini" | "bodhi")
+const PROVIDER_ALIASES: &[&str] = &["openai", "anthropic", "gemini", "bodhi"];
+
+pub fn is_provider_alias(id: &str) -> bool {
+    PROVIDER_ALIASES.contains(&id)
 }
 
 /// Idempotently materialize legacy provider configuration.
@@ -556,7 +536,7 @@ pub(crate) fn restore_provider_metadata(config: &mut Config) {
     }
 }
 
-fn provider_display_label(provider_type: &str) -> &str {
+pub fn provider_display_label(provider_type: &str) -> &str {
     match provider_type {
         "openai" => "OpenAI",
         "anthropic" => "Anthropic",

@@ -5,6 +5,7 @@
 use crate::provider::{LLMError, LLMProvider};
 use crate::providers::{AnthropicProvider, BodhiProvider, GeminiProvider, OpenAIProvider};
 use bamboo_config::paths::bamboo_dir;
+use bamboo_config::provider_instance::provider_display_label;
 use bamboo_config::{Config, ProviderInstanceConfig};
 use reqwest::Client;
 use std::sync::Arc;
@@ -16,9 +17,7 @@ pub const AVAILABLE_PROVIDERS: &[&str] = &["openai", "anthropic", "gemini"];
 pub const LITELLM_WIRE_TYPES_CONFIG_KEY: &str = "litellm_wire_types";
 
 /// Supported configured types, including the existing Bodhi gateway adapter.
-pub fn is_configured_provider_type(provider_type: &str) -> bool {
-    AVAILABLE_PROVIDERS.contains(&provider_type) || provider_type == "bodhi"
-}
+pub use bamboo_config::provider_instance::is_provider_alias as is_configured_provider_type;
 
 fn litellm_wire_types_override(instance: &ProviderInstanceConfig) -> Option<bool> {
     instance
@@ -92,23 +91,15 @@ pub async fn create_provider_by_name(
         )));
     }
 
-    // Legacy compatibility seam. Runtime instance paths call
-    // `create_provider_from_instance` directly and never project an instance
-    // back into `Config.providers`.
-    let mut legacy = config.clone();
-    legacy.provider_instances.clear();
-    let mut instance = bamboo_config::synthesize_legacy_instances(&legacy)
-        .into_iter()
-        .find_map(|(_, instance)| (instance.provider_type == provider_name).then_some(instance))
+    let instance = config
+        .providers()
+        .legacy_instance(provider_name)
         .ok_or_else(|| {
             LLMError::Auth(format!(
                 "{} configuration required",
-                provider_display_name(provider_name)
+                provider_display_label(provider_name)
             ))
         })?;
-    // Legacy callers historically selected a provider independently of its
-    // optional discovery flag. Instance-native callers must honor `enabled`.
-    instance.enabled = true;
     create_provider_from_instance(config, &instance, app_data_dir).await
 }
 
@@ -379,21 +370,19 @@ pub fn validate_provider_config(config: &Config) -> Result<(), LLMError> {
                     "Default provider instance '{instance_id}' is disabled"
                 )));
             }
-            return match instance.provider_type.as_str() {
-                "openai" | "anthropic" | "gemini" | "bodhi" => {
-                    if instance.api_key.is_empty() {
-                        Err(LLMError::Auth(format!(
-                            "{} API key is required for provider instance '{instance_id}'",
-                            provider_display_name(&instance.provider_type)
-                        )))
-                    } else {
-                        Ok(())
-                    }
-                }
-                other => Err(LLMError::Auth(format!(
-                    "Unknown provider type '{other}' for provider instance '{instance_id}'"
-                ))),
-            };
+            let provider_type = instance.provider_type.as_str();
+            if !is_configured_provider_type(provider_type) {
+                return Err(LLMError::Auth(format!(
+                    "Unknown provider type '{provider_type}' for provider instance '{instance_id}'"
+                )));
+            }
+            if instance.api_key.is_empty() {
+                return Err(LLMError::Auth(format!(
+                    "{} API key is required for provider instance '{instance_id}'",
+                    provider_display_label(provider_type)
+                )));
+            }
+            return Ok(());
         }
         if !is_configured_provider_type(instance_id) {
             return Err(LLMError::Auth(format!(
@@ -402,73 +391,19 @@ pub fn validate_provider_config(config: &Config) -> Result<(), LLMError> {
         }
     }
 
-    match provider_name {
-        "openai" => {
-            let openai_config = config
-                .providers()
-                .openai
-                .as_ref()
-                .ok_or_else(|| LLMError::Auth("OpenAI configuration required".to_string()))?;
-
-            if openai_config.api_key.is_empty() {
-                return Err(LLMError::Auth("OpenAI API key is required".to_string()));
-            }
-
-            Ok(())
-        }
-
-        "anthropic" => {
-            let anthropic_config =
-                config.providers().anthropic.as_ref().ok_or_else(|| {
-                    LLMError::Auth("Anthropic configuration required".to_string())
-                })?;
-
-            if anthropic_config.api_key.is_empty() {
-                return Err(LLMError::Auth("Anthropic API key is required".to_string()));
-            }
-
-            Ok(())
-        }
-
-        "gemini" => {
-            let gemini_config = config
-                .providers()
-                .gemini
-                .as_ref()
-                .ok_or_else(|| LLMError::Auth("Gemini configuration required".to_string()))?;
-
-            if gemini_config.api_key.is_empty() {
-                return Err(LLMError::Auth("Gemini API key is required".to_string()));
-            }
-
-            Ok(())
-        }
-
-        "bodhi" => {
-            let bodhi_config = config
-                .providers()
-                .bodhi
-                .as_ref()
-                .ok_or_else(|| LLMError::Auth("Bodhi configuration required".to_string()))?;
-
-            if bodhi_config.api_key.is_empty() {
-                return Err(LLMError::Auth("Bodhi API key is required".to_string()));
-            }
-
-            Ok(())
-        }
-
-        _ => Err(LLMError::Auth(format!("Unknown provider: {provider_name}"))),
-    }
-}
-
-fn provider_display_name(provider_type: &str) -> &str {
-    match provider_type {
-        "openai" => "OpenAI",
-        "anthropic" => "Anthropic",
-        "gemini" => "Gemini",
-        "bodhi" => "Bodhi",
-        other => other,
+    let providers = config.providers();
+    let key = match provider_name {
+        "openai" => providers.openai.as_ref().map(|p| &p.api_key),
+        "anthropic" => providers.anthropic.as_ref().map(|p| &p.api_key),
+        "gemini" => providers.gemini.as_ref().map(|p| &p.api_key),
+        "bodhi" => providers.bodhi.as_ref().map(|p| &p.api_key),
+        _ => return Err(LLMError::Auth(format!("Unknown provider: {provider_name}"))),
+    };
+    let label = provider_display_label(provider_name);
+    match key {
+        None => Err(LLMError::Auth(format!("{label} configuration required"))),
+        Some(key) if key.is_empty() => Err(LLMError::Auth(format!("{label} API key is required"))),
+        Some(_) => Ok(()),
     }
 }
 
