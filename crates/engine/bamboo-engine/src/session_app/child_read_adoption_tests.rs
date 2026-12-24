@@ -248,6 +248,70 @@ mod read_adoption {
         }
     }
     #[test]
+    fn only_a_bound_dispatch_slot_guides_result_matching() {
+        for kind in ["worker", "explorer"] {
+            let mut parent = Session::new("parent", "model");
+            parent.add_message(Message::user("compare the two results"));
+            let call = |id: &str| ToolCall {
+                id: id.into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "SubAgent".into(),
+                    arguments: json!({"role":kind,"message":"bounded task"}).to_string(),
+                },
+            };
+            parent.add_message(Message::assistant(
+                "",
+                Some(vec![call("first"), call("second")]),
+            ));
+            let mut child = read_child(&parent, kind);
+            child
+                .metadata
+                .insert("assignment_prompt".into(), "bounded task".into());
+            ChildCompletionSource::prepare(&mut child, "current-run", &Default::default());
+            let mut receipt = Message::tool_result(
+                "second",
+                json!({
+                    "actor_id":child.id,"observed_status":"running_in_background"
+                })
+                .to_string(),
+            );
+            receipt.metadata = Some(json!({"tool_name":"SubAgent"}));
+            parent.add_message(receipt);
+            let completion = typed_test_completion(&child);
+            let present = |parent: &Session| {
+                let projection = sealed_child_report(&completion, &child, parent);
+                let answer = completion.source.as_ref().unwrap().result(&child, parent);
+                completed_child_notice(
+                    parent,
+                    Some(&child),
+                    &completion,
+                    1,
+                    answer.as_deref(),
+                    projection.as_ref(),
+                )
+            };
+            let message = present(&parent);
+            assert!(
+                message.content.contains(r#""call_in_batch":2"#),
+                "{kind}: {}",
+                message.content
+            );
+            assert!(message.content.contains("dispatch order"));
+            assert!(message.content.contains("unverified"));
+            assert!(message
+                .content
+                .contains("gaps, conflicts or required checks"));
+            assert!(!message.content.contains("private-"));
+            assert!(fits_child_result_budget(&message));
+            parent.add_message(Message::user("next request"));
+            let stale = present(&parent);
+            assert!(!stale.content.contains("dispatch order"));
+            assert!(!stale.content.contains("call_in_batch"));
+        }
+    }
+
+    #[test]
     fn conflicting_worker_claims_remain_separate_from_host_facts() {
         let mut parent = Session::new("parent", "model");
         parent.add_message(Message::user("check results"));

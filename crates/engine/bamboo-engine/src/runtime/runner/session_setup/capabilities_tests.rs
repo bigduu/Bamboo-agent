@@ -735,6 +735,19 @@ fn team_advice_is_for_the_current_ready_plan_and_exact_callable_surface() {
     cfg.team_recheck = reconsider_team(&session, &mut schedule);
     let note = hint(&session, &cfg, &tools).expect("two ready leaves");
     assert!(note.contains("SubAgent") && !note.contains("PRIVATE") && note.len() <= 256);
+    assert!(note.contains("row #1") && note.contains("row #2"));
+    assert!(note.contains("unassigned") && note.contains("reads"));
+    // The second leaf can move even when the first and both IDs stay put.
+    let mut reordered = session.clone();
+    reordered.task_list.as_mut().unwrap().items.insert(
+        1,
+        bamboo_domain::TaskItem {
+            id: "done".into(),
+            status: bamboo_domain::TaskItemStatus::Completed,
+            ..Default::default()
+        },
+    );
+    assert!(hint(&reordered, &cfg, &tools).is_none());
     assert!(reconsider_team(&session, &mut schedule).is_none());
     assert!(hint(&session, &cfg, &tools[..1]).is_none());
     assert!(hint(&session, &cfg, &tools[1..]).is_none());
@@ -784,6 +797,7 @@ fn active_and_pending_plan_recommends_only_the_independent_step() {
     };
     let note = hint(&session).expect("pending step can run alongside a local step");
     assert!(note.contains("#1") && note.contains("#3") && !note.contains("#2"));
+    assert!(note.contains("reads") && note.contains("owner"));
     assert!(!note.contains("private") && !note.contains("secret") && note.len() <= 256);
     assert!(reconsider_team(&session, &mut schedule).is_none());
     // A checkpoint can reorder a plan or retire the current local step

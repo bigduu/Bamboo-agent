@@ -101,14 +101,19 @@ pub struct TeamOpportunity {
     work: ParentWork,
     pub pending_step: usize,
     pub running_step: Option<usize>,
+    /// A second candidate for a separate owner, never an ownership claim.
+    pub other_pending_step: Option<usize>,
 }
 
 impl TeamOpportunity {
     fn select(tasks: &[TaskItem], observe: impl FnMut(&str)) -> Option<Self> {
         let graph = TaskGraph::new(tasks);
         let work = select_and_observe(tasks, &graph, observe)?;
-        let first = work.ready_task_ids.first()?;
-        let pending_step = tasks.iter().position(|item| &item.id == first)? + 1;
+        let ready_step = |rank: usize| {
+            let id = work.ready_task_ids.get(rank)?;
+            Some(tasks.iter().position(|item| &item.id == id)? + 1)
+        };
+        let pending_step = ready_step(0)?;
         // A group can be in progress because of its only child. A held or
         // dependent step cannot provide the other side of a parallel split.
         let running_step = tasks
@@ -120,10 +125,17 @@ impl TeamOpportunity {
                         .is_some_and(|state| state.executable())
             })
             .map(|index| index + 1);
+        // Bind both advertised positions to the snapshot checked by still_matches.
+        let other_pending_step = if running_step.is_none() {
+            ready_step(1)
+        } else {
+            None
+        };
         Some(Self {
             work,
             pending_step,
             running_step,
+            other_pending_step,
         })
     }
 
@@ -263,6 +275,33 @@ mod tests {
         assert!(TeamSchedule::default()
             .reconsider(&[task("solo")], false, None)
             .is_none());
+    }
+
+    #[test]
+    fn split_uses_ready_priority_order_and_preserves_an_active_owner() {
+        let mut plan = ["local", "join", "delegate"].map(task);
+        plan[1].depends_on = vec!["local".into(), "delegate".into()];
+        plan[2].priority = TaskPriority::Critical;
+        let select = |tasks: &[TaskItem]| {
+            TeamSchedule::default()
+                .opportunity(tasks, true, None)
+                .unwrap()
+        };
+        let split = select(&plan);
+        assert_eq!(split.pending_step, 3);
+        assert_eq!(split.other_pending_step, Some(1));
+        assert_eq!(split.running_step, None);
+        plan.swap(0, 1);
+        assert!(!split.still_matches(&plan));
+        plan[1].status = TaskItemStatus::InProgress;
+        let active = select(&plan);
+        assert_eq!(active.pending_step, 3);
+        assert_eq!(active.other_pending_step, None);
+        assert_eq!(active.running_step, Some(2));
+        plan[1].status = TaskItemStatus::Completed;
+        let single = select(&plan);
+        assert_eq!(single.other_pending_step, None);
+        assert_eq!(single.running_step, None);
     }
 
     #[test]
