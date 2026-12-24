@@ -128,8 +128,6 @@ fs2 = "0.4"
 cap-std = "4.0.3"
 cap-fs-ext = "4.0.3"
 reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "form", "query", "native-tls", "charset", "http2", "system-proxy"] }
-reqwest-middleware = { version = "0.5", features = ["json", "form"] }
-reqwest-retry = "0.9"
 walkdir = "3"
 globset = "0.4"
 tokio-util = "0.7"
