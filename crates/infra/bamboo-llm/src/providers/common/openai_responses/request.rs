@@ -126,135 +126,179 @@ pub fn build_responses_body_with_capability_loading(
     capability_loading_mode: CapabilityLoadingMode,
     tool_search_execution: ResponsesToolSearchExecution,
 ) -> Value {
-    let instructions = instructions(responses_options);
-    let selection = select_input(messages, responses_options, instructions);
-    let explicit_cache_supported = supports_openai_explicit_prompt_cache(model);
-    let raw_input = responses_options
-        .filter(|_| explicit_cache_supported)
-        .and_then(|options| options.raw_input_with_cache_breakpoints.as_ref());
-    let (input, generated_breakpoints) = if let Some(raw) = raw_input {
-        (raw.clone(), false)
-    } else {
-        let groups = responses_options
-            .map(|opts| opts.provider_transcript_groups.as_slice())
-            .unwrap_or_default();
-        let (items, marked) = render_input(
-            selection.input_messages,
-            cache_plan.filter(|_| explicit_cache_supported),
-            groups,
-        );
-        (Value::Array(items), marked)
-    };
-    let mut body = json!({
-        "model": model,
-        "input": input,
-        "stream": true,
-    });
-
-    if let Some(instructions) = instructions {
-        body["instructions"] = json!(instructions);
+    ResponsesRequest {
+        model,
+        messages,
+        tools,
+        max_output_tokens,
+        reasoning_effort,
+        responses_options,
+        parallel_tool_calls,
+        cache_plan,
+        capability_loading_mode,
+        tool_search_execution,
     }
+    .build()
+    .0
+}
 
-    if let Some(previous_response_id) = responses_options
-        .and_then(|opts| opts.previous_response_id.as_deref())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        body["previous_response_id"] = json!(previous_response_id);
-    }
+pub(crate) struct ResponsesRequest<'a> {
+    pub model: &'a str,
+    pub messages: &'a [Message],
+    pub tools: &'a [ToolSchema],
+    pub max_output_tokens: Option<u32>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub responses_options: Option<&'a ResponsesRequestOptions>,
+    pub parallel_tool_calls: Option<bool>,
+    pub cache_plan: Option<&'a PromptCachePlan>,
+    pub capability_loading_mode: CapabilityLoadingMode,
+    pub tool_search_execution: ResponsesToolSearchExecution,
+}
 
-    let projected_tools = match capability_loading_mode {
-        CapabilityLoadingMode::LegacyFullCatalog
-        | CapabilityLoadingMode::StickyFallback
-        | CapabilityLoadingMode::StickyFallbackForRootChat => tools_to_responses_json(tools),
-        CapabilityLoadingMode::Progressive => {
-            tools_to_progressive_responses_json(tools, tool_search_execution)
+impl<'a> ResponsesRequest<'a> {
+    pub(crate) fn build(self) -> (Value, ResponsesInputSelection<'a>) {
+        let Self {
+            model,
+            messages,
+            tools,
+            max_output_tokens,
+            reasoning_effort,
+            responses_options,
+            parallel_tool_calls,
+            cache_plan,
+            capability_loading_mode,
+            tool_search_execution,
+        } = self;
+        let instructions = instructions(responses_options);
+        let selection = select_input(messages, responses_options, instructions);
+        let explicit_cache_supported = supports_openai_explicit_prompt_cache(model);
+        let raw_input = responses_options
+            .filter(|_| explicit_cache_supported)
+            .and_then(|options| options.raw_input_with_cache_breakpoints.as_ref());
+        let (input, generated_breakpoints) = if let Some(raw) = raw_input {
+            (raw.clone(), false)
+        } else {
+            let groups = responses_options
+                .map(|opts| opts.provider_transcript_groups.as_slice())
+                .unwrap_or_default();
+            let (items, marked) = render_input(
+                selection.input_messages,
+                cache_plan.filter(|_| explicit_cache_supported),
+                groups,
+            );
+            (Value::Array(items), marked)
+        };
+        let mut body = json!({
+            "model": model,
+            "input": input,
+            "stream": true,
+        });
+
+        if let Some(instructions) = instructions {
+            body["instructions"] = json!(instructions);
         }
-    };
-    if !projected_tools.is_empty() {
-        body["tools"] = json!(projected_tools);
-        // Best-effort default; upstreams may ignore/override.
-        body["tool_choice"] = json!("auto");
-    }
 
-    if let Some(parallel_tool_calls) = parallel_tool_calls {
-        body["parallel_tool_calls"] = json!(parallel_tool_calls);
-    }
-
-    if let Some(max_tokens) = max_output_tokens {
-        body["max_output_tokens"] = json!(max_tokens);
-    }
-
-    let reasoning_summary = responses_options
-        .and_then(|opts| opts.reasoning_summary.as_deref())
-        .map(str::trim)
-        .filter(|summary| !summary.is_empty());
-    if reasoning_effort.is_some() || reasoning_summary.is_some() {
-        let mut reasoning = serde_json::Map::new();
-        if let Some(effort) = reasoning_effort {
-            reasoning.insert("effort".to_string(), json!(effort.as_str()));
-        }
-        if let Some(summary) = reasoning_summary {
-            reasoning.insert("summary".to_string(), json!(summary));
-        }
-        body["reasoning"] = Value::Object(reasoning);
-    }
-
-    if let Some(include) = responses_options
-        .and_then(|opts| opts.include.as_ref())
-        .filter(|values| !values.is_empty())
-    {
-        body["include"] = json!(include);
-    }
-
-    if let Some(truncation) = responses_options
-        .and_then(|opts| opts.truncation.as_deref())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        body["truncation"] = json!(truncation);
-    }
-
-    if let Some(text_verbosity) = responses_options
-        .and_then(|opts| opts.text_verbosity.as_deref())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
-        body["text"] = json!({ "verbosity": text_verbosity });
-    }
-
-    let store = responses_options
-        .and_then(|opts| opts.store)
-        .unwrap_or(false);
-    body["store"] = json!(store);
-
-    if explicit_cache_supported {
-        if let Some(prompt_cache_key) = responses_options
-            .and_then(|opts| opts.prompt_cache_key.as_deref())
+        if let Some(previous_response_id) = responses_options
+            .and_then(|opts| opts.previous_response_id.as_deref())
             .map(str::trim)
             .filter(|value| !value.is_empty())
         {
-            body["prompt_cache_key"] = json!(prompt_cache_key);
+            body["previous_response_id"] = json!(previous_response_id);
         }
 
-        let caller = responses_options.and_then(|opts| opts.prompt_cache_options.as_ref());
-        // Caller fields win. Preserve non-object values for upstream validation.
-        match caller {
-            Some(Value::Object(fields)) if generated_breakpoints => {
-                let mut merged =
-                    serde_json::Map::from_iter([("mode".to_owned(), json!("explicit"))]);
-                merged.extend(fields.clone());
-                body["prompt_cache_options"] = Value::Object(merged);
+        let projected_tools = match capability_loading_mode {
+            CapabilityLoadingMode::LegacyFullCatalog
+            | CapabilityLoadingMode::StickyFallback
+            | CapabilityLoadingMode::StickyFallbackForRootChat => tools_to_responses_json(tools),
+            CapabilityLoadingMode::Progressive => {
+                tools_to_progressive_responses_json(tools, tool_search_execution)
             }
-            Some(value) => body["prompt_cache_options"] = value.clone(),
-            None if generated_breakpoints => {
-                body["prompt_cache_options"] = json!({"mode":"explicit"})
-            }
-            None => {}
+        };
+        if !projected_tools.is_empty() {
+            body["tools"] = json!(projected_tools);
+            // Best-effort default; upstreams may ignore/override.
+            body["tool_choice"] = json!("auto");
         }
+
+        if let Some(parallel_tool_calls) = parallel_tool_calls {
+            body["parallel_tool_calls"] = json!(parallel_tool_calls);
+        }
+
+        if let Some(max_tokens) = max_output_tokens {
+            body["max_output_tokens"] = json!(max_tokens);
+        }
+
+        let reasoning_summary = responses_options
+            .and_then(|opts| opts.reasoning_summary.as_deref())
+            .map(str::trim)
+            .filter(|summary| !summary.is_empty());
+        if reasoning_effort.is_some() || reasoning_summary.is_some() {
+            let mut reasoning = serde_json::Map::new();
+            if let Some(effort) = reasoning_effort {
+                reasoning.insert("effort".to_string(), json!(effort.as_str()));
+            }
+            if let Some(summary) = reasoning_summary {
+                reasoning.insert("summary".to_string(), json!(summary));
+            }
+            body["reasoning"] = Value::Object(reasoning);
+        }
+
+        if let Some(include) = responses_options
+            .and_then(|opts| opts.include.as_ref())
+            .filter(|values| !values.is_empty())
+        {
+            body["include"] = json!(include);
+        }
+
+        if let Some(truncation) = responses_options
+            .and_then(|opts| opts.truncation.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            body["truncation"] = json!(truncation);
+        }
+
+        if let Some(text_verbosity) = responses_options
+            .and_then(|opts| opts.text_verbosity.as_deref())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            body["text"] = json!({ "verbosity": text_verbosity });
+        }
+
+        let store = responses_options
+            .and_then(|opts| opts.store)
+            .unwrap_or(false);
+        body["store"] = json!(store);
+
+        if explicit_cache_supported {
+            if let Some(prompt_cache_key) = responses_options
+                .and_then(|opts| opts.prompt_cache_key.as_deref())
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+            {
+                body["prompt_cache_key"] = json!(prompt_cache_key);
+            }
+
+            let caller = responses_options.and_then(|opts| opts.prompt_cache_options.as_ref());
+            // Caller fields win. Preserve non-object values for upstream validation.
+            match caller {
+                Some(Value::Object(fields)) if generated_breakpoints => {
+                    let mut merged =
+                        serde_json::Map::from_iter([("mode".to_owned(), json!("explicit"))]);
+                    merged.extend(fields.clone());
+                    body["prompt_cache_options"] = Value::Object(merged);
+                }
+                Some(value) => body["prompt_cache_options"] = value.clone(),
+                None if generated_breakpoints => {
+                    body["prompt_cache_options"] = json!({"mode":"explicit"})
+                }
+                None => {}
+            }
+        }
+
+        (body, selection)
     }
-
-    body
 }
 
 /// Explicit prompt-cache controls were introduced for GPT-5.6 and later GPT
