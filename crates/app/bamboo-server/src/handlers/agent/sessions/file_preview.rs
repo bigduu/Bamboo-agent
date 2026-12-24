@@ -19,10 +19,8 @@ use crate::{
     workspace_read::{open_regular_file, open_workspace},
 };
 
-const MAX_TEXT: u64 = 2 * 1024 * 1024;
-const MAX_BINARY: u64 = 12 * 1024 * 1024;
-const WORD_MAIN: &str =
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
+mod formats;
+use formats::{classify, Format};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -143,7 +141,7 @@ async fn preview(state: &web::Data<AppState>, id: &str, request: Request) -> Pre
             return Err(StatusCode::FORBIDDEN);
         }
         check_ownership(&state.project_store, project.as_ref(), root, &file)?;
-        let (mime, handle) = open_preview(root, &path)?;
+        let (format, handle) = open_preview(root, &path)?;
         // A case-insensitive filesystem may resolve a different spelling of
         // a nested Project or Host directory. Require the registered spelling.
         #[cfg(any(target_os = "macos", windows))]
@@ -155,7 +153,7 @@ async fn preview(state: &web::Data<AppState>, id: &str, request: Request) -> Pre
         }
         // The handle is fixed. Do not hold up a Session save during the read.
         drop(guard);
-        read_preview(mime, handle)
+        read_preview(format, handle)
     })
     .await
     .unwrap_or(Err(StatusCode::SERVICE_UNAVAILABLE))
@@ -228,26 +226,13 @@ fn relative_path(root: &Path, raw: &str) -> Result<PathBuf, StatusCode> {
     Ok(path)
 }
 
-fn open_preview(root: &Path, path: &Path) -> Result<(&'static str, cap_std::fs::File), StatusCode> {
+fn open_preview(root: &Path, path: &Path) -> Result<(Format, cap_std::fs::File), StatusCode> {
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    let mime = match ext.as_str() {
-        "docx" => WORD_MAIN,
-        "pdf" => "application/pdf",
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        "txt" | "md" | "mdx" | "markdown" | "rst" | "log" | "csv" | "tsv" | "json" | "jsonl"
-        | "toml" | "yaml" | "yml" | "xml" | "sql" | "rs" | "py" | "ts" | "tsx" | "js" | "jsx"
-        | "mjs" | "cjs" | "css" | "scss" | "go" | "swift" | "sh" | "bash" | "zsh" | "fish"
-        | "c" | "h" | "cpp" | "hpp" | "cs" | "java" | "kt" | "rb" | "php" | "lua" | "vue"
-        | "svelte" | "dart" | "diff" | "patch" => "text/plain",
-        _ => return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE),
-    };
+    let format = classify(&ext).ok_or(StatusCode::UNSUPPORTED_MEDIA_TYPE)?;
     let dir = open_workspace(root).map_err(|_| StatusCode::CONFLICT)?;
     let (file, _) =
         open_regular_file(dir, path.to_str().ok_or(StatusCode::FORBIDDEN)?).map_err(|error| {
@@ -263,15 +248,11 @@ fn open_preview(root: &Path, path: &Path) -> Result<(&'static str, cap_std::fs::
                 _ => StatusCode::SERVICE_UNAVAILABLE,
             }
         })?;
-    Ok((mime, file))
+    Ok((format, file))
 }
 
-fn read_preview(mime: &'static str, file: cap_std::fs::File) -> Preview {
-    let max = if mime == "text/plain" {
-        MAX_TEXT
-    } else {
-        MAX_BINARY
-    };
+fn read_preview(format: Format, file: cap_std::fs::File) -> Preview {
+    let max = format.limit();
     if file
         .metadata()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
@@ -284,58 +265,10 @@ fn read_preview(mime: &'static str, file: cap_std::fs::File) -> Preview {
     file.take(max + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    if bytes.len() as u64 > max {
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
-    }
-    let valid = match mime {
-        WORD_MAIN => return word_document(bytes),
-        "application/pdf" => bytes.starts_with(b"%PDF-"),
-        "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
-        "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
-        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
-        "image/webp" => bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"),
-        _ => !bytes.contains(&0) && std::str::from_utf8(&bytes).is_ok(),
-    };
-    if !valid {
-        return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
-    }
-    Ok((mime, bytes))
-}
-
-// Decode one fixed OPC member in memory. Relationships, macros, media, and
-// other parts never leave the Host. The viewer parses the document as inert XML.
-fn word_document(package: Vec<u8>) -> Preview {
-    const INVALID: StatusCode = StatusCode::UNSUPPORTED_MEDIA_TYPE;
-    let mut zip = zip::ZipArchive::new(io::Cursor::new(package)).map_err(|_| INVALID)?;
-    if zip.index_for_name("[Content_Types].xml").is_none() {
-        return Err(INVALID);
-    }
-    let entry = zip.by_name("word/document.xml").map_err(|_| INVALID)?;
-    if !entry.is_file() || entry.encrypted() || entry.name_raw() != b"word/document.xml" {
-        return Err(INVALID);
-    }
-    let size = entry.size();
-    if size > MAX_TEXT {
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
-    }
-    let mut xml = String::new();
-    entry
-        .take(MAX_TEXT + 1)
-        .read_to_string(&mut xml)
-        .map_err(|_| INVALID)?;
-    if xml.len() as u64 > MAX_TEXT {
-        return Err(StatusCode::PAYLOAD_TOO_LARGE);
-    }
-    if xml.len() as u64 != size
-        || xml.contains('\0')
-        || xml.contains("<!DOCTYPE")
-        || xml.contains("<!ENTITY")
-        || !(xml.contains("http://schemas.openxmlformats.org/wordprocessingml/2006/main")
-            || xml.contains("http://purl.oclc.org/ooxml/wordprocessingml/main"))
-    {
-        return Err(INVALID);
-    }
-    Ok((WORD_MAIN, xml.into_bytes()))
+    format.validate(bytes).map_err(|error| match error {
+        formats::Error::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+        formats::Error::Unsupported => StatusCode::UNSUPPORTED_MEDIA_TYPE,
+    })
 }
 
 #[cfg(test)]

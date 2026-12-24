@@ -1,6 +1,7 @@
 use super::*;
 use actix_web::{test as http, App};
 use bamboo_domain::{Session, Storage, WorkspaceBinding};
+use formats::{MAX_BINARY, MAX_TEXT};
 use serde_json::{json, Value};
 use std::fs;
 
@@ -93,6 +94,16 @@ async fn preview_uses_the_persisted_worktree_for_local_and_authenticated_remote_
         "# 进度".as_bytes()
     );
 
+    let mut html = request.clone();
+    html["path"] = json!("web.html");
+    let response = http::call_service(&app, local(&html).to_request()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/plain"
+    );
+    assert_eq!(http::read_body(response).await.as_ref(), b"<b>html</b>");
+
     let mut word_request = request.clone();
     word_request["path"] = json!(path_to_display_string(&word));
     let response = http::call_service(&app, local(&word_request).to_request()).await;
@@ -118,7 +129,7 @@ async fn preview_uses_the_persisted_worktree_for_local_and_authenticated_remote_
         ("reports/missing.txt", StatusCode::NOT_FOUND),
         ("../other/reports/本周 note.md", StatusCode::FORBIDDEN),
         (".git/config.txt", StatusCode::FORBIDDEN),
-        ("web.html", StatusCode::UNSUPPORTED_MEDIA_TYPE),
+        ("not-supported.exe", StatusCode::UNSUPPORTED_MEDIA_TYPE),
         ("renamed.pdf", StatusCode::UNSUPPORTED_MEDIA_TYPE),
         ("big.log", StatusCode::PAYLOAD_TOO_LARGE),
     ] {
@@ -293,8 +304,8 @@ fn docx_rejects_invalid_packages_and_limits_both_compressed_and_expanded_data() 
     let root = temp.path().canonicalize().unwrap();
     let path = Path::new("report.docx");
     let read = || {
-        let (mime, file) = open_preview(&root, path)?;
-        read_preview(mime, file)
+        let (format, file) = open_preview(&root, path)?;
+        read_preview(format, file)
     };
     for data in [
         b"renamed".to_vec(),
@@ -317,8 +328,8 @@ fn docx_rejects_invalid_packages_and_limits_both_compressed_and_expanded_data() 
 #[test]
 fn only_bounded_regular_files_with_matching_content_are_returned() {
     fn read(root: &Path, path: &Path) -> Preview {
-        let (mime, file) = open_preview(root, path)?;
-        read_preview(mime, file)
+        let (format, file) = open_preview(root, path)?;
+        read_preview(format, file)
     }
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().canonicalize().unwrap();
