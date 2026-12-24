@@ -1,6 +1,6 @@
 use super::{OpenAIProvider, GPT_6_3_ASTRA};
 use crate::provider::LLMError;
-use crate::providers::common::request_overrides;
+use crate::providers::common::{match_model_pattern, request_overrides};
 use bamboo_config::OpenAiWireProtocol;
 use reqwest::Client;
 use serde_json::Value;
@@ -53,22 +53,6 @@ impl OpenAIProvider {
         LLMError::Api(format!("HTTP {status}: {body}"))
     }
 
-    fn matches_model_pattern(pattern: &str, model: &str) -> bool {
-        let p = pattern.trim().to_ascii_lowercase();
-        if p.is_empty() {
-            return false;
-        }
-
-        let m = model.trim().to_ascii_lowercase();
-
-        // Support a single trailing wildcard for simple prefix matching: "gpt-5*"
-        if let Some(prefix) = p.strip_suffix('*') {
-            return m.starts_with(prefix);
-        }
-
-        m == p
-    }
-
     pub(super) fn uses_responses_api(&self, model: &str) -> bool {
         match self.route {
             InferenceRoute::Chat(_) => false,
@@ -79,7 +63,7 @@ impl OpenAIProvider {
             InferenceRoute::Legacy => self
                 .responses_only_models
                 .iter()
-                .any(|p| Self::matches_model_pattern(p, model)),
+                .any(|p| match_model_pattern(p, model).is_some()),
         }
     }
 

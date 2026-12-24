@@ -472,3 +472,19 @@ async fn rejected_max_reasoning_effort_is_not_retried_without_reasoning() {
         }
     }
 }
+
+#[test]
+fn configured_routes_match_exact_names_and_trailing_wildcards_only() {
+    let provider = OpenAIProvider::new("fixture").with_responses_only_models(vec![
+        "  Alias  ".into(),
+        "OpenAI/GPT-*".into(),
+        "  ".into(),
+        "x*".into(),
+    ]);
+    for model in [" ALIAS ", "openai/gpt-", "OpenAI/GPT-5", "x模型"] {
+        assert!(provider.uses_responses_api(model), "{model}");
+    }
+    for model in ["", "é", "openai/gpt", "prefix-ALIAS", "alias-tail"] {
+        assert!(!provider.uses_responses_api(model), "{model}");
+    }
+}

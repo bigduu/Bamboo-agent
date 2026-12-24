@@ -1,5 +1,3 @@
-//! Process-wide request limits and the per-execution continuous retry opt-in.
-
 use std::future::Future;
 use std::sync::Mutex;
 use std::time::Duration;
