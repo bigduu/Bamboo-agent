@@ -36,6 +36,38 @@ pub(crate) fn child_result_identity(
         "optional_source_count":binding.payload.sources.iter().filter(|s|!s.required).count()})
 }
 
+pub(crate) const SHORT_ANSWER_BYTES: usize = 512;
+
+/// Extra observations on a member's result are limited to live, ordinary
+/// direct ownership. This predicate alone grants no transcript access.
+pub(crate) fn observable_member(parent: &Session, child: &Session) -> bool {
+    child.parent_created_at == Some(parent.created_at)
+        && super::owned_tree::edge(
+            parent,
+            child,
+            &parent.root_session_id,
+            parent.project_id_meta().as_deref(),
+        )
+        .is_ok()
+        && !parent
+            .supervisor_management
+            .as_ref()
+            .is_some_and(|s| s.classifies_observer(parent, child))
+        && matches!(
+            child.subagent_type().as_deref(),
+            Some("worker" | "explorer")
+        )
+        && super::named_profile::validate_named_profile(child).is_ok()
+        && ordinary_result_contract(child)
+        && !child
+            .metadata
+            .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
+        && !child
+            .metadata
+            .contains_key(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)
+        && !child.metadata.contains_key("lifecycle")
+}
+
 pub(crate) fn ordinary_completed_child(child: &Session) -> bool {
     child.last_run_status().as_deref() == Some("completed") && ordinary_result_contract(child)
 }

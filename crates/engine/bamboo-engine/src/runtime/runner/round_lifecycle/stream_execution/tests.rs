@@ -698,9 +698,6 @@ async fn assert_no_prompt_exposure_after_collector_barrier(
     panic!("metrics collector barrier was not observed");
 }
 
-/// The system field that a base prompt resolves to once the framework-invariant
-/// agent directives are folded in — mirrors what `build_stable_prompt_frame_*`
-/// produces for a bare base (no workspace/env/skill/tool-guide contexts).
 fn expected_system_field(base: &str) -> String {
     crate::runtime::runner::prompt_context::append_core_agent_directives(
         base,
@@ -4064,7 +4061,13 @@ fn stable_prefix_is_byte_stable_across_rounds() {
     // The cacheable-prefix sections are byte-identical across rounds, so the cache
     // hits. Compare the (name, content) of every section directly — the strongest
     // form of the old drift-hash check.
-    assert!(!e1.stable_prefix_sections.is_empty());
+    assert_eq!(
+        prefix_sections(&e1)
+            .iter()
+            .map(|(name, _)| *name)
+            .collect::<Vec<_>>(),
+        ["base", "core_directives", "tool_guide"]
+    );
     assert_eq!(
         prefix_sections(&e1),
         prefix_sections(&e2),

@@ -165,6 +165,11 @@ pub struct AgentRuntime {
     pub(crate) resume_auxiliary_resolver: Option<crate::runtime::config::ResumeAuxiliaryResolver>,
     pub activation_router: Option<Arc<SessionActivationRouter>>,
     pub session_messenger: Option<Arc<SessionMessenger>>,
+    pub(crate) team_observer: Arc<
+        std::sync::OnceLock<
+            std::sync::Weak<dyn crate::session_app::child_session::ChildSessionPort>,
+        >,
+    >,
     pub attachment_reader: Arc<dyn AttachmentReader>,
     pub skill_manager: Arc<SkillManager>,
     pub project_context_resolver: Option<Arc<crate::project_context::ProjectContextResolver>>,
@@ -378,6 +383,7 @@ impl AgentRuntimeBuilder {
             resume_auxiliary_resolver: None,
             activation_router: self.activation_router,
             session_messenger: self.session_messenger,
+            team_observer: Default::default(),
             attachment_reader: self
                 .attachment_reader
                 .ok_or_else(|| format_missing("attachment_reader"))?,
@@ -1381,6 +1387,8 @@ impl AgentRuntime {
             features_final_evidence_check: config.features.final_evidence_check,
             capability_settings: Some(self.config.clone()),
             capability_observations: Default::default(),
+            team_observer: self.team_observer.get().cloned(),
+            prior_team: Vec::new(),
             native_exec_guidance: false,
             team_recheck: None,
             permission_mode: Some(if active_plan_gate {

@@ -242,7 +242,36 @@ pub fn worker_parent_work(parent: &Session) -> Option<(Vec<SessionMessageId>, Va
     Some((ids, work))
 }
 
-fn ordinary_terminal_sibling(parent: &Session, child: &Session, status: &str) -> bool {
+pub(super) async fn followup_route(
+    port: &dyn ChildSessionPort,
+    parent: &Session,
+    child: &Session,
+    unavailable: Option<&[(String, chrono::DateTime<chrono::Utc>)]>,
+    valid_profile: bool,
+) -> Route {
+    let workspace = |s: &Session| s.workspace_path_meta().or_else(|| s.workspace.clone());
+    if !valid_profile {
+        Route::CheckTools
+    } else if workspace(parent) != workspace(child) {
+        Route::WorkspaceChanged
+    } else if unavailable.as_ref().is_none_or(|members| {
+        members
+            .iter()
+            .any(|(id, birth)| id == &child.id && *birth == child.created_at)
+    }) {
+        Route::Blocked
+    } else if child.has_runtime_wait()
+        || port.is_child_running(&child.id).await
+        || port.is_child_stop_unconfirmed(child).await
+        || !port.is_child_idle_for_followup(&child.id).await
+    {
+        Route::Busy
+    } else {
+        Route::ContinueAssignment
+    }
+}
+
+pub(super) fn ordinary_terminal_sibling(parent: &Session, child: &Session, status: &str) -> bool {
     child.parent_created_at == Some(parent.created_at)
         && owned_tree::edge(
             parent,
@@ -350,26 +379,14 @@ pub async fn parent_work_before_wait(
         // reuse, but does not invalidate an already admitted result.
         let profile =
             crate::session_app::child_session::named_profile::named_profile_tool_names(&child);
-        let workspace = |s: &Session| s.workspace_path_meta().or_else(|| s.workspace.clone());
-        let route = if profile.is_err() {
-            Route::CheckTools
-        } else if workspace(parent) != workspace(&child) {
-            Route::WorkspaceChanged
-        } else if unavailable.as_ref().is_none_or(|members| {
-            members
-                .iter()
-                .any(|(id, birth)| id == &child.id && *birth == child.created_at)
-        }) {
-            Route::Blocked
-        } else if child.has_runtime_wait()
-            || port.is_child_running(&id).await
-            || port.is_child_stop_unconfirmed(&child).await
-            || !port.is_child_idle_for_followup(&id).await
-        {
-            Route::Busy
-        } else {
-            Route::ContinueAssignment
-        };
+        let route = followup_route(
+            port,
+            parent,
+            &child,
+            unavailable.as_deref(),
+            profile.is_ok(),
+        )
+        .await;
         let fit = batch.consider(
             &child,
             route,
@@ -443,6 +460,23 @@ mod tests {
         parent.add_message(envelope.to_provider_message().unwrap());
         parent.session_inbox_admission_mut().record(envelope.id, 1);
         parent
+    }
+
+    #[test]
+    fn prior_team_survives_compacted_history_and_reopen_without_an_active_wait() {
+        let mut parent = partial();
+        parent.agent_runtime_state = None;
+        parent.messages[0].compressed = true;
+        for _ in 0..80 {
+            parent.add_message(Message::assistant("working", None));
+        }
+        parent.add_message(Message::user("continue with the next batch"));
+        let restored: Session =
+            serde_json::from_slice(&serde_json::to_vec(&parent).unwrap()).unwrap();
+        assert_eq!(recent_outcomes(&restored, true).count(), 0);
+        let candidates = super::super::team_continuity::previous_members(&restored);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].0, "fast");
     }
 
     #[test]
