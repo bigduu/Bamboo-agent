@@ -3,6 +3,9 @@ use bamboo_domain::{is_new_user_request, Message, MessagePart, Session};
 use serde::{Deserialize, Serialize};
 use std::io;
 
+mod validation;
+pub use validation::*;
+
 #[derive(Serialize)]
 pub struct LessonExamples {
     pub positive: Vec<Vec<String>>,
