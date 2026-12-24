@@ -153,22 +153,24 @@ pub(super) fn opening_has_human_input(session: &Session) -> bool {
                 && message.phase != Some(MessagePhase::Commentary)
                 && !is_hidden_from_ui(message))
         })
-        .any(|message| {
-            message.role == Role::User
-                && if message
+        .any(human_input)
+}
+
+pub(in crate::runtime::runner) fn human_input(message: &Message) -> bool {
+    message.role == Role::User
+        && if message
+            .metadata
+            .as_ref()
+            .is_some_and(|metadata| metadata.get("session_message").is_some())
+        {
+            admitted_human_input(message)
+        } else {
+            !is_hidden_from_ui(message)
+                && message
                     .metadata
                     .as_ref()
-                    .is_some_and(|metadata| metadata.get("session_message").is_some())
-                {
-                    admitted_human_input(message)
-                } else {
-                    !is_hidden_from_ui(message)
-                        && message
-                            .metadata
-                            .as_ref()
-                            .is_none_or(|metadata| metadata.get("runtime_kind").is_none())
-                }
-        })
+                    .is_none_or(|metadata| metadata.get("runtime_kind").is_none())
+        }
 }
 
 #[cfg(test)]

@@ -421,6 +421,8 @@ pub(crate) async fn request_tool_schemas_for_session(
 }
 
 pub(super) struct RoundToolDispatch {
+    /// A completed provider response can fail to bind to an earlier desktop launch.
+    pub desktop_error: Option<AgentError>,
     pub reads: Vec<Arc<bamboo_tools::tools::read::PreparedRead>>,
     pub mode: CapabilityLoadingMode,
     pub catalog: Vec<ToolSchema>,
@@ -515,6 +517,7 @@ pub(crate) struct ObservationPlan<'a> {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct RoundRecoveryPolicy<'a> {
+    pub(super) desktop: Option<&'a dyn super::desktop::EarlyDispatch>,
     /// Only normal requests can prepare private reads or relax usage accounting.
     pub observation_tools: Option<ObservationPlan<'a>>,
     /// In-memory start of the previous native observation, never reconstructed
@@ -761,7 +764,7 @@ async fn execute_observed_round(
             &preparation,
         )
     });
-    let (stream_output, llm_duration, prompt_tokens, completion, tool_dispatch) =
+    let (stream_output, llm_duration, prompt_tokens, completion, mut tool_dispatch) =
         match host_gold_attempt.as_ref() {
             Some(attempt) => {
                 bamboo_llm::provider::scope_main_dispatch(attempt.observer(), execution).await?
@@ -802,7 +805,10 @@ async fn execute_observed_round(
         });
     // The capped summary path independently discards all unexpected tool
     // output. It can still keep a complete text response alongside it.
-    let terminal_validation_error = if !round_cap_summary
+    let terminal_validation_error = if let Some(error) = tool_dispatch.desktop_error.take() {
+        // Never recover or replay an attempt after a rejected launch binding.
+        Some(error)
+    } else if !round_cap_summary
         && (stream_output
             .tool_calls
             .iter()

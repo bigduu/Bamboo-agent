@@ -155,12 +155,33 @@ pub(super) async fn execute(
     progress: Option<&str>,
     memory: Option<crate::runtime::runner::round_lifecycle::PromptMemoryExposureFrame<'_>>,
     recovery: Option<crate::runtime::runner::round_lifecycle::RoundRecoveryPolicy<'_>>,
+    mut desktop: Option<(
+        &Arc<dyn bamboo_agent_core::tools::ToolExecutor>,
+        &mut super::super::tool_execution::ToolPolicyGuard,
+        usize,
+    )>,
 ) -> Result<crate::runtime::runner::round_lifecycle::RoundLlmExecutionOutput, AgentError> {
     loop {
         if cancel_token.is_cancelled() {
             return Err(AgentError::Cancelled);
         }
         refresh(session, state, config, llm).await?;
+        let launch = desktop
+            .as_mut()
+            .zip(memory)
+            .map(
+                |((tools, guard, turn), mem)| super::super::desktop::Dispatch {
+                    tools,
+                    turn: *turn,
+                    model_name: &state.model_name,
+                    round_id: mem.round_id,
+                    state: tokio::sync::Mutex::new((
+                        &mut state.runtime_state,
+                        &mut **guard,
+                        &mut state.task_context,
+                    )),
+                },
+            );
         let result = bamboo_compression::counter::with_request_counts(boxed_for_debug(|| {
             crate::runtime::runner::round_lifecycle::execute_llm_round(
                 session,
@@ -173,7 +194,12 @@ pub(super) async fn execute(
                 tools,
                 progress,
                 memory,
-                recovery,
+                recovery.map(|p| super::super::round_lifecycle::RoundRecoveryPolicy {
+                    desktop: launch
+                        .as_ref()
+                        .map(|d| d as &dyn super::super::desktop::EarlyDispatch),
+                    ..p
+                }),
             )
         }))
         .await;
