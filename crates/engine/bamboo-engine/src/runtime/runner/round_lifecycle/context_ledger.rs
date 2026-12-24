@@ -39,6 +39,7 @@ pub(super) fn reconcile_model_context(
         current_blocks,
         real_transcript,
         cache_scope_sha256,
+        None,
         hard_truncation,
     )
 }
@@ -50,6 +51,7 @@ pub(super) fn reconcile_with_digests(
     current_blocks: Vec<ContextBlock>,
     real_transcript: &[Message],
     cache_scope_sha256: String,
+    equivalent_legacy_scope: Option<&str>,
     hard_truncation: bool,
 ) -> ContextLedgerOutcome {
     let current_item_sha256 = digests.transcript(real_transcript);
@@ -57,6 +59,11 @@ pub(super) fn reconcile_with_digests(
     let mut state = session.model_context_state.take().unwrap_or_default();
     let original_state = state.clone();
     let original_revision = state.state_revision;
+    if equivalent_legacy_scope
+        .is_some_and(|legacy| state.cache_scope_sha256.as_deref() == Some(legacy))
+    {
+        state.cache_scope_sha256 = Some(cache_scope_sha256.clone());
+    }
     let mut automatic_reset_reason = None;
 
     // A reset may already have been declared atomically by compression or a
@@ -565,6 +572,57 @@ mod tests {
         assert_eq!(next.prefix_epoch, reset.prefix_epoch);
         assert_eq!(next.reset_reason, None, "reset is observable exactly once");
         assert!(!next.changed);
+    }
+
+    #[test]
+    fn upgrading_an_equivalent_prefix_still_checks_the_transcript() {
+        let mut session = Session::new("upgrade", "model");
+        let assistant = Message::assistant("before", None);
+        session.add_message(assistant.clone());
+        reconcile_model_context(
+            &mut session,
+            vec![block("v1")],
+            std::slice::from_ref(&assistant),
+            "full".into(),
+            false,
+        );
+        append_openai_search_group(&mut session, &assistant.id, "lookup");
+        let upgrade = |s: &mut Session, message: &Message, legacy| {
+            reconcile_with_digests(
+                &MessageDigests::default(),
+                s,
+                vec![block("v1")],
+                std::slice::from_ref(message),
+                "client".into(),
+                Some(legacy),
+                false,
+            )
+        };
+        let mut different = session.clone();
+        assert_eq!(
+            upgrade(&mut different, &assistant, "different").reset_reason,
+            Some(ModelContextResetReason::CacheScopeChanged)
+        );
+        let mut rewritten = session.clone();
+        let mut edit = assistant.clone();
+        edit.content = "edited".into();
+        assert_eq!(
+            upgrade(&mut rewritten, &edit, "full").reset_reason,
+            Some(ModelContextResetReason::ExplicitHistoryRewrite)
+        );
+        assert!(replayable_openai_groups(&rewritten).is_empty());
+        let same = upgrade(&mut session, &assistant, "full");
+        assert_eq!(same.reset_reason, None);
+        assert_eq!(same.prior_message_count, 1);
+        assert_eq!(replayable_openai_groups(&session).len(), 1);
+        assert_eq!(
+            session
+                .model_context_state
+                .unwrap()
+                .cache_scope_sha256
+                .as_deref(),
+            Some("client")
+        );
     }
 
     #[test]

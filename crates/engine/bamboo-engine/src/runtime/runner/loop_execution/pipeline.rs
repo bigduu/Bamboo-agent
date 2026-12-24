@@ -39,14 +39,15 @@ use bamboo_domain::session::runtime_state::{
     AgentRuntimeState, AgentStatusState, ChildWaitPolicy, RoundRuntimeState, SuspensionState,
     WaitingForBashState, WaitingForChildrenState,
 };
+#[cfg(test)]
+use bamboo_domain::ProviderTranscriptAuthor;
 use bamboo_domain::{
     AgentHookPoint, CapabilityInvocationTarget, CapabilityLoadingClass, CapabilityLoadingMode,
     CapabilityMatch, CapabilitySource, ClassifiedToolSchema, DiscoverCapabilitiesRequest,
     EffectiveCallableSet, HookPayload, HookResult, ProviderFamily, ProviderProtocol,
-    ProviderTranscriptAuthor, ProviderTranscriptItem, ProviderTranscriptItemKind,
-    ProviderTranscriptOrigin, RootFinalMessageCandidate, RootFinalMessageReference,
-    SessionCallerReference, TokenUsage, STICKY_DISCOVERY_RUNTIME_KIND,
-    STICKY_DISCOVERY_RUNTIME_VERSION,
+    ProviderTranscriptItem, ProviderTranscriptItemKind, ProviderTranscriptOrigin,
+    RootFinalMessageCandidate, RootFinalMessageReference, SessionCallerReference, TokenUsage,
+    STICKY_DISCOVERY_RUNTIME_KIND, STICKY_DISCOVERY_RUNTIME_VERSION,
 };
 use bamboo_llm::LLMProvider;
 use bamboo_metrics::{
@@ -100,6 +101,15 @@ pub(in crate::runtime::runner) fn effective_callable_set_for_round(
     tool_schemas: &[bamboo_agent_core::tools::ToolSchema],
     capability_loading_mode: CapabilityLoadingMode,
 ) -> EffectiveCallableSet {
+    effective_callable_set_with_response(session, tool_schemas, capability_loading_mode, None)
+}
+
+fn effective_callable_set_with_response(
+    session: &Session,
+    tool_schemas: &[bamboo_agent_core::tools::ToolSchema],
+    capability_loading_mode: CapabilityLoadingMode,
+    hosted_response: Option<(&str, &[bamboo_agent_core::tools::ToolSchema])>,
+) -> EffectiveCallableSet {
     let catalog = tool_schemas
         .iter()
         .filter_map(|schema| {
@@ -139,8 +149,18 @@ pub(in crate::runtime::runner) fn effective_callable_set_for_round(
                 groups.iter().copied(),
                 tool_schemas,
             ),
-            (Some(family @ ProviderFamily::OpenAi), Some(ProviderProtocol::OpenAiResponsesV1)) => {
-                bamboo_domain::validated_openai_loaded_tool_names(groups.iter().copied(), family)
+            (Some(ProviderFamily::OpenAi), Some(ProviderProtocol::OpenAiResponsesV1)) => {
+                let mut names = bamboo_domain::current_openai_client_tool_names(
+                    groups.iter().copied(),
+                    tool_schemas,
+                    bamboo_llm::providers::common::openai_responses::loaded_tool_to_responses_json,
+                );
+                if let (Some((anchor, offered)), Some(group)) = (hosted_response, groups.last()) {
+                    if group.anchor_message_id() == anchor {
+                        names.extend(hosted_response_names(group, offered, tool_schemas));
+                    }
+                }
+                names
             }
             _ => Vec::new(),
         }
@@ -161,6 +181,34 @@ pub(in crate::runtime::runner) fn effective_callable_set_for_round(
         capability_loading_mode
     };
     EffectiveCallableSet::from_identities(&catalog, mode, loaded_names.iter().map(String::as_str))
+}
+
+// Hosted search can accompany a function call in this response. Check the
+// offered definitions against the live catalog before honoring its descriptors.
+fn hosted_response_names(
+    group: &bamboo_domain::ProviderTranscriptGroup,
+    offered: &[bamboo_domain::ToolSchema],
+    live: &[bamboo_domain::ToolSchema],
+) -> Vec<String> {
+    group
+        .items()
+        .iter()
+        .filter(|item| {
+            item.kind() == ProviderTranscriptItemKind::OpenAiToolSearchOutput
+                && item.origin() == ProviderTranscriptOrigin::Provider
+        })
+        .flat_map(|item| item.payload()["tools"].as_array().into_iter().flatten())
+        .filter(|tool| tool["type"] == "function")
+        .filter_map(|tool| {
+            let name = tool["name"].as_str()?;
+            let original = offered.iter().find(|s| s.function.name == name)?;
+            let current = live.iter().find(|s| s.function.name == name)?;
+            (original.schema_type == current.schema_type
+                && original.function.description == current.function.description
+                && original.function.parameters == current.function.parameters)
+                .then(|| name.to_string())
+        })
+        .collect()
 }
 
 fn openai_client_tool_search_requests(
@@ -411,6 +459,32 @@ impl CompleteCapabilityDiscovery {
         })
     }
 
+    fn command_matches(
+        &self,
+        request: &DiscoverCapabilitiesRequest,
+    ) -> Result<Vec<CapabilityMatch>, AgentError> {
+        let Some(commands) = self.commands.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let mut command_request = request.clone();
+        command_request.kinds = request.kinds.as_ref().map(|kinds| {
+            kinds
+                .iter()
+                .copied()
+                .filter(|kind| *kind != bamboo_domain::CapabilityKind::Tool)
+                .collect()
+        });
+        // Keep the legacy lookup bounded independently of new schema slots:
+        // even a full Tools result can contain a gateway that needs tightening.
+        command_request.limit = Some(bamboo_domain::MAX_DISCOVERY_RESULTS);
+        // Scores belong to different algorithms. Tools keep BM25 order, then
+        // explicit compatibility command matches keep their own lexical order.
+        let result = commands
+            .discover(&command_request)
+            .map_err(|error| AgentError::LLM(format!("command discovery failed: {error}")))?;
+        Ok(result.matches)
+    }
+
     fn discover_complete_schemas(
         &self,
         request: &DiscoverCapabilitiesRequest,
@@ -446,27 +520,9 @@ impl CompleteCapabilityDiscovery {
         let limit = request
             .limit
             .unwrap_or(bamboo_domain::MAX_DISCOVERY_RESULTS);
-        let Some(commands) = self.commands.as_ref() else {
-            return Ok(tools);
-        };
-        let mut command_request = request.clone();
-        command_request.kinds = request.kinds.as_ref().map(|kinds| {
-            kinds
-                .iter()
-                .copied()
-                .filter(|kind| *kind != bamboo_domain::CapabilityKind::Tool)
-                .collect()
-        });
-        // Keep the legacy lookup bounded independently of new schema slots:
-        // even a full Tools result can contain a gateway that needs tightening.
-        command_request.limit = Some(bamboo_domain::MAX_DISCOVERY_RESULTS);
-        // Scores belong to different algorithms. Tools keep BM25 order, then
-        // explicit compatibility command matches keep their own lexical order.
-        let result = commands
-            .discover(&command_request)
-            .map_err(|error| AgentError::LLM(format!("command discovery failed: {error}")))?;
+        let matches = self.command_matches(request)?;
         let mut matches_by_function = Vec::<(String, Vec<_>)>::new();
-        for matched in &result.matches {
+        for matched in &matches {
             let name = match &matched.invocation_target {
                 CapabilityInvocationTarget::Tool { name }
                 | CapabilityInvocationTarget::Skill { name, .. }
@@ -626,10 +682,15 @@ fn sticky_definition_is_current(
                 .and_then(|metadata| metadata["context_compression_event_id"].as_str())
 }
 
+struct StickyDisclosure<'a> {
+    call_id: Option<&'a str>,
+    definition: &'a serde_json::Value,
+}
+
 fn latest_sticky_fallback_definitions<'a>(
     session: &Session,
     results: &'a [(&Message, Vec<serde_json::Value>)],
-) -> BTreeMap<&'a str, &'a serde_json::Value> {
+) -> BTreeMap<&'a str, StickyDisclosure<'a>> {
     let mut loaded = BTreeMap::new();
     let instruction_fingerprint = instruction_discovery_fingerprint(session);
     for (message, definitions) in results {
@@ -653,16 +714,137 @@ fn latest_sticky_fallback_definitions<'a>(
             ) {
                 continue;
             }
-            // V1 records only mark first admission. A later successful
-            // discovery can refresh that name without writing another marker.
+            // Older V1 writers only marked first admission. Accept subsequent
+            // refreshes in that history while preferring the latest definition.
             if loaded.contains_key(name)
                 || first_loads.iter().any(|value| value.as_str() == Some(name))
             {
-                loaded.insert(name, definition);
+                loaded.insert(
+                    name,
+                    StickyDisclosure {
+                        call_id: message.tool_call_id.as_deref(),
+                        definition,
+                    },
+                );
             }
         }
     }
     loaded
+}
+
+// A scoped command result can serve matching calls without ever declaring the
+// broader gateway. Rebuild its projection from the live, authorized catalog
+// and check every sibling because dispatch shares a callable set for the batch.
+async fn scope_sticky_dispatch(
+    session: &Session,
+    config: &AgentLoopConfig,
+    tools: &mut [bamboo_domain::ToolSchema],
+    calls: &[bamboo_domain::ToolCall],
+) {
+    let mut batches = BTreeMap::<String, Vec<&str>>::new();
+    for call in calls {
+        if let Some(name) =
+            bamboo_domain::resolve_tool_reference_name(&call.function.name, |name| {
+                session.allows_model_tool_execution(name)
+                    && tools.iter().any(|tool| tool.function.name == name)
+            })
+            .filter(|name| legacy_scoped_gateway(name))
+        {
+            batches
+                .entry(name)
+                .or_default()
+                .push(&call.function.arguments);
+        }
+    }
+    if batches.is_empty() {
+        return;
+    }
+    let history = validated_sticky_fallback_results(session);
+    let latest = latest_sticky_fallback_definitions(session, &history);
+    for (name, arguments) in batches {
+        let Some(stored) = latest.get(name.as_str()) else {
+            continue;
+        };
+        let Some(index) = tools.iter().position(|tool| tool.function.name == name) else {
+            continue;
+        };
+        if serde_json::to_value(&tools[index]).as_ref().ok() == Some(stored.definition) {
+            continue;
+        }
+        let Some(id) = stored.call_id else { continue };
+        let Some(request) = session
+            .messages
+            .iter()
+            .rev()
+            .filter(|message| matches!(message.role, Role::Assistant))
+            .filter_map(|message| message.tool_calls.as_ref())
+            .flatten()
+            .find(|call| {
+                call.id == id
+                    && call.function.name == bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME
+            })
+            .and_then(|call| {
+                serde_json::from_str::<DiscoverCapabilitiesRequest>(&call.function.arguments).ok()
+            })
+        else {
+            continue;
+        };
+        let Ok(discovery) = CompleteCapabilityDiscovery::new(session, config, tools, true).await
+        else {
+            continue;
+        };
+        let Ok(matches) = discovery.command_matches(&request) else {
+            continue;
+        };
+        let scoped = matches
+            .iter()
+            .filter(|matched| match &matched.invocation_target {
+                CapabilityInvocationTarget::Skill { name: gateway, .. }
+                | CapabilityInvocationTarget::Workflow { name: gateway, .. } => gateway == &name,
+                _ => false,
+            })
+            .collect::<Vec<_>>();
+        if !arguments
+            .iter()
+            .all(|args| scoped_command_allows(&scoped, args))
+        {
+            continue;
+        }
+        let Some(entry) = discovery
+            .catalog
+            .iter()
+            .find(|entry| entry.execution_name() == name)
+        else {
+            continue;
+        };
+        let current = scope_discovered_gateway_schema(entry, &scoped);
+        if serde_json::to_value(&current).as_ref().ok() == Some(stored.definition) {
+            tools[index] = current;
+        }
+    }
+}
+
+fn scoped_command_allows(matches: &[&CapabilityMatch], arguments: &str) -> bool {
+    let Ok(args) = serde_json::from_str::<serde_json::Value>(arguments) else {
+        return false;
+    };
+    matches
+        .iter()
+        .any(|matched| match &matched.invocation_target {
+            CapabilityInvocationTarget::Skill { skill_id, .. } => {
+                args["skill_id"].as_str() == Some(skill_id.as_str())
+            }
+            CapabilityInvocationTarget::Workflow {
+                workflow_id,
+                revision,
+                ..
+            } => {
+                args["action"] == "start"
+                    && args["workflow_id"].as_str() == Some(workflow_id.as_str())
+                    && args["revision"].as_u64() == Some(*revision)
+            }
+            _ => false,
+        })
 }
 
 pub(in crate::runtime::runner) fn validated_sticky_fallback_loaded_tool_names(
@@ -675,10 +857,11 @@ pub(in crate::runtime::runner) fn validated_sticky_fallback_loaded_tool_names(
         .iter()
         .filter_map(|schema| {
             let name = schema.function.name.as_str();
-            let definition = latest.get(name).copied()?;
-            (legacy_scoped_gateway(name)
-                || serde_json::to_value(schema).as_ref().ok() == Some(definition))
-            .then(|| name.to_owned())
+            let definition = latest.get(name)?.definition;
+            // Scoped command matches remain visible as historical guidance.
+            // Only the full current gateway definition can admit the gateway.
+            (serde_json::to_value(schema).as_ref().ok() == Some(definition))
+                .then(|| name.to_owned())
         })
         .collect()
 }
@@ -760,7 +943,7 @@ pub(in crate::runtime::runner) fn projected_sticky_fallback_results(
                     };
                     if !legacy_scoped_gateway(name)
                         && (current != *definition
-                            || latest.get(name).copied() != Some(*definition))
+                            || latest.get(name).map(|item| item.definition) != Some(*definition))
                     {
                         return false;
                     }
@@ -817,7 +1000,11 @@ fn sticky_fallback_definition_delta(
         let Some(name) = sticky_definition_name(definition) else {
             return true;
         };
-        if legacy_scoped_gateway(name) {
+        if scoped_instruction_definition(definition)
+            || (name == "workflow_run"
+                && definition["function"]["parameters"]["properties"]["workflow_id"]["enum"]
+                    .is_array())
+        {
             return !history.iter().any(|(result, previous)| {
                 previous.contains(definition)
                     && sticky_definition_is_current(
@@ -829,7 +1016,7 @@ fn sticky_fallback_definition_delta(
                     )
             });
         }
-        latest.get(name).copied() != Some(definition)
+        latest.get(name).map(|item| item.definition) != Some(definition)
     });
     Ok(definitions)
 }
@@ -957,8 +1144,11 @@ async fn commit_sticky_fallback_discovery_round(
                 let history = validated_sticky_fallback_results(session);
                 let already_loaded = latest_sticky_fallback_definitions(session, &history);
                 let mut canonical_new_names = Vec::new();
-                for name in definitions.iter().filter_map(sticky_definition_name) {
-                    if !already_loaded.contains_key(name)
+                for definition in &definitions {
+                    let Some(name) = sticky_definition_name(definition) else {
+                        continue;
+                    };
+                    if already_loaded.get(name).map(|item| item.definition) != Some(definition)
                         && !canonical_new_names.iter().any(|seen| seen == name)
                     {
                         canonical_new_names.push(name.to_string());
@@ -1051,23 +1241,11 @@ async fn build_openai_client_tool_search_outputs(
                 "native tool search accepts Tools only".to_string(),
             ));
         }
-        let tools = discovery
-            .discover_complete_schemas(&request)?
-            .iter()
-            .map(bamboo_llm::providers::common::openai_responses::loaded_tool_to_responses_json)
-            .collect::<Vec<_>>();
-        let item = ProviderTranscriptItem::try_from_payload(
-            ProviderFamily::OpenAi,
-            ProviderProtocol::OpenAiResponsesV1,
-            ProviderTranscriptOrigin::HostToolSearch,
-            ProviderTranscriptAuthor::ToolResult,
-            serde_json::json!({
-                "type": "tool_search_output",
-                "execution": "client",
-                "call_id": call_id,
-                "status": "completed",
-                "tools": tools,
-            }),
+        let selected = discovery.discover_complete_schemas(&request)?;
+        let item = ProviderTranscriptItem::try_from_openai_client_search(
+            &call_id,
+            &selected,
+            bamboo_llm::providers::common::openai_responses::loaded_tool_to_responses_json,
         )
         .map_err(|error| {
             AgentError::LLM(format!(
@@ -3480,20 +3658,25 @@ async fn handle_tool_calls_path(
         }
     }
     let mut native_items = Some(stream_output.provider_transcript_items);
-    commit_tool_call_checkpoint(
-        session,
-        assistant_with_visible_identity(
-            Message::assistant_with_reasoning(
-                stream_output.content,
-                (!usable.is_empty()).then_some(usable),
-                reasoning,
-            )
-            .with_reasoning_signature(reasoning_signature),
-            stream_output.visible_message,
-        ),
-        &mut native_items,
-        &rejected,
-    )?;
+    let assistant = assistant_with_visible_identity(
+        Message::assistant_with_reasoning(
+            stream_output.content,
+            (!usable.is_empty()).then_some(usable),
+            reasoning,
+        )
+        .with_reasoning_signature(reasoning_signature),
+        stream_output.visible_message,
+    );
+    let hosted_anchor = if native_items.iter().flatten().any(|item| {
+        item.kind() == ProviderTranscriptItemKind::OpenAiToolSearchOutput
+            && item.origin() == ProviderTranscriptOrigin::Provider
+    }) && !frame.llm.uses_client_tool_search().await
+    {
+        Some(assistant.id.clone())
+    } else {
+        None
+    };
+    commit_tool_call_checkpoint(session, assistant, &mut native_items, &rejected)?;
 
     // Only a fully admitted native read can carry the first window across
     // the in-memory append. A durable write can adopt other control fields.
@@ -3527,8 +3710,23 @@ async fn handle_tool_calls_path(
             .iter()
             .any(|offered| offered.function.name == live.function.name)
     });
-    let mut effective_callable_set =
-        effective_callable_set_for_round(session, &tool_schemas, tool_dispatch.mode);
+    if uses_sticky_fallback(tool_dispatch.mode) {
+        scope_sticky_dispatch(
+            session,
+            frame.config,
+            &mut tool_schemas,
+            &stream_output.tool_calls,
+        )
+        .await;
+    }
+    let mut effective_callable_set = effective_callable_set_with_response(
+        session,
+        &tool_schemas,
+        tool_dispatch.mode,
+        hosted_anchor
+            .as_deref()
+            .map(|anchor| (anchor, tool_dispatch.catalog.as_slice())),
+    );
     if !tool_dispatch.fallback_discovery {
         effective_callable_set.restrict_fallback_discovery();
     }
@@ -6701,6 +6899,21 @@ mod tests {
                 revision: 4,
             },
         };
+        let allowed = |arguments| {
+            super::scoped_command_allows(&[&workflow_match, &second_workflow_match], arguments)
+        };
+        assert!(allowed(
+            r#"{"action":"start","workflow_id":"review-pipeline","revision":9}"#
+        ));
+        assert!(
+            !allowed(r#"{"action":"start","workflow_id":"review-pipeline","revision":4}"#),
+            "different workflow revisions cannot be combined"
+        );
+        assert!(!allowed(r#"{"action":"list"}"#));
+        assert!(!allowed(r#"{"action":"restart","run_id":"other"}"#));
+        assert!(!allowed(
+            r#"{"action":"start","workflow_id":"review-pipeline"}"#
+        ));
         let workflow_schema = scope_discovered_gateway_schema(
             &workflow_gateway,
             &[&workflow_match, &second_workflow_match],
@@ -7825,6 +8038,8 @@ mod tests {
         }
     }
 
+    include!("tool_definition_replay_tests.rs");
+
     struct CodexSearchLoopProvider {
         calls: AtomicUsize,
     }
@@ -8190,7 +8405,8 @@ mod tests {
             .unwrap();
         let resumed: Session =
             serde_json::from_value(serde_json::to_value(session).unwrap()).unwrap();
-        assert!(effective_callable_set_for_round(
+        assert_eq!(resumed.provider_transcript.groups().len(), 2);
+        assert!(!effective_callable_set_for_round(
             &resumed,
             &[gateway],
             bamboo_domain::CapabilityLoadingMode::Progressive
@@ -8444,8 +8660,13 @@ mod tests {
             .as_mut()
             .unwrap()["instruction_catalog_fingerprint"] = serde_json::json!(identity);
         assert_eq!(
-            validated_sticky_fallback_loaded_tool_names(&session, std::slice::from_ref(&eligible)),
+            validated_sticky_fallback_loaded_tool_names(&session, std::slice::from_ref(&scoped)),
             ["load_skill"],
+        );
+        assert!(
+            validated_sticky_fallback_loaded_tool_names(&session, std::slice::from_ref(&eligible))
+                .is_empty(),
+            "a pinned Skill result cannot authorize the unrestricted gateway"
         );
         assert!(projection(&session).is_empty());
         assert!(
@@ -8707,8 +8928,8 @@ mod tests {
         );
         assert_eq!(
             restored.messages.last().unwrap().metadata.as_ref().unwrap()["canonical_new_names"],
-            serde_json::json!([]),
-            "V1 stores only the first name admission even when a definition is refreshed"
+            serde_json::json!(["ReadArchive"]),
+            "the refreshed definition can stand on its own after older history is pruned"
         );
         storage.save_session(&restored).await.unwrap();
         drop(storage);
@@ -8859,7 +9080,7 @@ mod tests {
     async fn history_discovery_after_compression_uses_current_provider_evidence() {
         use bamboo_domain::{
             CapabilityLoadingMode::{Progressive, StickyFallback},
-            ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor, ProviderTranscriptOrigin,
+            ProviderFamily, ProviderProtocol,
         };
         let tools = [
             loading_test_schema("session_history"),
@@ -8900,18 +9121,10 @@ mod tests {
                     vec![native_client_search_item_for(id, "session_history")],
                 )
                 .unwrap();
-            let output = bamboo_domain::ProviderTranscriptItem::try_from_payload(
-                ProviderFamily::OpenAi,
-                ProviderProtocol::OpenAiResponsesV1,
-                ProviderTranscriptOrigin::HostToolSearch,
-                ProviderTranscriptAuthor::ToolResult,
-                serde_json::json!({
-                    "type":"tool_search_output","execution":"client","call_id":id,
-                    "status":"completed","tools":[{
-                        "type":"function","name":"session_history","description":"Read history",
-                        "parameters":{"type":"object"},"strict":false,"defer_loading":true
-                    }]
-                }),
+            let output = bamboo_domain::ProviderTranscriptItem::try_from_openai_client_search(
+                id,
+                &tools[..1],
+                bamboo_llm::providers::common::openai_responses::loaded_tool_to_responses_json,
             )
             .unwrap();
             session
@@ -8956,6 +9169,62 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn native_disclosure_is_bound_before_lossy_lowering() {
+        use bamboo_domain::{CapabilityLoadingMode::Progressive, ProviderFamily, ProviderProtocol};
+        use bamboo_llm::providers::common::openai_responses::loaded_tool_to_responses_json;
+        let mut a = loading_test_schema_with_description("search_orders", "Find an order");
+        a.function.parameters["oneOf"] = serde_json::json!([{"required":["first"]}]);
+        let mut b = a.clone();
+        b.function.parameters["oneOf"] = serde_json::json!([{"required":["second"]}]);
+        assert_eq!(
+            loaded_tool_to_responses_json(&a),
+            loaded_tool_to_responses_json(&b)
+        );
+        let mut session = Session::new("definition-replay", "gpt-5.6");
+        session
+            .activate_provider_transcript_route(
+                ProviderFamily::OpenAi,
+                ProviderProtocol::OpenAiResponsesV1,
+                &"d".repeat(64),
+            )
+            .unwrap();
+        for (id, current, stale) in [("search-A", &a, &b), ("search-B", &b, &a)] {
+            let call = native_client_search_item_for(id, "search_orders");
+            let mut outputs = build_openai_client_tool_search_outputs(
+                &session,
+                &AgentLoopConfig::default(),
+                std::slice::from_ref(current),
+                std::slice::from_ref(&call),
+            )
+            .await
+            .unwrap();
+            let anchor = Message::assistant("", None);
+            let key = anchor.id.clone();
+            session.add_message(anchor);
+            session
+                .append_provider_transcript_group(&key, None, vec![call])
+                .unwrap();
+            session
+                .append_provider_transcript_group(&key, None, vec![outputs.remove(0).item])
+                .unwrap();
+            session = serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
+            let loaded = |schema| {
+                effective_callable_set_for_round(
+                    &session,
+                    std::slice::from_ref(schema),
+                    Progressive,
+                )
+                .contains_execution_name("search_orders")
+            };
+            assert!(loaded(current));
+            assert!(
+                !loaded(stale),
+                "a same-name replacement needs fresh disclosure"
+            );
+        }
+    }
+
     #[test]
     fn openai_search_output_drives_progressive_membership_across_resume() {
         const BOUNDARY: &str = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
@@ -8986,18 +9255,10 @@ mod tests {
         session
             .append_provider_transcript_group(&anchor, None, vec![native_client_search_item()])
             .unwrap();
-        let output = bamboo_domain::ProviderTranscriptItem::try_from_payload(
-            bamboo_domain::ProviderFamily::OpenAi,
-            bamboo_domain::ProviderProtocol::OpenAiResponsesV1,
-            bamboo_domain::ProviderTranscriptOrigin::HostToolSearch,
-            bamboo_domain::ProviderTranscriptAuthor::ToolResult,
-            serde_json::json!({
-                "type":"tool_search_output","execution":"client","call_id":"search_1",
-                "status":"completed","tools":[{
-                    "type":"function","name":"search_orders","description":"Search orders",
-                    "parameters":{"type":"object"},"strict":false,"defer_loading":true
-                }]
-            }),
+        let output = bamboo_domain::ProviderTranscriptItem::try_from_openai_client_search(
+            "search_1",
+            &tools[1..2],
+            bamboo_llm::providers::common::openai_responses::loaded_tool_to_responses_json,
         )
         .unwrap();
         session
@@ -9092,11 +9353,20 @@ mod tests {
             )
             .unwrap();
 
-        let effective = effective_callable_set_for_round(
-            &session,
-            &tools,
-            bamboo_domain::CapabilityLoadingMode::Progressive,
+        let mode = bamboo_domain::CapabilityLoadingMode::Progressive;
+        let resumed: Session =
+            serde_json::from_value(serde_json::to_value(&session).unwrap()).unwrap();
+        assert!(!effective_callable_set_for_round(&resumed, &tools, mode)
+            .contains_execution_name("search_orders"));
+        let offered = Some((anchor.as_str(), tools.as_slice()));
+        let mut changed = tools.clone();
+        changed[1].function.description = "Replacement".into();
+        assert!(
+            !super::effective_callable_set_with_response(&session, &changed, mode, offered)
+                .contains_execution_name("search_orders")
         );
+        let effective =
+            super::effective_callable_set_with_response(&session, &tools, mode, offered);
         assert!(effective.contains_execution_name("exec_command"));
         assert!(effective.contains_execution_name("search_orders"));
         assert!(
