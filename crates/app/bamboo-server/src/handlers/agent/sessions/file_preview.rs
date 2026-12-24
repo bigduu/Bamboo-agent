@@ -21,6 +21,8 @@ use crate::{
 
 const MAX_TEXT: u64 = 2 * 1024 * 1024;
 const MAX_BINARY: u64 = 12 * 1024 * 1024;
+const WORD_MAIN: &str =
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -233,6 +235,7 @@ fn open_preview(root: &Path, path: &Path) -> Result<(&'static str, cap_std::fs::
         .unwrap_or("")
         .to_ascii_lowercase();
     let mime = match ext.as_str() {
+        "docx" => WORD_MAIN,
         "pdf" => "application/pdf",
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
@@ -285,6 +288,7 @@ fn read_preview(mime: &'static str, file: cap_std::fs::File) -> Preview {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     let valid = match mime {
+        WORD_MAIN => return word_document(bytes),
         "application/pdf" => bytes.starts_with(b"%PDF-"),
         "image/png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
         "image/jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
@@ -296,6 +300,42 @@ fn read_preview(mime: &'static str, file: cap_std::fs::File) -> Preview {
         return Err(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
     Ok((mime, bytes))
+}
+
+// Decode one fixed OPC member in memory. Relationships, macros, media, and
+// other parts never leave the Host. The viewer parses the document as inert XML.
+fn word_document(package: Vec<u8>) -> Preview {
+    const INVALID: StatusCode = StatusCode::UNSUPPORTED_MEDIA_TYPE;
+    let mut zip = zip::ZipArchive::new(io::Cursor::new(package)).map_err(|_| INVALID)?;
+    if zip.index_for_name("[Content_Types].xml").is_none() {
+        return Err(INVALID);
+    }
+    let entry = zip.by_name("word/document.xml").map_err(|_| INVALID)?;
+    if !entry.is_file() || entry.encrypted() || entry.name_raw() != b"word/document.xml" {
+        return Err(INVALID);
+    }
+    let size = entry.size();
+    if size > MAX_TEXT {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let mut xml = String::new();
+    entry
+        .take(MAX_TEXT + 1)
+        .read_to_string(&mut xml)
+        .map_err(|_| INVALID)?;
+    if xml.len() as u64 > MAX_TEXT {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    if xml.len() as u64 != size
+        || xml.contains('\0')
+        || xml.contains("<!DOCTYPE")
+        || xml.contains("<!ENTITY")
+        || !(xml.contains("http://schemas.openxmlformats.org/wordprocessingml/2006/main")
+            || xml.contains("http://purl.oclc.org/ooxml/wordprocessingml/main"))
+    {
+        return Err(INVALID);
+    }
+    Ok((WORD_MAIN, xml.into_bytes()))
 }
 
 #[cfg(test)]

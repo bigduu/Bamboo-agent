@@ -5,6 +5,23 @@ use serde_json::{json, Value};
 use std::fs;
 
 const URI: &str = "/api/v1/sessions/preview-chat/file-preview";
+const MAIN_XML: &str = r#"<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>发布计划</w:t></w:r></w:p></w:body></w:document>"#;
+
+fn docx(body: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut archive = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+    for (path, bytes) in [
+        ("[Content_Types].xml", b"<Types/>".as_slice()),
+        ("word/document.xml", body),
+        ("word/comments.xml", b"private notes".as_slice()),
+    ] {
+        archive
+            .start_file(path, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        archive.write_all(bytes).unwrap();
+    }
+    archive.finish().unwrap().into_inner()
+}
 
 fn local(body: &Value) -> http::TestRequest {
     http::TestRequest::post()
@@ -28,6 +45,8 @@ async fn preview_uses_the_persisted_worktree_for_local_and_authenticated_remote_
     }
     let pdf = root.join("reports/报告 1.pdf");
     fs::write(&pdf, b"%PDF-1.7\nfixture").unwrap();
+    let word = root.join("reports/春季发布 1.DOCX");
+    fs::write(&word, docx(MAIN_XML.as_bytes())).unwrap();
     fs::write(root.join("web.html"), "<b>html</b>").unwrap();
     fs::write(root.join("renamed.pdf"), "not a document").unwrap();
     fs::File::create(root.join("big.log"))
@@ -72,6 +91,27 @@ async fn preview_uses_the_persisted_worktree_for_local_and_authenticated_remote_
     assert_eq!(
         http::read_body(response).await.as_ref(),
         "# 进度".as_bytes()
+    );
+
+    let mut word_request = request.clone();
+    word_request["path"] = json!(path_to_display_string(&word));
+    let response = http::call_service(&app, local(&word_request).to_request()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers().get(header::CONTENT_TYPE).unwrap(),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"
+    );
+    assert_eq!(
+        response.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
+    assert_eq!(
+        response.headers().get(header::CONTENT_DISPOSITION).unwrap(),
+        "attachment"
+    );
+    assert_eq!(
+        http::read_body(response).await.as_ref(),
+        MAIN_XML.as_bytes()
     );
 
     for (path, status) in [
@@ -181,6 +221,12 @@ async fn preview_uses_the_persisted_worktree_for_local_and_authenticated_remote_
             .status(),
         StatusCode::FORBIDDEN
     );
+    assert_eq!(
+        http::call_service(&app, local(&word_request).to_request())
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
     session.set_project_id_meta(project.id.to_string());
     session.metadata_version += 1;
     state.session_store.save_session(&session).await.unwrap();
@@ -239,6 +285,33 @@ fn project_ownership_is_checked_at_both_the_root_and_the_file() {
         check_ownership(&store, Some(&project.id), &parent, &path),
         Err(StatusCode::FORBIDDEN)
     );
+}
+
+#[test]
+fn docx_rejects_invalid_packages_and_limits_both_compressed_and_expanded_data() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let path = Path::new("report.docx");
+    let read = || {
+        let (mime, file) = open_preview(&root, path)?;
+        read_preview(mime, file)
+    };
+    for data in [
+        b"renamed".to_vec(),
+        docx(b"\xff"),
+        docx(b"<html/>"),
+        docx(format!("<!DOCTYPE document>{MAIN_XML}").as_bytes()),
+    ] {
+        fs::write(root.join(path), data).unwrap();
+        assert_eq!(read(), Err(StatusCode::UNSUPPORTED_MEDIA_TYPE));
+    }
+    fs::write(root.join(path), docx(&vec![b' '; MAX_TEXT as usize + 1])).unwrap();
+    assert_eq!(read(), Err(StatusCode::PAYLOAD_TOO_LARGE));
+    fs::File::create(root.join(path))
+        .unwrap()
+        .set_len(MAX_BINARY + 1)
+        .unwrap();
+    assert_eq!(read(), Err(StatusCode::PAYLOAD_TOO_LARGE));
 }
 
 #[test]
