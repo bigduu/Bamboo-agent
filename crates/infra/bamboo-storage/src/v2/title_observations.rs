@@ -251,7 +251,7 @@ impl SessionStoreV2 {
             if row.actor.actor_id == previous.id {
                 // The whole presentation-only change and current Actor set
                 // were validated above, under the same physical tree guards.
-                Self::advance_root_presentation_observation(&previous, incoming, &row)?;
+                Self::advance_root_metadata_observation(&previous, incoming, &row)?;
                 row.actor.observed_metadata_version = incoming.metadata_version;
                 changed = true;
             }

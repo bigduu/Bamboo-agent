@@ -282,12 +282,38 @@ impl SessionStoreV2 {
             })?;
         reject_conversation_generation_change(observed, &current)?;
         reject_session_version_change(observed, &current)?;
+        let previous_version = current.metadata_version;
         let result = match edit(&mut current) {
             Ok(result) => result,
             Err(error) => return Ok(Err(error)),
         };
-        self.save_session_after_lock(&current, started, &guards, None)
-            .await?;
+        if observed.kind == SessionKind::Root
+            && observed.authority_identity.is_ordinary()
+            && current.metadata_version != previous_version
+        {
+            if current.id != observed.id
+                || current.kind != observed.kind
+                || current.authority_identity != observed.authority_identity
+            {
+                return Err(writer_conflict(invalid(
+                    "profile edit changed Root identity",
+                )));
+            }
+            current = self
+                .save_session_after_lock_with_metadata_edit(
+                    &current,
+                    started,
+                    &guards,
+                    None,
+                    Some(MetadataEdit::ExecutionProfile),
+                    None,
+                )
+                .await?
+                .expect("profile transaction returns its committed candidate");
+        } else {
+            self.save_session_after_lock(&current, started, &guards, None)
+                .await?;
+        }
         Ok(Ok((current, result)))
     }
 
