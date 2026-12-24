@@ -496,8 +496,9 @@ class TeamBenchmark(unittest.TestCase):
                 meter = Meter(env["BAMBOO_OPENAI_BASE_URL"], "test", "upstream-only", 4)
                 row = bench.trial(old, "sum", 1, "test", meter, 10)
                 self.assertTrue(row["evidence_error"])
+                self.assertEqual(row["evidence_failure"], "incomplete_store")
                 self.assertEqual(row["answer_status"], "exact")
-                self.assertFalse(row["correct"])
+                self.assertTrue(row["correct"])
                 self.assertFalse(row["passed"])
             finally:
                 provider.shutdown()
@@ -524,14 +525,18 @@ emit(type="result",status="finished",result="RESULT=271,237,508")
             thread.start()
             try:
                 exe = Path(tmp) / "cli"
-                for success in (True, False):
-                    body = source if success else source.replace("tool_success=True", "tool_success=False")
+                for success, failure, body in (
+                    (True, None, source),
+                    (False, None, source.replace("tool_success=True", "tool_success=False")),
+                    (False, "outside_workspace", source.replace("file_path=name", 'file_path="../"+name')),
+                ):
                     exe.write_text("#!" + sys.executable + "\n" + body)
                     exe.chmod(0o700)
                     meter = Meter(f"http://127.0.0.1:{provider.server_port}/v1", "test", "upstream-only", 2)
                     row = bench.trial(exe, "sum", 1, "test", meter, 20, mode="solo", background=True)
                     self.assertTrue(row["correct"])
                     self.assertEqual(row["passed"], success)
+                    self.assertEqual(row.get("evidence_failure"), failure)
                     self.assertLessEqual(0, row["first_request_s"])
                     self.assertLessEqual(row["first_request_s"], row["seconds"])
             finally:

@@ -86,6 +86,10 @@ def member_reports(kind, docs, answer):
     return instruction, {f"{k}.txt": f"EVIDENCE={k}.txt:{v}" for k, v in values.items()}
 
 
+class OutsideWorkspace(ValueError):
+    """A successful read resolved outside the fixture directory."""
+
+
 def evidence(folder, messages=None, workspace=None):
     """Only credit successful reads and board operations. Never export their bodies."""
     calls = {}
@@ -113,7 +117,7 @@ def evidence(folder, messages=None, workspace=None):
                     resolved = (workspace / path).resolve()
                     # A file with the same basename elsewhere is not fixture evidence.
                     if resolved.parent != workspace:
-                        raise ValueError("Read outside the assigned fixture directory")
+                        raise OutsideWorkspace("Read outside the assigned fixture directory")
                     path = resolved
                 elif path.is_absolute() or path.parent != Path("."):
                     path = Path("__unassigned__")
@@ -501,14 +505,17 @@ def trial(
                 if isinstance(event, dict) and "type" in event:
                     events.append(event)
         root = next((p.parent for p in (data / "sessions").glob("*/actor-authority.json")), None)
-        snapshot = meter.snapshot(drain_seconds=3 if code == 0 else 0)
+        snapshot = meter.snapshot(drain_seconds=20 if code == 0 else 0)
         try:
             row = score(root, events, kind, list(docs), answer, code == 0, snapshot, expected, work)
-        except (OSError, ValueError, KeyError, TypeError, AttributeError):
-            # Incomplete stores after a kill are failures, not missing samples.
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+            # Score the CLI answer independently. A missing proof always fails the trial.
             # Preserve the terminal condition even if the session store is incomplete.
             terminal = [e for e in events if e["type"] == "result"]
-            row = score(None, terminal, kind, list(docs), answer, False, snapshot)
+            row = score(None, terminal, kind, list(docs), answer, code == 0, snapshot)
+            row["evidence_failure"] = (
+                "outside_workspace" if isinstance(error, OutsideWorkspace) else "incomplete_store"
+            )
             row["evidence_error"] = True
         row.update(
             first_request_s=(
@@ -526,6 +533,7 @@ def trial(
                 row["correct"]
                 and row["model_match"]
                 and row["effort_match"]
+                and not row.get("evidence_error")
                 and row["members"] == 0
                 and row.get("root_inputs") == sorted(docs)
                 and all(e["tool_name"] == "Read" for e in events if e["type"] == "tool_start")

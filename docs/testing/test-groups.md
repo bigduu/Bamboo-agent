@@ -657,7 +657,7 @@ binary covers all six orderings of three arms in six inputs, for 18 launches.
 This is cold application state. Disk, DNS and provider caches can remain warm.
 `first_request_s` measures launch to the first local meter reservation,
 including service initialization and request preparation. `seconds` ends at
-CLI exit. A post-exit wait of up to three seconds to collect outstanding
+CLI exit. A post-exit wait of up to 20 seconds to collect outstanding
 receipts is excluded. Exit 1 indicates a failed check or missing usage.
 An unverified route or effort stops the run with exit 2. Keep every row.
 
