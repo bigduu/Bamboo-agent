@@ -205,13 +205,25 @@ impl MemoryStore {
         birth: String,
         correction: ProcedureCorrection<'_>,
     ) -> io::Result<GuardedReflection> {
-        let mut procedure = Experience {
+        if !correction.fix.fixes(correction.original) {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        let procedure = Experience {
             kind: LearningKind::Procedure,
             title: correction.title.trim().to_owned(),
             content: correction.instruction.trim().to_owned(),
             triggers: correction.triggers,
         };
-        if !correction.fix.fixes(correction.original) || !valid_procedure(&procedure) {
+        self.submit_pending(scope, birth, procedure).await
+    }
+
+    async fn submit_pending(
+        &self,
+        scope: MemoryScope,
+        birth: String,
+        mut procedure: Experience,
+    ) -> io::Result<GuardedReflection> {
+        if !valid_procedure(&procedure) {
             return Err(io::ErrorKind::InvalidInput.into());
         }
         let mut triggers = normalize_retrieval_terms(&procedure.triggers, 12);
@@ -364,6 +376,9 @@ impl MemoryStore {
         Ok(Some((procedure, validation)))
     }
 }
+
+mod evidence;
+pub use evidence::{EvidenceKind, EvidenceReview};
 
 #[cfg(test)]
 mod tests;
