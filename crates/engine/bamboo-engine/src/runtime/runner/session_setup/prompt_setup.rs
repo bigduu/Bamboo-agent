@@ -331,9 +331,6 @@ pub(crate) fn build_stable_prompt_frame_with_sections<'a>(
     activated_discoverable_tools: &BTreeSet<String>,
 ) -> (StablePromptFrame, Vec<StablePrefixSection>) {
     let raw_base_prompt = resolve_base_prompt_for_language(config, session).to_string();
-    let project_context = project_context_from_session(session);
-    let workspace_context = workspace_context_from_session(session);
-    let instruction_context = instruction_context_from_session(session);
     let env_context = crate::runtime::context::build_env_prompt_context();
     // Base identity and the framework-invariant operating directives are kept as
     // SEPARATE structured sections (`base` / `core_directives`) so downstream
@@ -369,18 +366,6 @@ pub(crate) fn build_stable_prompt_frame_with_sections<'a>(
         StablePrefixSection {
             name: "core_directives",
             content: core_directives,
-        },
-        StablePrefixSection {
-            name: "project",
-            content: project_context.unwrap_or_default(),
-        },
-        StablePrefixSection {
-            name: "workspace",
-            content: workspace_context.unwrap_or_default(),
-        },
-        StablePrefixSection {
-            name: "instruction",
-            content: instruction_context.unwrap_or_default(),
         },
         StablePrefixSection {
             name: "env",
