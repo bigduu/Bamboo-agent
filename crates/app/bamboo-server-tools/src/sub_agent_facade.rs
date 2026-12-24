@@ -248,7 +248,7 @@ pub(super) fn description() -> &'static str {
         "Delegate bounded parallel or context-heavy work to durable children. ",
         "Prefer role=explorer for independent read-only investigation. ",
         "For data handoffs, use default workers (omit role) and a fresh team_board key when authorized. ",
-        "Discover team_board when available to check ownership and share findings. ",
+        "Pass assigned paths directly without directory probes or board setup. ",
         "Ordinary Sessions handle simple work directly. ",
         "Trusted Supervisors delegate execution even for simple implementation, retaining orchestration and necessary read-only acquisition. ",
         "Supervisors lacking an authorized worker report the blocker without self-execution or unchanged retries. ",
@@ -266,8 +266,7 @@ pub(super) fn description() -> &'static str {
         "Inspect failed_targets. ",
         "Only reusable_targets are follow-up candidates. ",
         "Use assignments for distinct matches and find another eligible Worker for null targets. ",
-        "Repeat wait to suspend. ",
-        "On wake check Work and results without polling. ",
+        "Wait again only for unfinished work. Use already_delivered results without polling. ",
         "A finished run alone never proves delivery.",
     )
 }

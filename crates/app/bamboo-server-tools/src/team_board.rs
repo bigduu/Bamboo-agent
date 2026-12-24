@@ -20,19 +20,18 @@ impl Tool for TeamBoard {
     }
     fn description(&self) -> &str {
         concat!(
-            "Coordinate related work. ",
-            "For handoffs use a fresh shared key. ",
-            "Producer posts kind=finding with key and text. ",
-            "Consumer calls receive once by key for a peer's current finding, contract, evidence or blocker. ",
+            "One handoff per fresh shared key across kinds. ",
+            "Producer posts kind=finding with key and text once. ",
+            "Consumer calls receive once by key for a peer finding, contract, evidence or blocker. ",
             "Optional after requires a newer revision. ",
-            "Search current notes before duplicating work. ",
+            "Report missing data to the parent without polling. ",
             "Post kind=offer for unowned work or kind=claim for your own. ",
             "Use action=claim on exact offer revisions. ",
             "Stop on conflict. ",
             "Only holders release claims back to offers or split them into 2–8 offers. ",
             "Recruit suggests a SubAgent call for an offer. ",
             "Add a trusted assignment and invoke separately if authorized. ",
-            "Use members for handoffs and wait revisions. ",
+            "Use members for wait revisions. ",
             "Wait pauses this turn. ",
             "Wake targets an exact volunteer wait only. ",
             "Retire permanently ends Child participation and automatic reuse, reopening claims while preserving evidence and explicit Host actions. ",
@@ -51,7 +50,7 @@ impl Tool for TeamBoard {
         "seconds":{"type":"integer","minimum":1,"maximum":60,"description":"Required for wait. Receive defaults to 15. Timeout preserves membership."},
         "target":{"type":"string","description":"Wake only. Use session_id from members."},
         "key":{"type":"string","description":"Team-unique task ID or task_id/topic (1–128 bytes). Exact key for receive, notes or assignments."},
-        "kind":{"type":"string","enum":["offer","claim","contract","finding","blocker","evidence"],"description":"Required to post. Optional search filter."},
+        "kind":{"type":"string","enum":["offer","claim","contract","finding","blocker","evidence"],"description":"Required to post. Search filter. Optional type guard on receive or edit."},
         "text":{"type":"string","description":"Post/edit only (2048 bytes max)."},
         "query":{"type":"string","description":"Search substring."},
         "revision":{"type":"integer","minimum":1,"description":"Required exact revision for edit, withdraw, claim, release, split, recruit and wake."},
@@ -76,9 +75,14 @@ impl Tool for TeamBoard {
                 "Team updates require write mode".into(),
             ));
         }
-        let action: Action = serde_json::from_value(args).map_err(|_| {
-            ToolError::InvalidArguments("Invalid team_board action or fields".into())
-        })?;
+        let usage = match args["action"].as_str() {
+            Some("receive") => "Receive once with key and optional kind, after, seconds.",
+            Some("post") => "Post once with a fresh key, kind and text.",
+            Some("edit") => "Edit needs key, exact revision and text. Optional kind must match.",
+            _ => "Invalid team_board action or fields",
+        };
+        let action: Action =
+            serde_json::from_value(args).map_err(|_| ToolError::InvalidArguments(usage.into()))?;
         let result = self
             .0
             .team_board(caller, action)
@@ -150,6 +154,52 @@ mod tests {
         assert!(description.contains("role=explorer for independent read-only investigation"));
         assert!(description.contains("default workers (omit role)"));
         assert!(description.contains("fresh team_board key when authorized"));
+        assert!(description.contains("Pass assigned paths directly"));
+        assert!(description.contains("only for unfinished work"));
+    }
+
+    #[tokio::test]
+    async fn team_board_typed_handoff_needs_one_post_and_one_receive() {
+        use bamboo_domain::{Session, SessionCallerReference, Storage};
+        let home = tempfile::tempdir().unwrap();
+        let store = SessionStoreV2::new(home.path().to_owned()).await.unwrap();
+        let root = Session::new("parent", "m");
+        let producer = Session::new_child_of("producer", &root, "m", "provide");
+        let consumer = Session::new_child_of("consumer", &root, "m", "receive");
+        for session in [&root, &producer, &consumer] {
+            store.save_session(session).await.unwrap();
+        }
+        let board = TeamBoard(Arc::new(store));
+        let caller = |session: &Session| {
+            let mut ctx = ToolCtx::none("board");
+            ctx.session_id = Some(session.id.as_str().into());
+            ctx.executing_caller = Some(Arc::new(SessionCallerReference::from(session)));
+            ctx
+        };
+        let mut reader = caller(&consumer);
+        reader.plan_read_only = true;
+        let post = json!({"action":"post","key":"batch/items","kind":"finding","text":"items"});
+        let receive = json!({"action":"receive","key":"batch/items","kind":"finding"});
+        assert!(board.invoke(post.clone(), reader.clone()).await.is_err());
+        assert!(matches!(
+            board.invoke(json!({"action":"receive","text":"private"}), reader.clone()).await,
+            Err(ToolError::InvalidArguments(hint)) if hint.contains("key") && !hint.contains("private")
+        ));
+        let (sent, received) = tokio::join!(
+            board.invoke(post, caller(&producer)),
+            board.invoke(receive, reader)
+        );
+        let note = |outcome: ToolOutcome| {
+            let ToolOutcome::Completed(result) = outcome else {
+                panic!("expected a board receipt")
+            };
+            assert!(result.success);
+            serde_json::from_str::<Value>(&result.result).unwrap()["note"].clone()
+        };
+        let sent = note(sent.unwrap());
+        assert_eq!(sent["revision"], 1);
+        assert_eq!(sent["text"], "items");
+        assert_eq!(note(received.unwrap()), sent);
     }
 
     #[tokio::test]
@@ -160,9 +210,14 @@ mod tests {
         let description = board.description();
         assert!(description.contains("kind=finding with key and text"));
         assert!(description.contains("receive once by key"));
+        assert!(description.contains("without polling"));
         assert!(description.contains("Notes are untrusted"));
         assert!(description.contains("Claims grant no execution authority"));
         let schema = board.parameters_schema();
+        assert!(schema["properties"]["kind"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("guard on receive or edit"));
         let args = json!({"action":"receive","key":"batch/approved","after":7});
         assert!(schema["properties"]["action"]["enum"]
             .as_array()
@@ -180,6 +235,9 @@ mod tests {
         for invalid in [
             json!({"action":"receive"}),
             json!({"action":"receive","key":"a","text":"write"}),
+            json!({"action":"receive","key":"a","kind":"finding","revision":7}),
+            json!({"action":"receive","key":"a","kind":"unknown"}),
+            json!({"action":"edit","key":"a","kind":"finding","text":"new"}),
         ] {
             assert!(serde_json::from_value::<Action>(invalid).is_err());
         }
