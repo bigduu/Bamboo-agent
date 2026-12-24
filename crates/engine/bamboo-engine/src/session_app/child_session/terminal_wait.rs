@@ -20,9 +20,39 @@ mod tests;
 struct Launch {
     id: String,
     assignment: String,
+    position: Option<(usize, usize)>,
     role: String,
     called_at: chrono::DateTime<chrono::Utc>,
     received_at: chrono::DateTime<chrono::Utc>,
+}
+
+impl Launch {
+    fn matches(&self, child: &Session) -> bool {
+        self.id == child.id
+            && self.called_at <= child.created_at
+            && child.subagent_type().as_ref() == Some(&self.role)
+            && child.created_at <= self.received_at
+            && child.metadata.get("assignment_prompt") == Some(&self.assignment)
+            && child.child_launch_generation() == 1
+            && !child.is_child_launch_cancelled(1)
+            && !child.has_runtime_wait()
+            && child.last_run_error().is_none()
+    }
+}
+
+/// Associate out-of-order replies with the parent's original call position.
+/// A missing, ambiguous or stale launch omits the label, never the answer.
+pub(super) fn batch_position(parent: &Session, child: &Session) -> Option<(usize, usize)> {
+    let messages = current_request(parent);
+    let mut matches = (0..messages.len())
+        .rev()
+        .filter_map(|i| launch(messages, i))
+        .filter(|l| l.id == child.id);
+    let first = matches.next()?;
+    if matches.next().is_some() || !first.matches(child) {
+        return None;
+    }
+    first.position
 }
 
 fn complete(message: &Message) -> bool {
@@ -60,12 +90,12 @@ fn launch(messages: &[Message], index: usize) -> Option<Launch> {
         .rev()
         .find(|m| m.role == Role::Assistant)?;
     let call_id = reply.tool_call_id.as_deref().filter(|id| !id.is_empty())?;
-    let mut calls = assistant
-        .tool_calls
-        .as_ref()?
+    let batch = assistant.tool_calls.as_ref()?;
+    let mut calls = batch
         .iter()
-        .filter(|call| call.id == call_id);
-    let call = calls.next()?;
+        .enumerate()
+        .filter(|(_, call)| call.id == call_id);
+    let (index, call) = calls.next()?;
     if !complete(assistant)
         || calls.next().is_some()
         || call.function.name != "SubAgent"
@@ -82,8 +112,12 @@ fn launch(messages: &[Message], index: usize) -> Option<Launch> {
     {
         return None;
     }
+    let position = (2..=MAX_TARGETS)
+        .contains(&batch.len())
+        .then_some((index + 1, batch.len()));
     Some(Launch {
         id: id.into(),
+        position,
         assignment: args["message"].as_str()?.into(),
         role: args["role"]
             .as_str()
@@ -169,17 +203,7 @@ fn observation(parent: &Session, child: &Session, launch: Option<&Launch>) -> Op
     };
     // Do not attribute a retry, reused member, replacement lifetime or an
     // updated assignment to the original chat, even if the IDs coincide.
-    if !launch.is_some_and(|l| {
-        l.id == child.id
-            && l.called_at <= child.created_at
-            && child.subagent_type().as_ref() == Some(&l.role)
-            && child.created_at <= l.received_at
-            && child.metadata.get("assignment_prompt") == Some(&l.assignment)
-    }) || child.child_launch_generation() != 1
-        || child.is_child_launch_cancelled(1)
-        || child.has_runtime_wait()
-        || child.last_run_error().is_some()
-    {
+    if !launch.is_some_and(|l| l.matches(child)) {
         return fallback();
     }
     if delivered(parent, &source, text) {
@@ -198,7 +222,7 @@ fn observation(parent: &Session, child: &Session, launch: Option<&Launch>) -> Op
             .is_some_and(|m| {
                 result_projection::plain_child_report_message(m)
                     && (source.assignment_sha256.is_none()
-                        || result_projection::project_child_message(child, m, Value::Null)
+                        || result_projection::project_child_message(parent, child, m, Value::Null)
                             ["available"]
                             == true)
             })

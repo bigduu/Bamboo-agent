@@ -638,7 +638,7 @@ async fn inspect_child_report_action_inner(
     if let Some(cursor) = recovery {
         return Ok(recover_child_message(&child, message, &observation, cursor));
     }
-    Ok(project_child_message(&child, message, observation))
+    Ok(project_child_message(&parent, &child, message, observation))
 }
 
 #[cfg(test)]
