@@ -18,8 +18,8 @@ pub(crate) struct TeamMember {
 
 /// Only the first decision on a fresh human request gets this observation.
 /// No prompt parsing, timers, activation on idle, or waiting for outcomes.
-fn request_input(parent: &Session) -> Option<&Message> {
-    let msg = parent.messages.last()?;
+fn request_input<'a>(parent: &Session, messages: &'a [Message]) -> Option<&'a Message> {
+    let msg = messages.last()?;
     if !bamboo_domain::is_new_user_request(msg)
         || msg.compressed
         || !SessionCallerReference::from(parent).is_ordinary_root()
@@ -32,9 +32,10 @@ fn request_input(parent: &Session) -> Option<&Message> {
 }
 
 pub(crate) fn starts_request(parent: &Session) -> bool {
-    let Some(msg) = request_input(parent) else {
-        return false;
-    };
+    request_input(parent, &parent.messages).is_some_and(|msg| confirmed_input(parent, msg))
+}
+
+fn confirmed_input(parent: &Session, msg: &Message) -> bool {
     if msg
         .metadata
         .as_ref()
@@ -54,10 +55,17 @@ pub(crate) fn starts_request(parent: &Session) -> bool {
 
 /// Compaction marks messages compressed; their typed admission remains valid.
 /// Scan at most one batch, never the whole team tree or any archived text.
+#[cfg(test)]
 pub(super) fn previous_members(parent: &Session) -> Vec<(String, &Message)> {
+    members_before_input(parent, &parent.messages)
+}
+
+fn members_before_input<'a>(
+    parent: &Session,
+    messages: &'a [Message],
+) -> Vec<(String, &'a Message)> {
     let mut members = Vec::new();
-    for msg in parent
-        .messages
+    for msg in messages
         .iter()
         .rev()
         .skip(1)
@@ -99,8 +107,39 @@ pub(super) fn previous_members(parent: &Session) -> Vec<(String, &Message)> {
     members
 }
 
+// A follow-up retains the member's existing execution posture. Do not
+// suggest a previously privileged worker after the parent switched modes.
+fn compatible_posture(parent: &Session, child: &Session) -> bool {
+    use bamboo_domain::{PermissionAuditSnapshot, PermissionMode};
+    let mode = |session: &Session| {
+        session
+            .agent_runtime_state
+            .as_ref()
+            .map(|state| state.effective_permission_mode())
+            .unwrap_or_default()
+    };
+    if mode(parent) != mode(child) {
+        return false;
+    }
+    match (
+        PermissionAuditSnapshot::from_metadata(&parent.metadata),
+        PermissionAuditSnapshot::from_metadata(&child.metadata),
+    ) {
+        (Some(a), Some(b)) => {
+            a.policy_revision == b.policy_revision
+                && (a.resolution.effective == b.resolution.effective
+                    || b.resolution.effective == PermissionMode::Plan)
+        }
+        (None, None) => !bamboo_domain::session::permission::PERMISSION_AUDIT_METADATA_KEYS
+            .iter()
+            .any(|key| parent.metadata.contains_key(*key) || child.metadata.contains_key(*key)),
+        _ => false,
+    }
+}
+
 fn matching_role(parent: &Session, child: &Session, msg: &Message) -> Option<&'static str> {
     if !ordinary_terminal_sibling(parent, child, "completed")
+        || !compatible_posture(parent, child)
         || child.metadata.contains_key("lifecycle")
         || child.last_run_error().is_some()
         || child.is_child_launch_cancelled(child.child_launch_generation())
@@ -126,23 +165,52 @@ fn matching_role(parent: &Session, child: &Session, msg: &Message) -> Option<&'s
     Some(role)
 }
 
-pub(crate) async fn reusable_team(
+/// A short address for an explicit follow-up. It is scoped to this input
+/// and this exact completed assignment. Never map a position or a role to
+/// whichever member happens to be free at delivery time.
+fn route(
+    parent: &Session,
+    input: &Message,
+    child: &Session,
+    outcome: &Message,
+    role: &'static str,
+) -> Option<TeamMember> {
+    let binding = (
+        "prior-team-chat-v1",
+        SessionCallerReference::from(parent),
+        &input.id,
+        &outcome.id,
+        SessionCallerReference::from(child),
+        child.child_launch_generation(),
+        child.workspace_path_meta(),
+        &child.model_ref,
+        role,
+    );
+    let digest = Sha256::digest(serde_json::to_vec(&binding).ok()?);
+    Some(TeamMember {
+        target: format!("prior/{}", hex::encode(&digest[..8])),
+        role,
+    })
+}
+
+// Hold at most one loaded Session at a time during guidance. A fresh lookup
+// at dispatch applies exactly the same filters, including explicit opt-outs.
+async fn visit_team(
     port: &dyn ChildSessionPort,
     parent: &Session,
-) -> Vec<TeamMember> {
-    // A regular turn with no team should never deserialize its input
-    // envelope (which can contain large multimodal parts) or touch storage.
-    if request_input(parent).is_none() {
-        return vec![];
-    }
-    let previous = previous_members(parent);
-    if previous.is_empty() || !starts_request(parent) {
-        return vec![];
+    messages: &[Message],
+    mut visit: impl FnMut(TeamMember, Session),
+) {
+    let Some(input) = request_input(parent, messages) else {
+        return;
+    };
+    let previous = members_before_input(parent, messages);
+    if previous.is_empty() || !confirmed_input(parent, input) {
+        return;
     }
     let Some(unavailable) = port.unavailable_team_members(parent).await else {
-        return vec![];
+        return;
     };
-    let mut team = Vec::new();
     for (id, msg) in previous {
         let Ok(child) = port.load_child_for_parent(&parent.id, &id).await else {
             continue;
@@ -158,11 +226,94 @@ pub(crate) async fn reusable_team(
         };
         let access = followup_route(port, parent, &child, Some(&unavailable), true).await;
         if assess(&child, access, None, profile.as_deref()).route == Route::ContinueAssignment {
-            team.push((child.created_at, TeamMember { target: id, role }));
+            if let Some(member) = route(parent, input, &child, msg, role) {
+                visit(member, child);
+            }
         }
     }
+}
+
+pub(crate) async fn reusable_team(
+    port: &dyn ChildSessionPort,
+    parent: &Session,
+) -> Vec<TeamMember> {
+    let mut team = Vec::new();
+    visit_team(port, parent, &parent.messages, |member, child| {
+        team.push((child.created_at, member));
+    })
+    .await;
     team.sort_by_key(|(birth, _)| *birth);
     team.into_iter().map(|(_, member)| member).collect()
+}
+
+/// The only eligible call is in the first Assistant batch after the input
+/// on which we offered the route. Never redirect a sibling onto the same
+/// member, even if one call used the exact ActorId instead of the alias.
+fn unique_assignment(
+    calls: &[bamboo_domain::ToolCall],
+    tool_call_id: &str,
+    message: &str,
+    alias: &str,
+    actor_id: &str,
+) -> bool {
+    let mut matched = false;
+    for call in calls {
+        if call.function.name != "SubAgent" {
+            continue;
+        }
+        let Ok(args) = serde_json::from_str::<serde_json::Value>(&call.function.arguments) else {
+            return false;
+        };
+        if call.id == tool_call_id {
+            if matched
+                || args["target"] != alias
+                || args["message"] != message
+                || args.get("intent").is_some_and(|v| v != "chat")
+            {
+                return false;
+            }
+            matched = true;
+        } else if args["target"] == alias
+            || args["target"] == actor_id
+            || args["child_session_id"] == actor_id
+        {
+            return false;
+        }
+    }
+    matched
+}
+
+pub(crate) async fn resolve_prior_chat(
+    port: &dyn ChildSessionPort,
+    parent: &Session,
+    alias: &str,
+    message: &str,
+    tool_call_id: &str,
+) -> Option<Session> {
+    let tail = parent
+        .messages
+        .iter()
+        .rev()
+        .take(MAX_CANDIDATES)
+        .take_while(|m| m.role == Role::Tool)
+        .count();
+    let (assistant, prefix) = parent.messages[..parent.messages.len() - tail].split_last()?;
+    if assistant.role != Role::Assistant || assistant.compressed {
+        return None;
+    }
+    let calls = assistant.tool_calls.as_deref()?;
+    let mut selected = None;
+    let mut matches = 0;
+    visit_team(port, parent, prefix, |member, child| {
+        if member.target == alias {
+            matches += 1;
+            selected = Some(child);
+        }
+    })
+    .await;
+    let child = selected?;
+    (matches == 1 && unique_assignment(calls, tool_call_id, message, alias, &child.id))
+        .then_some(child)
 }
 
 #[cfg(test)]
@@ -255,5 +406,212 @@ mod tests {
         assert!(!starts_request(&parent));
         parent.add_message(Message::user("new topic"));
         assert!(previous_members(&parent).is_empty());
+    }
+    use crate::session_app::child_session::{
+        send_background_chat_to_child, ChildRunnerInfo, ChildSessionEntry, ChildSessionError,
+        ChildSessionMessageDelivery, DeleteChildResult,
+    };
+
+    struct Port {
+        child: Session,
+        busy: bool,
+        unavailable: bool,
+        deliveries: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl ChildSessionPort for Port {
+        async fn load_root_session(&self, _: &str) -> Result<Session, ChildSessionError> {
+            unreachable!("the parent is already loaded")
+        }
+        async fn load_child_for_parent(
+            &self,
+            _: &str,
+            id: &str,
+        ) -> Result<Session, ChildSessionError> {
+            if self.child.id != id {
+                return Err(ChildSessionError::NotFound(id.into()));
+            }
+            Ok(self.child.clone())
+        }
+        async fn is_child_idle_for_followup(&self, _: &str) -> bool {
+            !self.busy
+        }
+        async fn unavailable_team_members(
+            &self,
+            _: &Session,
+        ) -> Option<Vec<(String, chrono::DateTime<chrono::Utc>)>> {
+            Some(if self.unavailable {
+                vec![(self.child.id.clone(), self.child.created_at)]
+            } else {
+                vec![]
+            })
+        }
+        async fn send_background_child_chat(
+            &self,
+            source: &str,
+            target: &str,
+            message: &str,
+            key: Option<&str>,
+            _gate: Option<&bamboo_domain::AdmissionGate>,
+        ) -> Result<(ChildSessionMessageDelivery, bool), ChildSessionError> {
+            assert_eq!(
+                (source, target, message, key),
+                ("parent", "west", "next", Some("chat"))
+            );
+            self.deliveries
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok((
+                ChildSessionMessageDelivery::AlreadyDelivered(bamboo_domain::SessionInboxReceipt {
+                    id: SessionMessageId::new(),
+                    generation: 1,
+                }),
+                false,
+            ))
+        }
+        async fn save_child_session(&self, _: &mut Session) -> Result<(), ChildSessionError> {
+            unreachable!("must not create a new assignment")
+        }
+        async fn save_child_session_authoritative_flags(
+            &self,
+            _: &mut Session,
+        ) -> Result<(), ChildSessionError> {
+            panic!("no resident reuse")
+        }
+        async fn is_child_running(&self, _: &str) -> bool {
+            false
+        }
+        async fn list_children(&self, _: &str) -> Vec<ChildSessionEntry> {
+            vec![]
+        }
+        async fn enqueue_child_run(
+            &self,
+            _: &Session,
+            _: &Session,
+        ) -> Result<(), ChildSessionError> {
+            panic!("creation must not dispatch")
+        }
+        async fn cancel_child_run_and_wait(&self, _: &str) -> Result<(), ChildSessionError> {
+            panic!("no cancel")
+        }
+        async fn delete_child_session(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<DeleteChildResult, ChildSessionError> {
+            panic!("no delete")
+        }
+        async fn get_child_runner_info(&self, _: &str) -> Option<ChildRunnerInfo> {
+            None
+        }
+        async fn register_parent_wait_for_child(
+            &self,
+            _: &str,
+            _: &str,
+            _: Option<&str>,
+        ) -> Result<(), ChildSessionError> {
+            panic!("no parent wait")
+        }
+        async fn register_parent_wait_for_children(
+            &self,
+            _: &str,
+            _: &[String],
+            _: bamboo_domain::ChildWaitPolicy,
+        ) -> Result<usize, ChildSessionError> {
+            panic!("no parent wait")
+        }
+        async fn active_child_ids(&self, _: &str) -> Vec<String> {
+            vec![]
+        }
+        async fn find_resident_child(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+        async fn ensure_child_indexed(&self, _: &str) {}
+    }
+
+    fn call(id: &str, target: &str) -> bamboo_domain::ToolCall {
+        bamboo_domain::ToolCall {
+            id: id.into(),
+            tool_type: "function".into(),
+            function: bamboo_domain::FunctionCall {
+                name: "SubAgent".into(),
+                arguments: json!({"intent":"chat", "message":"next","target":target}).to_string(),
+            },
+        }
+    }
+
+    #[tokio::test]
+    async fn prior_team_chat_only_routes_a_selected_current_idle_member() {
+        let (mut parent, child) = fixture();
+        let mut port = Port {
+            child,
+            busy: false,
+            unavailable: false,
+            deliveries: Default::default(),
+        };
+        let hint = reusable_team(&port, &parent).await.pop().unwrap();
+        let target = hint.target.as_str();
+        assert!(target.starts_with("prior/"));
+        assert!(target.len() < 32);
+        let mut changed_input = parent.clone();
+        changed_input.messages.pop();
+        changed_input.add_message(Message::user("next batch"));
+        assert_ne!(reusable_team(&port, &changed_input).await[0].target, target);
+        parent.add_message(Message::assistant("", Some(vec![call("chat", target)])));
+        async fn send(
+            port: &Port,
+            parent: &Session,
+            target: &str,
+        ) -> Result<serde_json::Value, ChildSessionError> {
+            send_background_chat_to_child(
+                port,
+                parent,
+                target.to_string(),
+                "next".into(),
+                "chat",
+                None,
+            )
+            .await
+        }
+        let receipt = send(&port, &parent, target).await.unwrap();
+        assert_eq!(receipt["child_session_id"], "west");
+        assert!(send(&port, &parent, "prior/not-a-code").await.is_err());
+        port.busy = true;
+        assert!(send(&port, &parent, target).await.is_err());
+        port.busy = false;
+        port.unavailable = true;
+        assert!(send(&port, &parent, target).await.is_err());
+        port.unavailable = false;
+        port.child.workspace = Some("/different".into());
+        assert!(send(&port, &parent, target).await.is_err());
+        port.child.workspace = None;
+        port.child.advance_child_launch_generation().unwrap();
+        assert!(send(&port, &parent, target).await.is_err());
+        // Explicit actor IDs retain the existing correction semantics.
+        assert!(send(&port, &parent, "west").await.is_ok());
+        assert_eq!(port.deliveries.load(std::sync::atomic::Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn prior_team_requires_a_unique_explicit_chat_in_the_current_batch() {
+        let alias = "prior/abcd";
+        let permitted = |calls: &[bamboo_domain::ToolCall]| {
+            unique_assignment(calls, "chat", "next", alias, "west")
+        };
+        assert!(permitted(&[
+            call("chat", alias),
+            call("sibling", "prior/other")
+        ]));
+        for other in [alias, "west"] {
+            assert!(!permitted(&[call("chat", alias), call("sibling", other)]));
+        }
+        assert!(!permitted(&[call("different", alias)]));
+        assert!(!permitted(&[call("chat", "west")]));
+        let (parent, mut child) = fixture();
+        child
+            .agent_runtime_state
+            .get_or_insert_default()
+            .set_permission_mode(bamboo_domain::SessionPermissionMode::Bypass);
+        assert!(!compatible_posture(&parent, &child));
     }
 }
