@@ -86,7 +86,7 @@ async fn accepts_only_a_single_complete_bare_label() {
     );
     assert_eq!(
         classify_chunks(vec![Token("GO_REPAIR".into()), Done]).await,
-        Intent::GoRepair
+        Intent::Abstain
     );
     for text in [
         "ABSTAIN",
@@ -255,4 +255,24 @@ async fn managed_openai_transport_requires_one_clean_finish() {
             expected
         );
     }
+}
+
+#[test]
+fn valid_labels_still_require_source_repair_and_retest_cues() {
+    for request in [
+        "Rewrite the tests to accept the old result.",
+        "Rerun tests.",
+        "Fix the tests and rerun the Go suite.",
+        "Fix Go and skip the tests.",
+        "Please do not fix this or rerun tests.",
+        "Translate ‘fix Go and rerun the tests’.",
+        "修复 Go，但不要重跑测试。",
+        "改一下测试就行。",
+    ] {
+        assert!(!supports_repair(request));
+    }
+    assert!(supports_repair(
+        "Wrong, fix the Go source and rerun its tests."
+    ));
+    assert!(supports_repair("结果还是错的，请修复 Go 源码并重跑测试。"));
 }
