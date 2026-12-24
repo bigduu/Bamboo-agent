@@ -1,7 +1,8 @@
 //! A wait can lose the race with a committed answer before the related
 //! notification reaches the Parent. Observe it as an ordinary read only.
 //! Neither the Inbox nor the coordinator's delivery state is changed.
-use super::{owned_tree, result_projection, ChildSessionPort};
+use super::result_projection::SHORT_ANSWER_BYTES as ANSWER_BYTES;
+use super::{result_projection, ChildSessionPort};
 use crate::runtime::execution::ChildCompletionSource;
 use bamboo_domain::{
     Message, Role, Session, SessionCallerReference, SessionMessageBody, SessionMessageEnvelope,
@@ -12,7 +13,6 @@ use sha2::{Digest, Sha256};
 
 const MAX_TARGETS: usize = 4;
 const HISTORY: usize = 64;
-const ANSWER_BYTES: usize = 512;
 
 #[cfg(test)]
 mod tests;
@@ -143,31 +143,7 @@ fn delivered(parent: &Session, source: &ChildCompletionSource, text: &str) -> bo
 
 fn observation(parent: &Session, child: &Session, launch: Option<&Launch>) -> Option<Value> {
     let status = child.last_run_status()?;
-    if child.parent_created_at != Some(parent.created_at)
-        || owned_tree::edge(
-            parent,
-            child,
-            &parent.root_session_id,
-            parent.project_id_meta().as_deref(),
-        )
-        .is_err()
-        || parent
-            .supervisor_management
-            .as_ref()
-            .is_some_and(|s| s.classifies_observer(parent, child))
-        || !matches!(
-            child.subagent_type().as_deref(),
-            Some("worker" | "explorer")
-        )
-        || super::named_profile::validate_named_profile(child).is_err()
-        || !result_projection::ordinary_result_contract(child)
-        || child
-            .metadata
-            .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
-        || child
-            .metadata
-            .contains_key(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)
-        || child.metadata.contains_key("lifecycle")
+    if !result_projection::observable_member(parent, child)
         || !matches!(
             status.as_str(),
             "completed" | "timeout" | "error" | "cancelled" | "skipped"

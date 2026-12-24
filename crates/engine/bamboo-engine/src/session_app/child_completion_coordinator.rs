@@ -776,11 +776,89 @@ fn child_final_assistant_text(child: &Session) -> Option<String> {
         .filter(|content| !content.trim().is_empty())
 }
 
-fn runtime_resume_message(
+pub(crate) const READ_ACTIVATION: &str = "read_activation";
+
+// The coordinator has already validated the source against the exact parent
+// and committed child. Claim only a single successful Read immediately before
+// the answer, never the file's identity, coverage or the answer's correctness.
+fn read_before_answer(parent: &Session, child: &Session, completion: &ChildCompletion) -> bool {
+    let Some(source) = completion.source.as_ref() else {
+        return false;
+    };
+    let [.., request, receipt, answer] = child.messages.as_slice() else {
+        return false;
+    };
+    let Some([call]) = request.tool_calls.as_deref() else {
+        return false;
+    };
+    let Some(meta) = receipt.metadata.as_ref() else {
+        return false;
+    };
+    completion.status == "completed"
+        && completion.error.is_none()
+        && source.matches_completion(completion)
+        && !source.activation_run_id.is_empty()
+        && request.role == Role::Assistant
+        && call.function.name == "Read"
+        && !call.id.is_empty()
+        && receipt.role == Role::Tool
+        && receipt.tool_call_id.as_ref() == Some(&call.id)
+        && receipt.tool_success == Some(true)
+        && meta["tool_name"] == "Read"
+        && meta["success"] == true
+        && meta[READ_ACTIVATION] == source.activation_run_id
+        && child.host_run_id() == Some(source.activation_run_id.as_str())
+        && child.host_run_matches_launch()
+        && !child.has_runtime_wait()
+        && child.last_run_error().is_none()
+        && !child.is_child_launch_cancelled(child.child_launch_generation())
+        && [request, receipt].iter().all(|m| {
+            !m.compressed && m.compressed_by_event_id.is_none() && m.compression_level == 0
+        })
+        && answer.role == Role::Assistant
+        && answer.content.len() <= super::child_session::result_projection::SHORT_ANSWER_BYTES
+        && source.result_message_id.as_ref() == Some(&answer.id)
+        && plain_child_report_message(answer)
+        && bamboo_domain::SessionCallerReference::from(parent).is_ordinary_root()
+        && super::child_session::result_projection::observable_member(parent, child)
+}
+
+fn completed_child_notice(
+    parent: &Session,
+    child: Option<&Session>,
+    completion: &ChildCompletion,
+    remaining: usize,
+    answer: Option<&str>,
+    projection: Option<&serde_json::Value>,
+) -> Message {
+    let read = answer.is_some()
+        && child.is_some_and(|child| read_before_answer(parent, child, completion));
+    if let Some(value) = projection {
+        let prose = read
+            && value["view"] == "typed_result"
+            && value["available"] == true
+            && value["format"] == "unstructured"
+            && value["truncated"] != true
+            && value["child_text"].as_str() == answer;
+        return typed_child_notice(completion, remaining, value, prose);
+    }
+    if read {
+        let mut body = child_resume_body(completion, remaining, answer);
+        body.push_str("\n\n");
+        body.push_str(READ_GUIDANCE);
+        plain_child_notice(completion, body, answer.is_some())
+    } else {
+        runtime_resume_message(completion, remaining, answer)
+    }
+}
+
+const READ_GUIDANCE: &str = "A Child Read succeeded. Use this unverified answer if sufficient. Reread only for gaps, conflicts or required checks.";
+
+fn child_resume_body(
     completion: &ChildCompletion,
     remaining_children: usize,
     child_final_response: Option<&str>,
-) -> Message {
+) -> String {
     let mut body = format!(
         "Runtime notification: child session `{}` finished with status `{}`. Remaining child sessions: {}.",
         completion.child_session_id, completion.status, remaining_children
@@ -791,8 +869,7 @@ fn runtime_resume_message(
     // should be available to the parent without an extra SubAgent inspection round
     // trip. The message is left compressible (see `never_compress` below) so a
     // long transcript can still be reclaimed under parent compaction.
-    let final_response = child_final_response.map(str::to_string);
-    if let Some(response) = final_response.as_deref() {
+    if let Some(response) = child_final_response {
         body.push_str("\n\nChild final response:\n");
         body.push_str(response);
     } else if let Some(error) = completion.error.as_deref() {
@@ -802,6 +879,15 @@ fn runtime_resume_message(
         }
     }
 
+    body
+}
+
+fn runtime_resume_message(
+    completion: &ChildCompletion,
+    remaining_children: usize,
+    child_final_response: Option<&str>,
+) -> Message {
+    let mut body = child_resume_body(completion, remaining_children, child_final_response);
     let inspection = serde_json::json!({
         "intent": "inspect", "target": completion.child_session_id, "message": "messages",
     });
@@ -828,6 +914,10 @@ fn runtime_resume_message(
          Follow returned cursors with a JSON-encoded view/cursor query in message; use view=\"message\" and message_id inside that query for a selected full message. Omit unused query fields.",
     ));
 
+    plain_child_notice(completion, body, child_final_response.is_some())
+}
+
+fn plain_child_notice(completion: &ChildCompletion, body: String, has_result: bool) -> Message {
     let mut message = Message::user(body);
     message.metadata = Some(serde_json::json!({
         RUNTIME_RESUME_MESSAGE_HIDDEN_KEY: true,
@@ -835,12 +925,12 @@ fn runtime_resume_message(
         "child_session_id": completion.child_session_id,
         "child_status": completion.status,
         "child_error": completion.error,
-        "child_final_response_included": final_response.is_some(),
+        "child_final_response_included": has_result,
         "child_completion_source": completion.source,
     }));
     // Allow parent-side compaction to reclaim this (now untruncated) message if
     // the parent context grows — important once children nest and fold full
-    // results upward. The compact inspection hint preserves recoverability.
+    // results upward.
     message.never_compress = false;
     message
 }
@@ -911,10 +1001,20 @@ fn typed_child_resume_message(
     remaining_children: usize,
     projection: &serde_json::Value,
 ) -> Message {
+    typed_child_notice(completion, remaining_children, projection, false)
+}
+
+fn typed_child_notice(
+    completion: &ChildCompletion,
+    remaining_children: usize,
+    projection: &serde_json::Value,
+    read: bool,
+) -> Message {
     let inspection = serde_json::json!({
         "intent":"inspect", "target":completion.child_session_id, "message":"result",
     });
     let hint = match (projection["view"].as_str(), projection["available"].as_bool()) {
+        (Some("typed_result"), Some(true)) if read => READ_GUIDANCE.into(),
         (Some("typed_result"), Some(true)) if projection["truncated"] == true =>
             "The head and tail are excerpts. To read the exact Child text, call SubAgent once with the inspect object above. If the tool output limit is too small, page view=result instead.".into(),
         (Some("planner_artifact"), Some(true)) => format!(
@@ -1029,7 +1129,7 @@ fn bound_typed_child_delivery(
 /// The hidden resume message for a completed **guardian** review: a directive,
 /// verdict-tailored note that carries the reviewer's findings straight into the
 /// parent (so it can act without a SubAgent inspection), mirroring
-/// [`runtime_resume_message`]'s hidden/compressible shape.
+/// [`plain_child_notice`]'s hidden/compressible shape.
 fn guardian_resume_message(completion: &ChildCompletion, verdict: &GuardianVerdict) -> Message {
     let mut body = if verdict.approve {
         String::from(
@@ -2511,25 +2611,25 @@ impl ChildCompletionCoordinator {
             } else {
                 None
             };
-            let mut resume_message = if let Some(projection) = typed_result.as_mut() {
-                let message =
-                    typed_child_resume_message(&completion, remaining_children, projection);
-                if fits_child_result_budget(&message) {
-                    message
-                } else {
+            let mut resume_message = match (typed_result.as_ref(), guardian_resume) {
+                (None, Some(verdict)) => verdict,
+                (projection, _) => completed_child_notice(
+                    &parent,
+                    loaded_child.as_ref(),
+                    &completion,
+                    remaining_children,
+                    child_final_response.as_deref(),
+                    projection,
+                ),
+            };
+            if let Some(projection) = typed_result.as_mut() {
+                if !fits_child_result_budget(&resume_message) {
                     *projection =
                         unavailable_child_result("typed_result", "result_budget_exceeded");
-                    typed_child_resume_message(&completion, remaining_children, projection)
+                    resume_message =
+                        typed_child_resume_message(&completion, remaining_children, projection);
                 }
-            } else {
-                guardian_resume.unwrap_or_else(|| {
-                    runtime_resume_message(
-                        &completion,
-                        remaining_children,
-                        child_final_response.as_deref(),
-                    )
-                })
-            };
+            }
             if typed_result.is_some() && !fits_child_result_budget(&resume_message) {
                 tracing::warn!(child_session_id = %completion.child_session_id,
                 "typed child resume identity exceeds budget; leaving wait armed");
@@ -2663,19 +2763,14 @@ impl ChildCompletionCoordinator {
                                 return;
                             }
                         };
-                        let mut presentation = if let Some(projection) = typed_result.as_ref() {
-                            typed_child_resume_message(
-                                &sibling_completion,
-                                remaining_children,
-                                projection,
-                            )
-                        } else {
-                            runtime_resume_message(
-                                &sibling_completion,
-                                remaining_children,
-                                result.as_deref(),
-                            )
-                        };
+                        let mut presentation = completed_child_notice(
+                            &parent,
+                            Some(&sibling),
+                            &sibling_completion,
+                            remaining_children,
+                            result.as_deref(),
+                            typed_result.as_ref(),
+                        );
                         let previous_delivery = match self
                             .legacy_child_delivery(&parent, &sibling_completion)
                             .await
@@ -4097,7 +4192,7 @@ impl ChildCompletionCoordinator {
 }
 
 /// Hidden resume message for a bash-completion self-resume (issue #84 Phase 2b).
-/// Mirrors [`runtime_resume_message`]'s hidden/compressible shape so the resume
+/// Mirrors [`plain_child_notice`]'s hidden/compressible shape so the resume
 /// port's `has_pending_user_message` gate is satisfied.
 ///
 /// `timed_out` selects the wording: the normal path (all shells finished)
@@ -7168,6 +7263,7 @@ impl ChildCompletionCoordinator {
 mod tests {
     use super::*;
     include!("child_completion_gold_origin_tests.rs");
+    include!("child_read_adoption_tests.rs");
     include!("child_completion_background_tests.rs");
     include!("child_completion_exec_tests.rs");
     include!("child_completion_delivery_tests.rs");
