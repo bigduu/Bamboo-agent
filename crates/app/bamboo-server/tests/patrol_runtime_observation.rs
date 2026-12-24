@@ -142,6 +142,16 @@ async fn seed(root: &Path) {
         )
         .unwrap();
     let (service, authority) = state.tickets.authority(user()).await.unwrap();
+    // The first background maintenance pass can initialize this temporary
+    // Project during the pending read. Finish that setup before taking the
+    // inventory, without warming the endpoint or excluding any files.
+    let memory = state.memory_store.for_project(&project.id);
+    if memory.plugin_registered().await {
+        memory
+            .maintain_learning(bamboo_memory::memory_store::MemoryScope::Project)
+            .await
+            .unwrap();
+    }
     // The required native packet contains this Contract twice and has a
     // 2048-byte line cap. Keep fixture input at its known-admitted size.
     let contract = Contract {
