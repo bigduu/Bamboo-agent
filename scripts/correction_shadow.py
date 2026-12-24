@@ -1,4 +1,18 @@
-"""Frozen, local-only first-action study. See correction_shadow.md for the protocol."""
+"""Compare first actions on 30 synthetic tasks using two trusted local checkpoints.
+
+Run each step with new output paths. Only capture requires model inference.
+  freeze plan.json --models /path/to/model1 /path/to/model2
+  capture plan.json --models /path/to/model1 /path/to/model2 --records replies.json
+  replay plan.json --records replies.json
+
+Freeze and capture require MLX LM. Replay uses the standard library.
+To test position bias add --swap-options to every step with new paths.
+Do not count the reversed order as independent evidence.
+
+An exact first A/B token scores one. Missing matches, invalid answers and
+failed requests stay in the denominator. The check is a text instruction.
+Intervals resample families. A safety pass covers forbidden exposure only.
+This offline proxy cannot establish adoption or subsequent corrections."""
 
 import argparse
 import hashlib
@@ -189,7 +203,9 @@ def swap_options(data):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     parser.add_argument("mode", choices=("freeze", "capture", "replay"))
     parser.add_argument("plan", type=Path)
     parser.add_argument(
