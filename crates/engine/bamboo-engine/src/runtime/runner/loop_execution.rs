@@ -13,6 +13,7 @@ use bamboo_llm::LLMProvider;
 
 mod acceptance;
 mod delivery_reply;
+pub(super) use delivery_reply::human_input;
 mod final_answer;
 mod gold;
 mod output_limit_split;
