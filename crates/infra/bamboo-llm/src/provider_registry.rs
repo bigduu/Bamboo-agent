@@ -299,12 +299,20 @@ impl ProviderRegistry {
     pub async fn from_config(config: &Config, app_data_dir: PathBuf) -> Result<Self, LLMError> {
         bamboo_config::validate_runtime_model_admission(config).map_err(LLMError::Api)?;
         let default_provider = config.effective_default_provider();
-        let mut legacy = bamboo_config::synthesize_legacy_instances(config);
-        if config.has_provider_instances() {
-            legacy.retain(|(id, _)| id == default_provider);
+        let legacy = if !config.has_provider_instances() {
+            let mut slots = bamboo_config::synthesize_legacy_instances(config);
+            slots.retain(|(_, instance)| !instance.api_key.is_empty());
+            slots
+        } else if config.provider_instances.contains_key(default_provider) {
+            Vec::new()
         } else {
-            legacy.retain(|(_, instance)| !instance.api_key.is_empty());
-        }
+            config
+                .providers()
+                .legacy_instance(default_provider)
+                .map(|instance| (default_provider.to_owned(), instance))
+                .into_iter()
+                .collect()
+        };
         let aliases = legacy.iter().map(|(id, instance)| (id, instance));
 
         let mut providers = HashMap::new();
