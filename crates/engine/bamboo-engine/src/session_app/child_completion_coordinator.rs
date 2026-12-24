@@ -778,52 +778,8 @@ fn child_final_assistant_text(child: &Session) -> Option<String> {
         .filter(|content| !content.trim().is_empty())
 }
 
-pub(crate) const READ_ACTIVATION: &str = "read_activation";
-
-// The coordinator has already validated the source against the exact parent
-// and committed child. Claim only a single successful Read immediately before
-// the answer, never the file's identity, coverage or the answer's correctness.
-fn read_before_answer(parent: &Session, child: &Session, completion: &ChildCompletion) -> bool {
-    let Some(source) = completion.source.as_ref() else {
-        return false;
-    };
-    let [.., request, receipt, answer] = child.messages.as_slice() else {
-        return false;
-    };
-    let Some([call]) = request.tool_calls.as_deref() else {
-        return false;
-    };
-    let Some(meta) = receipt.metadata.as_ref() else {
-        return false;
-    };
-    completion.status == "completed"
-        && completion.error.is_none()
-        && source.matches_completion(completion)
-        && !source.activation_run_id.is_empty()
-        && request.role == Role::Assistant
-        && call.function.name == "Read"
-        && !call.id.is_empty()
-        && receipt.role == Role::Tool
-        && receipt.tool_call_id.as_ref() == Some(&call.id)
-        && receipt.tool_success == Some(true)
-        && meta["tool_name"] == "Read"
-        && meta["success"] == true
-        && meta[READ_ACTIVATION] == source.activation_run_id
-        && child.host_run_id() == Some(source.activation_run_id.as_str())
-        && child.host_run_matches_launch()
-        && !child.has_runtime_wait()
-        && child.last_run_error().is_none()
-        && !child.is_child_launch_cancelled(child.child_launch_generation())
-        && [request, receipt].iter().all(|m| {
-            !m.compressed && m.compressed_by_event_id.is_none() && m.compression_level == 0
-        })
-        && answer.role == Role::Assistant
-        && answer.content.len() <= super::child_session::result_projection::SHORT_ANSWER_BYTES
-        && source.result_message_id.as_ref() == Some(&answer.id)
-        && plain_child_report_message(answer)
-        && bamboo_domain::SessionCallerReference::from(parent).is_ordinary_root()
-        && super::child_session::result_projection::observable_member(parent, child)
-}
+// Legacy read_activation receipts predate the dispatch fingerprint check.
+pub(crate) const READ_ACTIVATION: &str = "direct_read_activation";
 
 fn completed_child_notice(
     parent: &Session,
@@ -833,28 +789,41 @@ fn completed_child_notice(
     answer: Option<&str>,
     projection: Option<&serde_json::Value>,
 ) -> Message {
-    let read = answer.is_some()
-        && child.is_some_and(|child| read_before_answer(parent, child, completion));
+    let read = child
+        .zip(completion.source.as_ref())
+        .filter(|(child, source)| {
+            source.matches_completion(completion)
+                && answer.is_some()
+                && source.committed_result_text(child) == answer
+        })
+        .and_then(|(child, source)| {
+            super::child_session::result_projection::read_observation(parent, child, source)
+        });
     if let Some(value) = projection {
-        let prose = read
-            && value["view"] == "typed_result"
-            && value["available"] == true
-            && value["format"] == "unstructured"
-            && value["truncated"] != true
-            && value["child_text"].as_str() == answer;
-        return typed_child_notice(completion, remaining, value, prose);
+        let evidence = read.filter(|_| {
+            value["view"] == "typed_result"
+                && value["available"] == true
+                && value["format"] == "unstructured"
+                && value["truncated"] != true
+                && value["child_text"].as_str() == answer
+        });
+        return typed_child_notice(completion, remaining, value, evidence);
     }
-    if read {
-        let mut body = child_resume_body(completion, remaining, answer);
-        body.push_str("\n\n");
-        body.push_str(READ_GUIDANCE);
-        plain_child_notice(completion, body, answer.is_some())
+    if let Some(host) = read {
+        // Preserve the original result in the envelope. Quote the reply on
+        // the wire so even a multiline answer cannot add Host fields.
+        let result = serde_json::json!({"host_observation":host,"untrusted_text":answer});
+        let body = format!(
+            "{}\n\n{result}\n\n{READ_GUIDANCE}",
+            child_resume_body(completion, remaining, None)
+        );
+        plain_child_notice(completion, body, true)
     } else {
         runtime_resume_message(completion, remaining, answer)
     }
 }
 
-const READ_GUIDANCE: &str = "A Child Read succeeded. Use this unverified answer if sufficient. Reread only for gaps, conflicts or required checks.";
+const READ_GUIDANCE: &str = "A Child Read succeeded. If these unverified replies cover the request, combine them now. Reread only for gaps, conflicts or required checks.";
 
 fn child_resume_body(
     completion: &ChildCompletion,
@@ -987,7 +956,7 @@ fn sealed_child_report(
         .as_object()?
         .clone(),
     );
-    Some(project_child_message(child, message, observation))
+    Some(project_child_message(parent, child, message, observation))
 }
 
 fn child_completion_source_sha256(completion: &ChildCompletion) -> Option<String> {
@@ -1003,20 +972,20 @@ fn typed_child_resume_message(
     remaining_children: usize,
     projection: &serde_json::Value,
 ) -> Message {
-    typed_child_notice(completion, remaining_children, projection, false)
+    typed_child_notice(completion, remaining_children, projection, None)
 }
 
 fn typed_child_notice(
     completion: &ChildCompletion,
     remaining_children: usize,
     projection: &serde_json::Value,
-    read: bool,
+    read: Option<serde_json::Value>,
 ) -> Message {
     let inspection = serde_json::json!({
         "intent":"inspect", "target":completion.child_session_id, "message":"result",
     });
     let hint = match (projection["view"].as_str(), projection["available"].as_bool()) {
-        (Some("typed_result"), Some(true)) if read => READ_GUIDANCE.into(),
+        (Some("typed_result"), Some(true)) if read.is_some() => READ_GUIDANCE.into(),
         (Some("typed_result"), Some(true)) if projection["truncated"] == true =>
             "The head and tail are excerpts. To read the exact Child text, call SubAgent once with the inspect object above. If the tool output limit is too small, page view=result instead.".into(),
         (Some("planner_artifact"), Some(true)) => format!(
@@ -1034,16 +1003,19 @@ fn typed_child_notice(
             "For unavailable results or transcript evidence, call SubAgent with {inspection} and follow returned cursors."
         ),
     };
-    let identity = if projection["result_sha256"].is_string() {
-        "The host confirms child_status and computes result_sha256 over the complete original UTF-8 answer. "
+    let attribution = if let Some(evidence) = read {
+        format!("Host confirms child_status and result_sha256 of the exact answer. Read receipt {evidence}. ")
     } else {
-        ""
+        let identity = if projection["result_sha256"].is_string() {
+            "The host confirms child_status and computes result_sha256 over the complete original UTF-8 answer. "
+        } else {
+            ""
+        };
+        format!("Resume the parent task. {identity}Child-reported evidence and verification remain unverified claims. ")
     };
     let mut message = Message::user(format!(
         "Runtime notification: child session `{}` finished with status `{}`. Remaining child sessions: {}.\n\n\
-         Child typed result:\n{}\n\n\
-         Resume the parent task. {identity}Child-reported evidence and verification remain unverified claims. \
-         {hint}",
+         Child typed result:\n{}\n\n{attribution}{hint}",
         completion.child_session_id, completion.status, remaining_children, projection,
     ));
     message.metadata = Some(serde_json::json!({
