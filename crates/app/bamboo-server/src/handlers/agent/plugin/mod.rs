@@ -44,5 +44,8 @@ pub use official_jiandu::{
     change_publisher_policy, install_jiandu_app, install_official_jiandu, jiandu_setup,
     publisher_policy, trust_official_jiandu, update_jiandu_app,
 };
-pub(crate) use official_nova::bootstrap_release as nova_release;
+pub(crate) use official_nova::{
+    bootstrap_release as nova_release, legacy_registration as nova_registration,
+    LegacyRegistration as NovaRegistration,
+};
 pub use official_nova::{install_nova_app, nova_app, start_nova_app, update_nova_app};
