@@ -126,6 +126,16 @@ impl SessionStoreV2 {
         path: &Path,
         session: &Session,
     ) -> Result<Option<ActorDirectoryEntry>, ActorDirectoryError> {
+        self.observed_runtime_actor_if(path, session, |_| true)
+            .await
+    }
+
+    pub(super) async fn observed_runtime_actor_if(
+        &self,
+        path: &Path,
+        session: &Session,
+        include: fn(&ActorDirectoryEntry) -> bool,
+    ) -> Result<Option<ActorDirectoryEntry>, ActorDirectoryError> {
         if !Self::regular_actor_file(path).await? {
             if Self::regular_actor_file(&path.with_file_name(ACTOR_INITIALIZED_FILE)).await? {
                 return Err(ActorDirectoryError::Corrupt);
@@ -144,13 +154,18 @@ impl SessionStoreV2 {
         let marker = fs::read(path.with_file_name(ACTOR_INITIALIZED_FILE))
             .await
             .map_err(storage)?;
+        // An unverified row can only exclude itself. All returned entries
+        // must still match the canonical Session, marker and Project.
+        let entry = serde_json::from_slice(&record).map_err(|_| ActorDirectoryError::Corrupt)?;
+        if !include(&entry) {
+            return Ok(None);
+        }
         let project = session
             .project_id_meta()
             .map(ProjectId::parse)
             .transpose()
             .map_err(|_| ActorDirectoryError::InvalidIdentity)?;
         validate_census_witnesses(&record, &marker, session, project.as_ref()).map_err(storage)?;
-        let entry = serde_json::from_slice(&record).map_err(|_| ActorDirectoryError::Corrupt)?;
         Ok(Some(entry))
     }
 

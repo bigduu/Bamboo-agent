@@ -158,20 +158,43 @@ fn recent_outcomes(
     parent: &Session,
     include_handled: bool,
 ) -> impl Iterator<Item = SessionMessageEnvelope> + '_ {
-    parent.messages.iter().rev().take(RECENT_MESSAGES)
-        .take_while(move |message| include_handled || !(message.role == Role::Tool
-            && message.metadata.as_ref().is_some_and(|metadata| metadata[PARENT_WORK_CONSIDERED] == true)))
-        .filter_map(|message| {
-            if message.role != Role::User || !parent.session_inbox_admission()?.contains_str(&message.id) {
-                return None;
-            }
-            let envelope = inbox_envelope(message)?;
-            (envelope.kind == SessionMessageKind::ChildOutcome
+    parent
+        .messages
+        .iter()
+        .rev()
+        .take(RECENT_MESSAGES)
+        .take_while(move |message| {
+            include_handled
+                || !(message.role == Role::Tool
+                    && message
+                        .metadata
+                        .as_ref()
+                        .is_some_and(|metadata| metadata[PARENT_WORK_CONSIDERED] == true))
+        })
+        .filter_map(|message| admitted_outcome(parent, message))
+}
+
+/// A completed batch can clear the wait before the next model request. Use
+/// only the new, admitted tail event. Never infer completion from answer text.
+pub(crate) fn released_member_event(parent: &Session) -> Option<&str> {
+    let message = parent.messages.last()?;
+    admitted_outcome(parent, message)?;
+    Some(&message.id)
+}
+
+pub(super) fn admitted_outcome(
+    parent: &Session,
+    message: &bamboo_domain::Message,
+) -> Option<SessionMessageEnvelope> {
+    if message.role != Role::User || !parent.session_inbox_admission()?.contains_str(&message.id) {
+        return None;
+    }
+    let envelope = inbox_envelope(message)?;
+    (envelope.kind == SessionMessageKind::ChildOutcome
                 && matches!(&envelope.source, SessionMessageSource::Runtime { subsystem } if subsystem == "child_completion_coordinator")
                 && envelope.target_session_id == parent.id
                 && matches!(&envelope.body, SessionMessageBody::ChildOutcome(outcome) if outcome.status == "completed" || super::is_error_like(&outcome.status))
                 && bamboo_domain::is_matching_session_message(message, &envelope)).then_some(envelope)
-        })
 }
 
 /// Request-local Tasks stay with their owner, including in an isolated
@@ -219,7 +242,36 @@ pub fn worker_parent_work(parent: &Session) -> Option<(Vec<SessionMessageId>, Va
     Some((ids, work))
 }
 
-fn ordinary_terminal_sibling(parent: &Session, child: &Session, status: &str) -> bool {
+pub(super) async fn followup_route(
+    port: &dyn ChildSessionPort,
+    parent: &Session,
+    child: &Session,
+    unavailable: Option<&[(String, chrono::DateTime<chrono::Utc>)]>,
+    valid_profile: bool,
+) -> Route {
+    let workspace = |s: &Session| s.workspace_path_meta().or_else(|| s.workspace.clone());
+    if !valid_profile {
+        Route::CheckTools
+    } else if workspace(parent) != workspace(child) {
+        Route::WorkspaceChanged
+    } else if unavailable.as_ref().is_none_or(|members| {
+        members
+            .iter()
+            .any(|(id, birth)| id == &child.id && *birth == child.created_at)
+    }) {
+        Route::Blocked
+    } else if child.has_runtime_wait()
+        || port.is_child_running(&child.id).await
+        || port.is_child_stop_unconfirmed(child).await
+        || !port.is_child_idle_for_followup(&child.id).await
+    {
+        Route::Busy
+    } else {
+        Route::ContinueAssignment
+    }
+}
+
+pub(super) fn ordinary_terminal_sibling(parent: &Session, child: &Session, status: &str) -> bool {
     child.parent_created_at == Some(parent.created_at)
         && owned_tree::edge(
             parent,
@@ -327,26 +379,14 @@ pub async fn parent_work_before_wait(
         // reuse, but does not invalidate an already admitted result.
         let profile =
             crate::session_app::child_session::named_profile::named_profile_tool_names(&child);
-        let workspace = |s: &Session| s.workspace_path_meta().or_else(|| s.workspace.clone());
-        let route = if profile.is_err() {
-            Route::CheckTools
-        } else if workspace(parent) != workspace(&child) {
-            Route::WorkspaceChanged
-        } else if unavailable.as_ref().is_none_or(|members| {
-            members
-                .iter()
-                .any(|(id, birth)| id == &child.id && *birth == child.created_at)
-        }) {
-            Route::Blocked
-        } else if child.has_runtime_wait()
-            || port.is_child_running(&id).await
-            || port.is_child_stop_unconfirmed(&child).await
-            || !port.is_child_idle_for_followup(&id).await
-        {
-            Route::Busy
-        } else {
-            Route::ContinueAssignment
-        };
+        let route = followup_route(
+            port,
+            parent,
+            &child,
+            unavailable.as_deref(),
+            profile.is_ok(),
+        )
+        .await;
         let fit = batch.consider(
             &child,
             route,
@@ -420,6 +460,40 @@ mod tests {
         parent.add_message(envelope.to_provider_message().unwrap());
         parent.session_inbox_admission_mut().record(envelope.id, 1);
         parent
+    }
+
+    #[test]
+    fn prior_team_survives_compacted_history_and_reopen_without_an_active_wait() {
+        let mut parent = partial();
+        parent.agent_runtime_state = None;
+        parent.messages[0].compressed = true;
+        for _ in 0..80 {
+            parent.add_message(Message::assistant("working", None));
+        }
+        parent.add_message(Message::user("continue with the next batch"));
+        let restored: Session =
+            serde_json::from_slice(&serde_json::to_vec(&parent).unwrap()).unwrap();
+        assert_eq!(recent_outcomes(&restored, true).count(), 0);
+        let candidates = super::super::team_continuity::previous_members(&restored);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].0, "fast");
+    }
+
+    #[test]
+    fn released_member_after_final_wait_requires_a_fresh_admission() {
+        let mut parent = partial();
+        parent
+            .agent_runtime_state
+            .as_mut()
+            .unwrap()
+            .waiting_for_children = None;
+        assert!(terminal_siblings(&parent, &[]).is_empty());
+        assert!(released_member_event(&parent).is_some());
+        let mut forged = parent.clone();
+        *forged.session_inbox_admission_mut() = Default::default();
+        assert!(released_member_event(&forged).is_none());
+        parent.add_message(Message::user("new question"));
+        assert!(released_member_event(&parent).is_none());
     }
 
     #[test]

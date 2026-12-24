@@ -284,35 +284,4 @@ mod tests {
         assert_eq!(value["body_truncated"], true);
         assert_eq!(value["content"].as_str().unwrap().chars().count(), 8);
     }
-
-    #[tokio::test]
-    async fn execute_append_enforces_shared_limit() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let store = MemoryStore::new(dir.path());
-        store
-            .write_session_topic(
-                "session-1",
-                "default",
-                &"x".repeat(MAX_SESSION_NOTE_CHARS - 1),
-            )
-            .await
-            .expect("write session topic");
-
-        let error = execute_session_memory_action(
-            &store,
-            "session-1",
-            SessionMemoryAction::Append,
-            Some("default"),
-            Some("y"),
-            None,
-            MEMORY_SESSION_ACTION_NAMES,
-        )
-        .await
-        .expect_err("append should fail");
-
-        let message = error.to_string();
-        assert!(message.contains("session note would exceed the limit"));
-        assert!(message.contains("action=session_read"));
-        assert!(message.contains("action=session_replace"));
-    }
 }

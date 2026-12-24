@@ -553,6 +553,147 @@ async fn wss_scoped_frames_current_ack_and_expiry_preserve_real_maildir() {
     task.abort();
 }
 
+fn bounded_run() -> bamboo_subagent::RunSpec {
+    serde_json::from_value(json!({
+        "assignment":"bounded work",
+        "logical_session":{
+            "session_id":"logical-child","parent_session_id":"logical-parent",
+            "root_session_id":"logical-root",
+            "creation":{"created_at":Utc::now(),"spawn_depth":1}
+        },
+        "activation_run_id":"activation-1","execution_epoch":1,
+        "permission_policy":{
+            "revision":1,"requested_mode":"default","effective_mode":"default",
+            "bypass_permissions":false,"session_id":"logical-child","policy":{},
+            "environment_lease":{
+                "version":1,"actor_id":"logical-child",
+                "activation_run_id":"activation-1","execution_epoch":1,
+                "admit_before":Utc::now()+ChronoDuration::minutes(2),
+                "git_commit":"a".repeat(40),"content_sha256":"b".repeat(64),
+                "workspace_relpath":"."
+            }
+        }
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn mixed_pool_discovers_only_admitted_run_destinations_in_either_order() {
+    use bamboo_broker::BrokerClient;
+    let dir = tempfile::tempdir().unwrap();
+    let (cert, key) = cert(dir.path());
+    let expiry = Utc::now() + ChronoDuration::minutes(5);
+    let other = "presence-worker-credential-000000001";
+    let observer = "presence-parent-credential-000000001";
+    let policy = json!({"peers":[
+        {"credential":A,"host":"host-parent","mailbox":"a","role":"host",
+         "expires_at":expiry,"destinations":[{"mailbox":"b","kinds":["fenced_run"]}],
+         "cancel":[],"presence":["worker"]},
+        {"credential":B,"host":"host-worker","mailbox":"b","role":"worker",
+         "expires_at":expiry,"destinations":[],"cancel":[],"presence":[],
+         "max_slots":1,"host_capabilities":{
+             "placement_class":"remote","project_ids":[],
+             "allow_unscoped_project":true,"trust_zone":"trusted",
+             "workspace_labels":["clean-git"],"executors":["bamboo-runtime"],
+             "tools":["session_message.send"],"network_zones":[],
+             "network_isolation":true}},peer(other,"d",expiry),
+        {"credential":observer,"host":"host-watch","mailbox":"watch","role":"host",
+         "expires_at":expiry,"destinations":[],"cancel":[],"presence":["worker"]}
+    ]});
+    let core = Arc::new(BrokerCore::new_scoped(dir.path().join("broker")));
+    let (url, server) = listen(core.clone(), policy, &cert, &key, BrokerLimits::default()).await;
+    let tls = || Some(client_config_trusting_cert(&cert).unwrap());
+    let parent = |id: &str| AgentRef {
+        session_id: id.into(),
+        role: Some("host".into()),
+    };
+    let mut query = BrokerClient::connect_with_tls(&url, parent("a"), A, tls())
+        .await
+        .unwrap();
+    let mut watch = BrokerClient::connect_with_tls(&url, parent("watch"), observer, tls())
+        .await
+        .unwrap();
+    for order in [[("b", B), ("d", other)], [("d", other), ("b", B)]] {
+        let mut workers = Vec::new();
+        for (id, token) in order {
+            let mut worker = BrokerClient::connect_with_tls(&url, agent(id), token, tls())
+                .await
+                .unwrap();
+            worker.subscribe_environment_lease_v1().await.unwrap();
+            // Presence is published before subscription replay finishes.
+            // The worker's own observation proves the same connection is ready.
+            assert!(worker.observe_host(id, "worker").await.unwrap().is_some());
+            workers.push(worker);
+        }
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while query.list_connected("worker").await.unwrap().len() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut observed = Vec::new();
+        let candidates = query.list_fenced_run_destinations("worker").await.unwrap();
+        assert_eq!(candidates, ["b"]);
+        for id in candidates {
+            if let Some(host) = query.observe_host_capacity(&id, "worker").await.unwrap() {
+                observed.push(host);
+            }
+        }
+        assert_eq!(observed.len(), 1);
+        let selected = &observed[0];
+        assert_eq!(selected.mailbox, "b");
+        let run = FencedRunEnvelope::for_observation(bounded_run(), selected).unwrap();
+        let message = InboxMessage {
+            id: MsgId::new(),
+            from: parent("a"),
+            kind: InboxKind::FencedRun,
+            body: serde_json::to_value(run).unwrap(),
+            created_at: Utc::now(),
+            correlation_id: None,
+        };
+        query
+            .deliver(&selected.mailbox, message.clone())
+            .await
+            .unwrap();
+        for ((id, _), worker) in order.iter().zip(&mut workers) {
+            if *id == "b" {
+                let received = tokio::time::timeout(Duration::from_secs(3), worker.next_message())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(received.id, message.id);
+                worker.ack_confirmed(received.id).await.unwrap();
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), worker.next_message())
+                    .await
+                    .is_err()
+            );
+        }
+        assert_eq!(watch.list_connected("worker").await.unwrap().len(), 2);
+        assert!(watch
+            .list_fenced_run_destinations("worker")
+            .await
+            .unwrap()
+            .is_empty());
+        drop(workers);
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !query.list_connected("worker").await.unwrap().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(query
+            .observe_host_capacity("b", "worker")
+            .await
+            .unwrap()
+            .is_none());
+    }
+    server.abort();
+}
+
 #[tokio::test]
 async fn scoped_wss_observes_only_authorized_current_worker_host() {
     use bamboo_broker::BrokerClient;
@@ -809,27 +950,7 @@ async fn scoped_wss_fences_canonical_run_to_one_authenticated_worker_connection(
         first.connection_generation
     );
 
-    let run: RunSpec = serde_json::from_value(json!({
-        "assignment":"bounded work",
-        "logical_session":{
-            "session_id":"logical-child","parent_session_id":"logical-parent",
-            "root_session_id":"logical-root",
-            "creation":{"created_at":Utc::now(),"spawn_depth":1}
-        },
-        "activation_run_id":"activation-1","execution_epoch":1,
-        "permission_policy":{
-            "revision":1,"requested_mode":"default","effective_mode":"default",
-            "bypass_permissions":false,"session_id":"logical-child","policy":{},
-            "environment_lease":{
-                "version":1,"actor_id":"logical-child",
-                "activation_run_id":"activation-1","execution_epoch":1,
-                "admit_before":Utc::now()+ChronoDuration::minutes(2),
-                "git_commit":"a".repeat(40),"content_sha256":"b".repeat(64),
-                "workspace_relpath":"."
-            }
-        }
-    }))
-    .unwrap();
+    let run: RunSpec = bounded_run();
     let first_envelope = FencedRunEnvelope::for_observation(run.clone(), &first).unwrap();
     let make_run = |kind, body| InboxMessage {
         id: MsgId::new(),

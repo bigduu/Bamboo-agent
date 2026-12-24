@@ -211,12 +211,14 @@ pub enum SessionPresentationMutation {
 /// Identity of a derived history snapshot. Legacy clear changes the epoch
 /// even when the conversation revision stays at zero.
 #[derive(Clone, PartialEq, Eq)]
-pub struct SummarySegmentScope {
+pub struct DerivedSessionScope {
     pub session_id: String,
     generation: [u8; 32],
 }
 
-impl SummarySegmentScope {
+pub type SummarySegmentScope = DerivedSessionScope;
+
+impl DerivedSessionScope {
     pub fn for_session(session: &Session) -> Option<Self> {
         use sha2::{Digest, Sha256};
         let bytes = serde_json::to_vec(&(
@@ -236,6 +238,23 @@ impl SummarySegmentScope {
     pub fn generation(&self) -> &[u8; 32] {
         &self.generation
     }
+}
+
+/// A Go package regression and subsequent green rerun. Digests only. The
+/// evidence key is independent of task names, branch and session lifetime.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RepairCase {
+    pub evidence: [u8; 32],
+    pub task: [u8; 32],
+    pub section: Option<[u8; 32]>,
+    pub tests: [u8; 32],
+    pub before: [u8; 32],
+    pub after: [u8; 32],
+    pub regression: [u8; 32],
+    pub controls: [u8; 32],
+    pub failed_call: [u8; 32],
+    pub passed_call: [u8; 32],
 }
 
 /// A validated map result. Only the summarizer may combine these into a
@@ -273,6 +292,16 @@ pub trait Storage: Send + Sync {
     /// Backends without an atomic checkpoint retain the merge coordinator.
     fn root_checkpoint_writer(&self) -> Option<&dyn RootCheckpointWriter> {
         None
+    }
+
+    /// Optional host observation only. Never counts as lesson feedback.
+    async fn save_repair_case(
+        &self,
+        _scope: &DerivedSessionScope,
+        _project: &str,
+        _case: RepairCase,
+    ) -> std::io::Result<()> {
+        Ok(())
     }
 
     /// Optional derived data, isolated from session export and transcript reads.

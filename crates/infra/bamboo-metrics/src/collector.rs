@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use bamboo_agent_core::AgentEvent;
@@ -58,8 +59,25 @@ impl Drop for PruneScheduler {
     }
 }
 
+/// Process-local counts of lesson entries on accepted requests. This API
+/// cannot carry query text, lesson IDs, content, or feedback credentials.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LessonCounts {
+    pub section: u64,
+    pub project: u64,
+    pub global: u64,
+}
+
+#[derive(Default)]
+struct LessonCounters {
+    section: AtomicU64,
+    project: AtomicU64,
+    global: AtomicU64,
+}
+
 #[derive(Clone)]
 pub struct MetricsCollector {
+    lessons: Arc<LessonCounters>,
     tx: mpsc::UnboundedSender<CollectorCommand>,
     _scheduler: Arc<PruneScheduler>,
     drained: watch::Receiver<bool>,
@@ -176,6 +194,7 @@ impl MetricsCollector {
         Self {
             tx,
             _scheduler: Arc::new(scheduler),
+            lessons: Default::default(),
             drained,
             #[cfg(test)]
             received_count,
@@ -335,6 +354,28 @@ impl MetricsCollector {
                 error,
             },
         ));
+    }
+
+    /// Best-effort counters per accepted request, independent of the legacy
+    /// compact-memory schema and its first-write-per-round semantics.
+    pub fn record_prompt_lessons(&self, counts: LessonCounts) {
+        self.lessons
+            .section
+            .fetch_add(counts.section, Ordering::Relaxed);
+        self.lessons
+            .project
+            .fetch_add(counts.project, Ordering::Relaxed);
+        self.lessons
+            .global
+            .fetch_add(counts.global, Ordering::Relaxed);
+    }
+
+    pub fn prompt_lesson_counts(&self) -> LessonCounts {
+        LessonCounts {
+            section: self.lessons.section.load(Ordering::Relaxed),
+            project: self.lessons.project.load(Ordering::Relaxed),
+            global: self.lessons.global.load(Ordering::Relaxed),
+        }
     }
 
     /// Queues a host-observed compact-memory prompt exposure.

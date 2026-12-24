@@ -4713,32 +4713,7 @@ impl FileSessionInbox {
             let Some(body) = raw.get("body") else {
                 continue;
             };
-            if body.get("kind").and_then(serde_json::Value::as_str) != Some("runtime_instruction")
-                || body
-                    .pointer("/body/type")
-                    .and_then(serde_json::Value::as_str)
-                    != Some("runtime_instruction")
-                || body
-                    .pointer("/source/type")
-                    .and_then(serde_json::Value::as_str)
-                    != Some("runtime")
-                || body
-                    .pointer("/source/subsystem")
-                    .and_then(serde_json::Value::as_str)
-                    != Some(bamboo_domain::SCOPED_LOOP_SUBSYSTEM)
-                || body
-                    .pointer("/body/instruction")
-                    .and_then(serde_json::Value::as_str)
-                    != Some(bamboo_domain::SCOPED_LOOP_INSTRUCTION)
-            {
-                continue;
-            }
-            let Some(raw_binding) = body.pointer("/body/data/binding") else {
-                continue;
-            };
-            let Ok(candidate) = serde_json::from_value::<bamboo_domain::ScopedLoopControlBinding>(
-                raw_binding.clone(),
-            ) else {
+            let Some(candidate) = scoped_retirement::scoped_transport_binding(body) else {
                 continue;
             };
             if candidate != *binding {
@@ -5035,6 +5010,14 @@ impl SessionInboxPort for FileSessionInbox {
                 .map(|mut claims| claims.pop())
         })
         .await
+    }
+
+    async fn has_ready_discussion_mention(
+        &self,
+        session: &bamboo_domain::Session,
+        limit: usize,
+    ) -> Result<bool, SessionInboxError> {
+        self.ready_discussion_mention(session, limit).await
     }
 
     async fn claim_root_input(

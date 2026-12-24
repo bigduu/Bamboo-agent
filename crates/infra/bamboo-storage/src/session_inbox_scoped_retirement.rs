@@ -15,6 +15,20 @@ fn invalid(reason: &str) -> SessionInboxError {
     SessionInboxError::InvalidClaim(reason.into())
 }
 
+pub(super) fn scoped_transport_binding(
+    body: &serde_json::Value,
+) -> Option<bamboo_domain::ScopedLoopControlBinding> {
+    if body.get("kind")?.as_str()? != "runtime_instruction"
+        || body.pointer("/body/type")?.as_str()? != "runtime_instruction"
+        || body.pointer("/source/type")?.as_str()? != "runtime"
+        || body.pointer("/source/subsystem")?.as_str()? != bamboo_domain::SCOPED_LOOP_SUBSYSTEM
+        || body.pointer("/body/instruction")?.as_str()? != bamboo_domain::SCOPED_LOOP_INSTRUCTION
+    {
+        return None;
+    }
+    serde_json::from_value(body.pointer("/body/data/binding")?.clone()).ok()
+}
+
 impl FileSessionInbox {
     /// A race-tolerant read hint only, never an expiry/authority decision. No
     /// repair/quarantine or new sidecar/census requirement for ordinary inboxes.
@@ -73,33 +87,7 @@ impl FileSessionInbox {
                 let Some(body) = raw.get("body") else {
                     continue;
                 };
-                if body.get("kind").and_then(serde_json::Value::as_str)
-                    != Some("runtime_instruction")
-                    || body
-                        .pointer("/body/type")
-                        .and_then(serde_json::Value::as_str)
-                        != Some("runtime_instruction")
-                    || body
-                        .pointer("/source/type")
-                        .and_then(serde_json::Value::as_str)
-                        != Some("runtime")
-                    || body
-                        .pointer("/source/subsystem")
-                        .and_then(serde_json::Value::as_str)
-                        != Some(bamboo_domain::SCOPED_LOOP_SUBSYSTEM)
-                    || body
-                        .pointer("/body/instruction")
-                        .and_then(serde_json::Value::as_str)
-                        != Some(bamboo_domain::SCOPED_LOOP_INSTRUCTION)
-                {
-                    continue;
-                }
-                let Some(binding) = body.pointer("/body/data/binding") else {
-                    continue;
-                };
-                let Ok(binding) = serde_json::from_value::<bamboo_domain::ScopedLoopControlBinding>(
-                    binding.clone(),
-                ) else {
+                let Some(binding) = scoped_transport_binding(body) else {
                     continue;
                 };
                 if binding.target_session_id == target
@@ -383,32 +371,7 @@ impl FileSessionInbox {
             let Some(body) = raw.get("body") else {
                 continue;
             };
-            if body.get("kind").and_then(serde_json::Value::as_str) != Some("runtime_instruction")
-                || body
-                    .pointer("/body/type")
-                    .and_then(serde_json::Value::as_str)
-                    != Some("runtime_instruction")
-                || body
-                    .pointer("/source/type")
-                    .and_then(serde_json::Value::as_str)
-                    != Some("runtime")
-                || body
-                    .pointer("/source/subsystem")
-                    .and_then(serde_json::Value::as_str)
-                    != Some(bamboo_domain::SCOPED_LOOP_SUBSYSTEM)
-                || body
-                    .pointer("/body/instruction")
-                    .and_then(serde_json::Value::as_str)
-                    != Some(bamboo_domain::SCOPED_LOOP_INSTRUCTION)
-            {
-                continue;
-            }
-            let Some(binding) = body.pointer("/body/data/binding") else {
-                continue;
-            };
-            let Ok(candidate) =
-                serde_json::from_value::<bamboo_domain::ScopedLoopControlBinding>(binding.clone())
-            else {
+            let Some(candidate) = scoped_transport_binding(body) else {
                 continue;
             };
             let Some(filesystem) = select(candidate.clone())

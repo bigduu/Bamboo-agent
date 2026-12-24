@@ -13,6 +13,7 @@ use futures::Stream;
 use serde::Serialize;
 
 mod chat_input;
+mod prompt_lines;
 pub use chat_input::ChatInput;
 use std::future::Future;
 use std::pin::Pin;
@@ -320,6 +321,7 @@ pub struct CompletionDiagnostics {
     tools_disabled: bool,
     observe_private_retry: bool,
     measure_chat_input: bool,
+    prompt_lines: Option<Arc<prompt_lines::PromptLines>>,
     single_answer: bool,
 }
 
@@ -1550,6 +1552,13 @@ pub trait LLMProvider: Send + Sync {
         None
     }
 
+    /// During progressive loading, does tool search require a separate
+    /// client round before the model can use a deferred tool? Hosted search
+    /// can discover and use it within one response.
+    async fn uses_client_tool_search(&self) -> bool {
+        false
+    }
+
     /// Select the provider's callable-catalog policy for one model request.
     ///
     /// Configured generation adapters select native or compatibility loading.
@@ -1913,6 +1922,10 @@ impl LLMProvider for QueuedBudgetProvider {
     async fn vision_support_override(&self, model: &str) -> Option<bool> {
         self.inner.vision_support_override(model).await
     }
+    async fn uses_client_tool_search(&self) -> bool {
+        self.inner.uses_client_tool_search().await
+    }
+
     async fn capability_loading_mode(
         &self,
         model: &str,
@@ -2442,15 +2455,6 @@ mod tests {
     fn request_options_default_has_no_purpose() {
         let opts = LLMRequestOptions::default();
         assert!(opts.request_purpose.is_none());
-    }
-
-    #[test]
-    fn request_options_purpose_is_set_and_readable() {
-        let opts = LLMRequestOptions {
-            request_purpose: Some("title_generation".to_string()),
-            ..Default::default()
-        };
-        assert_eq!(opts.request_purpose.as_deref(), Some("title_generation"));
     }
 
     #[tokio::test]

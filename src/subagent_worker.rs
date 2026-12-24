@@ -436,6 +436,8 @@ pub struct BambooRuntimeExecutor {
     /// supplied to each run via `ExecuteRequestBuilder.tools()` to break the
     /// agent→tools→adapter→scheduler→agent construction cycle.
     run_tools: Option<Arc<dyn bamboo_agent_core::tools::ToolExecutor>>,
+    // The same proxy is used by the default and per-run tool stacks.
+    mcp_proxy: Option<Arc<bamboo_broker::McpProxyExecutor>>,
     /// Template for a per-run SubAgent overlay with a Host-bound tree reader.
     run_sub_agent: Option<bamboo_server::tools::SubAgentTool>,
     /// This worker's nesting depth (from the actor spec). Stamped onto each run
@@ -693,7 +695,8 @@ impl BambooRuntimeExecutor {
         //   1. mcp_proxy set → proxy ALL MCP to the orchestrator over the broker
         //      (it runs the host-bound servers like nova; P2).
         //   2. else mcp set → connect the synced portable (URL) servers directly (P1).
-        // A parse/connect failure degrades to builtin.
+        // Keep the proxy even when discovery is unavailable at startup.
+        let mut mcp_proxy = None;
         let default_tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = if strict_native {
             builtin
         } else if let Some(proxy) = spec.capabilities.mcp_proxy.as_ref() {
@@ -706,27 +709,18 @@ impl BambooRuntimeExecutor {
             // to `None` (unrestricted), matching the rest of the allowlist's
             // "no role" semantics.
             let role = (!spec.identity.role.trim().is_empty()).then(|| spec.identity.role.clone());
-            match bamboo_broker::McpProxyExecutor::connect(
+            let executor = Arc::new(bamboo_broker::McpProxyExecutor::deferred(
                 &proxy.endpoint,
                 proxy_id,
                 role,
                 &proxy.token,
                 &proxy.orchestrator,
                 std::time::Duration::from_secs(30),
-            )
-            .await
-            {
-                Ok(p) => {
-                    let proxy_exec: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = Arc::new(p);
-                    Arc::new(bamboo_mcp::executor::CompositeToolExecutor::new(
-                        builtin, proxy_exec,
-                    ))
-                }
-                Err(e) => {
-                    tracing::warn!("MCP proxy unavailable, continuing without it: {e}");
-                    builtin
-                }
-            }
+            ));
+            mcp_proxy = Some(executor.clone());
+            Arc::new(bamboo_mcp::executor::CompositeToolExecutor::new(
+                builtin, executor,
+            ))
         } else {
             match spec.capabilities.mcp.as_ref() {
                 Some(mcp_value) => {
@@ -973,6 +967,7 @@ impl BambooRuntimeExecutor {
                 .map(|v| v.iter().cloned().collect()),
             child_id: spec.identity.child_id.clone(),
             run_tools,
+            mcp_proxy,
             run_sub_agent,
             spawn_depth: spec.identity.depth,
             provisioned_permission,
@@ -2224,6 +2219,19 @@ impl ChildExecutor for BambooRuntimeExecutor {
             }
         }
 
+        // Refresh once per activation, before the SDK enumerates tools.
+        // Builtins remain available when the host has not started discovery.
+        if let Some(proxy) = &self.mcp_proxy {
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {}
+                result = proxy.refresh_manifest() => {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "MCP discovery unavailable for this worker turn");
+                    }
+                }
+            }
+        }
         let mut builder = bamboo_engine::ExecuteRequestBuilder::new(
             run.assignment.clone(),
             event_tx,
@@ -2838,6 +2846,7 @@ mod tests {
             disabled_tools: None,
             child_id: "worker-transport".to_string(),
             run_tools: None,
+            mcp_proxy: None,
             run_sub_agent: None,
             spawn_depth: 1,
             provisioned_permission: bamboo_domain::resolve_permission_mode(
@@ -3313,6 +3322,89 @@ mod tests {
 
         fn set_escalation_bridge(&self, bridge: Option<bamboo_subagent::HostBridge>) {
             *self.0.lock().unwrap() = bridge;
+        }
+    }
+
+    #[tokio::test]
+    async fn warm_worker_refreshes_mcp_before_each_provider_turn() {
+        use bamboo_agent_core::tools::ToolExecutor;
+
+        // The second activation sees a tool that did not exist on the first.
+        // The third sees it removed again. No actual tool call is needed.
+        struct HostTools(Arc<RecordingWorkerProvider>);
+
+        #[async_trait]
+        impl ToolExecutor for HostTools {
+            async fn execute(&self, _call: &ToolCall) -> Result<ToolResult, ToolError> {
+                unreachable!("discovery must not execute a tool")
+            }
+
+            fn list_tools(&self) -> Vec<ToolSchema> {
+                if self.0.calls.lock().unwrap().len() != 1 {
+                    return vec![];
+                }
+                vec![ToolSchema {
+                    schema_type: "function".into(),
+                    function: bamboo_domain::FunctionSchema {
+                        name: "test_lookup".into(),
+                        description: "Test lookup".into(),
+                        parameters: serde_json::json!({"type": "object"}),
+                    },
+                }]
+            }
+        }
+
+        let provider = Arc::new(RecordingWorkerProvider::default());
+        let (temp, mut executor, _store, _inbox) = worker_protocol_fixture(provider.clone()).await;
+        let broker = Arc::new(bamboo_broker::BrokerServer::new(
+            Arc::new(bamboo_broker::BrokerCore::new(temp.path().join("broker"))),
+            "turn-fixture",
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("ws://{}", listener.local_addr().unwrap());
+        let _server = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            broker.serve(listener).await
+        }));
+        let proxy = Arc::new(bamboo_broker::McpProxyExecutor::deferred(
+            &endpoint,
+            "test-worker#mcp",
+            None,
+            "turn-fixture",
+            "test-host",
+            std::time::Duration::from_secs(5),
+        ));
+        let host = Arc::new(HostTools(provider.clone()));
+        let _service = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+            bamboo_broker::serve_mcp_proxy(
+                &endpoint,
+                bamboo_subagent::AgentRef {
+                    session_id: "test-host".into(),
+                    role: None,
+                },
+                "turn-fixture",
+                host,
+                Default::default(),
+            )
+            .await
+        }));
+        executor.mcp_proxy = Some(proxy.clone());
+        executor.run_tools = Some(Arc::new(bamboo_mcp::executor::CompositeToolExecutor::new(
+            Arc::new(NoTools),
+            proxy,
+        )));
+        for (i, expected) in [false, true, false].into_iter().enumerate() {
+            let run = protocol_run(&format!("child-{i}"), &format!("turn-{i}"), vec![]);
+            let (outcome, _) = execute_protocol_run(&executor, run).await;
+            assert_eq!(outcome.status, bamboo_subagent::TerminalStatus::Completed);
+            assert_eq!(provider.calls.lock().unwrap().len(), i + 1);
+            assert_eq!(
+                executor
+                    .run_tools
+                    .as_ref()
+                    .unwrap()
+                    .owns_exact_tool("test_lookup"),
+                expected
+            );
         }
     }
 

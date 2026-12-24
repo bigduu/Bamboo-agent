@@ -1148,17 +1148,8 @@ mod tests {
         assert!(!has_workspace_root_provider());
         let session_id = format!("session_{}", uuid::Uuid::new_v4());
 
-        let resolved = workspace_or_process_cwd(Some(&session_id));
-
-        assert_eq!(resolved, std::env::current_dir().unwrap());
-    }
-
-    #[test]
-    fn workspace_or_process_cwd_without_session_id_falls_back_to_cwd() {
-        assert!(!has_workspace_root_provider());
-        assert_eq!(
-            workspace_or_process_cwd(None),
-            std::env::current_dir().unwrap()
-        );
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(workspace_or_process_cwd(Some(&session_id)), cwd);
+        assert_eq!(workspace_or_process_cwd(None), cwd);
     }
 }

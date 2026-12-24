@@ -1874,11 +1874,9 @@ async fn connect_compatibility_write_is_revisioned_and_keeps_omitted_token() {
     // don't clobber a process-global override). An override set here would
     // only apply to the `decrypt` calls below, not the `encrypt` that ran on
     // the blocking pool thread, and the two would silently use different keys.
-    // The encryption key file itself is already stable for this whole test
-    // binary process (`bamboo_dir()`'s "first call wins" OnceLock — see
-    // `paths::tests::test_init_bamboo_dir_first_call_wins`), so plain
-    // `encryption::decrypt` here round-trips correctly against whatever key
-    // the blocking-thread `encrypt` used.
+    // Both threads use the same key file as long as the Bamboo data directory
+    // stays stable. After init_bamboo_dir, bamboo_dir returns that process-wide
+    // path. Before initialization it resolves the environment on each call.
     let temp_dir = tempdir().expect("temp dir should be created");
     let state = AppState::new(temp_dir.path().to_path_buf())
         .await

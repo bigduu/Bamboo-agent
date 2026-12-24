@@ -593,47 +593,38 @@ mod tests {
     }
 
     #[test]
-    fn heuristic_counter_counts_user_message() {
-        let counter = HeuristicTokenCounter::default();
-        let message = Message::user("Hello, world!");
+    fn both_counters_charge_for_message_content_and_tool_fields() {
+        let heuristic = HeuristicTokenCounter::default();
+        let bpe = TiktokenTokenCounter::default();
+        let long = "one two three ".repeat(12);
+        for counter in [&heuristic as &dyn TokenCounter, &bpe] {
+            assert_eq!(counter.count_message(&Message::user("")), 10);
+            let text = counter.count_text(&long);
+            assert!(text > 0);
+            assert_eq!(counter.count_message(&Message::user(&long)), 10 + text);
 
-        let tokens = counter.count_message(&message);
-        // Should include content + metadata overhead (10)
-        assert!(
-            tokens >= 10,
-            "Expected at least 10 tokens (content + metadata), got {}",
-            tokens
-        );
-    }
-
-    #[test]
-    fn heuristic_counter_counts_tool_calls() {
-        let counter = HeuristicTokenCounter::default();
-
-        let tool_call = ToolCall {
-            id: "call_123".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "search".to_string(),
-                arguments: r#"{"query":"test"}"#.to_string(),
-            },
-        };
-
-        let message = Message::assistant("Let me search", Some(vec![tool_call]));
-
-        let tokens = counter.count_message(&message);
-        // Should include content + tool call (id + name + args) + metadata
-        assert!(tokens >= 15, "Expected at least 15 tokens, got {}", tokens);
-    }
-
-    #[test]
-    fn heuristic_counter_counts_tool_result() {
-        let counter = HeuristicTokenCounter::default();
-        let message = Message::tool_result("call_123", "Search results here");
-
-        let tokens = counter.count_message(&message);
-        // Should include content + tool_call_id + metadata
-        assert!(tokens >= 15, "Expected at least 15 tokens, got {}", tokens);
+            let call_tokens = |id: &str, name: &str, args: &str| {
+                let call = ToolCall {
+                    id: id.into(),
+                    tool_type: "function".into(),
+                    function: FunctionCall {
+                        name: name.into(),
+                        arguments: args.into(),
+                    },
+                };
+                counter.count_message(&Message::assistant("search", Some(vec![call])))
+            };
+            let base = call_tokens("id", "read", "{}");
+            assert!(base > counter.count_message(&Message::assistant("search", None)));
+            assert!(call_tokens(&long, "read", "{}") > base);
+            assert!(call_tokens("id", &long, "{}") > base);
+            let args = serde_json::json!({"query":long}).to_string();
+            assert!(call_tokens("id", "read", &args) > base);
+            assert!(
+                counter.count_message(&Message::tool_result(&long, "ok"))
+                    > counter.count_message(&Message::tool_result("id", "ok"))
+            );
+        }
     }
 
     #[test]
@@ -646,9 +637,7 @@ mod tests {
         ];
 
         let total = counter.count_messages(&messages);
-        let sum: u32 = messages.iter().map(|m| counter.count_message(m)).sum();
-
-        assert_eq!(total, sum);
+        assert_eq!(total, 40);
     }
 
     #[test]
@@ -768,44 +757,6 @@ mod tests {
             "Expected 2-8 tokens, got {}",
             tokens
         );
-    }
-
-    #[test]
-    fn tiktoken_counter_counts_user_message() {
-        let counter = TiktokenTokenCounter::default();
-        let message = Message::user("Hello, world!");
-        let tokens = counter.count_message(&message);
-        // Should include content + metadata overhead (10)
-        assert!(tokens >= 10, "Expected at least 10 tokens, got {}", tokens);
-    }
-
-    #[test]
-    fn tiktoken_counter_counts_tool_calls() {
-        let counter = TiktokenTokenCounter::default();
-        let tool_call = ToolCall {
-            id: "call_123".to_string(),
-            tool_type: "function".to_string(),
-            function: FunctionCall {
-                name: "search".to_string(),
-                arguments: r#"{"query":"test"}"#.to_string(),
-            },
-        };
-        let message = Message::assistant("Let me search", Some(vec![tool_call]));
-        let tokens = counter.count_message(&message);
-        assert!(tokens >= 15, "Expected at least 15 tokens, got {}", tokens);
-    }
-
-    #[test]
-    fn tiktoken_counter_more_accurate_than_heuristic() {
-        let heuristic = HeuristicTokenCounter::default();
-        let tiktoken = TiktokenTokenCounter::default();
-
-        let text = "The quick brown fox jumps over the lazy dog.";
-        let h_tokens = heuristic.count_text(text);
-        let t_tokens = tiktoken.count_text(text);
-
-        // Both should produce reasonable counts
-        assert!(h_tokens > 0 && t_tokens > 0);
     }
 
     #[test]

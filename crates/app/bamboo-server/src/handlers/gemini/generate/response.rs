@@ -50,6 +50,7 @@ fn tool_call_part(tool_call: ToolCall) -> GeminiPart {
         inline_data: None,
         file_data: None,
         function_call: Some(GeminiFunctionCall {
+            id: Some(tool_call.id),
             name: tool_call.function.name,
             args,
         }),

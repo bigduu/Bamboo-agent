@@ -173,14 +173,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_tool_name() {
+    fn schema_caps_the_batch_at_the_replay_ledger_limit() {
         let tool = RequestPermissionsTool::new();
         assert_eq!(tool.name(), "request_permissions");
-    }
-
-    #[test]
-    fn schema_caps_the_batch_at_the_replay_ledger_limit() {
-        let schema = RequestPermissionsTool::new().parameters_schema();
+        let schema = tool.parameters_schema();
         assert_eq!(
             schema["properties"]["permissions"]["maxItems"],
             MAX_PROACTIVE_PERMISSION_BATCH

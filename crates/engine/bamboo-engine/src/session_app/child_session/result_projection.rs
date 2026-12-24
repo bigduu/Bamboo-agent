@@ -36,6 +36,38 @@ pub(crate) fn child_result_identity(
         "optional_source_count":binding.payload.sources.iter().filter(|s|!s.required).count()})
 }
 
+pub(crate) const SHORT_ANSWER_BYTES: usize = 512;
+
+/// Extra observations on a member's result are limited to live, ordinary
+/// direct ownership. This predicate alone grants no transcript access.
+pub(crate) fn observable_member(parent: &Session, child: &Session) -> bool {
+    child.parent_created_at == Some(parent.created_at)
+        && super::owned_tree::edge(
+            parent,
+            child,
+            &parent.root_session_id,
+            parent.project_id_meta().as_deref(),
+        )
+        .is_ok()
+        && !parent
+            .supervisor_management
+            .as_ref()
+            .is_some_and(|s| s.classifies_observer(parent, child))
+        && matches!(
+            child.subagent_type().as_deref(),
+            Some("worker" | "explorer")
+        )
+        && super::named_profile::validate_named_profile(child).is_ok()
+        && ordinary_result_contract(child)
+        && !child
+            .metadata
+            .contains_key(crate::ticket_runtime::TICKET_DISPATCH_KEY)
+        && !child
+            .metadata
+            .contains_key(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)
+        && !child.metadata.contains_key("lifecycle")
+}
+
 pub(crate) fn ordinary_completed_child(child: &Session) -> bool {
     child.last_run_status().as_deref() == Some("completed") && ordinary_result_contract(child)
 }
@@ -44,6 +76,114 @@ pub(crate) fn ordinary_result_contract(child: &Session) -> bool {
     child.subagent_type().as_deref() != Some("guardian")
         && !super::planner_artifact::uses_artifact_contract(child)
         && !super::named_profile::is_ticket_creator(child)
+}
+
+pub(crate) const MAX_READ_RECEIPT_BYTES: usize = 64 * 1024;
+
+/// The caller validates the committed source and parent. The Host can attest
+/// to the adjacent Read, never the relevance, freshness or truth of the reply.
+fn read_before_answer(
+    parent: &Session,
+    child: &Session,
+    source: &crate::execution::ChildCompletionSource,
+) -> bool {
+    use super::super::child_completion_coordinator::READ_ACTIVATION;
+    use bamboo_domain::Role;
+    let [.., request, receipt, answer] = child.messages.as_slice() else {
+        return false;
+    };
+    let Some([call]) = request.tool_calls.as_deref() else {
+        return false;
+    };
+    let Some(meta) = receipt.metadata.as_ref() else {
+        return false;
+    };
+    source.status == "completed"
+        && source.error_sha256.is_none()
+        && source.child_session_id == child.id
+        && source.parent_session_id == parent.id
+        && !source.activation_run_id.is_empty()
+        && request.role == Role::Assistant
+        && call.function.name == "Read"
+        && !call.id.is_empty()
+        && call.function.arguments.len() <= 16 * 1024
+        && unique_json(&call.function.arguments).is_ok_and(|args| {
+            args["file_path"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty())
+                && args["limit"].is_null()
+                && (args["offset"].is_null() || args["offset"] == 0)
+        })
+        && receipt.role == Role::Tool
+        && receipt.content.len() <= MAX_READ_RECEIPT_BYTES
+        && !receipt.content.trim().is_empty()
+        && receipt.content != "[Binary file omitted]"
+        && !receipt
+            .content
+            .lines()
+            .any(|line| line.starts_with("[TRUNCATED]"))
+        && receipt.content_parts.as_ref().is_none_or(Vec::is_empty)
+        && receipt.tool_call_id.as_ref() == Some(&call.id)
+        && receipt.tool_success == Some(true)
+        && meta["tool_name"] == "Read"
+        && meta["success"] == true
+        && meta[READ_ACTIVATION] == source.activation_run_id
+        && child.host_run_id() == Some(source.activation_run_id.as_str())
+        && child.host_run_matches_launch()
+        && !child.has_runtime_wait()
+        && child.last_run_error().is_none()
+        && !child.is_child_launch_cancelled(child.child_launch_generation())
+        && [request, receipt].iter().all(|m| {
+            !m.compressed && m.compressed_by_event_id.is_none() && m.compression_level == 0
+        })
+        && answer.role == Role::Assistant
+        && answer.content.len() <= SHORT_ANSWER_BYTES
+        && source.result_message_id.as_ref() == Some(&answer.id)
+        && plain_child_report_message(answer)
+        && bamboo_domain::SessionCallerReference::from(parent).is_ordinary_root()
+        && !parent.is_project_manager_session()
+        && observable_member(parent, child)
+}
+
+/// Only Host facts are emitted here. The ordinal counts every sibling call
+/// in the dispatch, in model order. It carries neither arguments nor paths.
+pub(crate) fn read_observation(
+    parent: &Session,
+    child: &Session,
+    source: &crate::execution::ChildCompletionSource,
+) -> Option<Value> {
+    if !read_before_answer(parent, child, source) {
+        return None;
+    }
+    let mut evidence = json!({"read_succeeded":true});
+    if let Some((index, total)) = super::terminal_wait::batch_position(parent, child) {
+        evidence["call_in_batch"] = json!(index);
+        evidence["batch_size"] = json!(total);
+    }
+    Some(evidence)
+}
+
+/// A short label, count or boolean may also be a valid JSON scalar. Keep
+/// its original bytes as unstructured, untrusted text only with a current
+/// Read receipt. Never rescue null, containers or a malformed report.
+fn scalar_read_reply(parent: &Session, child: &Session, message: &Message) -> bool {
+    use crate::execution::ChildCompletionSource;
+    if message.content.len() > SHORT_ANSWER_BYTES {
+        return false;
+    }
+    let scalar = match serde_json::from_str::<Value>(&message.content) {
+        Ok(Value::Number(_) | Value::Bool(_)) => true,
+        Ok(Value::String(s)) => {
+            !s.trim().is_empty() && !s.trim_start().starts_with(['{', '[', '`'])
+        }
+        _ => false,
+    };
+    scalar
+        && ChildCompletionSource::from_committed_session(child).is_some_and(|source| {
+            source.matches_parent(child, parent)
+                && child.messages.last() == Some(message)
+                && read_before_answer(parent, child, &source)
+        })
 }
 
 /// A cursor identifies one final answer. It grants no access. Every read
@@ -80,11 +220,16 @@ fn with_result_identity(mut result: Value, child: &Session, message: &Message) -
 }
 
 pub(crate) fn project_child_message(
+    parent: &Session,
     child: &Session,
     message: &Message,
     observation: Value,
 ) -> Value {
-    let projection = project_child_content(child, message, observation);
+    let projection = if scalar_read_reply(parent, child, message) {
+        unstructured_reply(&message.content, observation)
+    } else {
+        project_child_content(child, message, observation)
+    };
     with_result_identity(projection, child, message)
 }
 
@@ -143,11 +288,15 @@ fn project_child_report(child: &Session, content: &str, host_observation: Value)
         Ok(report) => json!({"view":"typed_result","version":1,"available":true,
             "child_report":report,"host_observation":host_observation}),
         Err(_) if ordinary_completed_child(child) && is_plain_answer(content) => {
-            json!({"view":"typed_result","version":1,"available":true,
-                "format":"unstructured","child_text":content,"host_observation":host_observation})
+            unstructured_reply(content, host_observation)
         }
         Err(problem) => problem.projection(),
     }
+}
+
+fn unstructured_reply(content: &str, host_observation: Value) -> Value {
+    json!({"view":"typed_result","version":1,"available":true,
+        "format":"unstructured","child_text":content,"host_observation":host_observation})
 }
 
 fn is_plain_answer(content: &str) -> bool {

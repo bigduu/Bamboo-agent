@@ -363,20 +363,8 @@ fn compress_plain_git_text(text: &str) -> CompressionResult {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::make_bash_json;
     use super::*;
-
-    fn make_bash_json(cmd: &str, stdout: &str, stderr: &str, exit_code: i64) -> String {
-        serde_json::json!({
-            "command": cmd,
-            "stdout": stdout,
-            "stderr": stderr,
-            "exit_code": exit_code,
-            "timed_out": false,
-            "stdout_truncated": false,
-            "stderr_truncated": false,
-        })
-        .to_string()
-    }
 
     fn pad(s: &str) -> String {
         format!("{}{}", s, "x".repeat(MIN_COMPRESS_LEN))
@@ -416,7 +404,7 @@ Untracked files:
         assert!(result.was_compressed);
         assert!(result.compressed.contains("feature/foo"));
         // Should have compact counts
-        assert!(result.compressed.contains("2M") || result.compressed.contains("M"));
+        assert!(result.compressed.contains("2M 1?"));
     }
 
     // ── git diff ──
@@ -478,11 +466,4 @@ Untracked files:
     }
 
     // ── Fallback ──
-
-    #[test]
-    fn short_output_not_compressed() {
-        let input = make_bash_json("git status", "On branch main\nclean", "", 0);
-        let result = compress(&input, CompressionTier::Standard);
-        assert!(!result.was_compressed);
-    }
 }

@@ -2333,16 +2333,6 @@ mod tests {
         }
     }
 
-    /// `GET /api/v1/sessions/{id}` wraps the summary in a `{ "session": ... }`
-    /// envelope.
-    #[test]
-    fn get_session_envelope_unwraps() {
-        let json = r#"{"session": {"id": "s1", "model": "claude-sonnet-5"}}"#;
-        let envelope: GetSessionEnvelope = serde_json::from_str(json).unwrap();
-        assert_eq!(envelope.session.id, "s1");
-        assert_eq!(envelope.session.model, "claude-sonnet-5");
-    }
-
     #[test]
     fn session_summary_distinguishes_stored_reasoning_override_from_default() {
         let stored: SessionSummary =

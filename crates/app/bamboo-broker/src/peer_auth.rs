@@ -161,6 +161,10 @@ impl CapturedPeer {
             Ok(())
         }
     }
+    pub(crate) fn permits_fenced_run(&self, mailbox: &str) -> bool {
+        self.destination(mailbox, InboxKind::FencedRun)
+    }
+
     fn destination(&self, to: &str, kind: InboxKind) -> bool {
         mailbox_identifier(to)
             && self
@@ -197,7 +201,8 @@ impl CapturedPeer {
                     && identifier(correlation_id.as_str())
                     && self.peer.cancel.contains(to)
             }
-            ClientFrame::ListConnected { role } => {
+            ClientFrame::ListConnected { role }
+            | ClientFrame::ListFencedRunDestinations { role } => {
                 identifier(role) && self.peer.presence.contains(role)
             }
             ClientFrame::ObserveHost {

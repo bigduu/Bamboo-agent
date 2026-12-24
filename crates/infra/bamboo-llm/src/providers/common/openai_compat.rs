@@ -889,52 +889,26 @@ mod tests {
     }
 
     #[test]
-    fn build_openai_compat_body_preserves_max_reasoning_effort() {
-        let body = super::build_openai_compat_body(
-            "gpt-5.6-sol",
-            &[],
-            &[],
-            None,
-            Some(32_000),
-            Some(bamboo_domain::ReasoningEffort::Max),
-            None,
-        );
-
-        assert_eq!(body["reasoning_effort"], "max");
-        assert_eq!(body["max_completion_tokens"], 32_000);
-        assert!(body.get("max_tokens").is_none());
-    }
-
-    #[test]
-    fn build_openai_compat_body_sends_explicit_none_reasoning_effort() {
-        let body = super::build_openai_compat_body(
-            "gpt-5.6-sol",
-            &[],
-            &[],
-            None,
-            Some(32_000),
-            Some(bamboo_domain::ReasoningEffort::Disabled),
-            None,
-        );
-
-        assert_eq!(body["reasoning_effort"], "none");
-    }
-
-    #[test]
-    fn build_openai_compat_body_preserves_max_for_legacy_model_names() {
-        let body = super::build_openai_compat_body(
-            "gpt-4o",
-            &[],
-            &[],
-            None,
-            Some(16_384),
-            Some(bamboo_domain::ReasoningEffort::Max),
-            None,
-        );
-
-        assert_eq!(body["reasoning_effort"], "max");
-        assert_eq!(body["max_completion_tokens"], 16_384);
-        assert!(body.get("max_tokens").is_none());
+    fn build_openai_compat_body_sends_explicit_reasoning_effort_and_limit() {
+        use bamboo_domain::ReasoningEffort;
+        for (model, limit, effort, expected) in [
+            ("gpt-5.6-sol", 32_000, ReasoningEffort::Max, "max"),
+            ("gpt-5.6-sol", 32_000, ReasoningEffort::Disabled, "none"),
+            ("gpt-4o", 16_384, ReasoningEffort::Max, "max"),
+        ] {
+            let body = super::build_openai_compat_body(
+                model,
+                &[],
+                &[],
+                None,
+                Some(limit),
+                Some(effort),
+                None,
+            );
+            assert_eq!(body["reasoning_effort"], expected, "{model}");
+            assert_eq!(body["max_completion_tokens"], limit, "{model}");
+            assert!(body.get("max_tokens").is_none(), "{model}");
+        }
     }
 
     #[test]
@@ -1286,8 +1260,10 @@ mod tests {
                 assert_eq!(calls.len(), 2);
                 assert_eq!(calls[0].0, 0);
                 assert_eq!(calls[0].1.id, "call_a");
+                assert_eq!(calls[0].1.function.name, "a");
                 assert_eq!(calls[1].0, 1);
                 assert_eq!(calls[1].1.id, "call_b");
+                assert_eq!(calls[1].1.function.name, "b");
             }
             other => panic!("expected LLMChunk::ToolCallsIndexed, got {other:?}"),
         }

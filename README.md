@@ -138,6 +138,17 @@ flowchart LR
 
 [Architecture guide](./docs/architecture.md)
 
+### Tool discovery
+
+If a deferred tool changes, the model must discover it again before using it.
+Bamboo checks the full definition, including constraints that OpenAI Responses
+may omit. Old searches can still appear in conversation history. A scoped
+Skill or Workflow result cannot unlock a broader tool.
+
+Bamboo saves OpenAI client discovery evidence locally in the same transcript
+item. Only the provider payload goes to the model. Older versions may reject
+new records when checking their IDs. Back up sessions before downgrading.
+
 ## Docs
 
 [Build from source](./docs/guides/GETTING_STARTED.md#build-from-source) · [Configuration](./docs/config-reference.md) · [Deployment](./docs/guides/DEPLOY.md)

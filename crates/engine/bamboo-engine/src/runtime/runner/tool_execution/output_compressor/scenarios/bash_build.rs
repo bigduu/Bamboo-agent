@@ -1120,24 +1120,8 @@ fn compress_plain_build_text(text: &str) -> CompressionResult {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::make_bash_json;
     use super::*;
-
-    fn make_bash_json(stdout: &str, stderr: &str, exit_code: i64) -> String {
-        make_bash_json_cmd("cargo check", stdout, stderr, exit_code)
-    }
-
-    fn make_bash_json_cmd(cmd: &str, stdout: &str, stderr: &str, exit_code: i64) -> String {
-        serde_json::json!({
-            "command": cmd,
-            "stdout": stdout,
-            "stderr": stderr,
-            "exit_code": exit_code,
-            "timed_out": false,
-            "stdout_truncated": false,
-            "stderr_truncated": false,
-        })
-        .to_string()
-    }
 
     fn pad(s: &str) -> String {
         format!("{}{}", s, "x".repeat(MIN_COMPRESS_LEN))
@@ -1148,7 +1132,7 @@ mod tests {
     #[test]
     fn rust_clean_build() {
         let stderr = &pad("   Compiling foo v0.1.0\n   Compiling bar v0.2.0\n    Checking baz v0.3.0\n    Finished dev [unoptimized + debuginfo] target(s) in 2.34s\n");
-        let input = make_bash_json("", stderr, 0);
+        let input = make_bash_json("cargo check", "", stderr, 0);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ Build clean"));
@@ -1167,7 +1151,7 @@ warning: unused variable `x`
 
     Finished dev [unoptimized + debuginfo] target(s)
 ");
-        let input = make_bash_json("", stderr, 0);
+        let input = make_bash_json("cargo check", "", stderr, 0);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("⚠️"));
@@ -1186,27 +1170,18 @@ error[E0308]: mismatched types
 
 error: could not compile `foo` (bin \"foo\") due to 1 previous error
 ");
-        let input = make_bash_json("", stderr, 1);
+        let input = make_bash_json("cargo check", "", stderr, 1);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌"));
         assert!(result.compressed.contains("error"));
-        assert!(result.compressed.contains("E0308"));
+        let json: serde_json::Value = serde_json::from_str(&result.compressed).unwrap();
+        let stderr = json["stderr"].as_str().unwrap();
+        assert!(stderr.contains("error[E0308]: mismatched types"));
+        assert!(stderr.contains("src/main.rs:5:12"));
     }
 
     // ── tsc ──
-
-    #[test]
-    fn tsc_no_errors() {
-        // tsc with no errors typically has no output and exit_code 0
-        // But if there's enough volume to trigger compression:
-        let stdout = &pad("");
-        let input = make_bash_json(stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
-        // Below threshold or no tsc patterns → falls through to generic
-        // This is expected behavior
-        assert!(!result.compressed.is_empty());
-    }
 
     #[test]
     fn tsc_errors() {
@@ -1217,7 +1192,7 @@ src/utils.ts(3,1): error TS1005: ';' expected.
 
 Found 3 errors in 2 files.
 ");
-        let input = make_bash_json(stdout, "", 1);
+        let input = make_bash_json("tsc", stdout, "", 1);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ tsc: 3 errors"));
@@ -1239,7 +1214,7 @@ Found 3 errors in 2 files.
 
 ✖ 3 problems (2 errors, 1 warning)
 ");
-        let input = make_bash_json(stdout, "", 1);
+        let input = make_bash_json("eslint", stdout, "", 1);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("error"));
@@ -1247,13 +1222,6 @@ Found 3 errors in 2 files.
     }
 
     // ── Fallback ──
-
-    #[test]
-    fn short_output_not_compressed() {
-        let input = make_bash_json("ok", "", 0);
-        let result = compress(&input, CompressionTier::Standard);
-        assert!(!result.was_compressed);
-    }
 
     #[test]
     fn plain_text_fallback() {
@@ -1297,7 +1265,7 @@ Found 3 errors in 2 files.
 [INFO] Finished at: 2024-01-15T10:30:00Z
 [INFO] ------------------------------------------------------------------------
 ");
-        let input = make_bash_json_cmd("mvn clean install", stdout, "", 0);
+        let input = make_bash_json("mvn clean install", stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed, "Maven output should be compressed");
         assert!(result.compressed.contains("✅ Maven BUILD SUCCESS"));
@@ -1329,7 +1297,7 @@ Found 3 errors in 2 files.
 [INFO] ------------------------------------------------------------------------
 [INFO] Total time:  3.456 s
 ");
-        let input = make_bash_json_cmd("mvn compile", stdout, "", 1);
+        let input = make_bash_json("mvn compile", stdout, "", 1);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ Maven BUILD FAILURE"));
@@ -1362,7 +1330,7 @@ Found 3 errors in 2 files.
         stdout.push_str("[INFO] BUILD SUCCESS\n");
         stdout.push_str("[INFO] Total time:  45.678 s\n");
 
-        let input = make_bash_json_cmd("mvn clean install", &stdout, "", 0);
+        let input = make_bash_json("mvn clean install", &stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ Maven BUILD SUCCESS"));
@@ -1384,7 +1352,7 @@ Tests run: 35, Failures: 2, Errors: 1, Skipped: 0
 [INFO] Total time:  8.123 s
 [ERROR] There are test failures.
 ");
-        let input = make_bash_json_cmd("mvn test", stdout, "", 1);
+        let input = make_bash_json("mvn test", stdout, "", 1);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ Maven BUILD FAILURE"));
@@ -1413,7 +1381,7 @@ Tests run: 35, Failures: 2, Errors: 1, Skipped: 0
 BUILD SUCCESSFUL in 12s
 8 actionable tasks: 8 executed
 ");
-        let input = make_bash_json_cmd("gradle build", stdout, "", 0);
+        let input = make_bash_json("gradle build", stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ Gradle BUILD SUCCESSFUL"));
@@ -1435,7 +1403,7 @@ FAILURE: Build failed with an exception.
 BUILD FAILED in 5s
 2 actionable tasks: 1 executed, 1 failed
 ");
-        let input = make_bash_json_cmd("./gradlew build", stdout, "", 1);
+        let input = make_bash_json("./gradlew build", stdout, "", 1);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ Gradle BUILD FAILED"));
@@ -1457,7 +1425,7 @@ BUILD FAILED in 5s
         stdout.push_str("BUILD SUCCESSFUL in 20s\n");
         stdout.push_str("2 actionable tasks: 2 executed\n");
 
-        let input = make_bash_json_cmd("gradle build", &stdout, "", 0);
+        let input = make_bash_json("gradle build", &stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ Gradle BUILD SUCCESSFUL"));
@@ -1494,7 +1462,7 @@ Step 8/8 : CMD [\"node\", \"dist/index.js\"]
 Successfully built eee555fff666
 Successfully tagged myapp:latest
 ");
-        let input = make_bash_json_cmd("docker build -t myapp:latest .", stdout, "", 0);
+        let input = make_bash_json("docker build -t myapp:latest .", stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result
@@ -1524,7 +1492,7 @@ Step 2/5 : WORKDIR /app
 Step 3/5 : RUN apt-get install -y missing-package
 The command '/bin/sh -c apt-get install -y missing-package' returned a non-zero code: 100
 ");
-        let input = make_bash_json_cmd("docker build .", stdout, "", 1);
+        let input = make_bash_json("docker build .", stdout, "", 1);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ Docker build failed"));
@@ -1550,7 +1518,7 @@ Build succeeded.
 
 Time Elapsed 00:00:03.45
 ");
-        let input = make_bash_json_cmd("dotnet build", stdout, "", 0);
+        let input = make_bash_json("dotnet build", stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ dotnet build succeeded"));
@@ -1570,7 +1538,7 @@ Build FAILED.
     1 Warning(s)
     1 Error(s)
 ");
-        let input = make_bash_json_cmd("dotnet build", stdout, "", 1);
+        let input = make_bash_json("dotnet build", stdout, "", 1);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ dotnet build FAILED"));
@@ -1612,7 +1580,7 @@ Terraform will perform the following actions:
 
 Plan: 2 to add, 1 to change, 0 to destroy.
 ");
-        let input = make_bash_json_cmd("terraform plan", stdout, "", 0);
+        let input = make_bash_json("terraform plan", stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result
@@ -1642,7 +1610,7 @@ aws_s3_bucket.data: Creation complete after 2s [id=my-data-bucket]
 
 Apply complete! Resources: 2 added, 0 changed, 0 destroyed.
 ");
-        let input = make_bash_json_cmd("terraform apply -auto-approve", stdout, "", 0);
+        let input = make_bash_json("terraform apply -auto-approve", stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result
@@ -1657,7 +1625,7 @@ No changes. Your infrastructure matches the configuration.
 
 Plan: 0 to add, 0 to change, 0 to destroy.
 ");
-        let input = make_bash_json_cmd("terraform plan", stdout, "", 0);
+        let input = make_bash_json("terraform plan", stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ Terraform plan: no changes"));
@@ -1684,75 +1652,15 @@ warning: dead code
     // ── Edge cases ──
 
     #[test]
-    fn empty_build_output_not_compressed() {
-        let input = make_bash_json_cmd("cargo check", "", "", 0);
-        let result = compress(&input, CompressionTier::Standard);
-        assert!(!result.was_compressed);
-    }
-
-    #[test]
-    fn build_no_warnings_no_errors_clean() {
-        let stderr = &pad("\
-   Compiling my-crate v0.1.0
-   Checking my-crate v0.1.0
-    Finished dev [unoptimized + debuginfo] target(s) in 2.34s
-");
-        let input = make_bash_json_cmd("cargo check", "", stderr, 0);
-        let result = compress(&input, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        assert!(result.compressed.contains("Build clean"));
-    }
-
-    #[test]
-    fn count_rust_warnings_empty() {
-        let result = count_rust_warnings("no warnings here");
-        assert!(result.is_empty());
-    }
-
-    #[test]
-    fn count_rust_warnings_single_warning() {
-        let result = count_rust_warnings("warning: unused variable `x`");
-        assert!(result.contains("unused variable `x`"));
-        // Single warning should NOT have (×N)
-        assert!(!result.contains("(×"));
-    }
-
-    #[test]
-    fn warnings_grouped_all_same() {
-        let stderr = "\
-warning: unused variable `x`
-warning: unused variable `x`
-warning: unused variable `x`
-warning: unused variable `x`
-warning: unused variable `x`
-";
-        let result = count_rust_warnings(stderr);
-        assert!(result.contains("unused variable `x` (×5)"));
-        // Should appear only once
-        assert_eq!(result.matches("unused variable").count(), 1);
-    }
-
-    #[test]
-    fn build_with_errors_preserves_error_context() {
-        let stderr = &pad("\
-error[E0425]: cannot find value `x` in this scope
-  --> src/main.rs:4:5
-   |
-4  |     x
-   |     ^ not found in this scope
-
-error: aborting due to 1 previous error
-");
-        let input = make_bash_json_cmd("cargo check", "", stderr, 1);
-        let result = compress(&input, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        let parsed: serde_json::Value = serde_json::from_str(&result.compressed).unwrap();
-        // The error summary is stored in the JSON envelope
-        let output = format!(
-            "{} {}",
-            parsed["stdout"].as_str().unwrap_or(""),
-            parsed["stderr"].as_str().unwrap_or("")
-        );
-        assert!(output.contains("error") || output.contains("Error") || output.contains("❌"));
+    fn count_rust_warnings_by_multiplicity() {
+        assert!(count_rust_warnings("no warnings here").is_empty());
+        for count in [1, 5] {
+            let result = count_rust_warnings(&"warning: unused variable `x`\n".repeat(count));
+            assert_eq!(result.matches("unused variable `x`").count(), 1);
+            assert_eq!(result.contains("(×"), count > 1);
+            if count > 1 {
+                assert!(result.contains("unused variable `x` (×5)"));
+            }
+        }
     }
 }

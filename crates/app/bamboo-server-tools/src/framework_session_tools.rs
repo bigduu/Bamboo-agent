@@ -358,6 +358,9 @@ impl ToolExecutor for ProvenSessionTools {
     fn tool_guidance(&self) -> Option<String> {
         self.inner.tool_guidance()
     }
+    fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
+        self.inner.tool_guidance_for(exposed)
+    }
 }
 
 struct UnconfiguredRootCreator;

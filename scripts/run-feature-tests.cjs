@@ -645,7 +645,31 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // packages-0 (Storage). Feature gates and additive cases are unchanged.
 // #4640 borrows skill candidates in the existing default Skills owner.
 // Feature expressions and additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "9884b10b99de9ab9ae63a5bb009e224a9f08aacc3e01b3f04f477c6b9bc3e18a";
+// #4718 exposes client search policy on the existing OpenAI provider.
+// The default LLM and Engine tests retain ownership. Feature gates are unchanged.
+// #3914 changes compact chat routing in packages-4. The test-utils gates
+// stay unchanged. server-settings checks target privacy and server-app-state
+// checks live Child corrections. No additive cases change.
+// #4724 covers compact terminal waits in the default Engine and Server Tools
+// suites. The SubAgent test-utils gates and additive cases are unchanged.
+// #4741 covers lesson corrections under existing default Engine, Tools,
+// Memory and Server tests. Feature gates and additive contexts are unchanged.
+// #4744 changes v2.rs under its existing test-utils fingerprint. The new
+// case belongs to default storage, native observation tests to default tools
+// and engine. No feature-only cases or additive shard changes.
+// #4742 keeps lesson exposure and wire regressions in default Engine
+// (packages-3), LLM (packages-2) and Memory (packages-0). Metrics stays
+// in packages-0. No feature gates or additive cases change.
+// #3800 checks directed mentions in the owned Inbox. The Storage feature
+// gates and additive cases are unchanged. Storage and Server cover the
+// ordered prefix and the held-provider boundary in default tests.
+// #4745 keeps retrieval and prompt-cache coverage in default Compression
+// (packages-0). The local-minilm gate and additive cases are unchanged.
+// #4768 keeps team observation and request draft tests under the default
+// Engine owner. No feature expressions or additive cases change.
+// #4788 keeps search and Task retry coverage in default Storage (packages-0).
+// The test-utils gates and additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "49e2f0009a140e653d07cc998ebbe0b469eff34fbd37b6d3e409f543b2ce9f35";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

@@ -12,6 +12,7 @@ use bamboo_llm::{CacheTtl, PromptCachePlan};
 use sha2::{Digest, Sha256};
 
 use crate::runtime::runner::prompt_context::append_core_agent_directives;
+use crate::runtime::runner::session_setup::prompt_setup::StablePromptFrame;
 
 // Bound the source size as well as the number of retained entries. Larger
 // heads still render in full and take the uncached path.
@@ -90,9 +91,7 @@ impl FrameManager {
         session: &Session,
         model: &str,
         provider: Option<&str>,
-        base: &str,
-        core: &str,
-        guide: &str,
+        frame: &StablePromptFrame,
     ) -> Arc<CompiledHead> {
         let mut hash = Sha256::new();
         hash.update(b"bamboo/compiled-head/v1");
@@ -101,9 +100,9 @@ impl FrameManager {
             session.id.as_str(),
             model,
             provider.unwrap_or_default(),
-            base,
-            core,
-            guide,
+            &frame.base,
+            &frame.core_directives,
+            &frame.tool_guide,
         ] {
             hash.update((part.len() as u64).to_be_bytes());
             hash.update(part.as_bytes());
@@ -113,20 +112,21 @@ impl FrameManager {
         if let Some(head) = slot.as_ref().filter(|head| head.key == key) {
             return head.clone();
         }
-        let head = Arc::new(CompiledHead::compile(key, base, core, guide));
-        *slot = (base.len() + core.len() + guide.len() <= MAX_SOURCE_BYTES).then(|| head.clone());
+        let head = Arc::new(CompiledHead::compile(key, frame));
+        let bytes = frame.base.len() + frame.core_directives.len() + frame.tool_guide.len();
+        *slot = (bytes <= MAX_SOURCE_BYTES).then(|| head.clone());
         head
     }
 }
 
 impl CompiledHead {
-    fn compile(key: [u8; 32], base: &str, core: &str, guide: &str) -> Self {
+    fn compile(key: [u8; 32], frame: &StablePromptFrame) -> Self {
         let mut blocks = [
-            ("base", ContextBlockType::Base, base.to_owned()),
+            ("base", ContextBlockType::Base, frame.base.clone()),
             (
                 "core_directives",
                 ContextBlockType::CoreDirectives,
-                append_core_agent_directives("", core),
+                append_core_agent_directives("", &frame.core_directives),
             ),
         ]
         .into_iter()
@@ -140,13 +140,13 @@ impl CompiledHead {
             .map(|block| block.text.as_str())
             .collect::<Vec<_>>()
             .join("\n\n");
-        let guide = (!guide.trim().is_empty()).then(|| {
+        let guide = (!frame.tool_guide.trim().is_empty()).then(|| {
             ContextBlock::new(
                 ContextBlockType::ToolGuide,
                 ContextBlockPriority::High,
                 ContextBlockStability::SessionStable,
                 "Tool & Connected-Server Guide",
-                guide,
+                frame.tool_guide.as_str(),
             )
             .render_runtime_context_message()
         });
@@ -184,8 +184,13 @@ mod tests {
     fn frame_manager_reuses_only_the_identical_scoped_head() {
         let manager = FrameManager::default();
         let mut session = Session::new("a", "model");
-        let resolve = |s: &Session, provider, guide| {
-            manager.resolve(s, "model", Some(provider), "base", "core", guide)
+        let resolve = |s: &Session, provider, guide: &str| {
+            let frame = StablePromptFrame {
+                base: "base".into(),
+                core_directives: "core".into(),
+                tool_guide: guide.into(),
+            };
+            manager.resolve(s, "model", Some(provider), &frame)
         };
         let first = resolve(&session, "one", "guide");
         session.messages.push(Message::user("private history"));

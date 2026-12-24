@@ -1,8 +1,10 @@
 //! Compact Root → direct Child caller; the existing actions remain internal
 //! compatibility routes. This module grants no placement or lifecycle authority.
 
+mod terminal_wait;
 #[cfg(test)]
 mod wait_tests;
+pub(super) use terminal_wait::observe_terminal_wait;
 
 use bamboo_agent_core::tools::{ToolError, ToolOutcome, ToolResult};
 use bamboo_domain::{
@@ -153,6 +155,8 @@ fn invalid(message: &'static str) -> ToolError {
     ToolError::InvalidArguments(message.into())
 }
 
+// Never reveal whether a target exists or which Project it belongs to.
+pub(super) const CHAT_TARGET_HINT: &str = "SubAgent chat targets require a direct Child ActorId. Project Managers use project_manager_work followup_sessions for independent Workers. Supervisors use work_project_manager send to reach the Manager. Use the Ticket for tracked work.";
 pub(super) const WAIT_TARGET_HINT: &str = "SubAgent wait target must be an available direct Child. For commands, use write_stdin with the session_id from exec_command.";
 
 fn delivery_schema() -> Value {
@@ -244,7 +248,7 @@ pub(super) fn description() -> &'static str {
         "Delegate bounded parallel or context-heavy work to durable children. ",
         "Prefer role=explorer for independent read-only investigation. ",
         "For data handoffs, use default workers (omit role) and a fresh team_board key when authorized. ",
-        "Discover team_board when available to check ownership and share findings. ",
+        "Pass assigned paths directly without directory probes or board setup. ",
         "Ordinary Sessions handle simple work directly. ",
         "Trusted Supervisors delegate execution even for simple implementation, retaining orchestration and necessary read-only acquisition. ",
         "Supervisors lacking an authorized worker report the blocker without self-execution or unchanged retries. ",
@@ -262,8 +266,7 @@ pub(super) fn description() -> &'static str {
         "Inspect failed_targets. ",
         "Only reusable_targets are follow-up candidates. ",
         "Use assignments for distinct matches and find another eligible Worker for null targets. ",
-        "Repeat wait to suspend. ",
-        "On wake check Work and results without polling. ",
+        "Wait again only for unfinished work. Use already_delivered results without polling. ",
         "A finished run alone never proves delivery.",
     )
 }
@@ -642,6 +645,13 @@ fn project(projection: Projection, input: &Value) -> Value {
                     .as_array().map_or(0, Vec::len),
             });
             copy_fields(&mut output, input, &["wait_for"]);
+            if input["status"] == "no_active_children" || input["status"] == "already_satisfied" {
+                copy_fields(
+                    &mut output,
+                    input,
+                    &["results", "already_delivered", "partial"],
+                );
+            }
             if input["status"] == "work_available" || input["status"] == "results_available" {
                 copy_fields(
                     &mut output,
@@ -1277,7 +1287,8 @@ pub(super) fn finish(
         // Keep all other argument failures redacted at the facade boundary.
         Err(ToolError::InvalidArguments(message))
             if projection == Projection::Chat
-                && (message == MODEL_NOT_ADMITTED_ERROR
+                && (message == CHAT_TARGET_HINT
+                    || message == MODEL_NOT_ADMITTED_ERROR
                     || message == bamboo_orchestration::work_lifetime::UNSUPPORTED_CHILD_TOTAL
                     || message == bamboo_domain::ChildContextPacketError::Budget.to_string()) =>
         {

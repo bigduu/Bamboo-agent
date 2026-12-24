@@ -20,6 +20,26 @@ use tokio_util::sync::CancellationToken;
 
 use super::config::AgentLoopConfig;
 
+/// Legacy executors supply unscoped text through the original API.
+pub(crate) fn fixed_guidance(text: &'static str) -> Arc<dyn ToolExecutor> {
+    struct Fixed(&'static str);
+    #[async_trait]
+    impl ToolExecutor for Fixed {
+        async fn execute(&self, _: &ToolCall) -> Result<ToolResult, ToolError> {
+            unreachable!()
+        }
+
+        fn list_tools(&self) -> Vec<ToolSchema> {
+            Vec::new()
+        }
+
+        fn tool_guidance(&self) -> Option<String> {
+            Some(self.0.to_owned())
+        }
+    }
+    Arc::new(Fixed(text))
+}
+
 // All tests that mutate the process-wide environment cache share this lock.
 // Only synchronous tests may use the blocking entry points.
 static ENV_CACHE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -163,15 +183,6 @@ fn completed_tool_trace_observation_gate_requires_normal_durable_completion() {
     assert!(!super::runtime::should_observe_completed_tool_trace(
         &cancelled, true, &session,
     ));
-}
-
-#[test]
-fn skip_initial_message_flag() {
-    let config = AgentLoopConfig {
-        skip_initial_user_message: true,
-        ..Default::default()
-    };
-    assert!(config.skip_initial_user_message);
 }
 
 #[tokio::test]

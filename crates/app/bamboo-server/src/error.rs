@@ -368,35 +368,6 @@ mod tests {
     }
 
     #[test]
-    fn test_app_error_debug() {
-        let err = AppError::BadRequest("test".to_string());
-        let debug_str = format!("{:?}", err);
-        assert!(debug_str.contains("BadRequest"));
-    }
-
-    #[test]
-    fn test_app_error_clone() {
-        let err1 = AppError::BadRequest("test".to_string());
-        // AppError derives Debug but not Clone
-        // This test verifies the Debug trait works
-        let debug_output = format!("{:?}", err1);
-        assert!(!debug_output.is_empty());
-    }
-
-    #[test]
-    fn test_result_type_ok() {
-        let result: Result<i32> = Ok(42);
-        assert!(result.is_ok());
-        assert!(matches!(result, Ok(42)));
-    }
-
-    #[test]
-    fn test_result_type_err() {
-        let result: Result<i32> = Err(AppError::BadRequest("error".to_string()));
-        assert!(result.is_err());
-    }
-
-    #[test]
     fn test_internal_error_from_anyhow() {
         let anyhow_err = anyhow::anyhow!("Test error");
         let app_error: AppError = anyhow_err.into();

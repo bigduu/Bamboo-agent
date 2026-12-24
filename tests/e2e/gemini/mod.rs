@@ -1,67 +1,19 @@
 //! E2E tests for Gemini-compatible API endpoints.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
+use crate::e2e::common::{
+    provider_response, request_body, request_json, RecordedChatCall, RecordingProvider,
+};
+use actix_web::http::StatusCode;
 use actix_web::{test, web, App};
-use async_trait::async_trait;
-use bamboo_agent::agent::{Message, Role};
+use bamboo_agent::agent::Role;
 use bamboo_agent::server::handlers::gemini;
-use bamboo_agent_core::tools::ToolSchema;
-use bamboo_llm::{LLMChunk, LLMProvider, LLMStream};
-use futures::stream;
-use serde_json::json;
+use serde_json::{json, Value};
 
 mod generate;
 mod image_hook;
 mod stream_endpoints;
-
-#[derive(Debug, Clone)]
-struct RecordedChatCall {
-    messages: Vec<Message>,
-    model: String,
-}
-
-#[derive(Clone, Default)]
-struct RecordingProvider {
-    calls: Arc<Mutex<Vec<RecordedChatCall>>>,
-}
-
-impl RecordingProvider {
-    fn calls(&self) -> Vec<RecordedChatCall> {
-        self.calls
-            .lock()
-            .expect("recording provider lock poisoned")
-            .clone()
-    }
-}
-
-#[async_trait]
-impl LLMProvider for RecordingProvider {
-    async fn chat_stream(
-        &self,
-        messages: &[Message],
-        _tools: &[ToolSchema],
-        _max_output_tokens: Option<u32>,
-        model: &str,
-    ) -> bamboo_llm::provider::Result<LLMStream> {
-        self.calls
-            .lock()
-            .expect("recording provider lock poisoned")
-            .push(RecordedChatCall {
-                messages: messages.to_vec(),
-                model: model.to_string(),
-            });
-
-        Ok(Box::pin(stream::iter(vec![
-            Ok(LLMChunk::Token("ok".to_string())),
-            Ok(LLMChunk::Done),
-        ])))
-    }
-
-    async fn list_models(&self) -> bamboo_llm::provider::Result<Vec<String>> {
-        Ok(vec!["gemini-2.0-flash-exp".to_string()])
-    }
-}
 
 async fn create_gemini_state(
     recording_provider: &RecordingProvider,
@@ -85,4 +37,52 @@ async fn create_gemini_state(
     }
 
     state
+}
+
+const MODEL: &str = "gemini-2.0-flash-exp";
+
+async fn rejects_missing_body(uri: &str) {
+    let provider = RecordingProvider::new(MODEL);
+    let state = create_gemini_state(&provider, false).await;
+    request_body(
+        state,
+        test::TestRequest::post().uri(uri),
+        StatusCode::UNSUPPORTED_MEDIA_TYPE,
+    )
+    .await;
+    assert!(provider.calls().is_empty());
+}
+
+async fn generate(payload: Value, model: &str, stream: bool) -> RecordedChatCall {
+    let provider = RecordingProvider::new(MODEL);
+    let state = create_gemini_state(&provider, false).await;
+    let suffix = if stream {
+        "streamGenerateContent"
+    } else {
+        "generateContent"
+    };
+    let uri = format!("/gemini/v1beta/models/{model}:{suffix}");
+    let frames = provider_response(
+        state,
+        test::TestRequest::post().uri(&uri).set_json(payload),
+        stream,
+    )
+    .await;
+    let mut text = String::new();
+    for f in &frames {
+        let content = &f["candidates"][0]["content"];
+        assert_eq!(content["role"], "model");
+        for part in content["parts"].as_array().unwrap() {
+            text.push_str(part["text"].as_str().unwrap());
+        }
+    }
+    assert_eq!(text, "ok");
+    assert_eq!(
+        frames.last().unwrap()["candidates"][0]["finish_reason"],
+        "STOP"
+    );
+    let calls = provider.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].model, MODEL);
+    calls.into_iter().next().unwrap()
 }

@@ -175,39 +175,6 @@ fn convert_internal_role_to_openai(role: &Role) -> OpenAIRole {
     }
 }
 
-// ============================================================================
-// Extension trait for ergonomic conversion
-// ============================================================================
-
-/// Extension trait for converting types with .into_internal() and .to_openai() (test-only)
-#[cfg(test)]
-pub trait OpenAIExt: Sized {
-    fn into_internal(self) -> ProtocolResult<Message>;
-    fn to_openai(&self) -> ProtocolResult<OpenAIChatMessage>;
-}
-
-#[cfg(test)]
-impl OpenAIExt for OpenAIChatMessage {
-    fn into_internal(self) -> ProtocolResult<Message> {
-        Message::from_provider(self)
-    }
-
-    fn to_openai(&self) -> ProtocolResult<OpenAIChatMessage> {
-        Ok(self.clone())
-    }
-}
-
-#[cfg(test)]
-impl OpenAIExt for Message {
-    fn into_internal(self) -> ProtocolResult<Message> {
-        Ok(self)
-    }
-
-    fn to_openai(&self) -> ProtocolResult<OpenAIChatMessage> {
-        self.to_provider()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,7 +192,7 @@ mod tests {
             tool_call_id: None,
         };
 
-        let internal_msg: Message = openai_msg.into_internal().unwrap();
+        let internal_msg: Message = Message::from_provider(openai_msg).unwrap();
 
         assert_eq!(internal_msg.role, Role::User);
         assert_eq!(internal_msg.content, "Hello");
@@ -236,7 +203,7 @@ mod tests {
     fn test_internal_to_openai_simple_message() {
         let internal_msg = Message::user("Hello");
 
-        let openai_msg: OpenAIChatMessage = internal_msg.to_openai().unwrap();
+        let openai_msg: OpenAIChatMessage = internal_msg.to_provider().unwrap();
 
         assert_eq!(openai_msg.role, OpenAIRole::User);
         assert!(matches!(openai_msg.content, OpenAIContent::Text(ref t) if t == "Hello"));
@@ -295,20 +262,6 @@ mod tests {
     }
 
     #[test]
-    fn test_roundtrip_conversion() {
-        let original = Message::user("Hello, world!");
-
-        // Internal → OpenAI
-        let openai_msg: OpenAIChatMessage = original.to_provider().unwrap();
-
-        // OpenAI → Internal
-        let roundtrip: Message = Message::from_provider(openai_msg).unwrap();
-
-        assert_eq!(roundtrip.role, original.role);
-        assert_eq!(roundtrip.content, original.content);
-    }
-
-    #[test]
     fn test_tool_schema_conversion() {
         let openai_tool = Tool {
             tool_type: "function".to_string(),
@@ -332,23 +285,12 @@ mod tests {
         let roundtrip: Tool = internal_schema.to_provider().unwrap();
         assert_eq!(roundtrip.function.name, "search");
         assert_eq!(
+            roundtrip.function.parameters,
+            openai_tool.function.parameters
+        );
+        assert_eq!(
             roundtrip.function.description,
             Some("Search the web".to_string())
         );
-    }
-
-    #[test]
-    fn test_extension_trait() {
-        let openai_msg = OpenAIChatMessage {
-            role: OpenAIRole::User,
-            content: OpenAIContent::Text("Test".to_string()),
-            phase: None,
-            tool_calls: None,
-            tool_call_id: None,
-        };
-
-        // Using extension trait
-        let internal = openai_msg.into_internal().unwrap();
-        assert_eq!(internal.content, "Test");
     }
 }

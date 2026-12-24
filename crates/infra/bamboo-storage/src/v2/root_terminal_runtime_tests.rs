@@ -608,6 +608,142 @@ async fn root_terminal_checkpoint_rejects_a_newer_actor_observation_in_presentat
 }
 
 #[tokio::test]
+async fn stopped_loop_profile_edits_keep_the_root_writer_and_failed_finish_valid() {
+    let f = Fixture::new(false, 300).await;
+    let session = f
+        .store
+        .save_paced_loop_metadata(&f.root, r#"{"stopped":true,"iteration":15}"#.into())
+        .await
+        .unwrap();
+    let mut child = Session::new_child_of("profile-child", &session, "model", "Child");
+    child.set_project_id_meta("synthetic-project");
+    f.store.save_session(&child).await.unwrap();
+    f.store.ensure_actor(&child.id).await.unwrap();
+    let child_actor = f.path("children/profile-child/actor-authority.json");
+    let child_before = fs::read(&child_actor).await.unwrap();
+    let read_actor = || -> ActorDirectoryEntry {
+        serde_json::from_slice(&std::fs::read(f.path("actor-authority.json")).unwrap()).unwrap()
+    };
+    let before = read_actor();
+    for model in ["first-change", "second-change"] {
+        let observed = f.current().await;
+        f.store
+            .update_session_execution_profile(&observed, |current| {
+                current.model = model.into();
+                current.metadata_version += 1;
+                current.advance_model_selection_revision().unwrap();
+                current.updated_at = Utc::now();
+                Ok::<_, ()>(())
+            })
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    let current = f.current().await;
+    assert_eq!(current.metadata_version, session.metadata_version + 2);
+    assert_eq!(fs::read(child_actor).await.unwrap(), child_before);
+    let after = read_actor();
+    assert_eq!(after.activation, before.activation);
+    assert_eq!(
+        after.actor.observed_metadata_version,
+        current.metadata_version
+    );
+    assert_eq!(after.revision, before.revision + 2);
+    let saved = f
+        .store
+        .save_root_actor_runtime(&f.owner, &current, true, Arc::new(|_| {}))
+        .await;
+    let finished = f
+        .store
+        .finish_root_activation_observed(&f.owner, Utc::now(), ActorActivationFinish::Failed, None)
+        .await;
+    assert!(
+        saved.is_ok() && finished.is_ok(),
+        "save={saved:?} finish={finished:?}"
+    );
+    assert_eq!(finished.unwrap().status, ActorActivationStatus::Failed);
+    let loaded = f.current().await;
+    assert_eq!(loaded.model, "second-change");
+    assert_eq!(
+        loaded.metadata[bamboo_domain::session::PACED_LOOP_METADATA_KEY],
+        session.metadata[bamboo_domain::session::PACED_LOOP_METADATA_KEY]
+    );
+    assert_typed(&loaded, "error", AgentStatusState::Failed);
+    let next = f.successor("next-root-run").await;
+    assert_ne!(next.fence, f.owner.fence);
+}
+
+#[tokio::test]
+async fn profile_edit_cannot_certify_a_prior_project_round_trip_or_skip_a_revision() {
+    for damage in ["round-trip", "skip", "rebind"] {
+        let f = Fixture::new(false, 300).await;
+        if damage == "round-trip" {
+            for project in ["other-project", "synthetic-project"] {
+                let mut update = f.current().await;
+                update.set_project_id_meta(project);
+                update.metadata_version += 1;
+                f.store.save_runtime_state(&update).await.unwrap();
+            }
+        }
+        let before = f.current().await;
+        let actor = fs::read(f.path("actor-authority.json")).await.unwrap();
+        let result = f
+            .store
+            .update_session_execution_profile(&before, |current| {
+                current.model = "unexpected".into();
+                current.metadata_version += if damage == "skip" { 2 } else { 1 };
+                if damage == "rebind" {
+                    current.set_project_id_meta("other-project");
+                }
+                current.advance_model_selection_revision().unwrap();
+                Ok::<_, ()>(())
+            })
+            .await;
+        assert!(result.is_err(), "{damage}");
+        assert_eq!(
+            fs::read(f.path("actor-authority.json")).await.unwrap(),
+            actor
+        );
+        let after = f.current().await;
+        assert_eq!(after.metadata_version, before.metadata_version);
+        assert_eq!(after.model, before.model);
+        assert_eq!(
+            after.metadata[ROOT_OBSERVATION],
+            before.metadata[ROOT_OBSERVATION]
+        );
+    }
+}
+
+#[tokio::test]
+async fn profile_edit_after_idle_project_change_leaves_the_old_actor_historical() {
+    let f = Fixture::new(false, 300).await;
+    f.store
+        .finish_root_activation_observed(&f.owner, Utc::now(), ActorActivationFinish::Failed, None)
+        .await
+        .unwrap();
+    let mut idle = f.current().await;
+    idle.set_project_id_meta("other-project");
+    idle.metadata_version += 1;
+    f.store.save_session(&idle).await.unwrap();
+    let actor = fs::read(f.path("actor-authority.json")).await.unwrap();
+    f.store
+        .update_session_execution_profile(&idle, |current| {
+            current.model = "new-model".into();
+            current.metadata_version += 1;
+            current.advance_model_selection_revision().unwrap();
+            Ok::<_, ()>(())
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.current().await.model, "new-model");
+    assert_eq!(
+        fs::read(f.path("actor-authority.json")).await.unwrap(),
+        actor
+    );
+}
+
+#[tokio::test]
 async fn root_terminal_scope_observation_survives_actor_refresh_without_project_aba() {
     for mode in ["one-ui", "two-ui", "project-aba", "manual-title"] {
         let f = Fixture::new(false, 300).await;

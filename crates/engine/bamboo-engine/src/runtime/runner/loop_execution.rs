@@ -78,18 +78,21 @@ pub(crate) async fn run_agent_loop_with_config(
     }
     let warmup = super::round_lifecycle::segment_warmup::on_success(&config);
     let background_summaries = config.background_message_summaries.clone();
+    // Construct the run before joining the writer. Boxing the joined future
+    // alone leaves the large run inline in the debug join poll frame.
+    let run = boxed_for_debug(|| {
+        super::prompt_context::lesson_recall::for_run(run_agent_loop_with_config_inner(
+            session,
+            initial_message,
+            event_tx,
+            llm,
+            tools,
+            cancel_token.clone(),
+            config,
+        ))
+    });
     let result = observation
-        .scope(boxed_for_debug(|| {
-            super::prompt_context::lesson_recall::for_run(run_agent_loop_with_config_inner(
-                session,
-                initial_message,
-                event_tx,
-                llm,
-                tools,
-                cancel_token.clone(),
-                config,
-            ))
-        }))
+        .scope(super::tool_execution::with_repair_writer(run))
         .await;
     if cancel_token.is_cancelled() || result.as_ref().is_err_and(|error| error.is_cancelled()) {
         if let Some(summaries) = background_summaries {

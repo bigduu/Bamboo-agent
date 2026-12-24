@@ -422,7 +422,14 @@ mod tests {
         };
 
         assert!(registry.register(tool).is_ok());
-        assert!(registry.get("test_tool").is_some());
+        let schema = registry.get("test_tool").unwrap().to_schema();
+        assert_eq!(schema.schema_type, "function");
+        assert_eq!(schema.function.name, "test_tool");
+        assert_eq!(schema.function.description, "test tool");
+        assert_eq!(
+            schema.function.parameters,
+            json!({"type":"object","properties":{}})
+        );
         assert!(registry.get("unknown").is_none());
     }
 
@@ -462,6 +469,7 @@ mod tests {
             })
             .unwrap();
 
+        assert_eq!(registry.list_tool_names(), ["tool_a", "tool_b"]);
         let tools = registry.list_tools();
 
         assert_eq!(tools.len(), 2);
@@ -485,8 +493,56 @@ mod tests {
 
     #[test]
     fn normalize_tool_name_handles_namespaced_inputs() {
+        assert_eq!(normalize_tool_name(""), "");
         assert_eq!(normalize_tool_name("read_file"), "read_file");
         assert_eq!(normalize_tool_name("default::read_file"), "read_file");
         assert_eq!(normalize_tool_name("a::b::c::read_file"), "read_file");
+    }
+
+    #[test]
+    fn registry_removal_and_clear_update_lookups() {
+        let registry = ToolRegistry::new();
+        assert!(registry.is_empty());
+        assert_eq!(registry.len(), 0);
+        assert!(registry.get("first").is_none());
+        for name in ["first", "second", "third"] {
+            registry
+                .register(TestTool {
+                    name,
+                    description: "test",
+                })
+                .unwrap();
+            assert!(registry.contains(name));
+        }
+        assert_eq!(registry.len(), 3);
+        assert!(registry.unregister("first"));
+        assert!(!registry.contains("first"));
+        assert!(!registry.unregister("first"));
+        assert_eq!(registry.list_tool_names(), ["second", "third"]);
+        registry.clear();
+        assert!(registry.is_empty());
+        assert_eq!(registry.len(), 0);
+        assert!(registry.get("second").is_none());
+        assert!(registry.list_tool_names().is_empty());
+    }
+
+    #[tokio::test]
+    async fn concurrent_registrations_preserve_all_names() {
+        let registry = Arc::new(ToolRegistry::new());
+        let names = ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"];
+        let tasks = names.map(|name| {
+            let registry = registry.clone();
+            tokio::spawn(async move {
+                registry.register(TestTool {
+                    name,
+                    description: "concurrent",
+                })
+            })
+        });
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+        assert_eq!(registry.len(), names.len());
+        assert_eq!(registry.list_tool_names(), names);
     }
 }

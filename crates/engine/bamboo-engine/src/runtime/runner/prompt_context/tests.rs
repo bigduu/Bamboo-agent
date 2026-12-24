@@ -49,6 +49,36 @@ fn latest_user_query_skips_hidden_and_runtime_resume_messages() {
 }
 
 #[test]
+fn latest_user_query_does_not_fall_back_across_an_image_only_request() {
+    use bamboo_domain::{ImageUrlRef, MessagePart};
+    let mut session = bamboo_agent_core::Session::new("no-inherited-lessons", "model");
+    session.add_message(Message::user("trigger"));
+    session.add_message(Message::assistant("old answer", None));
+    session.add_message(Message::user_with_parts(
+        "",
+        vec![MessagePart::ImageUrl {
+            image_url: ImageUrlRef {
+                url: "data:image/png;base64,AA==".into(),
+                detail: None,
+            },
+        }],
+    ));
+    let mut resume = Message::user("hidden retry");
+    resume.metadata = Some(serde_json::json!({"runtime_kind": "retry_resume"}));
+    session.add_message(resume.clone());
+    assert_eq!(
+        super::external_memory::latest_user_query_text(&session),
+        None
+    );
+    session.add_message(Message::user("next question"));
+    session.add_message(resume);
+    assert_eq!(
+        super::external_memory::latest_user_query_text(&session),
+        Some("next question")
+    );
+}
+
+#[test]
 fn latest_user_query_returns_none_for_internal_or_blank_user_messages_only() {
     let mut session = bamboo_agent_core::Session::new("recall-no-real-user", "test-model");
     session.add_message(bamboo_agent_core::Message::user("   "));

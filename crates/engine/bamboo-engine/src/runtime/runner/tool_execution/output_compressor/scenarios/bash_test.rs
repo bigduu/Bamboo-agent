@@ -776,20 +776,8 @@ fn rebuild_bash_json(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::make_bash_json;
     use super::*;
-
-    fn make_bash_json(stdout: &str, stderr: &str, exit_code: i64) -> String {
-        serde_json::json!({
-            "command": "cargo test",
-            "stdout": stdout,
-            "stderr": stderr,
-            "exit_code": exit_code,
-            "timed_out": false,
-            "stdout_truncated": false,
-            "stderr_truncated": false,
-        })
-        .to_string()
-    }
 
     #[test]
     fn all_pass_extreme_compression() {
@@ -804,7 +792,7 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         // Pad to exceed MIN_COMPRESS_LEN
         let padding = "x".repeat(MIN_COMPRESS_LEN);
         let full_stdout = format!("{}{}", stdout, padding);
-        let input = make_bash_json(&full_stdout, "", 0);
+        let input = make_bash_json("cargo test", &full_stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
 
         assert!(result.was_compressed);
@@ -830,7 +818,7 @@ test result: ok. 3 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; fini
 ";
         let padding = "x".repeat(MIN_COMPRESS_LEN);
         let full_stdout = format!("{}{}", stdout, padding);
-        let input = make_bash_json(&full_stdout, "", 0);
+        let input = make_bash_json("cargo test", &full_stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
 
         assert!(result.was_compressed);
@@ -861,7 +849,7 @@ test result: FAILED. 3 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
 ";
         let padding = "x".repeat(MIN_COMPRESS_LEN);
         let full_stdout = format!("{}{}", stdout, padding);
-        let input = make_bash_json(&full_stdout, "", 1);
+        let input = make_bash_json("cargo test", &full_stdout, "", 1);
         let result = compress(&input, CompressionTier::Standard);
 
         assert!(result.was_compressed);
@@ -895,7 +883,7 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 ";
         let padding = "x".repeat(MIN_COMPRESS_LEN);
         let full_stdout = format!("{}{}", stdout, padding);
-        let input = make_bash_json(&full_stdout, "", 0);
+        let input = make_bash_json("cargo test", &full_stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
 
         assert!(result.was_compressed);
@@ -904,24 +892,17 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
     }
 
     #[test]
-    fn short_output_not_compressed() {
-        let stdout = "running 1 test\ntest x ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n";
-        let input = make_bash_json(stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
-
-        // Below MIN_COMPRESS_LEN → no compression
-        assert!(!result.was_compressed);
-    }
-
-    #[test]
     fn non_test_output_fallback() {
         // Output that doesn't look like cargo test at all — exceeds DEFAULT_MAX_LINES
         let big_stdout = "some random output\n".repeat(500);
-        let input = make_bash_json(&big_stdout, "", 0);
+        let input = make_bash_json("cargo test", &big_stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
 
-        // Should cap lines as fallback since no cargo test summary found
         assert!(result.was_compressed);
+        assert!(result.compressed.contains(&format!(
+            "{} lines omitted",
+            500 - filters::DEFAULT_MAX_LINES
+        )));
     }
 
     #[test]
@@ -929,26 +910,21 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         let input = "not valid json at all but long enough to trigger ".repeat(50);
         let result = compress(&input, CompressionTier::Standard);
         assert!(!result.was_compressed);
+        assert_eq!(result.compressed, input);
     }
 
     #[test]
-    fn parse_cargo_summaries_basic() {
-        let text = "test result: ok. 10 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.23s";
-        let summaries = parse_cargo_summaries(text);
-        assert_eq!(summaries.len(), 1);
-        assert_eq!(summaries[0].passed, 10);
-        assert_eq!(summaries[0].failed, 0);
-        assert_eq!(summaries[0].ignored, 2);
-        assert_eq!(summaries[0].time_str, "1.23s");
-    }
-
-    #[test]
-    fn parse_cargo_summaries_failed() {
-        let text = "test result: FAILED. 5 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s";
-        let summaries = parse_cargo_summaries(text);
-        assert_eq!(summaries.len(), 1);
-        assert_eq!(summaries[0].passed, 5);
-        assert_eq!(summaries[0].failed, 2);
+    fn parse_cargo_summaries_in_order() {
+        let summaries = parse_cargo_summaries(
+            "\
+test result: ok. 10 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 1.23s
+test result: FAILED. 5 passed; 2 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.50s",
+        );
+        let counts: Vec<_> = summaries
+            .iter()
+            .map(|s| (s.passed, s.failed, s.ignored, s.time_str.as_str()))
+            .collect();
+        assert_eq!(counts, [(10, 0, 2, "1.23s"), (5, 2, 0, "0.50s")]);
     }
 
     #[test]
@@ -1001,19 +977,6 @@ warning: unused variable `x`
 
     // ── pytest tests ──
 
-    fn make_bash_json_cmd(cmd: &str, stdout: &str, stderr: &str, exit_code: i64) -> String {
-        serde_json::json!({
-            "command": cmd,
-            "stdout": stdout,
-            "stderr": stderr,
-            "exit_code": exit_code,
-            "timed_out": false,
-            "stdout_truncated": false,
-            "stderr_truncated": false,
-        })
-        .to_string()
-    }
-
     /// Pad a string to exceed MIN_COMPRESS_LEN
     fn pad(s: &str) -> String {
         let needed = MIN_COMPRESS_LEN.saturating_sub(s.len()) + 100;
@@ -1043,7 +1006,7 @@ tests/test_utils.py::test_join PASSED
 
 ========================= 15 passed in 1.23s ==========================
 ");
-        let input = make_bash_json_cmd("pytest", stdout, "", 0);
+        let input = make_bash_json("pytest", stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ pytest: 15 passed"));
@@ -1075,7 +1038,7 @@ tests/test_auth.py:25: AssertionError
 FAILED tests/test_auth.py::test_token
 ========================= 1 failed, 2 passed in 0.45s =========================
 ");
-        let input = make_bash_json_cmd("pytest", stdout, "", 1);
+        let input = make_bash_json("pytest", stdout, "", 1);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ pytest: 1 failed, 2 passed"));
@@ -1090,7 +1053,7 @@ FAILED tests/test_auth.py::test_token
         let stdout = &pad("\
 ========================= 8 passed, 3 skipped in 2.10s ==========================
 ");
-        let input = make_bash_json_cmd("pytest -v", stdout, "", 0);
+        let input = make_bash_json("pytest -v", stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ pytest: 8 passed, 3 skipped"));
@@ -1110,7 +1073,7 @@ Tests:       25 passed, 25 total
 Snapshots:   0 total
 Time:        4.567 s
 ");
-        let input = make_bash_json_cmd("npx jest", stdout, "", 0);
+        let input = make_bash_json("npx jest", stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ jest: 25 passed"));
@@ -1134,7 +1097,7 @@ Tests:       1 failed, 24 passed, 25 total
 Snapshots:   0 total
 Time:        5.123 s
 ");
-        let input = make_bash_json_cmd("npm test", stdout, "", 1);
+        let input = make_bash_json("npm test", stdout, "", 1);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ jest: 1 failed, 24 passed"));
@@ -1159,7 +1122,7 @@ Time:        5.123 s
 ok      github.com/foo/mathlib      0.023s
 ok      github.com/foo/utils        0.015s
 ");
-        let input = make_bash_json_cmd("go test ./...", stdout, "", 0);
+        let input = make_bash_json("go test ./...", stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ go test: 4 passed"));
@@ -1177,7 +1140,7 @@ ok      github.com/foo/utils        0.015s
 FAIL    github.com/foo/mathlib      0.034s
 ok      github.com/foo/utils        0.015s
 ");
-        let input = make_bash_json_cmd("go test ./...", stdout, "", 1);
+        let input = make_bash_json("go test ./...", stdout, "", 1);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ go test: 1 failed, 1 passed"));
@@ -1204,7 +1167,7 @@ ok      github.com/foo/utils        0.015s
 [INFO]
 Tests run: 23, Failures: 0, Errors: 0, Skipped: 2
 ");
-        let input = make_bash_json_cmd("mvn test", stdout, "", 0);
+        let input = make_bash_json("mvn test", stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ surefire:"));
@@ -1229,7 +1192,7 @@ Tests in error:
 
 [INFO] BUILD FAILURE
 ");
-        let input = make_bash_json_cmd("mvn test", stdout, "", 1);
+        let input = make_bash_json("mvn test", stdout, "", 1);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("❌ surefire:"));
@@ -1243,26 +1206,18 @@ Tests in error:
     // ── Edge cases ──
 
     #[test]
-    fn empty_stdout_stderr() {
-        let input = make_bash_json("", "", 0);
-        let result = compress(&input, CompressionTier::Standard);
-        // Below MIN_COMPRESS_LEN → not compressed
-        assert!(!result.was_compressed);
-    }
-
-    #[test]
-    fn cargo_test_zero_tests() {
-        let stdout = "\
-running 0 tests
-
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
-";
-        let padding = "x".repeat(MIN_COMPRESS_LEN);
-        let full_stdout = format!("{}{}", stdout, padding);
-        let input = make_bash_json(&full_stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        assert!(result.compressed.contains("0 tests passed"));
+    fn cargo_distinguishes_no_tests_from_all_ignored() {
+        for (ignored, summary) in [(0, "0 tests passed"), (3, "0 tests passed, 3 ignored")] {
+            let tests: String = (0..ignored)
+                .map(|i| format!("test case_{i} ... ignored\n"))
+                .collect();
+            let stdout = format!("running {ignored} tests\n{tests}\ntest result: ok. 0 passed; 0 failed; {ignored} ignored; 0 measured; 0 filtered out; finished in 0.00s\n");
+            let input = make_bash_json("cargo test", &pad(&stdout), "", 0);
+            let result = compress(&input, CompressionTier::Standard);
+            assert!(result.was_compressed);
+            let json: serde_json::Value = serde_json::from_str(&result.compressed).unwrap();
+            assert_eq!(json["stdout"], format!("✅ {summary} (0.00s)"));
+        }
     }
 
     #[test]
@@ -1277,32 +1232,13 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         stdout.push_str("\ntest result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.00s\n");
         let padding = "x".repeat(MIN_COMPRESS_LEN);
         let full_stdout = format!("{}{}", stdout, padding);
-        let input = make_bash_json(&full_stdout, "", 0);
+        let input = make_bash_json("cargo test", &full_stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("50 tests passed"));
         // Should have test names but truncated due to 200-char limit
         assert!(result.compressed.contains("Tests:"));
-        assert!(result.compressed.contains("... (") || result.compressed.contains("more)"));
-    }
-
-    #[test]
-    fn cargo_test_all_ignored() {
-        let stdout = "\
-running 3 tests
-test a ... ignored
-test b ... ignored
-test c ... ignored
-
-test result: ok. 0 passed; 0 failed; 3 ignored; 0 measured; 0 filtered out; finished in 0.00s
-";
-        let padding = "x".repeat(MIN_COMPRESS_LEN);
-        let full_stdout = format!("{}{}", stdout, padding);
-        let input = make_bash_json(&full_stdout, "", 0);
-        let result = compress(&input, CompressionTier::Standard);
-        assert!(result.was_compressed);
-        assert!(result.compressed.contains("0 tests passed"));
-        assert!(result.compressed.contains("3 ignored"));
+        assert!(result.compressed.contains("... (") && result.compressed.contains("more)"));
     }
 
     #[test]
@@ -1316,7 +1252,7 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out
 ";
         let padding = "x".repeat(MIN_COMPRESS_LEN);
         let full_stdout = format!("{}{}", stdout, padding);
-        let input = make_bash_json(&full_stdout, "", 101);
+        let input = make_bash_json("cargo test", &full_stdout, "", 101);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("FAILED"));
@@ -1339,7 +1275,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
 ";
         let padding = "x".repeat(MIN_COMPRESS_LEN);
         let full_stdout = format!("{}{}", stdout, padding);
-        let input = make_bash_json(&full_stdout, "", 101);
+        let input = make_bash_json("cargo test", &full_stdout, "", 101);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         // Should show aggregated: 3 passed, 1 failed
@@ -1352,7 +1288,7 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         let stdout = &pad("\
 ========================= 5 passed in 0.12s ==========================
 ");
-        let input = make_bash_json_cmd("pytest", stdout, "", 0);
+        let input = make_bash_json("pytest", stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("✅ pytest: 5 passed"));
@@ -1366,7 +1302,7 @@ Tests:       0 total
 Snapshots:   0 total
 Time:        0.001 s
 ");
-        let input = make_bash_json_cmd("npx jest", stdout, "", 0);
+        let input = make_bash_json("npx jest", stdout, "", 0);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("0 passed"));
@@ -1383,7 +1319,7 @@ Time:        0.001 s
     bar_test.go:20: wrong result
 FAIL    github.com/example/pkg
 ");
-        let input = make_bash_json_cmd("go test ./...", stdout, "", 1);
+        let input = make_bash_json("go test ./...", stdout, "", 1);
         let result = compress(&input, CompressionTier::Standard);
         assert!(result.was_compressed);
         assert!(result.compressed.contains("2 failed"));

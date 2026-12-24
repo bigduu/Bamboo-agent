@@ -493,6 +493,16 @@ impl BrokerServer {
                                 break Ok(());
                             }
                         }
+                        Ok(Some(ClientFrame::ListFencedRunDestinations { role })) => {
+                            let Some(peer) = captured_peer.as_ref() else {
+                                break Err(scoped_error());
+                            };
+                            let mut ids = self.core.connected_by_role(&role).await;
+                            ids.retain(|id| peer.permits_fenced_run(id));
+                            if send_scoped(&mut sink, Some(peer), BrokerFrame::Connected { ids }).await.is_err() {
+                                break Ok(());
+                            }
+                        }
                         Ok(Some(ClientFrame::ObserveHost { request_id, mailbox, role, include_capacity })) => {
                             if captured_peer.is_none() {
                                 let _ = send(&mut sink, BrokerFrame::Error {

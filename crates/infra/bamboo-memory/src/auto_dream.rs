@@ -685,15 +685,10 @@ mod tests {
     }
 
     #[test]
-    fn truncate_chars_reports_truncation() {
-        let result = truncate_chars("abcde", 3);
-        assert_eq!(result, "abc...");
-    }
-
-    #[test]
-    fn truncate_chars_keeps_short_text() {
-        let result = truncate_chars("abc", 10);
-        assert_eq!(result, "abc");
+    fn truncate_chars_uses_character_limits_and_marks_only_omissions() {
+        for (limit, expected) in [(0, "..."), (2, "a猫..."), (3, "a猫🦀"), (10, "a猫🦀")] {
+            assert_eq!(truncate_chars("a猫🦀", limit), expected);
+        }
     }
 
     #[test]
@@ -738,16 +733,21 @@ mod tests {
     }
 
     #[test]
-    fn parse_extraction_candidates_ignores_malformed_ledger_items() {
-        let input = r#"{"candidates":[{"title":"T","type":"user","content":"C"}],"ledger_candidates":[{"title":"Broken deadline","kind":"todo","due_at":42}]}"#;
-        let candidates = parse_extraction_candidates(input)
-            .expect("a malformed Ledger item must not invalidate Memory candidates");
-        assert_eq!(candidates.len(), 1);
-        assert_eq!(candidates[0].title, "T");
-        assert!(
-            parse_ledger_candidates(input).is_empty(),
-            "the malformed Ledger array must still degrade to empty"
-        );
+    fn memory_candidates_survive_absent_empty_and_malformed_ledger_items() {
+        let original =
+            serde_json::json!({"candidates":[{"title":"T","type":"user","content":"C"}]});
+        let mut with_ledger = original.clone();
+        with_ledger["ledger_candidates"] = serde_json::json!([]);
+        let mut malformed = original.clone();
+        malformed["ledger_candidates"] =
+            serde_json::json!([{"title":"Broken deadline","kind":"todo","due_at":42}]);
+        for input in [original, with_ledger, malformed] {
+            let raw = input.to_string();
+            let candidates = parse_extraction_candidates(&raw).unwrap();
+            assert_eq!(candidates.len(), 1, "{raw}");
+            assert_eq!(candidates[0].title, "T");
+            assert!(parse_ledger_candidates(&raw).is_empty(), "{raw}");
+        }
     }
 
     #[test]
@@ -769,28 +769,25 @@ mod tests {
 
     #[test]
     fn parse_candidate_type_maps_known_types() {
-        assert!(parse_candidate_type("user").is_some());
-        assert!(parse_candidate_type("feedback").is_some());
-        assert!(parse_candidate_type("project").is_some());
-        assert!(parse_candidate_type("reference").is_some());
-        assert!(parse_candidate_type("unknown").is_none());
-    }
-
-    #[test]
-    fn strip_dream_notebook_wrapper_extracts_body() {
-        let input = "# Bamboo Dream Notebook\n\nLast consolidated at: 2026-01-01T00:00:00Z\nSessions reviewed: 1\nModel: test\n\n## Body\ncontent";
-        let body = strip_dream_notebook_wrapper(input).expect("should extract");
-        assert!(body.contains("## Body"));
-        assert!(!body.contains("Bamboo Dream Notebook"));
-        assert!(!body.contains("Last consolidated"));
+        use crate::memory_store::DurableMemoryType::*;
+        for (input, expected) in [
+            ("user", User),
+            ("feedback", Feedback),
+            (" Project ", Project),
+            ("reference", Reference),
+        ] {
+            assert_eq!(parse_candidate_type(input), Some(expected), "{input}");
+        }
+        assert_eq!(parse_candidate_type("unknown"), None);
     }
 
     #[test]
     fn normalize_dream_notebook_body_strips_wrapper() {
-        let input = "# Bamboo Dream Notebook\n\nModel: test\n\n## Section\ndata\n";
-        let result = normalize_dream_notebook_body(input, 10000).expect("should normalize");
-        assert!(result.contains("## Section"));
-        assert!(!result.contains("Bamboo Dream Notebook"));
+        let input = "# Bamboo Dream Notebook\n\nLast consolidated at: 2026-01-01T00:00:00Z\nSessions reviewed: 1\nModel: test\n\n## Body\ncontent";
+        assert_eq!(
+            normalize_dream_notebook_body(input, 10000).unwrap(),
+            "## Body\ncontent"
+        );
     }
 
     #[test]
@@ -820,6 +817,8 @@ mod tests {
     #[test]
     fn build_extraction_prompt_includes_ledger_candidate_instructions() {
         let prompt = build_extraction_prompt(&[]);
+        assert!(prompt.contains("Bamboo Durable Memory Extraction"));
+        assert!(prompt.contains("Candidate sessions"));
         assert!(prompt.contains("ledger_candidates"));
         assert!(prompt.contains("\"kind\":\"todo\"|\"event\"|\"reminder\""));
         assert!(prompt.contains("due_at"));
@@ -847,20 +846,6 @@ mod tests {
         );
         assert_eq!(candidates[0].session_id.as_deref(), Some("session-1"));
         assert_eq!(candidates[0].confidence.as_deref(), Some("high"));
-    }
-
-    #[test]
-    fn parse_ledger_candidates_tolerates_absent_array() {
-        // Old-model output: only the memory-candidate envelope, no
-        // ledger_candidates key. Must yield an empty vec, not an error.
-        let raw = "{\"candidates\":[{\"title\":\"T\",\"type\":\"user\",\"content\":\"C\"}]}";
-        assert!(parse_ledger_candidates(raw).is_empty());
-        // ...and the memory-candidate parse of the SAME payload keeps working
-        // when ledger_candidates IS present (backward compatibility).
-        let with_ledger = "{\"candidates\":[{\"title\":\"T\",\"type\":\"user\",\"content\":\"C\"}],\"ledger_candidates\":[]}";
-        let memory_candidates =
-            parse_extraction_candidates(with_ledger).expect("memory candidates should parse");
-        assert_eq!(memory_candidates.len(), 1);
     }
 
     #[test]
@@ -897,13 +882,6 @@ mod tests {
         assert!(candidates[0].kind.is_empty());
         assert!(candidates[0].due_at.is_none());
         assert!(candidates[0].confidence.is_none());
-    }
-
-    #[test]
-    fn build_extraction_prompt_handles_empty_candidates() {
-        let prompt = build_extraction_prompt(&[]);
-        assert!(prompt.contains("Bamboo Durable Memory Extraction"));
-        assert!(prompt.contains("Candidate sessions"));
     }
 
     #[test]
