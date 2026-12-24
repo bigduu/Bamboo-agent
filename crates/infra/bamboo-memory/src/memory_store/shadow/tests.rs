@@ -1,6 +1,8 @@
 use super::*;
 use serde_json::json;
 
+mod batches;
+
 fn turn(session: &mut Session, text: &str, answer: &str) {
     let input = SessionMessageEnvelope::user_input(&session.id, text);
     session.add_message(input.to_provider_message().unwrap());
