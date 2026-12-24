@@ -3,7 +3,9 @@ use bamboo_domain::{is_new_user_request, Message, MessagePart, Session};
 use serde::{Deserialize, Serialize};
 use std::io;
 
+mod rollout;
 mod validation;
+pub use rollout::*;
 pub use validation::*;
 
 #[derive(Serialize)]
@@ -59,6 +61,7 @@ pub struct LessonDecision {
     id: String,
     generation: String,
     action: PreviewAction,
+    lane: Option<String>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -127,6 +130,7 @@ impl MemoryStore {
             id: lesson.id.clone(),
             generation: generation.clone(),
             action,
+            lane: None,
         })
     }
 
@@ -189,6 +193,7 @@ impl MemoryStore {
         };
         let mut matches = decisions
             .iter()
+            .filter(|d| d.lane.is_none() || d.action != PreviewAction::Consider)
             .filter(|d| &d.input == input && d.id == lesson.id && d.generation == generation)
             .peekable();
         if matches.peek().is_none() {
