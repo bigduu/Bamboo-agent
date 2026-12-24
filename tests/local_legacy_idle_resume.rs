@@ -325,7 +325,12 @@ async fn model_response(body: web::Json<Value>, probe: web::Data<ProviderProbe>)
             Ok(schemas) => schemas,
             Err(_) => return unexpected_request(&probe, &body, "invalid Parent tool catalog"),
         };
-        let (memory_is_eligible, coordination_is_eligible, ticket_creator_is_eligible) = {
+        let (
+            browser_is_eligible,
+            memory_is_eligible,
+            coordination_is_eligible,
+            ticket_creator_is_eligible,
+        ) = {
             let allowed_names = probe.parent_tool_names.lock().unwrap();
             let mut seen = BTreeSet::new();
             if schemas.is_empty()
@@ -352,6 +357,7 @@ async fn model_response(body: web::Json<Value>, probe: web::Data<ProviderProbe>)
             let eligible =
                 |name| allowed_names.contains(name) && parent.allows_model_tool_execution(name);
             (
+                eligible("browser"),
                 eligible("memory"),
                 eligible(bamboo_domain::SESSION_COORDINATION_TOOL_NAME),
                 parent.project_id_meta().is_some() && eligible("SubAgent"),
@@ -360,12 +366,22 @@ async fn model_response(body: web::Json<Value>, probe: web::Data<ProviderProbe>)
         // Use the real post-filter provider catalog. The Root surface also
         // contains HostOnly/legacy tools that production removes, while the
         // compatibility adapter appends its public discovery-control schema.
+        let mut guide = EnhancedPromptBuilder::build(None, &schemas, &GuideBuildContext::default());
+        // The browser preference follows Root eligibility even while the provider
+        // defers the tool. Match the entire block so unrelated inputs still fail.
+        if browser_is_eligible {
+            guide.push_str(
+                "\n- For web pages, prefer this chat's built-in `browser` in the workbench. \
+                 If deferred, discover `browser` by name. Use desktop tools for native controls. \
+                 Only open an external browser on explicit request.",
+            );
+        }
         let expected_guide = ContextBlock::new(
             ContextBlockType::ToolGuide,
             ContextBlockPriority::High,
             ContextBlockStability::SessionStable,
             "Tool & Connected-Server Guide",
-            EnhancedPromptBuilder::build(None, &schemas, &GuideBuildContext::default()),
+            guide,
         )
         .render_runtime_context_text();
         let Some(capabilities_index) = parent_capabilities_index(messages, &schemas) else {

@@ -287,6 +287,7 @@ const DEFAULT_CSP: &str = concat!(
     "script-src 'self'; ",
     "style-src 'self' 'unsafe-inline'; ",
     "img-src 'self' data: blob: https:; ",
+    "media-src 'self' blob:; ",
     "font-src 'self' data:; ",
     "connect-src 'self' ws: wss: http://127.0.0.1:* http://localhost:* http://bodhi.bigduu.com:9562 https://bodhi.bigduu.com:9562; ",
     "form-action 'self';"
@@ -1449,6 +1450,7 @@ mod tests {
         assert!(DEFAULT_CSP.contains("script-src 'self'"));
         assert!(DEFAULT_CSP.contains("style-src 'self' 'unsafe-inline'"));
         assert!(DEFAULT_CSP.contains("img-src 'self' data: blob: https:;"));
+        assert!(DEFAULT_CSP.contains("media-src 'self' blob:;"));
         assert!(!DEFAULT_CSP.contains("unsafe-eval"));
     }
 

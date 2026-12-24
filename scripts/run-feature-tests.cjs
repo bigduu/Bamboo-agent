@@ -669,7 +669,11 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // Engine owner. No feature expressions or additive cases change.
 // #4788 keeps search and Task retry coverage in default Storage (packages-0).
 // The test-utils gates and additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "49e2f0009a140e653d07cc998ebbe0b469eff34fbd37b6d3e409f543b2ce9f35";
+// #4829 keeps repair tests in Storage (packages-0) and Engine (packages-3).
+// Native Go cases require --include-ignored. All 22 additive cases are unchanged.
+// #4837 adds the SubAgent prompt budget test to default bamboo-server-tools
+// (packages-4). Existing test-utils gates and additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "916f86c4a538cd129219ef0f1524aa1ca781506b73986ba516f8c61e3c12171f";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

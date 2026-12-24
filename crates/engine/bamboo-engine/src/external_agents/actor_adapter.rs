@@ -2512,33 +2512,39 @@ impl ActorChildRunner {
                     .schedulable_placements
                     .get(&spec.identity.role)
                     .ok_or_else(remote_broker_unavailable)?;
-                let parent = placement
-                    .broker_parent
-                    .as_ref()
-                    .ok_or_else(remote_broker_unavailable)?;
-                Ok(Some(ScopedPlacementRoute {
-                    endpoint: placement.endpoint.clone(),
-                    token: placement
-                        .token
-                        .clone()
-                        .ok_or_else(remote_broker_unavailable)?,
-                    ca_cert_file: placement
-                        .ca_cert_file
-                        .clone()
-                        .ok_or_else(remote_broker_unavailable)?,
-                    parent: bamboo_subagent::AgentRef {
-                        session_id: parent.parent_mailbox.clone(),
-                        role: Some(parent.parent_role.clone()),
-                    },
-                    worker_role: placement.pool.clone(),
-                    pinned_mailbox: None,
-                    requirements: placement
-                        .requirements
-                        .clone()
-                        .ok_or_else(remote_broker_unavailable)?,
-                }))
+                Self::pool_route(placement).map(Some)
             }
         }
+    }
+
+    fn pool_route(
+        placement: &ResolvedSchedulablePlacement,
+    ) -> Result<ScopedPlacementRoute, AgentError> {
+        let parent = placement
+            .broker_parent
+            .as_ref()
+            .ok_or_else(remote_broker_unavailable)?;
+        Ok(ScopedPlacementRoute {
+            endpoint: placement.endpoint.clone(),
+            token: placement
+                .token
+                .clone()
+                .ok_or_else(remote_broker_unavailable)?,
+            ca_cert_file: placement
+                .ca_cert_file
+                .clone()
+                .ok_or_else(remote_broker_unavailable)?,
+            parent: bamboo_subagent::AgentRef {
+                session_id: parent.parent_mailbox.clone(),
+                role: Some(parent.parent_role.clone()),
+            },
+            worker_role: placement.pool.clone(),
+            pinned_mailbox: None,
+            requirements: placement
+                .requirements
+                .clone()
+                .ok_or_else(remote_broker_unavailable)?,
+        })
     }
 
     async fn select_scoped_worker(
@@ -2552,6 +2558,14 @@ impl ActorChildRunner {
     ) -> Result<String, AgentError> {
         if let Some(mailbox) = &route.pinned_mailbox {
             return Ok(mailbox.clone());
+        }
+        if let Some(config) = &self.live_provider_config {
+            let current = config.read().await;
+            attempt.paused = super::pool_decision::PausedWorkers::from_config(
+                &current,
+                &route.endpoint,
+                &route.worker_role,
+            );
         }
         let mut query = route.query().await?;
         let now = chrono::Utc::now();
@@ -2581,6 +2595,31 @@ impl ActorChildRunner {
 
 #[async_trait]
 impl ExternalChildRunner for ActorChildRunner {
+    async fn observes_pool_worker(&self, id: &str, pool: &str) -> bool {
+        for (role, placement) in &self.schedulable_placements {
+            if placement.pool != pool || self.remote_placements.contains_key(role) {
+                continue;
+            }
+            let Ok(route) = Self::pool_route(placement) else {
+                continue;
+            };
+            let Ok(mut query) = route.query().await else {
+                continue;
+            };
+            let Ok(mailboxes) = query.list_connected(pool).await else {
+                continue;
+            };
+            for mailbox in mailboxes {
+                if let Ok(Some(host)) = query.observe_host_capacity(&mailbox, pool).await {
+                    if host.host_ref == id {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn pool_bindings(&self) -> Option<std::collections::BTreeMap<String, String>> {
         use super::runtime::valid_placement_identifier;
         let mut bindings = std::collections::BTreeMap::new();
@@ -4033,6 +4072,31 @@ impl ExternalChildRunner for ActorChildRunner {
             }
             let mut run_send_invoked = false;
             let dispatch = async {
+                // Serialize final admission with publication of a new live config.
+                // The guard covers only the delivery receipt, never execution.
+                let _publication = if let (Some(config), Some(attempt), Some(lease)) = (
+                    &self.live_provider_config,
+                    decision.as_mut(),
+                    active_lease.as_ref(),
+                ) {
+                    let current = tokio::select! { biased;
+                        _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                        guard = config.read() => guard,
+                    };
+                    if super::pool_decision::PausedWorkers::from_config(
+                        &current,
+                        &lease.route.endpoint,
+                        &lease.route.worker_role,
+                    )
+                    .contains(&lease.host_ref, &lease.mailbox)
+                    {
+                        attempt.reject(bamboo_domain::PlacementBlocker::Paused);
+                        return Err(remote_broker_unavailable());
+                    }
+                    Some(current)
+                } else {
+                    None
+                };
                 if let Some(activation) = plain_activation
                     .as_ref()
                     .filter(|activation| !activation.initial_inputs.is_empty())
