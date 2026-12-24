@@ -1,6 +1,7 @@
-//! Per-execution opt-in. No persistent Session or provider mutation.
+//! Process-wide request limits and the per-execution continuous retry opt-in.
 
 use std::future::Future;
+use std::sync::Mutex;
 use std::time::Duration;
 
 /// Retry only establishment of the initial HTTP response. Successful streams
@@ -82,7 +83,7 @@ impl InitialRequestLimits {
 /// Operator settings are read once, like the existing retry count/backoff env.
 /// Invalid or overflowing values retain finite defaults. No live config writes.
 pub fn initial_request_limits() -> InitialRequestLimits {
-    super::live_policy()
+    live_policy()
         .map(|policy| policy.limits)
         .unwrap_or_else(|| InitialRequestLimits::from_lookup(|key| std::env::var(key).ok()))
 }
@@ -93,12 +94,12 @@ pub fn initial_request_limits() -> InitialRequestLimits {
 /// deadlines of another: a configuration change landing between two separate
 /// reads would produce a combination the operator never configured. Callers
 /// that build a request should take this snapshot once and thread it through.
-pub fn policy_snapshot() -> (InitialRequestLimits, super::RetryConfig) {
-    match super::live_policy() {
+pub fn policy_snapshot() -> (InitialRequestLimits, RetryConfig) {
+    match live_policy() {
         Some(policy) => (policy.limits, policy.retry),
         None => (
             InitialRequestLimits::from_lookup(|key| std::env::var(key).ok()),
-            super::RetryConfig::from_env(),
+            RetryConfig::from_env(),
         ),
     }
 }
@@ -125,6 +126,137 @@ pub fn upstream_retry_defaults() -> UpstreamRetryDefaults {
         base_delay_ms: retry.base_delay.as_millis() as u64,
         max_delay_ms: retry.max_delay.as_millis() as u64,
     }
+}
+
+/// Default number of retries after the first attempt. Six total attempts keep
+/// the interactive default finite while tolerating a longer gateway outage.
+pub(super) const DEFAULT_MAX_RETRIES: u32 = 5;
+/// Default maximum number of *attempts* (1 initial + [`DEFAULT_MAX_RETRIES`]).
+pub(super) const DEFAULT_MAX_ATTEMPTS: u32 = DEFAULT_MAX_RETRIES + 1;
+/// Default base delay for the first backoff step.
+const DEFAULT_BASE_DELAY_MS: u64 = 500;
+/// Default cap on any single *computed* backoff sleep.
+const DEFAULT_MAX_DELAY_MS: u64 = 30_000;
+
+/// Tunables for the transient-failure retry loop.
+///
+/// Values are read from environment variables via [`RetryConfig::from_env`]
+/// with the documented defaults:
+/// - `BAMBOO_LLM_MAX_RETRIES` — number of *retries* after the first attempt, so
+///   total attempts = retries + 1 (default `5` retries → up to 6 attempts; `0`
+///   disables retrying).
+/// - `BAMBOO_LLM_RETRY_BASE_DELAY_MS` — base backoff delay in ms (default 500).
+/// - `BAMBOO_LLM_RETRY_MAX_DELAY_MS` — per-sleep cap in ms (default 30000).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryConfig {
+    /// Total number of attempts, including the first. `1` disables retrying.
+    pub max_attempts: u32,
+    /// Base delay used for exponential backoff (`base * 2^attempt`).
+    pub base_delay: Duration,
+    /// Upper bound applied to every individual backoff sleep.
+    pub max_delay: Duration,
+}
+
+impl Default for RetryConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: DEFAULT_MAX_ATTEMPTS,
+            base_delay: Duration::from_millis(DEFAULT_BASE_DELAY_MS),
+            max_delay: Duration::from_millis(DEFAULT_MAX_DELAY_MS),
+        }
+    }
+}
+
+impl RetryConfig {
+    /// Build a [`RetryConfig`] from environment variables, falling back to the
+    /// documented defaults for any unset / unparseable value.
+    ///
+    /// `BAMBOO_LLM_MAX_RETRIES` is interpreted as the number of *retries* on top
+    /// of the initial attempt, matching the issue wording ("max 3 retries").
+    /// A value of `0` disables retrying entirely (a single attempt).
+    pub fn from_env() -> Self {
+        let default = Self::default();
+
+        let max_attempts = std::env::var("BAMBOO_LLM_MAX_RETRIES")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            // retries -> attempts (initial + retries), saturating to avoid overflow.
+            .map(|retries| retries.saturating_add(1))
+            .unwrap_or(default.max_attempts);
+
+        let base_delay = std::env::var("BAMBOO_LLM_RETRY_BASE_DELAY_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(default.base_delay);
+
+        let max_delay = std::env::var("BAMBOO_LLM_RETRY_MAX_DELAY_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_millis)
+            .unwrap_or(default.max_delay);
+
+        Self {
+            max_attempts: max_attempts.max(1),
+            base_delay,
+            max_delay,
+        }
+    }
+}
+
+/// One immutable snapshot of the operator-tunable initial-request policy.
+///
+/// Both halves travel together: a retry loop is only meaningful together with
+/// the deadline and budget it may spend, so they are replaced atomically rather
+/// than as two independent globals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LiveRequestPolicy {
+    limits: InitialRequestLimits,
+    retry: RetryConfig,
+}
+
+/// Process-wide retry config.
+///
+/// Providers don't carry a `RetryConfig` field (keeps their structs and the
+/// many constructors untouched); they call [`global`] at the send site instead.
+/// The environment is the initial source, and the owner of the live
+/// configuration may replace it later with [`configure`] so a settings-page
+/// change takes effect without a process restart.
+pub fn global() -> RetryConfig {
+    live_policy()
+        .map(|policy| policy.retry)
+        .unwrap_or_else(RetryConfig::from_env)
+}
+
+/// Replace the process-wide initial-request policy from a validated
+/// configuration value. Called by the configuration owner on startup and on
+/// every applied change; providers read it at the next send.
+pub fn configure(policy: InitialRequestLimits, retry: RetryConfig) {
+    *policy_slot() = Some(LiveRequestPolicy {
+        limits: policy,
+        retry,
+    });
+}
+
+/// Drop the published override so the environment-derived policy applies again.
+///
+/// Needed when the operator *removes* a previously saved policy: leaving the old
+/// override installed would keep requests on settings the configuration no
+/// longer contains. Calling this when nothing was ever published is a no-op, so
+/// a deployment that only tunes `BAMBOO_LLM_RETRY_*` is unaffected.
+pub fn clear_published_policy() {
+    *policy_slot() = None;
+}
+
+fn policy_slot() -> std::sync::MutexGuard<'static, Option<LiveRequestPolicy>> {
+    static POLICY: Mutex<Option<LiveRequestPolicy>> = Mutex::new(None);
+    POLICY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn live_policy() -> Option<LiveRequestPolicy> {
+    *policy_slot()
 }
 
 #[cfg(test)]
