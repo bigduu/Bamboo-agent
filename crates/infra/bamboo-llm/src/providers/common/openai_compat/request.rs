@@ -9,6 +9,31 @@ use bamboo_litellm_llms_types::formats::chat_completions::{ChatMessage, ChatMess
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
+impl<P> crate::providers::Inference<'_, P> {
+    pub(in crate::providers) fn chat_body(
+        &self,
+        choice: Option<Value>,
+        #[cfg(feature = "litellm-wire-types")] typed: bool,
+    ) -> Value {
+        let build = build_openai_compat_body;
+        #[cfg(feature = "litellm-wire-types")]
+        let build = if typed {
+            build_litellm_chat_body
+        } else {
+            build
+        };
+        build(
+            self.model,
+            self.messages,
+            self.tools,
+            choice,
+            self.limit,
+            self.effort,
+            self.options.and_then(|o| o.parallel_tool_calls),
+        )
+    }
+}
+
 /// Convert internal [`Message`] values to an OpenAI-compatible JSON array.
 ///
 /// This intentionally omits internal fields like `id` and `created_at`.
@@ -183,7 +208,7 @@ pub fn build_openai_compat_body(
 }
 
 #[cfg(feature = "litellm-wire-types")]
-pub(crate) fn build_litellm_chat_body(
+fn build_litellm_chat_body(
     model: &str,
     messages: &[Message],
     tools: &[ToolSchema],

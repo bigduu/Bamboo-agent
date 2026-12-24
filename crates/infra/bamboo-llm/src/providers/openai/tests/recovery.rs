@@ -204,3 +204,49 @@ async fn responses_does_not_retry_not_found_when_no_continuation_was_sent() {
     };
     assert!(error.to_string().contains("previous_response_not_found"));
 }
+
+#[tokio::test]
+async fn chat_fallback_recovers_a_stale_continuation_with_the_full_responses_input() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(400).set_body_string("Use the /responses API"))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(PreviousResponseNotFoundResponder)
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let provider = OpenAIProvider::new("fixture").with_base_url(server.uri());
+    let mut options = options_with_previous_response_id(Some("resp_stale"));
+    options.responses.as_mut().unwrap().input_messages = Some(vec![Message::user("full input")]);
+    let stream = provider
+        .chat_stream_with_options(
+            &[Message::user("delta")],
+            &[],
+            Some(128),
+            "alias",
+            Some(&options),
+        )
+        .await
+        .unwrap();
+    assert_eq!(collect_tokens(stream).await, "hi");
+
+    let requests = server.received_requests().await.unwrap();
+    let mut first = requests[1].body_json::<serde_json::Value>().unwrap();
+    let retry = requests[2].body_json::<serde_json::Value>().unwrap();
+    assert_eq!(first["input"][0]["content"], "full input");
+    assert_eq!(
+        first
+            .as_object_mut()
+            .unwrap()
+            .remove("previous_response_id")
+            .unwrap(),
+        "resp_stale"
+    );
+    assert_eq!(first, retry);
+}

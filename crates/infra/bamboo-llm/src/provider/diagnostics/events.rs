@@ -2,12 +2,6 @@ use super::{chat_retry, CompletionDiagnostics};
 use serde_json::Value;
 
 impl CompletionDiagnostics {
-    pub(crate) fn observe_sse(&self, event: &str, data: &str) {
-        if let Ok(value) = serde_json::from_str(data) {
-            self.observe_event(event, &value);
-        }
-    }
-
     /// Observe a protocol event without retaining its payload.
     pub fn observe_event(&self, event: &str, value: &Value) {
         if self.allows_private_stream_retry() {

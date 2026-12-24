@@ -1,7 +1,5 @@
 use super::{observe_output_limits, stream, OpenAIProvider};
-use crate::provider::{
-    required_tool_from_options, LLMError, LLMProvider, LLMRequestOptions, LLMStream, Result,
-};
+use crate::provider::{LLMError, LLMProvider, LLMStream, Result};
 use crate::providers::common::{
     log_identity, looks_like_previous_response_not_found_error,
     openai_compat::{
@@ -15,19 +13,10 @@ use crate::providers::common::{
     request_overrides::{self, ENDPOINT_CHAT_COMPLETIONS, ENDPOINT_RESPONSES},
 };
 use bamboo_config::OpenAiWireProtocol;
-use bamboo_domain::{CapabilityLoadingMode, Message, ProviderFamily, ReasoningEffort, ToolSchema};
+use bamboo_domain::{CapabilityLoadingMode, ProviderFamily, ReasoningEffort};
 use serde_json::{json, Value};
 
-pub(super) struct Inference<'a> {
-    provider: &'a OpenAIProvider,
-    messages: &'a [Message],
-    tools: &'a [ToolSchema],
-    limit: Option<u32>,
-    model: &'a str,
-    options: Option<&'a LLMRequestOptions>,
-    effort: Option<ReasoningEffort>,
-    pub(super) required_tool: Option<&'a str>,
-}
+use crate::providers::Inference;
 
 #[derive(Clone, Copy)]
 enum Endpoint {
@@ -44,67 +33,11 @@ impl Endpoint {
     }
 }
 
-impl<'a> Inference<'a> {
-    pub(super) fn new(
-        provider: &'a OpenAIProvider,
-        messages: &'a [Message],
-        tools: &'a [ToolSchema],
-        limit: Option<u32>,
-        model: &'a str,
-        options: Option<&'a LLMRequestOptions>,
-        effort: Option<ReasoningEffort>,
-    ) -> Result<Self> {
-        let required_tool = required_tool_from_options(options, tools)?;
-        Ok(Self {
-            provider,
-            messages,
-            tools,
-            limit,
-            model,
-            options,
-            effort,
-            required_tool,
-        })
-    }
-
-    fn purpose(&self) -> &str {
-        self.options
-            .and_then(|o| o.request_purpose.as_deref())
-            .unwrap_or("unknown")
-    }
-
-    fn session_id(&self) -> Option<&str> {
-        self.options.and_then(|o| o.session_id.as_deref())
-    }
-
-    fn session(&self) -> &str {
-        self.session_id().unwrap_or("unknown-session")
-    }
-
-    fn reasoning_source(&self) -> &'static str {
-        if self.options.and_then(|o| o.reasoning_effort).is_some() {
-            "request"
-        } else if self.provider.core.default_reasoning_effort.is_some() {
-            "provider_default"
-        } else {
-            "none"
-        }
-    }
-
+impl Inference<'_, OpenAIProvider> {
     fn finalize(&self, body: &mut Value, endpoint: Endpoint) -> Result<()> {
         let core = &self.provider.core;
         let overrides = core.request_overrides.as_ref();
-        request_overrides::validate_budgeted_overrides(
-            overrides,
-            endpoint.name(),
-            Some(self.model),
-        )?;
-        request_overrides::apply_overrides_to_body(
-            body,
-            overrides,
-            endpoint.name(),
-            Some(self.model),
-        );
+        core.apply_body_overrides(body, endpoint.name(), self.model)?;
         if let Some(name) = self.required_tool {
             body["tool_choice"] = match endpoint {
                 Endpoint::Chat => json!({"type":"function","function":{"name":name}}),
@@ -200,7 +133,7 @@ impl<'a> Inference<'a> {
                         .map(ReasoningEffort::as_str)
                         .unwrap_or("none"),
                     OpenAIProvider::wire_reasoning_effort_label(&body, "/reasoning/effort"),
-                    self.reasoning_source(),
+                    self.provider.core.reasoning_source(self.options),
                     self.effort.is_some(),
                     self.limit
                         .map(|tokens| tokens.to_string())
@@ -258,13 +191,10 @@ impl<'a> Inference<'a> {
         let request_purpose = self.purpose();
         let reasoning_effort = self.effort;
         let request_reasoning_effort = self.options.and_then(|o| o.reasoning_effort);
-        let mut body = self.provider.build_chat_completions_body(
-            model,
-            self.messages,
-            self.tools,
-            self.limit,
-            self.effort,
-            self.options.and_then(|o| o.parallel_tool_calls),
+        let mut body = self.chat_body(
+            None,
+            #[cfg(feature = "litellm-wire-types")]
+            self.provider.litellm_chat_messages,
         );
         let compression = request_purpose == "compression";
         let legacy_compression_limit =
@@ -282,7 +212,7 @@ impl<'a> Inference<'a> {
                 .map(ReasoningEffort::as_str)
                 .unwrap_or("none"),
             OpenAIProvider::wire_reasoning_effort_label(&body, "/self.effort"),
-            self.reasoning_source(),
+            self.provider.core.reasoning_source(self.options),
             self.effort.is_some(),
             self.limit
                 .map(|tokens| tokens.to_string())

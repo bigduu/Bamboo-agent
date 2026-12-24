@@ -22,8 +22,6 @@ pub use frames::{
     parse_openai_compat_sse_data_strict, parse_openai_compat_sse_data_strict_multi,
     OpenAICompatStreamChunk,
 };
-#[cfg(feature = "litellm-wire-types")]
-pub(crate) use request::build_litellm_chat_body;
 pub use request::{
     build_openai_compat_body, messages_to_openai_compat_json, tools_to_openai_compat_json,
 };

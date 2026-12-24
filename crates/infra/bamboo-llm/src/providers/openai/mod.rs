@@ -6,7 +6,7 @@
 mod cache_usage;
 mod execution;
 mod stream;
-use execution::Inference;
+use super::Inference;
 
 const LOG_TARGET: &str = module_path!();
 
@@ -32,9 +32,9 @@ use bamboo_domain::{
 };
 
 use super::common::model_fetcher;
-#[cfg(feature = "litellm-wire-types")]
-use super::common::openai_compat::build_litellm_chat_body;
-use super::common::openai_compat::{build_openai_compat_body, tools_to_openai_compat_json};
+#[cfg(test)]
+use super::common::openai_compat::build_openai_compat_body;
+use super::common::openai_compat::tools_to_openai_compat_json;
 use super::common::openai_responses::{
     supports_openai_explicit_prompt_cache,
     tools_to_progressive_responses_deferred_descriptors_json,
@@ -349,38 +349,6 @@ impl OpenAIProvider {
         Ok(headers)
     }
 
-    fn build_chat_completions_body(
-        &self,
-        model: &str,
-        messages: &[Message],
-        tools: &[ToolSchema],
-        max_output_tokens: Option<u32>,
-        reasoning_effort: Option<ReasoningEffort>,
-        parallel_tool_calls: Option<bool>,
-    ) -> Value {
-        #[cfg(feature = "litellm-wire-types")]
-        if self.litellm_chat_messages {
-            return build_litellm_chat_body(
-                model,
-                messages,
-                tools,
-                None,
-                max_output_tokens,
-                reasoning_effort,
-                parallel_tool_calls,
-            );
-        }
-        build_openai_compat_body(
-            model,
-            messages,
-            tools,
-            None,
-            max_output_tokens,
-            reasoning_effort,
-            parallel_tool_calls,
-        )
-    }
-
     fn matches_model_pattern(pattern: &str, model: &str) -> bool {
         let p = pattern.trim().to_ascii_lowercase();
         if p.is_empty() {
@@ -491,12 +459,7 @@ impl LLMProvider for OpenAIProvider {
     }
 
     fn holds_unchecked_media(&self) -> bool {
-        self.core
-            .masking_config
-            .config
-            .presets_v2
-            .as_ref()
-            .is_some_and(|p| p.strict)
+        self.core.holds_unchecked_media()
     }
 
     async fn request_tool_selection(
