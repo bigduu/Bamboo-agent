@@ -367,12 +367,12 @@ fn receipt_for<'a>(catalog: &'a Catalog, entry: &InstalledPlugin) -> Option<&'a 
         })
 }
 
-pub(super) struct LegacyRegistration {
+pub(crate) struct LegacyRegistration {
     pub servers: Vec<McpServerConfig>,
     pub prompts: Vec<bamboo_plugin::PluginPromptPreset>,
 }
 
-pub(super) async fn legacy_registration(
+pub(crate) async fn legacy_registration(
     state: &AppState,
     entry: &InstalledPlugin,
     target: &str,

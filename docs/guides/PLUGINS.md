@@ -12,10 +12,18 @@ server** — start `bamboo serve` first.
 
 On supported hosts Bamboo checks the plugin registry at startup. It installs
 missing official plugins in the background and upgrades verified older
-Jiandu and Nova connectors. Nova requires the original registration and
-unchanged MCP settings, including the disabled Chrome DevTools entry.
-Disabling Nova, enabling DevTools or editing either server or its preset
-prevents the automatic upgrade. Bamboo also preserves user-managed installations,
+Jiandu and Nova connectors. Nova requires its original registration,
+unchanged MCP settings and the original desktop preset. When a verified
+Nova installation upgrades from two servers to the desktop server alone,
+Bamboo removes the previous disabled `nova-chrome-devtools` entry and
+updates the default preset in place. Use automatic updates or the official
+`@bigduu/nova` npm source for this migration. URL and local bundle installs
+cannot perform it. If you enabled or edited the legacy
+entry, automatic upgrade skips it and explicit upgrade leaves it intact.
+To migrate, first configure any browser debugging you still need as a
+separate MCP server and restore the original disabled entry. Independent
+servers outside Nova's registered IDs stay under user control.
+Bamboo also preserves user-managed installations,
 untracked directories and publisher revocations. Startup does
 not grant OS permissions or install Nova.app. The rest of Bamboo can run
 while a download is pending. Failed downloads are retried on the next start.
@@ -42,7 +50,11 @@ can use the optional local MiniLM model for simple button matching.
 For multi-step tasks Bamboo streams short button targets for local matching.
 Both Live and `nova agent` require separate approvals for execution.
 
-Nova registers MCP servers. Bamboo's managed host declines a non-immediate
+Use Bamboo's built-in `browser` first for web pages. Nova handles desktop
+applications, window controls and native dialogs. Opening a separate browser
+requires an explicit request.
+
+Nova registers the `nova` desktop MCP server. Bamboo's managed host declines a non-immediate
 planned update while MCP servers are configured, including Nova. The immediate
 update path retains its own readiness checks.
 
@@ -420,8 +432,7 @@ again after an update.
 
 `desktop_server_id` is returned only when the installed manifest, registration
 record and live configuration prove the exact desktop `nova` stdio command and
-`["mcp"]` arguments. Reconnect only that returned ID when the user requests it;
-never reconnect every `nova*` server or the separate Chrome DevTools connector.
+`["mcp"]` arguments. Reconnect only that returned ID when the user requests it.
 An unpublished or unaccepted archive leaves installation unavailable.
 
 ## Local signing for macOS desktop apps

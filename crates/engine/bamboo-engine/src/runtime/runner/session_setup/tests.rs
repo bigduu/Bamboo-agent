@@ -3649,6 +3649,27 @@ fn tool_guide_length_is_only_logged_at_debug() {
 }
 
 #[test]
+fn browser_routing_depends_on_eligibility_and_survives_deferred_discovery() {
+    let config = crate::runtime::config::AgentLoopConfig::default();
+    let mut root = Session::new("browser-routing", "model");
+    let catalog = [schema("browser"), schema("browser_eval")];
+    let render = |session: &Session, eligible: &[ToolSchema], exposed: &[ToolSchema]| {
+        build_stable_prompt_frame(session, &config, eligible, exposed, &Default::default())
+            .tool_guide
+    };
+    for ultra in [false, true] {
+        root.set_root_orchestration_only(ultra).unwrap();
+        let before = render(&root, &catalog, &[schema("discover_capabilities")]);
+        assert!(before.contains("prefer this chat's built-in `browser`"));
+        assert!(before.contains("discover `browser` by name"));
+        assert!(before.contains("external browser on explicit request"));
+        assert_eq!(before, render(&root, &catalog, &catalog));
+        let restricted = &catalog[1..];
+        assert!(!render(&root, restricted, restricted).contains("`browser`"));
+    }
+}
+
+#[test]
 fn tool_guide_shared_rules_keep_mcp_instructions_scoped_to_each_request() {
     let mut config = crate::runtime::config::AgentLoopConfig::default();
     let tools = [schema("Read")];
