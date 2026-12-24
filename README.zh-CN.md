@@ -2,7 +2,9 @@
 
 [快速开始](#开始使用) · [Supervisor](#supervisor) · [HTTP 和 SDK](#接入应用) · [评测](#评测) · [English](./README.md)
 
-**在终端运行智能体，也可以把它接入自己的应用。** 班布是用 Rust 编写的智能体运行时。选好模型后，它可以读写文件、执行命令、调用 MCP 工具。会话保存在本机，执行过程可以实时查看。
+**在终端完成一项任务，或让 Supervisor 协调多个会话。** 班布是用 Rust 编写的智能体运行时。你选择模型和权限，班布负责调用文件、命令和 MCP 工具，在本机保存会话，并实时返回执行进度。
+
+[何时值得分工？](#评测) · [用自己的模型复测](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
 
 ![班布启动会话、读取 README.md，返回测试命令。](docs/demos/cli-zh.svg)
 
@@ -82,6 +84,21 @@ curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://bigduu.g
 [下载菩提](https://github.com/bigduu/Bodhi-AI/releases/latest)
 
 ## 评测
+
+在相同的 10 组账单和跨表输入上，双成员团队多答对了 1 组，耗时也更长。对于这种小任务，建议先用单会话。
+
+| DeepSeek V4.1 Flash · 本地实测 | 答对 | CLI 耗时中位数 | 总请求数 |
+| --- | ---: | ---: | ---: |
+| 单会话 | 9/10 | 25.81 秒 | 42 |
+| 两名成员分工 | 10/10 | 34.44 秒 | 108 |
+
+Bamboo 2026.12.33，每组只跑一次。只看双方用量完整的 9 对，团队消耗的 token 总数是单会话的 **3.71 倍**，含缓存输入。另一次双项目测试中，班布拦截了过早派发，拒绝错误提交，重启后完成了三项验收。脚本负责调用 Owner API，模型负责选择任务和计算答案。
+
+公开题库本地抽测中，[Terminal-Bench 4.1 的两题和 FrontierHarness v1.1 的四题](./docs/benchmarks/deepseek-2026-12-24/public.csv)均通过了独立验证。每题只跑一次，WAL 题缩短了时限。结果仅适用于列出的题目。
+
+[逐次数据、公开题目与限制](./docs/testing/test-groups.md#interpret-the-deepseek-results) · [双项目恢复流程](./docs/testing/test-groups.md#two-project-recovery) · [复测命令](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
+
+### 历史结果与组件性能
 
 | 评测场景 | 实测结果 |
 | --- | --- |

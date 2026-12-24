@@ -1,0 +1,4 @@
+kind,seed,correct,passed,overlap,members,delivered,reports_verified,model_match,effort_match,tokens,seconds,requests,reported,exit_code,matched_receipts
+sum,1,True,True,True,2,True,True,True,True,43797,59.266,9,9,0,9
+join,1,True,True,True,2,True,True,True,True,54262,59.024,10,10,0,10
+reuse,1,True,True,True,2,True,True,True,True,103039,91.562,13,13,0,13
