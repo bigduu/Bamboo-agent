@@ -824,7 +824,8 @@ pub async fn node_status(
         .contains(&id)
     {
         "managed"
-    } else if let Some(pool) = node.deploy.default_role.as_deref() {
+    } else {
+        let pool = node.deploy.worker_role();
         let observed = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             app_state
@@ -838,8 +839,6 @@ pub async fn node_status(
         } else {
             "unknown"
         }
-    } else {
-        "unknown"
     };
     Ok(HttpResponse::Ok()
         .insert_header(("Cache-Control", "no-store"))

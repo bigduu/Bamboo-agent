@@ -65,7 +65,7 @@ impl PausedWorkers {
             .as_ref()
             .is_some_and(|b| b.endpoint == endpoint);
         for node in config.cluster_fabric.nodes.iter().filter(|n| !n.enabled) {
-            if node.deploy.default_role.as_deref() == Some(pool) {
+            if node.deploy.worker_role() == pool {
                 result.hosts.insert(node.id.clone());
             }
             if same_broker {
@@ -227,6 +227,20 @@ mod tests {
             }),
             enabled: true,
         }
+    }
+
+    #[test]
+    fn paused_external_node_without_a_role_uses_the_resident_default() {
+        let mut config = bamboo_config::Config::default();
+        let mut external = node("book", "unused");
+        external.enabled = false;
+        external.state = None;
+        external.deploy.default_role = None;
+        config.cluster_fabric.nodes.push(external);
+        let paused = |pool| PausedWorkers::from_config(&config, "wss://broker", pool);
+        assert!(paused("general-purpose").contains("book", "external-worker"));
+        assert!(!paused("worker").contains("book", "external-worker"));
+        assert!(!paused("general-purpose").contains("unrelated", "external-worker"));
     }
 
     #[tokio::test]

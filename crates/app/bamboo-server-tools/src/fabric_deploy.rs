@@ -945,11 +945,7 @@ impl FabricDeployer {
         let verify = if echo {
             verify_echo_worker(&broker, &worker_id).await
         } else {
-            let role = node
-                .deploy
-                .default_role
-                .clone()
-                .unwrap_or_else(|| "general-purpose".to_string());
+            let role = node.deploy.worker_role().to_owned();
             verify_worker_connected(&broker, &worker_id, &role, Duration::from_secs(30)).await
         };
         if let Err(e) = verify {
@@ -1280,11 +1276,7 @@ impl FabricDeployer {
             .worker_id
             .clone()
             .unwrap_or_else(|| worker_id_for(&node));
-        let role = node
-            .deploy
-            .default_role
-            .clone()
-            .unwrap_or_else(|| "general-purpose".to_string());
+        let role = node.deploy.worker_role().to_owned();
         let Some(broker) = broker.filter(|b| !b.endpoint.trim().is_empty()) else {
             return Ok(current); // no broker configured → nothing to probe against
         };
@@ -1327,11 +1319,7 @@ impl FabricDeployer {
                 .worker_id
                 .clone()
                 .unwrap_or_else(|| worker_id_for(node));
-            let live_role = node
-                .deploy
-                .default_role
-                .clone()
-                .unwrap_or_else(|| "general-purpose".to_string());
+            let live_role = node.deploy.worker_role().to_owned();
             let live_broker = cfg
                 .subagents()
                 .broker
@@ -1418,11 +1406,7 @@ impl FabricDeployer {
             .worker_id
             .clone()
             .unwrap_or_else(|| worker_id_for(node));
-        let latest_role = node
-            .deploy
-            .default_role
-            .clone()
-            .unwrap_or_else(|| "general-purpose".to_string());
+        let latest_role = node.deploy.worker_role().to_owned();
         if latest.status != live.status || latest_worker_id != worker_id || latest_role != role {
             return Ok(latest);
         }
@@ -2517,11 +2501,7 @@ mod lifecycle_persistence_tests {
             .cloned()
             .unwrap();
         let worker_id = worker_id_for(&node);
-        let role = node
-            .deploy
-            .default_role
-            .clone()
-            .unwrap_or_else(|| "general-purpose".to_string());
+        let role = node.deploy.worker_role().to_owned();
         let mut worker = bamboo_broker::BrokerClient::connect(
             endpoint,
             AgentRef {
