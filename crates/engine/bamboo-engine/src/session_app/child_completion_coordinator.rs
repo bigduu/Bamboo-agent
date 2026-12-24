@@ -805,9 +805,26 @@ fn runtime_resume_message(
     let inspection = serde_json::json!({
         "intent": "inspect", "target": completion.child_session_id, "message": "messages",
     });
+    // Only a reconciled activation for this wait establishes lease expiry.
+    // An ordinary Child error can contain the same words.
+    if completion.source.as_ref().is_some_and(|source| {
+        source.reconciled_failure_at().is_some() && source.matches_completion(completion)
+    }) {
+        let failure = serde_json::json!({"failed_targets": [{
+            "target": completion.child_session_id,
+            "status": completion.status,
+            "reason": "activation_lease_expired",
+            "execution_outcome": "unknown",
+            "next_action": "verify_before_retry",
+        }]});
+        body.push_str(&format!(
+            "\n\n{failure}\n\nCheck the transcript and any effects of the assignment before deciding whether to retry."
+        ));
+    } else {
+        body.push_str("\n\nResume the parent task using this child result and continue from the previous plan.");
+    }
     body.push_str(&format!(
-        "\n\nResume the parent task using this child result and continue from the previous plan. \
-         If you need transcript evidence, call SubAgent with {inspection}. \
+        " If you need transcript evidence, call SubAgent with {inspection}. \
          Follow returned cursors with a JSON-encoded view/cursor query in message; use view=\"message\" and message_id inside that query for a selected full message. Omit unused query fields.",
     ));
 
@@ -8124,6 +8141,23 @@ mod tests {
             Some(RECONCILED_CHILD_FAILURE_ERROR)
         );
         assert!(outcome.result.is_none());
+        let notice = &outcome.provider_message.as_ref().unwrap().content.text;
+        let failure = notice
+            .lines()
+            .find_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .expect("missing structured Child failure after reopen");
+        assert_eq!(
+            failure,
+            serde_json::json!({"failed_targets": [{
+                "target": child_id,
+                "status": "error",
+                "reason": "activation_lease_expired",
+                "execution_outcome": "unknown",
+                "next_action": "verify_before_retry",
+            }]})
+        );
+        assert!(!notice.contains("using this child result"));
+        assert!(notice.contains("inspect"));
         assert!(!serde_json::to_string(outcome)
             .unwrap()
             .contains("UNCOMMITTED_CHILD_TEXT"));
@@ -12295,6 +12329,17 @@ mod tests {
                 .and_then(|v| v.as_bool()),
             Some(false)
         );
+    }
+
+    #[test]
+    fn runtime_resume_message_does_not_classify_expiry_from_error_text() {
+        for status in ["error", "cancelled", "timeout"] {
+            let mut completion = make_completion(status);
+            completion.error = Some(RECONCILED_CHILD_FAILURE_ERROR.into());
+            let message = runtime_resume_message(&completion, 0, None);
+            assert!(!message.content.contains("failed_targets"));
+            assert!(message.content.contains(RECONCILED_CHILD_FAILURE_ERROR));
+        }
     }
 
     #[test]
