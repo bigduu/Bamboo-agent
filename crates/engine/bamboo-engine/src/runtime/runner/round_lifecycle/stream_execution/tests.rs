@@ -6985,6 +6985,59 @@ fn tool_guidance_tracks_wire_exposure_without_resetting_an_unrelated_prefix() {
 }
 
 #[test]
+fn only_client_deferred_definition_changes_can_reuse_the_prefix() {
+    use bamboo_domain::{CapabilityLoadingMode::Progressive, ProviderProtocol};
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let (mut base, deferred, _) = browser_history_fixture();
+    base.messages.truncate(2);
+    let mut config = test_config("system");
+    config.provider_type = Some("openai".into());
+    config.provider_name = Some("fixture".into());
+    let project = |session: &mut Session, tools: &[ToolSchema], client| {
+        let prepared = browser_history_prepared(session);
+        super::build_request_envelope_with_context_hashes(
+            session,
+            &prepared,
+            &config,
+            tools,
+            tools,
+            "test-model",
+            Progressive,
+            Some(ProviderProtocol::OpenAiResponsesV1),
+            client,
+            false,
+            None,
+            None,
+        )
+        .0
+        .prefix_epoch
+    };
+    let core = provider_visible_schema(
+        "exec_command",
+        "Execute",
+        serde_json::json!({"type":"object"}),
+    );
+    let tools = [core, deferred];
+    for client in [true, false] {
+        let mut session = base.clone();
+        let before = project(&mut session, &tools, client);
+        let mut revised = tools.clone();
+        revised[1].function.description = "new".into();
+        assert_eq!(
+            project(&mut session.clone(), &revised, client) == before,
+            client
+        );
+        assert!(project(&mut session.clone(), &tools[..1], client) > before);
+        let mut renamed = tools.clone();
+        renamed[1].function.name = "alternate".into();
+        assert!(project(&mut session.clone(), &renamed, client) > before);
+        let mut changed_core = tools.clone();
+        changed_core[0].function.description = "changed".into();
+        assert!(project(&mut session, &changed_core, client) > before);
+    }
+}
+
+#[test]
 fn client_search_guidance_requires_a_usable_lookup_on_the_current_route() {
     use bamboo_domain::{
         CapabilityLoadingMode, ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor,
@@ -7045,6 +7098,25 @@ fn client_search_guidance_requires_a_usable_lookup_on_the_current_route() {
     session
         .append_provider_transcript_group(&anchor, None, vec![output])
         .unwrap();
+    assert!(
+        !project(&mut session, &config, &catalog, true),
+        "a name-only historical match cannot expose the current guide"
+    );
+    let assistant = Message::assistant("refresh", None);
+    let anchor = assistant.id.clone();
+    session.add_message(assistant);
+    let output = ProviderTranscriptItem::try_from_openai_client_search(
+        "refresh_browser",
+        &catalog,
+        bamboo_llm::providers::common::openai_responses::loaded_tool_to_responses_json,
+    )
+    .unwrap();
+    session
+        .append_provider_transcript_group(&anchor, None, vec![output])
+        .unwrap();
+    let mut replacement = catalog.clone();
+    replacement[0].function.description = "changed".into();
+    assert!(!project(&mut session.clone(), &config, &replacement, true));
     assert!(project(&mut session, &config, &catalog, true));
     assert!(!project(&mut session.clone(), &config, &[], true));
     config.provider_name = Some("route-b".into());

@@ -17,6 +17,10 @@ use thiserror::Error;
 
 use super::Session;
 
+mod definition_receipt;
+pub use definition_receipt::current_openai_client_tool_names;
+#[cfg(test)]
+mod definition_receipt_tests;
 mod gemini;
 mod retention;
 
@@ -225,6 +229,8 @@ pub struct ProviderTranscriptItem {
     kind: ProviderTranscriptItemKind,
     id: String,
     payload: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    definition_receipts: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -236,6 +242,8 @@ struct ProviderTranscriptItemWire {
     kind: ProviderTranscriptItemKind,
     id: String,
     payload: Value,
+    #[serde(default)]
+    definition_receipts: Option<Vec<String>>,
 }
 
 impl<'de> Deserialize<'de> for ProviderTranscriptItem {
@@ -244,12 +252,13 @@ impl<'de> Deserialize<'de> for ProviderTranscriptItem {
         D: Deserializer<'de>,
     {
         let wire = ProviderTranscriptItemWire::deserialize(deserializer)?;
-        let item = Self::try_from_payload(
+        let item = Self::try_from_parts(
             wire.family,
             wire.protocol,
             wire.origin,
             wire.author,
             wire.payload,
+            wire.definition_receipts,
         )
         .map_err(D::Error::custom)?;
         if item.kind != wire.kind || item.id != wire.id {
@@ -269,11 +278,33 @@ impl ProviderTranscriptItem {
         author: ProviderTranscriptAuthor,
         payload: Value,
     ) -> Result<Self, ProviderTranscriptError> {
+        Self::try_from_parts(family, protocol, origin, author, payload, None)
+    }
+
+    fn try_from_parts(
+        family: ProviderFamily,
+        protocol: ProviderProtocol,
+        origin: ProviderTranscriptOrigin,
+        author: ProviderTranscriptAuthor,
+        payload: Value,
+        definition_receipts: Option<Vec<String>>,
+    ) -> Result<Self, ProviderTranscriptError> {
         if !protocol.supports_family(family) {
             return Err(ProviderTranscriptError::FamilyProtocolMismatch);
         }
         let kind = infer_and_validate_item(protocol, origin, author, &payload)?;
-        let id = stable_item_id(family, protocol, origin, author, kind, &payload)?;
+        if let Some(receipts) = &definition_receipts {
+            definition_receipt::validate(family, origin, kind, &payload, receipts)?;
+        }
+        let id = stable_item_id(
+            family,
+            protocol,
+            origin,
+            author,
+            kind,
+            &payload,
+            definition_receipts.as_deref(),
+        )?;
         Ok(Self {
             family,
             protocol,
@@ -282,6 +313,7 @@ impl ProviderTranscriptItem {
             kind,
             id,
             payload,
+            definition_receipts,
         })
     }
 
@@ -2520,6 +2552,7 @@ fn openai_loaded_tool_names(payload: &Value) -> Vec<String> {
     names
 }
 
+/// For transcript inspection only. Names alone cannot authorize execution.
 /// Extract function identities only from validated OpenAI Responses
 /// `tool_search_output.tools` items. Ordinary function calls do not contribute
 /// loading state.
@@ -2553,11 +2586,12 @@ fn stable_item_id(
     author: ProviderTranscriptAuthor,
     kind: ProviderTranscriptItemKind,
     payload: &Value,
+    definition_receipts: Option<&[String]>,
 ) -> Result<String, ProviderTranscriptError> {
     if !payload.is_object() {
         return Err(ProviderTranscriptError::PayloadNotObject);
     }
-    let identity = serde_json::json!({
+    let mut identity = serde_json::json!({
         "family": family,
         "protocol": protocol,
         "origin": origin,
@@ -2565,6 +2599,9 @@ fn stable_item_id(
         "kind": kind,
         "payload": payload,
     });
+    if let Some(receipts) = definition_receipts {
+        identity["definition_receipts"] = serde_json::json!(receipts);
+    }
     let digest = hash_json(ITEM_HASH_DOMAIN, &identity);
     // Provider ids can be attacker-controlled and may contain prompt or secret
     // bytes. Persist/log only the structural kind plus a one-way payload hash.
