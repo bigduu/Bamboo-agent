@@ -9668,6 +9668,8 @@ fn remote_environment_error_code(value: &str) -> Option<&'static str> {
         "remote_environment_snapshot_mismatch",
         "remote_environment_checkout_not_clean",
         "remote_environment_checkout_unsupported",
+        "remote_environment_git_commit_unavailable",
+        "remote_environment_checkout_capacity",
         "remote_environment_workspace_unavailable",
         "remote_environment_workspace_outside_git_root",
         "remote_environment_path_unsupported",
