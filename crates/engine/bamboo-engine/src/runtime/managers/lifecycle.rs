@@ -347,7 +347,7 @@ pub async fn scope_input_request_data<F: std::future::Future>(
     batch: Option<BoundedInputRequestBatch>,
     future: F,
 ) -> (F::Output, Option<BoundedInputRequestBatch>) {
-    let mut scoped = Box::pin(INPUT_REQUEST_DATA.scope(batch, future));
+    let mut scoped = std::pin::pin!(INPUT_REQUEST_DATA.scope(batch, future));
     let output = scoped.as_mut().await;
     let batch = scoped
         .as_mut()
