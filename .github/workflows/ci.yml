@@ -227,7 +227,7 @@ jobs:
           else
             echo "Running all historical release replays."
           fi
-          node --test scripts/ci-policy.test.cjs scripts/crate-release.test.cjs scripts/ci-routing.test.cjs scripts/sidecar-release.test.cjs scripts/test-groups.test.cjs scripts/run-feature-tests.test.cjs scripts/native-test-owner.test.cjs scripts/docker-publish.test.cjs scripts/npm-release.test.cjs "$@"
+          node --test scripts/ci-policy.test.cjs scripts/crate-release.test.cjs scripts/ci-routing.test.cjs scripts/dev-queue.test.cjs scripts/sidecar-release.test.cjs scripts/test-groups.test.cjs scripts/run-feature-tests.test.cjs scripts/native-test-owner.test.cjs scripts/docker-publish.test.cjs scripts/npm-release.test.cjs "$@"
 
       - name: Test Supervisor driver and owned loopback process binding
         if: needs.validation-source.outputs.docs_only == 'false'
