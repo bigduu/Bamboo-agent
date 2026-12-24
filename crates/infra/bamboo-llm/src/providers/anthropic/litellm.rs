@@ -17,7 +17,7 @@ use bamboo_litellm_llms_types::{
 };
 use serde_json::Value;
 
-use super::PreparedAnthropicContent;
+use super::request::PreparedAnthropicContent;
 use crate::provider::{LLMError, Result};
 
 pub(super) fn messages_request(
