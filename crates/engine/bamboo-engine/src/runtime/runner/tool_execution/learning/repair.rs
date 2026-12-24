@@ -20,7 +20,32 @@ fn hash(bytes: impl AsRef<[u8]>) -> Hash {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Snapshot {
     tests: Hash,
-    source: Hash,
+    source: BTreeMap<Hash, Hash>,
+}
+
+fn fingerprint(files: &BTreeMap<Hash, Hash>) -> Hash {
+    let mut digest = Sha256::new();
+    for (key, value) in files {
+        digest.update(key);
+        digest.update(value);
+    }
+    digest.finalize().into()
+}
+
+impl Snapshot {
+    fn changes_to(&self, next: &Self) -> Option<u16> {
+        let removed_or_modified = self
+            .source
+            .iter()
+            .filter(|(key, value)| next.source.get(*key) != Some(*value))
+            .count();
+        let added = next
+            .source
+            .keys()
+            .filter(|key| !self.source.contains_key(*key))
+            .count();
+        u16::try_from(removed_or_modified + added).ok()
+    }
 }
 
 // Flat packages only. Refuse large trees, links, special files and incomplete
@@ -47,7 +72,9 @@ async fn snapshot(root: &Path) -> Option<Snapshot> {
             if !manifest && (!name.ends_with(".go") || name.starts_with(['.', '_'])) {
                 return None;
             }
-            if tests.len() + source.len() >= 128 || !dir.symlink_metadata(&name).ok()?.is_file() {
+            if tests.len() + source.len() >= usize::from(RepairCase::SNAPSHOT_FILE_LIMIT)
+                || !dir.symlink_metadata(&name).ok()?.is_file()
+            {
                 return None;
             }
             let mut bytes = Vec::new();
@@ -66,17 +93,9 @@ async fn snapshot(root: &Path) -> Option<Snapshot> {
             };
             group.insert(hash(name), hash(bytes));
         }
-        let fingerprint = |files: BTreeMap<Hash, Hash>| {
-            let mut digest = Sha256::new();
-            for (key, value) in files {
-                digest.update(key);
-                digest.update(value);
-            }
-            Hash::from(digest.finalize())
-        };
         (has_test && !source.is_empty()).then(|| Snapshot {
-            tests: fingerprint(tests),
-            source: fingerprint(source),
+            tests: fingerprint(&tests),
+            source,
         })
     })
     .await
@@ -329,14 +348,15 @@ impl Learning {
         let controls: Hash = controls.finalize().into();
         let section = binding.section.as_ref().map(|s| hash(s.as_str()));
         let tests = captured.tests;
-        let after = captured.source;
+        let before_source = fingerprint(&failed.source);
+        let after = fingerprint(&captured.source);
         let evidence = hash(
             [
                 hash(binding.project.as_str()),
                 section.unwrap_or_default(),
                 current.package,
                 tests,
-                failed.source,
+                before_source,
                 after,
                 regression,
                 controls,
@@ -348,8 +368,9 @@ impl Learning {
             task: attempt.task,
             section,
             tests,
-            before: failed.source,
+            before: before_source,
             after,
+            changed_files: Some(failed.changes_to(captured)?),
             regression,
             controls,
             failed_call: before.call,

@@ -10574,6 +10574,14 @@ impl Storage for SessionStoreV2 {
             .map(|_| ())
     }
 
+    async fn load_repair_cases(
+        &self,
+        scope: &bamboo_domain::storage::DerivedSessionScope,
+        project: &str,
+    ) -> io::Result<Vec<bamboo_domain::storage::RepairCase>> {
+        self.repair_cases(scope, project, None).await
+    }
+
     async fn load_summary_segments(
         &self,
         scope: &bamboo_domain::storage::SummarySegmentScope,
