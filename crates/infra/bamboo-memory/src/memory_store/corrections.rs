@@ -167,7 +167,7 @@ fn read_outbox(dir: PathBuf) -> io::Result<Vec<Decision>> {
 }
 
 impl MemoryStore {
-    fn locator(&self, scope: MemoryScope) -> String {
+    pub(super) fn locator(&self, scope: MemoryScope) -> String {
         let project = (scope != MemoryScope::Global).then_some(&self.store.project);
         let section = (scope == MemoryScope::Section).then_some(&self.store.section);
         digest((scope, project, section))
