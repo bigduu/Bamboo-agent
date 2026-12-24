@@ -710,6 +710,15 @@ async fn foreign_mcp_conflict_refuses_install_and_does_not_touch_the_users_entry
 
 #[tokio::test]
 async fn managed_nova_reuses_only_unchanged_registrations_and_preserves_them_on_abort() {
+    exercise_nova_upgrade(false).await;
+}
+
+#[tokio::test]
+async fn managed_nova_retires_only_unchanged_disabled_sidecar_and_rolls_back_on_abort() {
+    exercise_nova_upgrade(true).await;
+}
+
+async fn exercise_nova_upgrade(retire: bool) {
     let root = tempfile::tempdir().unwrap();
     let (state, installer) = new_installer(root.path()).await;
     let dir = root.path().join("plugins/nova");
@@ -723,7 +732,7 @@ async fn managed_nova_reuses_only_unchanged_registrations_and_preserves_them_on_
     .unwrap();
     manifest.provides.mcp_servers[1].enabled = false;
     manifest.provides.prompts = serde_json::from_value(serde_json::json!([
-        {"id":"nova_desktop","name":"Nova","content":"Desktop"}
+        {"id":"nova_desktop","name":"Nova","content":"Prefer DevTools when connected."}
     ]))
     .unwrap();
     let original = installer
@@ -752,15 +761,55 @@ async fn managed_nova_reuses_only_unchanged_registrations_and_preserves_them_on_
         .nova_defaults_match(&manifest.provides.prompts)
         .await
         .unwrap());
-    auto.bind_nova_defaults(manifest.provides.prompts.clone());
+    auto.nova_registration = Some(super::NovaRegistration {
+        servers: servers.clone(),
+        prompts: manifest.provides.prompts.clone(),
+    });
     assert!(auto
         .prepare_nova_prompt(&manifest.provides.prompts)
         .await
         .unwrap()
         .is_none());
-    manifest.provides.prompts[0].content = "Plan ahead by label".into();
+    manifest.provides.prompts[0].content = "Use the built-in browser first.".into();
     manifest.provides.prompts[0].description = Some("Supervised desktop actions".into());
     manifest.version = release.version.clone();
+    if retire {
+        manifest.provides.mcp_servers.pop();
+        // A matching pair of names in a local install is not a reviewed receipt.
+        assert!(installer
+            .bind_official(&release)
+            .explicit_nova_migration(Some(&original), &manifest)
+            .await
+            .is_err());
+
+        // An edit after planning cannot be lost in the generic drop-diff.
+        for enable in [true, false] {
+            let mut edited = servers.clone();
+            if enable {
+                edited[1].enabled = true;
+            } else {
+                edited[1].denied_tools.push("custom".into());
+            }
+            state.config.write().await.mcp.servers = edited.clone();
+            let failure = auto
+                .install(
+                    &manifest,
+                    &dir,
+                    source.clone(),
+                    InstallDisposition::Upgrade,
+                    Utc::now(),
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                failure.to_string().contains("Nova MCP settings"),
+                "{failure}"
+            );
+            assert_eq!(edited, state.config.read().await.mcp.servers);
+            assert_eq!(presets, super::load_store(&path).await.unwrap());
+        }
+        state.config.write().await.mcp.servers = servers.clone();
+    }
     {
         let guard = auto.begin_mutation().await.unwrap();
         let failure = auto
@@ -789,12 +838,22 @@ async fn managed_nova_reuses_only_unchanged_registrations_and_preserves_them_on_
         )
         .await
         .unwrap();
-    assert_eq!(original.registered, upgraded.registered);
+    let mut expected_registration = original.registered;
+    let mut expected_servers = servers.clone();
+    if retire {
+        expected_registration.mcp_server_ids.pop();
+        expected_servers.pop();
+    }
+    assert_eq!(expected_registration, upgraded.registered);
+    assert_eq!(expected_servers, state.config.read().await.mcp.servers);
     let mut expected = presets.clone();
-    expected.prompts[0].content = "Plan ahead by label".into();
+    expected.prompts[0].content = "Use the built-in browser first.".into();
     expected.prompts[0].description = Some("Supervised desktop actions".into());
     assert_eq!(expected, super::load_store(&path).await.unwrap());
-    auto.bind_nova_defaults(manifest.provides.prompts.clone());
+    auto.nova_registration = Some(super::NovaRegistration {
+        servers: expected_servers,
+        prompts: manifest.provides.prompts.clone(),
+    });
     let mut custom = expected.clone();
     custom.prompts[0].content = "user edit".into();
     super::save_store(&path, &custom).await.unwrap();

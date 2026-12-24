@@ -383,6 +383,15 @@ pub(crate) fn build_tool_guide_context<'a>(
             &guide_context,
         )
     };
+    // This is a host routing preference, including before deferred discovery.
+    // Keep it stable as tools load, and omit it when the chat has no browser.
+    if tool_schemas.iter().any(|s| s.function.name == "browser") {
+        tool_guide_context.push_str(
+            "\n- For web pages, prefer this chat's built-in `browser` in the workbench. \
+             If deferred, discover `browser` by name. Use desktop tools for native controls. \
+             Only open an external browser on explicit request.",
+        );
+    }
     // Keep registered rules on the full catalog. Only executor guidance
     // follows the current request surface. Before provider selection the
     // diagnostic setup snapshot describes the full eligible catalog.

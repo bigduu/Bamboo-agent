@@ -33,7 +33,7 @@ pub(crate) struct Release {
 struct InstallPlan {
     disposition: InstallDisposition,
     trust: PluginTrustConfig,
-    nova_defaults: Vec<bamboo_plugin::PluginPromptPreset>,
+    nova_registration: Option<official_nova::LegacyRegistration>,
 }
 
 impl Release {
@@ -96,11 +96,9 @@ impl Release {
         live: &[McpServerConfig],
         expected: &[McpServerConfig],
     ) -> bool {
-        let reserved = |server: &&McpServerConfig| {
-            matches!(server.id.as_str(), "nova" | "nova-chrome-devtools")
-        };
+        // Only IDs owned by the verified manifest belong to this plugin.
+        // A separate connector can reuse the retired ID after migration.
         expected.iter().any(|server| server.id == "nova")
-            && live.iter().filter(reserved).count() == expected.len()
             && expected.iter().all(|server| {
                 let mut matches = live.iter().filter(|current| current.id == server.id);
                 matches.next() == Some(server) && matches.next().is_none()
@@ -177,9 +175,7 @@ impl Release {
         };
         let compatible = |servers: &[McpServerConfig]| match &nova_registration {
             Some(expected) => Self::nova_servers_match(servers, &expected.servers),
-            None => !servers.iter().any(|server| {
-                server.id == self.id || (self.id == "nova" && server.id == "nova-chrome-devtools")
-            }),
+            None => !servers.iter().any(|server| server.id == self.id),
         };
         if snapshot.status != SectionStatus::Healthy
             || snapshot.data.plugin_trust != config.plugin_trust
@@ -194,7 +190,7 @@ impl Release {
             .map(|trust| InstallPlan {
                 disposition,
                 trust,
-                nova_defaults: nova_registration.map(|r| r.prompts).unwrap_or_default(),
+                nova_registration,
             }))
     }
 
@@ -241,7 +237,7 @@ impl Release {
         // Only the second, locked verification of the installed signed
         // manifest can authorize replacing its defaults after the bundle swap.
         if let Some(plan) = live? {
-            installer.bind_nova_defaults(plan.nova_defaults);
+            installer.nova_registration = plan.nova_registration;
         }
         let entry = prepared
             .install_official(&installer, disposition, self.id, guard)
