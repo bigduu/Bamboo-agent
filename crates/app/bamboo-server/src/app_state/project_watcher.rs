@@ -12,8 +12,8 @@ use bamboo_projects::{ProjectStore, ProjectStoreError};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
-pub struct ProjectResourceWatcher {
-    _watcher: RecommendedWatcher,
+pub struct ProjectResourceWatcher<W = RecommendedWatcher> {
+    _watcher: W,
     #[cfg(test)]
     delivered: tokio::sync::broadcast::Sender<notify::Event>,
     task: tokio::task::JoinHandle<()>,
@@ -25,6 +25,17 @@ impl ProjectResourceWatcher {
         account_sink: Arc<AccountEventSink>,
         debounce: Duration,
     ) -> Result<Self, String> {
+        Self::with_config(store, account_sink, debounce, notify::Config::default())
+    }
+}
+
+impl<W: Watcher> ProjectResourceWatcher<W> {
+    fn with_config(
+        store: Arc<ProjectStore>,
+        account_sink: Arc<AccountEventSink>,
+        debounce: Duration,
+        config: notify::Config,
+    ) -> Result<Self, String> {
         let projects_dir = store.paths().projects_dir();
         std::fs::create_dir_all(&projects_dir).map_err(|error| error.to_string())?;
         let (tx, mut rx) = mpsc::unbounded_channel::<notify::Result<notify::Event>>();
@@ -32,8 +43,8 @@ impl ProjectResourceWatcher {
         let delivered = tokio::sync::broadcast::Sender::new(64);
         #[cfg(test)]
         let observed = delivered.clone();
-        let mut watcher =
-            notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let mut watcher = W::new(
+            move |event: notify::Result<notify::Event>| {
                 #[cfg(test)]
                 if let Ok(event) = &event {
                     // Reading the manifest before CAS can emit ACCESS_OPEN on Linux.
@@ -42,8 +53,10 @@ impl ProjectResourceWatcher {
                     }
                 }
                 let _ = tx.send(event);
-            })
-            .map_err(|error| error.to_string())?;
+            },
+            config,
+        )
+        .map_err(|error| error.to_string())?;
         watcher
             .watch(&projects_dir, RecursiveMode::Recursive)
             .map_err(|error| error.to_string())?;
@@ -77,7 +90,7 @@ impl ProjectResourceWatcher {
     }
 }
 
-impl Drop for ProjectResourceWatcher {
+impl<W> Drop for ProjectResourceWatcher<W> {
     fn drop(&mut self) {
         self.task.abort();
     }
@@ -190,16 +203,33 @@ mod tests {
         );
     }
 
-    // Use the same callback as the production watcher. macOS can queue a
-    // rename for seconds before the application's debounce even starts.
+    // FSEvents delivery can stall for minutes even in an isolated notify
+    // program. On macOS, drive real filesystem scans at the fixture boundaries.
+    // Everywhere else exercise the native watcher directly.
+    #[cfg(target_os = "macos")]
+    type FixtureWatcher = ProjectResourceWatcher<notify::PollWatcher>;
+    #[cfg(not(target_os = "macos"))]
+    type FixtureWatcher = ProjectResourceWatcher;
+
+    fn start_fixture(
+        store: Arc<ProjectStore>,
+        sink: Arc<AccountEventSink>,
+        debounce: Duration,
+    ) -> FixtureWatcher {
+        let config = notify::Config::default();
+        #[cfg(target_os = "macos")]
+        let config = config.with_manual_polling().with_compare_contents(true);
+        FixtureWatcher::with_config(store, sink, debounce, config).unwrap()
+    }
+
     async fn wait_for_delivery(
+        _watcher: &FixtureWatcher,
         delivered: &mut tokio::sync::broadcast::Receiver<notify::Event>,
         path: &Path,
     ) {
-        // Under sustained filesystem load a standalone FSEvents observer took
-        // over 100s to report a change. Bound only that OS wait separately.
-        let seconds = if cfg!(target_os = "macos") { 180 } else { 10 };
-        tokio::time::timeout(Duration::from_secs(seconds), async {
+        #[cfg(target_os = "macos")]
+        _watcher._watcher.poll().expect("request filesystem scan");
+        tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let event = delivered.recv().await.expect("watcher closed or lagged");
                 if event.paths.iter().any(|observed| observed == path) {
@@ -220,15 +250,14 @@ mod tests {
         std::fs::create_dir_all(&commands).unwrap();
         let sink = AccountEventSink::new(dir.path().join("events")).unwrap();
         let mut updates = sink.subscribe();
-        let watcher =
-            ProjectResourceWatcher::start(store.clone(), sink, Duration::from_millis(40)).unwrap();
+        let watcher = start_fixture(store.clone(), sink, Duration::from_millis(40));
         let mut delivered = watcher.delivered.subscribe();
 
         let staged = dir.path().join("review.md");
         let target = commands.join("review.md");
         std::fs::write(&staged, "one").unwrap();
         std::fs::rename(staged, &target).unwrap();
-        wait_for_delivery(&mut delivered, &target).await;
+        wait_for_delivery(&watcher, &mut delivered, &target).await;
         let update = tokio::time::timeout(Duration::from_millis(800), updates.recv())
             .await
             .expect("external resource notification should publish a revision")
@@ -242,7 +271,12 @@ mod tests {
         );
 
         // Check for feedback after the watcher's own manifest write arrives.
-        wait_for_delivery(&mut delivered, &store.paths().manifest_path(&project.id)).await;
+        wait_for_delivery(
+            &watcher,
+            &mut delivered,
+            &store.paths().manifest_path(&project.id),
+        )
+        .await;
         assert!(
             tokio::time::timeout(Duration::from_millis(180), updates.recv())
                 .await
@@ -262,8 +296,7 @@ mod tests {
         std::fs::create_dir_all(&commands).unwrap();
         let sink = AccountEventSink::new(dir.path().join("events")).unwrap();
         let mut updates = sink.subscribe();
-        let watcher =
-            ProjectResourceWatcher::start(store.clone(), sink, Duration::from_millis(30)).unwrap();
+        let watcher = start_fixture(store.clone(), sink, Duration::from_millis(30));
         let mut delivered = watcher.delivered.subscribe();
 
         // The debounce starts on receipt. Wait for publication before writing
@@ -275,7 +308,7 @@ mod tests {
             std::fs::write(&staged, name).unwrap();
             let target = commands.join(name);
             std::fs::rename(staged, &target).unwrap();
-            wait_for_delivery(&mut delivered, &target).await;
+            wait_for_delivery(&watcher, &mut delivered, &target).await;
             let update = tokio::time::timeout(Duration::from_secs(1), updates.recv())
                 .await
                 .unwrap_or_else(|_| panic!("no revision published for {name}"))
