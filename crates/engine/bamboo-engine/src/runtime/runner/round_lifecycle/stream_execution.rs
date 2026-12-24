@@ -1272,6 +1272,29 @@ fn comparison_available(session: &Session, config: &AgentLoopConfig, wire: &[Too
         })
 }
 
+/// Placement only. A retained team turn never grants permission or restores
+/// a target. Read the same bounded source window as the roster, including
+/// compressed messages that a budget refit can omit from the provider view.
+fn has_team_history(session: &Session) -> bool {
+    session
+        .messages
+        .iter()
+        .rev()
+        .take(bamboo_domain::session::inbox::SESSION_INBOX_ADMITTED_CAPACITY + 1)
+        .any(|msg| match msg.role {
+            Role::Assistant => msg
+                .tool_calls
+                .iter()
+                .flatten()
+                .any(|call| call.function.name == "SubAgent"),
+            Role::User => msg
+                .metadata
+                .as_ref()
+                .is_some_and(|m| m["runtime_kind"] == "child_completion_resume"),
+            _ => false,
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_request_envelope_with_context_hashes<'a>(
     session: &mut Session,
@@ -1686,10 +1709,19 @@ fn build_request_envelope_with_context_hashes<'a>(
             wire_tool_schemas,
             loading_mode,
         );
-        if session.supervisor_incarnation_id().is_some()
+        // A team's short-lived roster and board state share one bounded guide.
+        // Keep all of it after history even when a roster disappears on the
+        // next tool round. A one-request relocation would still break the prefix.
+        let live_team = guidance.team_chat_callable
+            && requested_family == Some(ProviderFamily::OpenAi)
+            && super::uses_sticky_fallback(loading_mode)
+            && session.authority_identity.is_ordinary()
+            && !session.is_project_manager_session()
+            && has_team_history(session);
+        if live_team
+            || session.supervisor_incarnation_id().is_some()
             || requested_family == Some(ProviderFamily::Anthropic)
         {
-            // Keep current facts after the Anthropic history cache boundary.
             live_routes = guidance.routes;
         } else {
             tool_guidance.extend(guidance.routes);
