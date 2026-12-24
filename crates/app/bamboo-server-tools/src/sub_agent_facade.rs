@@ -219,7 +219,7 @@ pub(super) fn parameters_schema() -> Value {
             "max_total_secs":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"New local Bamboo chat Worker only. May shorten the Host total per run. Omit for Host limit. Idle timeout unchanged."},
             "write_paths":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","maxLength":512},"description":"Declare known workspace-relative write paths for a new chat Worker. Overlap defers launch. Grants no permissions."},
             "intent": {"type":"string", "enum":["chat","inspect","control","ask_parent","wait"], "description":"Default chat. For wait omit message, role, model and reply_to. Child-only ask_parent suspends for the canonical parent's answer to a bounded question in message."},
-            "target": {"type":"string", "description":"Child ActorId. For related chat prefer shown prior/... now without role. Omit to create. Control needs ID. Wait by ID or omit for all. For commands use write_stdin with session_id from exec_command."},
+            "target": {"type":"string", "description":"Child ActorId. For related chat copy current prior/... and omit role. Omit target to create. Control needs ID. Wait by ID or omit for all. Commands use write_stdin with session_id from exec_command."},
             "role": {
                 "type": "string",
                 "description": concat!(
@@ -246,7 +246,8 @@ pub(super) fn parameters_schema() -> Value {
 pub(super) fn description() -> &'static str {
     concat!(
         "Delegate bounded parallel or context-heavy work to durable children. ",
-        "Prefer role=explorer for independent read-only investigation. ",
+        "Prefer matching reusable_targets for follow-ups. ",
+        "For new children prefer role=explorer for independent read-only investigation. ",
         "For data handoffs, use default workers (omit role) and a fresh team_board key when authorized. ",
         "Pass assigned paths directly without directory probes or board setup. ",
         "Ordinary Sessions handle simple work directly. ",
@@ -258,13 +259,12 @@ pub(super) fn description() -> &'static str {
         "Missing or policy-redirected workspaces block creation. ",
         "Other checkouts and independent Roots require separate Host authorization. ",
         "Never pass host, physical worker or mailbox IDs. ",
-        "A follow-up returns a delivery receipt. ",
-        "Advance independent work before intent=wait for results. ",
+        "Follow-ups return delivery receipts. ",
+        "Advance independent work before intent=wait. ",
         "Each completion resumes the parent while tracking unfinished children. ",
         "Finished targets return immediately. ",
         "Untargeted waits can return work_available for ready Tasks or results_available without a plan once per new outcome or ready Task. ",
         "Inspect failed_targets. ",
-        "Only reusable_targets are follow-up candidates. ",
         "Use assignments for distinct matches and find another eligible Worker for null targets. ",
         "Wait again only for unfinished work. Use already_delivered results without polling. ",
         "A finished run alone never proves delivery.",
@@ -1730,6 +1730,15 @@ mod tests {
 
     #[test]
     fn prior_team_route_is_only_an_explicit_compact_followup() {
+        let (reuse, new) = description().split_once("For new children").unwrap();
+        assert!(reuse.contains("Prefer matching reusable_targets"));
+        assert!(!reuse.contains("role="));
+        assert!(new.contains("role=explorer"));
+        let schema = parameters_schema();
+        let target = schema["properties"]["target"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(target.contains("prior/") && target.contains("omit role"));
         let alias = "prior/1234567890abcdef";
         let request = normalize(json!({"target":alias,"message":"next"})).unwrap();
         assert_eq!(

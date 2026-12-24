@@ -966,8 +966,15 @@ fn prior_team_preserves_two_targets_with_board_and_discovery_guidance() {
         let text = view.routes.unwrap().content;
         assert!(text.contains("discover_capabilities"), "{text}");
         assert!(text.contains("The Host checks"), "{text}");
-        for target in targets {
-            assert!(text.contains(target), "{text}");
-        }
+        // Both candidates can have the same role. The first decision needs
+        // distinct copyable targets in launch order and the follow-up shape.
+        let (guide, roster) = text.split_once("Prior reusable_targets").unwrap();
+        assert!(!guide.contains("target="), "{text}");
+        assert!(roster.contains("target + message only"), "{text}");
+        let offered: Vec<_> = roster
+            .split_ascii_whitespace()
+            .filter_map(|item| item.strip_prefix("target="))
+            .collect();
+        assert_eq!(offered, targets);
     }
 }
