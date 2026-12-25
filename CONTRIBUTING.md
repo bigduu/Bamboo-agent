@@ -286,8 +286,10 @@ release verification scripts also land separately. Retrying the same command reu
 
 Review the combined diff independently. Apply the normal review labels to
 the integration PR, then run `--land` for its number and full SHA. It holds
-the queue during CI and for up to 30 minutes while awaiting review. A failed check, changed member, or
-new dev base invalidates the batch. To withdraw or split it, close the
+the queue during CI and for up to 30 minutes while awaiting review.
+The queue checks the order when creating a batch. Later changes in rank
+keep the same members, but an issued grant takes priority. A failed check,
+changed member, or new dev base invalidates the batch. To split it, close the
 integration PR before rejoining with a smaller group. Keep member branches
 unchanged through the merge.
 

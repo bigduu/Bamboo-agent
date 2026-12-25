@@ -42,9 +42,8 @@ function parse(branch, message) {
 }
 
 function matches(dev, rows, batch, reserved = false) {
-  const leaders = rows.slice(0, batch.members.length);
   return batch.dev === dev && batch.members.every(({ number, head, checks }, i) => {
-    const row = reserved ? leaders.find(p => p.number === number) : leaders[i];
+    const row = reserved ? rows.find(p => p.number === number) : rows[i];
     return row?.number === number && row.head === head && row.missingGate && row.fullChecks &&
       (!checks || row.fullChecks === checks) && ["admit", "sync"].includes(row.action);
   });
@@ -53,9 +52,10 @@ function matches(dev, rows, batch, reserved = false) {
 function prioritize(dev, rows) {
   const ordinary = rows.filter(row => row.batch === undefined);
   const batches = rows.filter(row => row.batch !== undefined);
+  const granted = ordinary.some(r => r.action === "ready" || r.action === "granted");
   for (const row of batches) {
-    const entrants = ordinary.filter(r => r.createdAt <= row.createdAt || r.grant);
-    if (!row.batch || !matches(dev, entrants, row.batch, true) || row.action === "sync" ||
+    const entrants = ordinary.filter(r => r.createdAt <= row.createdAt);
+    if (granted || !row.batch || !matches(dev, entrants, row.batch, true) || row.action === "sync" ||
         (row.reason === "awaiting review" && row.reviewExpired)) {
       row.action = "skip";
       row.reason = "invalid or stale batch, close it and rebuild from current heads";

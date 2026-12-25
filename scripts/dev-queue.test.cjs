@@ -763,3 +763,33 @@ test("an existing batch retains the same five heads when a member's sync reserva
   assert.match(run(admit, api, dispatch), /Admitted #6/);
   assert.equal(writes.length, 5);
 });
+
+test("the sixth candidate cannot evict a frozen member on expiry, but an existing grant wins", () => {
+  const { batch, api, nodes, admit } = batchFixture();
+  for (const node of nodes) node.mergeStateStatus = "BLOCKED";
+  nodes[0].createdAt = "2026-12-24T10:01:00Z";
+  const refreshed = nodes[0].commits.nodes[0].commit;
+  refreshed.parents = { nodes: [{ oid: "f".repeat(40) }, { oid: dev }] };
+  refreshed.committedDate = new Date().toISOString();
+  const { node: extra, checks } = admissionFixture();
+  extra.number = 8;
+  extra.headRefName = pr(8).branch;
+  extra.headRefOid = extra.headRef.target.oid = extra.commits.nodes[0].commit.oid = pr(8).head;
+  extra.createdAt = "2026-12-24T10:00:30Z";
+  checks.forEach((check, i) => check.id = "8-" + i);
+  nodes.push(extra);
+  run(batch, api);
+  nodes.at(-1).createdAt = "2026-12-24T10:02:00Z";
+  const snapshot = api.read();
+  const member = snapshot.prs.find(row => row.number === 1);
+  assert.equal(selectQueue(snapshot).front.number, 6);
+  member.freshSync = false;
+  assert.equal(selectQueue(snapshot).front.number, 6);
+  refreshed.committedDate = new Date(Date.now() - 31 * 60_000).toISOString();
+  assert.match(run(batch, api), /Existing batch #6/);
+  assert.match(run(admit, api, dispatch), /Admitted #6/);
+  checks.push({ name: "Dev queue", status: "COMPLETED", conclusion: "SUCCESS",
+    checkSuite: { app: { databaseId: 15368 } }, externalId: `dev-queue/8/${dev}/123/77/1` });
+  assert.equal(selectQueue(api.read()).front.number, 8);
+  assert.throws(() => run(admit, api, dispatch), /Not the next/);
+});
