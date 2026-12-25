@@ -204,12 +204,11 @@ async fn run_ledger_gardener_once_with_stores(
                         if let (Some(bridge), false) =
                             (&ctx.schedule_bridge, record.schedule_ids.is_empty())
                         {
-                            if bridge.release_schedules(&record.schedule_ids).await.is_ok() {
-                                let mut cleared = expired_doc.record.clone();
-                                cleared.schedule_ids.clear();
-                                let _ = ledger
-                                    .write_record(cleared, Some(expired_doc.body.clone()))
-                                    .await;
+                            if ledger
+                                .reconcile_schedules(&expired_doc, bridge.as_ref())
+                                .await
+                                .is_ok()
+                            {
                                 result.schedules_released += record.schedule_ids.len();
                             }
                         }
@@ -232,53 +231,19 @@ async fn run_ledger_gardener_once_with_stores(
             let Some(bridge) = &ctx.schedule_bridge else {
                 continue;
             };
-            if record.status.is_terminal() && !record.schedule_ids.is_empty() {
-                match bridge.release_schedules(&record.schedule_ids).await {
-                    Ok(()) => {
-                        let mut cleared = record.clone();
-                        cleared.schedule_ids.clear();
-                        if ledger
-                            .write_record(cleared, Some(doc.body.clone()))
-                            .await
-                            .is_ok()
-                        {
-                            result.schedules_released += record.schedule_ids.len();
-                        }
-                    }
-                    Err(error) => {
-                        result.failed += 1;
-                        tracing::warn!(
-                            target: LEDGER_GARDENER_TRACING_TARGET,
-                            record_id = %record.id,
-                            "[ledger-gardener] schedule release failed: {error}"
-                        );
-                    }
-                }
-            } else if !record.status.is_terminal()
+            let release = !record.schedules_allowed() && !record.schedule_ids.is_empty();
+            let sync = record.schedules_allowed()
                 && record.schedule_ids.is_empty()
                 && (record.time.recurrence.is_some()
-                    || record.time.remind_at.iter().any(|at| *at > now))
-            {
-                match bridge.sync_record_schedules(record).await {
-                    Ok(ids) if !ids.is_empty() => {
-                        let mut updated = record.clone();
-                        updated.schedule_ids = ids.clone();
-                        if ledger
-                            .write_record(updated, Some(doc.body.clone()))
-                            .await
-                            .is_ok()
-                        {
-                            result.schedules_synced += ids.len();
-                        }
-                    }
-                    Ok(_) => {}
+                    || record.time.remind_at.iter().any(|at| *at > now));
+            if release || sync {
+                match ledger.reconcile_schedules(&doc, bridge.as_ref()).await {
+                    Ok(_) if release => result.schedules_released += record.schedule_ids.len(),
+                    Ok(updated) => result.schedules_synced += updated.record.schedule_ids.len(),
                     Err(error) => {
                         result.failed += 1;
-                        tracing::warn!(
-                            target: LEDGER_GARDENER_TRACING_TARGET,
-                            record_id = %record.id,
-                            "[ledger-gardener] schedule sync failed: {error}"
-                        );
+                        tracing::warn!(target: LEDGER_GARDENER_TRACING_TARGET, record_id = %record.id,
+                            "[ledger-gardener] reconciliation failed: {error}");
                     }
                 }
             }
@@ -412,10 +377,9 @@ async fn run_distillation_pass(
     for doc in pending {
         let mut record = doc.record.clone();
         record.tags.push(DISTILLED_TAG.to_string());
-        if ledger
-            .write_record(record, Some(doc.body.clone()))
+        if let Ok(Some(_)) = ledger
+            .write_if_current(record, None, Some(doc.record.updated_at))
             .await
-            .is_ok()
         {
             result.distilled_records += 1;
         }
