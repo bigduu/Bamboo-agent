@@ -276,6 +276,23 @@ impl RepairRunner {
     }
 }
 
+/// One complete native suite run under an unchanged workspace snapshot.
+/// A passing result has no failure digest, even without a preceding regression.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TestAttempt {
+    pub runner: RepairRunner,
+    pub section: Option<[u8; 32]>,
+    pub workspace: [u8; 32],
+    pub task: [u8; 32],
+    pub call: [u8; 32],
+    /// Frozen test files and manifests.
+    pub tests: [u8; 32],
+    /// Package and ordered test identities, independent of results.
+    pub suite: [u8; 32],
+    pub failure: Option<[u8; 32]>,
+}
+
 /// A native regression and subsequent green rerun. Runner, digests and a count only. The
 /// evidence key is independent of task names, branch and session lifetime.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -339,6 +356,24 @@ pub trait Storage: Send + Sync {
     /// Backends without an atomic checkpoint retain the merge coordinator.
     fn root_checkpoint_writer(&self) -> Option<&dyn RootCheckpointWriter> {
         None
+    }
+
+    /// Optional host observation, independent of repair attribution.
+    async fn save_test_attempt(
+        &self,
+        _scope: &DerivedSessionScope,
+        _project: &str,
+        _attempt: TestAttempt,
+    ) -> std::io::Result<()> {
+        Ok(())
+    }
+
+    async fn load_test_attempts(
+        &self,
+        _scope: &DerivedSessionScope,
+        _project: &str,
+    ) -> std::io::Result<Vec<TestAttempt>> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 
     /// Optional host observation only. Never counts as lesson feedback.
