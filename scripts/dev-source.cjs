@@ -80,6 +80,18 @@ function evidence(pr, deadline, read, log, allowDocs = false) {
     tested: tested.sha, runId: run.id, attempt: run.run_attempt, ...(documentationOnly && { documentationOnly }) }
 }
 
+function assertQueueRules(read) {
+  const rules = read('rules/branches/dev')
+  const checks = [...FEATURE_CHECKS.slice(1), 'Dev queue']
+  assert.ok(rules.some(({ type, parameters }) => type === 'required_status_checks' &&
+    parameters.strict_required_status_checks_policy === true && checks.every(name =>
+      parameters.required_status_checks.some(c => c.context === name && c.integration_id === 15368))),
+  'Dev must require original CI and the Actions queue check')
+  assert.ok(rules.some(({ type, parameters }) => type === 'pull_request' &&
+    parameters.required_review_thread_resolution === true && parameters.allowed_merge_methods.length === 1 &&
+    parameters.allowed_merge_methods[0] === 'merge'), 'Dev must require reviewed merge commits')
+}
+
 function verifyCandidate({ number, head, dev, admission = false }, { read = githubRead, log, review = reviewState } = {}) {
   assert.ok(positive(number))
   assert.match(head, sha)
@@ -93,16 +105,8 @@ function verifyCandidate({ number, head, dev, admission = false }, { read = gith
   assert.equal(pr.mergeable, true)
   assert.equal(pr.mergeable_state, admission ? 'blocked' : 'clean')
   const proof = evidence(pr, Math.floor(Date.now() / 1000) * 1000, read, log, true)
+  assertQueueRules(read)
   if (admission) {
-    const rules = read('rules/branches/dev')
-    const checks = [...FEATURE_CHECKS.slice(1), 'Dev queue']
-    assert.ok(rules.some(({ type, parameters }) => type === 'required_status_checks' &&
-      parameters.strict_required_status_checks_policy === true && checks.every(name =>
-        parameters.required_status_checks.some(c => c.context === name && c.integration_id === 15368))),
-    'Dev must require original CI and the Actions queue check')
-    assert.ok(rules.some(({ type, parameters }) => type === 'pull_request' &&
-      parameters.required_review_thread_resolution === true && parameters.allowed_merge_methods.length === 1 &&
-      parameters.allowed_merge_methods[0] === 'merge'), 'Dev must require reviewed merge commits')
     if (!proof.documentationOnly) {
       const diff = read('compare/' + dev + '...' + head)
       assert.equal(diff.status, 'ahead')
@@ -113,10 +117,13 @@ function verifyCandidate({ number, head, dev, admission = false }, { read = gith
   }
   const { ref, pullRequest } = review(number)
   assert.equal(ref.target.oid, dev)
-  assert.equal(ref.branchProtectionRule.requiresStrictStatusChecks, true)
-  for (const name of FEATURE_CHECKS.slice(1)) {
-    const required = ref.branchProtectionRule.requiredStatusChecks
-    assert.ok(required.some(c => c.context === name && c.app?.databaseId === 15368), 'Missing Actions check ' + name)
+  if (ref.branchProtectionRule !== null) {
+    const rule = ref.branchProtectionRule
+    assert.equal(rule.requiresStrictStatusChecks, true)
+    for (const name of FEATURE_CHECKS.slice(1)) {
+      assert.ok(rule.requiredStatusChecks.some(c => c.context === name && c.app?.databaseId === 15368),
+        'Missing Actions check ' + name)
+    }
   }
   assert.equal(pullRequest.headRefOid, head)
   assert.equal(pullRequest.reviewThreads.pageInfo.hasNextPage, false, 'Incomplete review history')

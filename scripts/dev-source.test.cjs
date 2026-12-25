@@ -27,6 +27,11 @@ function fixture(open = false) {
   const threads = { pageInfo: { hasNextPage: false }, nodes: [{ isResolved: true }] }
   const merge = sha => ({ sha, parents: [{ sha: dev }, { sha: head }], tree: { sha: tree } })
   const routes = {
+    'rules/branches/dev': [
+      { type: 'pull_request', parameters: { required_review_thread_resolution: true, allowed_merge_methods: ['merge'] } },
+      { type: 'required_status_checks', parameters: { strict_required_status_checks_policy: true,
+        required_status_checks: [...names.slice(1), 'Dev queue'].map(context => ({ context, integration_id: 15368 })) } },
+    ],
     'branches/dev': { name: 'dev', protected: true, commit: { sha: source } },
     ['git/commits/' + source]: merge(source), ['git/commits/' + tested]: merge(tested),
     ['commits/' + source + '/pulls?per_page=100']: [pr], 'pulls/7': pr,
@@ -149,17 +154,30 @@ test('a moving dev tip cannot leave latest reporting a stale zero-distance cut',
   assert.throws(() => latest(api), /Dev moved/)
 })
 
+test('final merge verifies the live ruleset with or without classic protection', () => {
+  const { api, routes, threads } = fixture(true)
+  const review = api.review
+  api.review = number => {
+    const data = review(number)
+    data.ref.branchProtectionRule = null
+    return data
+  }
+  assert.deepEqual(verifyCandidate(candidate, api), proof)
+  threads.nodes[0].isResolved = false
+  assert.throws(() => verifyCandidate(candidate, api), /Unresolved/)
+  threads.nodes[0].isResolved = true
+  routes['rules/branches/dev'][1].parameters.required_status_checks.pop()
+  assert.throws(() => verifyCandidate(candidate, api), /Dev must require/)
+  api.review = review
+  assert.throws(() => verifyCandidate(candidate, api), /Dev must require/)
+})
+
 test('only the queue admission step accepts a blocked head with a full proof and active strict rules', () => {
   function blocked() {
     const x = fixture(true)
     x.pr.mergeable_state = 'blocked'
     x.routes['branches/dev'].commit.sha = dev
     x.routes['compare/' + dev + '...' + head] = { status: 'ahead', merge_base_commit: { sha: dev } }
-    x.routes['rules/branches/dev'] = [
-      { type: 'pull_request', parameters: { required_review_thread_resolution: true, allowed_merge_methods: ['merge'] } },
-      { type: 'required_status_checks', parameters: { strict_required_status_checks_policy: true,
-        required_status_checks: [...names.slice(1), 'Dev queue'].map(context => ({ context, integration_id: 15368 })) } },
-    ]
     return x
   }
   const admission = { ...candidate, admission: true }
