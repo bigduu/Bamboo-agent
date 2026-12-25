@@ -104,6 +104,42 @@ function graphQL() {
   return { node, pullRequests, response };
 }
 
+function refreshedQueue() {
+  const { response, node, pullRequests } = graphQL();
+  const next = graphQL().node;
+  next.number = 2;
+  next.headRefName = pr(2).branch;
+  next.headRefOid = next.headRef.target.oid = next.commits.nodes[0].commit.oid = pr(2).head;
+  pullRequests.nodes.push(next);
+  node.labels.nodes = [];
+  node.mergeStateStatus = "BLOCKED";
+  const commit = node.commits.nodes[0].commit;
+  commit.committedDate = new Date(Date.now() - 60_000).toISOString();
+  commit.parents = { nodes: [{ oid: "f".repeat(40) }, { oid: dev }] };
+  commit.statusCheckRollup.state = "PENDING";
+  const writes = [];
+  const api = github((...args) => {
+    if (args[0] === "graphql") return JSON.stringify(response);
+    writes.push(args);
+  });
+  return { node, commit, api, writes };
+}
+
+test("a fresh dev sync keeps its turn while the new head awaits review", () => {
+  const { node, commit, api, writes } = refreshedQueue();
+  for (const labels of [[], [{ name: "review:needed" }]]) {
+    node.labels.nodes = labels;
+    assert.throws(() => run(sync(pr(2)), api), /not next to sync/);
+    assert.match(run([], api), /#1 +hold +.*review/);
+    assert.throws(() => run(sync(pr(1)), api), /not next to sync/);
+    commit.statusCheckRollup.state = "SUCCESS";
+  }
+  assert.deepEqual(writes, []);
+  node.labels.nodes = [{ name: "review:agent" }];
+  commit.statusCheckRollup.state = "PENDING";
+  assert.match(run([], api), /#1 +validating/);
+});
+
 test("GitHub receives only the intended update with expected_head_sha after complete, consistent reads", () => {
   const writes = [];
   const attempt = ({ response }) => run(sync(pr(1)), github((...args) => {
