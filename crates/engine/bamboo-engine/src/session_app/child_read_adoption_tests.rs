@@ -252,12 +252,17 @@ mod read_adoption {
         for kind in ["worker", "explorer"] {
             let mut parent = Session::new("parent", "model");
             parent.add_message(Message::user("compare the two results"));
+            let task = if kind == "worker" {
+                "read private-path"
+            } else {
+                "bounded task"
+            };
             let call = |id: &str| ToolCall {
                 id: id.into(),
                 tool_type: "function".into(),
                 function: FunctionCall {
                     name: "SubAgent".into(),
-                    arguments: json!({"role":kind,"message":"bounded task"}).to_string(),
+                    arguments: json!({"role":kind,"message":task}).to_string(),
                 },
             };
             parent.add_message(Message::assistant(
@@ -267,7 +272,7 @@ mod read_adoption {
             let mut child = read_child(&parent, kind);
             child
                 .metadata
-                .insert("assignment_prompt".into(), "bounded task".into());
+                .insert("assignment_prompt".into(), task.into());
             ChildCompletionSource::prepare(&mut child, "current-run", &Default::default());
             let mut receipt = Message::tool_result(
                 "second",
@@ -297,6 +302,10 @@ mod read_adoption {
                 "{kind}: {}",
                 message.content
             );
+            assert_eq!(
+                message.content.contains(r#""path_in_assignment":true"#),
+                kind == "worker"
+            );
             assert!(message.content.contains("dispatch order"));
             assert!(message.content.contains("unverified"));
             assert!(message
@@ -308,6 +317,193 @@ mod read_adoption {
             let stale = present(&parent);
             assert!(!stale.content.contains("dispatch order"));
             assert!(!stale.content.contains("call_in_batch"));
+        }
+    }
+
+    #[test]
+    fn followup_read_uses_admitted_assignment_even_after_wait() {
+        for (kind, target) in [("worker", "worker"), ("explorer", "prior/0123456789abcdef")] {
+            let mut parent = Session::new("parent", "model");
+            parent.add_message(Message::user("compare totals"));
+            let mut child = read_child(&parent, kind);
+            let task = "Read only `private-path` and total it";
+            let call = |id: &str, target: &str| ToolCall {
+                id: id.into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "SubAgent".into(),
+                    arguments: json!({"target":target,"message":task}).to_string(),
+                },
+            };
+            parent.add_message(Message::assistant(
+                "",
+                Some(vec![call("first", "other"), call("next", target)]),
+            ));
+            let peer = SessionMessageEnvelope {
+                id: SessionMessageId::new(),
+                source: SessionMessageSource::Session {
+                    session_id: parent.id.clone(),
+                },
+                target_session_id: child.id.clone(),
+                kind: SessionMessageKind::PeerMessage,
+                body: SessionMessageBody::Content(SessionMessageContent::text(task)),
+                created_at: chrono::Utc::now(),
+                thread_id: None,
+                in_reply_to: None,
+                attempt: None,
+                correlation_id: None,
+            };
+            let read = child.messages.len() - 3;
+            for message in &mut child.messages[read..] {
+                message.created_at = chrono::Utc::now();
+            }
+            child
+                .messages
+                .insert(read, peer.to_provider_message().unwrap());
+            child
+                .session_inbox_admission_mut()
+                .record(peer.id.clone(), 1);
+            // Inbox activations can also keep the original launch generation.
+            if kind == "explorer" {
+                child.advance_child_launch_generation().unwrap();
+                child.set_host_run_id("current-run");
+            }
+            ChildCompletionSource::prepare(&mut child, "current-run", &Default::default());
+            let mut receipt = Message::tool_result(
+                "next",
+                json!({
+                    "actor_id":child.id, "observed_status":"queued","delivery_message_id":peer.id
+                })
+                .to_string(),
+            );
+            receipt.metadata = Some(json!({"tool_name":"SubAgent","success":true}));
+            parent.add_message(receipt);
+            let mut wait = call("wait", "other");
+            wait.function.arguments = json!({"intent":"wait"}).to_string();
+            parent.add_message(Message::assistant("", Some(vec![wait])));
+            parent.add_message(Message::tool_result("wait", "waiting"));
+            let present = |parent: &Session, child: &Session| {
+                let completion = typed_test_completion(child);
+                let projection = sealed_child_report(&completion, child, parent);
+                let answer = completion.source.as_ref().unwrap().result(child, parent);
+                completed_child_notice(
+                    parent,
+                    Some(child),
+                    &completion,
+                    0,
+                    answer.as_deref(),
+                    projection.as_ref(),
+                )
+            };
+            let message = present(&parent, &child);
+            assert!(
+                message.content.contains(r#""call_in_batch":2"#),
+                "{kind} {}",
+                message.content
+            );
+            assert!(message.content.contains(r#""path_in_assignment":true"#));
+            assert!(message.content.contains("unverified"));
+            assert!(message
+                .content
+                .contains("gaps, conflicts or required checks"));
+            assert!(!message.content.contains("private-"));
+            assert!(fits_child_result_budget(&message));
+            for omitted in [json!(""), json!(null)] {
+                let mut copy = parent.clone();
+                let args =
+                    json!({"target":target,"message":task,"role":omitted,"reply_to":omitted});
+                copy.messages[1].tool_calls.as_mut().unwrap()[1]
+                    .function
+                    .arguments = args.to_string();
+                assert_eq!(present(&copy, &child).content, message.content, "{args}");
+                for key in ["role", "reply_to"] {
+                    for invalid in [json!(" "), json!(false), json!("worker")] {
+                        let mut changed = args.clone();
+                        changed[key] = invalid;
+                        copy.messages[1].tool_calls.as_mut().unwrap()[1]
+                            .function
+                            .arguments = changed.to_string();
+                        assert!(
+                            !present(&copy, &child).content.contains("call_in_batch"),
+                            "{changed}"
+                        );
+                    }
+                }
+            }
+            for case in [
+                "newer admission",
+                "wrong target",
+                "wrong sender",
+                "later input",
+                "unadmitted",
+                "different delivery",
+                "replayed",
+                "duplicate",
+                "changed assignment",
+                "old",
+                "partial",
+                "other path",
+            ] {
+                let mut p = parent.clone();
+                let mut c = child.clone();
+                match case {
+                    "newer admission" => {
+                        c.session_inbox_admission_mut()
+                            .record(SessionMessageId::new(), 2);
+                    }
+                    "wrong target" => {
+                        p.messages[1].tool_calls.as_mut().unwrap()[1]
+                            .function
+                            .arguments = json!({"message":task,"target":"stranger"}).to_string()
+                    }
+                    "wrong sender" => {
+                        c.messages[read].metadata.as_mut().unwrap()["session_message"]["source"]
+                            ["session_id"] = json!("stranger")
+                    }
+                    "later input" => c.messages.insert(read + 1, Message::user("different task")),
+                    "unadmitted" => *c.session_inbox_admission_mut() = Default::default(),
+                    "different delivery" => {
+                        p.messages[2].content = p.messages[2]
+                            .content
+                            .replace(peer.id.as_str(), "another-id")
+                    }
+                    "replayed" => {
+                        p.messages[2].content =
+                            p.messages[2].content.replace("queued", "already_delivered")
+                    }
+                    "duplicate" => p.messages.insert(3, p.messages[2].clone()),
+                    "changed assignment" => {
+                        p.messages[1].tool_calls.as_mut().unwrap()[1]
+                            .function
+                            .arguments =
+                            json!({"message":"read something else","target":target}).to_string()
+                    }
+                    "old" => p.add_message(Message::user("new request")),
+                    "partial" => p.messages[1].compressed = true,
+                    "other path" => {
+                        let i = c.messages.len() - 3;
+                        c.messages[i].tool_calls.as_mut().unwrap()[0]
+                            .function
+                            .arguments = json!({"file_path":"path"}).to_string();
+                    }
+                    _ => unreachable!(),
+                }
+                // Re-seal mutated user inputs so that a stale input digest
+                // cannot mask a broken dispatch check.
+                ChildCompletionSource::prepare(&mut c, "current-run", &Default::default());
+                let fallback = present(&p, &c);
+                assert!(
+                    fallback.content.contains(r#""read_succeeded":true"#),
+                    "{kind} {case}"
+                );
+                assert!(
+                    !fallback.content.contains("path_in_assignment"),
+                    "{kind} {case}"
+                );
+                if case != "other path" {
+                    assert!(!fallback.content.contains("call_in_batch"), "{kind} {case}");
+                }
+            }
         }
     }
 
