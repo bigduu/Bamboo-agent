@@ -1,17 +1,28 @@
-use super::{MemoryMaintenanceAdmission, DREAM_TRACING_TARGET};
+use super::{MemoryMaintenanceAdmission, DREAM_TRACING_TARGET, EMPTY_REPLY, EXTRACTION_STALLED};
 use std::{future::Future, time::Duration};
+
+/// One series per scheduled task. Idle ticks and manual calls do not enter the totals.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub(super) struct Totals {
+    completed: u64,
+    failed: u64,
+    empty_reply: u64,
+    stalled: u64,
+}
 
 pub(super) async fn run<T, F>(
     admission: &MemoryMaintenanceAdmission,
     period: Duration,
     mut pass: impl FnMut() -> F,
-) where
+) -> Totals
+where
     F: Future<Output = Result<Option<T>, String>>,
 {
     const PAUSE_AFTER: u32 = 5;
     const MAX_COOLDOWN_INTERVALS: u32 = 16;
 
     let mut ticker = tokio::time::interval(period);
+    let mut totals = Totals::default();
     let mut failures = 0_u32;
     let mut intervals = 1;
     while let Some(tick) = admission.while_running(ticker.tick()).await {
@@ -20,27 +31,59 @@ pub(super) async fn run<T, F>(
         };
         let result = pass().await;
         drop(permit);
-        match result {
+        let outcome = match result {
             Ok(Some(_)) => {
                 failures = 0;
                 intervals = 1;
+                totals.completed += 1;
+                Some("completed")
             }
             // Disabled or idle passes tell us nothing about recovery.
-            Ok(None) => {}
+            Ok(None) => None,
             Err(error) => {
                 failures = failures.saturating_add(1);
                 if failures >= PAUSE_AFTER {
                     intervals = (intervals * 2).min(MAX_COOLDOWN_INTERVALS);
                 }
-                tracing::warn!(
-                    target: DREAM_TRACING_TARGET,
-                    event = "run_failed",
-                    consecutive_failures = failures,
-                    retry_intervals = intervals,
-                    "[auto_dream] run failed: {}",
-                    error
-                );
+                // Only the two exact local outcomes are deferred. Keep incomplete
+                // sources pending and apply the same cooldown as other failures.
+                match error.as_str() {
+                    EMPTY_REPLY => {
+                        totals.empty_reply += 1;
+                        Some("deferred_empty_reply")
+                    }
+                    EXTRACTION_STALLED => {
+                        totals.stalled += 1;
+                        Some("deferred_no_progress")
+                    }
+                    _ => {
+                        totals.failed += 1;
+                        tracing::warn!(
+                            target: DREAM_TRACING_TARGET,
+                            event = "run_failed",
+                            consecutive_failures = failures,
+                            retry_intervals = intervals,
+                            "[auto_dream] run failed: {}",
+                            error
+                        );
+                        Some("failed")
+                    }
+                }
             }
+        };
+        if let Some(outcome) = outcome {
+            tracing::info!(
+                target: DREAM_TRACING_TARGET,
+                event = "scheduled_run_outcome",
+                outcome,
+                completed_total = totals.completed,
+                failed_total = totals.failed,
+                deferred_empty_reply_total = totals.empty_reply,
+                deferred_no_progress_total = totals.stalled,
+                consecutive_unsuccessful = failures,
+                retry_intervals = intervals,
+                "Scheduled Dream outcome"
+            );
         }
         // Measure cooldown from completion. Missed ticks during a slow pass
         // must not turn into back-to-back model calls.
@@ -48,6 +91,7 @@ pub(super) async fn run<T, F>(
             ticker.reset_after(period.saturating_mul(intervals));
         }
     }
+    totals
 }
 
 #[cfg(test)]
@@ -62,7 +106,7 @@ mod tests {
         let admission = MemoryMaintenanceAdmission::for_host(&host);
         let period = Duration::from_secs(60);
         let mut times = Vec::new();
-        run(&admission, period, || {
+        let totals = run(&admission, period, || {
             times.push(Instant::now());
             let result = match times.len() {
                 6 => Ok(None),
@@ -71,11 +115,22 @@ mod tests {
                     host.cancel();
                     Ok(None)
                 }
-                _ => Err("empty content".to_owned()),
+                1..=5 => Err(EMPTY_REPLY.to_owned()),
+                7..=10 => Err(EXTRACTION_STALLED.to_owned()),
+                _ => Err(format!("provider failed: {EMPTY_REPLY}")),
             };
             std::future::ready(result)
         })
         .await;
+        assert_eq!(
+            totals,
+            Totals {
+                completed: 1,
+                failed: 1,
+                empty_reply: 5,
+                stalled: 4
+            }
+        );
         let delays: Vec<_> = times.windows(2).map(|w| (w[1] - w[0]).as_secs()).collect();
         assert_eq!(
             delays,
@@ -127,7 +182,7 @@ mod tests {
             drop(hold);
             start
         };
-        let ((), stopped) = tokio::join!(task, shutdown);
+        let (_, stopped) = tokio::join!(task, shutdown);
         assert!(stopped.elapsed().is_zero());
         assert!(rx.try_recv().is_err());
     }
