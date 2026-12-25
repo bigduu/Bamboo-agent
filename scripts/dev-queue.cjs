@@ -2,7 +2,7 @@
 "use strict";
 
 const { execFileSync } = require("node:child_process");
-
+const { FEATURE_CHECKS } = require("./release-source.cjs");
 const repo = "bigduu/Bamboo-agent";
 const sha = /^[a-f0-9]{40}$/;
 const usage = "Usage: node scripts/dev-queue.cjs [--sync PR HEAD_SHA | --land PR HEAD_SHA]";
@@ -18,7 +18,16 @@ const query = `query {
         reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved } }
         latestOpinionatedReviews(first: 100) { pageInfo { hasNextPage } nodes { state } }
         labels(first: 100) { pageInfo { hasNextPage } nodes { name } }
-        commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
+        commits(last: 1) { nodes { commit { oid statusCheckRollup {
+          state
+          contexts(first: 100) {
+            pageInfo { hasNextPage }
+            nodes {
+              ... on CheckRun { name status conclusion externalId checkSuite { app { databaseId } } }
+              ... on StatusContext { context state }
+            }
+          }
+        } } } }
       }
     }
   }
@@ -29,6 +38,27 @@ function complete(connection) {
     throw new Error("Incomplete GitHub queue, labels or reviews. No branch updated.");
   }
   return connection.nodes;
+}
+
+function queueCheck(rollup) {
+  const contexts = rollup?.contexts;
+  if (contexts?.pageInfo?.hasNextPage !== false || !Array.isArray(contexts.nodes)) return {};
+  const checks = contexts.nodes;
+  const completed = checks.every(c => c.context ? c.state === "SUCCESS" :
+    c.status === "COMPLETED" && ["SUCCESS", "NEUTRAL", "SKIPPED"].includes(c.conclusion));
+  if (!completed) return {};
+  const result = name => {
+    const matches = checks.filter(c => c.name === name || c.context === name);
+    if (matches.length === 1 && matches[0].checkSuite?.app?.databaseId === 15368) return matches[0];
+  };
+  for (const name of FEATURE_CHECKS) {
+    const outcome = result(name)?.conclusion;
+    if (name === "Feature Unit and E2E" && outcome === "SKIPPED" && result("Quick Checks")?.conclusion === "SUCCESS") continue;
+    if (outcome !== "SUCCESS") return {};
+  }
+  const gate = result("Dev queue");
+  if (gate?.conclusion === "SUCCESS") return { grant: gate.externalId };
+  return { missingGate: !checks.some(c => c.name === "Dev queue" || c.context === "Dev queue") };
 }
 
 function snapshot(response) {
@@ -51,6 +81,7 @@ function snapshot(response) {
       review: changes ? "CHANGES_REQUESTED" : pr.reviewDecision,
       mergeable: pr.mergeable, mergeState: pr.mergeStateStatus,
       checks: commit?.statusCheckRollup?.state,
+      ...queueCheck(commit?.statusCheckRollup),
     };
   });
   return { dev: dev.target.oid, prs };
@@ -58,7 +89,7 @@ function snapshot(response) {
 
 function gh(...args) {
   return execFileSync("gh", ["api", "--hostname", "github.com", ...args], {
-    encoding: "utf8", timeout: 30000,
+    encoding: "utf8", timeout: 30000, maxBuffer: 8 * 1024 * 1024,
   });
 }
 
@@ -70,6 +101,14 @@ function github(request = gh) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, seconds * 1000);
     },
     verify: (candidate) => require("./dev-source.cjs").verifyCandidate(candidate),
+    dispatch: ({ number, head, dev }) => JSON.parse(request("--method", "POST",
+      `repos/${repo}/actions/workflows/dev-queue.yml/dispatches`, "-H", "X-GitHub-Api-Version: 2026-03-10",
+      "-f", "ref=dev", "-f", `inputs[number]=${number}`, "-f", `inputs[head]=${head}`, "-f", `inputs[dev]=${dev}`)),
+    workflow: id => JSON.parse(request(`repos/${repo}/actions/runs/${id}`)),
+    grant: (head, externalId, run) => JSON.parse(request("--method", "POST",
+      `repos/${repo}/check-runs`, "-f", "name=Dev queue", "-f", `head_sha=${head}`,
+      "-f", "status=completed", "-f", "conclusion=success", "-f", `external_id=${externalId}`,
+      "-f", `details_url=https://github.com/${repo}/actions/runs/${run}`)),
     merge: (number, head) => JSON.parse(request("--method", "PUT", `repos/${repo}/pulls/${number}/merge`,
       "-f", "merge_method=merge", "-f", `sha=${head}`)),
     commit: (id) => JSON.parse(request(`repos/${repo}/git/commits/${id}`)),
@@ -95,19 +134,27 @@ function classify(pr) {
   if (pr.mergeable === "CONFLICTING" || pr.mergeState === "DIRTY") return skip("conflicts");
   if (["FAILURE", "ERROR"].includes(pr.checks)) return skip("checks failed");
 
+  if (pr.mergeable === "MERGEABLE" && pr.mergeState === "BLOCKED" && pr.missingGate &&
+      ["SUCCESS", "PENDING", "EXPECTED"].includes(pr.checks)) {
+    return { action: "admit", reason: "waiting for Dev queue" };
+  }
   if (pr.mergeable !== "MERGEABLE" || !["SUCCESS", "PENDING"].includes(pr.checks) ||
       !["CLEAN", "BLOCKED", "UNSTABLE", "BEHIND"].includes(pr.mergeState)) {
     return { action: "hold", reason: "waiting for GitHub to resolve merge or check status" };
   }
   if (pr.mergeState === "BEHIND") return { action: "sync", reason: "behind dev" };
+  if (pr.mergeState === "BLOCKED" && pr.grant) return { action: "granted", reason: "waiting for merge status" };
   if (pr.checks === "PENDING") return { action: "validating", reason: "checks running" };
-  if (pr.mergeState === "CLEAN") return { action: "ready", reason: "clean, checks passed" };
+  if (pr.mergeState === "CLEAN") {
+    if (!pr.grant) return skip("missing Dev queue grant");
+    return { action: "ready", reason: "clean, checks passed" };
+  }
   return skip(`merge state ${pr.mergeState}`);
 }
 
 function selectQueue({ dev, prs }) {
   if (!sha.test(dev)) throw new Error("Missing or invalid dev SHA.");
-  const priority = ["ready", "validating", "hold", "sync", "skip"];
+  const priority = ["ready", "granted", "admit", "validating", "hold", "sync", "skip"];
   const rows = prs.map((pr) => {
     if (!Number.isSafeInteger(pr.number) || pr.number < 1 || !sha.test(pr.head) ||
         !Number.isFinite(Date.parse(pr.createdAt))) throw new Error("Invalid PR identity.");
@@ -151,6 +198,7 @@ function land(number, head, api) {
     }
     if (pr.action === "skip") throw new Error(`#${number} cannot land: ${pr.reason}.`);
     branch = pr.branch;
+    if (pr === front && pr.action === "admit") return requestAdmission(api, state.dev, pr);
     if (pr === front && ["ready", "sync"].includes(pr.action)) {
       const result = applyTurn(api, state.dev, pr);
       if (pr.action === "sync") {
@@ -165,16 +213,85 @@ function land(number, head, api) {
   }
 }
 
-function applyTurn(api, dev, pr) {
+function admissionRun(api, dev, id) {
+  const job = api.workflow(id);
+  if (job.id !== id || job.head_sha !== dev || job.event !== "workflow_dispatch" || job.run_attempt !== 1 ||
+      job.path !== ".github/workflows/dev-queue.yml" || job.head_branch !== "dev") {
+    throw new Error("Unexpected Dev queue run.");
+  }
+  if (job.status !== "completed") return false;
+  if (job.conclusion !== "success") throw new Error(`Admission failed. Inspect run ${id}.`);
+  return true;
+}
+
+function requestAdmission(api, dev, { number, head, branch }) {
+  const { workflow_run_id: id } = api.dispatch({ number, head, dev });
+  if (!Number.isSafeInteger(id) || id < 1) throw new Error("Dispatch unconfirmed. Inspect Dev queue before retrying.");
+  for (let poll = 0; poll < 120; poll++) {
+    api.wait(5, `Waiting for Dev queue run ${id}.`);
+    if (!admissionRun(api, dev, id)) continue;
+    const fresh = api.read();
+    const { front, rows } = selectQueue(fresh);
+    const leader = rows.find(pr => pr.number === number);
+    if (fresh.dev !== dev || leader?.head !== head || leader.branch !== branch) throw new Error("Queue changed during admission.");
+    if (["hold", "validating"].includes(leader.action)) continue;
+    if (leader !== front) throw new Error("Queue changed during admission.");
+    if (leader.action === "ready") return applyTurn(api, dev, leader, id);
+  }
+  throw new Error(`Admission timed out. Inspect run ${id}.`);
+}
+
+function grantKey(number, dev, run, proof) {
+  return `dev-queue/${number}/${dev}/${run}/${proof.runId}/${proof.attempt}`;
+}
+
+function admit(argv, api, env) {
+  const [, number, head, dev] = argv;
+  if (argv.length !== 4 || !/^[1-9]\d*$/.test(number) || !Number.isSafeInteger(Number(number)) ||
+      !sha.test(head) || !sha.test(dev) || env.GITHUB_REPOSITORY !== repo ||
+      env.GITHUB_EVENT_NAME !== "workflow_dispatch" || env.GITHUB_SHA !== dev || env.GITHUB_ACTIONS !== "true" ||
+      env.GITHUB_REF !== "refs/heads/dev" || env.GITHUB_REF_PROTECTED !== "true" ||
+      env.GITHUB_WORKFLOW_SHA !== dev || env.GITHUB_RUN_ATTEMPT !== "1" || !/^[1-9]\d*$/.test(env.GITHUB_RUN_ID) ||
+      env.GITHUB_WORKFLOW_REF !== `${repo}/.github/workflows/dev-queue.yml@refs/heads/dev`) {
+    throw new Error("Expected a dev queue dispatch from protected dev.");
+  }
+  const state = api.read();
+  const { front } = selectQueue(state);
+  if (state.dev !== dev || front?.number !== Number(number) || front.head !== head || front.action !== "admit") {
+    throw new Error("Not the next dev admission.");
+  }
+  return applyTurn(api, dev, front, env.GITHUB_RUN_ID);
+}
+
+function applyTurn(api, dev, pr, runId) {
   const { number, head, action } = pr;
-  const proof = action === "ready" ? api.verify({ number, head, dev }) : null;
-  if (action === "ready" && (!sha.test(proof?.tree) || !sha.test(proof?.tested) ||
-      !Number.isSafeInteger(proof?.runId) || proof.runId < 1)) throw new Error("Missing CI proof.");
+  if (action === "ready" && !runId) {
+    runId = Number(pr.grant?.split("/")[3]);
+    if (!Number.isSafeInteger(runId) || runId < 1 || !admissionRun(api, dev, runId)) {
+      throw new Error("Missing Dev queue grant for this PR and dev.");
+    }
+  }
+  const candidate = { number, head, dev };
+  if (action === "admit") candidate.admission = true;
+  const proof = action === "sync" ? null : api.verify(candidate);
+  if (action !== "sync" && (!sha.test(proof?.tree) || !sha.test(proof?.tested) ||
+      !Number.isSafeInteger(proof?.runId) || proof.runId < 1 ||
+      !Number.isSafeInteger(proof.attempt) || proof.attempt < 1)) throw new Error("Missing CI proof.");
+  if (action === "ready" && pr.grant !== grantKey(number, dev, runId, proof)) {
+    throw new Error("Dev queue grant differs from the reviewed PR, dev or CI attempt.");
+  }
   const fresh = api.read();
   const { front } = selectQueue(fresh);
   if (dev !== fresh.dev || front?.number !== number || front.head !== head ||
-      front.branch !== pr.branch || front.action !== action) {
+      front.branch !== pr.branch || front.action !== action || front.grant !== pr.grant) {
     throw new Error("Queue, dev or PR changed. Read the queue again.");
+  }
+  if (action === "admit") {
+    const key = grantKey(number, dev, runId, proof);
+    const check = api.grant(head, key, runId);
+    if (check.head_sha !== head || check.app?.id !== 15368 || check.name !== "Dev queue" ||
+        check.conclusion !== "success" || check.external_id !== key) throw new Error("Unconfirmed admission.");
+    return `Admitted #${number} at ${head} on ${dev} with CI run ${proof.runId}.`;
   }
   if (action === "sync") {
     try {
@@ -201,7 +318,8 @@ function applyTurn(api, dev, pr) {
   return `Merged #${number} as ${result.sha} with CI run ${proof.runId} on ${proof.tested}.`;
 }
 
-function run(argv, api = github()) {
+function run(argv, api = github(), env = process.env) {
+  if (argv[0] === "--admit") return admit(argv, api, env);
   const [flag, number, head] = argv;
   if (argv.length === 1 && flag === "--help") return usage;
   if (argv.length && (argv.length !== 3 || !["--sync", "--land"].includes(flag) || !/^[1-9]\d*$/.test(number) ||
