@@ -13,6 +13,24 @@ use sha2::{Digest, Sha256};
 
 use crate::provider::LLMError;
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ModelMatch {
+    Prefix(usize),
+    Exact,
+}
+
+pub(super) fn match_model_pattern(pattern: &str, model: &str) -> Option<ModelMatch> {
+    let pattern = pattern.trim();
+    let model = model.trim();
+    if let Some(prefix) = pattern.strip_suffix('*') {
+        return model
+            .get(..prefix.len())?
+            .eq_ignore_ascii_case(prefix)
+            .then_some(ModelMatch::Prefix(prefix.len()));
+    }
+    (!pattern.is_empty() && model.eq_ignore_ascii_case(pattern)).then_some(ModelMatch::Exact)
+}
+
 /// Bound caller/provider-controlled identifiers in operational logs while
 /// retaining stable correlation. Request bodies and returned errors stay intact.
 pub(crate) fn log_identity(value: &str) -> String {
