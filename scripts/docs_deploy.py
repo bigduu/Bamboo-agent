@@ -43,9 +43,17 @@ def current(source):
 
 
 def pull_request(source, base):
-    return one([pr for pr in api(f"commits/{source}/pulls?per_page=100")
-                if pr["merged_at"] and pr["merge_commit_sha"] == source
-                and pr["base"]["ref"] == base and pr["head"]["repo"]["full_name"] == REPO])
+    rows = api(f"commits/{source}/pulls?per_page=100")
+    require(len(rows) < 100, "Incomplete documentation source history")
+    matches = [pr for pr in rows if pr["merged_at"] and pr["merge_commit_sha"] == source
+               and pr["base"]["ref"] == base and pr["head"]["repo"]["full_name"] == REPO]
+    if len(matches) > 1 and base == "dev":
+        parents = git("show", "-s", "--format=%P", source).split()
+        require(len(parents) == 2, "Expected a dev merge")
+        direct = one([pr for pr in matches if pr["head"]["sha"] == parents[1]])
+        require(direct["head"]["ref"].startswith("bamboo/batch/"), "Ambiguous feature source")
+        return direct
+    return one(matches)
 
 
 def promotion(source):
