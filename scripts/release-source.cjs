@@ -158,7 +158,7 @@ function featureLog(id) {
 }
 // Shared by pre-merge admission and release verification. Only the publisher
 // can authorize a frozen release, after its dispatch and ref guards also pass.
-function verifyFeatureTree(source, pr, run, deadline, read = githubRead, log = featureLog) {
+function verifyFeatureTree(source, pr, run, deadline, read = githubRead, log = featureLog, confirmDocs) {
   checkFeatureIdentity(pr, run)
   assert.equal(run.workflow_id, read('actions/workflows/ci.yml').id)
   const suite = read('check-suites/' + run.check_suite_id)
@@ -173,9 +173,12 @@ function verifyFeatureTree(source, pr, run, deadline, read = githubRead, log = f
     assert.equal(data.jobs.length, 100, 'Incomplete feature jobs')
   }
   assert.equal(jobs.length, total)
-  const selected = FEATURE_CHECKS.map(name => {
+  const docs = confirmDocs && jobs.some(job => job.name === 'Feature Unit and E2E' && job.conclusion === 'skipped')
+  if (docs) confirmDocs(pr, read)
+  const selected = (docs ? [...FEATURE_CHECKS, 'Quick Checks'] : FEATURE_CHECKS).map(name => {
     const found = jobs.filter(job => job.name === name); assert.equal(found.length, 1, name)
-    const job = found[0]; assert.equal(job.status, 'completed'); assert.equal(job.conclusion, 'success')
+    const job = found[0]; assert.equal(job.status, 'completed')
+    assert.equal(job.conclusion, docs && name === 'Feature Unit and E2E' ? 'skipped' : 'success')
     assert.ok(Date.parse(job.completed_at) < deadline, 'Feature checks must precede Dev admission')
     return job
   })
@@ -186,7 +189,7 @@ function verifyFeatureTree(source, pr, run, deadline, read = githubRead, log = f
   assert.equal(merged.parents.length, 2); assert.equal(merged.parents[1].sha, pr.head.sha)
   assert.deepEqual(tested.parents.map(parent => parent.sha), merged.parents.map(parent => parent.sha))
   assert.equal(tested.tree.sha, merged.tree.sha, 'Release source differs from the feature-tested product')
-  return { merged, tested }
+  return { merged, tested, documentationOnly: docs }
 }
 function authorizeFrozenRelease(env = process.env, read = githubRead, log = featureLog) {
   return authorizeFrozen(env, read, log, sourceEvent(env), 'publish-crate.yml')
