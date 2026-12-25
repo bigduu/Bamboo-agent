@@ -4,6 +4,7 @@
 //! API key before forwarding to the actual provider.  This keeps raw provider
 //! credentials off the client.
 
+use super::ProviderCore;
 use crate::providers::common::{llm_error_kind, log_identity};
 use async_trait::async_trait;
 use reqwest::{
@@ -31,50 +32,42 @@ use bamboo_config::{KeywordMaskingConfig, RequestOverridesConfig};
 use bamboo_domain::{Message, ReasoningEffort, ToolSchema};
 
 pub struct BodhiProvider {
+    core: ProviderCore,
     #[cfg(feature = "litellm-wire-types")]
     litellm_wire_types: bool,
-    client: Client,
-    model_info_cache: model_fetcher::ModelInfoCache,
-    api_key: String,
-    base_url: String,
     target_provider: String,
-    summary_reasoning: crate::summary_reasoning::SummaryReasoning,
-    default_reasoning_effort: Option<ReasoningEffort>,
-    request_overrides: Option<RequestOverridesConfig>,
-    masking_config: crate::masking::ProviderMasking,
 }
 
 impl BodhiProvider {
+    pub(crate) const DEFAULT_BASE_URL: &'static str = "http://localhost:8080";
+
     pub fn new(api_key: impl Into<String>) -> Self {
+        Self::from_core(ProviderCore::new(api_key, Self::DEFAULT_BASE_URL))
+    }
+
+    pub(crate) fn from_core(core: ProviderCore) -> Self {
         Self {
+            core,
             #[cfg(feature = "litellm-wire-types")]
             litellm_wire_types: false,
-            client: crate::http_client::default_http_client(),
-            model_info_cache: model_fetcher::ModelInfoCache::default(),
-            api_key: api_key.into(),
-            base_url: "http://localhost:8080".to_string(),
             target_provider: "openai".to_string(),
-            summary_reasoning: Default::default(),
-            default_reasoning_effort: None,
-            request_overrides: None,
-            masking_config: Default::default(),
         }
     }
 
     /// Configure keyword masking applied as a last-moment scan of every outbound
     /// request body (see [`crate::masking`]).
     pub fn with_masking(mut self, masking_config: KeywordMaskingConfig) -> Self {
-        self.masking_config = masking_config.into();
+        self.core.masking_config = masking_config.into();
         self
     }
 
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
-        self.base_url = url.into();
+        self.core.base_url = url.into();
         self
     }
 
     pub fn with_client(mut self, client: Client) -> Self {
-        self.client = client;
+        self.core.client = client;
         self
     }
 
@@ -84,17 +77,12 @@ impl BodhiProvider {
     }
 
     pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
-        self.default_reasoning_effort = effort;
-        self
-    }
-
-    pub(crate) fn with_summary_reasoning(mut self, config: Option<&serde_json::Value>) -> Self {
-        self.summary_reasoning = crate::summary_reasoning::SummaryReasoning::parse(config);
+        self.core.default_reasoning_effort = effort;
         self
     }
 
     pub fn with_request_overrides(mut self, overrides: Option<RequestOverridesConfig>) -> Self {
-        self.request_overrides = overrides;
+        self.core.request_overrides = overrides;
         self
     }
 
@@ -131,7 +119,7 @@ impl BodhiProvider {
         }
         request_overrides::apply_overrides_to_session_headers(
             &mut headers,
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             endpoint,
             model,
             session_id,
@@ -148,14 +136,14 @@ impl BodhiProvider {
         }
         headers.insert(
             AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {}", self.api_key))
+            HeaderValue::from_str(&format!("Bearer {}", self.core.api_key))
                 .map_err(|e| LLMError::Auth(format!("Invalid bodhi API key: {}", e)))?,
         );
         Ok(headers)
     }
 
     fn proxy_url(&self, suffix: &str) -> String {
-        let base = self.base_url.trim_end_matches('/');
+        let base = self.core.base_url.trim_end_matches('/');
         format!("{}/proxy/{}/{}", base, self.target_provider, suffix)
     }
 }
@@ -163,11 +151,12 @@ impl BodhiProvider {
 #[async_trait]
 impl LLMProvider for BodhiProvider {
     fn masking_activity(&self) -> crate::masking::Activity {
-        self.masking_config.activity.snapshot()
+        self.core.masking_config.activity.snapshot()
     }
 
     fn holds_unchecked_media(&self) -> bool {
-        self.masking_config
+        self.core
+            .masking_config
             .config
             .presets_v2
             .as_ref()
@@ -244,12 +233,9 @@ impl LLMProvider for BodhiProvider {
         options: Option<&LLMRequestOptions>,
     ) -> Result<LLMStream> {
         let request_reasoning_effort = options.and_then(|o| o.reasoning_effort);
-        let reasoning_effort = self.summary_reasoning.effort(
-            self.target_provider.as_str(),
-            model,
-            options,
-            self.default_reasoning_effort,
-        );
+        let reasoning_effort =
+            self.core
+                .reasoning_effort(self.target_provider.as_str(), model, options);
         let parallel_tool_calls = options.and_then(|o| o.parallel_tool_calls);
         let required_tool = crate::provider::required_tool_from_options(options, tools)?;
         let request_purpose = options
@@ -320,7 +306,7 @@ impl LLMProvider for BodhiProvider {
 
         // Try to fetch models through the bodhi proxy.
         // If the bodhi server doesn't support this endpoint, return empty gracefully.
-        match model_fetcher::fetch_model_list(&self.client, &url, headers, "Bodhi").await {
+        match model_fetcher::fetch_model_list(&self.core.client, &url, headers, "Bodhi").await {
             Ok(models) => Ok(models),
             Err(error @ LLMError::ModelDiscovery(ModelDiscoveryError::InvalidResponse)) => {
                 Err(error)
@@ -355,13 +341,14 @@ impl LLMProvider for BodhiProvider {
             ),
         };
         match self
+            .core
             .model_info_cache
-            .get(&self.client, &url, headers, "Bodhi", format)
+            .get(&self.core.client, &url, headers, "Bodhi", format)
             .await
         {
             Ok(models) => Ok(request_overrides::bind_catalog_limits(
                 models,
-                self.request_overrides.as_ref(),
+                self.core.request_overrides.as_ref(),
                 |_| generation_endpoints,
             )),
             Err(error @ LLMError::ModelDiscovery(ModelDiscoveryError::InvalidResponse)) => {
@@ -411,7 +398,7 @@ impl BodhiProvider {
         // Last-moment scan: mask every text value in the fully-assembled body.
         request_overrides::mask_and_prepare_agent_request(
             &mut body,
-            &self.masking_config,
+            &self.core.masking_config,
             None,
             request_overrides::ENDPOINT_CHAT_COMPLETIONS,
             model,
@@ -427,7 +414,13 @@ impl BodhiProvider {
         let response = match send_chat_completions(
             &crate::retry::global(),
             "Bodhi",
-            |body| self.client.post(&url).headers(headers.clone()).json(body),
+            |body| {
+                self.core
+                    .client
+                    .post(&url)
+                    .headers(headers.clone())
+                    .json(body)
+            },
             body,
             if allow_disable_correction {
                 ChatCompletionsCorrection::ReasoningDisable
@@ -497,7 +490,7 @@ impl BodhiProvider {
         apply_required_tool_choice(&mut body, required_tool);
         request_overrides::mask_and_prepare_agent_request(
             &mut body,
-            &self.masking_config,
+            &self.core.masking_config,
             None,
             request_overrides::ENDPOINT_MESSAGES,
             model,
@@ -523,7 +516,11 @@ impl BodhiProvider {
         // returned body is unread, so SSE streaming below is unaffected.
         let response =
             crate::retry::send_provider_request(&crate::retry::global(), "Bodhi", || {
-                self.client.post(&url).headers(headers.clone()).json(&body)
+                self.core
+                    .client
+                    .post(&url)
+                    .headers(headers.clone())
+                    .json(&body)
             })
             .await?;
 
@@ -574,7 +571,7 @@ impl BodhiProvider {
         apply_required_tool_choice(&mut request_json, required_tool);
         request_overrides::mask_and_prepare_agent_request(
             &mut request_json,
-            &self.masking_config,
+            &self.core.masking_config,
             None,
             request_overrides::ENDPOINT_STREAM_GENERATE_CONTENT,
             model,
@@ -594,7 +591,8 @@ impl BodhiProvider {
         // returned body is unread, so SSE streaming below is unaffected.
         let response =
             crate::retry::send_provider_request(&crate::retry::global(), "Bodhi", || {
-                self.client
+                self.core
+                    .client
                     .post(&url)
                     .headers(headers.clone())
                     .json(&request_json)

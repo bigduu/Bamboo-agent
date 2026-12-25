@@ -24,6 +24,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+use super::ProviderCore;
 use crate::providers::common::log_identity;
 use async_trait::async_trait;
 use bamboo_domain::{
@@ -233,17 +234,10 @@ pub(super) fn apply_cache_ttl_header(headers: &mut HeaderMap, plan: Option<&Prom
 
 /// Anthropic Messages API provider.
 pub struct AnthropicProvider {
-    client: Client,
+    core: ProviderCore,
     #[cfg(feature = "litellm-wire-types")]
     litellm_messages: bool,
-    model_info_cache: model_fetcher::ModelInfoCache,
-    api_key: String,
-    base_url: String,
     max_tokens: Option<u32>,
-    summary_reasoning: crate::summary_reasoning::SummaryReasoning,
-    default_reasoning_effort: Option<ReasoningEffort>,
-    request_overrides: Option<RequestOverridesConfig>,
-    masking_config: crate::masking::ProviderMasking,
     /// Whether to replay a prior turn's `reasoning` text as a `thinking` content
     /// block unconditionally (issue #520).
     ///
@@ -265,19 +259,18 @@ pub struct AnthropicProvider {
 }
 
 impl AnthropicProvider {
+    pub(crate) const DEFAULT_BASE_URL: &'static str = "https://api.anthropic.com/v1";
+
     pub fn new(api_key: impl Into<String>) -> Self {
+        Self::from_core(ProviderCore::new(api_key, Self::DEFAULT_BASE_URL))
+    }
+
+    pub(crate) fn from_core(core: ProviderCore) -> Self {
         Self {
-            client: crate::http_client::default_http_client(),
+            core,
             #[cfg(feature = "litellm-wire-types")]
             litellm_messages: false,
-            model_info_cache: model_fetcher::ModelInfoCache::default(),
-            api_key: api_key.into(),
-            base_url: "https://api.anthropic.com/v1".to_string(),
             max_tokens: None,
-            summary_reasoning: Default::default(),
-            default_reasoning_effort: None,
-            request_overrides: None,
-            masking_config: Default::default(),
             thinking_replay_always: false,
         }
     }
@@ -285,18 +278,18 @@ impl AnthropicProvider {
     /// Configure keyword masking applied as a last-moment scan of every outbound
     /// request body (see [`crate::masking`]).
     pub fn with_masking(mut self, masking_config: KeywordMaskingConfig) -> Self {
-        self.masking_config = masking_config.into();
+        self.core.masking_config = masking_config.into();
         self
     }
 
     /// Overrides the internal HTTP client (e.g., to enable a proxy).
     pub fn with_client(mut self, client: Client) -> Self {
-        self.client = client;
+        self.core.client = client;
         self
     }
 
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
-        self.base_url = url.into();
+        self.core.base_url = url.into();
         self
     }
 
@@ -321,18 +314,13 @@ impl AnthropicProvider {
 
     /// Configure default reasoning effort for requests sent through this provider.
     pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
-        self.default_reasoning_effort = effort;
-        self
-    }
-
-    pub(crate) fn with_summary_reasoning(mut self, config: Option<&serde_json::Value>) -> Self {
-        self.summary_reasoning = crate::summary_reasoning::SummaryReasoning::parse(config);
+        self.core.default_reasoning_effort = effort;
         self
     }
 
     /// Configure request overrides for this provider.
     pub fn with_request_overrides(mut self, overrides: Option<RequestOverridesConfig>) -> Self {
-        self.request_overrides = overrides;
+        self.core.request_overrides = overrides;
         self
     }
 
@@ -356,7 +344,7 @@ impl AnthropicProvider {
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-api-key",
-            HeaderValue::from_str(&self.api_key)
+            HeaderValue::from_str(&self.core.api_key)
                 .map_err(|e| LLMError::Auth(format!("Invalid API key: {}", e)))?,
         );
         headers.insert(
@@ -366,7 +354,7 @@ impl AnthropicProvider {
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
         request_overrides::apply_overrides_to_session_headers(
             &mut headers,
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             endpoint,
             model,
             session_id,
@@ -379,11 +367,12 @@ impl AnthropicProvider {
 #[async_trait]
 impl LLMProvider for AnthropicProvider {
     fn masking_activity(&self) -> crate::masking::Activity {
-        self.masking_config.activity.snapshot()
+        self.core.masking_config.activity.snapshot()
     }
 
     fn holds_unchecked_media(&self) -> bool {
-        self.masking_config
+        self.core
+            .masking_config
             .config
             .presets_v2
             .as_ref()
@@ -399,7 +388,7 @@ impl LLMProvider for AnthropicProvider {
         if required_tool.is_some() || choice.as_ref().is_ok_and(|choice| choice.restricts_names()) {
             return CapabilityLoadingMode::LegacyFullCatalog;
         }
-        if is_official_anthropic_base_url(&self.base_url)
+        if is_official_anthropic_base_url(&self.core.base_url)
             && supports_anthropic_tool_search(model)
             && choice.is_ok()
         {
@@ -414,7 +403,7 @@ impl LLMProvider for AnthropicProvider {
         model: &str,
     ) -> Result<crate::provider::RequestToolSelection> {
         request_overrides::configured_tool_selection(
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             request_overrides::ENDPOINT_MESSAGES,
             model,
         )
@@ -550,17 +539,18 @@ impl LLMProvider for AnthropicProvider {
 
     async fn list_models(&self) -> Result<Vec<String>> {
         let headers = self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?;
-        let url = format!("{}/models", self.base_url.trim_end_matches('/'));
-        model_fetcher::fetch_model_list(&self.client, &url, headers, "Anthropic").await
+        let url = format!("{}/models", self.core.base_url.trim_end_matches('/'));
+        model_fetcher::fetch_model_list(&self.core.client, &url, headers, "Anthropic").await
     }
 
     async fn list_model_info(&self) -> Result<Vec<crate::provider::ProviderModelInfo>> {
         let headers = self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?;
-        let url = format!("{}/models", self.base_url.trim_end_matches('/'));
+        let url = format!("{}/models", self.core.base_url.trim_end_matches('/'));
         let models = self
+            .core
             .model_info_cache
             .get(
-                &self.client,
+                &self.core.client,
                 &url,
                 headers,
                 "Anthropic",
@@ -569,7 +559,7 @@ impl LLMProvider for AnthropicProvider {
             .await?;
         Ok(request_overrides::bind_catalog_limits(
             models,
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             |_| &[request_overrides::ENDPOINT_MESSAGES],
         ))
     }
@@ -615,7 +605,7 @@ impl AnthropicProvider {
     ) -> Result<LLMStream> {
         crate::image_budget::validate_tool_image_budget(messages).map_err(LLMError::Api)?;
         request_overrides::validate_budgeted_overrides(
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             request_overrides::ENDPOINT_MESSAGES,
             Some(model),
         )?;
@@ -625,7 +615,7 @@ impl AnthropicProvider {
             .min()
             .or_else(|| {
                 request_overrides::configured_messages_output_limit(
-                    self.request_overrides.as_ref(),
+                    self.core.request_overrides.as_ref(),
                     model,
                 )
             });
@@ -634,22 +624,17 @@ impl AnthropicProvider {
         let parallel_tool_calls = options.and_then(|o| o.parallel_tool_calls);
         let required_tool = required_tool_from_options(options, tools)?;
         let request_reasoning_effort = options.and_then(|o| o.reasoning_effort);
-        let compatible_gateway = !is_official_anthropic_base_url(&self.base_url);
+        let compatible_gateway = !is_official_anthropic_base_url(&self.core.base_url);
         let completion_diagnostics = crate::provider::current_completion_diagnostics();
         let cache_plan = options.and_then(|o| o.cache.as_ref());
         let (reasoning_effort, reasoning_source) = if let Some(effort) = request_reasoning_effort {
             (Some(effort), "request")
         } else if options.and_then(|o| o.request_purpose.as_deref()) == Some("compression") {
             (
-                self.summary_reasoning.effort(
-                    "anthropic",
-                    model,
-                    options,
-                    self.default_reasoning_effort,
-                ),
+                self.core.reasoning_effort("anthropic", model, options),
                 "summary_default",
             )
-        } else if let Some(effort) = self.default_reasoning_effort {
+        } else if let Some(effort) = self.core.default_reasoning_effort {
             (Some(effort), "provider_default")
         } else if compatible_gateway
             && is_deepseek_v4_model(model)
@@ -659,11 +644,12 @@ impl AnthropicProvider {
             && required_tool.is_none()
             && !crate::retry::work_request_budget_active()
             && !request_overrides::messages_controls_overridden(
-                self.request_overrides.as_ref(),
+                self.core.request_overrides.as_ref(),
                 model,
             )
-            && self.masking_config.config.apply_masking("adaptive") == "adaptive"
+            && self.core.masking_config.config.apply_masking("adaptive") == "adaptive"
             && self
+                .core
                 .masking_config
                 .config
                 .apply_masking(DEFAULT_REASONING_EFFORT.as_str())
@@ -690,7 +676,7 @@ impl AnthropicProvider {
         #[cfg(feature = "litellm-wire-types")]
         let use_litellm_controls = self.litellm_messages
             && !request_overrides::messages_reasoning_overridden(
-                self.request_overrides.as_ref(),
+                self.core.request_overrides.as_ref(),
                 model,
             );
         let thinking_enabled =
@@ -730,7 +716,7 @@ impl AnthropicProvider {
         };
         request_overrides::apply_overrides_to_body(
             &mut body,
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             request_overrides::ENDPOINT_MESSAGES,
             Some(model),
         );
@@ -770,8 +756,8 @@ impl AnthropicProvider {
         // Last-moment scan: mask every text value in the fully-assembled body.
         request_overrides::mask_and_prepare_agent_request(
             &mut body,
-            &self.masking_config,
-            self.request_overrides.as_ref(),
+            &self.core.masking_config,
+            self.core.request_overrides.as_ref(),
             request_overrides::ENDPOINT_MESSAGES,
             model,
         )?;
@@ -855,8 +841,8 @@ impl AnthropicProvider {
         let retry_config = crate::retry::global();
         let request_budget = crate::retry::InitialRequestBudget::new(&retry_config)
             .with_session_id(options.and_then(|o| o.session_id.as_deref()));
-        let messages_url = format!("{}/messages", self.base_url);
-        let client = self.client.clone();
+        let messages_url = format!("{}/messages", self.core.base_url);
+        let client = self.core.client.clone();
         stream_retry::open(
             retry_config,
             request_budget,
@@ -8903,8 +8889,8 @@ mod anthropic_provider_tests {
     fn test_new_provider() {
         for key in ["test_api_key", "test_key", "key"] {
             let provider = AnthropicProvider::new(key);
-            assert_eq!(provider.api_key, key);
-            assert_eq!(provider.base_url, "https://api.anthropic.com/v1");
+            assert_eq!(provider.core.api_key, key);
+            assert_eq!(provider.core.base_url, "https://api.anthropic.com/v1");
             assert_eq!(provider.max_tokens, None);
         }
     }
@@ -8916,8 +8902,8 @@ mod anthropic_provider_tests {
                 .with_base_url("https://custom.api.com")
                 .with_max_tokens(limit);
 
-            assert_eq!(provider.api_key, "test_key");
-            assert_eq!(provider.base_url, "https://custom.api.com");
+            assert_eq!(provider.core.api_key, "test_key");
+            assert_eq!(provider.core.base_url, "https://custom.api.com");
             assert_eq!(provider.max_tokens, Some(limit));
         }
     }

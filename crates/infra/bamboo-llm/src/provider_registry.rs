@@ -14,10 +14,10 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use crate::provider::{LLMError, LLMProvider};
-use crate::provider_factory::{create_provider_by_name, create_provider_from_instance};
+use crate::provider_factory::create_provider_from_instance;
 use crate::providers::common::{llm_error_kind, log_identity};
+use bamboo_config::provider_instance::provider_display_label;
 use bamboo_config::Config;
-use bamboo_config::ProviderInstanceConfig;
 use bamboo_domain::poison::PoisonRecover;
 use serde::ser::SerializeMap;
 use serde::{Serialize, Serializer};
@@ -28,6 +28,19 @@ pub struct ProviderMetadata {
     pub id: String,
     pub provider_type: String,
     pub display_name: String,
+}
+
+impl ProviderMetadata {
+    fn new(id: &str, provider_type: &str, label: Option<&str>) -> Self {
+        Self {
+            id: id.to_owned(),
+            provider_type: provider_type.to_owned(),
+            display_name: label
+                .filter(|label| !label.trim().is_empty())
+                .unwrap_or_else(|| provider_display_label(provider_type))
+                .to_owned(),
+        }
+    }
 }
 
 /// Holds one initialized [`LLMProvider`] per provider name or instance id.
@@ -74,6 +87,9 @@ pub struct ManagedProviderOrigin {
     original_binding: Option<[u8; 32]>,
     selected: Arc<dyn LLMProvider>,
 }
+
+#[doc(hidden)]
+pub type ProviderWithOrigin = (Arc<dyn LLMProvider>, Option<Arc<ManagedProviderOrigin>>);
 
 impl ManagedProviderOrigin {
     fn validate_legacy_vision_source(
@@ -182,6 +198,21 @@ fn gold_factory_identity_is_static(config: &Config, id: &str) -> bool {
     }
 }
 
+impl RegistryState {
+    fn invalidate_provider_binding(&mut self, key: &str) {
+        self.managed_direct_pristine = false;
+        if let RegistryOrigin::Managed {
+            bindings,
+            legacy_memory_implicit,
+            ..
+        } = &mut self.origin
+        {
+            bindings.remove(key);
+            legacy_memory_implicit.remove(key);
+        }
+    }
+}
+
 impl ProviderRegistry {
     /// Prove the unique managed origin of an already-selected dispatch Arc.
     /// The provider, uniqueness, and factory binding come from one nonblocking
@@ -252,16 +283,7 @@ impl ProviderRegistry {
     pub fn new(providers: HashMap<String, Arc<dyn LLMProvider>>, default_provider: String) -> Self {
         let metadata = providers
             .keys()
-            .map(|id| {
-                (
-                    id.clone(),
-                    ProviderMetadata {
-                        id: id.clone(),
-                        provider_type: id.clone(),
-                        display_name: display_name_for_provider_type(id),
-                    },
-                )
-            })
+            .map(|id| (id.clone(), ProviderMetadata::new(id, id, None)))
             .collect();
 
         Self::new_with_metadata(providers, metadata, default_provider)
@@ -288,15 +310,61 @@ impl ProviderRegistry {
     /// Create a registry by initializing every configured provider.
     ///
     /// When `config.provider_instances` is non-empty, each instance is initialized
-    /// directly from its native configuration. Legacy providers are included only
-    /// as a compatibility seam for non-overlapping hybrid aliases.
+    /// directly. Only a missing default can fall back to a legacy slot.
     ///
     /// Providers that fail to initialize (missing API key, auth failure, etc.)
     /// are skipped with a warning log rather than aborting the entire startup.
     pub async fn from_config(config: &Config, app_data_dir: PathBuf) -> Result<Self, LLMError> {
         bamboo_config::validate_runtime_model_admission(config).map_err(LLMError::Api)?;
-        let (providers, metadata, default_provider) =
-            Self::build_registry_state(config, app_data_dir).await?;
+        let default_provider = config.effective_default_provider();
+        let legacy = if !config.has_provider_instances() {
+            let mut slots = bamboo_config::synthesize_legacy_instances(config);
+            slots.retain(|(_, instance)| !instance.api_key.is_empty());
+            slots
+        } else if config.provider_instances.contains_key(default_provider) {
+            Vec::new()
+        } else {
+            config
+                .providers()
+                .legacy_instance(default_provider)
+                .map(|instance| (default_provider.to_owned(), instance))
+                .into_iter()
+                .collect()
+        };
+        let aliases = legacy.iter().map(|(id, instance)| (id, instance));
+
+        let mut providers = HashMap::new();
+        let mut metadata = HashMap::new();
+        for (id, instance) in config.provider_instances.iter().chain(aliases) {
+            if !instance.enabled {
+                tracing::info!(instance_hash = %log_identity(id), "Provider instance disabled, skipping");
+                continue;
+            }
+            let provider =
+                match create_provider_from_instance(config, instance, app_data_dir.clone()).await {
+                    Ok(provider) => provider,
+                    Err(error) => {
+                        tracing::warn!(
+                            instance_hash = %log_identity(id),
+                            provider_type_hash = %log_identity(&instance.provider_type),
+                            error_kind = llm_error_kind(&error),
+                            "Provider instance failed to initialize, skipping"
+                        );
+                        continue;
+                    }
+                };
+            tracing::info!(
+                instance_hash = %log_identity(id),
+                provider_type_hash = %log_identity(&instance.provider_type),
+                "Provider instance initialized"
+            );
+            providers.insert(id.clone(), provider);
+            metadata.insert(
+                id.clone(),
+                ProviderMetadata::new(id, &instance.provider_type, instance.label.as_deref()),
+            );
+        }
+
         let key =
             ring::hmac::Key::generate(ring::hmac::HMAC_SHA256, &ring::rand::SystemRandom::new())
                 .map_err(|_| {
@@ -331,7 +399,7 @@ impl ProviderRegistry {
             state: RwLock::new(RegistryState {
                 providers,
                 metadata,
-                default_provider,
+                default_provider: default_provider.to_owned(),
                 runtime_models: Some(models),
                 runtime_models_explicit: false,
                 managed_direct_pristine,
@@ -447,7 +515,7 @@ impl ProviderRegistry {
     pub fn provider_for_model_with_origin(
         self: &Arc<Self>,
         target: &bamboo_domain::ProviderModelRef,
-    ) -> Result<(Arc<dyn LLMProvider>, Option<Arc<ManagedProviderOrigin>>), LLMError> {
+    ) -> Result<ProviderWithOrigin, LLMError> {
         let state = self.state.read().recover_poison();
         let provider = Self::provider_for_model_in_snapshot(&state, target)?;
         let origin = self.managed_origin_for_snapshot(&state, &target.provider, &provider);
@@ -600,7 +668,7 @@ impl ProviderRegistry {
         self: &Arc<Self>,
         config: &Config,
         target: &bamboo_domain::ProviderModelRef,
-    ) -> Result<(Arc<dyn LLMProvider>, Option<Arc<ManagedProviderOrigin>>), LLMError> {
+    ) -> Result<ProviderWithOrigin, LLMError> {
         let state = self.state.read().recover_poison();
         let provider = Self::configured_model_in_snapshot(&state, config, target)?;
         let origin = self.managed_origin_for_snapshot(&state, &target.provider, &provider);
@@ -766,193 +834,6 @@ impl ProviderRegistry {
         )
     }
 
-    async fn build_registry_state(
-        config: &Config,
-        app_data_dir: PathBuf,
-    ) -> Result<
-        (
-            HashMap<String, Arc<dyn LLMProvider>>,
-            HashMap<String, ProviderMetadata>,
-            String,
-        ),
-        LLMError,
-    > {
-        if config.has_provider_instances() {
-            return Self::build_registry_state_from_instances(config, app_data_dir).await;
-        }
-
-        // Legacy path: iterate known provider types.
-        let mut providers: HashMap<String, Arc<dyn LLMProvider>> = HashMap::new();
-        let mut metadata: HashMap<String, ProviderMetadata> = HashMap::new();
-
-        for name in crate::provider_factory::AVAILABLE_PROVIDERS
-            .iter()
-            .copied()
-            .chain(["bodhi"])
-        {
-            if config.is_retired_provider_alias(name) || !provider_is_configured(config, name) {
-                continue;
-            }
-
-            match create_provider_by_name(config, name, app_data_dir.clone()).await {
-                Ok(provider) => {
-                    tracing::info!(provider = name, "Provider initialized");
-                    providers.insert(name.to_string(), provider);
-                    metadata.insert(
-                        name.to_string(),
-                        ProviderMetadata {
-                            id: name.to_string(),
-                            provider_type: name.to_string(),
-                            display_name: display_name_for_provider_type(name),
-                        },
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        provider = name,
-                        error_kind = llm_error_kind(&e),
-                        "Provider failed to initialize, skipping"
-                    );
-                }
-            }
-        }
-
-        Ok((
-            providers,
-            metadata,
-            config.effective_default_provider().to_owned(),
-        ))
-    }
-
-    /// Instance-keyed registry construction.
-    ///
-    /// Iterates all entries in `config.provider_instances` plus synthesized
-    /// legacy instances, building a provider for each and keying by instance id.
-    async fn build_registry_state_from_instances(
-        config: &Config,
-        app_data_dir: PathBuf,
-    ) -> Result<
-        (
-            HashMap<String, Arc<dyn LLMProvider>>,
-            HashMap<String, ProviderMetadata>,
-            String,
-        ),
-        LLMError,
-    > {
-        let mut providers: HashMap<String, Arc<dyn LLMProvider>> = HashMap::new();
-        let mut metadata: HashMap<String, ProviderMetadata> = HashMap::new();
-
-        for (instance_id, instance) in &config.provider_instances {
-            if !instance.enabled {
-                tracing::info!(instance_hash = %log_identity(instance_id), "Provider instance disabled, skipping");
-                continue;
-            }
-
-            match Self::create_instance_provider(config, instance, app_data_dir.clone()).await {
-                Ok(provider) => {
-                    tracing::info!(
-                        instance_hash = %log_identity(instance_id),
-                        provider_type_hash = %log_identity(&instance.provider_type),
-                        "Provider instance initialized"
-                    );
-                    providers.insert(instance_id.clone(), provider);
-                    metadata.insert(
-                        instance_id.clone(),
-                        ProviderMetadata {
-                            id: instance_id.clone(),
-                            provider_type: instance.provider_type.clone(),
-                            display_name: instance
-                                .label
-                                .clone()
-                                .filter(|label| !label.trim().is_empty())
-                                .unwrap_or_else(|| {
-                                    display_name_for_provider_type(&instance.provider_type)
-                                }),
-                        },
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!(
-                        instance_hash = %log_identity(instance_id),
-                        provider_type_hash = %log_identity(&instance.provider_type),
-                        error_kind = llm_error_kind(&e),
-                        "Provider instance failed to initialize, skipping"
-                    );
-                }
-            }
-        }
-
-        // Narrow compatibility seam for #780-era hybrid configs: the effective
-        // default may still name a legacy alias while other native instances
-        // exist. Never synthesize unrelated stale aliases, and never shadow an
-        // explicit instance with the same id.
-        {
-            let legacy_default_id = config.effective_default_provider();
-            let instance_cfg = (!config.provider_instances.contains_key(legacy_default_id))
-                .then(|| {
-                    bamboo_config::synthesize_legacy_instances(config)
-                        .into_iter()
-                        .find_map(|(id, instance)| (id == legacy_default_id).then_some(instance))
-                })
-                .flatten()
-                .filter(|instance| instance.enabled);
-
-            if let Some(instance_cfg) = instance_cfg {
-                match Self::create_instance_provider(config, &instance_cfg, app_data_dir.clone())
-                    .await
-                {
-                    Ok(provider) => {
-                        tracing::info!(
-                            instance_hash = %log_identity(legacy_default_id),
-                            provider_type_hash = %log_identity(&instance_cfg.provider_type),
-                            "Legacy default alias synthesized for hybrid compatibility"
-                        );
-                        providers.insert(legacy_default_id.to_string(), provider);
-                        metadata.insert(
-                            legacy_default_id.to_string(),
-                            ProviderMetadata {
-                                id: legacy_default_id.to_string(),
-                                provider_type: instance_cfg.provider_type.clone(),
-                                display_name: instance_cfg
-                                    .label
-                                    .clone()
-                                    .filter(|label| !label.trim().is_empty())
-                                    .unwrap_or_else(|| {
-                                        display_name_for_provider_type(&instance_cfg.provider_type)
-                                    }),
-                            },
-                        );
-                    }
-                    Err(e) => {
-                        tracing::warn!(
-                            instance_hash = %log_identity(legacy_default_id),
-                            error_kind = llm_error_kind(&e),
-                            "Hybrid legacy default alias failed to initialize"
-                        );
-                    }
-                }
-            }
-        }
-
-        Ok((
-            providers,
-            metadata,
-            config.effective_default_provider().to_string(),
-        ))
-    }
-
-    /// Create a single provider from a [`ProviderInstanceConfig`].
-    ///
-    /// The instance remains the runtime authority; no legacy config slot is
-    /// populated as an intermediate representation.
-    async fn create_instance_provider(
-        base_config: &Config,
-        instance: &ProviderInstanceConfig,
-        app_data_dir: PathBuf,
-    ) -> Result<Arc<dyn LLMProvider>, LLMError> {
-        create_provider_from_instance(base_config, instance, app_data_dir).await
-    }
-
     /// Get a provider by name or instance id.
     pub fn get(&self, name: &str) -> Option<Arc<dyn LLMProvider>> {
         self.state
@@ -984,10 +865,7 @@ impl ProviderRegistry {
 
     /// The same unvalidated `get` route and origin, from one generation.
     #[doc(hidden)]
-    pub fn get_with_origin(
-        self: &Arc<Self>,
-        name: &str,
-    ) -> Option<(Arc<dyn LLMProvider>, Option<Arc<ManagedProviderOrigin>>)> {
+    pub fn get_with_origin(self: &Arc<Self>, name: &str) -> Option<ProviderWithOrigin> {
         let state = self.state.read().recover_poison();
         let provider = state.providers.get(name)?.clone();
         let origin = self.managed_origin_for_snapshot(&state, name, &provider);
@@ -1029,28 +907,11 @@ impl ProviderRegistry {
     /// Insert or replace a provider at runtime (used by instance CRUD / tests).
     pub fn insert(&self, key: String, provider: Arc<dyn LLMProvider>) {
         let mut state = self.state.write().recover_poison();
-        state.managed_direct_pristine = false;
-        // An arbitrary inserted handle has no proven configuration binding.
-        // Invalidate first: if dropping a replaced provider panics, poison
-        // recovery must never pair its replacement with the old binding.
-        if let RegistryOrigin::Managed {
-            bindings,
-            legacy_memory_implicit,
-            ..
-        } = &mut state.origin
-        {
-            bindings.remove(&key);
-            legacy_memory_implicit.remove(&key);
-        }
+        state.invalidate_provider_binding(&key);
         let replaced = state.providers.insert(key.clone(), provider);
-        state.metadata.insert(
-            key.clone(),
-            ProviderMetadata {
-                id: key.clone(),
-                provider_type: key.clone(),
-                display_name: display_name_for_provider_type(&key),
-            },
-        );
+        state
+            .metadata
+            .insert(key.clone(), ProviderMetadata::new(&key, &key, None));
         drop(state);
         drop(replaced);
     }
@@ -1058,19 +919,10 @@ impl ProviderRegistry {
     /// Remove a provider by key at runtime (used by instance CRUD / tests).
     pub fn remove(&self, key: &str) -> Option<Arc<dyn LLMProvider>> {
         let mut state = self.state.write().recover_poison();
-        state.managed_direct_pristine = false;
+        state.invalidate_provider_binding(key);
         state.metadata.remove(key);
         if let Some(models) = state.runtime_models.as_mut() {
             models.remove(key);
-        }
-        if let RegistryOrigin::Managed {
-            bindings,
-            legacy_memory_implicit,
-            ..
-        } = &mut state.origin
-        {
-            bindings.remove(key);
-            legacy_memory_implicit.remove(key);
         }
         state.providers.remove(key)
     }
@@ -1487,47 +1339,6 @@ fn configured_binding_with_mode(
             None => Ok(None),
         },
         _ => Ok(None),
-    }
-}
-
-fn display_name_for_provider_type(id: &str) -> String {
-    match id {
-        "openai" => "OpenAI".to_string(),
-        "anthropic" => "Anthropic".to_string(),
-        "gemini" => "Gemini".to_string(),
-        "bodhi" => "Bodhi".to_string(),
-        other => other.to_string(),
-    }
-}
-
-/// Check whether a provider has enough configuration to attempt initialization.
-fn provider_is_configured(config: &Config, name: &str) -> bool {
-    match name {
-        "openai" => config
-            .providers()
-            .openai
-            .as_ref()
-            .map(|c| !c.api_key.is_empty())
-            .unwrap_or(false),
-        "anthropic" => config
-            .providers()
-            .anthropic
-            .as_ref()
-            .map(|c| !c.api_key.is_empty())
-            .unwrap_or(false),
-        "gemini" => config
-            .providers()
-            .gemini
-            .as_ref()
-            .map(|c| !c.api_key.is_empty())
-            .unwrap_or(false),
-        "bodhi" => config
-            .providers()
-            .bodhi
-            .as_ref()
-            .map(|c| !c.api_key.is_empty())
-            .unwrap_or(false),
-        _ => false,
     }
 }
 
@@ -3094,33 +2905,65 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_provider_is_configured() {
+    #[tokio::test]
+    async fn legacy_registry_skips_empty_keys_and_retired_aliases_but_keeps_bodhi() {
         let mut config = Config::default();
-        *config.providers_mut() = bamboo_config::ProviderConfigs {
-            openai: Some(test_openai_config()),
-            ..bamboo_config::ProviderConfigs::default()
-        };
+        config.provider = "bodhi".into();
+        let slots = config.providers_mut();
+        slots.openai = Some(test_openai_config());
+        slots.anthropic = Some(Default::default());
+        slots.gemini = Some(bamboo_config::GeminiConfig {
+            api_key: "fixture".into(),
+            ..Default::default()
+        });
+        slots.retired_provider_aliases.insert("gemini".into());
+        slots.bodhi =
+            Some(serde_json::from_value(serde_json::json!({"api_key": "fixture"})).unwrap());
 
-        assert!(!provider_is_configured(&config, "copilot"));
-        assert!(provider_is_configured(&config, "openai"));
-        assert!(!provider_is_configured(&config, "anthropic"));
-        assert!(!provider_is_configured(&config, "gemini"));
+        let registry = ProviderRegistry::from_config(&config, PathBuf::new())
+            .await
+            .unwrap();
+        assert_eq!(registry.len(), 2);
+        assert!(registry.get_default().is_some());
+        assert_eq!(
+            registry.get_metadata("bodhi").unwrap().display_name,
+            "Bodhi"
+        );
+        assert_eq!(
+            registry.get_metadata("openai").unwrap().display_name,
+            "OpenAI"
+        );
+        assert!(registry.get("anthropic").is_none());
+        assert!(registry.get("gemini").is_none());
     }
 
-    #[test]
-    fn test_provider_is_configured_empty_key() {
+    #[tokio::test]
+    async fn disabled_instance_shadows_legacy_default_and_labels_belong_to_instances() {
         let mut config = Config::default();
-        *config.providers_mut() = bamboo_config::ProviderConfigs {
-            openai: Some(OpenAIConfig {
-                api_key: String::new(),
-                api_key_from_env: false,
-                ..test_openai_config()
-            }),
-            ..bamboo_config::ProviderConfigs::default()
-        };
-
-        assert!(!provider_is_configured(&config, "openai"));
+        config.default_provider_instance = Some("openai".into());
+        config.providers_mut().openai = Some(test_openai_config());
+        for (id, label, enabled) in [
+            ("openai", "Disabled", false),
+            ("work", "Work", true),
+            ("other", "  ", true),
+        ] {
+            config.provider_instances.insert(
+                id.into(),
+                serde_json::from_value(serde_json::json!({
+                    "provider_type": "gemini", "api_key": "fixture", "label": label, "enabled": enabled
+                })).unwrap(),
+            );
+        }
+        let registry = ProviderRegistry::from_config(&config, PathBuf::new())
+            .await
+            .unwrap();
+        assert!(registry.get_default().is_none());
+        assert!(registry.get_metadata("openai").is_none());
+        assert_eq!(registry.get_metadata("work").unwrap().display_name, "Work");
+        assert_eq!(
+            registry.get_metadata("other").unwrap().display_name,
+            "Gemini"
+        );
     }
 
     #[test]

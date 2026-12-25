@@ -6,6 +6,7 @@ mod stream;
 
 pub use stream::{parse_gemini_sse_event, GeminiStreamState};
 
+use super::ProviderCore;
 use crate::providers::common::log_identity;
 use async_trait::async_trait;
 use reqwest::{
@@ -105,30 +106,23 @@ pub fn reasoning_control_for_model(model: &str) -> GeminiReasoningControl {
 
 /// Google Gemini API provider.
 pub struct GeminiProvider {
-    client: Client,
-    model_info_cache: model_fetcher::ModelInfoCache,
-    api_key: String,
-    base_url: String,
-    summary_reasoning: crate::summary_reasoning::SummaryReasoning,
-    default_reasoning_effort: Option<ReasoningEffort>,
-    request_overrides: Option<RequestOverridesConfig>,
-    masking_config: crate::masking::ProviderMasking,
+    core: ProviderCore,
     #[cfg(feature = "litellm-wire-types")]
     litellm_wire_types: bool,
 }
 
 impl GeminiProvider {
+    pub(crate) const DEFAULT_BASE_URL: &'static str =
+        "https://generativelanguage.googleapis.com/v1beta";
+
     /// Create a new Gemini provider with an API key.
     pub fn new(api_key: impl Into<String>) -> Self {
+        Self::from_core(ProviderCore::new(api_key, Self::DEFAULT_BASE_URL))
+    }
+
+    pub(crate) fn from_core(core: ProviderCore) -> Self {
         Self {
-            client: crate::http_client::default_http_client(),
-            model_info_cache: model_fetcher::ModelInfoCache::default(),
-            api_key: api_key.into(),
-            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
-            summary_reasoning: Default::default(),
-            default_reasoning_effort: None,
-            request_overrides: None,
-            masking_config: Default::default(),
+            core,
             #[cfg(feature = "litellm-wire-types")]
             litellm_wire_types: false,
         }
@@ -152,36 +146,31 @@ impl GeminiProvider {
     /// Configure keyword masking applied as a last-moment scan of every outbound
     /// request body (see [`crate::masking`]).
     pub fn with_masking(mut self, masking_config: KeywordMaskingConfig) -> Self {
-        self.masking_config = masking_config.into();
+        self.core.masking_config = masking_config.into();
         self
     }
 
     /// Overrides the internal HTTP client (e.g., to enable a proxy).
     pub fn with_client(mut self, client: Client) -> Self {
-        self.client = client;
+        self.core.client = client;
         self
     }
 
     /// Set a custom base URL (e.g., for proxies or alternative endpoints).
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
-        self.base_url = url.into();
+        self.core.base_url = url.into();
         self
     }
 
     /// Configure default reasoning effort for requests sent through this provider.
     pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
-        self.default_reasoning_effort = effort;
-        self
-    }
-
-    pub(crate) fn with_summary_reasoning(mut self, config: Option<&serde_json::Value>) -> Self {
-        self.summary_reasoning = crate::summary_reasoning::SummaryReasoning::parse(config);
+        self.core.default_reasoning_effort = effort;
         self
     }
 
     /// Configure request overrides for this provider.
     pub fn with_request_overrides(mut self, overrides: Option<RequestOverridesConfig>) -> Self {
-        self.request_overrides = overrides;
+        self.core.request_overrides = overrides;
         self
     }
 
@@ -200,14 +189,14 @@ impl GeminiProvider {
         // and produce a confusing 401) — mirrors the Anthropic sibling.
         headers.insert(
             "x-goog-api-key",
-            HeaderValue::from_str(&self.api_key)
+            HeaderValue::from_str(&self.core.api_key)
                 .map_err(|e| LLMError::Auth(format!("Invalid API key: {}", e)))?,
         );
         // `x-goog-api-key` is intentionally overridable: `request_overrides`
         // (applied next) may replace it for per-endpoint/operator auth overrides.
         request_overrides::apply_overrides_to_session_headers(
             &mut headers,
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             endpoint,
             model,
             session_id,
@@ -225,7 +214,7 @@ impl GeminiProvider {
         // explicitly instead of silently producing an empty assistant turn.
         format!(
             "{}/models/{}:streamGenerateContent?alt=sse",
-            self.base_url, model
+            self.core.base_url, model
         )
     }
 
@@ -233,7 +222,7 @@ impl GeminiProvider {
     /// header (see [`GeminiProvider::build_headers`]), so the API key never
     /// appears in this URL.
     fn list_models_url(&self) -> String {
-        format!("{}/models", self.base_url.trim_end_matches('/'))
+        format!("{}/models", self.core.base_url.trim_end_matches('/'))
     }
 }
 
@@ -277,11 +266,12 @@ pub(super) fn build_gemini_request_body(
 #[async_trait]
 impl LLMProvider for GeminiProvider {
     fn masking_activity(&self) -> crate::masking::Activity {
-        self.masking_config.activity.snapshot()
+        self.core.masking_config.activity.snapshot()
     }
 
     fn holds_unchecked_media(&self) -> bool {
-        self.masking_config
+        self.core
+            .masking_config
             .config
             .presets_v2
             .as_ref()
@@ -293,9 +283,9 @@ impl LLMProvider for GeminiProvider {
         // Raw native parts cannot be replayed exactly if operator patches or
         // keyword masking are allowed to rewrite them.
         (self.litellm_wire_types
-            && !self.masking_config.config.active()
+            && !self.core.masking_config.config.active()
             && !request_overrides::gemini_contents_overridden(
-                self.request_overrides.as_ref(),
+                self.core.request_overrides.as_ref(),
                 model,
             ))
         .then_some(litellm::replay::PROTOCOL)
@@ -306,7 +296,7 @@ impl LLMProvider for GeminiProvider {
         model: &str,
     ) -> Result<crate::provider::RequestToolSelection> {
         request_overrides::configured_tool_selection(
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             request_overrides::ENDPOINT_STREAM_GENERATE_CONTENT,
             model,
         )
@@ -396,16 +386,17 @@ impl LLMProvider for GeminiProvider {
     async fn list_models(&self) -> Result<Vec<String>> {
         let headers = self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?;
         let url = self.list_models_url();
-        model_fetcher::fetch_model_list(&self.client, &url, headers, "Gemini").await
+        model_fetcher::fetch_model_list(&self.core.client, &url, headers, "Gemini").await
     }
 
     async fn list_model_info(&self) -> Result<Vec<crate::provider::ProviderModelInfo>> {
         let headers = self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?;
         let url = self.list_models_url();
         let models = self
+            .core
             .model_info_cache
             .get(
-                &self.client,
+                &self.core.client,
                 &url,
                 headers,
                 "Gemini",
@@ -414,7 +405,7 @@ impl LLMProvider for GeminiProvider {
             .await?;
         Ok(request_overrides::bind_catalog_limits(
             models,
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             |_| &[request_overrides::ENDPOINT_STREAM_GENERATE_CONTENT],
         ))
     }
@@ -433,14 +424,12 @@ impl GeminiProvider {
     ) -> Result<LLMStream> {
         crate::image_budget::validate_tool_image_budget(messages).map_err(LLMError::Api)?;
         tracing::debug!("Gemini provider using model_hash={}", log_identity(model));
-        let reasoning_effort =
-            self.summary_reasoning
-                .effort("gemini", model, options, self.default_reasoning_effort);
+        let reasoning_effort = self.core.reasoning_effort("gemini", model, options);
         let request_reasoning_effort = options.and_then(|o| o.reasoning_effort);
         let required_tool = crate::provider::required_tool_from_options(options, tools)?;
         let reasoning_source = if request_reasoning_effort.is_some() {
             "request"
-        } else if self.default_reasoning_effort.is_some() {
+        } else if self.core.default_reasoning_effort.is_some() {
             "provider_default"
         } else {
             "none"
@@ -474,19 +463,19 @@ impl GeminiProvider {
                     .as_deref()
                     .map(|scope| litellm::replay::NativeReplay { scope, groups }),
                 reasoning_overridden: request_overrides::gemini_reasoning_overridden(
-                    self.request_overrides.as_ref(),
+                    self.core.request_overrides.as_ref(),
                     model,
                 ),
             }),
         )?;
         request_overrides::validate_budgeted_overrides(
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             request_overrides::ENDPOINT_STREAM_GENERATE_CONTENT,
             Some(model),
         )?;
         request_overrides::apply_overrides_to_body(
             &mut request_json,
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             request_overrides::ENDPOINT_STREAM_GENERATE_CONTENT,
             Some(model),
         );
@@ -494,8 +483,8 @@ impl GeminiProvider {
         // Last-moment scan: mask every text value in the fully-assembled body.
         request_overrides::mask_and_prepare_agent_request(
             &mut request_json,
-            &self.masking_config,
-            self.request_overrides.as_ref(),
+            &self.core.masking_config,
+            self.core.request_overrides.as_ref(),
             request_overrides::ENDPOINT_STREAM_GENERATE_CONTENT,
             model,
         )?;
@@ -530,7 +519,8 @@ impl GeminiProvider {
         // returned body is unread, so SSE streaming below is unaffected.
         let response =
             crate::retry::send_provider_request(&crate::retry::global(), "Gemini", || {
-                self.client
+                self.core
+                    .client
                     .post(&url)
                     .headers(headers.clone())
                     .json(&request_json)
@@ -762,9 +752,9 @@ mod tests {
     #[test]
     fn test_new_provider() {
         let provider = GeminiProvider::new("test_key");
-        assert_eq!(provider.api_key, "test_key");
+        assert_eq!(provider.core.api_key, "test_key");
         assert_eq!(
-            provider.base_url,
+            provider.core.base_url,
             "https://generativelanguage.googleapis.com/v1beta"
         );
     }
