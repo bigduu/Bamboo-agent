@@ -147,25 +147,31 @@ async fn send_managed_request(
         |_, _| {},
     )
     .await;
-    let replayable = !single_attempt_required();
-    if replayable
-        && config.max_attempts > 1
-        && attempts == 1
-        && response.as_ref().is_ok_and(|r| r.status().is_success())
+    if let Ok(response) = &response {
+        offer_stream_retry(response, original_deadline, attempts, config.max_attempts);
+    }
+    let remaining_attempt = (!single_attempt_required()
+        && (continuous || attempts < config.max_attempts.max(1)))
+    .then_some(RemainingInitialRequestAttempt {
+        deadline,
+        attempt_timeout: limits.attempt_timeout,
+    });
+    (response, remaining_attempt)
+}
+
+fn offer_stream_retry(response: &Response, deadline: Instant, attempts: u32, max_attempts: u32) {
+    if attempts == 1
+        && max_attempts > 1
+        && response.status().is_success()
+        && !single_attempt_required()
     {
         let _ = INITIAL_HTTP_RETRY_OBSERVER.try_with(|observer| {
             let _ = observer.stream_retry.set(Arc::new(StreamRetryPermit {
-                deadline: original_deadline,
+                deadline,
                 spent: AtomicBool::new(false),
             }));
         });
     }
-    let remaining_attempt = (replayable && (continuous || attempts < config.max_attempts.max(1)))
-        .then_some(RemainingInitialRequestAttempt {
-            deadline,
-            attempt_timeout: limits.attempt_timeout,
-        });
-    (response, remaining_attempt)
 }
 
 fn check_work_text_response(response: Response) -> Result<Response, LLMError> {

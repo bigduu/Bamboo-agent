@@ -276,6 +276,77 @@ async fn stream_retry_permit_needs_one_client_only_chat_choice_and_opt_in() {
 }
 
 #[tokio::test]
+async fn private_stream_replacement_requires_a_stateless_single_client_request() {
+    use crate::provider::{scope_completion_diagnostics, CompletionDiagnostics};
+    use serde_json::json;
+    for (endpoint, mut body, expected) in [
+        (
+            ENDPOINT_RESPONSES,
+            json!({"store":false,"tools":[{"type":"tool_search","execution":"client"}]}),
+            true,
+        ),
+        (
+            ENDPOINT_RESPONSES,
+            json!({"tools":[{"type":"tool_search","execution":"server"}]}),
+            false,
+        ),
+        (
+            ENDPOINT_RESPONSES,
+            json!({"previous_response_id":"resp_1"}),
+            false,
+        ),
+        (ENDPOINT_RESPONSES, json!({"conversation":"conv_1"}), false),
+        (ENDPOINT_RESPONSES, json!({"store":true}), false),
+        (ENDPOINT_RESPONSES, json!({"background":true}), false),
+        (
+            ENDPOINT_MESSAGES,
+            json!({"tools":[{"input_schema":{},"name":"Read"}]}),
+            true,
+        ),
+        (
+            ENDPOINT_MESSAGES,
+            json!({"tools":[{"type":"web_search_20250305"}]}),
+            false,
+        ),
+        (ENDPOINT_MESSAGES, json!({"container":"container_1"}), false),
+        (
+            ENDPOINT_STREAM_GENERATE_CONTENT,
+            json!({"tools":[{"functionDeclarations":[]}]}),
+            true,
+        ),
+        (
+            ENDPOINT_STREAM_GENERATE_CONTENT,
+            json!({"tools":[{"googleSearch":{}}]}),
+            false,
+        ),
+        (
+            ENDPOINT_STREAM_GENERATE_CONTENT,
+            json!({"generationConfig":{"candidateCount":2}}),
+            false,
+        ),
+    ] {
+        let diagnostics =
+            CompletionDiagnostics::for_agent_round(None).with_private_stream_retry(true);
+        scope_completion_diagnostics(diagnostics.clone(), async {
+            mask_and_prepare_agent_request(
+                &mut body,
+                &Default::default(),
+                None,
+                endpoint,
+                "fixture",
+            )
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            diagnostics.allows_private_stream_retry(),
+            expected,
+            "{endpoint} {body}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn provider_tools_disable_all_output_limit_recovery() {
     use crate::provider::{scope_completion_diagnostics, CompletionDiagnostics};
     for (field, tools) in [

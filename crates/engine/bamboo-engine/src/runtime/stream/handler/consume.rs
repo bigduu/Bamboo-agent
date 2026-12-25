@@ -27,82 +27,6 @@ fn classify_semantic_progress(chunk: &LLMChunk) -> bool {
     chunk.is_semantic_progress()
 }
 
-// Chat gateways can report an upstream disconnect as an SSE error inside
-// an accepted response. Do not search arbitrary error bodies for keywords.
-fn disconnected(error: &bamboo_llm::LLMError) -> bool {
-    let bamboo_llm::LLMError::Stream(message) = error else {
-        return false;
-    };
-    let message = message.trim();
-    if matches!(
-        message,
-        "unexpected EOF"
-            | "connection reset by peer"
-            | "Chat Completions stream ended before a protocol terminal event"
-    ) {
-        return true;
-    }
-    let reason = message.strip_prefix("API error: ").unwrap_or(message);
-    // An unprefixed TCP read error already contains ": " after the peer address.
-    let reason = if reason.starts_with("connection lost mid-reply (") {
-        reason
-    } else if let Some((source, detail)) = reason.split_once(": ") {
-        if source.len() > 64
-            || !source
-                .as_bytes()
-                .first()
-                .is_some_and(u8::is_ascii_alphabetic)
-            || !source
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        {
-            return false;
-        }
-        let source = source.to_ascii_lowercase();
-        if [
-            "auth",
-            "invalid",
-            "denied",
-            "error",
-            "forbidden",
-            "request",
-            "credential",
-            "permission",
-            "limit",
-            "policy",
-            "quota",
-            "billing",
-            "http",
-        ]
-        .iter()
-        .any(|word| source.contains(word))
-        {
-            return false;
-        }
-        detail
-    } else {
-        reason
-    };
-    matches!(
-        reason,
-        "connection lost mid-reply (unexpected EOF)"
-            | "connection lost mid-reply (connection reset by peer)"
-    ) || tcp_read_timed_out(reason)
-}
-
-fn tcp_read_timed_out(reason: &str) -> bool {
-    use std::net::SocketAddr;
-
-    let Some((local, peer)) = reason
-        .strip_prefix("connection lost mid-reply (read tcp ")
-        .and_then(|s| s.strip_suffix(": operation timed out)"))
-        .and_then(|s| s.split_once("->"))
-    else {
-        return false;
-    };
-    local.parse::<SocketAddr>().is_ok() && peer.parse::<SocketAddr>().is_ok()
-}
-
 /// A private watchdog expiry is not a generic turn retry. Preserve the
 /// typed interruption and mark only the pre-output stage for independent
 /// protocol and physical-send checks in the caller.
@@ -347,6 +271,8 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
                 // charge it to the original attempt even if that attempt ends.
                 Ok(
                     LLMChunk::TransportActivity
+                    | LLMChunk::ResponseId(_)
+                    | LLMChunk::ResponsesEvent { .. }
                     | LLMChunk::ProviderUsage { .. }
                     | LLMChunk::ProviderUsageReplace(_)
                     | LLMChunk::UsageSummary { .. }
@@ -354,7 +280,11 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
                 ) => {}
                 Ok(LLMChunk::Token(token)) if token.is_empty() => {}
                 Ok(LLMChunk::ToolCallsIndexed(_)) => {}
-                Err(error) if disconnected(error) => retry = Ok(()),
+                Err(error)
+                    if error.is_stream_disconnect(timeout_context.stream_diagnostics.as_ref()) =>
+                {
+                    retry = Ok(())
+                }
                 _ => {
                     barrier = match &chunk_result {
                         Ok(LLMChunk::ReasoningToken(_)) => "staging_limit",
@@ -367,7 +297,8 @@ pub(super) async fn consume_llm_stream_internal_with_partial(
                     flush = !state.reasoning().is_empty();
                 }
             }
-        } else if matches!(&chunk_result, Err(error) if disconnected(error)) {
+        } else if matches!(&chunk_result, Err(error) if error.is_stream_disconnect(timeout_context.stream_diagnostics.as_ref()))
+        {
             retry = Err(barrier);
         }
 
