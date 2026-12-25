@@ -41,7 +41,8 @@ struct Probe {
     subprocess: bool,
     root_calls: AtomicUsize,
     child_calls: AtomicUsize,
-    followup_in_flight: AtomicBool,
+    followup_in_flight: tokio::sync::watch::Sender<bool>,
+    wait_deadline: OnceLock<tokio::time::Instant>,
     parent_observed_independent_result: AtomicBool,
     release_followup: tokio::sync::watch::Sender<bool>,
     host_api: OnceLock<(reqwest::Client, String)>,
@@ -201,7 +202,7 @@ async fn compact_wait_diagnostics(probe: &Probe) -> String {
         .collect();
     format!("role={:?}, fast_grandchild={}, root_requests={}, child_requests={}, followup_in_flight={}, independent_result={}\nRoot event stream={events:?}\ncommitted checkpoints={checkpoints:?}\nHost tail={tail}",
         probe.role, probe.fast_grandchild, probe.root_calls.load(Ordering::SeqCst),
-        probe.child_calls.load(Ordering::SeqCst), probe.followup_in_flight.load(Ordering::SeqCst),
+        probe.child_calls.load(Ordering::SeqCst), *probe.followup_in_flight.borrow(),
         probe.parent_observed_independent_result.load(Ordering::SeqCst))
 }
 
@@ -244,6 +245,38 @@ fn nested_answer() -> String {
     text.push_str(&"x".repeat(20 * 1024 - text.len() - 4));
     text.push_str(" END");
     text
+}
+
+async fn wait_for_followup(
+    accepted: &tokio::sync::watch::Sender<bool>,
+    deadline: tokio::time::Instant,
+) -> Result<(), tokio::time::error::Elapsed> {
+    // Acceptance can precede the independent result. Subscribe to the
+    // retained value so either order works without polling the provider.
+    let mut state = accepted.subscribe();
+    tokio::time::timeout_at(deadline, state.wait_for(|ready| *ready))
+        .await?
+        .expect("the fixture retains the acceptance sender");
+    Ok(())
+}
+
+#[tokio::test(start_paused = true)]
+async fn followup_acceptance_uses_the_remaining_checkpoint_budget() {
+    use tokio::time::{sleep, Instant};
+
+    let (accepted, _) = tokio::sync::watch::channel(false);
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let (ready, ()) = tokio::join!(wait_for_followup(&accepted, deadline), async {
+        sleep(Duration::from_secs(27)).await;
+        accepted.send_replace(true);
+    });
+    ready.unwrap();
+    // A later observer must also see the already accepted correction.
+    wait_for_followup(&accepted, deadline).await.unwrap();
+    let (missing, _) = tokio::sync::watch::channel(false);
+    assert!(wait_for_followup(&missing, deadline).await.is_err());
+    assert!(Instant::now() >= deadline);
+    assert!(Instant::now() < deadline + Duration::from_secs(1));
 }
 
 async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpResponse {
@@ -538,7 +571,7 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
             _ => {
                 assert!(body.to_string().contains(CORRECTION));
                 let mut release = probe.release_followup.subscribe();
-                probe.followup_in_flight.store(true, Ordering::SeqCst);
+                probe.followup_in_flight.send_replace(true);
                 release.wait_for(|released| *released).await.unwrap();
                 (json!({"content":"COMPACT_CORRECTION_DONE"}), "stop")
             }
@@ -653,11 +686,10 @@ async fn response(body: web::Json<Value>, probe: web::Data<Probe>) -> HttpRespon
                 probe
                     .parent_observed_independent_result
                     .store(true, Ordering::SeqCst);
-                tokio::time::timeout(Duration::from_secs(25), async {
-                    while !probe.followup_in_flight.load(Ordering::SeqCst) {
-                        tokio::time::sleep(Duration::from_millis(25)).await;
-                    }
-                })
+                wait_for_followup(
+                    &probe.followup_in_flight,
+                    *probe.wait_deadline.get().unwrap(),
+                )
                 .await
                 .expect("the Child accepts the follow-up before the explicit wait");
                 call(
@@ -774,7 +806,8 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool, subprocess: 
         subprocess,
         root_calls: AtomicUsize::new(0),
         child_calls: AtomicUsize::new(0),
-        followup_in_flight: AtomicBool::new(false),
+        followup_in_flight: tokio::sync::watch::channel(false).0,
+        wait_deadline: OnceLock::new(),
         parent_observed_independent_result: AtomicBool::new(false),
         release_followup,
         host_api: OnceLock::new(),
@@ -873,6 +906,10 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool, subprocess: 
         base.clone()
     };
     assert!(probe.host_api.set((client.clone(), events_base)).is_ok());
+    // The mock provider and the checkpoint observer share the same budget.
+    // Start it before dispatch so even an immediate provider call sees it.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
+    probe.wait_deadline.set(deadline).unwrap();
     let created = client.post(format!("{base}/chat")).json(&json!({"session_id":"compact-root",
         "message":"Delegate the complete task and correct the same child", "model":"compact-root", "provider":"openai",
         "model_ref":{"provider":"openai","model":"compact-root"},"thinking_mode":"ultra",
@@ -882,7 +919,7 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool, subprocess: 
         "{}",
         created.text().await.unwrap()
     );
-    let explicit_wait = tokio::time::timeout(Duration::from_secs(90), async {
+    let explicit_wait = tokio::time::timeout_at(deadline, async {
         loop {
             if probe.child_events.lock().unwrap().failure.is_some() {
                 return false;
@@ -899,13 +936,17 @@ async fn fixture(role: Option<&'static str>, fast_grandchild: bool, subprocess: 
                     "chat to an idle Child armed an implicit wait for a held provider response"
                 );
                 if wait.registered_by_tool_call_id.as_deref() == Some("compact-followup-wait")
-                    && probe.followup_in_flight.load(Ordering::SeqCst)
+                    && *probe.followup_in_flight.borrow()
                 {
                     assert!(probe
                         .parent_observed_independent_result
                         .load(Ordering::SeqCst));
                     assert_eq!(wait.child_session_ids.len(), 1);
                     let child_id = &wait.child_session_ids[0];
+                    assert_eq!(
+                        probe.child_events.lock().unwrap().child_id.as_ref(),
+                        Some(child_id)
+                    );
                     let child = disk.load_session(child_id).await.unwrap().unwrap();
                     assert_eq!(child.parent_session_id.as_deref(), Some("compact-root"));
                     assert!(!child.messages.iter().any(|message| {
