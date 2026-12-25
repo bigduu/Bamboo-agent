@@ -52,6 +52,7 @@ fn latest_correction_excludes_every_training_turn_and_separates_denominators() {
     turn(&mut session, "ask", "fixed");
     let report = report(&session).unwrap();
     assert_eq!(report.candidate, "latest");
+    assert_eq!(report.correction_start, 12);
     assert_eq!(
         serde_json::to_value(report.before).unwrap(),
         json!({"evaluated":3, "errors":1, "shadow_errors":1, "regressions":1, "abstained":1})
@@ -187,4 +188,22 @@ fn reject_untrusted_or_oversized_snapshots_in_full() {
         change(&mut session);
         assert!(analyze(&session, |_, _, _, _| Some(()), |_, _| panic!()).is_none());
     }
+}
+
+#[test]
+fn one_complete_exchange_can_be_replayed_but_cannot_train() {
+    let mut session = corrected();
+    session.messages.truncate(2);
+    let snapshot = exchanges(&session).unwrap();
+    assert_eq!(snapshot.turns.len(), 1);
+    let turn = &snapshot.turns[0];
+    assert_eq!((turn.start, turn.end), (0, 2));
+    assert!(analyze(
+        &session,
+        |_, _, _, _| -> Option<()> { panic!() },
+        |_, _| panic!()
+    )
+    .is_none());
+    session.messages[1].metadata = None;
+    assert!(exchanges(&session).unwrap().turns.is_empty());
 }

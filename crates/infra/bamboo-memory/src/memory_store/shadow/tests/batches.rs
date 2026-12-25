@@ -153,3 +153,46 @@ fn duplicate_or_invalid_ids_never_bind_even_with_matching_receipts() {
         assert!(report(&session).is_none(), "{id}");
     }
 }
+
+#[test]
+fn long_history_binds_the_entire_prefix_and_keeps_original_coordinates() {
+    let mut session = with_batches();
+    let offset = MAX_MESSAGES - session.messages.len();
+    session.messages.splice(
+        0..0,
+        (0..offset).map(|_| {
+            let mut row = Message::system("archive");
+            row.compressed = true;
+            row
+        }),
+    );
+    // A bounded prefix over 4 MiB still participates in the revision.
+    for row in &mut session.messages[..65] {
+        row.content = "x".repeat(MAX_TEXT_BYTES);
+    }
+    let result = report(&session).unwrap();
+    assert_eq!(result.correction_start, offset);
+    assert_eq!(result.before, Counts::default());
+    assert_eq!(result.after, Counts::default());
+
+    let revision = result.revision;
+    session.messages[0].content.pop();
+    assert_ne!(report(&session).unwrap().revision, revision);
+    session.messages[0] = Message::tool_result("two", "ambiguous");
+    session.messages[0].compressed = true;
+    assert!(report(&session).is_none());
+}
+
+#[test]
+fn compressed_intervening_turn_leaves_an_unbridgeable_gap() {
+    let mut session = corrected();
+    let mut intervening = corrected();
+    intervening.messages.truncate(2);
+    intervening.messages[1].compressed = true;
+    session.messages.splice(2..2, intervening.messages);
+    let snapshot = exchanges(&session).unwrap();
+    assert_eq!(snapshot.turns.len(), 2);
+    assert_eq!(snapshot.turns[0].end, 2);
+    assert_eq!(snapshot.turns[1].start, 4);
+    assert!(report(&session).is_none());
+}
