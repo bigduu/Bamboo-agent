@@ -73,6 +73,25 @@ async fn gateway_throttling_event_retries_before_output() {
 }
 
 #[tokio::test]
+async fn gateway_service_overload_retries_before_output() {
+    verify_gateway_retry(
+        json!({"code":"ServiceOverloaded","status":429,"type":"api_error"}),
+        429,
+    )
+    .await;
+    verify_gateway_retry(json!({"code":"Throttling.ServiceOverloaded"}), 429).await;
+}
+
+#[tokio::test]
+async fn gateway_dns_rejection_retries_before_output() {
+    verify_gateway_retry(
+        json!({"type":"api_error","message":"dial tcp: lookup gateway.example: no such host (502)"}),
+        502,
+    )
+    .await;
+}
+
+#[tokio::test]
 async fn gateway_server_error_event_retries_before_output() {
     verify_gateway_retry(json!({"code":"server_error","message":"<500> InternalError.Algo: engine abort","type":"api_error"}),500).await;
 }
@@ -97,6 +116,13 @@ fn gateway_codes_require_an_explicit_transient_error() {
     for error in [
         json!({"message":"429 tokens, 500 characters"}),
         json!({"message":"HTTP_STATUS/4290"}),
+        json!({"code":"ServiceOverloaded","status":400}),
+        json!({"code":"Throttling.ServiceOverloaded","type":"authentication_error"}),
+        json!({"message":"gateway.example: no such host (502)"}),
+        json!({"message":"dial tcp: lookup a b: no such host (502)"}),
+        json!({"message":"dial tcp: lookup : no such host (502)"}),
+        json!({"message":"dial tcp: lookup gateway.example: no such host (502) extra"}),
+        json!({"message":"dial tcp: lookup gateway.example: no such host (502)","status":403}),
         json!({"type":"authentication_error","message":"HTTP_STATUS/500"}),
         json!({"type":"invalid_request_error","code":"server_error"}),
         json!({"code":"server_error","status":403}),
