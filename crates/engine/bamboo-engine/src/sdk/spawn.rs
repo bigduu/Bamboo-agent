@@ -1612,7 +1612,9 @@ async fn run_child_spawn_inner(
         // A local Actor-bound writer already published the canonical merged
         // snapshot. Router finish above can have dispatched a successor; an
         // unfenced cache write here would overwrite that newer run or input.
-        if !preserve_canonical
+        // A concurrent publication can win after still_pending. Only the
+        // locked checkpoint may update the cache on a deferred proof error.
+        if (!source_deferred || history_committed)
             && publish_legacy_final_snapshot(
                 local_backend,
                 history_committed,

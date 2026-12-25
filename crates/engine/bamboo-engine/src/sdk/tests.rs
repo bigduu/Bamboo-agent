@@ -4035,10 +4035,13 @@ enum TerminalDeliveryFailure {
     Proof,
     SlowAfterPublication,
     FailedAfterPublication,
+    RacingPublication,
     Ack,
 }
 
 struct TerminalDeliveryPersistence {
+    cache: crate::SessionCache,
+    raced: Arc<std::sync::Mutex<Option<Session>>>,
     inner: Arc<dyn bamboo_domain::RuntimeSessionPersistence>,
     failure: TerminalDeliveryFailure,
 }
@@ -4057,6 +4060,20 @@ impl bamboo_domain::RuntimeSessionPersistence for TerminalDeliveryPersistence {
     }
 
     async fn checkpoint_runtime_session(&self, session: &mut Session) -> std::io::Result<()> {
+        if self.failure == TerminalDeliveryFailure::RacingPublication
+            && session.last_run_status().as_deref() == Some("error")
+        {
+            // The actor publishes between the SDK preflight and the locked write.
+            let mut published = self.raced.lock().unwrap().take().unwrap();
+            self.inner
+                .checkpoint_runtime_session(&mut published)
+                .await?;
+            self.cache.insert(
+                published.id.clone(),
+                Arc::new(crate::SessionSnapshot::new(published)),
+            );
+            return Err(std::io::Error::other("stale pending checkpoint rejected"));
+        }
         if self.failure == TerminalDeliveryFailure::Checkpoint
             && session.last_run_status().as_deref() == Some("running")
             && crate::execution::ChildCompletionSource::has_source_record(session)
@@ -4094,6 +4111,7 @@ impl bamboo_domain::RuntimeSessionPersistence for TerminalDeliveryPersistence {
 }
 
 struct TerminalDeliveryRunner {
+    raced: Arc<std::sync::Mutex<Option<Session>>>,
     storage: Arc<dyn Storage>,
     failure: TerminalDeliveryFailure,
     calls: Arc<tokio::sync::Mutex<Vec<&'static str>>>,
@@ -4169,6 +4187,10 @@ impl ExternalChildRunner for TerminalDeliveryRunner {
         )? {
             return Err("pending completion source missing".into());
         }
+        if self.failure == TerminalDeliveryFailure::RacingPublication {
+            *self.raced.lock().unwrap() = Some(published);
+            return Err("injected race with publication".into());
+        }
         self.storage
             .save_session(&published)
             .await
@@ -4228,16 +4250,21 @@ async fn terminal_delivery_failure_matrix_gates_success_before_transport_ack() {
         TerminalDeliveryFailure::Proof,
         TerminalDeliveryFailure::SlowAfterPublication,
         TerminalDeliveryFailure::FailedAfterPublication,
+        TerminalDeliveryFailure::RacingPublication,
         TerminalDeliveryFailure::Ack,
     ] {
         let mut harness = build_harness(Arc::new(CompletedProvider), Vec::new(), &[]).await;
         let calls = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let raced = Arc::default();
         let persistence = Arc::new(TerminalDeliveryPersistence {
+            cache: harness.ctx.sessions_cache.clone(),
+            raced: Arc::clone(&raced),
             inner: harness.ctx.agent.persistence().clone(),
             failure,
         });
         harness.ctx.agent = Arc::new(harness.ctx.agent.with_execution_persistence(persistence));
         harness.ctx.external_child_runner = Arc::new(TerminalDeliveryRunner {
+            raced,
             storage: harness.storage.clone(),
             failure,
             calls: calls.clone(),
@@ -4306,7 +4333,23 @@ async fn terminal_delivery_failure_matrix_gates_success_before_transport_ack() {
             failure,
             TerminalDeliveryFailure::Ack | TerminalDeliveryFailure::SlowAfterPublication
         );
-        let published = success || failure == TerminalDeliveryFailure::FailedAfterPublication;
+        let published = success
+            || matches!(
+                failure,
+                TerminalDeliveryFailure::FailedAfterPublication
+                    | TerminalDeliveryFailure::RacingPublication
+            );
+        if failure == TerminalDeliveryFailure::RacingPublication {
+            let cached = harness
+                .ctx
+                .sessions_cache
+                .get(&harness.child_session_id)
+                .unwrap();
+            assert_eq!(
+                cached.read().last_run_status().as_deref(),
+                Some("completed")
+            );
+        }
         assert_eq!(
             completion.status,
             if success { "completed" } else { "error" },
@@ -4376,7 +4419,9 @@ async fn terminal_delivery_failure_matrix_gates_success_before_transport_ack() {
             TerminalDeliveryFailure::Prepare | TerminalDeliveryFailure::Checkpoint => {
                 vec!["execute", "prepare", "unconfirmed"]
             }
-            TerminalDeliveryFailure::Proof => vec!["execute", "prepare", "proof", "unconfirmed"],
+            TerminalDeliveryFailure::Proof | TerminalDeliveryFailure::RacingPublication => {
+                vec!["execute", "prepare", "proof", "unconfirmed"]
+            }
             TerminalDeliveryFailure::SlowAfterPublication => vec![
                 "execute",
                 "prepare",
