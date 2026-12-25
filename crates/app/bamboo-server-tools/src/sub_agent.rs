@@ -2685,7 +2685,7 @@ mod tests {
             }
         });
         let bytes = serde_json::to_vec(&tool).unwrap().len();
-        assert!(bytes <= 8192, "SubAgent definition grew to {bytes} bytes");
+        assert!(bytes <= 7680, "SubAgent definition grew to {bytes} bytes");
     }
 
     #[test]
