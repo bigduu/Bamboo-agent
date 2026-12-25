@@ -225,9 +225,10 @@ the GitHub CLI with permission to dispatch Actions and merge a pull request.
 An independent review must cover the exact head. Use the existing
 `review:agent` label and remove `review:needed` after review. A label alone
 does not authorize a merge. Remove `review:agent` when a new head awaits review.
-After a sync, the queue holds off further branch refreshes for up to 30 minutes
-from the sync commit while you review it. The hold applies only while that
-commit is the head and its second parent is current dev. A failed check or
+After a sync, the queue reserves the turn for review and CI for up to 30
+minutes from the sync commit. Existing grants take precedence. The hold
+applies only while that commit is the head and its second parent is current
+dev. A failed check or
 request for changes frees the turn. To park a PR immediately, mark it as a
 draft and remove `review:agent`.
 

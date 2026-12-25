@@ -165,12 +165,14 @@ function classify(pr) {
 
 function selectQueue({ dev, prs }) {
   if (!sha.test(dev)) throw new Error("Missing or invalid dev SHA.");
-  const priority = ["ready", "granted", "admit", "validating", "hold", "sync", "skip"];
+  const priority = ["ready", "granted", "reserved", "admit", "validating", "hold", "sync", "skip"];
+  const rank = pr => priority.indexOf(pr.freshSync && ["hold", "validating", "admit"].includes(pr.action)
+    ? "reserved" : pr.action);
   const rows = prs.map((pr) => {
     if (!Number.isSafeInteger(pr.number) || pr.number < 1 || !sha.test(pr.head) ||
         !Number.isFinite(Date.parse(pr.createdAt))) throw new Error("Invalid PR identity.");
     return { ...pr, ...classify(pr) };
-  }).sort((a, b) => priority.indexOf(a.action) - priority.indexOf(b.action) ||
+  }).sort((a, b) => rank(a) - rank(b) ||
     Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.number - b.number);
   const first = rows[0];
   return { front: first && first.action !== "skip" ? first : null, rows };
