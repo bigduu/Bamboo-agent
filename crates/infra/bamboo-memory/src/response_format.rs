@@ -90,6 +90,15 @@ pub fn candidate<'a>(
     if !json_only(request) || !corrects_fence(correction) {
         return None;
     }
+    repaired_payload(original, repaired)
+}
+
+// This verifies a change to the payload wrapper only. User intent requires
+// either the strict language checks above or a separate human decision.
+pub(crate) fn repaired_payload<'a>(
+    original: &'a str,
+    repaired: &'a str,
+) -> Option<ProcedureCorrection<'a>> {
     let expected = unfence(original)?;
     let observed = trim_json(repaired);
     if expected != observed || !is_container(expected) {

@@ -3078,3 +3078,12 @@ test('v2026.12.33 reuses the exact server-tools archive and only builds the five
   assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
   assert.ok(workflow.includes('group: bamboo-crate-publication'))
 })
+
+test('v2026.12.34 reuses the exact server archive and only builds the three unstarted crates', () => {
+  const recovery = require('./crate-release-2026-12-34-recovery.cjs')
+  checkServerArchiveRecovery(recovery, {
+    version: '2026.12.34', runId: 51621250301, source: '45be1754e57216800108c25d053446bd6f18789a',
+    now: '2026-12-24T17:16:00Z', expires: '2026-12-26T10:00:00Z',
+    checksum: 'dcf71e921143fd52636641f63adab53bfdfec86f995950fdb26ada18af121185',
+  })
+})
