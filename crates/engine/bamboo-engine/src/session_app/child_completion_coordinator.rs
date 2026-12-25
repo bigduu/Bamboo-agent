@@ -9849,8 +9849,19 @@ mod tests {
         log.read_to_string(&mut output).unwrap();
         assert_eq!(completed, ["missing"], "{output}");
         assert_eq!(output.matches("child runner lost").count(), 1, "{output}");
-        assert_eq!(inbox.inspect(parent_id).await.unwrap().pending, 0);
-        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        // A missing id gets one neutral partial wake. It cannot supply a
+        // result for the owned sibling or release the parent's All wait.
+        let claims = inbox.claim(parent_id, 8).await.unwrap();
+        assert_eq!(claims.len(), 1, "{output}");
+        assert!(matches!(&claims[0].envelope.body,
+            SessionMessageBody::ChildOutcome(outcome) if outcome.child_session_id == "missing"
+            && outcome.status == "error" && outcome.result.is_none()));
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        assert!(
+            read_runtime_state(&store.load_session(parent_id).await.unwrap().unwrap())
+                .waiting_for_children
+                .is_some()
+        );
         let saved = store.load_session(child_id).await.unwrap().unwrap();
         assert_eq!(saved.last_run_status().as_deref(), Some("running"));
         assert!(!ChildCompletionSource::has_source_record(&saved));
