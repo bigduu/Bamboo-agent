@@ -79,7 +79,8 @@ async fn gateway_service_overload_retries_before_output() {
         429,
     )
     .await;
-    verify_gateway_retry(json!({"code":"Throttling.ServiceOverloaded"}), 429).await;
+    verify_gateway_retry(json!({"code":"ServiceOverloaded"}), 429).await;
+    verify_gateway_retry(json!({"code":"ServiceOverloaded","status":502}), 502).await;
 }
 
 #[tokio::test]
@@ -106,6 +107,7 @@ fn gateway_codes_require_an_explicit_transient_error() {
         "Throttling",
         "ResourceExhausted",
         "Throttling.ResourceExhausted",
+        "Throttling.ServiceOverloaded",
         "rate_limit_error",
     ] {
         assert_eq!(classify(json!({"code":code})), Some(429));
@@ -117,6 +119,8 @@ fn gateway_codes_require_an_explicit_transient_error() {
         json!({"message":"429 tokens, 500 characters"}),
         json!({"message":"HTTP_STATUS/4290"}),
         json!({"code":"ServiceOverloaded","status":400}),
+        json!({"message":"ServiceOverloaded"}),
+        json!({"code":"NotServiceOverloaded","status":429}),
         json!({"code":"Throttling.ServiceOverloaded","type":"authentication_error"}),
         json!({"message":"gateway.example: no such host (502)"}),
         json!({"message":"dial tcp: lookup a b: no such host (502)"}),
