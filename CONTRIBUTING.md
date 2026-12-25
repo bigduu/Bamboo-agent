@@ -220,7 +220,8 @@ Record the actual source and results, and resolve review findings before merging
 #### Coordinate dev updates
 
 Keep experiments on feature branches and finish focused tests before opening
-a PR. Run the queue from a trusted checkout with an authenticated GitHub CLI.
+a PR. Run the queue from a trusted checkout of current `dev`. Authenticate
+the GitHub CLI with permission to dispatch Actions and merge a pull request.
 An independent review must cover the exact head. Use the existing
 `review:agent` label and remove `review:needed` after review. A label alone
 does not authorize a merge. Remove `review:agent` when parking a PR or when a
@@ -241,14 +242,26 @@ for your own PR using its full reviewed SHA.
   A refresh ends the command with a nonzero exit. Check the new diff,
   review the new head and run again with that SHA. Never follow an unseen
   head automatically. If a write loses its reply, inspect GitHub before retrying.
-- After all checks pass, the command verifies the original CI tree, review
-  threads and strict protection, reads the queue again and requests a normal
-  two-parent merge pinned to the head. It checks the actual parents and tree.
-  Do not squash, rebase or run a separate merge loop.
+- When only `Dev queue` is missing, run `--land`. Waiting for all required
+  checks before running the command will wait forever. Only the first eligible
+  PR can request admission. The command waits for the admission workflow and
+  verifies eligibility again before requesting a merge pinned to the head.
+  It compares the resulting parents and tree with the tested merge.
 
-The queue coordinates participating agents. It cannot lock the GitHub UI
-or stop direct updates. Keep strict checks enabled and avoid admin bypass.
-If a submission fails or review changes, resolve it before rejoining.
+The [dev ruleset](.github/dev-queue.ruleset.json) requires a merge PR, resolved
+threads, and four strict GitHub Actions checks. It has no bypass actors.
+The [admission workflow](.github/workflows/dev-queue.yml) runs on protected
+`dev` and checks the review, queue order, and original CI evidence. Its only
+write permission is for checks. A successful check stays on that head.
+After an interruption, check whether the PR merged. If it remains open,
+confirm the reviewed SHA and use `--land` again. If someone reran CI after
+admission, the old check no longer matches the CI attempt. Remove
+`review:agent` to free the queue, then review a fresh head before rejoining.
+
+All agents must use this entry point. Do not use direct pushes, the merge
+button, `gh pr merge`, or a second update loop. Do not refresh a waiting PR.
+Keep its branch stable until the queue gives it a turn. When a check fails,
+fix the problem and review any new head before rejoining.
 
 ### Freeze the release scope
 
