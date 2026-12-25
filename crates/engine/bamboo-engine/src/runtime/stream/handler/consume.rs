@@ -43,7 +43,10 @@ fn disconnected(error: &bamboo_llm::LLMError) -> bool {
         return true;
     }
     let reason = message.strip_prefix("API error: ").unwrap_or(message);
-    let reason = if let Some((source, detail)) = reason.split_once(": ") {
+    // An unprefixed TCP read error already contains ": " after the peer address.
+    let reason = if reason.starts_with("connection lost mid-reply (") {
+        reason
+    } else if let Some((source, detail)) = reason.split_once(": ") {
         if source.len() > 64
             || !source
                 .as_bytes()
@@ -84,7 +87,20 @@ fn disconnected(error: &bamboo_llm::LLMError) -> bool {
         reason,
         "connection lost mid-reply (unexpected EOF)"
             | "connection lost mid-reply (connection reset by peer)"
-    )
+    ) || tcp_read_timed_out(reason)
+}
+
+fn tcp_read_timed_out(reason: &str) -> bool {
+    use std::net::SocketAddr;
+
+    let Some((local, peer)) = reason
+        .strip_prefix("connection lost mid-reply (read tcp ")
+        .and_then(|s| s.strip_suffix(": operation timed out)"))
+        .and_then(|s| s.split_once("->"))
+    else {
+        return false;
+    };
+    local.parse::<SocketAddr>().is_ok() && peer.parse::<SocketAddr>().is_ok()
 }
 
 /// A private watchdog expiry is not a generic turn retry. Preserve the
