@@ -520,6 +520,7 @@ impl PolledShellState {
             assumption_check: None,
             command_id: self.command_id,
             session_id: output.completion.is_none().then(|| shell_id.to_owned()),
+            stdin_writable: None,
             status,
             output: decoded[..end].to_owned(),
             exit_code,
@@ -641,6 +642,7 @@ pub(super) async fn read_retained_output(
         assumption_check: None,
         command_id: state.command_id,
         session_id: None,
+        stdin_writable: None,
         status,
         output: page,
         exit_code,
@@ -900,6 +902,8 @@ struct ExecSessionResult {
     command_id: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     session_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stdin_writable: Option<bool>,
     status: &'static str,
     output: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -955,6 +959,20 @@ pub(crate) fn owner_session(ctx: &ToolCtx) -> Result<&str, ToolError> {
     })
 }
 
+impl ExecSessionResult {
+    fn report_stdin(&mut self, pipe_open: bool) {
+        // Output may still be draining after the process exited. The handle
+        // remains pollable even when no more input can be sent.
+        self.stdin_writable = self.session_id.as_ref().map(|_| {
+            pipe_open
+                && self
+                    .polling
+                    .as_ref()
+                    .is_some_and(|progress| !progress.exit_observed)
+        });
+    }
+}
+
 pub(super) async fn poll_result(
     shell: &bash_runtime::ShellSession,
     yield_time_ms: u64,
@@ -963,9 +981,11 @@ pub(super) async fn poll_result(
 ) -> ToolOutcome {
     let state = shell.polled.as_ref().expect("validated exec session");
     shell.wait_for_polled_output(yield_time_ms).await;
-    let result = state
+    let pipe_open = shell.stdin_is_open().await;
+    let mut result = state
         .take_poll(&shell.id, max_output_tokens, empty_poll)
         .await;
+    result.report_stdin(pipe_open);
     state.finish_delivery(&result, &shell.id);
     result_outcome(&result)
 }
@@ -1015,7 +1035,9 @@ async fn poll_initial_result(
     } else {
         shell.wait_for_polled_output(yield_time_ms).await;
     }
-    let result = take_initial_result(shell, max_output_tokens, &mut delivery, || {}).await?;
+    let pipe_open = shell.stdin_is_open().await;
+    let mut result = take_initial_result(shell, max_output_tokens, &mut delivery, || {}).await?;
+    result.report_stdin(pipe_open);
     let state = shell.polled.as_ref().expect("validated initial exec");
     // Initial handoff can publish a reaped exit before the capture task
     // commits completion. Give the journal time to persist this revision
@@ -1277,7 +1299,7 @@ impl Tool for ExecCommandTool {
          Send independent checks as separate tool calls in the same response. \
          Inspect a result before choosing any command that depends on it. \
          Keep builds and tests you need to verify attached to this call. \
-         A running command returns a session_id. Use write_stdin with that session_id to check progress, wait for exit, send input, or stop the command. Inspect the output and decide whether to keep waiting or investigate. \
+         A running command returns session_id and stdin_writable. Use write_stdin to check progress, wait for exit, or stop it. Send input only when stdin_writable=true. Inspect the output and decide whether to keep waiting or investigate. \
          Preserve the command's own exit status when piping test output. \
          interactive=true keeps a stdin pipe open for input. Output is bounded and reports omitted bytes. Set retain_output=true when you need to inspect a long log after the run."
     }
