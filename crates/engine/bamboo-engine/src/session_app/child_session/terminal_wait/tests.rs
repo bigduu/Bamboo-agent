@@ -266,6 +266,8 @@ fn batch_position_uses_the_launch_pair_even_when_receipts_arrive_out_of_order() 
         "other",
         json!({"actor_id":"other","observed_status":"running_in_background"}),
     ));
+    let batch_position =
+        |parent: &Session, child: &Session| read_assignment(parent, child).and_then(|a| a.position);
     assert_eq!(batch_position(&parent, &child), Some((2, 2)));
     for case in [
         "duplicate",
