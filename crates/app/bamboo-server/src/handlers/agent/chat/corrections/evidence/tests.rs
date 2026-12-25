@@ -14,6 +14,16 @@ fn get() -> test::TestRequest {
         .uri(URL)
         .peer_addr("127.0.0.1:1234".parse().unwrap())
 }
+
+fn page(query: &str) -> test::TestRequest {
+    get().uri(&format!("{URL}?{query}"))
+}
+
+fn newer_json(session: &mut Session) {
+    exchange(session, "private newer task", "```json\n[42]\n```");
+    exchange(session, "private newer correction", "[42]");
+}
+
 fn post(body: Value) -> test::TestRequest {
     test::TestRequest::post()
         .uri(URL)
@@ -185,6 +195,80 @@ async fn go_requires_an_ordered_scoped_receipt_and_explicit_owner_decision() {
 }
 
 #[actix_web::test]
+async fn paged_history_is_owner_only_ordered_and_bound_to_the_current_scope() {
+    let root = tempfile::tempdir().unwrap();
+    let store = MemoryStore::new(root.path().join("data"));
+    let (state, mut session) = fixture(root.path(), store.clone()).await;
+    session.messages.truncate(6);
+    newer_json(&mut session);
+    state.storage.save_session(&session).await.unwrap();
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(crate::routes::configure_routes),
+    )
+    .await;
+    let worker = page("limit=1").insert_header(("Authorization", "Bearer bcx1_worker"));
+    assert_eq!(
+        test::call_service(&app, worker.to_request()).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
+    for invalid in [
+        "limit=0",
+        "limit=21",
+        "offset=-1",
+        "limit=1&limit=1",
+        "scope=project",
+    ] {
+        assert_eq!(
+            test::call_service(&app, page(invalid).to_request())
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let latest: Value = test::call_and_read_body_json(&app, get().to_request()).await;
+    let first: Value = test::call_and_read_body_json(&app, page("limit=1").to_request()).await;
+    let second: Value = test::call_and_read_body_json(&app, page("offset=1").to_request()).await;
+    assert_eq!(first, json!({"items":[latest], "next_offset":1}));
+    assert_eq!(latest["candidate"]["request_index"], 6);
+    let older = &second["items"][0];
+    assert_eq!(older["candidate"]["request_index"], 2);
+    assert_ne!(older["revision"], latest["revision"]);
+    assert_eq!(second, json!({"items":[older], "next_offset":null}));
+    let all: Value = test::call_and_read_body_json(&app, page("offset=0").to_request()).await;
+    assert_eq!(all, json!({"items":[latest,older],"next_offset":null}));
+    assert!(!all.to_string().contains("private"));
+    assert!(!all.to_string().contains("只返回 JSON。"));
+    let empty: Value = test::call_and_read_body_json(&app, page("offset=10000").to_request()).await;
+    assert_eq!(empty, json!({"items":[],"next_offset":null}));
+
+    let stale = || {
+        post(json!({"action":"classify","revision":older["revision"],"send_user_text":true}))
+            .to_request()
+    };
+    let nested = root.path().join("project").join("nested");
+    std::fs::create_dir(&nested).unwrap();
+    let mut moved = session.clone();
+    moved.set_workspace_path_meta(nested.to_string_lossy());
+    state.storage.save_session(&moved).await.unwrap();
+    let moved_page: Value =
+        test::call_and_read_body_json(&app, page("offset=1").to_request()).await;
+    assert_eq!(moved_page["items"][0]["candidate"], older["candidate"]);
+    assert_ne!(moved_page["items"][0]["revision"], older["revision"]);
+    assert_eq!(
+        test::call_service(&app, stale()).await.status(),
+        StatusCode::CONFLICT
+    );
+    exchange(&mut session, "another request", "another answer");
+    state.storage.save_session(&session).await.unwrap();
+    assert_eq!(
+        test::call_service(&app, stale()).await.status(),
+        StatusCode::CONFLICT
+    );
+}
+
+#[actix_web::test]
 async fn only_send_the_indexed_user_pair_with_current_consent() {
     use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
     let server = MockServer::start().await;
@@ -208,6 +292,7 @@ async fn only_send_the_indexed_user_pair_with_current_consent() {
         "Fix the Go source and rerun tests. Return raw JSON without fences.",
         r#"{"private_record":42}"#,
     );
+    newer_json(&mut session);
     state.storage.save_session(&session).await.unwrap();
     fast(
         &state,
@@ -220,7 +305,8 @@ async fn only_send_the_indexed_user_pair_with_current_consent() {
             .configure(crate::routes::configure_routes),
     )
     .await;
-    let view: Value = test::call_and_read_body_json(&app, get().to_request()).await;
+    let older: Value = test::call_and_read_body_json(&app, page("offset=1").to_request()).await;
+    let view = &older["items"][0];
     assert_eq!(view["candidate"]["kind"], "raw_json");
     assert_eq!(view["candidate"]["request_index"], 2);
     assert_eq!(view["candidate"]["correction_index"], 4);
@@ -287,6 +373,7 @@ async fn signed_proposal(runner: RepairRunner, kind: &str) {
     );
     let (state, mut session) = fixture(root.path(), store.clone()).await;
     let case = repair(&mut session, runner);
+    newer_json(&mut session);
     state.storage.save_session(&session).await.unwrap();
     let project = session.project_id_meta().unwrap();
     let scope = DerivedSessionScope::for_session(&session).unwrap();
@@ -301,7 +388,10 @@ async fn signed_proposal(runner: RepairRunner, kind: &str) {
             .configure(crate::routes::configure_routes),
     )
     .await;
-    let view: Value = test::call_and_read_body_json(&app, get().to_request()).await;
+    let latest: Value = test::call_and_read_body_json(&app, get().to_request()).await;
+    assert_eq!(latest["candidate"]["kind"], "raw_json");
+    let older: Value = test::call_and_read_body_json(&app, page("offset=1").to_request()).await;
+    let view = &older["items"][0];
     assert_eq!(view["candidate"]["kind"], kind);
     let approve = || {
         post(json!({"action":"propose","revision":view["revision"],"confirm":kind})).to_request()
