@@ -50,6 +50,37 @@ This endpoint is independent of `ticket_mutation` and `ticket_dispatch`: it
 does not change either flag or attach/import a Ticket scope. Session-list GETs
 remain read-only and include the real empty Supervisor after it is opened.
 
+### Ledger todos
+
+Check bootstrap for `ledger.todos.v1`. With verified owner access,
+`GET /api/v1/ledger/todos` combines global and project todos, including
+terminal records. Each item contains `record`, Markdown `body` and `synced`.
+Use `?summary=true` for the sidebar. This keeps `items` empty and returns
+the same `pending` count and `alerts` for active reminders due in the last
+two minutes. Deduplicate alerts by project key, record id and `at`.
+
+Create a todo via `POST /api/v1/ledger/records` with a title, `kind: "todo"`
+and either global scope or project scope with a project key. To edit, send
+`PATCH /api/v1/ledger/records/{id}?scope=global` or specify both
+`scope=project` and `project_key`. Send the latest `record.updated_at` as
+`expected_updated_at`. Reload on HTTP 409 before reapplying changes.
+
+- Use `confirm: true` with any edits to accept an extractor suggestion.
+  Unconfirmed suggestions stay out of reminder scheduling.
+- Supply an RFC3339 `due_at` and `reminder_lead_minutes` (0 to 525600)
+  for an alarm that follows deadline edits. Use `clear_due_at: true` to
+  clear the deadline and its relative alarm. Alternatively, `remind_at`
+  sets independent timestamps. An empty array clears the alarms.
+- Send `snooze_at` with an alert's exact timestamp to move just that alarm
+  to ten minutes from now. This turns a relative alarm into a fixed one.
+- Set `status` to `done` or `cancelled` to release schedules. Restoring
+  an active status schedules future occurrences again. DELETE cancels.
+
+Writes return the saved item. If `synced` is false, the record was saved
+but schedule reconciliation needs attention. Retry PATCH with only the latest
+revision. Synchronization checks schedule configuration and cannot guarantee
+that the user received a notification.
+
 ### Ledger change notifications
 
 Subscribe to one Ledger scope through the authenticated account SSE stream.
