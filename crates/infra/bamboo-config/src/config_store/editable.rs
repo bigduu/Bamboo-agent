@@ -101,7 +101,7 @@ fn digest(value: &Value) -> ConfigStoreResult<String> {
     Ok(hex::encode(Sha256::digest(serde_json::to_vec(&canonical)?)))
 }
 
-fn state_path(path: &Path) -> PathBuf {
+pub(super) fn state_path(path: &Path) -> PathBuf {
     path.with_file_name(format!(
         ".{}.state",
         path.file_name().unwrap().to_string_lossy()
@@ -114,10 +114,23 @@ fn previous(path: &Path) -> ConfigStoreResult<Option<Observation>> {
         .transpose()
 }
 
-fn record(path: &Path, observation: Observation) -> ConfigStoreResult<()> {
+pub(super) fn last_revision(path: &Path) -> ConfigStoreResult<Option<u64>> {
+    Ok(previous(path)?.map(|state| state.revision))
+}
+
+pub(super) fn matching_revision(path: &Path, bytes: &[u8]) -> ConfigStoreResult<u64> {
+    let state = previous(path)?
+        .ok_or_else(|| ConfigStoreError::Validation(recovery::WRONG_FORMAT.into()))?;
+    if state.digest != digest(&contents(bytes)?)? {
+        return Err(ConfigStoreError::Validation(recovery::WRONG_FORMAT.into()));
+    }
+    Ok(state.revision)
+}
+
+fn record(path: &Path, observation: &Observation) -> ConfigStoreResult<()> {
     AtomicFileStore::new(state_path(path))
         .sensitive(true)
-        .install_bytes(&serde_json::to_vec(&observation)?)
+        .install_bytes(&serde_json::to_vec(observation)?)
 }
 
 // Share previews already hold a read lock and must not touch any file.
@@ -163,7 +176,18 @@ fn observe(path: &Path, value: &Value, floor: u64, publishing: bool) -> ConfigSt
     let (state, changed) = observation(path, value, floor, publishing)?;
     let revision = state.revision;
     if changed {
-        record(path, state)?;
+        let previous = previous(path)?;
+        record(path, &state)?;
+        if let Some(old) =
+            previous.filter(|old| old.revision != revision || old.digest != state.digest)
+        {
+            let old_digest = (old.digest.len() == 64
+                && old.digest.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then_some(old.digest.as_str());
+            tracing::info!(file = ?path.file_name(), actor = std::process::id(),
+                old_revision = old.revision, revision, ?old_digest,
+                new_digest = %state.digest, publishing, "reconciled editable configuration");
+        }
     }
     Ok(revision)
 }
@@ -246,7 +270,7 @@ pub(super) fn install(
         Ok(())
     })?;
     // On interruption, observing the new contents will also advance the old base.
-    record(file.path(), state).map_err(|_| {
+    record(file.path(), &state).map_err(|_| {
         ConfigStoreError::CommitIndeterminate(
             "settings installed but their API precondition could not be recorded".into(),
         )
