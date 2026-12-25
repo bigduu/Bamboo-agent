@@ -166,6 +166,7 @@ fn nomination(label: &str, request: &str, correction: &str) -> Intent {
     let correction = normalize(correction);
     // Allow negation only when rejecting wrappers or protecting existing tests.
     let instruction = REMOVE.replace_all(&request, " ");
+    let instruction = PRESERVE.replace_all(&instruction, " ");
     let rest = REMOVE.replace_all(&correction, " ");
     let rest = PRESERVE.replace_all(&rest, " ");
     if [&instruction, &rest]

@@ -300,7 +300,15 @@ fn valid_labels_still_require_source_repair_and_retest_cues() {
 #[test]
 fn repair_requires_go_and_unchanged_test_expectations() {
     let fix = "Fix the source and rerun tests.";
+    for request in [
+        "Fix the Go package. Do not change the tests.",
+        "修一下 Go 代码，不要修改测试。",
+    ] {
+        assert_eq!(nomination("GO_REPAIR", request, fix), Intent::GoRepair);
+    }
     for (request, correction) in [
+        ("Fix the Go package. Change the tests.", fix),
+        ("Fix the Go package. Do not fix the source.", fix),
         ("Format my Python file.", fix),
         ("Write a poem.", "Fix the Go source and rerun tests."),
         ("Translate ‘Fix the Go package’.", fix),
