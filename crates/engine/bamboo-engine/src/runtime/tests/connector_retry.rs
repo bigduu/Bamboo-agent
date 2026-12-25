@@ -1007,9 +1007,24 @@ fn opening_throttle() -> ResponseTemplate {
 
 #[tokio::test]
 async fn opening_throttle_retries_only_the_request_after_a_completed_tool() {
+    verify_opening_recovery(opening_throttle().insert_header("retry-after", "2")).await;
+}
+
+#[tokio::test]
+async fn opening_gateway_dns_failure_recovers_without_repeating_a_completed_tool() {
+    let error = serde_json::json!({"type":"error","error":{
+        "type":"api_error","message":"dial tcp: lookup gateway.example: no such host (502)"
+    }});
+    let response = ResponseTemplate::new(200)
+        .insert_header("content-type", "text/event-stream")
+        .set_body_string(format!("event: error\ndata: {error}\n\n"));
+    verify_opening_recovery(response).await;
+}
+
+async fn verify_opening_recovery(rejection: ResponseTemplate) {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
-        .respond_with(opening_throttle().insert_header("retry-after", "2"))
+        .respond_with(rejection)
         .up_to_n_times(1)
         .mount(&server)
         .await;
@@ -1032,7 +1047,7 @@ async fn opening_throttle_retries_only_the_request_after_a_completed_tool() {
     let (_temp, agent, storage) =
         build_direct_execute_agent_with_config(provider.clone(), None, Some(tools.clone()), config)
             .await;
-    let mut session = Session::new("opening-throttle", "test-model");
+    let mut session = Session::new(uuid::Uuid::new_v4().to_string(), "test-model");
     session.add_message(Message::user("one durable user message"));
     storage.save_session(&session).await.unwrap();
     let (tx, mut rx) = mpsc::channel(128);

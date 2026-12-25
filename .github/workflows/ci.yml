@@ -227,7 +227,7 @@ jobs:
           else
             echo "Running all historical release replays."
           fi
-          node --test scripts/ci-policy.test.cjs scripts/crate-release.test.cjs scripts/ci-routing.test.cjs scripts/dev-queue.test.cjs scripts/sidecar-release.test.cjs scripts/test-groups.test.cjs scripts/run-feature-tests.test.cjs scripts/native-test-owner.test.cjs scripts/docker-publish.test.cjs scripts/npm-release.test.cjs "$@"
+          node --test scripts/ci-policy.test.cjs scripts/crate-release.test.cjs scripts/ci-routing.test.cjs scripts/dev-queue.test.cjs scripts/dev-source.test.cjs scripts/sidecar-release.test.cjs scripts/test-groups.test.cjs scripts/run-feature-tests.test.cjs scripts/native-test-owner.test.cjs scripts/docker-publish.test.cjs scripts/npm-release.test.cjs "$@"
 
       - name: Test Supervisor driver and owned loopback process binding
         if: needs.validation-source.outputs.docs_only == 'false'
@@ -484,7 +484,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
-          shared-key: bamboo-feature-configurations-${{ runner.os }}-${{ startsWith(matrix.shard, 'agent-') && 'agent' || startsWith(matrix.shard, 'server-') && 'server' || matrix.shard }}${{ matrix.shard == 'agent-tests-3' && needs.validation-source.outputs.shell_sandbox == 'true' && '-jammy' || '' }}
+          # packages-3 reads the existing packages-0 dependency cache. Only packages-0 writes.
+          shared-key: bamboo-feature-configurations-${{ runner.os }}-${{ startsWith(matrix.shard, 'agent-') && 'agent' || startsWith(matrix.shard, 'server-') && 'server' || matrix.shard == 'packages-3' && 'packages-0' || matrix.shard }}${{ matrix.shard == 'agent-tests-3' && needs.validation-source.outputs.shell_sandbox == 'true' && '-jammy' || '' }}
           workspaces: . -> target/feature-tests
           cache-workspace-crates: false
           # One writer per shared graph. The Shell probe has its own runner image and key.
