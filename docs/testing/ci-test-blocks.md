@@ -144,6 +144,11 @@ lint saves dependencies for the shared Planner and Observer API-only lint
 checks. Cargo compiles and validates workspace crates from the exact event
 source.
 
+The packages-3 pilot restores packages-0 dependencies on the same Linux
+profile. Only packages-0 saves that key. Measure the restore plus compilation
+time on matching cold and warm runs before extending this to more shards.
+All package tests still run independently.
+
 Same-repository feature PRs can warm these caches for their own retries.
 To seed shared caches for later PRs, dispatch CI on the current exact `dev`
 SHA with `warm_feature_caches=true`. That dispatch includes the Linux Shell

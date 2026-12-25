@@ -10989,9 +10989,14 @@ mod tests {
         legacy: Option<OpenAIConfig>,
         defaults: DefaultsConfig,
     ) -> Config {
-        let mut config = Config::default();
-        config.provider = "openai".to_string();
-        config.defaults = Some(defaults);
+        let mut config = Config {
+            values: ConfigValues {
+                provider: "openai".to_string(),
+                defaults: Some(defaults),
+                ..ConfigValues::default()
+            },
+            ..Config::default()
+        };
         if let Some(legacy) = legacy {
             config.providers.openai = Some(legacy);
         }

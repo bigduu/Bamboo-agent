@@ -99,6 +99,36 @@ const SESSION_LOOP_CONTROL_GUIDANCE: &str = "Use session_loop when the current u
 const LOADED_BROWSER_ACKNOWLEDGEMENT: &str =
     "Browser loaded. Its complete schema is in the tools for this request.";
 
+// A 2xx header can still be followed by an opening rejection. Settle once
+// after round validation, including early exits and cancellation.
+pub(super) struct RequestRetryLog {
+    observer: Arc<bamboo_llm::retry::InitialHttpRetryObserver>,
+    call_id: uuid::Uuid,
+    accepted: bool,
+}
+
+impl RequestRetryLog {
+    pub(super) fn finish(mut self, accepted: bool) {
+        self.accepted = accepted;
+    }
+}
+
+impl Drop for RequestRetryLog {
+    fn drop(&mut self) {
+        let (retries_attempted, exhausted) = self.observer.retry_counts();
+        if retries_attempted == 0 && !exhausted {
+            return;
+        }
+        tracing::info!(
+            call_id = %self.call_id,
+            retries_attempted,
+            retries_succeeded = u32::from(self.accepted && retries_attempted > 0),
+            retries_exhausted = u32::from(exhausted && !self.accepted),
+            "LLM request retry summary"
+        );
+    }
+}
+
 struct ModelUsageGuard<'a> {
     runner: Arc<crate::runtime::hooks::HookRunner>,
     selected_output: Option<Arc<crate::runtime::execution::visible_messages::VisibleMessageStream>>,
@@ -1272,6 +1302,34 @@ fn comparison_available(session: &Session, config: &AgentLoopConfig, wire: &[Too
         })
 }
 
+fn team_outcome(msg: &Message) -> bool {
+    msg.role == Role::User
+        && msg
+            .metadata
+            .as_ref()
+            .is_some_and(|m| m["runtime_kind"] == "child_completion_resume")
+}
+
+/// Placement only. A retained team turn never grants permission or restores
+/// a target. Read the same bounded source window as the roster, including
+/// compressed messages that a budget refit can omit from the provider view.
+fn has_team_history(session: &Session) -> bool {
+    session
+        .messages
+        .iter()
+        .rev()
+        .take(bamboo_domain::session::inbox::SESSION_INBOX_ADMITTED_CAPACITY + 1)
+        .any(|msg| match msg.role {
+            Role::Assistant => msg
+                .tool_calls
+                .iter()
+                .flatten()
+                .any(|call| call.function.name == "SubAgent"),
+            Role::User => team_outcome(msg),
+            _ => false,
+        })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_request_envelope_with_context_hashes<'a>(
     session: &mut Session,
@@ -1677,6 +1735,7 @@ fn build_request_envelope_with_context_hashes<'a>(
     let mut tool_guidance = Vec::new();
     let mut trimmed_history_reference = None;
     let mut live_routes = None;
+    let mut wake_routes = None;
     if !standalone_discovery {
         let permission_mode = config.permission_mode.unwrap_or_default();
         let guidance = crate::runtime::runner::session_setup::capabilities::guidance(
@@ -1686,11 +1745,33 @@ fn build_request_envelope_with_context_hashes<'a>(
             wire_tool_schemas,
             loading_mode,
         );
-        if session.supervisor_incarnation_id().is_some()
+        // A team's short-lived roster and board state share one bounded guide.
+        // Keep all of it after history even when a roster disappears on the
+        // next tool round. A one-request relocation would still break the prefix.
+        let live_team = guidance.team_chat_callable
+            && requested_family == Some(ProviderFamily::OpenAi)
+            && super::uses_sticky_fallback(loading_mode)
+            && session.authority_identity.is_ordinary()
+            && !session.is_project_manager_session()
+            && has_team_history(session);
+        if live_team
+            || session.supervisor_incarnation_id().is_some()
             || requested_family == Some(ProviderFamily::Anthropic)
         {
-            // Keep current facts after the Anthropic history cache boundary.
             live_routes = guidance.routes;
+            // Pending results are the Parent's current input. Keep the guide
+            // before the first of them, after any prior reply or tool batch.
+            if live_team {
+                if let Some(first) = real_transcript
+                    .iter()
+                    .rev()
+                    .take_while(|m| m.role == Role::User && !bamboo_domain::is_new_user_request(m))
+                    .filter(|m| team_outcome(m))
+                    .last()
+                {
+                    wake_routes = live_routes.take().map(|guide| (&first.id, guide));
+                }
+            }
         } else {
             tool_guidance.extend(guidance.routes);
         }
@@ -1743,6 +1824,11 @@ fn build_request_envelope_with_context_hashes<'a>(
             hash_projection_context_blocks(fixed, &trimmed_history_reference);
         }
         hash_projection_context_blocks(&mut hashes.live, &catalog_guidance);
+        if let Some((anchor, guide)) = &wake_routes {
+            hash_projection_part(&mut hashes.live, b"team-wake");
+            hash_projection_part(&mut hashes.live, anchor.as_bytes());
+            hash_projection_context_blocks(&mut hashes.live, [guide]);
+        }
         hash_projection_context_blocks(
             &mut hashes.live,
             current_context.iter().chain(&tool_guidance),
@@ -2035,6 +2121,16 @@ fn build_request_envelope_with_context_hashes<'a>(
         // Tail advisories can be user-role rows. They are not new turns and
         // cannot participate in validating or projecting a historical pair.
         history.apply(&mut transcript.messages[..live_tail_start]);
+        if let Some((anchor, guide)) = wake_routes {
+            let index = transcript
+                .messages
+                .iter()
+                .rposition(|m| &m.id == anchor)
+                .unwrap_or(0);
+            transcript
+                .messages
+                .insert(index, guide.render_runtime_context_message());
+        }
     }
 
     (
@@ -2358,16 +2454,13 @@ async fn forward_connection_retries<T>(
     result
 }
 
-type StreamExecutionResult = Result<
-    (
-        crate::runtime::stream::handler::StreamHandlingOutput,
-        u128,
-        u64,
-        CompletionDiagnostics,
-        RoundToolDispatch,
-    ),
-    AgentError,
->;
+type StreamExecutionOutput = (
+    crate::runtime::stream::handler::StreamHandlingOutput,
+    u128,
+    u64,
+    CompletionDiagnostics,
+    RoundToolDispatch,
+);
 
 #[cfg(test)]
 pub(super) async fn execute_llm_stream(
@@ -2377,7 +2470,7 @@ pub(super) async fn execute_llm_stream(
     prepared_context: &PreparedContext,
     tool_schemas: &[ToolSchema],
     frame: &LlmStreamFrame<'_>,
-) -> StreamExecutionResult {
+) -> Result<StreamExecutionOutput, AgentError> {
     execute_llm_stream_with_summary_deadline(
         session,
         config,
@@ -2389,6 +2482,7 @@ pub(super) async fn execute_llm_stream(
         &RoundPreparation::default(),
     )
     .await
+    .map(|(output, _)| output)
 }
 
 const MCP_RESULT_GUIDANCE: &str = "Host MCP result\n\
@@ -2473,7 +2567,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     tool_schemas: &[ToolSchema],
     frame: &LlmStreamFrame<'_>,
     round: &RoundPreparation,
-) -> StreamExecutionResult {
+) -> Result<(StreamExecutionOutput, RequestRetryLog), AgentError> {
     // Bind frame fields as locals so the rest of the function body stays unchanged.
     let event_tx = frame.event_tx;
     let cancel_token = frame.cancel_token;
@@ -3173,6 +3267,11 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             Arc::new(bamboo_llm::retry::InitialHttpRetryObserver::default()),
             None,
         )
+    };
+    let retry_log = RequestRetryLog {
+        observer: http_retry_observer.clone(),
+        call_id: call_uuid,
+        accepted: false,
     };
     let progress_events = event_tx.clone();
     http_retry_observer.report_progress(move |retry| {
@@ -4153,11 +4252,14 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     };
 
     Ok((
-        stream_output,
-        llm_duration,
-        prompt_tokens,
-        completion,
-        tool_dispatch,
+        (
+            stream_output,
+            llm_duration,
+            prompt_tokens,
+            completion,
+            tool_dispatch,
+        ),
+        retry_log,
     ))
 }
 

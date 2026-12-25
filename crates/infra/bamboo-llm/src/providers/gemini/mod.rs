@@ -6,6 +6,7 @@ mod stream;
 
 pub use stream::{parse_gemini_sse_event, GeminiStreamState};
 
+use super::{Inference, ProviderCore};
 use crate::providers::common::log_identity;
 use async_trait::async_trait;
 use reqwest::{
@@ -13,6 +14,7 @@ use reqwest::{
     Client,
 };
 use serde_json::{json, Value};
+pub(super) use stream::proxy_stream;
 
 use crate::protocol::gemini::GeminiRequest;
 use crate::protocol::ToProvider;
@@ -24,9 +26,7 @@ use crate::providers::common::model_fetcher;
 use crate::providers::common::request_overrides;
 use crate::types::LLMChunk;
 use bamboo_config::{KeywordMaskingConfig, RequestOverridesConfig};
-use bamboo_domain::Message;
-use bamboo_domain::ProviderTranscriptGroup;
-use bamboo_domain::ReasoningEffort;
+use bamboo_domain::{Message, ProviderTranscriptGroup, ReasoningEffort, ToolSchema};
 
 pub(crate) fn apply_required_tool_choice(body: &mut Value, required_tool: Option<&str>) {
     if let Some(name) = required_tool {
@@ -59,7 +59,6 @@ pub(crate) fn apply_generation_config(
     }
     request.generation_config = Some(Value::Object(generation_config));
 }
-use bamboo_domain::ToolSchema;
 
 /// Reasoning controls supported by a known Gemini model family.
 #[doc(hidden)]
@@ -105,30 +104,23 @@ pub fn reasoning_control_for_model(model: &str) -> GeminiReasoningControl {
 
 /// Google Gemini API provider.
 pub struct GeminiProvider {
-    client: Client,
-    model_info_cache: model_fetcher::ModelInfoCache,
-    api_key: String,
-    base_url: String,
-    summary_reasoning: crate::summary_reasoning::SummaryReasoning,
-    default_reasoning_effort: Option<ReasoningEffort>,
-    request_overrides: Option<RequestOverridesConfig>,
-    masking_config: crate::masking::ProviderMasking,
+    core: ProviderCore,
     #[cfg(feature = "litellm-wire-types")]
     litellm_wire_types: bool,
 }
 
 impl GeminiProvider {
+    pub(crate) const DEFAULT_BASE_URL: &'static str =
+        "https://generativelanguage.googleapis.com/v1beta";
+
     /// Create a new Gemini provider with an API key.
     pub fn new(api_key: impl Into<String>) -> Self {
+        Self::from_core(ProviderCore::new(api_key, Self::DEFAULT_BASE_URL))
+    }
+
+    pub(crate) fn from_core(core: ProviderCore) -> Self {
         Self {
-            client: crate::http_client::default_http_client(),
-            model_info_cache: model_fetcher::ModelInfoCache::default(),
-            api_key: api_key.into(),
-            base_url: "https://generativelanguage.googleapis.com/v1beta".to_string(),
-            summary_reasoning: Default::default(),
-            default_reasoning_effort: None,
-            request_overrides: None,
-            masking_config: Default::default(),
+            core,
             #[cfg(feature = "litellm-wire-types")]
             litellm_wire_types: false,
         }
@@ -152,36 +144,31 @@ impl GeminiProvider {
     /// Configure keyword masking applied as a last-moment scan of every outbound
     /// request body (see [`crate::masking`]).
     pub fn with_masking(mut self, masking_config: KeywordMaskingConfig) -> Self {
-        self.masking_config = masking_config.into();
+        self.core.masking_config = masking_config.into();
         self
     }
 
     /// Overrides the internal HTTP client (e.g., to enable a proxy).
     pub fn with_client(mut self, client: Client) -> Self {
-        self.client = client;
+        self.core.client = client;
         self
     }
 
     /// Set a custom base URL (e.g., for proxies or alternative endpoints).
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
-        self.base_url = url.into();
+        self.core.base_url = url.into();
         self
     }
 
     /// Configure default reasoning effort for requests sent through this provider.
     pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
-        self.default_reasoning_effort = effort;
-        self
-    }
-
-    pub(crate) fn with_summary_reasoning(mut self, config: Option<&serde_json::Value>) -> Self {
-        self.summary_reasoning = crate::summary_reasoning::SummaryReasoning::parse(config);
+        self.core.default_reasoning_effort = effort;
         self
     }
 
     /// Configure request overrides for this provider.
     pub fn with_request_overrides(mut self, overrides: Option<RequestOverridesConfig>) -> Self {
-        self.request_overrides = overrides;
+        self.core.request_overrides = overrides;
         self
     }
 
@@ -200,14 +187,14 @@ impl GeminiProvider {
         // and produce a confusing 401) — mirrors the Anthropic sibling.
         headers.insert(
             "x-goog-api-key",
-            HeaderValue::from_str(&self.api_key)
+            HeaderValue::from_str(&self.core.api_key)
                 .map_err(|e| LLMError::Auth(format!("Invalid API key: {}", e)))?,
         );
         // `x-goog-api-key` is intentionally overridable: `request_overrides`
         // (applied next) may replace it for per-endpoint/operator auth overrides.
         request_overrides::apply_overrides_to_session_headers(
             &mut headers,
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             endpoint,
             model,
             session_id,
@@ -225,7 +212,7 @@ impl GeminiProvider {
         // explicitly instead of silently producing an empty assistant turn.
         format!(
             "{}/models/{}:streamGenerateContent?alt=sse",
-            self.base_url, model
+            self.core.base_url, model
         )
     }
 
@@ -233,7 +220,7 @@ impl GeminiProvider {
     /// header (see [`GeminiProvider::build_headers`]), so the API key never
     /// appears in this URL.
     fn list_models_url(&self) -> String {
-        format!("{}/models", self.base_url.trim_end_matches('/'))
+        format!("{}/models", self.core.base_url.trim_end_matches('/'))
     }
 }
 
@@ -244,48 +231,39 @@ pub(super) struct LiteLlmRequestOptions<'a> {
     reasoning_overridden: bool,
 }
 
-pub(super) fn build_gemini_request_body(
-    messages: &[Message],
-    tools: &[ToolSchema],
-    max_output_tokens: Option<u32>,
-    model: &str,
-    reasoning_effort: Option<ReasoningEffort>,
-    #[cfg(feature = "litellm-wire-types")] litellm_options: Option<LiteLlmRequestOptions<'_>>,
-) -> Result<Value> {
-    #[cfg(feature = "litellm-wire-types")]
-    if let Some(options) = litellm_options {
-        return litellm::build_request(
-            messages,
-            tools,
-            max_output_tokens,
-            model,
-            reasoning_effort,
-            options,
-        );
+impl<P> Inference<'_, P> {
+    pub(super) fn gemini_body(
+        &self,
+        #[cfg(feature = "litellm-wire-types")] litellm_options: Option<LiteLlmRequestOptions<'_>>,
+    ) -> Result<Value> {
+        #[cfg(feature = "litellm-wire-types")]
+        if let Some(options) = litellm_options {
+            return litellm::build_request(
+                self.messages,
+                self.tools,
+                self.limit,
+                self.model,
+                self.effort,
+                options,
+            );
+        }
+        let mut request: GeminiRequest = self.messages.to_vec().to_provider()?;
+        if !self.tools.is_empty() {
+            request.tools = Some(self.tools.to_vec().to_provider()?);
+        }
+        apply_generation_config(&mut request, self.limit, self.effort);
+        serde_json::to_value(&request).map_err(LLMError::Json)
     }
-    #[cfg(not(feature = "litellm-wire-types"))]
-    let _ = model;
-
-    let mut request: GeminiRequest = messages.to_vec().to_provider()?;
-    if !tools.is_empty() {
-        request.tools = Some(tools.to_vec().to_provider()?);
-    }
-    apply_generation_config(&mut request, max_output_tokens, reasoning_effort);
-    serde_json::to_value(&request).map_err(LLMError::Json)
 }
 
 #[async_trait]
 impl LLMProvider for GeminiProvider {
     fn masking_activity(&self) -> crate::masking::Activity {
-        self.masking_config.activity.snapshot()
+        self.core.masking_config.activity.snapshot()
     }
 
     fn holds_unchecked_media(&self) -> bool {
-        self.masking_config
-            .config
-            .presets_v2
-            .as_ref()
-            .is_some_and(|p| p.strict)
+        self.core.holds_unchecked_media()
     }
 
     #[cfg(feature = "litellm-wire-types")]
@@ -293,9 +271,9 @@ impl LLMProvider for GeminiProvider {
         // Raw native parts cannot be replayed exactly if operator patches or
         // keyword masking are allowed to rewrite them.
         (self.litellm_wire_types
-            && !self.masking_config.config.active()
+            && !self.core.masking_config.config.active()
             && !request_overrides::gemini_contents_overridden(
-                self.request_overrides.as_ref(),
+                self.core.request_overrides.as_ref(),
                 model,
             ))
         .then_some(litellm::replay::PROTOCOL)
@@ -306,7 +284,7 @@ impl LLMProvider for GeminiProvider {
         model: &str,
     ) -> Result<crate::provider::RequestToolSelection> {
         request_overrides::configured_tool_selection(
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             request_overrides::ENDPOINT_STREAM_GENERATE_CONTENT,
             model,
         )
@@ -396,16 +374,17 @@ impl LLMProvider for GeminiProvider {
     async fn list_models(&self) -> Result<Vec<String>> {
         let headers = self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?;
         let url = self.list_models_url();
-        model_fetcher::fetch_model_list(&self.client, &url, headers, "Gemini").await
+        model_fetcher::fetch_model_list(&self.core.client, &url, headers, "Gemini").await
     }
 
     async fn list_model_info(&self) -> Result<Vec<crate::provider::ProviderModelInfo>> {
         let headers = self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?;
         let url = self.list_models_url();
         let models = self
+            .core
             .model_info_cache
             .get(
-                &self.client,
+                &self.core.client,
                 &url,
                 headers,
                 "Gemini",
@@ -414,7 +393,7 @@ impl LLMProvider for GeminiProvider {
             .await?;
         Ok(request_overrides::bind_catalog_limits(
             models,
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             |_| &[request_overrides::ENDPOINT_STREAM_GENERATE_CONTENT],
         ))
     }
@@ -433,69 +412,55 @@ impl GeminiProvider {
     ) -> Result<LLMStream> {
         crate::image_budget::validate_tool_image_budget(messages).map_err(LLMError::Api)?;
         tracing::debug!("Gemini provider using model_hash={}", log_identity(model));
-        let reasoning_effort =
-            self.summary_reasoning
-                .effort("gemini", model, options, self.default_reasoning_effort);
-        let request_reasoning_effort = options.and_then(|o| o.reasoning_effort);
-        let required_tool = crate::provider::required_tool_from_options(options, tools)?;
-        let reasoning_source = if request_reasoning_effort.is_some() {
-            "request"
-        } else if self.default_reasoning_effort.is_some() {
-            "provider_default"
-        } else {
-            "none"
-        };
-        let request_purpose = options
-            .and_then(|o| o.request_purpose.as_deref())
-            .unwrap_or("unknown");
-        let session_id = options.and_then(|options| options.session_id.as_deref());
-        let session_log_id = session_id.unwrap_or("unknown-session");
+        let reasoning_effort = self.core.reasoning_effort("gemini", model, options);
 
+        let inference = Inference::new(
+            self,
+            messages,
+            tools,
+            max_output_tokens,
+            model,
+            options,
+            reasoning_effort,
+        )?;
+        let reasoning_source = self.core.reasoning_source(options);
+        let request_purpose = inference.purpose();
+        let session_log_id = inference.session();
         // Auth is supplied via the x-goog-api-key header (see build_headers).
         let url = self.stream_url(model);
         let headers = self.build_headers(
             request_overrides::ENDPOINT_STREAM_GENERATE_CONTENT,
             Some(model),
-            session_id,
+            inference.session_id(),
         )?;
         #[cfg(feature = "litellm-wire-types")]
         let scope = self
             .native_transcript_protocol(model)
             .map(|_| litellm::replay::signing_scope(&url, &headers));
-        let mut request_json = build_gemini_request_body(
-            messages,
-            tools,
-            max_output_tokens,
-            model,
-            reasoning_effort,
+
+        let mut request_json = inference.gemini_body(
             #[cfg(feature = "litellm-wire-types")]
             self.litellm_wire_types.then(|| LiteLlmRequestOptions {
                 replay: scope
                     .as_deref()
                     .map(|scope| litellm::replay::NativeReplay { scope, groups }),
                 reasoning_overridden: request_overrides::gemini_reasoning_overridden(
-                    self.request_overrides.as_ref(),
+                    self.core.request_overrides.as_ref(),
                     model,
                 ),
             }),
         )?;
-        request_overrides::validate_budgeted_overrides(
-            self.request_overrides.as_ref(),
-            request_overrides::ENDPOINT_STREAM_GENERATE_CONTENT,
-            Some(model),
-        )?;
-        request_overrides::apply_overrides_to_body(
+
+        self.core.apply_body_overrides(
             &mut request_json,
-            self.request_overrides.as_ref(),
             request_overrides::ENDPOINT_STREAM_GENERATE_CONTENT,
-            Some(model),
-        );
-        apply_required_tool_choice(&mut request_json, required_tool);
-        // Last-moment scan: mask every text value in the fully-assembled body.
+            model,
+        )?;
+        apply_required_tool_choice(&mut request_json, inference.required_tool);
         request_overrides::mask_and_prepare_agent_request(
             &mut request_json,
-            &self.masking_config,
-            self.request_overrides.as_ref(),
+            &self.core.masking_config,
+            self.core.request_overrides.as_ref(),
             request_overrides::ENDPOINT_STREAM_GENERATE_CONTENT,
             model,
         )?;
@@ -530,7 +495,8 @@ impl GeminiProvider {
         // returned body is unread, so SSE streaming below is unaffected.
         let response =
             crate::retry::send_provider_request(&crate::retry::global(), "Gemini", || {
-                self.client
+                self.core
+                    .client
                     .post(&url)
                     .headers(headers.clone())
                     .json(&request_json)
@@ -556,13 +522,6 @@ impl GeminiProvider {
 
         tracing::debug!("Gemini stream started successfully");
 
-        // Parse SSE stream with Gemini-specific parser
-        // Parse SSE stream with Gemini-specific parser. Uses the multi-chunk
-        // adapter: a single Gemini event can yield several chunks (a final
-        // `usageMetadata` carries both a cache hit and output/thinking usage),
-        // and `streamGenerateContent?alt=sse` sends no [DONE], so emitting all
-        // chunks from the one event — rather than deferring — guarantees usage
-        // is delivered even when the connection closes immediately afterwards.
         let mut state =
             GeminiStreamState::with_diagnostics(crate::provider::current_completion_diagnostics());
         #[cfg(feature = "litellm-wire-types")]
@@ -607,249 +566,4 @@ impl GeminiProvider {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn gemini_summary_reports_patched_and_omitted_output_limits() {
-        use crate::providers::test_events::Events;
-        use wiremock::{matchers::method, Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200).set_body_raw(
-                "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"ok\"}]},\"finishReason\":\"STOP\"}]}\n\n",
-                "text/event-stream",
-            ))
-            .expect(4)
-            .mount(&server)
-            .await;
-        let events = Events::new("bamboo_llm::providers::gemini");
-        let _scope = events.listen();
-        let path = "/generationConfig/maxOutputTokens";
-        for (planned, patches) in [
-            (Some(4096), json!([{"op":"set","path":path,"value":512}])),
-            (Some(4096), json!([{"op":"remove","path":path}])),
-            (None, json!([])),
-            (Some(4096), json!([{"op":"set","path":path,"value":0}])),
-        ] {
-            let provider = GeminiProvider::new("fixture")
-                .with_base_url(server.uri())
-                .with_request_overrides(Some(
-                    serde_json::from_value(json!({
-                        "common": {"body_patch": patches}
-                    }))
-                    .unwrap(),
-                ));
-            drop(
-                provider
-                    .chat_stream(&[Message::user("hello")], &[], planned, "custom-route")
-                    .await
-                    .unwrap(),
-            );
-        }
-        let requests = server.received_requests().await.unwrap();
-        let summaries = events.summaries("Gemini request protocol=");
-        let cases = [
-            ("4096", Some(512), "present"),
-            ("4096", None, "omitted"),
-            ("none", None, "omitted"),
-            ("4096", Some(0), "invalid"),
-        ];
-        assert_eq!(summaries.len(), cases.len());
-        assert_eq!(requests.len(), cases.len());
-        for ((request, summary), (planned, expected, state)) in
-            requests.iter().zip(summaries).zip(cases)
-        {
-            let body: Value = request.body_json().unwrap();
-            let sent = body.pointer(path).map(|n| n.as_u64().unwrap());
-            assert_eq!(sent, expected);
-            assert!(summary["message"].contains(&format!("planned_max_output_tokens={planned} ")));
-            assert_eq!(
-                summary.get("wire_max_output_tokens").cloned(),
-                sent.map(|n| n.to_string())
-            );
-            assert_eq!(summary["wire_limit_state"], format!("{state:?}"));
-        }
-    }
-
-    #[tokio::test]
-    async fn tool_footprint_reuses_grouped_gemini_function_declarations() {
-        let tools = vec!["lookup", "summarize"]
-            .into_iter()
-            .map(|name| ToolSchema {
-                schema_type: "function".to_string(),
-                function: bamboo_domain::FunctionSchema {
-                    name: name.to_string(),
-                    description: format!("Use {name}"),
-                    parameters: json!({"type":"object"}),
-                },
-            })
-            .collect::<Vec<_>>();
-        let expected: Vec<crate::protocol::gemini::GeminiTool> =
-            tools.clone().to_provider().unwrap();
-        let footprint = GeminiProvider::new("k")
-            .provider_visible_tool_footprint(
-                &crate::prompt_ir::PromptIR::default(),
-                &tools,
-                "gemini-test",
-                None,
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(footprint.segments.len(), 1);
-        assert_eq!(
-            footprint.segments[0].kind,
-            ProviderVisibleToolSegmentKind::InitialFullDefinition
-        );
-        assert_eq!(
-            footprint.segments[0].serialized,
-            serde_json::to_string(&expected).unwrap()
-        );
-        let rendered: Value = serde_json::from_str(&footprint.segments[0].serialized).unwrap();
-        assert_eq!(
-            rendered[0]["functionDeclarations"]
-                .as_array()
-                .unwrap()
-                .len(),
-            2
-        );
-    }
-
-    #[test]
-    fn generation_config_encodes_selected_effort_without_budget_or_capping() {
-        for (effort, wire) in [
-            (ReasoningEffort::Disabled, "NONE"),
-            (ReasoningEffort::Low, "LOW"),
-            (ReasoningEffort::Medium, "MEDIUM"),
-            (ReasoningEffort::High, "HIGH"),
-            (ReasoningEffort::Xhigh, "XHIGH"),
-            (ReasoningEffort::Max, "MAX"),
-        ] {
-            let mut request: GeminiRequest = vec![Message::user("hello")].to_provider().unwrap();
-            apply_generation_config(&mut request, Some(1), Some(effort));
-            let config = request.generation_config.unwrap();
-            assert_eq!(config["thinkingConfig"]["thinkingLevel"], wire);
-            assert!(config["thinkingConfig"].get("thinkingBudget").is_none());
-            assert_eq!(config["maxOutputTokens"], 1);
-        }
-    }
-
-    #[test]
-    fn required_tool_choice_uses_gemini_any_allowlist_shape() {
-        let mut body = json!({
-            "generationConfig": {
-                "thinkingConfig": {"thinkingBudget": 4096}
-            }
-        });
-        apply_required_tool_choice(&mut body, Some("load_skill"));
-        assert_eq!(
-            body["toolConfig"],
-            json!({
-                "functionCallingConfig": {
-                    "mode": "ANY",
-                    "allowedFunctionNames": ["load_skill"]
-                }
-            })
-        );
-        assert_eq!(
-            body["generationConfig"]["thinkingConfig"]["thinkingBudget"],
-            4096
-        );
-    }
-
-    #[test]
-    fn test_new_provider() {
-        let provider = GeminiProvider::new("test_key");
-        assert_eq!(provider.api_key, "test_key");
-        assert_eq!(
-            provider.base_url,
-            "https://generativelanguage.googleapis.com/v1beta"
-        );
-    }
-
-    #[test]
-    fn test_url_construction() {
-        let provider =
-            GeminiProvider::new("my_api_key_123").with_base_url("https://test.api.com/v1beta");
-
-        // The API key must NOT appear in the URL; auth is sent via the
-        // x-goog-api-key header (see test_build_headers_sends_api_key).
-        // These assertions exercise the SAME helpers the production request
-        // paths use (`stream_url` / `list_models_url`), so a regression that
-        // reintroduces `?key=` in real code fails here.
-        let stream_url = provider.stream_url("gemini-custom");
-        assert_eq!(
-            stream_url,
-            "https://test.api.com/v1beta/models/gemini-custom:streamGenerateContent?alt=sse"
-        );
-        assert!(
-            stream_url.ends_with("?alt=sse"),
-            "streamGenerateContent must explicitly request SSE transport"
-        );
-        assert!(
-            !stream_url.contains("key="),
-            "API key must not be embedded in the stream URL"
-        );
-
-        let models_url = provider.list_models_url();
-        assert_eq!(models_url, "https://test.api.com/v1beta/models");
-        assert!(
-            !models_url.contains("key="),
-            "API key must not be embedded in the list_models URL"
-        );
-    }
-
-    /// Header-based auth: the API key travels in `x-goog-api-key`, never in the
-    /// URL query string (issue #12).
-    #[test]
-    fn test_build_headers_sends_api_key() {
-        let provider = GeminiProvider::new("my_api_key_123");
-
-        let stream_headers = provider
-            .build_headers(
-                request_overrides::ENDPOINT_STREAM_GENERATE_CONTENT,
-                None,
-                None,
-            )
-            .expect("valid key should build headers");
-        assert_eq!(
-            stream_headers
-                .get("x-goog-api-key")
-                .expect("x-goog-api-key header should be set on streamGenerateContent requests")
-                .to_str()
-                .expect("valid header value"),
-            "my_api_key_123"
-        );
-
-        let models_headers = provider
-            .build_headers(request_overrides::ENDPOINT_MODELS, None, None)
-            .expect("valid key should build headers");
-        assert_eq!(
-            models_headers
-                .get("x-goog-api-key")
-                .expect("x-goog-api-key header should be set on list_models requests")
-                .to_str()
-                .expect("valid header value"),
-            "my_api_key_123"
-        );
-    }
-
-    /// A malformed/non-ASCII key (e.g. one carrying a trailing newline) must
-    /// surface as `LLMError::Auth` instead of being silently dropped to an
-    /// unauthenticated request (which would otherwise produce a confusing 401).
-    #[test]
-    fn test_build_headers_rejects_invalid_api_key() {
-        let provider = GeminiProvider::new("bad\nkey");
-        let result = provider.build_headers(
-            request_overrides::ENDPOINT_STREAM_GENERATE_CONTENT,
-            None,
-            None,
-        );
-        assert!(
-            matches!(result, Err(LLMError::Auth(_))),
-            "expected LLMError::Auth for invalid key"
-        );
-    }
-}
+mod tests;

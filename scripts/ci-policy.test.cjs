@@ -690,6 +690,8 @@ test("Bamboo workflows are CI and publication entrypoints", () => {
   const expected = [
     "bamboo-review.yml",
     "ci.yml",
+    "dev-queue.yml",
+    "dev-source.yml",
     "docker-publish.yml",
     "docs.yml",
     "publish-crate.yml",
@@ -710,6 +712,7 @@ test("Bamboo workflows are CI and publication entrypoints", () => {
     "recover-crate-2026-12-31.yml",
     "recover-crate-2026-12-32.yml",
     "recover-crate-2026-12-33.yml",
+    "recover-crate-2026-12-34.yml",
   ]
   const actual = readdirSync(".github/workflows").filter(file => /\.ya?ml$/u.test(file)).sort()
   assert.deepEqual(actual, expected)
@@ -1065,6 +1068,19 @@ test("this frozen batch cannot save cache on source, integration, promotion or m
   assert.match(nativePublisher, /cache-workspace-crates: false/u)
   assert.match(nativePublisher, /save-if: \$\{\{ steps\.cache_policy\.outputs\.save == 'true' \}\}/u)
   assert.doesNotMatch(publisher.replace(nativePublisher, ''), /(?:[Ss]watinem\/rust-cache|actions\/cache)@|\bcache-to:/u)
+})
+
+test("packages-3 reads the packages-0 dependency cache without sharing workspace crates or changing other keys", () => {
+  const block = job("feature-shards")
+  const expression = block.match(/shared-key: bamboo-feature-configurations-.*?-\$\{\{ (startsWith.*?) \}\}/u)[1]
+  const key = shard => runInNewContext(expression, {
+    matrix: { shard }, startsWith: (s, prefix) => s.startsWith(prefix),
+  })
+  for (const id of ["packages-0", "packages-1", "packages-2", "packages-4"]) assert.equal(key(id), id)
+  assert.equal(key("packages-3"), "packages-0")
+  assert.equal(key("server-other"), "server")
+  assert.equal(key("agent-tests-1"), "agent")
+  assert.match(block, /cache-workspace-crates: false/u)
 })
 
 test("feature cache writes use trusted dev sources and one writer per critical graph", () => {

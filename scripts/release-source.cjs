@@ -136,15 +136,18 @@ function guard(validation, env, read, event, workflow) {
   assert.equal(pr.number, Number(event.inputs.feature_pr)); assert.equal(run.id, Number(event.inputs.accepted_ci_run))
   assert.equal(pr.state, 'closed'); assert.equal(pr.merged, true); assert.equal(pr.draft, false)
   assert.equal(pr.base.ref, 'dev'); assert.equal(pr.merge_commit_sha, source)
+  checkFeatureIdentity(pr, run)
+  if (validation.ciRun) for (const name of ['id', 'run_attempt', 'head_sha', 'workflow_id', 'check_suite_id']) {
+    assert.equal(run[name], validation.ciRun[name], 'Accepted CI identity changed: ' + name)
+  }
+  return { pr, run }
+}
+function checkFeatureIdentity(pr, run) {
   assert.equal(pr.base.repo.full_name, REPOSITORY); assert.equal(pr.head.repo.full_name, REPOSITORY)
   assert.equal(run.status, 'completed'); assert.equal(run.conclusion, 'success')
   assert.equal(run.event, 'pull_request'); assert.equal(run.name, 'CI'); assert.equal(run.path, '.github/workflows/ci.yml')
   assert.equal(run.head_sha, pr.head.sha); assert.equal(run.head_branch, pr.head.ref)
   assert.equal(run.repository.full_name, REPOSITORY); assert.equal(run.head_repository.full_name, REPOSITORY)
-  if (validation.ciRun) for (const name of ['id', 'run_attempt', 'head_sha', 'workflow_id', 'check_suite_id']) {
-    assert.equal(run[name], validation.ciRun[name], 'Accepted CI identity changed: ' + name)
-  }
-  return { pr, run }
 }
 function frozenGuard(validation, env = process.env, read = githubRead, event = sourceEvent(env)) {
   return guard(validation, env, read, event, 'publish-crate.yml')
@@ -153,12 +156,10 @@ function featureLog(id) {
   return require('./crate-release.cjs').command(['gh', 'api', '--hostname', 'github.com', '--allow-escape-sequences',
     'repos/' + REPOSITORY + '/actions/jobs/' + id + '/logs'], { encoding: 'utf8', timeout: 30000, maxBuffer: 1024 * 1024 })
 }
-function authorizeFrozenRelease(env = process.env, read = githubRead, log = featureLog) {
-  return authorizeFrozen(env, read, log, sourceEvent(env), 'publish-crate.yml')
-}
-function authorizeFrozen(env, read, log, event, workflow) {
-  const source = frozenInputs(env, event, workflow)
-  const { pr, run } = guard({ sourceRevision: source }, env, read, event, workflow)
+// Shared by pre-merge admission and release verification. Only the publisher
+// can authorize a frozen release, after its dispatch and ref guards also pass.
+function verifyFeatureTree(source, pr, run, deadline, read = githubRead, log = featureLog, confirmDocs) {
+  checkFeatureIdentity(pr, run)
   assert.equal(run.workflow_id, read('actions/workflows/ci.yml').id)
   const suite = read('check-suites/' + run.check_suite_id)
   assert.equal(suite.app.id, 15368); assert.equal(suite.head_sha, pr.head.sha)
@@ -172,10 +173,13 @@ function authorizeFrozen(env, read, log, event, workflow) {
     assert.equal(data.jobs.length, 100, 'Incomplete feature jobs')
   }
   assert.equal(jobs.length, total)
-  const selected = FEATURE_CHECKS.map(name => {
+  const docs = confirmDocs && jobs.some(job => job.name === 'Feature Unit and E2E' && job.conclusion === 'skipped')
+  if (docs) confirmDocs(pr, read)
+  const selected = (docs ? [...FEATURE_CHECKS, 'Quick Checks'] : FEATURE_CHECKS).map(name => {
     const found = jobs.filter(job => job.name === name); assert.equal(found.length, 1, name)
-    const job = found[0]; assert.equal(job.status, 'completed'); assert.equal(job.conclusion, 'success')
-    assert.ok(Date.parse(job.completed_at) < Date.parse(pr.merged_at), 'Feature checks must precede Dev admission')
+    const job = found[0]; assert.equal(job.status, 'completed')
+    assert.equal(job.conclusion, docs && name === 'Feature Unit and E2E' ? 'skipped' : 'success')
+    assert.ok(Date.parse(job.completed_at) < deadline, 'Feature checks must precede Dev admission')
     return job
   })
   const snapshots = [...log(selected[0].id).matchAll(/Event source: ([0-9a-f]{40}); full validation: false/g)]
@@ -185,6 +189,15 @@ function authorizeFrozen(env, read, log, event, workflow) {
   assert.equal(merged.parents.length, 2); assert.equal(merged.parents[1].sha, pr.head.sha)
   assert.deepEqual(tested.parents.map(parent => parent.sha), merged.parents.map(parent => parent.sha))
   assert.equal(tested.tree.sha, merged.tree.sha, 'Release source differs from the feature-tested product')
+  return { merged, tested, documentationOnly: docs }
+}
+function authorizeFrozenRelease(env = process.env, read = githubRead, log = featureLog) {
+  return authorizeFrozen(env, read, log, sourceEvent(env), 'publish-crate.yml')
+}
+function authorizeFrozen(env, read, log, event, workflow) {
+  const source = frozenInputs(env, event, workflow)
+  const { pr, run } = guard({ sourceRevision: source }, env, read, event, workflow)
+  const { merged, tested } = verifyFeatureTree(source, pr, run, Date.parse(pr.merged_at), read, log)
   const ciRun = Object.fromEntries(['id', 'run_attempt', 'workflow_id', 'check_suite_id', 'name', 'event', 'head_sha',
     'head_branch', 'status', 'conclusion', 'html_url'].map(name => [name, run[name]]))
   ciRun.repository = { full_name: REPOSITORY }; ciRun.head_repository = { full_name: REPOSITORY }
@@ -240,7 +253,7 @@ function assertFrozenSourceWorkflows(read = file => require('node:fs').readFileS
     assert.deepEqual(events.sort(), [...required].sort(), 'Source retains an old or unknown trigger: ' + file)
   }
 }
-module.exports = { ...module.exports, FEATURE_CHECKS, githubRead, authorizeFrozenRelease, frozenGuard,
+module.exports = { ...module.exports, FEATURE_CHECKS, githubRead, featureLog, verifyFeatureTree, authorizeFrozenRelease, frozenGuard,
   authorizeFrozenRecovery, frozenRecoveryGuard, assertFrozenSourceWorkflows }
 if (require.main === module) {
   if (process.argv[2] === 'source-contract') {

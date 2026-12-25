@@ -86,34 +86,33 @@ fn read_before_answer(
     parent: &Session,
     child: &Session,
     source: &crate::execution::ChildCompletionSource,
-) -> bool {
+) -> Option<String> {
     use super::super::child_completion_coordinator::READ_ACTIVATION;
     use bamboo_domain::Role;
     let [.., request, receipt, answer] = child.messages.as_slice() else {
-        return false;
+        return None;
     };
     let Some([call]) = request.tool_calls.as_deref() else {
-        return false;
+        return None;
     };
-    let Some(meta) = receipt.metadata.as_ref() else {
-        return false;
+    let meta = receipt.metadata.as_ref()?;
+    if call.function.name != "Read" || call.function.arguments.len() > 16 * 1024 {
+        return None;
+    }
+    let mut args = unique_json(&call.function.arguments).ok()?;
+    let Value::String(path) = args.get_mut("file_path")?.take() else {
+        return None;
     };
-    source.status == "completed"
+    (source.status == "completed"
         && source.error_sha256.is_none()
         && source.child_session_id == child.id
         && source.parent_session_id == parent.id
         && !source.activation_run_id.is_empty()
         && request.role == Role::Assistant
-        && call.function.name == "Read"
         && !call.id.is_empty()
-        && call.function.arguments.len() <= 16 * 1024
-        && unique_json(&call.function.arguments).is_ok_and(|args| {
-            args["file_path"]
-                .as_str()
-                .is_some_and(|s| !s.trim().is_empty())
-                && args["limit"].is_null()
-                && (args["offset"].is_null() || args["offset"] == 0)
-        })
+        && !path.trim().is_empty()
+        && args["limit"].is_null()
+        && (args["offset"].is_null() || args["offset"] == 0)
         && receipt.role == Role::Tool
         && receipt.content.len() <= MAX_READ_RECEIPT_BYTES
         && !receipt.content.trim().is_empty()
@@ -142,7 +141,8 @@ fn read_before_answer(
         && plain_child_report_message(answer)
         && bamboo_domain::SessionCallerReference::from(parent).is_ordinary_root()
         && !parent.is_project_manager_session()
-        && observable_member(parent, child)
+        && observable_member(parent, child))
+    .then_some(path)
 }
 
 /// Only Host facts are emitted here. The ordinal counts every sibling call
@@ -152,13 +152,21 @@ pub(crate) fn read_observation(
     child: &Session,
     source: &crate::execution::ChildCompletionSource,
 ) -> Option<Value> {
-    if !read_before_answer(parent, child, source) {
-        return None;
-    }
+    let path = read_before_answer(parent, child, source)?;
     let mut evidence = json!({"read_succeeded":true});
-    if let Some((index, total)) = super::terminal_wait::batch_position(parent, child) {
-        evidence["call_in_batch"] = json!(index);
-        evidence["batch_size"] = json!(total);
+    if let Some(assignment) = super::terminal_wait::read_assignment(parent, child) {
+        if let Some((index, total)) = assignment.position {
+            evidence["call_in_batch"] = json!(index);
+            evidence["batch_size"] = json!(total);
+        }
+        // Only a literal mention. Do not resolve, open or return either path.
+        if assignment
+            .message
+            .split(|c: char| c.is_whitespace() || ['\'', '"', '`'].contains(&c))
+            .any(|word| word == path)
+        {
+            evidence["path_in_assignment"] = json!(true);
+        }
     }
     Some(evidence)
 }
@@ -182,7 +190,7 @@ fn scalar_read_reply(parent: &Session, child: &Session, message: &Message) -> bo
         && ChildCompletionSource::from_committed_session(child).is_some_and(|source| {
             source.matches_parent(child, parent)
                 && child.messages.last() == Some(message)
-                && read_before_answer(parent, child, &source)
+                && read_before_answer(parent, child, &source).is_some()
         })
 }
 

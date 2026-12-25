@@ -1529,6 +1529,17 @@ async fn install_prepared(
             return Err(error);
         }
     };
+    let migration = match installer
+        .explicit_nova_migration(previous.as_ref(), &prepared.manifest)
+        .await
+    {
+        Ok(migration) => migration,
+        Err(error) => {
+            prepared.discard().await;
+            return Err(error);
+        }
+    };
+    let installer = migration.as_ref().unwrap_or(installer);
     let event_sink_grants: EventSinkPermissionGrants = match resolve_event_sink_grants(
         &prepared.manifest,
         previous.as_ref().map(|entry| &entry.registered),

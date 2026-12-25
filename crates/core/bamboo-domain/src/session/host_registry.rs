@@ -335,6 +335,7 @@ impl HostPlacementRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlacementBlocker {
+    Paused,
     NoMatchingRole,
     RouteUnavailable,
     AtCapacity,

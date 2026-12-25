@@ -11,7 +11,9 @@ use serde::Deserialize;
 use serde_json::json;
 use std::io;
 
+pub(crate) mod evidence;
 pub(crate) mod shadow;
+pub(crate) mod skill_draft;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -20,6 +22,7 @@ pub(crate) struct Decision {
     action: CorrectionAction,
 }
 
+#[derive(Debug)]
 enum CorrectionError {
     NotFound,
     Stale,
@@ -47,6 +50,7 @@ struct Resolved {
     store: MemoryStore,
     section: Option<SectionId>,
     registered: bool,
+    workspace: Option<std::path::PathBuf>,
 }
 
 async fn resolve(state: &AppState, session_id: &str) -> Result<Resolved, CorrectionError> {
@@ -73,9 +77,9 @@ async fn resolve(state: &AppState, session_id: &str) -> Result<Resolved, Correct
         return Err(CorrectionError::Stale);
     }
     let store = &state.memory_store;
-    let (store, section, registered) =
+    let (store, section, registered, workspace) =
         match ProjectContextResolver::session_project_identity(&session) {
-            SessionProjectIdentity::Unassigned => (store.clone(), None, false),
+            SessionProjectIdentity::Unassigned => (store.clone(), None, false, None),
             SessionProjectIdentity::Invalid { .. } => return Err(CorrectionError::Stale),
             SessionProjectIdentity::Assigned(project) => {
                 let context = state
@@ -99,6 +103,7 @@ async fn resolve(state: &AppState, session_id: &str) -> Result<Resolved, Correct
                     view,
                     section,
                     context.binding_status == WorkspaceBindingStatus::Registered,
+                    context.workspace,
                 )
             }
         };
@@ -107,6 +112,7 @@ async fn resolve(state: &AppState, session_id: &str) -> Result<Resolved, Correct
         store,
         section,
         registered,
+        workspace,
     })
 }
 

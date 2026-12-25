@@ -371,3 +371,93 @@ async fn ordinary_root_child_inspection_suggests_result_without_truncating_snaps
         .iter()
         .all(|m| !m.content.contains("fixed snapshot")));
 }
+
+#[tokio::test]
+async fn ordinary_root_child_inspection_wait_rechecks_the_member_and_keeps_the_reply() {
+    struct Provider(AtomicUsize);
+    #[async_trait::async_trait]
+    impl LLMProvider for Provider {
+        async fn chat_stream(
+            &self,
+            messages: &[Message],
+            _: &[bamboo_agent_core::tools::ToolSchema],
+            _: Option<u32>,
+            _: &str,
+        ) -> Result<LLMStream, LLMError> {
+            let round = self.0.fetch_add(1, Ordering::SeqCst);
+            if round == 2 {
+                assert!(messages.iter().any(|m| m.content.contains("Use the reply")));
+                assert!(messages
+                    .iter()
+                    .any(|m| m.tool_call_id.as_deref() == Some("wait")
+                        && m.content.contains("member-answer")));
+            }
+            let chunk = match round {
+                0 | 2 => LLMChunk::ToolCalls(vec![activation_call(
+                    if round == 0 { "first" } else { "recheck" },
+                    "SubAgent",
+                    r#"{"intent":"inspect","target":"member"}"#,
+                )]),
+                1 => LLMChunk::ToolCalls(vec![activation_call(
+                    "wait",
+                    "SubAgent",
+                    r#"{"intent":"wait","target":"member"}"#,
+                )]),
+                3 => {
+                    assert!(messages
+                        .iter()
+                        .any(|m| m.tool_call_id.as_deref() == Some("recheck")
+                            && m.content.contains("unchanged")));
+                    LLMChunk::Token("Handled.".into())
+                }
+                _ => panic!("unexpected model round"),
+            };
+            Ok(Box::pin(stream::iter([Ok(chunk), Ok(LLMChunk::Done)])))
+        }
+    }
+    struct Member(AtomicUsize);
+    #[async_trait::async_trait]
+    impl bamboo_agent_core::tools::ToolExecutor for Member {
+        async fn execute(
+            &self,
+            call: &ToolCall,
+        ) -> Result<ToolResult, bamboo_agent_core::tools::ToolError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            let output = if call.id == "wait" {
+                serde_json::json!({"status":"no_active_children","waiting_on":0,
+                    "already_terminal_count":1,"results":[{"target":"member","status":"completed",
+                        "message_id":"answer","untrusted_text":"member-answer"}]})
+            } else {
+                serde_json::json!({"actor_id":"member","observed_status":"completed",
+                    "is_running":false,"has_error":false,"title":"T".repeat(200)})
+            };
+            let mut result = ToolResult::text(true, output.to_string());
+            result.display_preference = Some("Collapsible".into());
+            Ok(result)
+        }
+        fn list_tools(&self) -> Vec<bamboo_agent_core::tools::ToolSchema> {
+            vec![loading_test_schema("SubAgent")]
+        }
+    }
+    let mut session = Session::new("inspect-terminal", "m");
+    session.add_message(Message::user("Check the team member"));
+    let (tx, _rx) = mpsc::channel(256);
+    let mut state = e2e_loop_state(&session.id);
+    let tools = Arc::new(Member(AtomicUsize::new(0)));
+    assert!(super::run_pipeline(
+        &mut session,
+        &tx,
+        Arc::new(Provider(AtomicUsize::new(0))),
+        tools.clone(),
+        &CancellationToken::new(),
+        &mut delegation_loop_config(),
+        &mut state
+    )
+    .await
+    .unwrap());
+    assert_eq!(tools.0.load(Ordering::SeqCst), 3);
+    assert!(session
+        .messages
+        .iter()
+        .all(|m| !m.content.contains("Use the reply")));
+}

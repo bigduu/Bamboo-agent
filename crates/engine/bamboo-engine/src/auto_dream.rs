@@ -43,6 +43,11 @@ use crate::auto_dream_privacy::{
 };
 use crate::project_context::{ProjectContextResolver, SessionProjectIdentity};
 
+mod schedule;
+
+const EMPTY_REPLY: &str = "auto-dream returned empty content";
+const EXTRACTION_STALLED: &str = "AutoDream extraction declared remaining candidates but its continuation page made no safe, deduplicated progress";
+
 const DREAM_RUNTIME_SESSION_ID: &str = "__dream__";
 const DREAM_TRACING_TARGET: &str = "bamboo.auto_dream";
 const EXTRACTION_SYSTEM_PROMPT: &str = "Return one complete JSON object matching the durable-memory and Ledger extraction schema in the request. Follow its source and pagination rules.";
@@ -2427,10 +2432,7 @@ async fn extract_durable_candidate_batch(
             return Ok(ExtractedCandidateBatch { memory, ledger });
         }
         if memory.len() == memory_count_before && ledger.len() == ledger_count_before {
-            return Err(
-                "AutoDream extraction declared remaining candidates but its continuation page made no safe, deduplicated progress"
-                    .to_string(),
-            );
+            return Err(EXTRACTION_STALLED.to_string());
         }
         request_prompt =
             extraction_continuation_prompt(&base_prompt, page_index + 2, &memory, &ledger)?;
@@ -3146,7 +3148,7 @@ async fn collect_complete_stream_text(
 
     let trimmed = content.trim();
     if trimmed.is_empty() {
-        return Err("auto-dream returned empty content".to_string());
+        return Err(EMPTY_REPLY.to_string());
     }
     Ok(trimmed.to_string())
 }
@@ -3677,13 +3679,9 @@ fn spawn_auto_dream_task_inner(
                 .filter(|secs| *secs > 0)
                 .unwrap_or_else(|| bamboo_config::MemoryConfig::default().auto_dream_interval_secs)
         };
-        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
-        while admission.while_running(ticker.tick()).await.is_some() {
-            let Some(_permit) = admission.enter().await else {
-                break;
-            };
+        schedule::run(&admission, Duration::from_secs(interval_secs), || async {
             let memory = memory_store_for_context(&ctx);
-            let result = run_auto_dream_once_for_scope(
+            run_auto_dream_once_for_scope(
                 &ctx,
                 &memory,
                 &ledger,
@@ -3692,16 +3690,9 @@ fn spawn_auto_dream_task_inner(
                 true,
                 project_resolver.as_ref(),
             )
-            .await;
-            if let Err(error) = result {
-                tracing::warn!(
-                    target: DREAM_TRACING_TARGET,
-                    event = "run_failed",
-                    "[auto_dream] run failed: {}",
-                    error
-                );
-            }
-        }
+            .await
+        })
+        .await;
     });
 }
 
@@ -7108,6 +7099,13 @@ mod tests {
         .await;
         assert_rejected_extraction_source(vec!["plain text".into()], "expected value").await;
         assert_rejected_extraction_source(vec![String::new()], "empty content").await;
+    }
+
+    #[tokio::test]
+    async fn deferred_pages_leave_the_source_pending_without_writes_or_extra_calls() {
+        let page = extraction_page_response("Fact", "An ordinary fact", false);
+        assert_rejected_extraction_source(vec![page.clone(), page], EXTRACTION_STALLED).await;
+        assert_rejected_extraction_source(vec!["   ".into()], EMPTY_REPLY).await;
     }
 
     #[tokio::test]

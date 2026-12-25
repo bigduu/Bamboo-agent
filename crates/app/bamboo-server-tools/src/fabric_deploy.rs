@@ -274,6 +274,8 @@ pub struct FabricDeployer {
     /// surfaces see/manage the same workers.
     registry: DeployedRegistry,
     bamboo_bin: PathBuf,
+    /// Only this process can confirm shutdown of a handle it actually held.
+    last_managed_stop: Arc<Mutex<Option<(String, u64)>>>,
     /// Per-node auto-recovery bookkeeping (debounce + backoff + attempt cap).
     /// Ephemeral: cleared on recovery and re-derived after a restart.
     recovery: Arc<Mutex<HashMap<String, RecoveryState>>>,
@@ -318,6 +320,7 @@ impl FabricDeployer {
             publish_event: None,
             registry,
             bamboo_bin: bamboo_bin.into(),
+            last_managed_stop: Default::default(),
             recovery: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -340,6 +343,23 @@ impl FabricDeployer {
     /// The shared worker registry (so `deploy_agent` can reuse it).
     pub fn registry(&self) -> DeployedRegistry {
         self.registry.clone()
+    }
+
+    /// Node IDs with deployment handles owned by this process. Broker presence
+    /// and persisted lifecycle state alone do not confer control of a worker.
+    pub async fn managed_node_ids(&self) -> Vec<String> {
+        let mut ids: Vec<_> = self
+            .registry
+            .lock()
+            .await
+            .keys()
+            .filter_map(|key| match crate::registry_keys::split(key) {
+                ("node", id) => Some(id.to_owned()),
+                _ => None,
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 
     fn node_snapshot(&self, cfg: &Config, node_id: &str) -> FabricResult<Node> {
@@ -925,11 +945,7 @@ impl FabricDeployer {
         let verify = if echo {
             verify_echo_worker(&broker, &worker_id).await
         } else {
-            let role = node
-                .deploy
-                .default_role
-                .clone()
-                .unwrap_or_else(|| "general-purpose".to_string());
+            let role = node.deploy.worker_role().to_owned();
             verify_worker_connected(&broker, &worker_id, &role, Duration::from_secs(30)).await
         };
         if let Err(e) = verify {
@@ -1043,7 +1059,7 @@ impl FabricDeployer {
         })
     }
 
-    /// Stop a node's worker (if running) and persist the stopped state.
+    /// Stop a worker managed by this process and persist the stopped state.
     pub async fn stop(&self, node_id: &str) -> FabricResult<NodeState> {
         let expected_revision = self.current_cluster_revision().await?;
         Ok(self
@@ -1079,6 +1095,34 @@ impl FabricDeployer {
         let _io = self.config_io_lock.lock().await;
         let snapshot = self.snapshot_locked(expected_revision).await?;
         self.node_snapshot(&snapshot.config, node_id)?;
+        // The config guard serializes node handle changes through shutdown.
+        // An external worker may even be online after an earlier Stopped state.
+        let key = crate::registry_keys::node_key(node_id);
+        if !self.registry.lock().await.contains_key(&key) {
+            if self
+                .last_managed_stop
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|(id, revision)| id == node_id && *revision == expected_revision)
+            {
+                if let Some(state) = snapshot
+                    .config
+                    .cluster_fabric
+                    .node(node_id)
+                    .and_then(|node| node.state.clone())
+                    .filter(|s| s.status == NodeStatus::Stopped)
+                {
+                    return Ok(FabricActionResult {
+                        value: state,
+                        snapshot,
+                    });
+                }
+            }
+            return Err(FabricError::BadRequest(format!(
+                "Node '{node_id}' has no deployment managed by this server. Disable the node to pause routing."
+            )));
+        }
         let state = NodeState {
             status: NodeStatus::Stopped,
             ..Default::default()
@@ -1102,19 +1146,19 @@ impl FabricDeployer {
         // Remove under the registry lock and shut down outside that lock; the
         // configuration guard remains held so no later lifecycle mutation can
         // overtake the stop before the worker has actually exited.
-        let removed = self
-            .registry
-            .lock()
-            .await
-            .remove(&crate::registry_keys::node_key(node_id));
-        if let Some(d) = removed {
-            d.handle.shutdown().await;
-        }
+        let deployment = self.registry.lock().await.remove(&key).ok_or_else(|| {
+            FabricError::Committed(format!(
+                "Node '{node_id}' lost its deployment handle after the stop commit. Worker shutdown could not be confirmed."
+            ))
+        })?;
+        deployment.handle.shutdown().await;
         let persisted = match persisted {
             Ok(snapshot) => snapshot,
             Err(error @ FabricError::Committed(_)) => return Err(error),
             Err(_) => unreachable!("pre-commit stop errors return before worker shutdown"),
         };
+        *self.last_managed_stop.lock().await =
+            Some((node_id.to_owned(), persisted.section.revision));
         tracing::info!(
             audit = "cluster_fabric.stop",
             node = node_id,
@@ -1232,11 +1276,7 @@ impl FabricDeployer {
             .worker_id
             .clone()
             .unwrap_or_else(|| worker_id_for(&node));
-        let role = node
-            .deploy
-            .default_role
-            .clone()
-            .unwrap_or_else(|| "general-purpose".to_string());
+        let role = node.deploy.worker_role().to_owned();
         let Some(broker) = broker.filter(|b| !b.endpoint.trim().is_empty()) else {
             return Ok(current); // no broker configured → nothing to probe against
         };
@@ -1279,11 +1319,7 @@ impl FabricDeployer {
                 .worker_id
                 .clone()
                 .unwrap_or_else(|| worker_id_for(node));
-            let live_role = node
-                .deploy
-                .default_role
-                .clone()
-                .unwrap_or_else(|| "general-purpose".to_string());
+            let live_role = node.deploy.worker_role().to_owned();
             let live_broker = cfg
                 .subagents()
                 .broker
@@ -1370,11 +1406,7 @@ impl FabricDeployer {
             .worker_id
             .clone()
             .unwrap_or_else(|| worker_id_for(node));
-        let latest_role = node
-            .deploy
-            .default_role
-            .clone()
-            .unwrap_or_else(|| "general-purpose".to_string());
+        let latest_role = node.deploy.worker_role().to_owned();
         if latest.status != live.status || latest_worker_id != worker_id || latest_role != role {
             return Ok(latest);
         }
@@ -2469,11 +2501,7 @@ mod lifecycle_persistence_tests {
             .cloned()
             .unwrap();
         let worker_id = worker_id_for(&node);
-        let role = node
-            .deploy
-            .default_role
-            .clone()
-            .unwrap_or_else(|| "general-purpose".to_string());
+        let role = node.deploy.worker_role().to_owned();
         let mut worker = bamboo_broker::BrokerClient::connect(
             endpoint,
             AgentRef {
@@ -2488,20 +2516,96 @@ mod lifecycle_persistence_tests {
         worker
     }
 
-    async fn insert_prior_worker(fixture: &ModularFixture) {
+    fn prior_worker() -> Deployed {
         let child = tokio::process::Command::new("/bin/sleep")
             .arg("30")
             .spawn()
             .unwrap();
-        fixture.registry.lock().await.insert(
-            crate::registry_keys::node_key("n1"),
-            Deployed {
-                actor: None,
-                activation: None,
-                env: "local".to_string(),
-                handle: bamboo_broker::DeployedAgent::from_parts("old-worker", child, None),
-            },
+        Deployed {
+            actor: None,
+            activation: None,
+            env: "local".to_string(),
+            handle: bamboo_broker::DeployedAgent::from_parts("old-worker", child, None),
+        }
+    }
+
+    async fn insert_prior_worker(fixture: &ModularFixture) {
+        fixture
+            .registry
+            .lock()
+            .await
+            .insert(crate::registry_keys::node_key("n1"), prior_worker());
+    }
+
+    #[tokio::test]
+    async fn unmanaged_stop_preserves_running_state_revision_and_same_named_agent() {
+        let fixture = modular_running_fixture("/usr/bin/true");
+        let agent = crate::registry_keys::agent_key("n1");
+        fixture
+            .registry
+            .lock()
+            .await
+            .insert(agent.clone(), prior_worker());
+        assert!(fixture.deployer.managed_node_ids().await.is_empty());
+        assert!(matches!(
+            fixture.deployer.stop_at_revision("n1", 0).await,
+            Err(FabricError::Conflict {
+                expected: 0,
+                actual: 1
+            })
+        ));
+        assert!(matches!(
+            fixture.deployer.stop_at_revision("missing", 1).await,
+            Err(FabricError::NotFound(_))
+        ));
+        assert!(matches!(
+            fixture.deployer.stop_at_revision("n1", 1).await,
+            Err(FabricError::BadRequest(message)) if message.contains("no deployment managed")
+        ));
+        let deployment = fixture.registry.lock().await.remove(&agent).unwrap();
+        deployment.handle.shutdown().await;
+        let reopened = ConfigFacade::open(fixture._data_dir.path()).unwrap();
+        assert_eq!(reopened.registry().cluster_fabric.snapshot().revision, 1);
+        let durable = reopened.effective_config();
+        let node = durable.cluster_fabric.node("n1").unwrap();
+        assert_eq!(node.state.as_ref().unwrap().status, NodeStatus::Running);
+        assert!(node.enabled);
+        assert_eq!(
+            fixture.config.read().await.cluster_fabric.node("n1"),
+            Some(node)
         );
+        assert!(fixture.events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_a_current_managed_handle_authorizes_stop() {
+        let fixture = modular_running_fixture("/usr/bin/true");
+        insert_prior_worker(&fixture).await;
+        assert!(matches!(
+            fixture.deployer.stop_at_revision("n1", 0).await,
+            Err(FabricError::Conflict { .. })
+        ));
+        assert_eq!(fixture.deployer.managed_node_ids().await, ["n1"]);
+        let stopped = fixture.deployer.stop_at_revision("n1", 1).await.unwrap();
+        assert_eq!(stopped.value.status, NodeStatus::Stopped);
+        assert!(
+            stopped
+                .snapshot
+                .config
+                .cluster_fabric
+                .node("n1")
+                .unwrap()
+                .enabled
+        );
+        assert!(fixture.deployer.managed_node_ids().await.is_empty());
+        let repeated = fixture.deployer.stop_at_revision("n1", 2).await.unwrap();
+        assert_eq!(repeated.value.status, NodeStatus::Stopped);
+        assert_eq!(repeated.snapshot.section.revision, 2);
+        assert_eq!(
+            fixture.deployer.current_cluster_revision().await.unwrap(),
+            2
+        );
+        assert_eq!(fixture.events.lock().unwrap().len(), 1);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

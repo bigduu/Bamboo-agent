@@ -15,6 +15,12 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Validate up to five reviewed, non-overlapping dev PRs in one integration PR and show the member commits in the release source.
+
+- Require queue admission for dev pull requests and bind it to the reviewed head, dev revision, and CI attempt.
+
+- Queue a reviewed feature head for a normal dev merge and verify its release source on each dev push.
+
 - Publish scope-specific Ledger creation, update, and cancellation notices through the account stream (#3579).
 
 ### Changed
@@ -26,6 +32,8 @@ the SemVer sections below are retained for the historical `0.x` releases.
   locked dependency graph, with an explicit MSRV CI lane and graph audit.
 
 ### Fixed
+
+- Preserve the dev queue position during review of a newly synchronized PR.
 
 - Explain MCP initialization failures with bounded, credential-free diagnostics
   and distinguish partial runtime reloads from pre-commit rejection (#4230).

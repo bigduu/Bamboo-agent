@@ -1909,6 +1909,191 @@ function crateRetryFixture(t) {
   return { receipt, env, history, read }
 }
 
+function interruptedPublisher(t) {
+  const { prepareFrozenCrateOriginal } = require('./crate-release.cjs')
+  const { uploadArchive } = require('./release-cargo-upload.cjs')
+  const { receipt, env, history } = crateRetryFixture(t)
+  const { context, published, bodies, completions } = fixture()
+  const assets = new Map(), compiled = [], uploads = [], verified = []
+  const entry = release(receipt)
+  const skipped = new Set()
+  const read = route => {
+    if (route === 'releases/' + entry.id) return { ...entry, body: bodies.at(-1) }
+    const [, attempt] = /^actions\/runs\/77\/attempts\/(\d+)\/jobs\?per_page=100$/.exec(route)
+    const data = clone(history)
+    data.jobs[0].run_attempt = Number(attempt)
+    if (skipped.has(Number(attempt))) data.jobs[0].steps[0].conclusion = 'skipped'
+    return data
+  }
+  history.jobs[0].steps[0].conclusion = 'failure'
+  context.cratePublisher = { env, read }
+  let original
+  context.package = async (name, version, expected) => {
+    original = await prepareFrozenCrateOriginal(expected, assets.get(name) || [], {
+      compile: () => { compiled.push(name); return { bytes: Buffer.from(name + '-' + version) } },
+      persist: ({ bytes }) => { assets.set(name, [bytes]); return bytes },
+      load: bytes => ({ bytes }),
+    })
+    return sha256(original.bytes)
+  }
+  context.verifyArchive = async (name, receipt, digest) => {
+    assert.equal(sha256(published.get(name).bytes), digest)
+    verified.push(name)
+  }
+  const remote = () => readAuthenticatedReceipt({ body: bodies.at(-1) || entry.body }, signingKey, { required: true })
+  async function run(attempt, interrupt, accepted = false) {
+    env.GITHUB_RUN_ATTEMPT = String(attempt)
+    context.cargoPublish = name => uploadArchive(original.bytes, { name, vers: receipt.version }, 'fixture', {
+      fetchImpl: async (_url, { body }) => {
+        const bytes = body.subarray(8 + body.readUInt32LE(0))
+        const checksum = sha256(bytes)
+        assert.equal(remote().packageChecksums[name], checksum)
+        uploads.push(name)
+        if (name !== interrupt || accepted) published.set(name, { checksum, bytes })
+        if (name === interrupt) throw new Error('Connection reset')
+        return new Response('{}')
+      },
+    })
+    entry.body = bodies.at(-1) || entry.body
+    return publish(context, entry, readBodyReceipt(entry))
+  }
+  return { run, entry, remote, bodies, history, skipped, assets, compiled, uploads, published, verified, completions, context }
+}
+
+test('interrupted frozen upload resumes the unstarted tail with or without a committed PUT', async t => {
+  const [first, pending, last] = crates
+  for (const accepted of [false, true]) {
+    const x = interruptedPublisher(t)
+    await assert.rejects(x.run(1, pending, accepted), /upload transport/)
+    assert.deepEqual(x.compiled, [first, pending])
+    assert.deepEqual(x.uploads, [first, pending])
+    assert.equal(x.remote().uploadInterruption?.runAttempt, 1)
+    assert.equal(x.completions.length, 0)
+    await x.run(2)
+    assert.deepEqual(x.compiled, crates)
+    assert.deepEqual(x.uploads, accepted ? crates : [first, pending, pending, last])
+    assert.deepEqual(x.verified, [first, ...crates])
+    assert.equal(x.remote().completed, true)
+    assert.equal(x.remote().uploadInterruption, undefined)
+    assert.equal(x.completions.length, 1)
+  }
+})
+
+test('each interrupted PUT seals only its own attempt, including a retained retry', async t => {
+  const x = interruptedPublisher(t)
+  const [first, second] = crates
+  await assert.rejects(x.run(1, first), /upload transport/)
+  await assert.rejects(x.run(2, first), /upload transport/)
+  assert.equal(x.remote().uploadInterruption.runAttempt, 2)
+  x.skipped.add(3)
+  await assert.rejects(x.run(4, second, true), /upload transport/)
+  assert.equal(x.remote().uploadInterruption.runAttempt, 4)
+  assert.equal(x.remote().uploadInterruption.crate, second)
+  await x.run(5)
+  assert.deepEqual(x.compiled, crates)
+  assert.deepEqual(x.uploads, [first, first, ...crates])
+  assert.equal(x.remote().completed, true)
+})
+
+test('interrupted upload rejects stale or invalid evidence before another PUT or compile', async t => {
+  const [first, pending, tail] = crates
+  const x = interruptedPublisher(t)
+  await assert.rejects(x.run(1, pending), /upload transport/)
+  const saved = x.bodies.at(-1)
+  const publisher = x.context.cratePublisher
+  delete x.context.cratePublisher
+  await assert.rejects(x.run(2), /original frozen publisher/)
+  x.context.cratePublisher = publisher
+  x.entry.id++
+  await assert.rejects(x.run(2), /Wrong interrupted publisher/)
+  x.entry.id--
+  x.history.jobs[0].conclusion = 'cancelled'
+  await assert.rejects(x.run(2))
+  x.history.jobs[0].conclusion = 'failure'
+  const forged = x.remote()
+  forged.uploadInterruption.runAttempt = 2
+  x.bodies.push(receiptBody(forged))
+  await assert.rejects(x.run(3), /authentication failed/)
+  for (const mutate of [
+    r => { r.uploadInterruption.workflowRevision = '0'.repeat(40) },
+    r => { r.uploadInterruption.runId = '88' },
+    r => { r.uploadInterruption.crate = first },
+    r => { delete r.packageChecksums[first]; r.packageChecksums[tail] = checksum },
+  ]) {
+    const changed = readBodyReceipt({ body: saved })
+    mutate(changed)
+    x.bodies.push(receiptBody(signReceipt(changed, signingKey)))
+    await assert.rejects(x.run(2), /Wrong interrupted publisher|exact reserved prefix/)
+  }
+  x.bodies.push(saved)
+  const prefix = x.published.get(first)
+  x.published.delete(first)
+  await assert.rejects(x.run(2), /prefix disappeared/)
+  x.published.set(first, { ...prefix, checksum })
+  await assert.rejects(x.run(2), /checksum mismatch/)
+  x.published.set(first, { ...prefix, bytes: Buffer.from('different download') })
+  await assert.rejects(x.run(2))
+  x.published.set(first, prefix)
+  x.assets.delete(pending)
+  await assert.rejects(x.run(2), /original is missing/)
+  x.assets.set(pending, [Buffer.from('different original')])
+  await assert.rejects(x.run(2), /archive changed/)
+  assert.deepEqual(x.compiled, [first, pending])
+  assert.deepEqual(x.uploads, [first, pending])
+  assert.equal(x.completions.length, 0)
+})
+
+test('a later failed readback makes an earlier upload checkpoint stale', async t => {
+  const x = interruptedPublisher(t)
+  const [first, pending, tail] = crates
+  await assert.rejects(x.run(1, pending, true), /upload transport/)
+  const prepare = x.context.package
+  x.context.package = async (...args) => {
+    await prepare(...args)
+    throw new Error('Retained readback failed')
+  }
+  await assert.rejects(x.run(2), /Retained readback failed/)
+  x.assets.delete(tail)
+  x.context.package = prepare
+  await assert.rejects(x.run(3), /Wrong interrupted publisher/)
+  assert.deepEqual(x.compiled, crates)
+  assert.deepEqual(x.uploads, [first, pending])
+})
+
+test('an interrupted PUT cannot seal a changed draft or a stale reservation', async t => {
+  for (const change of [
+    draft => { draft.target_commitish = '0'.repeat(40) },
+    draft => { draft.body = receiptBody(makeReceipt()) },
+  ]) {
+    const x = interruptedPublisher(t)
+    const { read } = x.context.cratePublisher
+    x.context.cratePublisher.read = route => {
+      const draft = read(route)
+      change(draft)
+      return draft
+    }
+    await assert.rejects(x.run(1, crates[0]), assert.AssertionError)
+    assert.equal(x.bodies.length, 1)
+    assert.equal(x.remote().uploadInterruption, undefined)
+    assert.deepEqual(x.uploads, [crates[0]])
+  }
+})
+
+test('a legacy reservation cannot gain tail authority by interrupting a retained retry', async t => {
+  const x = interruptedPublisher(t)
+  const [first] = crates
+  await assert.rejects(x.run(1, first), /upload transport/)
+  x.bodies.pop()
+  assert.equal(x.remote().uploadInterruption, undefined)
+  assert.deepEqual(x.remote().packageChecksums, { [first]: sha256(x.assets.get(first)[0]) })
+  await assert.rejects(x.run(2, first, true), /upload transport/)
+  assert.equal(x.remote().uploadInterruption, undefined)
+  await assert.rejects(x.run(3), /Prior crate compilation started/)
+  assert.deepEqual(x.compiled, [first])
+  assert.deepEqual(x.uploads, [first, first])
+  assert.equal(x.completions.length, 0)
+})
+
 test('frozen crate compilation permits only the original run and confirmed unstarted earlier publishers', t => {
   const { assertCrateCompilationAllowed } = require('./crate-release.cjs'), x = crateRetryFixture(t)
   assert.doesNotThrow(() => assertCrateCompilationAllowed(x.receipt, x.env, () => { throw new Error('No earlier attempt') }))
@@ -2892,4 +3077,13 @@ test('v2026.12.33 reuses the exact server-tools archive and only builds the five
   assert.ok(workflow.includes("TARGET_VERSION: '2026.12.33'"))
   assert.ok(workflow.includes("github.ref == 'refs/heads/dev' && github.ref_protected"))
   assert.ok(workflow.includes('group: bamboo-crate-publication'))
+})
+
+test('v2026.12.34 reuses the exact server archive and only builds the three unstarted crates', () => {
+  const recovery = require('./crate-release-2026-12-34-recovery.cjs')
+  checkServerArchiveRecovery(recovery, {
+    version: '2026.12.34', runId: 51621250301, source: '45be1754e57216800108c25d053446bd6f18789a',
+    now: '2026-12-24T17:16:00Z', expires: '2026-12-26T10:00:00Z',
+    checksum: 'dcf71e921143fd52636641f63adab53bfdfec86f995950fdb26ada18af121185',
+  })
 })

@@ -217,9 +217,90 @@ Keep each test selection with one CI owner and reuse compatible build output;
 separate operating systems or feature configurations may need separate output.
 Record the actual source and results, and resolve review findings before merging.
 
+#### Coordinate dev updates
+
+Keep experiments on feature branches and finish focused tests before opening
+a PR. Run the queue from a trusted checkout of current `dev`. Authenticate
+the GitHub CLI with permission to dispatch Actions and merge a pull request.
+An independent review must cover the exact head. Use the existing
+`review:agent` label and remove `review:needed` after review. A label alone
+does not authorize a merge. Remove `review:agent` when a new head awaits review.
+After a sync, the queue reserves the turn for review and CI for up to 30
+minutes from the sync commit. Existing grants take precedence. The hold
+applies only while that commit is the head and its second parent is current
+dev. A failed check or request for changes frees the turn. To park a PR
+immediately, mark it as a draft and remove `review:agent`.
+
+```sh
+node scripts/dev-queue.cjs
+node scripts/dev-queue.cjs --sync PR_NUMBER HEAD_SHA
+node scripts/dev-queue.cjs --land PR_NUMBER HEAD_SHA
+```
+
+The first command is read-only. Choose **one** of the remaining commands
+for your own PR using its full reviewed SHA.
+
+- `--sync` requests one refresh only if your PR is first and behind dev.
+- `--land` requires explicit permission to merge the named head. It waits
+  locally for the queue and CI, with up to 120 waits capped at 60 seconds.
+  A refresh ends the command with a nonzero exit. Check the new diff,
+  review the new head and run again with that SHA. Never follow an unseen
+  head automatically. If a write loses its reply, inspect GitHub before retrying.
+- When only `Dev queue` is missing, run `--land`. Waiting for all required
+  checks before running the command will wait forever. Only the first eligible
+  PR can request admission. The command waits for the admission workflow and
+  verifies eligibility again before requesting a merge pinned to the head.
+  It compares the resulting parents and tree with the tested merge.
+
+The [dev ruleset](.github/dev-queue.ruleset.json) requires a merge PR, resolved
+threads, and four strict GitHub Actions checks. It has no bypass actors.
+The [admission workflow](.github/workflows/dev-queue.yml) runs on protected
+`dev` and checks the review, queue order, and original CI evidence. Its only
+write permission is for checks. A successful check stays on that head.
+After an interruption, check whether the PR merged. If it remains open,
+confirm the reviewed SHA and use `--land` again. If someone reran CI after
+admission, the old check no longer matches the CI attempt. Remove
+`review:agent` to free the queue, then review a fresh head before rejoining.
+
+All agents must use this entry point. Do not use direct pushes, the merge
+button, `gh pr merge`, or a second update loop. Do not refresh a waiting PR.
+Keep its branch stable until the queue gives it a turn. When a check fails,
+fix the problem and review any new head before rejoining.
+
+#### Combine reviewed changes
+
+To test two to five reviewed PRs together, select consecutive PRs from the
+front of the queue. Get permission for each exact head. The members must have
+all feature checks green. They may be behind dev. For example, substitute the
+numbers and full SHAs from the queue in this command.
+
+```sh
+node scripts/dev-queue.cjs --batch FIRST:SHA1 SECOND:SHA2 THIRD:SHA3
+```
+
+The operator needs permission to create a branch and PR. The command builds
+one integration PR from disjoint regular file additions and edits. If two
+changes touch the same path, or a member deletes or renames a file, land
+those PRs separately. Changes to the workflows, test selection, queue and
+release verification scripts also land separately. Retrying the same command reuses the integration PR.
+
+Review the combined diff independently. Apply the normal review labels to
+the integration PR, then run `--land` for its number and full SHA. It holds
+the queue during CI and for up to 30 minutes while awaiting review.
+The queue checks the order when creating a batch. Later changes in rank
+keep the same members, but an issued grant takes priority. A failed check,
+changed member, or new dev base invalidates the batch. To split it, close the
+integration PR before rejoining with a smaller group. Keep member branches
+unchanged through the merge.
+
+The integration PR runs full feature CI and supplies the single tested dev
+merge for publication. `node scripts/dev-source.cjs latest` also reports its
+members, their SHAs, and their original CI runs.
+
 ### Freeze the release scope
 
-After the relevant features are accepted into `dev`, create `release/<SHA>` at
+Check `node scripts/dev-source.cjs latest` and confirm the source contains the
+intended features. Create `release/<SHA>` at
 that exact accepted commit. Keep the source fixed while the release is built.
 Reserve an unused version and use the same version and source for the tag and
 all published artifacts. Source manifests may keep `0.0.0`; stamp the final

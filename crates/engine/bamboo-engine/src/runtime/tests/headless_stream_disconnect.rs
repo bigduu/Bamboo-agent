@@ -53,6 +53,7 @@ async fn replacement_503_cannot_restart_http_or_outer_retries() {
         storage.save_session(&session).await.unwrap();
         let (tx, _rx) = mpsc::channel(256);
         let scope = Arc::new(ExecCommandScope::headless(&session.id));
+        let (log, capture) = capture_child_log();
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             scope.scope(agent.execute_with_upstream_retry(
@@ -63,6 +64,8 @@ async fn replacement_503_cannot_restart_http_or_outer_retries() {
         )
         .await
         .unwrap();
+        drop(capture);
+        retry_summary(&std::fs::read_to_string(log.path()).unwrap(), 1, 0, 1);
         assert_eq!(generation_requests(&server).await.len(), 2, "{policy:?}");
         assert!(
             matches!(result, Err(AgentError::LLMNonRetryable(_))),
@@ -110,6 +113,20 @@ async fn ordinary_chat_retries_disconnect_before_first_delta() {
     assert_one_retry(sse(&[lost()]), false, 0).await;
 }
 
+const READ_TIMEOUT: &str =
+    "mux: connection lost mid-reply (read tcp 127.0.0.1:54321->192.0.2.1:443: operation timed out)";
+
+#[tokio::test]
+async fn ordinary_chat_retries_tcp_read_timeout_before_first_delta() {
+    for message in [
+        READ_TIMEOUT,
+        "connection lost mid-reply (read tcp [::1]:54321->[2001:db8::1]:443: operation timed out)",
+    ] {
+        let frame = serde_json::json!({"error":{"message":message,"type":"upstream_error"}});
+        assert_one_retry(sse(&[frame]), false, 0).await;
+    }
+}
+
 #[tokio::test]
 async fn ordinary_chat_retries_unexecuted_tool_fragments_with_or_without_reasoning() {
     use serde_json::json;
@@ -144,6 +161,7 @@ async fn assert_one_retry(interrupted: ResponseTemplate, headless: bool, expecte
     storage.save_session(&session).await.unwrap();
     let (tx, mut rx) = mpsc::channel(256);
     let scope = headless.then(|| Arc::new(ExecCommandScope::headless(&session.id)));
+    let (log, capture) = capture_child_log();
     let execute = agent.execute(&mut session, direct_request(tx, CancellationToken::new()));
     tokio::time::timeout(Duration::from_secs(10), async {
         match scope {
@@ -154,6 +172,8 @@ async fn assert_one_retry(interrupted: ResponseTemplate, headless: bool, expecte
     .await
     .unwrap()
     .unwrap();
+    drop(capture);
+    retry_summary(&std::fs::read_to_string(log.path()).unwrap(), 1, 1, 0);
     let requests = generation_requests(&server).await;
     assert_eq!(requests.len(), 3);
     assert_eq!(tools.0.load(Ordering::SeqCst), 1);
@@ -217,6 +237,10 @@ async fn rejects_visible_text_unsafe_frames_other_owners_and_spent_retries() {
     for (case, expected) in [
         ("text", 1),
         ("chat_text", 1),
+        ("timeout_after_text", 1),
+        ("timeout_twice", 2),
+        ("timeout_bad_peer", 1),
+        ("timeout_wrong_operation", 1),
         ("tool", 2),
         ("legacy", 1),
         ("invalid_type", 1),
@@ -242,12 +266,15 @@ async fn rejects_visible_text_unsafe_frames_other_owners_and_spent_retries() {
                 {"index":0,"delta":{}},
                 {"index":1,"delta":{"content":"second"}}
             ]})),
-            "text" | "chat_text" => frames.push(delta(json!({"content":"visible partial"}))),
+            "text" | "chat_text" | "timeout_after_text" => frames.push(delta(json!({"content":"visible partial"}))),
             "tool" => frames.push(delta(json!({"tool_calls":[{"index":0,"id":"partial","type":"function","function":{"name":"Read","arguments":"{"}}]}))),
             "legacy" => frames.push(delta(json!({"function_call":{"name":"Read","arguments":"{}"}}))),
             _ => {}
         }
         frames.push(match case {
+            "timeout_after_text" | "timeout_twice" => json!({"error":{"message":READ_TIMEOUT}}),
+            "timeout_bad_peer" => json!({"error":{"message":READ_TIMEOUT.replace("192.0.2.1:443","unknown")}}),
+            "timeout_wrong_operation" => json!({"error":{"message":READ_TIMEOUT.replace("read tcp","write tcp")}}),
             "typed_conflict" => json!({"error":{"message":LOST,"type":"upstream_error","code":"invalid_request_error"}}),
             "typed_unrelated" => json!({"error":{"message":format!("Request included {LOST}"),"type":"upstream_error"}}),
             "unknown_type" => json!({"error":{"message":LOST,"type":"unknown_private_value"}}),
@@ -294,6 +321,7 @@ async fn rejects_visible_text_unsafe_frames_other_owners_and_spent_retries() {
                 ..Default::default()
             });
         }
+        let logs = (case == "connector").then(capture_child_log);
         let execute = agent.execute_with_inputs_and_upstream_retry(
             &mut session,
             request,
@@ -301,11 +329,16 @@ async fn rejects_visible_text_unsafe_frames_other_owners_and_spent_retries() {
             bamboo_llm::retry::UpstreamRetry::Bounded,
             deadline,
         );
-        let result = if case == "chat_text" {
+        let result = if matches!(case, "chat_text" | "timeout_after_text") {
             execute.await
         } else {
             scope.scope(execute).await
         };
+        if let Some((log, capture)) = logs {
+            // A 503 retry reached 200 headers, then the body failed.
+            drop(capture);
+            retry_summary(&std::fs::read_to_string(log.path()).unwrap(), 1, 0, 0);
+        }
         assert!(result.is_err(), "{case}");
         assert_eq!(generation_requests(&server).await.len(), expected, "{case}");
         assert_eq!(tools.0.load(Ordering::SeqCst), 0);

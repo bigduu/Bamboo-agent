@@ -424,6 +424,22 @@ async fn local_chat_starts_streams_and_accepts_followups_while_disk_is_locked() 
             "reasoning_effort":(turn == 1).then_some("low"),
             "model_ref":{"provider":"openai","model":"gpt-4.1-mini","reasoning_effort":(turn == 2).then_some("high")}
         });
+        if turn == 2 {
+            let mut with_image = request.clone();
+            with_image["images"] = json!([{"base64":"AQ==","type":"image/png"}]);
+            let rejected = http
+                .post(chat)
+                .header("Bamboo-Chat-Mode", "local-jsonl")
+                .header("Bamboo-Chat-Message-Id", &message_id)
+                .json(&with_image)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(rejected.status(), reqwest::StatusCode::BAD_REQUEST);
+            let body: Value = rejected.json().await.unwrap();
+            assert_eq!(body["error"]["code"], "local_chat_unsupported_input");
+            assert_eq!(captured.lock().unwrap().len(), 1);
+        }
         let send = || {
             http.post(chat)
                 .header("Bamboo-Chat-Mode", "local-jsonl")

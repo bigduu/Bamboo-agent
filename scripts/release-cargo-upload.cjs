@@ -3,6 +3,8 @@
 // Trusted upload code: never invoke Cargo, source code or a credential provider.
 // Wire format: https://doc.rust-lang.org/cargo/reference/registry-web-api.html#publish
 const { spawnSync } = require("node:child_process");
+const https = require("node:https");
+const { Readable } = require("node:stream");
 const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
 const MAX_METADATA_BYTES = 8 * 1024 * 1024;
 const ENDPOINT = "https://crates.io/api/v1/crates/new";
@@ -196,7 +198,24 @@ async function cooldownHint(response) {
   return date ? `; try again after ${date}` : "";
 }
 
-async function uploadArchive(bytes, metadata, token, { fetchImpl = global.fetch } = {}) {
+function uploadOnce(url, { method, headers, body, signal }) {
+  // Synchronous builds can keep us from noticing a registry GET socket closed.
+  // Give the PUT a fresh connection. A lost response is unsafe to replay.
+  return new Promise((resolve, reject) => {
+    const request = https.request(url, { method, headers, signal, agent: false }, response => {
+      const status = response.statusCode;
+      if (status >= 300 && status < 400) {
+        response.destroy();
+        return reject(new Error("Registry upload redirect rejected"));
+      }
+      resolve({ status, headers: new Headers(response.headers), body: Readable.toWeb(response) });
+    });
+    request.on("error", reject);
+    request.end(body);
+  });
+}
+
+async function uploadArchive(bytes, metadata, token, { fetchImpl = uploadOnce } = {}) {
   try {
     // Copy before the first await; later filesystem or Buffer changes cannot
     // replace the verified/reserved archive bytes in this request.

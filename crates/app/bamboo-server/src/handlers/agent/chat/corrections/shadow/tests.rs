@@ -9,20 +9,32 @@ const ASK: &str = "Return JSON only.";
 const FENCED: &str = "```json\n{\"private_record\":42}\n```";
 const RAW: &str = r#"{"private_record":42}"#;
 
-fn exchange(session: &mut Session, request: &str, reply: &str) {
-    let input = SessionMessageEnvelope::user_input(&session.id, request)
+pub(in crate::handlers::agent::chat::corrections) fn exchange(
+    session: &mut Session,
+    request: &str,
+    reply: &str,
+) {
+    // Preserve strict ordering on hosts with a coarse wall clock.
+    let at = session.created_at + chrono::Duration::seconds(session.messages.len() as i64);
+    let mut envelope = SessionMessageEnvelope::user_input(&session.id, request);
+    envelope.created_at = at;
+    let input = envelope
         .with_root_chat_prompt("private context".into())
         .unwrap()
         .to_provider_message()
         .unwrap();
     session.add_message(input);
     let mut answer = Message::assistant(reply, None);
+    answer.created_at = at + chrono::Duration::seconds(1);
     answer.metadata =
         Some(json!({"turn_stats":{"completed_at":answer.created_at,"total_tokens":12}}));
     session.add_message(answer);
 }
 
-async fn fixture(root: &std::path::Path, store: MemoryStore) -> (web::Data<AppState>, Session) {
+pub(in crate::handlers::agent::chat::corrections) async fn fixture(
+    root: &std::path::Path,
+    store: MemoryStore,
+) -> (web::Data<AppState>, Session) {
     let mut state = AppState::new_with_memory_store(root.join("host"), store.clone())
         .await
         .unwrap();
@@ -34,6 +46,7 @@ async fn fixture(root: &std::path::Path, store: MemoryStore) -> (web::Data<AppSt
         .create_with_project_path("Format", None, workspace.to_string_lossy(), vec![])
         .unwrap();
     let mut session = Session::new("format-review", "test");
+    session.created_at = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
     session.set_project_id_meta(project.id.to_string());
     session.set_workspace_path_meta(workspace.to_string_lossy());
     exchange(&mut session, ASK, FENCED);

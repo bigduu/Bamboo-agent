@@ -50,6 +50,37 @@ This endpoint is independent of `ticket_mutation` and `ticket_dispatch`: it
 does not change either flag or attach/import a Ticket scope. Session-list GETs
 remain read-only and include the real empty Supervisor after it is opened.
 
+### Ledger todos
+
+Check bootstrap for `ledger.todos.v1`. With verified owner access,
+`GET /api/v1/ledger/todos` combines global and project todos, including
+terminal records. Each item contains `record`, Markdown `body` and `synced`.
+Use `?summary=true` for the sidebar. This keeps `items` empty and returns
+the same `pending` count and `alerts` for active reminders due in the last
+two minutes. Deduplicate alerts by project key, record id and `at`.
+
+Create a todo via `POST /api/v1/ledger/records` with a title, `kind: "todo"`
+and either global scope or project scope with a project key. To edit, send
+`PATCH /api/v1/ledger/records/{id}?scope=global` or specify both
+`scope=project` and `project_key`. Send the latest `record.updated_at` as
+`expected_updated_at`. Reload on HTTP 409 before reapplying changes.
+
+- Use `confirm: true` with any edits to accept an extractor suggestion.
+  Unconfirmed suggestions stay out of reminder scheduling.
+- Supply an RFC3339 `due_at` and `reminder_lead_minutes` (0 to 525600)
+  for an alarm that follows deadline edits. Use `clear_due_at: true` to
+  clear the deadline and its relative alarm. Alternatively, `remind_at`
+  sets independent timestamps. An empty array clears the alarms.
+- Send `snooze_at` with an alert's exact timestamp to move just that alarm
+  to ten minutes from now. This turns a relative alarm into a fixed one.
+- Set `status` to `done` or `cancelled` to release schedules. Restoring
+  an active status schedules future occurrences again. DELETE cancels.
+
+Writes return the saved item. If `synced` is false, the record was saved
+but schedule reconciliation needs attention. Retry PATCH with only the latest
+revision. Synchronization checks schedule configuration and cannot guarantee
+that the user received a notification.
+
 ### Ledger change notifications
 
 Subscribe to one Ledger scope through the authenticated account SSE stream.
@@ -387,11 +418,54 @@ A match returns `revision` and a `candidate` containing the fixed procedure, its
 - `errors` counts actual format failures. `shadow_errors` counts failures remaining after locally removing a single JSON fence. Malformed JSON stays wrong. This measures format only.
 - `regressions` counts correct replies made incorrect by replay. `abstained` counts eligible exchanges the rule could not score.
 
-The server returns `{"candidate":null}` if there is no match or the snapshot is ineligible. Analysis requires completed text turns, at most 256 messages, 64 KiB of text per message and a 4 MiB replay snapshot. Ineligible messages, including tool calls and replies without final turn statistics, are excluded before scoring.
+The server returns `{"candidate":null}` if there is no match or the snapshot is ineligible. Analysis requires completed text turns, 2 to 2,048 messages, at most 64 KiB of text per message and a replay snapshot of at most 5 MiB. A turn may include complete tool batches with uniquely matched calls, ordered receipts and native lifecycle metadata. Tool outputs are never scored. Missing receipts, compressed steps or missing final statistics break adjacency.
 
 After reviewing the destination and rule, the owner can send `POST` to the same URL with only `{"revision":"<revision from GET>"}`. The server loads the session again, checks the revision and submits the fixed procedure to a validation-capable Jiandu plugin. A successful response contains `{"status":"pending","id":"<lesson id>"}`. No transcript or scores are sent. Repeating the request on the same snapshot does not add another observation. Confirmation, independent checks and rollout remain separate.
 
 A stale preview, unavailable scope, replay regression or unsupported plugin returns HTTP 409. Refresh the preview before retrying. A worker token cannot authorize either operation.
+
+#### Compare JSON fence errors across selected sessions
+
+Send `POST /api/v1/sessions/{session_id}/correction-recurrence` with `{"revision":"<revision from correction-shadow>","sessions":["another-root","one-more"]}`. The host owner chooses one to eight distinct other ordinary Roots in the same registered project, workspace and section. The server rejects a stale anchor, mixed scopes and duplicate attempts. The server rechecks peer scope and transcript revisions before returning results. This operation only returns counts and rates, with no provider call or memory write.
+
+The anchor session contributes no attempts. The latest qualifying correction defines the interval from the original request through the corrected reply. Peer turns completed strictly earlier enter `before`. Those starting strictly later enter `after`. Ties and intersecting turns enter `overlapping`. For peer sessions, `corrections` counts verified adjacent repair pairs and `training_turns` counts their distinct turns. Both sides of each pair are excluded from the periods. A correction must start strictly after the original reply finished. Ambiguous pairs and inconsistent completion times return HTTP 409.
+
+Each period uses the same `evaluated` denominator as single-session replay. It includes raw JSON containers, containers inside one recognized fence (`fenced`) and invalid JSON (`malformed`). `fence_rate` is `fenced / evaluated`, or `null` for an empty denominator. Scalars and unrelated requests contribute only to `abstained`. Only eligible completed turns enter the comparison. The selected sample describes recurrence and cannot establish whether a lesson caused a change.
+
+#### Review a possible correction across tool calls
+
+`GET /api/v1/sessions/{session_id}/correction-evidence` uses the same owner, session and workspace restrictions. It returns `{"candidate":null}` or a revision and the latest unambiguous mechanical change between adjacent completed turns. Inspect the two user messages at `request_index` and `correction_index` (zero-based positions in the persisted message list) before deciding whether the second request corrected the first. The response includes the destination and fixed rule, omitting transcripts, commands, filenames, hashes of the tests and tool output.
+
+To review earlier corrections, request `GET /api/v1/sessions/{session_id}/correction-evidence?offset=0&limit=10`. Supplying either paging parameter selects the list response. It contains `items` ordered newest first, each with its own `revision` and `candidate`. Use `next_offset` for the next page until it is null. The default page size is 10 and the maximum is 20. Offsets can move while a conversation changes. Select by revision for any subsequent operation. Refresh the page after changes to the conversation or its workspace. Older retained candidates follow the same consent and confirmation rules as the latest one.
+
+- `raw_json` requires identical JSON after removing one code fence as above. This review allows paraphrases. A wrapper change alone cannot establish user intent.
+- `go_repair` requires a host-recorded failing and passing `go test -json -count=1 .` pair in the second turn, a changed source snapshot, unchanged tests, one fixed regression and passing controls. The receipt must match the project, section, session generation, user message and ordered call IDs. `changed_files` counts distinct modified, added or deleted source paths in the supported flat package. A claimed success in chat is insufficient. Older receipts without a count are excluded.
+- `rust_repair` requires `cargo test --quiet --locked --offline --test regression -- --format pretty --test-threads=1` with a single library source `src/lib.rs`, `Cargo.toml`, `Cargo.lock` and `tests/regression.rs`.
+- `typescript_repair` requires `node --test --test-reporter=tap regression.test.ts` with one top-level TypeScript source and `regression.test.ts` on a Node runtime that supports TypeScript.
+
+The Rust and TypeScript adapters use the same scoped red-to-green checks as Go. They support small packages with a single source file, separate tests and passing controls. Rust requires a reported test failure. TypeScript requires an assertion failure. Changes to tests or manifests invalidate the comparison. The host observes commands already run through native tools and never runs a project to obtain evidence.
+
+Both actions use `POST` to the same resource. They are independent.
+
+1. Optional classification with `{"action":"classify","revision":"<revision>","send_user_text":true}` authorizes sending **both indexed user messages** (up to 512 UTF-8 bytes each) to the configured fast model, which may be remote. Avoid this action for sensitive text. The response gives `nominated`, `abstained` or `unavailable`. Only a label matching the mechanical change can be nominated. Local English or Chinese cues must also support removing JSON fences or repairing Go code and rerunning tests. Rust and TypeScript evidence is local only. Classification returns HTTP 409 before sending text for those kinds. Short paraphrases and other languages may be missed. The server discards stale responses and writes no lesson.
+2. If you independently agree with the interpretation, destination and rule, submit `{"action":"propose","revision":"<revision>","confirm":"go_repair"}` or set `confirm` to the exact previewed kind (`rust_repair`, `typescript_repair` or `raw_json`). This sends only the fixed procedure to Jiandu for pending review. It does not contact a model, confirm a lesson, add validation credit or install a skill.
+
+Refresh after HTTP 409. Evidence storage errors return HTTP 503. A successful repair alone cannot supply a denominator for recurrence.
+
+#### Compare repeat test failures
+
+Send `POST /api/v1/sessions/{session_id}/correction-recurrence` with `{"metric":"test_failure","revision":"<revision from correction-evidence>","sessions":["another-root"]}`. Use a saved Go, Rust or TypeScript repair with native receipts for both runs. The JSON comparison above remains the default when `metric` is omitted. Both modes share the same owner, scope, peer and timing restrictions.
+
+For each independent peer turn the server checks the first invocation of the exact runner command. Only a matching workspace, test files, manifest and set of test names can contribute. If that invocation was parallel or has no comparable receipt, the turn contributes to `abstained`. A later retry cannot replace it. Recognized repair pairs and the entire anchor conversation are excluded. This describes selected comparable attempts and cannot establish why a test failed.
+
+Each period reports `evaluated`, `recurrences` of the same failing test, `passed` suites and `other_failures`. The latter three counts sum to `evaluated`. The `failure_rate` is `recurrences / evaluated`, or null without comparable attempts. The server retains up to 64 native observations per session, using digests and runner identity without test names, output or source. Old sessions without observations cannot be backfilled from chat text. Missing anchor evidence returns HTTP 409.
+
+#### Review a validated Skill draft
+
+Use `GET /api/v1/sessions/{session_id}/correction-skill-draft` as the host owner to list applicable Jiandu procedures for the current input. Each entry in `items` has a title and an opaque revision. A procedure must be active, applicable, not withdrawn and at the `skill_ready` tier, which requires at least two positive checks, two negative checks and one regression check.
+
+Send `POST` to the same URL with `{"revision":"<selected revision>"}` to recheck the selection. A successful response includes the instruction-only `draft` (project, section, title, instruction and triggers) and `readiness` counts. Refresh after HTTP 409. A preview does not add evidence, install a Skill or change rollout.
+
 
 #### Read Output for a Selected Root Run
 

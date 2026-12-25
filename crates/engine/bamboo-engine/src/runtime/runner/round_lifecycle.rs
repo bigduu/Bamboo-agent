@@ -402,6 +402,16 @@ pub(super) fn request_tool_schemas_for_loading_mode<'a>(
         }
         projected.push(gateway);
     }
+    // Keep existing tools (including discovery, when still eligible)
+    // in place as the board becomes resident. Only reorder after filtering.
+    if session.kind == SessionKind::Root {
+        if let Some(index) = projected
+            .iter()
+            .position(|s| s.function.name == "team_board")
+        {
+            projected[index..].rotate_left(1);
+        }
+    }
     Cow::Owned(projected)
 }
 
@@ -764,7 +774,7 @@ async fn execute_observed_round(
             &preparation,
         )
     });
-    let (stream_output, llm_duration, prompt_tokens, completion, mut tool_dispatch) =
+    let ((stream_output, llm_duration, prompt_tokens, completion, mut tool_dispatch), retry_log) =
         match host_gold_attempt.as_ref() {
             Some(attempt) => {
                 bamboo_llm::provider::scope_main_dispatch(attempt.observer(), execution).await?
@@ -859,6 +869,7 @@ async fn execute_observed_round(
         })
     };
 
+    retry_log.finish(terminal_validation_error.is_none());
     let completion_tokens =
         estimate_completion_tokens(&stream_output.content, &stream_output.tool_calls);
     // Missing usage on these paths can hide reasoning spend. Keep reported
@@ -1304,6 +1315,54 @@ mod tests {
             mode,
         )
         .is_err());
+    }
+
+    #[test]
+    fn promoting_the_board_keeps_the_ordinary_tool_prefix() {
+        let catalog = ["Read", "SubAgent", "team_board", "Task", "WebFetch"].map(schema);
+        for mode in [
+            CapabilityLoadingMode::StickyFallback,
+            CapabilityLoadingMode::StickyFallbackForRootChat,
+        ] {
+            for discovery in [true, false] {
+                let mut root = Session::new("root", "model");
+                let project = |s: &Session| {
+                    request_tool_schemas_for_loading_mode(s, &catalog, mode, discovery).into_owned()
+                };
+                let before = project(&root);
+                assert!(!before.iter().any(|t| t.function.name == "team_board"));
+                root.agent_runtime_state
+                    .get_or_insert_default()
+                    .round
+                    .total_subagents_spawned = 1;
+                let after = project(&root);
+                let (board, prefix) = after.split_last().unwrap();
+                assert_eq!(board.function.name, "team_board");
+                assert_eq!(json!(prefix), json!(before));
+                assert_eq!(json!(board), json!(catalog[2]));
+                root.agent_runtime_state = None;
+                assert_eq!(json!(project(&root)), json!(before));
+            }
+        }
+    }
+
+    #[test]
+    fn promoting_the_last_discoverable_tool_still_retires_the_gateway() {
+        let catalog = ["team_board", "Task"].map(schema);
+        let mode = CapabilityLoadingMode::StickyFallback;
+        let mut root = Session::new("root", "model");
+        let before = request_tool_schemas_for_loading_mode(&root, &catalog, mode, true);
+        assert_eq!(before.len(), 2);
+        assert_eq!(
+            before[1].function.name,
+            bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME
+        );
+        root.agent_runtime_state
+            .get_or_insert_default()
+            .round
+            .total_subagents_spawned = 1;
+        let after = request_tool_schemas_for_loading_mode(&root, &catalog, mode, true);
+        assert_eq!(json!(after.as_ref()), json!([catalog[1], catalog[0]]));
     }
 
     #[test]

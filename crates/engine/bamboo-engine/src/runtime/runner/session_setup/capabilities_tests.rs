@@ -735,6 +735,20 @@ fn team_advice_is_for_the_current_ready_plan_and_exact_callable_surface() {
     cfg.team_recheck = reconsider_team(&session, &mut schedule);
     let note = hint(&session, &cfg, &tools).expect("two ready leaves");
     assert!(note.contains("SubAgent") && !note.contains("PRIVATE") && note.len() <= 256);
+    assert!(note.contains("row #1") && note.contains("row #2"));
+    assert!(note.contains("unassigned") && note.contains("reads"));
+    assert!(note.contains("requested or worthwhile"));
+    // The second leaf can move even when the first and both IDs stay put.
+    let mut reordered = session.clone();
+    reordered.task_list.as_mut().unwrap().items.insert(
+        1,
+        bamboo_domain::TaskItem {
+            id: "done".into(),
+            status: bamboo_domain::TaskItemStatus::Completed,
+            ..Default::default()
+        },
+    );
+    assert!(hint(&reordered, &cfg, &tools).is_none());
     assert!(reconsider_team(&session, &mut schedule).is_none());
     assert!(hint(&session, &cfg, &tools[..1]).is_none());
     assert!(hint(&session, &cfg, &tools[1..]).is_none());
@@ -748,6 +762,126 @@ fn team_advice_is_for_the_current_ready_plan_and_exact_callable_surface() {
     assert!(hint(&session, &cfg, &tools).is_none());
     session.task_list.as_mut().unwrap().session_id = "foreign".into();
     assert!(reconsider_team(&session, &mut schedule).is_none());
+}
+
+#[test]
+fn successful_reads_do_not_prove_a_plan_has_no_remaining_work() {
+    use bamboo_agent_core::{FunctionCall, Message, ToolCall};
+    use bamboo_domain::{TaskItem, TaskList};
+    let now = chrono::Utc::now();
+    let mut session = Session::new("parent", "test");
+    session.set_task_list(TaskList {
+        session_id: session.id.clone(),
+        created_at: now,
+        updated_at: now,
+        title: "private".into(),
+        items: ["a", "b"]
+            .map(|id| TaskItem {
+                id: id.into(),
+                ..Default::default()
+            })
+            .to_vec(),
+    });
+    let tools = [schema("Task", &[]), schema("SubAgent", &["chat"])];
+    let read = |file: &str| json!({"file_path":std::env::temp_dir().join(file)});
+    let call = |id: &str, name: &str, args: Value| ToolCall {
+        id: id.into(),
+        tool_type: "function".into(),
+        function: FunctionCall {
+            name: name.into(),
+            arguments: args.to_string(),
+        },
+    };
+    let receipt = |id: &str, name: &str, content: &str| {
+        let mut result = Message::tool_result(id, content);
+        result.metadata = Some(json!({"tool_name":name,"success":true}));
+        result
+    };
+    session.messages.extend([
+        Message::assistant(
+            "",
+            Some(vec![
+                call(
+                    "plan",
+                    "Task",
+                    json!({"tasks":[{"content":"a"},{"content":"b"}]}),
+                ),
+                call("one", "Read", read("left")),
+                call("two", "Read", read("right")),
+            ]),
+        ),
+        receipt("plan", "Task", "saved"),
+        receipt("one", "Read", "     1\tinput"),
+    ]);
+    // Directory entries and file lines have the same wire format. Even
+    // complete text does not assign the corresponding work to the parent.
+    for output in [
+        "",
+        "[Binary file omitted]",
+        "     1\tentry\n[TRUNCATED] More",
+        "     1\tentry/",
+        "     1\ttext",
+    ] {
+        session.messages.push(receipt("two", "Read", output));
+        let mut cfg = config(2);
+        let mut schedule = Default::default();
+        cfg.team_recheck = reconsider_team(&session, &mut schedule);
+        let note = team_advisory(
+            &session,
+            &cfg,
+            &tools,
+            &tools,
+            CapabilityLoadingMode::StickyFallback,
+        )
+        .expect("keep the one chance to suggest a real split");
+        assert!(note.contains("work left"));
+        assert!(output.is_empty() || !note.contains(output));
+        assert!(reconsider_team(&session, &mut schedule).is_none());
+        session.messages.pop();
+    }
+}
+
+#[test]
+fn past_spawn_does_not_add_parallel_work_to_a_single_step() {
+    let now = chrono::Utc::now();
+    let mut session = Session::new("parent", "test");
+    session
+        .agent_runtime_state
+        .get_or_insert_default()
+        .round
+        .total_subagents_spawned = 1;
+    session.set_task_list(bamboo_domain::TaskList {
+        session_id: session.id.clone(),
+        created_at: now,
+        updated_at: now,
+        title: "private".into(),
+        items: vec![bamboo_domain::TaskItem {
+            id: "only".into(),
+            ..Default::default()
+        }],
+    });
+    let mut schedule = Default::default();
+    assert!(reconsider_team(&session, &mut schedule).is_none());
+    session.set_root_orchestration_prompt_enabled(true);
+    let mut cfg = config(2);
+    cfg.team_recheck = reconsider_team(&session, &mut schedule);
+    let tools = [schema("Task", &[]), schema("SubAgent", &["chat"])];
+    let advised = |session: &Session, cfg: &AgentLoopConfig| {
+        team_advisory(
+            session,
+            cfg,
+            &tools,
+            &tools,
+            CapabilityLoadingMode::StickyFallback,
+        )
+        .is_some()
+    };
+    assert!(advised(&session, &cfg));
+    cfg.permission_mode = Some(PermissionMode::Plan);
+    assert!(!advised(&session, &cfg));
+    cfg.permission_mode = None;
+    session.set_root_orchestration_prompt_enabled(false);
+    assert!(!advised(&session, &cfg));
 }
 
 #[test]
@@ -784,6 +918,7 @@ fn active_and_pending_plan_recommends_only_the_independent_step() {
     };
     let note = hint(&session).expect("pending step can run alongside a local step");
     assert!(note.contains("#1") && note.contains("#3") && !note.contains("#2"));
+    assert!(note.contains("reads") && note.contains("owner"));
     assert!(!note.contains("private") && !note.contains("secret") && note.len() <= 256);
     assert!(reconsider_team(&session, &mut schedule).is_none());
     // A checkpoint can reorder a plan or retire the current local step
@@ -966,8 +1101,15 @@ fn prior_team_preserves_two_targets_with_board_and_discovery_guidance() {
         let text = view.routes.unwrap().content;
         assert!(text.contains("discover_capabilities"), "{text}");
         assert!(text.contains("The Host checks"), "{text}");
-        for target in targets {
-            assert!(text.contains(target), "{text}");
-        }
+        // Both candidates can have the same role. The first decision needs
+        // distinct copyable targets in launch order and the follow-up shape.
+        let (guide, roster) = text.split_once("Prior reusable_targets").unwrap();
+        assert!(!guide.contains("target="), "{text}");
+        assert!(roster.contains("target + message only"), "{text}");
+        let offered: Vec<_> = roster
+            .split_ascii_whitespace()
+            .filter_map(|item| item.strip_prefix("target="))
+            .collect();
+        assert_eq!(offered, targets);
     }
 }

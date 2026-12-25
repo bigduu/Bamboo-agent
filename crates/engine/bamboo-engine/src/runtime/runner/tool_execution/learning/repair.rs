@@ -1,13 +1,13 @@
-//! Observe one deliberately narrow red/green pattern. A case is a lead for
+//! Observe bounded native red/green runs. A case is a lead for
 //! later analysis, never a vote for a lesson. No command is run by this code.
 use super::*;
-use bamboo_domain::storage::{DerivedSessionScope, RepairCase};
+use bamboo_domain::storage::{DerivedSessionScope, RepairCase, RepairRunner, TestAttempt};
 use bamboo_tools::tools::exec_command::StartObserver;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
 use std::{collections::BTreeMap, io::Read, path::Path};
 
-const COMMAND: &str = "go test -json -count=1 .";
+mod native;
 type Hash = [u8; 32];
 
 mod writer;
@@ -20,12 +20,71 @@ fn hash(bytes: impl AsRef<[u8]>) -> Hash {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Snapshot {
     tests: Hash,
-    source: Hash,
+    source: BTreeMap<Hash, Hash>,
 }
 
-// Flat packages only. Refuse large trees, links, special files and incomplete
-// reads. Frame the file names and contents independently to avoid ambiguity.
-async fn snapshot(root: &Path) -> Option<Snapshot> {
+fn fingerprint(files: &BTreeMap<Hash, Hash>) -> Hash {
+    let mut digest = Sha256::new();
+    for (key, value) in files {
+        digest.update(key);
+        digest.update(value);
+    }
+    digest.finalize().into()
+}
+
+impl Snapshot {
+    fn changes_to(&self, next: &Self) -> Option<u16> {
+        let removed_or_modified = self
+            .source
+            .iter()
+            .filter(|(key, value)| next.source.get(*key) != Some(*value))
+            .count();
+        let added = next
+            .source
+            .keys()
+            .filter(|key| !self.source.contains_key(*key))
+            .count();
+        u16::try_from(removed_or_modified + added).ok()
+    }
+}
+
+fn source_name(name: &str, suffix: &str) -> bool {
+    name.strip_suffix(suffix).is_some_and(|stem| {
+        !stem.is_empty()
+            && !stem.starts_with('_')
+            && stem
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            && !stem.split(['_', '-']).any(|part| {
+                matches!(
+                    part,
+                    "test" | "tests" | "spec" | "fixture" | "fixtures" | "expected" | "golden"
+                )
+            })
+    })
+}
+
+// Keep mixed source/test modules out of these deliberately narrow adapters.
+// Only an integration target or a separate Node test file may define tests.
+fn plain_source(bytes: &[u8], runner: RepairRunner) -> bool {
+    if runner == RepairRunner::Go {
+        return true;
+    }
+    std::str::from_utf8(bytes).is_ok_and(|text| {
+        !text
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| {
+                matches!(
+                    word,
+                    "test" | "tests" | "describe" | "it" | "assert" | "assert_eq" | "assert_ne"
+                )
+            })
+    })
+}
+
+// Refuse large trees, links, special files and incomplete reads. Frame
+// file names and contents independently to avoid ambiguity.
+async fn snapshot(root: &Path, runner: RepairRunner) -> Option<Snapshot> {
     let root = root.to_owned();
     tokio::task::spawn_blocking(move || {
         let dir = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority()).ok()?;
@@ -33,21 +92,59 @@ async fn snapshot(root: &Path) -> Option<Snapshot> {
         let mut source = BTreeMap::new();
         let mut has_test = false;
         let mut remaining = 2 * 1024 * 1024u64;
+        let mut files = Vec::new();
         for (index, entry) in dir.entries().ok()?.enumerate() {
             if index >= 512 {
                 return None;
             }
             let name = entry.ok()?.file_name().into_string().ok()?;
-            let manifest = matches!(name.as_str(), "go.mod" | "go.sum");
-            // Golden files and nested testdata can change the oracle without
-            // changing a test function. Do not read arbitrary workspace files.
-            if name == ".git" && dir.symlink_metadata(&name).ok()?.is_dir() {
-                continue;
+            let meta = dir.symlink_metadata(&name).ok()?;
+            if meta.is_dir() {
+                match (runner, name.as_str()) {
+                    (_, ".git") | (RepairRunner::Rust, "target") => continue,
+                    (RepairRunner::Rust, "src" | "tests") => {
+                        for child in dir.open_dir(&name).ok()?.entries().ok()? {
+                            if files.len() >= usize::from(RepairCase::SNAPSHOT_FILE_LIMIT) {
+                                return None;
+                            }
+                            files.push(format!(
+                                "{name}/{}",
+                                child.ok()?.file_name().into_string().ok()?
+                            ));
+                        }
+                        continue;
+                    }
+                    _ => return None,
+                }
             }
-            if !manifest && (!name.ends_with(".go") || name.starts_with(['.', '_'])) {
-                return None;
-            }
-            if tests.len() + source.len() >= 128 || !dir.symlink_metadata(&name).ok()?.is_file() {
+            files.push(name);
+        }
+        if runner == RepairRunner::Rust
+            && !["Cargo.toml", "Cargo.lock", "src/lib.rs"]
+                .iter()
+                .all(|required| files.iter().any(|f| f == required))
+        {
+            return None;
+        }
+        for name in files {
+            // A single integration target or Node test file keeps test helpers,
+            // fixtures, and manifests out of the set of editable sources.
+            let (test, manifest) = match (runner, name.as_str()) {
+                (RepairRunner::Go, "go.mod" | "go.sum")
+                | (RepairRunner::Rust, "Cargo.toml" | "Cargo.lock")
+                | (RepairRunner::Typescript, "package.json" | "tsconfig.json") => (false, true),
+                (RepairRunner::Go, n) if n.ends_with(".go") && !n.starts_with(['.', '_']) => {
+                    (n.ends_with("_test.go"), false)
+                }
+                (RepairRunner::Rust, "tests/regression.rs")
+                | (RepairRunner::Typescript, "regression.test.ts") => (true, false),
+                (RepairRunner::Rust, "src/lib.rs") => (false, false),
+                (RepairRunner::Typescript, n) if source_name(n, ".ts") => (false, false),
+                _ => return None,
+            };
+            if tests.len() + source.len() >= usize::from(RepairCase::SNAPSHOT_FILE_LIMIT)
+                || !dir.symlink_metadata(&name).ok()?.is_file()
+            {
                 return None;
             }
             let mut bytes = Vec::new();
@@ -57,7 +154,13 @@ async fn snapshot(root: &Path) -> Option<Snapshot> {
                 .read_to_end(&mut bytes)
                 .ok()?;
             remaining = remaining.checked_sub(bytes.len() as u64)?;
-            let test = name.ends_with("_test.go");
+            if !test && !manifest && !plain_source(&bytes, runner) {
+                return None;
+            }
+            if name == "Cargo.toml" && std::str::from_utf8(&bytes).ok()?.contains("[[") {
+                // No custom test targets pointing at mutable sources.
+                return None;
+            }
             has_test |= test;
             let group = if test || manifest {
                 &mut tests
@@ -66,17 +169,13 @@ async fn snapshot(root: &Path) -> Option<Snapshot> {
             };
             group.insert(hash(name), hash(bytes));
         }
-        let fingerprint = |files: BTreeMap<Hash, Hash>| {
-            let mut digest = Sha256::new();
-            for (key, value) in files {
-                digest.update(key);
-                digest.update(value);
-            }
-            Hash::from(digest.finalize())
-        };
+        // A second source could be a mutable oracle imported by the test.
+        if runner != RepairRunner::Go && source.len() != 1 {
+            return None;
+        }
         (has_test && !source.is_empty()).then(|| Snapshot {
-            tests: fingerprint(tests),
-            source: fingerprint(source),
+            tests: fingerprint(&tests),
+            source,
         })
     })
     .await
@@ -91,6 +190,15 @@ struct Suite {
 }
 
 impl Suite {
+    fn identity(&self) -> Hash {
+        let mut digest = Sha256::new();
+        digest.update(self.package);
+        for name in self.results.keys() {
+            digest.update(name);
+        }
+        digest.finalize().into()
+    }
+
     fn repaired_by(&self, next: &Self, before: &Snapshot, after: &Snapshot) -> bool {
         self.failure.is_some()
             && next.failure.is_none()
@@ -109,9 +217,12 @@ struct Event {
     test: Option<String>,
 }
 
-fn suite(output: &str, exit_code: i32) -> Option<Suite> {
+fn suite(output: &str, exit_code: i32, runner: RepairRunner) -> Option<Suite> {
     if output.len() > 128 * 1024 {
         return None;
+    }
+    if runner != RepairRunner::Go {
+        return native::parse(output, exit_code, runner);
     }
     let mut package = None;
     let mut results = BTreeMap::new();
@@ -168,6 +279,7 @@ pub(super) struct Failure {
 
 #[derive(Clone, Debug)]
 pub(in crate::runtime::runner::tool_execution) struct Attempt {
+    runner: RepairRunner,
     binding: Binding,
     task: Hash,
     authorized: OnceLock<Snapshot>,
@@ -183,16 +295,18 @@ impl StartObserver for Attempt {
         command: &str,
         directory: &Path,
     ) {
-        if command == COMMAND
+        if command == self.runner.command()
             && !ctx.plan_read_only
             && ctx.session_id() == Some(self.caller.session_id.as_str())
             && ctx.executing_caller.as_deref() == Some(&self.caller)
             && hash(ctx.tool_call_id.as_bytes()) == self.call
             && directory == self.binding.workspace
         {
-            if let Ok(Some(snapshot)) =
-                tokio::time::timeout(std::time::Duration::from_millis(150), snapshot(directory))
-                    .await
+            if let Ok(Some(snapshot)) = tokio::time::timeout(
+                std::time::Duration::from_millis(150),
+                snapshot(directory, self.runner),
+            )
+            .await
             {
                 let _ = self.authorized.set(snapshot);
             }
@@ -209,12 +323,6 @@ fn task(session: &Session) -> Option<Hash> {
     Some(hash(&input.id))
 }
 
-fn supported(args: &serde_json::Value) -> bool {
-    args["cmd"] == COMMAND
-        && (args["workdir"].is_null() || args["workdir"] == ".")
-        && (args["interactive"].is_null() || args["interactive"] == false)
-}
-
 impl Learning {
     pub(in crate::runtime::runner::tool_execution) async fn begin_repair(
         session: &Session,
@@ -222,17 +330,19 @@ impl Learning {
         tools: &dyn ToolExecutor,
         call: &bamboo_agent_core::tools::ToolCall,
     ) -> Option<Arc<Attempt>> {
-        if !call.function.arguments.contains(COMMAND)
+        if call.function.name != "exec_command"
             || config.project_dream_store.is_none()
             || !session.allows_model_tool_execution("memory")
             || tools.exact_tool_owner("memory").is_none()
-            || !supported(&serde_json::from_str(&call.function.arguments).ok()?)
         {
             return None;
         }
+        let runner =
+            RepairRunner::from_input(&serde_json::from_str(&call.function.arguments).ok()?)?;
         let binding = Binding::current(session, config).await?;
         let task = task(session)?;
         Some(Arc::new(Attempt {
+            runner,
             binding,
             task,
             authorized: OnceLock::new(),
@@ -253,7 +363,7 @@ impl Learning {
         let captured = attempt.authorized.get()?;
         let tool = outcome.portable_tool.as_ref()?;
         if tool.execution_name() != "exec_command"
-            || !supported(tool.input())
+            || RepairRunner::from_input(tool.input()) != Some(attempt.runner)
             || !outcome.post_tool_hook_eligible
             || outcome.rejected_before_dispatch
             || outcome.managed_running_violation
@@ -291,10 +401,10 @@ impl Learning {
         {
             return None;
         }
-        let current = suite(response["output"].as_str()?, exit_code)?;
+        let current = suite(response["output"].as_str()?, exit_code, attempt.runner)?;
         if &tokio::time::timeout(
             std::time::Duration::from_millis(150),
-            snapshot(&binding.workspace),
+            snapshot(&binding.workspace, attempt.runner),
         )
         .await
         .ok()??
@@ -302,20 +412,67 @@ impl Learning {
         {
             return None;
         }
-        if current.failure.is_some() {
+        let scope = DerivedSessionScope::for_session(session)?;
+        let storage = config.storage.clone()?;
+        let project = binding.project.clone();
+        let record = TestAttempt {
+            runner: attempt.runner,
+            section: binding.section.as_ref().map(|s| hash(s.as_str())),
+            workspace: hash(path),
+            task: attempt.task,
+            call: attempt.call,
+            tests: captured.tests,
+            suite: current.identity(),
+            failure: current.failure,
+        };
+        let case = if current.failure.is_some() {
             self.repair = Some(Box::new(Failure {
                 attempt,
                 suite: current,
             }));
-            return Some(());
-        }
-        let red = prior?;
+            None
+        } else {
+            prior.and_then(|red| Self::repair_case(*red, &attempt, &current, captured))
+        };
+        let admitted = self.repair.is_some() || case.is_some();
+        // One queue slot per invocation. A missing or corrupt attempts file
+        // must never prevent publication of a verified repair.
+        writer::submit(async move {
+            if let Some(case) = case {
+                if let Err(error) = storage
+                    .save_repair_case(&scope, project.as_str(), case)
+                    .await
+                {
+                    tracing::warn!(kind=?error.kind(),"could not persist repair case");
+                }
+            }
+            if let Err(error) = storage
+                .save_test_attempt(&scope, project.as_str(), record)
+                .await
+            {
+                tracing::warn!(kind=?error.kind(),"could not persist test attempt");
+            }
+        })
+        .await;
+        admitted.then_some(())
+    }
+
+    fn repair_case(
+        red: Failure,
+        attempt: &Attempt,
+        current: &Suite,
+        captured: &Snapshot,
+    ) -> Option<RepairCase> {
+        let binding = &attempt.binding;
         let before = red.attempt;
         let failed = before.authorized.get()?;
-        if before.binding != *binding
+        if before.runner != attempt.runner
+            || (attempt.runner != RepairRunner::Go
+                && !failed.source.keys().eq(captured.source.keys()))
+            || before.binding != *binding
             || before.task != attempt.task
             || before.call == attempt.call
-            || !red.suite.repaired_by(&current, failed, captured)
+            || !red.suite.repaired_by(current, failed, captured)
         {
             return None;
         }
@@ -329,45 +486,35 @@ impl Learning {
         let controls: Hash = controls.finalize().into();
         let section = binding.section.as_ref().map(|s| hash(s.as_str()));
         let tests = captured.tests;
-        let after = captured.source;
+        let before_source = fingerprint(&failed.source);
+        let after = fingerprint(&captured.source);
         let evidence = hash(
             [
                 hash(binding.project.as_str()),
                 section.unwrap_or_default(),
                 current.package,
                 tests,
-                failed.source,
+                before_source,
                 after,
                 regression,
                 controls,
             ]
             .concat(),
         );
-        let case = RepairCase {
+        Some(RepairCase {
+            runner: attempt.runner,
             evidence,
             task: attempt.task,
             section,
             tests,
-            before: failed.source,
+            before: before_source,
             after,
+            changed_files: Some(failed.changes_to(captured)?),
             regression,
             controls,
             failed_call: before.call,
             passed_call: attempt.call,
-        };
-        let scope = DerivedSessionScope::for_session(session)?;
-        let storage = config.storage.clone()?;
-        let project = binding.project.clone();
-        writer::submit(async move {
-            if let Err(error) = storage
-                .save_repair_case(&scope, project.as_str(), case)
-                .await
-            {
-                tracing::warn!(kind=?error.kind(),"could not persist repair case");
-            }
         })
-        .await;
-        Some(())
     }
 }
 

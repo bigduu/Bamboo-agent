@@ -225,6 +225,17 @@ impl InitialRequestBudget {
             observation.diagnostic.error_id = Some(self.diagnostic_id);
         }
         let d = &observation.diagnostic;
+        if matches!(
+            d.stop_reason,
+            Some(
+                RequestStopReason::AttemptsExhausted
+                    | RequestStopReason::TimeBudgetExhausted
+                    | RequestStopReason::RetryDelayExceedsBudget
+                    | RequestStopReason::RetryDelayTooLarge
+            )
+        ) {
+            super::scope::retry_exhausted();
+        }
         if let Some(summary) = public_summary(d) {
             let _ = INITIAL_HTTP_RETRY_OBSERVER.try_with(|observer| {
                 if let Ok(mut terminal) = observer.terminal_diagnostic.lock() {

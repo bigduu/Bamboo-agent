@@ -159,6 +159,57 @@ async fn unavailable_desktop_runtime_does_not_block_memory_but_changed_files_do(
 }
 
 #[actix_web::test]
+async fn managed_nova_single_server_leaves_an_independent_legacy_id_alone() {
+    use bamboo_plugin::PluginInstaller;
+
+    let dir = tempfile::tempdir().unwrap();
+    let state = isolated_state(dir.path()).await;
+    let external: McpServerConfig = serde_json::from_value(serde_json::json!({
+        "id":"nova-chrome-devtools", "enabled":false,
+        "transport":{"type":"stdio", "command":"my-independent-command"}
+    }))
+    .unwrap();
+    state
+        .config
+        .write()
+        .await
+        .mcp
+        .servers
+        .push(external.clone());
+    let source = dir.path().join("nova");
+    tokio::fs::create_dir_all(&source).await.unwrap();
+    tokio::fs::write(
+        source.join("plugin.json"),
+        serde_json::json!({
+            "id":"nova", "name":"Nova", "version":"1.0.0",
+            "provides":{"mcp_servers":[{"id":"nova",
+                "transport":{"type":"stdio","command":"/missing-nova-fixture","args":["mcp"]}}]}
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    release("nova")
+        .ensure(&state, PluginSourceInput::LocalDir(source))
+        .await
+        .unwrap();
+    let installer = ServerPluginInstaller::new(state.clone());
+    assert_eq!(
+        installer.list().await.unwrap()[0].registered.mcp_server_ids,
+        ["nova"]
+    );
+    let servers = state.config.read().await.mcp.servers.clone();
+    let desktop = servers.iter().find(|s| s.id == "nova").unwrap();
+    assert!(Release::nova_servers_match(
+        &servers,
+        std::slice::from_ref(desktop)
+    ));
+    installer.uninstall("nova").await.unwrap();
+    assert_eq!(state.config.read().await.mcp.servers, [external]);
+    state.shutdown().await;
+}
+
+#[actix_web::test]
 async fn disabled_mcp_untracked_directory_and_shutdown_skip_before_download() {
     let dir = tempfile::tempdir().unwrap();
     let state = isolated_state(dir.path()).await;
@@ -166,7 +217,7 @@ async fn disabled_mcp_untracked_directory_and_shutdown_skip_before_download() {
     let unavailable = PluginSourceInput::LocalDir(dir.path().join("missing-source"));
     state.config.write().await.mcp.servers.push(
         serde_json::from_value(serde_json::json!({
-            "id":"nova-chrome-devtools", "enabled":false,
+            "id":"nova", "enabled":false,
             "transport":{"type":"stdio", "command":"never-start"}
         }))
         .unwrap(),
@@ -188,6 +239,86 @@ async fn disabled_mcp_untracked_directory_and_shutdown_skip_before_download() {
     assert!(!plugins.join("installed.json").exists());
     assert!(!plugins.join("nova").exists());
     state.shutdown().await;
+}
+
+#[test]
+fn skipping_headless_first_install_wait_requires_an_explicit_opt_in() {
+    assert!(headless_readiness(None).is_some());
+    assert!(headless_readiness(Some("")).is_some());
+    assert!(headless_readiness(Some("unknown")).is_some());
+    assert!(headless_readiness(Some("background")).is_none());
+}
+
+#[actix_web::test]
+async fn headless_waits_for_first_install_but_not_a_siblings_refresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = isolated_state(dir.path()).await;
+    let source = dir.path().join("connector");
+    tokio::fs::create_dir_all(&source).await.unwrap();
+    tokio::fs::write(
+        source.join("plugin.json"),
+        r#"{"id":"jiandu","name":"jiandu","version":"1.0.0","provides":{}}"#,
+    )
+    .await
+    .unwrap();
+    release("jiandu")
+        .ensure(&state, PluginSourceInput::LocalDir(source))
+        .await
+        .unwrap();
+
+    let ready = headless_readiness(None).unwrap();
+    let jiandu = ready.token();
+    let nova = ready.token();
+    ready.close();
+    let (refresh_started, refresh) = tokio::sync::oneshot::channel();
+    let (install_started, install) = tokio::sync::oneshot::channel();
+    let (finish, pending) = tokio::sync::oneshot::channel();
+    let host = state.clone();
+    *state.boot_reconcile_services_handle.lock().await = Some(tokio::spawn(async move {
+        tokio::join!(
+            reconcile(
+                &host,
+                Some(release("jiandu").into()),
+                Some(jiandu),
+                async move |_, _| {
+                    refresh_started.send(()).unwrap();
+                    std::future::pending().await
+                }
+            ),
+            reconcile(
+                &host,
+                Some(release("nova").into()),
+                Some(nova),
+                async move |_, _| {
+                    install_started.send(()).unwrap();
+                    pending.await.unwrap();
+                    Err(PluginError::Npm("fixture unavailable".into()))
+                }
+            ),
+        );
+    }));
+
+    let limit = Duration::from_secs(5);
+    tokio::time::timeout(limit, async {
+        refresh.await.unwrap();
+        install.await.unwrap();
+        assert_eq!(ready.len(), 1, "only the first install gates dispatch");
+        finish.send(()).unwrap();
+        ready.wait().await;
+    })
+    .await
+    .expect("npm refresh blocked the first turn");
+    assert!(!state
+        .boot_reconcile_services_handle
+        .lock()
+        .await
+        .as_ref()
+        .unwrap()
+        .is_finished());
+    tokio::time::timeout(limit, state.shutdown())
+        .await
+        .expect("shutdown must cancel a pending refresh");
+    assert!(state.boot_reconcile_services_handle.lock().await.is_none());
 }
 
 #[actix_web::test]
@@ -370,7 +501,13 @@ async fn live_npm_bootstrap_installs_verified_plugins_and_removes_managed_bundle
         }
         installer.uninstall(release.id).await.unwrap();
         assert!(!entry.plugin_dir.exists());
-        reconcile(&state, Some(release.clone().into())).await;
+        reconcile(
+            &state,
+            Some(release.clone().into()),
+            None,
+            official_npm::latest,
+        )
+        .await;
         assert!(!entry.plugin_dir.exists());
         let reinstalled =
             crate::plugin_source::install_server_plugin_from_source_with_event_sink_grants(

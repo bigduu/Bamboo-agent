@@ -626,14 +626,12 @@ impl Tool for TaskTool {
 
     fn description(&self) -> &str {
         concat!(
-            "Manage the current plan. ",
-            "Send one of updates, tasks or replan. ",
-            "Replan inserts steps with content or changes approach, priority, phase, dependsOn or parentId on pending or blocked steps. ",
+            "Plan with updates, tasks or replan (one per call). ",
+            "Replan inserts steps with content or edits pending/blocked steps' approach, priority, phase, dependsOn or parentId. ",
             "Preserve outcome, criteria and active or completed work. ",
-            "Choose a suitable method. ",
-            "A reusable workflow is optional. ",
-            "Group via parentId. ",
-            "Keep dependsOn acyclic. ",
+            "Reusable workflows are optional. ",
+            "Group via parentId. Keep dependsOn acyclic. ",
+            "If requested or worth the overhead, delegate when allowed before reading assigned inputs. ",
             "Start only ready steps, one local step in_progress. ",
             "Completion needs all verified criteriaMet. ",
             "Host observations verify delivery.",
@@ -743,6 +741,16 @@ impl Tool for TaskTool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_input_ownership_is_visible_before_the_first_plan_update() {
+        let tool = TaskTool::new();
+        let description = tool.description();
+        assert!(description.contains("before reading"));
+        assert!(description.contains("worth the overhead"));
+        assert!(description.contains("when allowed"));
+        assert!(description.contains("verified criteriaMet"));
+    }
 
     #[tokio::test]
     async fn task_execute_accepts_tasks_payload() {

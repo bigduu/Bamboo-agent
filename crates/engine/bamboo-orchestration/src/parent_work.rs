@@ -101,14 +101,19 @@ pub struct TeamOpportunity {
     work: ParentWork,
     pub pending_step: usize,
     pub running_step: Option<usize>,
+    /// A second candidate for a separate owner, never an ownership claim.
+    pub other_pending_step: Option<usize>,
 }
 
 impl TeamOpportunity {
     fn select(tasks: &[TaskItem], observe: impl FnMut(&str)) -> Option<Self> {
         let graph = TaskGraph::new(tasks);
         let work = select_and_observe(tasks, &graph, observe)?;
-        let first = work.ready_task_ids.first()?;
-        let pending_step = tasks.iter().position(|item| &item.id == first)? + 1;
+        let ready_step = |rank: usize| {
+            let id = work.ready_task_ids.get(rank)?;
+            Some(tasks.iter().position(|item| &item.id == id)? + 1)
+        };
+        let pending_step = ready_step(0)?;
         // A group can be in progress because of its only child. A held or
         // dependent step cannot provide the other side of a parallel split.
         let running_step = tasks
@@ -120,15 +125,28 @@ impl TeamOpportunity {
                         .is_some_and(|state| state.executable())
             })
             .map(|index| index + 1);
+        // Bind both advertised positions to the snapshot checked by still_matches.
+        let other_pending_step = if running_step.is_none() {
+            ready_step(1)
+        } else {
+            None
+        };
         Some(Self {
             work,
             pending_step,
             running_step,
+            other_pending_step,
         })
     }
 
     pub fn still_matches(&self, tasks: &[TaskItem]) -> bool {
         Self::select(tasks, |_| {}).as_ref() == Some(self)
+    }
+
+    /// The plan can show independent work. A tool receipt alone cannot
+    /// establish which step was covered or whether it was completed.
+    pub fn warrants_advice(&self, orchestration_selected: bool) -> bool {
+        orchestration_selected || self.work.ready_count > 1 || self.running_step.is_some()
     }
 }
 
@@ -145,17 +163,17 @@ impl TeamSchedule {
     pub fn reconsider(
         &mut self,
         tasks: &[TaskItem],
-        team_active: bool,
+        orchestration_selected: bool,
         release: Option<&str>,
     ) -> Option<ParentWork> {
-        self.opportunity(tasks, team_active, release)
+        self.opportunity(tasks, orchestration_selected, release)
             .map(|item| item.work)
     }
 
     pub fn opportunity(
         &mut self,
         tasks: &[TaskItem],
-        team_active: bool,
+        orchestration_selected: bool,
         release: Option<&str>,
     ) -> Option<TeamOpportunity> {
         let released = release.is_some_and(|id| self.last_release.as_deref() != Some(id));
@@ -166,9 +184,8 @@ impl TeamSchedule {
         let proposal = TeamOpportunity::select(tasks, |id| {
             ready.insert(id.to_owned());
         })
-        .filter(|item| {
-            item.work.ready_count > 1 || item.running_step.is_some() || team_active || released
-        });
+        // A release can refresh an existing split, but cannot create work.
+        .filter(|item| item.warrants_advice(orchestration_selected));
         // An unchanged pending leaf can first become parallel when another
         // step starts. Only suppress opportunities that were already eligible.
         if proposal.is_none() {
@@ -263,6 +280,47 @@ mod tests {
         assert!(TeamSchedule::default()
             .reconsider(&[task("solo")], false, None)
             .is_none());
+    }
+
+    #[test]
+    fn a_release_alone_is_not_a_parallel_split() {
+        let mut schedule = TeamSchedule::default();
+        let mut plan = [task("finish"), task("check")];
+        plan[1].status = TaskItemStatus::Completed;
+        assert!(schedule.opportunity(&plan, false, Some("done")).is_none());
+        plan[1].status = TaskItemStatus::InProgress;
+        assert!(schedule.opportunity(&plan, false, Some("done")).is_some());
+        assert!(schedule.opportunity(&plan, false, Some("done")).is_none());
+        assert!(schedule
+            .opportunity(&plan, false, Some("another"))
+            .is_some());
+    }
+
+    #[test]
+    fn split_uses_ready_priority_order_and_preserves_an_active_owner() {
+        let mut plan = ["local", "join", "delegate"].map(task);
+        plan[1].depends_on = vec!["local".into(), "delegate".into()];
+        plan[2].priority = TaskPriority::Critical;
+        let select = |tasks: &[TaskItem]| {
+            TeamSchedule::default()
+                .opportunity(tasks, true, None)
+                .unwrap()
+        };
+        let split = select(&plan);
+        assert_eq!(split.pending_step, 3);
+        assert_eq!(split.other_pending_step, Some(1));
+        assert_eq!(split.running_step, None);
+        plan.swap(0, 1);
+        assert!(!split.still_matches(&plan));
+        plan[1].status = TaskItemStatus::InProgress;
+        let active = select(&plan);
+        assert_eq!(active.pending_step, 3);
+        assert_eq!(active.other_pending_step, None);
+        assert_eq!(active.running_step, Some(2));
+        plan[1].status = TaskItemStatus::Completed;
+        let single = select(&plan);
+        assert_eq!(single.other_pending_step, None);
+        assert_eq!(single.running_step, None);
     }
 
     #[test]

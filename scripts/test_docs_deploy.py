@@ -133,6 +133,22 @@ class Docs(unittest.TestCase):
                                 f"repos/{deploy.REPO}/actions/artifacts/777/zip", "--allow-escape-sequences"])
         stdout.write(self.transport.read_bytes())
 
+    def test_batch_documents_use_the_direct_parent_only(self):
+        others = self.routes[f"commits/{CUT}/pulls?per_page=100"]
+        others.append(pr("dev", DEV, CUT, "feature/member", "7" * 40))
+        with self.assertRaisesRegex(ValueError, "Ambiguous"):
+            deploy.promotion(MAIN)
+        self.feature["head"]["ref"] = "bamboo/batch/" + "a" * 64
+        self.git[("show", "-s", "--format=%P", HEAD)] = " ".join([DEV, "7" * 40, "8" * 40])
+        self.assertEqual(deploy.promotion(MAIN)[0], self.feature)
+        others.append(pr("dev", DEV, CUT, "feature/unrelated", "9" * 40))
+        with self.assertRaisesRegex(ValueError, "Unrelated"):
+            deploy.promotion(MAIN)
+        others.pop()
+        others.append(deepcopy(self.feature))
+        with self.assertRaisesRegex(ValueError, "Expected one"):
+            deploy.promotion(MAIN)
+
     def test_exact_tar_from_original_attempt_survives_later_partial_rerun(self):
         # Actions presents a synthetic job for the reused execution in the latest attempt.
         self.job.update(id=903, run_attempt=2)

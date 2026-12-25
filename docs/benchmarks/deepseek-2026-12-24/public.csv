@@ -1,0 +1,7 @@
+suite,task,task_sha256,arch,budget_s,max_requests,exit,seconds,reference,checks,reward_valid,reward,requests,tokens
+TB4.1,wal-recovery-ordering,7d8d20971c4db6fef99952aefbae0655b977c8ce55c3ac91ad656bd022c69543,arm64,900,60,0,302.142,3/3 + 10 x 97/97,3/3 + 10 x 97/97,True,1,17,662472
+TB4.1,session-window-debug,638c00fd438a0289ba75f6bc536861831f4a8eab2b85064064038e1bcc91cfbb,arm64,28800,160,0,750.101,9/9,9/9,True,1,14,966550
+FH1.1,log-summary-date-ranges,27b074a2f10fff7606e096f3abd8dced418ad8fda0f53d88acbe477f2d9ceaf6,amd64-emulation,900,160,0,56.698,2/2,2/2,True,1,5,74808
+FH1.1,regex-log,802c16cfd132e6c457529cb864be5a757c1b23b6cadc57f2d01983cb0110292a,amd64-emulation,900,160,0,270.669,1/1,1/1,True,1,11,309067
+FH1.1,cancel-async-tasks,a3d048d351136e48070696cda8bb79660dfd74db1fea3b6da88559f0332699c1,amd64-emulation,900,160,0,104.972,6/6,6/6,True,1,4,61473
+FH1.1,fix-git,16948b980df9d96de616a205f5acca1c5d395de83ff4f8ffabcafacb93226f2e,amd64-emulation,900,160,0,67.722,2/2,2/2,True,1,7,93786
