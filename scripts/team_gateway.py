@@ -1,5 +1,6 @@
 """Per-trial loopback meter for OpenAI Chat Completions, including auxiliary calls."""
 
+import hashlib
 import http.client
 import json
 import secrets
@@ -12,7 +13,7 @@ from types import SimpleNamespace
 from typing import Optional
 from urllib.parse import urlsplit
 
-from team_evidence import root_notices
+from team_evidence import digest, root_notices
 
 
 @dataclass(frozen=True)
@@ -24,12 +25,52 @@ class Call:
     cached_tokens: Optional[int] = None
 
 
-def usage(line, routes):
+class OutputLimit:
+    """Bind the provider terminal reason to one tool receipt and exact answer."""
+
+    def __init__(self, message):
+        self.answer = hashlib.sha256()
+        self.reason = None
+        messages = message.get("messages") or []
+        self.receipt = next((
+            m.get("tool_call_id") for m in reversed(messages)
+            if isinstance(m, dict) and m.get("role") in ("tool", "assistant")
+        ), None) if isinstance(messages, list) else None
+
+    def observe(self, chunk):
+        if not self.receipt or not isinstance(chunk, dict):
+            return
+        choices = chunk.get("choices")
+        if not choices:
+            return
+        if not isinstance(choices, list) or len(choices) != 1 or not isinstance(choices[0], dict):
+            self.receipt = None
+            return
+        choice = choices[0]
+        delta = choice.get("delta") or choice.get("message") or {}
+        if not isinstance(delta, dict) or delta.get("tool_calls"):
+            self.receipt = None
+            return
+        if isinstance(delta.get("content"), str):
+            self.answer.update(delta["content"].encode())
+        if choice.get("finish_reason"):
+            self.reason = choice["finish_reason"]
+
+    def key(self):
+        if self.reason == "length" and isinstance(self.receipt, str) and self.receipt:
+            return digest(self.receipt), self.answer.digest()
+
+
+def usage(line, routes, limit=None):
     # The final usage trailer is cumulative. Never sum intermediate chunks.
     try:
         chunk = json.loads(line.removeprefix(b"data:").strip())
     except (ValueError, UnicodeError):
+        if limit:
+            limit.receipt = None
         return None, None
+    if limit:
+        limit.observe(chunk)
     if isinstance(chunk, dict) and isinstance(chunk.get("model"), str):
         routes.add(chunk["model"])
     if not isinstance(chunk, dict) or not isinstance(chunk.get("usage"), dict):
@@ -74,6 +115,7 @@ class Meter:
         self.root_prompt = None
         self.last_root_index = -1
         self.last_root_notices = None
+        self.limited = set()
 
     @property
     def calls(self):
@@ -85,6 +127,7 @@ class Meter:
             # Never extend CLI wall time, retry, or invent a missing response.
             self.lock.wait_for(lambda: not self.pending, timeout=drain_seconds)
             return SimpleNamespace(
+                limited=frozenset(self.limited),
                 root_notices=(
                     self.last_root_notices if self.last_root_index >= 0
                     and self.observations[self.last_root_index].status == 200 else None
@@ -121,7 +164,7 @@ class Meter:
 
     @contextmanager
     def listen(self):
-        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        with ThreadingHTTPServer(("127.0.0.1", 0), getattr(self, "handler", Handler)) as server:
             server.meter = self
             thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
             thread.start()
@@ -148,11 +191,17 @@ class Handler(BaseHTTPRequestHandler):
     def authorized(self):
         return self.headers.get("Authorization") == "Bearer " + self.server.meter.token
 
-    def publish(self, index, measurement, routes):
+    def publish(self, index, measurement, routes, limit=None):
+        if limit and limit.key():
+            with self.server.meter.lock:
+                self.server.meter.limited.add(limit.key())
         counts, cached_tokens = measurement
         self.server.meter.observe(
             index, counts=counts, cached_tokens=cached_tokens, models=tuple(sorted(routes))
         )
+
+    def request_body(self, size):
+        return self.rfile.read(size)
 
     def do_POST(self):
         meter = self.server.meter
@@ -162,7 +211,7 @@ class Handler(BaseHTTPRequestHandler):
             size = int(self.headers.get("Content-Length", "0"))
             if not 0 < size <= 8 * 1024 * 1024:
                 return self.send_error(413)
-            body = self.rfile.read(size)
+            body = self.request_body(size)
             message = json.loads(body)
         except ValueError:
             return self.send_error(400)
@@ -206,9 +255,10 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             sent = True
             routes = set()
+            limit = OutputLimit(message)
             if not message.get("stream") and "text/event-stream" not in media_type.lower():
                 payload = reply.read()
-                self.publish(index, usage(payload, routes), routes)
+                self.publish(index, usage(payload, routes, limit), routes, limit)
                 self.wfile.write(payload)
                 return
 
@@ -224,11 +274,11 @@ class Handler(BaseHTTPRequestHandler):
                     payload = b"\n".join(data)
                     data.clear()
                     if payload.strip() == b"[DONE]":
-                        self.publish(index, final, routes)
+                        self.publish(index, final, routes, limit)
                         if connected:
                             self.wfile.write(line)
                         return
-                    final = usage(payload, routes)
+                    final = usage(payload, routes, limit)
                 if connected:
                     try:
                         self.wfile.write(line)

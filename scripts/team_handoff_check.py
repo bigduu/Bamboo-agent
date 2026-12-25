@@ -19,6 +19,7 @@ class Provider(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = request["messages"]
         reply = self.answer(messages) if request.get("tools") else "{}"
+        reply, reason = self.response(reply)
         tool = isinstance(reply, list)
         delta = {"tool_calls": reply} if tool else {"content": reply}
         self.send_response(200)
@@ -26,10 +27,13 @@ class Provider(BaseHTTPRequestHandler):
         self.end_headers()
         self.chunk(dict(index=0, delta=dict(role="assistant", **delta), finish_reason=None))
         self.chunk(
-            dict(index=0, delta={}, finish_reason="tool_calls" if tool else "stop"),
+            dict(index=0, delta={}, finish_reason=reason),
             usage=dict(prompt_tokens=3, completion_tokens=1, total_tokens=4),
         )
         self.wfile.write(b"data: [DONE]\n\n")
+
+    def response(self, reply):
+        return reply, "tool_calls" if isinstance(reply, list) else "stop"
 
     def chunk(self, choice, **fields):
         body = dict(id="chatcmpl-test", model="fixture", created=100,

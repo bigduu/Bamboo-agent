@@ -5671,11 +5671,8 @@ async fn run_pipeline_inner(
                         .with_reasoning_signature(reasoning_signature),
                     stream_output.visible_message,
                 );
-                // Worker transcripts and private drafts have separate delivery contracts.
-                if session.kind == bamboo_domain::SessionKind::Root
-                    && !delivery.private_reply
-                    && llm_output.output_truncated
-                {
+                // Preserve the provider stop reason on public worker answers too.
+                if !delivery.private_reply && llm_output.output_truncated {
                     assistant.metadata = Some(serde_json::json!({"output_truncated": true}));
                 }
                 if buffer_acceptance {

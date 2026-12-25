@@ -860,6 +860,49 @@ successfully when the control passes, the second run isolates the east error
 and both runs have full handoff evidence. Scripted usage numbers exercise
 metering only. They are unsuitable for measuring model cost or quality.
 
+### Controlled multi-agent faults
+
+Run the local provider with a trusted native CLI. Each seed runs nine
+independent sessions. The scripted Root always returns the answer key,
+even when a member makes an error. This isolates attribution from final
+answer quality. The CLI runs actual SubAgent, Read, wait, resume and
+persistence paths. No external provider account is needed.
+
+```sh
+python3 -B scripts/team_fault_benchmark.py --binary /path/to/bamboo \
+  --output trials.jsonl --jobs 3 --seeds 11 12 13 14 --require-limit-warning
+python3 -B scripts/team_fault_benchmark.py --replay trials.jsonl --require-limit-warning
+```
+
+The output path must be new. Replay recomputes predictions from recorded
+observations without running the CLI. Omit the warning gate for binaries
+predating native output-limit warnings.
+
+| Fault | Injection and required evidence |
+| --- | --- |
+| `output_limit` | End a subtotal one digit early with Chat finish reason `length`. Correlate the worker marker or the provider's tool receipt and reply digest with an incorrect report. |
+| `result_truncated` | Clip a full notification inside the answer in the local proxy. Require the exact prefix in the last Root request. |
+| `handoff_missing` | Drop one complete notification in the proxy. Require its saved envelope, an absent child identity and an intact sibling on the wire. |
+| `review_omitted` | Skip dispatch of the independent audit task. Check a single worker, one new assignment, no audit and reuse for the follow-up. |
+| `reuse_mismatch` | Dispatch the follow-up to a fresh worker. Compare unique owners of the base and delta Reads. |
+
+Controls include clean runs of both tasks, a trailing newline on one notice,
+and the same wrong subtotal with a normal stop. The newline still fails the
+strict byte match. A changed wrapper alone cannot diagnose loss. Missing
+telemetry or an ambiguous owner can lead to abstention. The native warning
+gate checks the worker marker and warning in the correlated Root notice
+before its first answer and in the last Root request. It checks unaffected
+subtotal members for spurious warnings too.
+
+The baseline maps the older Team fields to alerts for comparison. Older
+versions had no five-way classifier. Scoring requires the exact fault and
+fixture filename with no additional alerts. Abstentions on positives count
+as misses. Each false positive rate uses all other cases of the same task,
+including other injections. Invalid runs are counted separately and fail
+the command, as do incorrect diagnoses or any control alerts. These cases
+measure detection of controlled symptoms. They do not estimate production
+fault frequency, model recovery or task accuracy.
+
 ### Usage and timing
 
 Each row's `calls` lists the requested effort, upstream HTTP status, observed

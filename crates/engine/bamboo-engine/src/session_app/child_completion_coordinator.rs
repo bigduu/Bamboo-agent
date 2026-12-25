@@ -425,6 +425,14 @@ fn build_child_completion_envelope(
             content.push_str("\n\n");
             content.push_str(error);
         }
+        if provider_oversized
+            && provider_message
+                .metadata
+                .as_ref()
+                .is_some_and(|meta| meta["child_output_truncated"] == true)
+        {
+            content.push_str(CHILD_LIMIT_WARNING);
+        }
         bounded_provider_message.content = content;
         if provider_oversized {
             bounded_provider_message.content_parts = None;
@@ -444,6 +452,7 @@ fn build_child_completion_envelope(
                 "child_session_id",
                 "child_status",
                 "child_final_response_included",
+                "child_output_truncated",
                 "child_completion_source",
                 "child_completion_source_sha256",
                 "guardian_approved",
@@ -789,16 +798,44 @@ fn completed_child_notice(
     answer: Option<&str>,
     projection: Option<&serde_json::Value>,
 ) -> Message {
-    let read = child
+    let committed = child
         .zip(completion.source.as_ref())
         .filter(|(child, source)| {
             source.matches_completion(completion)
                 && answer.is_some()
                 && source.committed_result_text(child) == answer
-        })
-        .and_then(|(child, source)| {
-            super::child_session::result_projection::read_observation(parent, child, source)
         });
+    // A complete delivery can still carry a partial answer. Trust only the
+    // provider marker on the exact sealed result, never the child's prose.
+    if committed.is_some_and(|(child, source)| {
+        source
+            .result_message_id
+            .as_ref()
+            .and_then(|id| child.messages.iter().find(|m| &m.id == id))
+            .and_then(|m| m.metadata.as_ref())
+            .is_some_and(|meta| meta["output_truncated"] == true)
+            && super::child_session::result_projection::ordinary_completed_child(child)
+            && source.result(child, parent).as_deref() == answer
+    }) {
+        let mut message = if let Some(value) = projection {
+            typed_child_resume_message(completion, remaining, value)
+        } else {
+            let result = serde_json::json!({"untrusted_text":answer});
+            let body = format!(
+                "{}\n\n{result}",
+                child_resume_body(completion, remaining, None)
+            );
+            plain_child_notice(completion, body, true)
+        };
+        message.content.push_str(CHILD_LIMIT_WARNING);
+        if let Some(meta) = message.metadata.as_mut() {
+            meta["child_output_truncated"] = serde_json::Value::Bool(true);
+        }
+        return message;
+    }
+    let read = committed.and_then(|(child, source)| {
+        super::child_session::result_projection::read_observation(parent, child, source)
+    });
     if let Some(value) = projection {
         let evidence = read.filter(|_| {
             value["view"] == "typed_result"
@@ -823,6 +860,8 @@ fn completed_child_notice(
         runtime_resume_message(completion, remaining, answer)
     }
 }
+
+const CHILD_LIMIT_WARNING: &str = "\n\nHost: The child reached its output limit. Treat this answer as incomplete. Verify missing details before using it.";
 
 const READ_GUIDANCE: &str = "A Child Read succeeded. If these unverified replies cover the request, combine them now. Reread only for gaps, conflicts or required checks.";
 

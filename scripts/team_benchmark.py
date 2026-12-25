@@ -17,7 +17,9 @@ import subprocess
 import tempfile
 import time
 
-from team_evidence import activation_replies, all_observed, evidence_counts, handoff, report_status
+from team_evidence import (
+    activation_replies, all_observed, diagnose, digest, evidence_counts, handoff, report_status,
+)
 from team_gateway import Meter
 from team_tasks import KINDS, fixture, schedule
 
@@ -136,7 +138,7 @@ def evidence(folder, messages=None, workspace=None):
     return reads, board
 
 
-def member_evidence(child, session, messages, reads, parent_messages, wire, expected):
+def member_evidence(child, session, messages, reads, parent_messages, wire, expected, limited=()):
     restart = None
     if len(reads) != 1:
         if set(reads) != {"base.txt", "delta.txt"}:
@@ -150,7 +152,19 @@ def member_evidence(child, session, messages, reads, parent_messages, wire, expe
         if name not in expected:
             continue
         final = replies[-1] if replies else None
+        capped = False
+        if limited and final and isinstance(final.get("content"), str):
+            for i, message in enumerate(messages):
+                if message is final and i:
+                    receipt = messages[i - 1]
+                    if receipt.get("role") == "tool" and receipt.get("tool_success") and receipt.get("tool_call_id"):
+                        capped = (digest(receipt["tool_call_id"]), digest(final["content"])) in limited
+                    break
+        marked = bool(final and (final.get("metadata") or {}).get("output_truncated") is True)
         reports[name] = dict(
+            output_limited=capped or marked,
+            provider_limited=capped,
+            host_limited=marked,
             first=report_status(name, replies[0] if replies else None, expected[name]),
             final=report_status(name, final, expected[name]),
             **handoff(root_id, identity, final, parent_messages, wire),
@@ -353,7 +367,8 @@ def score(root, events, kind, files, answer, normal, meter, expected_reports=Non
             child_messages = transcript(child, session)
             reads[child.name], ops = evidence(child, child_messages, workspace=workspace)
             member = member_evidence(
-                child, session, child_messages, reads[child.name], messages, meter.root_notices, targets
+                child, session, child_messages, reads[child.name], messages, meter.root_notices, targets,
+                meter.limited,
             )
             for name, evidence_row in member.items():
                 # Conflicting ownership cannot be resolved by filesystem order.
@@ -371,6 +386,14 @@ def score(root, events, kind, files, answer, normal, meter, expected_reports=Non
     if kind == "reuse" and owners is not None:
         a, b = owners
         reuse = follows(events, a, b, reads[a], root / "children" / a)
+    if kind == "reuse":
+        bases = [member for member in reads if "base.txt" in reads[member]]
+        deltas = [member for member in reads if "delta.txt" in reads[member]]
+        row["delta_same_worker"] = bases == deltas if len(bases) == len(deltas) == 1 else None
+        row["new_assignments"] = sum(
+            e["tool_name"] == "SubAgent" and e["arguments"].get("intent", "chat") == "chat"
+            and not e["arguments"].get("target") for e in tools
+        )
     assignment_ok = ownership and (kind != "reuse" or reuse is True)
     delivered = before_wait and assignment_ok
     row.update(
@@ -552,6 +575,8 @@ def trial(
             timeout=code == 124
             or any(e["type"] == "result" and "timed out" in str(e.get("error")) for e in events),
         )
+        if mode != "solo":
+            row["diagnoses"] = diagnose(kind, row)
         if require_handoff:
             row["passed"] = (
                 row["passed"] and row["handoff_verified"] is True
