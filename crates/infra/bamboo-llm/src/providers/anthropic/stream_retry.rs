@@ -32,6 +32,8 @@ pub(super) fn transient_status(data: &str) -> Option<StatusCode> {
             "rate_limit_error"
             | "Throttling"
             | "ResourceExhausted"
+            | "ServiceOverloaded"
+            | "Throttling.ServiceOverloaded"
             | "Throttling.ResourceExhausted" => Some(StatusCode::TOO_MANY_REQUESTS),
             _ => Some(transient(code.parse().ok()?)?),
         },

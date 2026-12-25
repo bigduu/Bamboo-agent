@@ -86,6 +86,25 @@ async fn gateway_server_error_event_retries_before_output() {
     verify_gateway_retry(json!({"code":"server_error","message":"<500> InternalError.Algo: engine abort","type":"api_error"}),500).await;
 }
 
+#[tokio::test]
+async fn opening_service_overload_retries_with_reported_status() {
+    verify_gateway_retry(
+        json!({"type":"api_error","code":"ServiceOverloaded","status":429}),
+        429,
+    )
+    .await;
+    verify_gateway_retry(
+        json!({"type":"api_error","code":"ServiceOverloaded","status":502}),
+        502,
+    )
+    .await;
+    verify_gateway_retry(
+        json!({"type":"api_error","status":502,"message":"dial tcp: lookup example.invalid: no such host"}),
+        502,
+    )
+    .await;
+}
+
 #[test]
 fn gateway_codes_require_an_explicit_transient_error() {
     let classify = |error: Value| {
@@ -95,6 +114,8 @@ fn gateway_codes_require_an_explicit_transient_error() {
     for code in [
         "Throttling",
         "ResourceExhausted",
+        "ServiceOverloaded",
+        "Throttling.ServiceOverloaded",
         "Throttling.ResourceExhausted",
         "rate_limit_error",
     ] {
@@ -104,6 +125,9 @@ fn gateway_codes_require_an_explicit_transient_error() {
     assert_eq!(classify(json!({"status":529})), Some(529));
     assert_eq!(classify(json!({"code":"503"})), Some(503));
     for error in [
+        json!({"message":"ServiceOverloaded"}),
+        json!({"code":"ServiceOverloaded","status":400}),
+        json!({"code":"ServiceOverloaded","type":"invalid_request_error"}),
         json!({"message":"429 tokens, 500 characters"}),
         json!({"message":"HTTP_STATUS/4290"}),
         json!({"message":"gateway.example: no such host (502)"}),
