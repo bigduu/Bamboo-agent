@@ -83,6 +83,7 @@ async fn run_real_managed_request(delay_first: bool) {
         .unwrap();
     assert_eq!(result.status(), StatusCode::OK);
     assert_eq!(hits.load(Ordering::SeqCst), 2);
+    assert_eq!(observer.retry_counts(), (1, false));
     if !delay_first {
         let times = times.lock().unwrap();
         assert!(

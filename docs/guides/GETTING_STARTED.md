@@ -520,6 +520,21 @@ have its original retry allowance. A denial for a recognized disconnect
 logs a fixed reason, managed request count and remaining connector
 budget in milliseconds. Zero also covers an unavailable budget.
 
+For an engine model call that retries or reaches a request budget limit,
+the INFO log emits one `LLM request retry summary` with its generated
+`call_id`. Sum the fields across calls to measure recovery.
+
+- `retries_attempted` counts admitted request retries, including a private
+  stream replacement. Cancelling a scheduled wait adds no attempt.
+- `retries_succeeded` is one when a retried call produces an accepted stream.
+  Receiving HTTP 200 alone is insufficient.
+- `retries_exhausted` is one when a call stops at a request policy limit.
+  A Retry-After that exceeds the budget can stop the first request.
+  A later stream failure or cancellation can leave both outcome fields zero.
+
+The runner reports `turn_attempt` and `turn_attempt_limit` separately.
+Several request attempts can take place within the first turn attempt.
+
 Bamboo keeps the private journal on error, timeout, cancellation, or pause.
 A hard kill may leave a running journal. Successful completion removes it. Inspect
 `<recovery-dir>/<id>/manifest.json` for status, skipped entries, and revision

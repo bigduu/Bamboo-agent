@@ -774,7 +774,7 @@ async fn execute_observed_round(
             &preparation,
         )
     });
-    let (stream_output, llm_duration, prompt_tokens, completion, mut tool_dispatch) =
+    let ((stream_output, llm_duration, prompt_tokens, completion, mut tool_dispatch), retry_log) =
         match host_gold_attempt.as_ref() {
             Some(attempt) => {
                 bamboo_llm::provider::scope_main_dispatch(attempt.observer(), execution).await?
@@ -869,6 +869,7 @@ async fn execute_observed_round(
         })
     };
 
+    retry_log.finish(terminal_validation_error.is_none());
     let completion_tokens =
         estimate_completion_tokens(&stream_output.content, &stream_output.tool_calls);
     // Missing usage on these paths can hide reasoning spend. Keep reported

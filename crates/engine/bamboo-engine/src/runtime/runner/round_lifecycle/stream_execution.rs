@@ -99,6 +99,36 @@ const SESSION_LOOP_CONTROL_GUIDANCE: &str = "Use session_loop when the current u
 const LOADED_BROWSER_ACKNOWLEDGEMENT: &str =
     "Browser loaded. Its complete schema is in the tools for this request.";
 
+// A 2xx header can still be followed by an opening rejection. Settle once
+// after round validation, including early exits and cancellation.
+pub(super) struct RequestRetryLog {
+    observer: Arc<bamboo_llm::retry::InitialHttpRetryObserver>,
+    call_id: uuid::Uuid,
+    accepted: bool,
+}
+
+impl RequestRetryLog {
+    pub(super) fn finish(mut self, accepted: bool) {
+        self.accepted = accepted;
+    }
+}
+
+impl Drop for RequestRetryLog {
+    fn drop(&mut self) {
+        let (retries_attempted, exhausted) = self.observer.retry_counts();
+        if retries_attempted == 0 && !exhausted {
+            return;
+        }
+        tracing::info!(
+            call_id = %self.call_id,
+            retries_attempted,
+            retries_succeeded = u32::from(self.accepted && retries_attempted > 0),
+            retries_exhausted = u32::from(exhausted && !self.accepted),
+            "LLM request retry summary"
+        );
+    }
+}
+
 struct ModelUsageGuard<'a> {
     runner: Arc<crate::runtime::hooks::HookRunner>,
     selected_output: Option<Arc<crate::runtime::execution::visible_messages::VisibleMessageStream>>,
@@ -2424,16 +2454,13 @@ async fn forward_connection_retries<T>(
     result
 }
 
-type StreamExecutionResult = Result<
-    (
-        crate::runtime::stream::handler::StreamHandlingOutput,
-        u128,
-        u64,
-        CompletionDiagnostics,
-        RoundToolDispatch,
-    ),
-    AgentError,
->;
+type StreamExecutionOutput = (
+    crate::runtime::stream::handler::StreamHandlingOutput,
+    u128,
+    u64,
+    CompletionDiagnostics,
+    RoundToolDispatch,
+);
 
 #[cfg(test)]
 pub(super) async fn execute_llm_stream(
@@ -2443,7 +2470,7 @@ pub(super) async fn execute_llm_stream(
     prepared_context: &PreparedContext,
     tool_schemas: &[ToolSchema],
     frame: &LlmStreamFrame<'_>,
-) -> StreamExecutionResult {
+) -> Result<StreamExecutionOutput, AgentError> {
     execute_llm_stream_with_summary_deadline(
         session,
         config,
@@ -2455,6 +2482,7 @@ pub(super) async fn execute_llm_stream(
         &RoundPreparation::default(),
     )
     .await
+    .map(|(output, _)| output)
 }
 
 const MCP_RESULT_GUIDANCE: &str = "Host MCP result\n\
@@ -2539,7 +2567,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     tool_schemas: &[ToolSchema],
     frame: &LlmStreamFrame<'_>,
     round: &RoundPreparation,
-) -> StreamExecutionResult {
+) -> Result<(StreamExecutionOutput, RequestRetryLog), AgentError> {
     // Bind frame fields as locals so the rest of the function body stays unchanged.
     let event_tx = frame.event_tx;
     let cancel_token = frame.cancel_token;
@@ -3239,6 +3267,11 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             Arc::new(bamboo_llm::retry::InitialHttpRetryObserver::default()),
             None,
         )
+    };
+    let retry_log = RequestRetryLog {
+        observer: http_retry_observer.clone(),
+        call_id: call_uuid,
+        accepted: false,
     };
     let progress_events = event_tx.clone();
     http_retry_observer.report_progress(move |retry| {
@@ -4219,11 +4252,14 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     };
 
     Ok((
-        stream_output,
-        llm_duration,
-        prompt_tokens,
-        completion,
-        tool_dispatch,
+        (
+            stream_output,
+            llm_duration,
+            prompt_tokens,
+            completion,
+            tool_dispatch,
+        ),
+        retry_log,
     ))
 }
 

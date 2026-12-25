@@ -131,7 +131,7 @@ where
         budget.is_continuous(),
         initial_index,
         opening_failure,
-        || send_anthropic_attempt(budget, build),
+        |_| send_anthropic_attempt(budget, build),
         |outcome, decision| budget.decide(outcome, decision),
     )
     .await

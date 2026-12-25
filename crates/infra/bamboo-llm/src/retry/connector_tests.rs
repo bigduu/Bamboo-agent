@@ -338,6 +338,7 @@ async fn dropping_a_backoff_cancels_the_inline_request_without_later_attempts() 
     .await
     .unwrap();
     drop(future);
+    assert_eq!(observer.retry_counts(), (0, false));
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
     let events = diagnostics_for(&session);

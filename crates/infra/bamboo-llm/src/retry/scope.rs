@@ -19,6 +19,8 @@ pub(super) type ConnectionRetryListener = dyn Fn(Option<Duration>) + Send + Sync
 pub struct InitialHttpRetryObserver {
     last: Mutex<Option<InitialHttpRetry>>,
     managed_requests: AtomicU32,
+    retry_starts: AtomicU32,
+    exhausted: AtomicBool,
     pub(super) stream_retry: OnceLock<Arc<StreamRetryPermit>>,
     pub(super) budget_managed: AtomicBool,
     active_request_policies: tokio::sync::watch::Sender<u32>,
@@ -38,6 +40,15 @@ impl std::fmt::Debug for InitialHttpRetryObserver {
 }
 
 impl InitialHttpRetryObserver {
+    /// Retry attempts admitted for this model call and whether a transient
+    /// failure reached a policy limit. A scheduled wait alone is not a start.
+    pub fn retry_counts(&self) -> (u32, bool) {
+        (
+            self.retry_starts.load(Ordering::Relaxed),
+            self.exhausted.load(Ordering::Relaxed),
+        )
+    }
+
     /// A single successful send can leave one attempt for an interrupted
     /// private stream. A corrected request, fallback or connector retry cannot.
     pub fn stream_retry_permit(&self) -> Option<Arc<StreamRetryPermit>> {
@@ -231,7 +242,10 @@ impl StreamRetryPermit {
         self: &Arc<Self>,
         request: impl Future<Output = Result<T, LLMError>>,
     ) -> Result<T, LLMError> {
-        let expired = || LLMError::RequestFailed("stream retry time budget exhausted".into());
+        let expired = || {
+            retry_exhausted();
+            LLMError::RequestFailed("stream retry time budget exhausted".into())
+        };
         if self.remaining().is_zero() {
             return Err(expired());
         }
@@ -295,6 +309,20 @@ pub(crate) fn non_replayable_recovery() -> bool {
             .is_some_and(|diagnostics| diagnostics.is_output_limit_recovery())
 }
 
+// Keep reporting separate from the permit and reservation counters. A
+// compatibility fallback can claim a request without being a retry.
+pub(super) fn retry_started() {
+    let _ = INITIAL_HTTP_RETRY_OBSERVER.try_with(|observer| {
+        observer.retry_starts.fetch_add(1, Ordering::Relaxed);
+    });
+}
+
+pub(super) fn retry_exhausted() {
+    let _ = INITIAL_HTTP_RETRY_OBSERVER.try_with(|observer| {
+        observer.exhausted.store(true, Ordering::Relaxed);
+    });
+}
+
 pub(super) fn claim_physical_request() -> Result<(), LLMError> {
     let _ = INITIAL_HTTP_RETRY_OBSERVER.try_with(|observer| {
         observer.managed_requests.fetch_add(1, Ordering::AcqRel);
@@ -305,6 +333,7 @@ pub(super) fn claim_physical_request() -> Result<(), LLMError> {
         })
         .unwrap_or(false)
     {
+        retry_exhausted();
         return Err(LLMError::RequestFailed(
             "stream retry send budget exhausted".into(),
         ));
@@ -313,7 +342,11 @@ pub(super) fn claim_physical_request() -> Result<(), LLMError> {
         spent.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .map(|_| ())
             .map_err(|_| LLMError::RequestFailed("Work token reservation permits one physical model send; a new Host reservation is required".into()))
-    }).unwrap_or(Ok(()))
+    }).unwrap_or(Ok(()))?;
+    if STREAM_RETRY.try_with(|_| ()).is_ok() {
+        retry_started();
+    }
+    Ok(())
 }
 
 pub async fn observe_initial_http_retries<F: Future>(
