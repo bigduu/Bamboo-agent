@@ -1,4 +1,6 @@
-//! Real Chat Completions transport through the storage-backed execution path.
+#[path = "headless_stream_disconnect/protocol_resets.rs"]
+mod protocol_resets;
+
 use super::*;
 use bamboo_llm::providers::openai::OpenAIProvider;
 use bamboo_tools::tools::exec_command::ExecCommandScope;
@@ -10,7 +12,10 @@ const LOST: &str = "gateway: connection lost mid-reply (unexpected EOF)";
 fn sse(frames: &[serde_json::Value]) -> ResponseTemplate {
     let body = frames
         .iter()
-        .map(|frame| format!("data: {frame}\n\n"))
+        .map(|frame| match frame["type"].as_str() {
+            Some(event) => format!("event: {event}\ndata: {frame}\n\n"),
+            None => format!("data: {frame}\n\n"),
+        })
         .collect::<String>();
     ResponseTemplate::new(200)
         .insert_header("content-type", "text/event-stream")
@@ -113,12 +118,14 @@ async fn ordinary_chat_retries_disconnect_before_first_delta() {
     assert_one_retry(sse(&[lost()]), false, 0).await;
 }
 
+const RESET: &str = "mux: connection lost mid-reply (read tcp 127.0.0.1:51284->192.0.2.1:443: read: connection reset by peer)";
 const READ_TIMEOUT: &str =
     "mux: connection lost mid-reply (read tcp 127.0.0.1:54321->192.0.2.1:443: operation timed out)";
 
 #[tokio::test]
-async fn ordinary_chat_retries_tcp_read_timeout_before_first_delta() {
+async fn ordinary_chat_retries_tcp_read_failures_before_first_delta() {
     for message in [
+        RESET,
         READ_TIMEOUT,
         "connection lost mid-reply (read tcp [::1]:54321->[2001:db8::1]:443: operation timed out)",
     ] {
