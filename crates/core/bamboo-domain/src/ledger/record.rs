@@ -149,6 +149,9 @@ pub struct RecordTime {
     pub ends_at: Option<DateTime<Utc>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub remind_at: Vec<DateTime<Utc>>,
+    /// When present the single reminder tracks changes to the deadline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminder_lead_minutes: Option<u32>,
     /// Recurrence reuses the schedule trigger model so the schedule bridge can
     /// map it onto a `ScheduleSpec` without translation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -340,6 +343,15 @@ impl LedgerRecord {
         }
     }
 
+    pub fn is_suggestion(&self) -> bool {
+        self.source.created_by == RecordActor::Extractor
+            && self.tags.iter().any(|tag| tag == "suggested")
+    }
+
+    pub fn schedules_allowed(&self) -> bool {
+        !self.status.is_terminal() && !self.is_suggestion()
+    }
+
     /// Transition to a new status, recording history and bumping `updated_at`.
     /// Returns `false` (and records nothing) when the status is unchanged.
     pub fn transition_to(&mut self, status: RecordStatus, reason: Option<&str>) -> bool {
@@ -429,6 +441,7 @@ mod tests {
             starts_at: Some(utc(2026, 7, 20, 9)),
             ends_at: Some(utc(2026, 7, 1, 0)), // ends_at never anchors
             remind_at: vec![utc(2026, 7, 25, 8), utc(2026, 7, 19, 8)],
+            reminder_lead_minutes: None,
             recurrence: None,
             timezone: None,
         };

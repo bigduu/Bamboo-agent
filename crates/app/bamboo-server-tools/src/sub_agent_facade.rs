@@ -219,7 +219,7 @@ pub(super) fn parameters_schema() -> Value {
             "max_total_secs":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"New local chat Worker only. Shorten Host total per run without changing idle timeout."},
             "write_paths":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","maxLength":512},"description":"New chat Worker workspace-relative paths. Overlap defers launch. Grants no permissions."},
             "intent": {"type":"string", "enum":["chat","inspect","control","ask_parent","wait"], "description":"Default chat. For wait omit message, role, model and reply_to. Child-only ask_parent suspends for direct parent to answer a bounded question in message."},
-            "target": {"type":"string", "description":"Child ActorId. Omit to create or wait for all. Prefer prior/... without role for related chat. Required for control. For commands use write_stdin with exec_command session_id."},
+            "target": {"type":"string", "description":"Child ActorId. Related chat: copy prior/... and omit role. Omit target to create or wait for all. Control needs ID. Commands use write_stdin with exec_command session_id."},
             "role": {
                 "type": "string",
                 "description": concat!(
@@ -241,7 +241,8 @@ pub(super) fn parameters_schema() -> Value {
 pub(super) fn description() -> &'static str {
     concat!(
         "Delegate bounded parallel or context-heavy work to durable children. ",
-        "Use role=explorer for independent read-only investigation. For data handoffs use default workers (omit role) and a fresh team_board key when authorized. Pass assigned paths directly without directory probes or board setup. ",
+        "Prefer matching reusable_targets for follow-ups. ",
+        "For new children use role=explorer for independent read-only investigation. For data handoffs use default workers (omit role) and a fresh team_board key when authorized. Pass assigned paths directly without directory probes or board setup. ",
         "Ordinary Sessions handle simple work directly. Trusted Supervisors delegate execution even for simple implementation, retaining orchestration and necessary read-only acquisition. ",
         "Without an authorized worker, Supervisors report the blocker without self-execution or unchanged retries. ",
         "Each child uses only tools and permissions exposed to it by the runtime. Explicitly authorize nested delegation within scope. ",
@@ -249,7 +250,7 @@ pub(super) fn description() -> &'static str {
         "Other checkouts and independent Roots need separate Host authorization. Never pass host, physical worker or mailbox IDs. ",
         "Follow-ups return receipts. Advance independent work before intent=wait. Each completion resumes the parent. ",
         "Finished targets return immediately. Untargeted waits can return work_available or results_available once per ready Task or new outcome, even without a plan. ",
-        "Inspect failed_targets. Reuse only reusable_targets. Use assignments for distinct matches and another eligible Worker for null targets. ",
+        "Inspect failed_targets. Use assignments for distinct matches and another eligible Worker for null targets. ",
         "Wait only for unfinished work. Use already_delivered without polling. Completion alone never proves delivery.",
     )
 }
@@ -1713,6 +1714,15 @@ mod tests {
 
     #[test]
     fn prior_team_route_is_only_an_explicit_compact_followup() {
+        let (reuse, new) = description().split_once("For new children").unwrap();
+        assert!(reuse.contains("Prefer matching reusable_targets"));
+        assert!(!reuse.contains("role="));
+        assert!(new.contains("role=explorer"));
+        let schema = parameters_schema();
+        let target = schema["properties"]["target"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(target.contains("prior/") && target.contains("omit role"));
         let alias = "prior/1234567890abcdef";
         let request = normalize(json!({"target":alias,"message":"next"})).unwrap();
         assert_eq!(

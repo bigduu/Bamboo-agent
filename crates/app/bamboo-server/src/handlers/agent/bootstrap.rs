@@ -46,6 +46,7 @@ const CAPABILITIES: &[&str] = &[
     // Actor Chat receipts + selected execute/output + exact HTTP stop.
     // This describes implemented transport support, never owner authority.
     "http.single_chat_turn.v1",
+    "ledger.todos.v1",
     "http.session_message_fork.v1",
     "sessions.manual_categories.v1",
     "sessions.create_category.v1",
@@ -233,6 +234,7 @@ mod tests {
                     "realtime.feed_reset.v1",
                     "realtime.stop_control.v1",
                     "http.single_chat_turn.v1",
+                    "ledger.todos.v1",
                     "http.session_message_fork.v1",
                     "sessions.manual_categories.v1",
                     "sessions.create_category.v1",

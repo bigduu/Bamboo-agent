@@ -24,10 +24,19 @@ async fn response_json(response: HttpResponse) -> (StatusCode, serde_json::Value
     (status, value)
 }
 
-fn temp_store() -> (tempfile::TempDir, LedgerStore) {
+async fn temp_store() -> (tempfile::TempDir, super::handlers::LedgerApi) {
     let dir = tempfile::tempdir().expect("tempdir");
     let store = LedgerStore::new(dir.path());
-    (dir, store)
+    let schedules = crate::schedule_app::ScheduleStore::new(dir.path().to_path_buf())
+        .await
+        .unwrap();
+    (
+        dir,
+        super::handlers::LedgerApi {
+            store,
+            bridge: crate::schedule_app::ScheduleLedgerBridge::new(std::sync::Arc::new(schedules)),
+        },
+    )
 }
 
 fn upsert(title: &str) -> UpsertRecordRequest {
@@ -37,7 +46,10 @@ fn upsert(title: &str) -> UpsertRecordRequest {
     }
 }
 
-async fn create_record(store: &LedgerStore, req: UpsertRecordRequest) -> serde_json::Value {
+async fn create_record(
+    store: &super::handlers::LedgerApi,
+    req: UpsertRecordRequest,
+) -> serde_json::Value {
     let response = upsert_record_core(store, req).await.expect("upsert");
     let (status, body) = response_json(response).await;
     assert_eq!(status, StatusCode::OK, "create failed: {body}");
@@ -46,7 +58,7 @@ async fn create_record(store: &LedgerStore, req: UpsertRecordRequest) -> serde_j
 
 #[actix_web::test]
 async fn post_creates_record_with_user_actor_and_defaults() {
-    let (_dir, store) = temp_store();
+    let (_dir, store) = temp_store().await;
     let body = create_record(
         &store,
         UpsertRecordRequest {
@@ -72,6 +84,7 @@ async fn post_creates_record_with_user_actor_and_defaults() {
     // typed record instead.
     let id = record["id"].as_str().unwrap();
     let doc = store
+        .store
         .get_record(LedgerScope::Global, None, id)
         .await
         .expect("get")
@@ -84,7 +97,7 @@ async fn post_creates_record_with_user_actor_and_defaults() {
 
 #[actix_web::test]
 async fn post_without_title_is_bad_request() {
-    let (_dir, store) = temp_store();
+    let (_dir, store) = temp_store().await;
     let response = upsert_record_core(&store, UpsertRecordRequest::default())
         .await
         .expect("upsert");
@@ -95,7 +108,7 @@ async fn post_without_title_is_bad_request() {
 
 #[actix_web::test]
 async fn post_with_bad_datetime_is_bad_request() {
-    let (_dir, store) = temp_store();
+    let (_dir, store) = temp_store().await;
     let response = upsert_record_core(
         &store,
         UpsertRecordRequest {
@@ -115,7 +128,7 @@ async fn post_with_bad_datetime_is_bad_request() {
 
 #[actix_web::test]
 async fn post_project_scope_without_key_is_bad_request() {
-    let (_dir, store) = temp_store();
+    let (_dir, store) = temp_store().await;
     let response = upsert_record_core(
         &store,
         UpsertRecordRequest {
@@ -135,7 +148,7 @@ async fn post_project_scope_without_key_is_bad_request() {
 
 #[actix_web::test]
 async fn post_with_existing_id_updates_instead_of_creating() {
-    let (_dir, store) = temp_store();
+    let (_dir, store) = temp_store().await;
     let created = create_record(&store, upsert("Draft report")).await;
     let id = created["record"]["id"].as_str().unwrap().to_string();
 
@@ -156,11 +169,12 @@ async fn post_with_existing_id_updates_instead_of_creating() {
 
 #[actix_web::test]
 async fn list_filters_by_status_and_reports_matched() {
-    let (_dir, store) = temp_store();
+    let (_dir, store) = temp_store().await;
     let first = create_record(&store, upsert("First")).await;
     create_record(&store, upsert("Second")).await;
     let first_id = first["record"]["id"].as_str().unwrap();
     store
+        .store
         .transition_record(
             LedgerScope::Global,
             None,
@@ -173,7 +187,7 @@ async fn list_filters_by_status_and_reports_matched() {
         .expect("record exists");
 
     // Default listing hides terminal records.
-    let response = list_records_core(&store, ListRecordsQuery::default())
+    let response = list_records_core(&store.store, ListRecordsQuery::default())
         .await
         .expect("list");
     let (status, body) = response_json(response).await;
@@ -183,7 +197,7 @@ async fn list_filters_by_status_and_reports_matched() {
 
     // Explicit status filter surfaces the done record.
     let response = list_records_core(
-        &store,
+        &store.store,
         ListRecordsQuery {
             status: Some("done".to_string()),
             ..ListRecordsQuery::default()
@@ -198,11 +212,11 @@ async fn list_filters_by_status_and_reports_matched() {
 
 #[actix_web::test]
 async fn list_project_scope_without_key_degrades_to_global() {
-    let (_dir, store) = temp_store();
+    let (_dir, store) = temp_store().await;
     create_record(&store, upsert("Global item")).await;
 
     let response = list_records_core(
-        &store,
+        &store.store,
         ListRecordsQuery {
             scope: Some("project".to_string()),
             ..ListRecordsQuery::default()
@@ -218,7 +232,7 @@ async fn list_project_scope_without_key_degrades_to_global() {
 
 #[actix_web::test]
 async fn list_spans_global_and_project_scopes() {
-    let (_dir, store) = temp_store();
+    let (_dir, store) = temp_store().await;
     create_record(&store, upsert("Personal")).await;
     create_record(
         &store,
@@ -231,7 +245,7 @@ async fn list_spans_global_and_project_scopes() {
     .await;
 
     let response = list_records_core(
-        &store,
+        &store.store,
         ListRecordsQuery {
             project_key: Some("proj-a".to_string()),
             ..ListRecordsQuery::default()
@@ -243,7 +257,7 @@ async fn list_spans_global_and_project_scopes() {
     assert_eq!(body["matched"], 2);
 
     let response = list_records_core(
-        &store,
+        &store.store,
         ListRecordsQuery {
             scope: Some("global".to_string()),
             project_key: Some("proj-a".to_string()),
@@ -259,9 +273,9 @@ async fn list_spans_global_and_project_scopes() {
 
 #[actix_web::test]
 async fn list_rejects_unknown_scope() {
-    let (_dir, store) = temp_store();
+    let (_dir, store) = temp_store().await;
     let response = list_records_core(
-        &store,
+        &store.store,
         ListRecordsQuery {
             scope: Some("universe".to_string()),
             ..ListRecordsQuery::default()
@@ -275,7 +289,7 @@ async fn list_rejects_unknown_scope() {
 
 #[actix_web::test]
 async fn patch_updates_fields_and_transitions_status_with_history() {
-    let (_dir, store) = temp_store();
+    let (_dir, store) = temp_store().await;
     let created = create_record(&store, upsert("Ship release")).await;
     let id = created["record"]["id"].as_str().unwrap().to_string();
 
@@ -304,7 +318,7 @@ async fn patch_updates_fields_and_transitions_status_with_history() {
 
 #[actix_web::test]
 async fn patch_unknown_record_is_not_found() {
-    let (_dir, store) = temp_store();
+    let (_dir, store) = temp_store().await;
     let response = patch_record_core(
         &store,
         "rec_missing",
@@ -320,7 +334,7 @@ async fn patch_unknown_record_is_not_found() {
 
 #[actix_web::test]
 async fn patch_locates_project_record_via_query_key() {
-    let (_dir, store) = temp_store();
+    let (_dir, store) = temp_store().await;
     let created = create_record(
         &store,
         UpsertRecordRequest {
@@ -348,6 +362,7 @@ async fn patch_locates_project_record_via_query_key() {
         &store,
         &id,
         LocateRecordQuery {
+            scope: None,
             project_key: Some("proj-a".to_string()),
         },
         PatchRecordRequest {
@@ -364,7 +379,7 @@ async fn patch_locates_project_record_via_query_key() {
 
 #[actix_web::test]
 async fn delete_cancels_instead_of_removing() {
-    let (_dir, store) = temp_store();
+    let (_dir, store) = temp_store().await;
     let created = create_record(&store, upsert("Obsolete task")).await;
     let id = created["record"]["id"].as_str().unwrap().to_string();
 
@@ -382,6 +397,7 @@ async fn delete_cancels_instead_of_removing() {
 
     // The document survives (never hard-deleted).
     let doc = store
+        .store
         .get_record(LedgerScope::Global, None, &id)
         .await
         .expect("get")
@@ -399,7 +415,7 @@ async fn delete_cancels_instead_of_removing() {
 
 #[actix_web::test]
 async fn delete_unknown_record_is_not_found() {
-    let (_dir, store) = temp_store();
+    let (_dir, store) = temp_store().await;
     let response = delete_record_core(&store, "rec_nope", LocateRecordQuery::default())
         .await
         .expect("delete");
@@ -409,7 +425,7 @@ async fn delete_unknown_record_is_not_found() {
 
 #[actix_web::test]
 async fn agenda_buckets_overdue_and_upcoming() {
-    let (_dir, store) = temp_store();
+    let (_dir, store) = temp_store().await;
     let now = Utc::now();
     create_record(
         &store,
@@ -429,7 +445,7 @@ async fn agenda_buckets_overdue_and_upcoming() {
     .await;
     create_record(&store, upsert("Undated idea")).await;
 
-    let response = agenda_core(&store, AgendaQuery::default())
+    let response = agenda_core(&store.store, AgendaQuery::default())
         .await
         .expect("agenda");
     let (status, body) = response_json(response).await;
@@ -441,7 +457,7 @@ async fn agenda_buckets_overdue_and_upcoming() {
 
 #[actix_web::test]
 async fn agenda_clamps_horizon() {
-    let (_dir, store) = temp_store();
+    let (_dir, store) = temp_store().await;
     let now = Utc::now();
     create_record(
         &store,
@@ -454,7 +470,7 @@ async fn agenda_clamps_horizon() {
 
     // horizon_days=0 clamps to 1: the 3-days-out item falls outside it.
     let response = agenda_core(
-        &store,
+        &store.store,
         AgendaQuery {
             horizon_days: Some(0),
             ..AgendaQuery::default()
@@ -467,7 +483,7 @@ async fn agenda_clamps_horizon() {
 
     // horizon_days=999 clamps to 31 and still works.
     let response = agenda_core(
-        &store,
+        &store.store,
         AgendaQuery {
             horizon_days: Some(999),
             ..AgendaQuery::default()
@@ -477,4 +493,188 @@ async fn agenda_clamps_horizon() {
     .expect("agenda");
     let (_, body) = response_json(response).await;
     assert_eq!(body["upcoming"][0]["title"], "Three days out");
+}
+
+#[actix_web::test]
+async fn todo_confirmation_reschedules_rejects_stale_edits_and_releases() {
+    use bamboo_domain::ledger::{LedgerRecord, RecordActor, RecordKind};
+    let (_dir, api) = temp_store().await;
+    let mut candidate = LedgerRecord::new("candidate", RecordKind::Todo, "Check release");
+    candidate.source.created_by = RecordActor::Extractor;
+    candidate.tags = vec!["suggested".into(), "other".into()];
+    candidate.scope = LedgerScope::Project;
+    candidate.project_key = Some("p1".into());
+    let due = Utc::now() + Duration::hours(3);
+    candidate.time.due_at = Some(due);
+    let saved = api
+        .store
+        .write_record(candidate, Some("note".into()))
+        .await
+        .unwrap();
+    let query = LocateRecordQuery {
+        project_key: Some("p1".into()),
+        scope: Some("project".into()),
+    };
+    create_record(
+        &api,
+        UpsertRecordRequest {
+            id: Some("candidate".into()),
+            ..upsert("Global")
+        },
+    )
+    .await;
+    let (_, list) = response_json(super::handlers::todos_core(&api, false).await.unwrap()).await;
+    assert_eq!(list["pending"], 1);
+    assert_eq!(list["items"].as_array().unwrap().len(), 2);
+
+    let request = PatchRecordRequest {
+        confirm: true,
+        expected_updated_at: Some(saved.record.updated_at),
+        title: Some("Ship".into()),
+        reminder_lead_minutes: Some(30),
+        ..Default::default()
+    };
+    let (status, body) = response_json(
+        patch_record_core(&api, "candidate", query.clone(), request.clone())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["synced"], true);
+    assert_eq!(body["body"].as_str().unwrap().trim(), "note");
+    assert_eq!(body["record"]["tags"], serde_json::json!(["other"]));
+    assert_eq!(
+        body["record"]["time"]["remind_at"][0],
+        serde_json::json!(due - Duration::minutes(30))
+    );
+    let id = body["record"]["schedule_ids"][0].as_str().unwrap();
+    assert!(api.bridge.store.get_schedule(id).await.unwrap().enabled);
+    assert_eq!(
+        patch_record_core(&api, "candidate", query.clone(), request)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let (_, body2) = response_json(
+        patch_record_core(
+            &api,
+            "candidate",
+            query.clone(),
+            PatchRecordRequest {
+                due_at: Some((due + Duration::hours(1)).to_rfc3339()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert!(api.bridge.store.get_schedule(id).await.is_none());
+    let id2 = body2["record"]["schedule_ids"][0].as_str().unwrap();
+    assert!(api.bridge.store.get_schedule(id2).await.is_some());
+    api.bridge.store.delete_schedule(id2).await.unwrap();
+    let (_, list) = response_json(super::handlers::todos_core(&api, false).await.unwrap()).await;
+    assert_eq!(list["pending"], 0);
+    assert_eq!(list["items"][1]["synced"], false);
+    let (_, repaired) = response_json(
+        patch_record_core(&api, "candidate", query.clone(), Default::default())
+            .await
+            .unwrap(),
+    )
+    .await;
+    let id3 = repaired["record"]["schedule_ids"][0].as_str().unwrap();
+    assert!(api.bridge.store.get_schedule(id3).await.is_some());
+    let (_, done) = response_json(
+        patch_record_core(
+            &api,
+            "candidate",
+            query.clone(),
+            PatchRecordRequest {
+                status: Some("done".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(done["synced"], true);
+    assert!(api.bridge.store.get_schedule(id3).await.is_none());
+    assert!(done["record"].get("schedule_ids").is_none());
+    let (_, reopened) = response_json(
+        patch_record_core(
+            &api,
+            "candidate",
+            query.clone(),
+            PatchRecordRequest {
+                status: Some("open".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
+    )
+    .await;
+    let id4 = reopened["record"]["schedule_ids"][0].as_str().unwrap();
+    delete_record_core(&api, "candidate", query).await.unwrap();
+    assert!(api.bridge.store.get_schedule(id4).await.is_none());
+    assert_eq!(
+        api.store
+            .get_record(LedgerScope::Global, None, "candidate")
+            .await
+            .unwrap()
+            .unwrap()
+            .record
+            .title,
+        "Global"
+    );
+}
+
+#[actix_web::test]
+async fn recent_reminder_snooze_preserves_other_times_and_rejects_replay() {
+    let (_dir, api) = temp_store().await;
+    let fired = Utc::now() - Duration::seconds(5);
+    let later = Utc::now() + Duration::days(1);
+    let saved = create_record(
+        &api,
+        UpsertRecordRequest {
+            remind_at: Some(vec![fired.to_rfc3339(), later.to_rfc3339()]),
+            ..upsert("Two reminders")
+        },
+    )
+    .await;
+    let id = saved["record"]["id"].as_str().unwrap();
+    let (_, summary) = response_json(super::handlers::todos_core(&api, true).await.unwrap()).await;
+    assert_eq!(summary["alerts"][0]["id"], id);
+    assert!(summary["items"].as_array().unwrap().is_empty());
+    let patch = PatchRecordRequest {
+        snooze_at: Some(fired),
+        ..Default::default()
+    };
+    let (_, updated) = response_json(
+        patch_record_core(&api, id, Default::default(), patch.clone())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(updated["synced"], true);
+    assert_eq!(
+        updated["record"]["time"]["remind_at"][0],
+        serde_json::json!(later)
+    );
+    assert_eq!(
+        updated["record"]["schedule_ids"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        patch_record_core(&api, id, Default::default(), patch)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let (_, summary) = response_json(super::handlers::todos_core(&api, true).await.unwrap()).await;
+    assert!(summary["alerts"].as_array().unwrap().is_empty());
 }

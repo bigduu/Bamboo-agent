@@ -30,6 +30,8 @@ pub struct ListRecordsQuery {
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct LocateRecordQuery {
     #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
     pub project_key: Option<String>,
 }
 
@@ -76,6 +78,8 @@ pub struct UpsertRecordRequest {
     #[serde(default)]
     pub remind_at: Option<Vec<String>>,
     #[serde(default)]
+    pub reminder_lead_minutes: Option<u32>,
+    #[serde(default)]
     pub tags: Option<Vec<String>>,
     #[serde(default)]
     pub parent_id: Option<String>,
@@ -87,6 +91,15 @@ pub struct UpsertRecordRequest {
 /// transition path so history and the audit log record it.
 #[derive(Debug, Clone, Deserialize, Default)]
 pub struct PatchRecordRequest {
+    #[serde(default)]
+    pub expected_updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    pub confirm: bool,
+    /// Move only this occurrence, preserving the other alarms.
+    #[serde(default)]
+    pub snooze_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    pub clear_due_at: bool,
     #[serde(default)]
     pub title: Option<String>,
     #[serde(default)]
@@ -103,6 +116,8 @@ pub struct PatchRecordRequest {
     pub ends_at: Option<String>,
     #[serde(default)]
     pub remind_at: Option<Vec<String>>,
+    #[serde(default)]
+    pub reminder_lead_minutes: Option<u32>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
     #[serde(default)]
