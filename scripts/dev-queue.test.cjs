@@ -104,6 +104,84 @@ function graphQL() {
   return { node, pullRequests, response };
 }
 
+function refreshedQueue() {
+  const { response, node, pullRequests } = graphQL();
+  const next = graphQL().node;
+  next.number = 2;
+  next.headRefName = pr(2).branch;
+  next.headRefOid = next.headRef.target.oid = next.commits.nodes[0].commit.oid = pr(2).head;
+  pullRequests.nodes.push(next);
+  node.labels.nodes = [];
+  node.mergeStateStatus = "BLOCKED";
+  const commit = node.commits.nodes[0].commit;
+  commit.committedDate = new Date(Date.now() - 60_000).toISOString();
+  commit.parents = { nodes: [{ oid: "f".repeat(40) }, { oid: dev }] };
+  commit.statusCheckRollup.state = "PENDING";
+  const writes = [];
+  const api = github((...args) => {
+    if (args[0] === "graphql") return JSON.stringify(response);
+    writes.push(args);
+  });
+  return { node, commit, api, writes };
+}
+
+test("a fresh dev sync keeps its turn while the new head awaits review", () => {
+  const { node, commit, api, writes } = refreshedQueue();
+  for (const labels of [[], [{ name: "review:needed" }]]) {
+    node.labels.nodes = labels;
+    assert.throws(() => run(sync(pr(2)), api), /not next to sync/);
+    assert.match(run([], api), /#1 +hold +.*review/);
+    assert.throws(() => run(sync(pr(1)), api), /not next to sync/);
+    commit.statusCheckRollup.state = "SUCCESS";
+  }
+  assert.deepEqual(writes, []);
+  node.labels.nodes = [{ name: "review:agent" }];
+  commit.statusCheckRollup.state = "PENDING";
+  assert.match(run([], api), /#1 +validating/);
+});
+
+test("a held turn never authorizes a grant or a merge on green CI", () => {
+  const { commit, api, writes } = refreshedQueue();
+  commit.statusCheckRollup = admissionFixture().rollup;
+  assert.throws(() => run(["--admit", "1", pr(1).head, dev], api, dispatch), /Not the next dev admission/);
+  assert.throws(() => run(land(pr(1)), { ...api, wait() {} }), /Timed out/);
+  assert.deepEqual(writes, []);
+});
+
+test("a newly green PR cannot take a freshly synchronized turn before review or CI finishes", () => {
+  const waiting = pr(1, { mergeState: "BLOCKED", freshSync: true, grant: undefined });
+  const green = pr(2, { mergeState: "BLOCKED", missingGate: true, grant: undefined });
+  for (const fields of [{ labels: [] }, { checks: "PENDING" }, { missingGate: true }]) {
+    const state = { dev, prs: [green, { ...waiting, ...fields }] };
+    assert.equal(selectQueue(state).front.number, 1);
+    assert.throws(() => run(["--admit", "2", green.head, dev], { read: () => state }, dispatch),
+      /Not the next dev admission/);
+  }
+  const granted = pr(2, { mergeState: "CLEAN" });
+  assert.equal(selectQueue({ dev, prs: [granted, waiting] }).front.number, 2);
+});
+
+test("the next PR can sync after a parked, failed, stale or superseded refresh", () => {
+  for (const change of [
+    ({ node }) => node.isDraft = true,
+    ({ node }) => node.labels.nodes.push({ name: "review:changes" }),
+    ({ node }) => node.reviewDecision = "CHANGES_REQUESTED",
+    ({ node }) => node.mergeable = "CONFLICTING",
+    ({ node }) => node.reviewThreads.nodes.push({ isResolved: false }),
+    ({ commit }) => commit.statusCheckRollup.state = "FAILURE",
+    ({ commit }) => commit.committedDate = new Date(Date.now() - 30 * 60_000).toISOString(),
+    ({ commit }) => commit.committedDate = new Date(Date.now() + 60_000).toISOString(),
+    ({ commit }) => commit.parents.nodes[1].oid = "b".repeat(40),
+    ({ commit }) => commit.parents.nodes.pop(),
+    ({ commit }) => commit.parents.nodes.push({ oid: "b".repeat(40) }),
+  ]) {
+    const fixture = refreshedQueue();
+    change(fixture);
+    run(sync(pr(2)), fixture.api);
+    assert.equal(fixture.writes.length, 1);
+  }
+});
+
 test("GitHub receives only the intended update with expected_head_sha after complete, consistent reads", () => {
   const writes = [];
   const attempt = ({ response }) => run(sync(pr(1)), github((...args) => {
