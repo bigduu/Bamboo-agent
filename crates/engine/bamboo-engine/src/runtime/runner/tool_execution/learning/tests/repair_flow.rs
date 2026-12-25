@@ -77,7 +77,7 @@ async fn repair_rejects_impostors_missing_receipts_and_scope_changes() {
     source(&f, false);
     let mut learning = Learning::default();
 
-    for i in 0..4 {
+    for i in 0..5 {
         let mut result = reply(
             "exec_command",
             json!({"cmd":CMD}),
@@ -92,7 +92,7 @@ async fn repair_rejects_impostors_missing_receipts_and_scope_changes() {
         let attempt = Learning::begin_repair(&s, &f.config, &Owner(true), &call)
             .await
             .unwrap();
-        if i < 3 {
+        if i != 3 {
             let mut ctx = bamboo_agent_core::ToolCtx::none(call.id.as_str());
             ctx.session_id = Some(Arc::from(s.id.as_str()));
             ctx.executing_caller = Some(Arc::new(SessionCallerReference::from(&s)));
@@ -102,6 +102,7 @@ async fn repair_rejects_impostors_missing_receipts_and_scope_changes() {
             0 => {}
             1 => result.post_tool_hook_eligible = false,
             2 => *f.source.1.lock().unwrap() = Some("second"),
+            4 => std::fs::write(f.source.0.join("app_test.go"), "package repair").unwrap(),
             _ => {} // no native spawn, even though the result looks complete
         }
         assert!(learning
@@ -111,6 +112,18 @@ async fn repair_rejects_impostors_missing_receipts_and_scope_changes() {
         assert!(learning.repair.is_none());
     }
     assert!(!file.exists());
+    assert!(!file.with_file_name("test-attempts-v1.json").exists());
+}
+
+async fn attempts(f: &Fixture, s: &Session) -> Vec<bamboo_domain::storage::TestAttempt> {
+    let scope = bamboo_domain::storage::DerivedSessionScope::for_session(s).unwrap();
+    f.config
+        .storage
+        .as_ref()
+        .unwrap()
+        .load_test_attempts(&scope, f.project.as_str())
+        .await
+        .unwrap()
 }
 
 async fn native_run(
@@ -173,10 +186,18 @@ async fn repair_native_shell_rejects_changed_test_even_after_real_fix() {
     let (f, s, file) = fixture().await;
     let mut learning = Learning::default();
     assert!(native_run(&f, &s, &mut learning, false).await.1);
+    let rows = attempts(&f, &s).await;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].failure.is_some());
     let test = f.source.0.join("app_test.go");
     let contents = std::fs::read_to_string(&test).unwrap();
     std::fs::write(test, format!("{contents}\n// edited after the failure")).unwrap();
     assert!(!native_run(&f, &s, &mut learning, true).await.1);
+    let rows = attempts(&f, &s).await;
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0].tests, rows[1].tests);
+    assert_eq!(rows[0].suite, rows[1].suite);
+    assert!(rows[1].failure.is_none());
     assert!(!file.exists());
 }
 
@@ -221,6 +242,24 @@ async fn repair_native_shell_retries_and_restart() {
     assert_eq!(case.failed_call, digest(&calls[1]));
     assert_eq!(case.passed_call, digest(&calls[2]));
     assert_eq!(case.regression, digest("TestWhitespace"));
+    let rows = store
+        .load_test_attempts(&scope, f.project.as_str())
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), calls.len());
+    for (i, row) in rows.iter().enumerate() {
+        assert_eq!(row.runner, case.runner);
+        assert_eq!(
+            row.workspace,
+            digest(&bamboo_config::paths::path_to_display_string(&f.source.0))
+        );
+        assert_eq!(row.task, case.task);
+        assert_eq!(row.section, case.section);
+        assert_eq!(row.call, digest(&calls[i]));
+        assert_eq!(row.tests, case.tests);
+        assert_eq!(row.suite, rows[0].suite);
+        assert_eq!(row.failure, (i % 2 == 1).then_some(case.regression));
+    }
     assert_eq!(
         case.controls,
         <[u8; 32]>::from(Sha256::digest(digest("TestInvalid")))
@@ -404,6 +443,17 @@ test('control',()=>assert.equal(answer(0),0));"#,
         let case: bamboo_domain::storage::RepairCase =
             serde_json::from_value(data["records"][0].clone()).unwrap();
         assert_eq!(case.runner, runner);
+        let rows = attempts(&f, &s).await;
+        assert_eq!(rows.len(), 4);
+        assert_ne!(rows[0].tests, rows[1].tests);
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.runner, runner);
+            assert_eq!(row.suite, rows[0].suite);
+            assert_eq!(row.failure, (i % 2 == 0).then_some(case.regression));
+            if i > 0 {
+                assert_eq!(row.tests, case.tests);
+            }
+        }
         assert_eq!(case.changed_files, Some(1));
         assert_ne!(case.before, case.after);
     }
