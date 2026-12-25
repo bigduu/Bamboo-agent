@@ -3,10 +3,12 @@
 //! Creates LLM providers based on configuration.
 
 use crate::provider::{LLMError, LLMProvider};
-use crate::providers::{AnthropicProvider, BodhiProvider, GeminiProvider, OpenAIProvider};
+use crate::providers::{
+    AnthropicProvider, BodhiProvider, GeminiProvider, OpenAIProvider, ProviderCore,
+};
 use bamboo_config::paths::bamboo_dir;
+use bamboo_config::provider_instance::provider_display_label;
 use bamboo_config::{Config, ProviderInstanceConfig};
-use reqwest::Client;
 use std::sync::Arc;
 
 /// Provider types offered when creating a new instance.
@@ -16,9 +18,7 @@ pub const AVAILABLE_PROVIDERS: &[&str] = &["openai", "anthropic", "gemini"];
 pub const LITELLM_WIRE_TYPES_CONFIG_KEY: &str = "litellm_wire_types";
 
 /// Supported configured types, including the existing Bodhi gateway adapter.
-pub fn is_configured_provider_type(provider_type: &str) -> bool {
-    AVAILABLE_PROVIDERS.contains(&provider_type) || provider_type == "bodhi"
-}
+pub use bamboo_config::provider_instance::is_provider_alias as is_configured_provider_type;
 
 fn litellm_wire_types_override(instance: &ProviderInstanceConfig) -> Option<bool> {
     instance
@@ -27,14 +27,18 @@ fn litellm_wire_types_override(instance: &ProviderInstanceConfig) -> Option<bool
         .and_then(serde_json::Value::as_bool)
 }
 
+fn bodhi_target(instance: &ProviderInstanceConfig) -> &str {
+    instance
+        .extra
+        .get("target_provider")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("openai")
+}
+
 /// Effective adapter setting, or `None` if this build or provider does not support it.
 pub fn effective_litellm_wire_types(instance: &ProviderInstanceConfig) -> Option<bool> {
     let target = if instance.provider_type == "bodhi" {
-        instance
-            .extra
-            .get("target_provider")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or("openai")
+        bodhi_target(instance)
     } else {
         instance.provider_type.as_str()
     };
@@ -52,10 +56,6 @@ fn validate_litellm_build_support(
         ));
     }
     Ok(())
-}
-
-fn build_http_client(config: &Config) -> Result<Client, LLMError> {
-    crate::http_client::build_http_client(config)
 }
 
 /// Create a provider based on the current configuration
@@ -92,23 +92,15 @@ pub async fn create_provider_by_name(
         )));
     }
 
-    // Legacy compatibility seam. Runtime instance paths call
-    // `create_provider_from_instance` directly and never project an instance
-    // back into `Config.providers`.
-    let mut legacy = config.clone();
-    legacy.provider_instances.clear();
-    let mut instance = bamboo_config::synthesize_legacy_instances(&legacy)
-        .into_iter()
-        .find_map(|(_, instance)| (instance.provider_type == provider_name).then_some(instance))
+    let instance = config
+        .providers()
+        .legacy_instance(provider_name)
         .ok_or_else(|| {
             LLMError::Auth(format!(
                 "{} configuration required",
-                provider_display_name(provider_name)
+                provider_display_label(provider_name)
             ))
         })?;
-    // Legacy callers historically selected a provider independently of its
-    // optional discovery flag. Instance-native callers must honor `enabled`.
-    instance.enabled = true;
     create_provider_from_instance(config, &instance, app_data_dir).await
 }
 
@@ -139,7 +131,6 @@ pub async fn create_provider_from_instance(
         .map_err(LLMError::Api)?
         .unwrap_or_default();
     let overrides = bamboo_config::model_vision_overrides(instance).map_err(LLMError::Api)?;
-    let masking_config = config.keyword_masking.clone();
     let direct_magpie = instance
         .extra
         .contains_key(bamboo_config::MAGPIE_MANAGEMENT_KEY);
@@ -152,23 +143,26 @@ pub async fn create_provider_from_instance(
         .and_then(crate::magpie::Gateway::managed_client)
     {
         Some(client) => client,
-        None => build_http_client(config)?,
+        None => crate::http_client::build_http_client(config)?,
     };
     validate_litellm_build_support(instance, cfg!(feature = "litellm-wire-types"))?;
     #[cfg(feature = "litellm-wire-types")]
     let use_litellm_wire_types = effective_litellm_wire_types(instance) == Some(true);
 
-    let provider: std::result::Result<Arc<dyn LLMProvider>, LLMError> = match instance
-        .provider_type
-        .as_str()
-    {
+    let provider_type = instance.provider_type.as_str();
+    if instance.api_key.is_empty() && is_configured_provider_type(provider_type) {
+        return Err(LLMError::Auth(format!(
+            "{} API key is required",
+            provider_display_label(provider_type)
+        )));
+    }
+    let core = |default_url: &str| {
+        ProviderCore::from_instance(config, instance, http_client.clone(), default_url)
+    };
+    let provider: Arc<dyn LLMProvider> = match provider_type {
         "openai" => {
-            if instance.api_key.is_empty() {
-                return Err(LLMError::Auth("OpenAI API key is required".to_string()));
-            }
-
-            let mut provider =
-                OpenAIProvider::new(&instance.api_key).with_client(http_client.clone());
+            let mut provider = OpenAIProvider::from_core(core(OpenAIProvider::DEFAULT_BASE_URL))
+                .with_responses_only_models(instance.responses_only_models.clone());
             if wire_protocol != bamboo_config::OpenAiWireProtocol::Legacy {
                 provider = provider.with_pinned_inference_protocol(
                     wire_protocol,
@@ -186,17 +180,6 @@ pub async fn create_provider_from_instance(
                     .with_litellm_responses_events();
             }
 
-            if let Some(base_url) = &instance.base_url {
-                if !base_url.is_empty() {
-                    provider = provider.with_base_url(base_url);
-                }
-            }
-
-            if !instance.responses_only_models.is_empty() {
-                provider =
-                    provider.with_responses_only_models(instance.responses_only_models.clone());
-            }
-
             let tool_search_execution = instance
                 .extra
                 .get("tool_search_execution")
@@ -207,9 +190,6 @@ pub async fn create_provider_from_instance(
             if let Some(tool_search_execution) = tool_search_execution {
                 provider = provider.with_tool_search_execution(tool_search_execution);
             }
-            provider = provider
-                .with_reasoning_effort(instance.reasoning_effort)
-                .with_summary_reasoning(instance.extra.get("summary_reasoning"));
             provider = provider.with_explicit_prompt_cache(
                 instance
                     .extra
@@ -217,27 +197,14 @@ pub async fn create_provider_from_instance(
                     .and_then(serde_json::Value::as_bool)
                     .unwrap_or(true),
             );
-            provider = provider.with_request_overrides(instance.request_overrides.clone());
-
-            Ok(Arc::new(provider.with_masking(masking_config.clone())))
+            Arc::new(provider)
         }
-
         "anthropic" => {
-            if instance.api_key.is_empty() {
-                return Err(LLMError::Auth("Anthropic API key is required".to_string()));
-            }
-
             let mut provider =
-                AnthropicProvider::new(&instance.api_key).with_client(http_client.clone());
+                AnthropicProvider::from_core(core(AnthropicProvider::DEFAULT_BASE_URL));
             #[cfg(feature = "litellm-wire-types")]
             if use_litellm_wire_types {
                 provider = provider.with_litellm_messages();
-            }
-
-            if let Some(base_url) = &instance.base_url {
-                if !base_url.is_empty() {
-                    provider = provider.with_base_url(base_url);
-                }
             }
 
             if let Some(max_tokens) = instance
@@ -249,10 +216,6 @@ pub async fn create_provider_from_instance(
                 provider = provider.with_max_tokens(max_tokens);
             }
 
-            provider = provider
-                .with_reasoning_effort(instance.reasoning_effort)
-                .with_summary_reasoning(instance.extra.get("summary_reasoning"));
-            provider = provider.with_request_overrides(instance.request_overrides.clone());
             provider = provider.with_thinking_replay_always(
                 instance
                     .extra
@@ -261,75 +224,36 @@ pub async fn create_provider_from_instance(
                     .unwrap_or(false),
             );
 
-            Ok(Arc::new(provider.with_masking(masking_config.clone())))
+            Arc::new(provider)
         }
-
         "gemini" => {
-            if instance.api_key.is_empty() {
-                return Err(LLMError::Auth("Gemini API key is required".to_string()));
-            }
-
-            let mut provider =
-                GeminiProvider::new(&instance.api_key).with_client(http_client.clone());
+            let provider = GeminiProvider::from_core(core(GeminiProvider::DEFAULT_BASE_URL));
             #[cfg(feature = "litellm-wire-types")]
-            if use_litellm_wire_types {
-                provider = provider.with_litellm_wire_types();
-            }
-
-            if let Some(base_url) = &instance.base_url {
-                if !base_url.is_empty() {
-                    provider = provider.with_base_url(base_url);
-                }
-            }
-
-            provider = provider
-                .with_reasoning_effort(instance.reasoning_effort)
-                .with_summary_reasoning(instance.extra.get("summary_reasoning"));
-            provider = provider.with_request_overrides(instance.request_overrides.clone());
-
-            Ok(Arc::new(provider.with_masking(masking_config.clone())))
+            let provider = if use_litellm_wire_types {
+                provider.with_litellm_wire_types()
+            } else {
+                provider
+            };
+            Arc::new(provider)
         }
-
         "bodhi" => {
-            if instance.api_key.is_empty() {
-                return Err(LLMError::Auth("Bodhi API key is required".to_string()));
-            }
-
-            let target_provider = instance
-                .extra
-                .get("target_provider")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("openai");
-
-            let mut provider =
-                BodhiProvider::new(&instance.api_key).with_client(http_client.clone());
+            let provider = BodhiProvider::from_core(core(BodhiProvider::DEFAULT_BASE_URL))
+                .with_target_provider(bodhi_target(instance));
             #[cfg(feature = "litellm-wire-types")]
-            if use_litellm_wire_types {
-                provider = provider.with_litellm_wire_types();
-            }
-
-            if let Some(base_url) = &instance.base_url {
-                if !base_url.is_empty() {
-                    provider = provider.with_base_url(base_url);
-                }
-            }
-
-            provider = provider
-                .with_target_provider(target_provider)
-                .with_reasoning_effort(instance.reasoning_effort)
-                .with_summary_reasoning(instance.extra.get("summary_reasoning"))
-                .with_request_overrides(instance.request_overrides.clone());
-
-            Ok(Arc::new(provider.with_masking(masking_config.clone())))
+            let provider = if use_litellm_wire_types {
+                provider.with_litellm_wire_types()
+            } else {
+                provider
+            };
+            Arc::new(provider)
         }
-
-        _ => Err(LLMError::Auth(format!(
-            "Unknown provider: {}. Available providers: {}",
-            instance.provider_type,
-            AVAILABLE_PROVIDERS.join(", ")
-        ))),
+        _ => {
+            return Err(LLMError::Auth(format!(
+                "Unknown provider: {provider_type}. Available providers: {}",
+                AVAILABLE_PROVIDERS.join(", ")
+            )))
+        }
     };
-    let provider = provider?;
     Ok(Arc::new(crate::model_vision::ModelVisionProvider {
         inner: provider,
         overrides,
@@ -379,21 +303,19 @@ pub fn validate_provider_config(config: &Config) -> Result<(), LLMError> {
                     "Default provider instance '{instance_id}' is disabled"
                 )));
             }
-            return match instance.provider_type.as_str() {
-                "openai" | "anthropic" | "gemini" | "bodhi" => {
-                    if instance.api_key.is_empty() {
-                        Err(LLMError::Auth(format!(
-                            "{} API key is required for provider instance '{instance_id}'",
-                            provider_display_name(&instance.provider_type)
-                        )))
-                    } else {
-                        Ok(())
-                    }
-                }
-                other => Err(LLMError::Auth(format!(
-                    "Unknown provider type '{other}' for provider instance '{instance_id}'"
-                ))),
-            };
+            let provider_type = instance.provider_type.as_str();
+            if !is_configured_provider_type(provider_type) {
+                return Err(LLMError::Auth(format!(
+                    "Unknown provider type '{provider_type}' for provider instance '{instance_id}'"
+                )));
+            }
+            if instance.api_key.is_empty() {
+                return Err(LLMError::Auth(format!(
+                    "{} API key is required for provider instance '{instance_id}'",
+                    provider_display_label(provider_type)
+                )));
+            }
+            return Ok(());
         }
         if !is_configured_provider_type(instance_id) {
             return Err(LLMError::Auth(format!(
@@ -402,73 +324,19 @@ pub fn validate_provider_config(config: &Config) -> Result<(), LLMError> {
         }
     }
 
-    match provider_name {
-        "openai" => {
-            let openai_config = config
-                .providers()
-                .openai
-                .as_ref()
-                .ok_or_else(|| LLMError::Auth("OpenAI configuration required".to_string()))?;
-
-            if openai_config.api_key.is_empty() {
-                return Err(LLMError::Auth("OpenAI API key is required".to_string()));
-            }
-
-            Ok(())
-        }
-
-        "anthropic" => {
-            let anthropic_config =
-                config.providers().anthropic.as_ref().ok_or_else(|| {
-                    LLMError::Auth("Anthropic configuration required".to_string())
-                })?;
-
-            if anthropic_config.api_key.is_empty() {
-                return Err(LLMError::Auth("Anthropic API key is required".to_string()));
-            }
-
-            Ok(())
-        }
-
-        "gemini" => {
-            let gemini_config = config
-                .providers()
-                .gemini
-                .as_ref()
-                .ok_or_else(|| LLMError::Auth("Gemini configuration required".to_string()))?;
-
-            if gemini_config.api_key.is_empty() {
-                return Err(LLMError::Auth("Gemini API key is required".to_string()));
-            }
-
-            Ok(())
-        }
-
-        "bodhi" => {
-            let bodhi_config = config
-                .providers()
-                .bodhi
-                .as_ref()
-                .ok_or_else(|| LLMError::Auth("Bodhi configuration required".to_string()))?;
-
-            if bodhi_config.api_key.is_empty() {
-                return Err(LLMError::Auth("Bodhi API key is required".to_string()));
-            }
-
-            Ok(())
-        }
-
-        _ => Err(LLMError::Auth(format!("Unknown provider: {provider_name}"))),
-    }
-}
-
-fn provider_display_name(provider_type: &str) -> &str {
-    match provider_type {
-        "openai" => "OpenAI",
-        "anthropic" => "Anthropic",
-        "gemini" => "Gemini",
-        "bodhi" => "Bodhi",
-        other => other,
+    let providers = config.providers();
+    let key = match provider_name {
+        "openai" => providers.openai.as_ref().map(|p| &p.api_key),
+        "anthropic" => providers.anthropic.as_ref().map(|p| &p.api_key),
+        "gemini" => providers.gemini.as_ref().map(|p| &p.api_key),
+        "bodhi" => providers.bodhi.as_ref().map(|p| &p.api_key),
+        _ => return Err(LLMError::Auth(format!("Unknown provider: {provider_name}"))),
+    };
+    let label = provider_display_label(provider_name);
+    match key {
+        None => Err(LLMError::Auth(format!("{label} configuration required"))),
+        Some(key) if key.is_empty() => Err(LLMError::Auth(format!("{label} API key is required"))),
+        Some(_) => Ok(()),
     }
 }
 
@@ -781,26 +649,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sdk_factory_rejects_disabled_default_instance() {
-        let mut config = config_with_provider("openai", ProviderConfigs::default());
+    async fn disabled_default_blocks_automatic_fallback_but_not_explicit_legacy_lookup() {
+        let mut config = config_with_provider("anthropic", ProviderConfigs::default());
+        config.providers_mut().openai = Some(OpenAIConfig {
+            api_key: "fixture".into(),
+            ..Default::default()
+        });
         config.provider_instances.insert(
-            "work".to_string(),
+            "openai".into(),
             serde_json::from_value(serde_json::json!({
-                "provider_type": "openai",
-                "api_key": "sk-instance",
-                "enabled": false
+                "provider_type": "openai", "api_key": "sk-instance", "enabled": false
             }))
             .unwrap(),
         );
-        config.default_provider_instance = Some("work".to_string());
+        config.default_provider_instance = Some("openai".into());
 
-        let error = create_provider_with_dir(&config, std::env::temp_dir())
+        assert!(matches!(
+            create_provider_with_dir(&config, std::env::temp_dir()).await,
+            Err(LLMError::Auth(message)) if message.contains("disabled")
+        ));
+        create_provider_by_name(&config, "openai", std::env::temp_dir())
             .await
-            .err()
-            .expect("disabled instance should fail")
-            .to_string();
-
-        assert!(error.contains("disabled"));
+            .unwrap();
+        config
+            .providers_mut()
+            .retired_provider_aliases
+            .insert("openai".into());
+        assert!(matches!(
+            create_provider_by_name(&config, "openai", std::env::temp_dir()).await,
+            Err(LLMError::Auth(_))
+        ));
     }
 
     #[tokio::test]
