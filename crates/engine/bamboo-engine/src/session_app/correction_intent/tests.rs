@@ -280,6 +280,10 @@ fn valid_labels_still_require_source_repair_and_retest_cues() {
             "Don't change the tests. Fix the source and rerun tests.",
         ),
         ("修正 Go 函数。", "不要改测试，只修复代码并重跑测试。"),
+        (
+            "Fix the Go parser.",
+            "Correct the implementation and retest.",
+        ),
         ("修复 Go 服务。", "还是错了，调整分页实现后再跑全套测试。"),
         (
             "Fix the Go package.",
@@ -315,6 +319,7 @@ fn repair_requires_go_and_unchanged_test_expectations() {
         ("Fix the Go package. Change the tests.", fix),
         ("Fix the Go package. Do not fix the source.", fix),
         ("Format my Python file.", fix),
+        ("Go through the Python code.", fix),
         ("Write a poem.", "Fix the Go source and rerun tests."),
         ("Translate ‘Fix the Go package’.", fix),
         ("Fix the Go package.", "'Fix the source and rerun tests.'"),
@@ -364,6 +369,8 @@ fn json_requires_exclusive_output_and_direct_wrapper_removal() {
         (REQUEST, "Remove the Markdown fences and change the values."),
         (REQUEST, "Remove the fences and add a field."),
         (REQUEST, "Strip fences and include a new key."),
+        (REQUEST, "Drop the code block and sort the array."),
+        ("只返回 JSON。", "去掉代码块并新增一项。"),
         (REQUEST, "Do not remove the fences."),
         (REQUEST, "Wrap the raw JSON in Markdown fences."),
         (REQUEST, "No, include code fences."),
