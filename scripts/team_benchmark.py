@@ -17,6 +17,7 @@ import subprocess
 import tempfile
 import time
 
+from team_evidence import activation_replies, all_observed, evidence_counts, handoff, report_status
 from team_gateway import Meter
 from team_tasks import KINDS, fixture, schedule
 
@@ -35,8 +36,8 @@ def fingerprint(path):
     return digest.hexdigest()
 
 
-def transcript(folder):
-    messages = load(folder / "session.json")["messages"]
+def transcript(folder, session=None):
+    messages = (load(folder / "session.json") if session is None else session)["messages"]
     if isinstance(messages, list):
         return messages
     version = messages["_bamboo_jsonl_v1"]
@@ -135,38 +136,26 @@ def evidence(folder, messages=None, workspace=None):
     return reads, board
 
 
-def activation_reports(child, messages, reads):
-    """Grade the last assistant reply in each activation against its assigned file."""
-    if len(reads) == 1:
-        name = next(iter(reads))
-        return {name: final_report(messages, reads[name])}
-    if set(reads) != {"base.txt", "delta.txt"}:
-        return {}
-    activation = load(child / "actor-authority.json")["activation"]
-    start = datetime.fromisoformat(activation["started_at"].replace("Z", "+00:00"))
-    first, second = [], []
-    for message in messages:
-        if message["role"] != "assistant" or message.get("tool_calls"):
-            continue
-        if not message.get("created_at"):
+def member_evidence(child, session, messages, reads, parent_messages, wire, expected):
+    restart = None
+    if len(reads) != 1:
+        if set(reads) != {"base.txt", "delta.txt"}:
             return {}
-        at = datetime.fromisoformat(message["created_at"].replace("Z", "+00:00"))
-        (first if at < start else second).append(message)
-    return {
-        "base.txt": final_report(first, reads["base.txt"]),
-        "delta.txt": final_report(second, reads["delta.txt"]),
-    }
-
-
-def final_report(messages, read_at):
-    for m in reversed(messages):
-        if m["role"] != "assistant" or m.get("tool_calls"):
+        activation = load(child / "actor-authority.json")["activation"]
+        restart = datetime.fromisoformat(activation["started_at"].replace("Z", "+00:00"))
+    root_id = child.parent.parent.name
+    identity = session if session.get("id") == child.name and session.get("parent_session_id") == root_id else {}
+    reports = {}
+    for name, replies in activation_replies(messages, reads, restart).items():
+        if name not in expected:
             continue
-        if "created_at" in m and datetime.fromisoformat(m["created_at"].replace("Z", "+00:00")) < read_at:
-            return None
-        content = m.get("content")
-        return content.strip() if isinstance(content, str) else None
-    return None
+        final = replies[-1] if replies else None
+        reports[name] = dict(
+            first=report_status(name, replies[0] if replies else None, expected[name]),
+            final=report_status(name, final, expected[name]),
+            **handoff(root_id, identity, final, parent_messages, wire),
+        )
+    return reports
 
 
 def follows(events, base, other, reads, child):
@@ -294,6 +283,7 @@ def score(root, events, kind, files, answer, normal, meter, expected_reports=Non
         model_match=model_match,
         effort_match=effort_match,
         reports_verified=None,
+        first_reports_verified=None,
         known_tokens=known_tokens,
         cached_tokens=sum(cached) if complete and len(cached) == len(calls) else None,
         tokens=known_tokens if complete else None,
@@ -307,6 +297,14 @@ def score(root, events, kind, files, answer, normal, meter, expected_reports=Non
             for e in events
             if e["type"] == "error"
         ),
+    )
+    row.update(
+        member_evidence={},
+        dispatched_before_wait=None,
+        ownership=None,
+        reuse_verified=None,
+        handoff_verified=None,
+        ready_before_first_answer=None,
     )
     if not root:
         return row
@@ -348,27 +346,51 @@ def score(root, events, kind, files, answer, normal, meter, expected_reports=Non
     row["root_inputs"] = sorted(set(root_reads).intersection(files))
     reads = {}
     reports = {}
+    targets = expected_reports if expected_reports is not None else dict.fromkeys(files)
     for child in (root / "children").glob("*"):
         if child.name in members & done:
-            child_messages = transcript(child)
+            session = load(child / "session.json")
+            child_messages = transcript(child, session)
             reads[child.name], ops = evidence(child, child_messages, workspace=workspace)
-            if expected_reports is not None:
-                reports.update(activation_reports(child, child_messages, reads[child.name]))
+            member = member_evidence(
+                child, session, child_messages, reads[child.name], messages, meter.root_notices, targets
+            )
+            for name, evidence_row in member.items():
+                # Conflicting ownership cannot be resolved by filesystem order.
+                reports[name] = evidence_row if name not in reports else None
             board.update(ops)
     # Start notifications alone do not establish that a Child ran. Require
     # distinct completion events, model receipts and assigned-file evidence.
     before_wait, overlap = dispatch(events, members)
-    ownership = len(members) == 2 and any(
-        set(reads[a]) == set(files) - {files[1]}
-        and set(reads[b]) == {files[1]}
-        and (kind != "reuse" or follows(events, a, b, reads[a], root / "children" / a))
-        for a, b in permutations(reads, 2)
+    owners = next((
+        (a, b) for a, b in permutations(reads, 2)
+        if set(reads[a]) == set(files) - {files[1]} and set(reads[b]) == {files[1]}
+    ), None) if len(members) == 2 else None
+    ownership = owners is not None
+    reuse = None
+    if kind == "reuse" and owners is not None:
+        a, b = owners
+        reuse = follows(events, a, b, reads[a], root / "children" / a)
+    assignment_ok = ownership and (kind != "reuse" or reuse is True)
+    delivered = before_wait and assignment_ok
+    row.update(
+        member_evidence={name: reports.get(name) for name in targets},
+        dispatched_before_wait=before_wait if len(members) == 2 and members <= done else None,
+        ownership=ownership,
+        reuse_verified=reuse,
     )
-    delivered = before_wait and ownership
     if expected_reports is not None:
-        row["reports_verified"] = ownership and all(
-            reports.get(name) == value for name, value in expected_reports.items()
+        for field, key in (("first_reports_verified", "first"), ("reports_verified", "final")):
+            row[field] = assignment_ok and all(
+                reports.get(name) is not None and reports[name][key] == "exact" for name in targets
+            )
+    if ownership and all(reports.get(name) is not None for name in targets):
+        observations = [reports[name] for name in targets]
+        row["handoff_verified"] = all_observed(
+            value for r in observations
+            for value in ({"full": True, "not_full": False}.get(r["projection"]), r["in_root_request"])
         )
+        row["ready_before_first_answer"] = all_observed(r["before_first_answer"] for r in observations)
     row.update(
         delivered=delivered,
         overlap=overlap,
@@ -388,7 +410,8 @@ def score(root, events, kind, files, answer, normal, meter, expected_reports=Non
 
 
 def trial(
-    exe, kind, seed, model, meter, timeout, require_reports=False, *, mode=None, background=False
+    exe, kind, seed, model, meter, timeout, require_reports=False, *, mode=None, background=False,
+    require_handoff=False
 ):
     docs, prompt, answer = fixture(kind, seed)
     expected = None
@@ -396,11 +419,12 @@ def trial(
         from team_tasks import paired_prompt
 
         prompt = paired_prompt(kind, mode)
-        if require_reports and mode == "solo":
+        if (require_reports or require_handoff) and mode == "solo":
             raise ValueError("Member reports require a team")
-    if require_reports:
+    if require_reports or require_handoff:
         instruction, expected = member_reports(kind, docs, answer)
         prompt += instruction
+    meter.root_prompt = prompt
     with tempfile.TemporaryDirectory(prefix="bamboo-team-") as temp, meter.listen() as endpoint:
         home = Path(temp).resolve()
         work, data, tmp = home / "work", home / "data", home / "tmp"
@@ -528,6 +552,11 @@ def trial(
             timeout=code == 124
             or any(e["type"] == "result" and "timed out" in str(e.get("error")) for e in events),
         )
+        if require_handoff:
+            row["passed"] = (
+                row["passed"] and row["handoff_verified"] is True
+                and row["ready_before_first_answer"] is True
+            )
         if mode == "solo":
             row["passed"] = (
                 row["correct"]
@@ -555,6 +584,7 @@ def compare(pairs):
         pairs=len(pairs),
         complete_usage_pairs=len(valid),
         both_passed=len(passed),
+        evidence={arm: evidence_counts([p[arm] for p in pairs]) for arm in ("old", "new")},
         arms={
             arm: dict(
                 passed=sum(p[arm]["passed"] for p in pairs),
@@ -582,7 +612,13 @@ def main():
         action="store_true",
         help="Request and check exact member reports in addition to the final answer",
     )
+    cli.add_argument(
+        "--require-handoff",
+        action="store_true",
+        help="Require exact reports, notices before the first Root answer and full notices in the last Root request",
+    )
     args = cli.parse_args()
+    args.require_reports = args.require_reports or args.require_handoff
     if os.name != "posix" or min(args.pairs, args.timeout, args.max_requests) < 1:
         cli.error("Requires POSIX and positive counts")
     env = [os.getenv("BAMBOO_OPENAI_" + k) for k in ("BASE_URL", "MODEL", "API_KEY")]
@@ -604,6 +640,7 @@ def main():
             model=model,
             reasoning_effort=EFFORT,
             require_reports=args.require_reports,
+            require_handoff=args.require_handoff,
             timeout=args.timeout,
             max_requests=args.max_requests,
             cases=cases,
@@ -613,7 +650,10 @@ def main():
             pair = {}
             for arm in order:
                 meter = Meter(url, model, key, args.max_requests)
-                row = trial(binaries[arm], kind, seed, model, meter, args.timeout, args.require_reports)
+                row = trial(
+                    binaries[arm], kind, seed, model, meter, args.timeout, args.require_reports,
+                    require_handoff=args.require_handoff,
+                )
                 record(kind=kind, seed=seed, arm=arm, **row)
                 print(kind, seed, arm, row["passed"], row["seconds"], row["tokens"], flush=True)
                 pair[arm] = row

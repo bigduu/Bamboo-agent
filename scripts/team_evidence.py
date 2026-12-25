@@ -1,0 +1,156 @@
+"""Per-assignment diagnostics for the synthetic Team benchmark. Export labels only."""
+
+from collections import Counter
+from datetime import datetime
+import hashlib
+import json
+import re
+
+
+def digest(text):
+    return hashlib.sha256(text.encode()).digest()
+
+
+def root_notices(request, prompt):
+    """Return None for unrelated calls, including auxiliary memory extraction."""
+    messages = request.get("messages")
+    if not prompt or not isinstance(messages, list) or not request.get("tools"):
+        return None
+    users = [
+        m["content"] for m in messages
+        if isinstance(m, dict) and m.get("role") == "user" and isinstance(m.get("content"), str)
+    ]
+    if prompt not in users or any(s.startswith("Delegated child assignment\n") for s in users):
+        return None
+    return frozenset(digest(s) for s in users if s.startswith("Runtime notification: child session `"))
+
+
+def report_status(name, reply, expected):
+    if reply is None:
+        return "missing"
+    text = reply.get("content")
+    if not isinstance(text, str):
+        return "unknown"
+    text = text.strip()
+    if not text:
+        return "empty"
+    if expected is None:
+        return "ungraded"
+    if text == expected:
+        return "exact"
+    prefix = "EVIDENCE=" + name + ":"
+    if not text.startswith(prefix):
+        return "format"
+    value = text[len(prefix):]
+    if name in ("east.txt", "west.txt"):
+        return "values" if re.fullmatch(r"-?(0|[1-9][0-9]*)", value) else "format"
+    atom = r"[A-Z]" if name == "audit.txt" else r"[A-Z]=-?(?:0|[1-9][0-9]*)"
+    parts = value.split(",")
+    if not all(re.fullmatch(atom, part) for part in parts):
+        return "format"
+    keys = [part[0] for part in parts]
+    return "values" if keys == sorted(set(keys)) else "format"
+
+
+def activation_replies(messages, reads, restart=None):
+    """Keep first and last post-Read replies separate across worker reuse."""
+    replies = {name: [] for name in reads}
+    for m in messages:
+        if m["role"] != "assistant" or m.get("tool_calls") or m.get("phase") == "commentary":
+            continue
+        at = m.get("created_at")
+        if not at and restart is not None:
+            return {}
+        when = datetime.fromisoformat(at.replace("Z", "+00:00")) if at else None
+        for name, read_at in reads.items():
+            if restart is not None and (name == "base.txt") != (when < restart):
+                continue
+            if when is None or when >= read_at:
+                replies[name].append(m)
+    return replies
+
+
+def quoted_result(text):
+    _, _, body = text.partition("\n\n")
+    try:
+        payload, _ = json.JSONDecoder().raw_decode(body)
+    except ValueError:
+        return None
+    return payload.get("untrusted_text") if isinstance(payload, dict) else None
+
+
+def handoff(parent, child, reply, messages, wire):
+    """Bind an exact completion to the original child lifetime and reply.
+
+    A transcript entry alone doesn't prove dispatch. A matching request doesn't
+    prove that the model used the contribution. Never export text or identifiers.
+    """
+    unknown = dict(projection="unknown", before_first_answer=None, in_root_request=None)
+    if not reply or not reply.get("id") or not child.get("created_at") or not child.get("id"):
+        return unknown
+    first_answer = next((
+        i for i, m in enumerate(messages)
+        if m["role"] == "assistant" and not m.get("tool_calls")
+        and m.get("phase") != "commentary" and m.get("content")
+    ), None)
+    matches = []
+    for index, m in enumerate(messages):
+        meta = m.get("metadata") or {}
+        source = meta.get("child_completion_source") or {}
+        envelope = meta.get("session_message") or {}
+        body = envelope.get("body") or {}
+        text = m.get("content")
+        if (
+            m["role"] == "user" and isinstance(text, str)
+            and text.startswith(f"Runtime notification: child session `{child['id']}`")
+            and meta.get("runtime_kind") == "child_completion_resume"
+            and m.get("id") and envelope.get("id") == m["id"]
+            and (body.get("provider_message") or {}).get("content", {}).get("text") == text
+            and envelope.get("kind") == body.get("type") == "child_outcome"
+            and envelope.get("source") == {"type": "runtime", "subsystem": "child_completion_coordinator"}
+            and envelope.get("target_session_id") == source.get("parent_session_id") == parent
+            and source.get("child_session_id") == meta.get("child_session_id") == child["id"]
+            and body.get("child_session_id") == child["id"]
+            and source.get("child_created_at") == child["created_at"]
+            and source.get("result_message_id") == reply["id"]
+            and source.get("status") == body.get("status") == meta.get("child_status") == "completed"
+            and source.get("activation_run_id")
+        ):
+            matches.append((index, meta, text))
+    if len(matches) != 1:
+        return unknown
+    index, meta, text = matches[0]
+    included = meta.get("child_final_response_included")
+    content = reply.get("content")
+    projection = "unknown"
+    if included is False:
+        projection = "not_full"
+    elif included is True and isinstance(content, str) and content.strip():
+        # Host Read observations quote the result as JSON. Plain notices put
+        # the same reply immediately after a fixed header.
+        _, marker, plain = text.partition("\n\nChild final response:\n")
+        if (marker and (plain == content or plain.startswith(content + "\n\n"))) or quoted_result(text) == content:
+            projection = "full"
+    return dict(
+        projection=projection,
+        before_first_answer=index < first_answer if first_answer is not None else None,
+        in_root_request=digest(text) in wire if wire is not None else None,
+    )
+
+
+def all_observed(values):
+    """A counterexample suffices. Otherwise require positive evidence for every item."""
+    items = list(values)
+    if False in items:
+        return False
+    return True if items and all(items) else None
+
+
+def evidence_counts(rows):
+    """Keep missing assignments visible in the denominator of each comparison."""
+    return {
+        key: dict(Counter(
+            "unknown" if row.get(key) is None else "yes" if row[key] else "no" for row in rows
+        ))
+        for key in ("first_reports_verified", "reports_verified", "handoff_verified", "ready_before_first_answer")
+    }

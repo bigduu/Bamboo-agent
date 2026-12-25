@@ -15,6 +15,7 @@ from urllib.request import Request, urlopen
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 import team_benchmark as bench
+from team_evidence import all_observed, digest, handoff, report_status, root_notices
 from team_gateway import Meter, usage
 from team_tasks import fixture, schedule
 
@@ -339,6 +340,7 @@ class TeamBenchmark(unittest.TestCase):
         bad = dict(row, seconds=1)
         report = bench.compare([dict(old=ok, new=bad), dict(old=ok, new=ok)])
         self.assertEqual(report["complete_usage_pairs"], 1)
+        self.assertEqual(report["evidence"]["new"]["handoff_verified"], {"unknown": 2})
         self.assertEqual(
             report["arms"]["new"],
             dict(passed=1, mean_seconds=5.5, both_passed_seconds=10, mean_tokens=4),
@@ -471,6 +473,18 @@ class TeamBenchmark(unittest.TestCase):
 
                 verified = strict(FAKE)
                 self.assertTrue(verified["passed"] and verified["reports_verified"])
+                self.assertIsNone(verified["handoff_verified"])
+                self.assertTrue(verified["ownership"] and verified["dispatched_before_wait"])
+                unproven = bench.trial(
+                    old, "sum", 1, "test", Meter(env["BAMBOO_OPENAI_BASE_URL"], "test", "upstream-only", 4),
+                    10, require_handoff=True,
+                )
+                self.assertTrue(unproven["correct"] and unproven["reports_verified"])
+                self.assertFalse(unproven["passed"])
+                wrong = strict(FAKE.replace('"271" if', '"270" if'))
+                self.assertEqual(wrong["member_evidence"]["east.txt"]["final"], "values")
+                self.assertEqual(wrong["member_evidence"]["west.txt"]["final"], "exact")
+                self.assertFalse(wrong["passed"])
                 missing = strict(FAKE.replace("EVIDENCE=", "unable to report"))
                 self.assertTrue(missing["correct"] and missing["delivered"])
                 self.assertFalse(missing["passed"] or missing["reports_verified"])
@@ -589,5 +603,101 @@ emit(type="result",status="finished",result="RESULT=271,237,508")
                 return {"role": "assistant", "created_at": at(minute), "content": text}
             reads = {"base.txt": bench.datetime.fromisoformat(at(0)), "delta.txt": bench.datetime.fromisoformat(at(4))}
             replies = [message(1, "incorrect"), message(3, "corrected"), message(5, "delta")]
-            self.assertEqual(bench.activation_reports(child, replies, reads), {"base.txt": "incorrect", "delta.txt": "delta"})
-            self.assertIsNone(bench.activation_reports(child, replies[1:], reads)["base.txt"])
+            def grade(items):
+                return bench.member_evidence(child, {}, items, reads, [], None, dict.fromkeys(reads, "delta"))
+            self.assertEqual(grade(replies)["base.txt"]["final"], "format")
+            self.assertEqual(grade(replies)["delta.txt"]["final"], "exact")
+            self.assertEqual(grade(replies[1:])["base.txt"]["final"], "missing")
+            corrected = [message(1, "incorrect"), message(1, "delta"), *replies[1:]]
+            self.assertEqual(grade(corrected)["base.txt"]["first"], "format")
+            self.assertEqual(grade(corrected)["base.txt"]["final"], "exact")
+
+    def test_member_value_format_empty_missing_and_ungraded_are_distinct(self):
+        for name, key, incorrect, malformed in (
+            ("east.txt", "12", "13", "013"),
+            ("rates.txt", "A=1,B=2", "A=1,B=3", "B=2,A=1"),
+            ("audit.txt", "A,C", "B,C", "C,C"),
+        ):
+            prefix = "EVIDENCE=" + name + ":"
+            expected = prefix + key
+            for value, label in (
+                (expected, "exact"), (prefix + incorrect, "values"), (prefix + malformed, "format"),
+                ("PRIVATE", "format"), ("  ", "empty"), (None, "unknown"),
+            ):
+                self.assertEqual(report_status(name, {"content": value}, expected), label)
+            self.assertEqual(report_status(name, None, expected), "missing")
+            self.assertEqual(report_status(name, {"content": expected}, None), "ungraded")
+
+    def test_completion_requires_matching_transcript_source_and_wire(self):
+        child = dict(id="child", created_at="birth")
+        reply = dict(id="reply", content="EVIDENCE=east.txt:271")
+        text = "Runtime notification: child session `child`\n\nChild final response:\n" + reply["content"]
+        source = dict(child_session_id="child", child_created_at="birth", activation_run_id="run",
+                      result_message_id="reply", status="completed", parent_session_id="parent")
+        envelope = dict(
+            id="event", target_session_id="parent", kind="child_outcome",
+            source=dict(type="runtime", subsystem="child_completion_coordinator"),
+            body=dict(type="child_outcome", child_session_id="child", status="completed",
+                      provider_message=dict(content=dict(text=text))),
+        )
+        meta = dict(runtime_kind="child_completion_resume", child_session_id="child",
+                    child_status="completed", child_final_response_included=True,
+                    session_message=envelope, child_completion_source=source)
+        notice = dict(role="user", content=text, id="event", metadata=meta)
+        answer = dict(role="assistant", content="final")
+        wire = {digest(text)}
+
+        def observe(messages, observed=wire):
+            return handoff("parent", child, reply, messages, observed)
+
+        self.assertEqual(observe([notice, answer]), dict(
+            projection="full", before_first_answer=True, in_root_request=True,
+        ))
+        self.assertFalse(observe([answer, notice])["before_first_answer"])
+        self.assertTrue(observe([dict(answer, phase="commentary"), notice, answer])["before_first_answer"])
+        self.assertFalse(observe([notice], set())["in_root_request"])
+        self.assertIsNone(observe([notice], None)["in_root_request"])
+        self.assertIsNone(observe([notice, notice])["in_root_request"])
+        self.assertIsNone(observe([dict(notice, metadata={})])["in_root_request"])
+        for key in ("result_message_id", "parent_session_id", "child_created_at", "child_session_id"):
+            stale = dict(meta, child_completion_source=dict(source, **{key: "stale"}))
+            self.assertEqual(observe([dict(notice, metadata=stale)])["projection"], "unknown")
+        reply["content"] = "EVIDENCE=east.txt:27"
+        self.assertEqual(observe([notice])["projection"], "unknown")
+        quoted = "Runtime notification: child session `child`\n\n" + json.dumps(
+            {"host_observation": {}, "untrusted_text": reply["content"]}
+        )
+        notice["content"] = quoted
+        envelope["body"]["provider_message"]["content"]["text"] = quoted
+        self.assertEqual(observe([notice], {digest(quoted)})["projection"], "full")
+        meta["child_final_response_included"] = False
+        self.assertEqual(observe([notice])["projection"], "not_full")
+        self.assertIsNone(all_observed([True, None]))
+        self.assertFalse(all_observed([None, False]))
+        self.assertTrue(all_observed([True, True]))
+
+    def test_request_match_ignores_child_auxiliary_and_unrelated_text(self):
+        prompt = "Root prompt"
+        text = "Runtime notification: child session `child` PRIVATE"
+        query = dict(tools=[{}], messages=[dict(role="user", content=s) for s in (prompt, text)])
+        self.assertEqual(root_notices(query, prompt), {digest(text)})
+        self.assertIsNone(root_notices(dict(query, tools=[]), prompt))
+        self.assertIsNone(root_notices(query, "other"))
+        query["messages"][1]["role"] = "assistant"
+        self.assertEqual(root_notices(query, prompt), set())
+        query["messages"].append(dict(role="user", content="Delegated child assignment\n" + text))
+        self.assertIsNone(root_notices(query, prompt))
+
+    def test_last_root_request_supersedes_earlier_proof_without_exporting_it(self):
+        meter = Meter("http://localhost", "test", "key", 4)
+        first = meter.reserve({digest("PRIVATE")})
+        final = meter.reserve(set())
+        auxiliary = meter.reserve()
+        meter.observe(auxiliary, status=200)
+        meter.observe(first, status=200)
+        self.assertIsNone(meter.snapshot().root_notices)
+        meter.observe(final, status=200)
+        self.assertEqual(meter.snapshot().root_notices, set())
+        row = bench.score(None, [], "sum", [], [], False, meter.snapshot())
+        self.assertNotIn("PRIVATE", json.dumps(row))
+        self.assertNotIn("root_notices", row)

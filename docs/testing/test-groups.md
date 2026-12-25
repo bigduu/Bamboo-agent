@@ -810,6 +810,58 @@ adjustments. In the reuse case, the two activations are scored separately. A lat
 Root answer. This checks stored answers only. It cannot prove how the Root
 used them. Compare only runs with the same prompt mode.
 
+### Diagnosing a Team run
+
+Use `--require-handoff` for a stricter comparison. It implies
+`--require-reports` and uses the same prompt and request budget. It also
+requires every expected member's full completion notice in the last observed
+Root request and every matching notice in the saved Root transcript before
+its first non-commentary answer. Missing proof prevents a strict pass.
+The other two modes keep their existing pass criteria.
+
+Each `member_evidence` entry uses a fixture filename, including separate
+`base.txt` and `delta.txt` entries when the same worker runs twice.
+A null entry means the assignment lacks unambiguous evidence.
+
+| Observation | Meaning |
+| --- | --- |
+| `first`, `final` | First and last eligible member replies following the Read. Labels distinguish `exact`, `values`, `format`, `empty`, `missing`, `unknown` and `ungraded`. Unconstrained nonempty replies are ungraded. |
+| `projection` | `full` requires a matching Host completion with the reply present. `not_full` records an explicit omission or partial result. Missing or ambiguous evidence yields `unknown`. |
+| `before_first_answer` | Position of the correlated completion relative to the first Root answer in saved history. |
+| `in_root_request` | The exact notice appeared as a user message in the last identified Root request accepted by the local meter with an upstream HTTP 200. |
+
+Compare `first_reports_verified` with `reports_verified` to see whether a
+later correction masks a member's initial error. Both are null without a
+report requirement. Only the final report affects the existing score.
+
+`delivered` retains its historical scheduling and ownership meaning. Inspect
+`dispatched_before_wait`, `ownership`, `reuse_verified` and `overlap` separately. The run-level
+`handoff_verified` and `ready_before_first_answer` summarize the request
+and transcript checks respectively. A null means unknown. The per-case
+`evidence` summary counts yes, no and unknown outcomes by arm across all trials.
+
+The meter identifies Root requests by the exact original user prompt and a
+tool surface. It compares notice digests in memory and exports neither
+digests nor bodies. The checker binds the parent, child lifetime, result
+message and runtime envelope. A rewritten notice, an inspect-only recovery,
+or an unsupported envelope may lack a match. This cannot determine whether
+the model used a message or establish a persistent fault from one run.
+
+To exercise this path with a trusted native CLI without a provider account, run
+
+```sh
+python3 -B scripts/team_handoff_check.py --binary /path/to/bamboo
+```
+
+The loopback provider dispatches two synthetic Read assignments, then
+returns the same correct Root answer in both conditions. The second run
+changes only the east subtotal. The command emits JSON lines and exits
+successfully when the control passes, the second run isolates the east error
+and both runs have full handoff evidence. Scripted usage numbers exercise
+metering only. They are unsuitable for measuring model cost or quality.
+
+### Usage and timing
+
 Each row's `calls` lists the requested effort, upstream HTTP status, observed
 model IDs, usage counts (input, output, total) and cached input per request.
 Unknown counts are null. The CLI requests `low` effort. The meter cannot

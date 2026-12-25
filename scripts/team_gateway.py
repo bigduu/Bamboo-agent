@@ -12,6 +12,8 @@ from types import SimpleNamespace
 from typing import Optional
 from urllib.parse import urlsplit
 
+from team_evidence import root_notices
+
 
 @dataclass(frozen=True)
 class Call:
@@ -69,6 +71,9 @@ class Meter:
         self.observations = []
         self.exhausted = False
         self.first_request_at = None
+        self.root_prompt = None
+        self.last_root_index = -1
+        self.last_root_notices = None
 
     @property
     def calls(self):
@@ -80,6 +85,10 @@ class Meter:
             # Never extend CLI wall time, retry, or invent a missing response.
             self.lock.wait_for(lambda: not self.pending, timeout=drain_seconds)
             return SimpleNamespace(
+                root_notices=(
+                    self.last_root_notices if self.last_root_index >= 0
+                    and self.observations[self.last_root_index].status == 200 else None
+                ),
                 model=self.model,
                 calls=self.calls,
                 observations=tuple(self.observations),
@@ -87,13 +96,16 @@ class Meter:
                 exhausted=self.exhausted,
             )
 
-    def reserve(self):
+    def reserve(self, notices=None):
         with self.lock:
             if len(self.observations) >= self.limit:
                 self.exhausted = True
                 return None
             if not self.observations:
                 self.first_request_at = time.monotonic()
+            if notices is not None:
+                self.last_root_index = len(self.observations)
+                self.last_root_notices = notices
             self.pending.add(len(self.observations))
             self.observations.append(Call(None))
             return len(self.observations) - 1
@@ -156,7 +168,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(400)
         if not isinstance(message, dict) or message.get("model") != meter.model:
             return self.send_error(400)
-        index = meter.reserve()
+        index = meter.reserve(root_notices(message, meter.root_prompt))
         if index is None:
             return self.send_error(400, "Trial request cap reached")
         try:
