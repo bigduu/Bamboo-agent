@@ -9,10 +9,10 @@ const pr = (number, fields = {}) => ({
   number, createdAt: "2026-12-24T10:00:00Z", state: "OPEN", base: "dev",
   repo: "bigduu/Bamboo-agent", branch: `feature/${number}`, head: String(number).padStart(40, "a"),
   draft: false, labels: ["review:agent"], review: null, mergeable: "MERGEABLE",
-  mergeState: "BEHIND", checks: "SUCCESS", ...fields,
+  mergeState: "BEHIND", checks: "SUCCESS", grant: `dev-queue/${number}/${dev}/123/77/1`, ...fields,
 });
 const sync = ({ number, head }) => ["--sync", String(number), head];
-const validating = { mergeState: "BLOCKED", checks: "PENDING" };
+const validating = { mergeState: "BLOCKED", checks: "PENDING", grant: undefined };
 
 test("status is read-only and all agents see the same order regardless of GitHub list order", () => {
   const prs = [pr(1), pr(3, validating), pr(4, { mergeState: "CLEAN" }),
@@ -134,8 +134,11 @@ test("GitHub receives only the intended update with expected_head_sha after comp
 
 const land = ({ number, head }) => ["--land", String(number), head];
 const ready = pr(2, { mergeState: "CLEAN" });
-const proof = { runId: 77, tree: "c".repeat(40), tested: "b".repeat(40) };
+const proof = { runId: 77, attempt: 1, tree: "c".repeat(40), tested: "b".repeat(40) };
 const merged = { merged: true, sha: "9".repeat(40) };
+const workflow = { id: 123, event: "workflow_dispatch", head_sha: dev, path: ".github/workflows/dev-queue.yml",
+  head_branch: "dev", run_attempt: 1, status: "completed", conclusion: "success" };
+const workflowStatus = () => workflow;
 const commit = { sha: merged.sha, parents: [{ sha: dev }, { sha: ready.head }], tree: { sha: proof.tree } };
 
 test("land waits locally through another turn and GitHub transitions then verifies and merges its own exact head", () => {
@@ -143,7 +146,7 @@ test("land waits locally through another turn and GitHub transitions then verifi
   const reads = [[ready, earlier], [pr(2, { mergeable: "UNKNOWN" })], [pr(2, validating)], [ready], [ready]];
   const calls = [];
   const result = run(land(ready), {
-    read: () => ({ dev, prs: reads.shift() }),
+    read: () => ({ dev, prs: reads.shift() }), workflow: workflowStatus,
     wait: (seconds) => calls.push(seconds),
     verify: (candidate) => { calls.push(candidate); return proof; },
     merge: (...args) => { calls.push(args); return merged; },
@@ -184,7 +187,7 @@ test("land rechecks the queue after CI verification and never retries an ambiguo
   const initial = { dev, prs: [ready] };
   let writes = 0;
   const api = {
-    read: () => initial, verify: () => proof,
+    read: () => initial, workflow: workflowStatus, verify: () => proof,
     merge: () => { writes++; throw new Error("connection closed"); },
   };
   assert.throws(() => run(land(ready), { ...api, verify: () => { throw new Error("stale CI"); } }), /stale CI/);
@@ -205,6 +208,13 @@ test("land rechecks the queue after CI verification and never retries an ambiguo
 test("land uses a normal pinned merge and fails closed on missing receipts or wrong parents or tree", () => {
   const { response, node } = graphQL();
   node.mergeStateStatus = "CLEAN";
+  node.commits.nodes[0].commit.statusCheckRollup.contexts = { pageInfo: { hasNextPage: false }, nodes: [
+    ...["Validation Source", "Test", "E2E Tests", "Feature Unit and E2E"].map(name => ({
+      name, status: "COMPLETED", conclusion: "SUCCESS", checkSuite: { app: { databaseId: 15368 } },
+    })),
+    { name: "Dev queue", status: "COMPLETED", conclusion: "SUCCESS", externalId: `dev-queue/1/${dev}/123/77/1`,
+      checkSuite: { app: { databaseId: 15368 } } },
+  ] };
   const writes = [];
   const attempt = (receipt, actual) => {
     const api = github((...args) => {
@@ -213,7 +223,7 @@ test("land uses a normal pinned merge and fails closed on missing receipts or wr
       assert.equal(args[0], "repos/bigduu/Bamboo-agent/git/commits/" + merged.sha);
       return JSON.stringify(actual);
     });
-    return run(land(pr(1)), { ...api, verify: () => proof });
+    return run(land(pr(1)), { ...api, workflow: workflowStatus, verify: () => proof });
   };
   assert.throws(() => attempt({ ...merged, merged: false }), /unconfirmed/);
   const parents = [{ sha: dev }, { sha: pr(1).head }];
@@ -282,4 +292,175 @@ test("land retries transient polling reads with a bound and never retries a writ
   assert.deepEqual(waits, [2, 4, 8]);
   assert.throws(() => run(land(ready), { ...api, read() { throw new Error("HTTP 403"); } }), /HTTP 403/);
   assert.deepEqual(waits, [2, 4, 8]);
+});
+
+const dispatch = {
+  GITHUB_ACTIONS: "true", GITHUB_EVENT_NAME: "workflow_dispatch", GITHUB_REPOSITORY: "bigduu/Bamboo-agent",
+  GITHUB_REF: "refs/heads/dev", GITHUB_SHA: dev, GITHUB_WORKFLOW_SHA: dev, GITHUB_REF_PROTECTED: "true",
+  GITHUB_WORKFLOW_REF: "bigduu/Bamboo-agent/.github/workflows/dev-queue.yml@refs/heads/dev", GITHUB_RUN_ID: "123", GITHUB_RUN_ATTEMPT: "1",
+};
+
+function admissionFixture() {
+  const { node, response } = graphQL();
+  node.mergeStateStatus = "BLOCKED";
+  const checks = ["Validation Source", "Feature Unit and E2E", "Test", "E2E Tests"].map(name => ({
+    name, status: "COMPLETED", conclusion: "SUCCESS", checkSuite: { app: { databaseId: 15368 } },
+  }));
+  const rollup = node.commits.nodes[0].commit.statusCheckRollup;
+  rollup.contexts = { pageInfo: { hasNextPage: false }, nodes: checks };
+  const writes = [];
+  const api = github((...args) => {
+    if (args[0] === "graphql") return JSON.stringify(response);
+    writes.push(args);
+    return JSON.stringify({ head_sha: pr(1).head, app: { id: 15368 }, name: "Dev queue", conclusion: "success",
+      external_id: `dev-queue/1/${dev}/123/77/1` });
+  });
+  api.verify = (candidate) => {
+    assert.deepEqual(candidate, { number: 1, head: pr(1).head, dev, admission: true });
+    return proof;
+  };
+  return { api, writes, node, checks, rollup };
+}
+
+test("the trusted dispatch grants exactly one successful Actions check to the verified leader", () => {
+  const args = ["--admit", "1", pr(1).head, dev];
+  const { api, writes } = admissionFixture();
+  for (const key of Object.keys(dispatch)) {
+    assert.throws(() => run(args, api, { ...dispatch, [key]: "false" }));
+  }
+  for (const change of [
+    x => x.node.reviewThreads.nodes.push({ isResolved: false }),
+    x => x.checks.pop(), x => x.checks[1].checkSuite.app.databaseId = 42,
+    x => x.checks[0].conclusion = "SKIPPED", x => x.checks[3].status = "IN_PROGRESS",
+    x => x.rollup.contexts.pageInfo.hasNextPage = true,
+    x => x.rollup.state = "FAILURE",
+    x => x.api.verify = () => null,
+    x => x.api.verify = () => { x.node.labels.nodes = []; return proof; },
+    x => x.api.verify = () => { x.node.mergeStateStatus = "BEHIND"; return proof; },
+  ]) {
+    const x = admissionFixture();
+    change(x);
+    assert.throws(() => run(args, x.api, dispatch));
+    assert.deepEqual(x.writes, []);
+  }
+  assert.deepEqual(writes, []);
+  assert.match(run(args, api, dispatch), /Admitted #1/);
+  assert.deepEqual(writes, [["--method", "POST", "repos/bigduu/Bamboo-agent/check-runs",
+    "-f", "name=Dev queue", "-f", `head_sha=${pr(1).head}`, "-f", "status=completed", "-f", "conclusion=success",
+    "-f", `external_id=dev-queue/1/${dev}/123/77/1`, "-f", "details_url=https://github.com/bigduu/Bamboo-agent/actions/runs/123"]]);
+});
+
+test("land dispatches once for the green blocked leader and waits for its own admission before a pinned merge", () => {
+  const waiting = { ...ready, mergeState: "BLOCKED", grant: undefined, missingGate: true };
+  const writes = [];
+  const attempt = (job, leader = ready, nextDev = dev) => {
+    let fresh = false;
+    return run(land(waiting), {
+      read: () => fresh ? { dev: nextDev, prs: [leader] } : { dev, prs: [waiting] },
+      dispatch: (request) => { assert.deepEqual(request, { number: 2, head: ready.head, dev }); return { workflow_run_id: 123 }; },
+      workflow: id => { assert.equal(id, 123); fresh = true; return job; },
+      verify: () => proof, wait() {},
+      merge: (...args) => { writes.push(args); return merged; }, commit: () => commit,
+    });
+  };
+  for (const fields of [{ id: 456 }, { head_sha: ready.head }, { conclusion: "failure" }, { head_branch: "main" }]) {
+    assert.throws(() => attempt({ ...workflow, ...fields }));
+  }
+  assert.throws(() => attempt(workflow, { ...ready, grant: "wrong" }));
+  assert.throws(() => attempt(workflow, ready, proof.tree));
+  assert.throws(() => attempt(workflow, { ...ready, unresolved: true }));
+  assert.throws(() => run(land(ready), { read: () => ({ dev, prs: [{ ...ready, grant: undefined }] }) }), /missing Dev queue/);
+  assert.deepEqual(writes, []);
+  assert.match(attempt(workflow), /Merged #2/);
+  assert.deepEqual(writes, [[2, ready.head]]);
+});
+
+test("admission requires all real CI contexts even if GitHub reports a missing required check", () => {
+  const { api, rollup, checks } = admissionFixture();
+  for (const state of ["SUCCESS", "EXPECTED", "PENDING"]) {
+    rollup.state = state;
+    assert.match(run([], api), /#1 +admit/);
+  }
+  checks.push({ context: "unrelated", state: "PENDING" });
+  assert.doesNotMatch(run([], api), /#1 +admit/);
+  checks.pop();
+  checks.push({ context: "Dev queue", state: "SUCCESS" });
+  assert.doesNotMatch(run([], api), /#1 +admit/);
+});
+
+test("a second agent cannot jump ahead or reuse a prior grant for another dev base", () => {
+  const target = { ...ready, grant: undefined, mergeState: "BLOCKED", missingGate: true };
+  const older = { ...target, number: 1, head: pr(1).head };
+  let grants = 0;
+  const api = { read: () => ({ dev, prs: [target, older] }), grant: () => grants++ };
+  assert.throws(() => run(["--admit", "2", ready.head, dev], api, dispatch), /Not the next/);
+  assert.equal(grants, 0);
+  assert.throws(() => run(land(ready), {
+    read: () => ({ dev: proof.tree, prs: [ready] }), workflow: workflowStatus,
+  }), /Unexpected Dev queue/);
+});
+
+test("dispatch targets the trusted workflow on dev with the reviewed and base SHA", () => {
+  const api = github((...args) => {
+    assert.deepEqual(args, ["--method", "POST", "repos/bigduu/Bamboo-agent/actions/workflows/dev-queue.yml/dispatches",
+      "-H", "X-GitHub-Api-Version: 2026-03-10", "-f", "ref=dev", "-f", "inputs[number]=2",
+      "-f", `inputs[head]=${ready.head}`, "-f", `inputs[dev]=${dev}`]);
+    return JSON.stringify({ workflow_run_id: 123 });
+  });
+  assert.equal(api.dispatch({ number: 2, dev, head: ready.head }).workflow_run_id, 123);
+});
+
+test("the first grant holds its turn while GitHub updates the merge status", () => {
+  const granted = { ...ready, mergeState: "BLOCKED" };
+  const other = pr(1, { mergeState: "BLOCKED", grant: undefined, missingGate: true });
+  const state = { dev, prs: [other, granted] };
+  assert.equal(selectQueue(state).front.number, 2);
+  assert.throws(() => run(["--admit", "1", other.head, dev], { read: () => state }, dispatch), /Not the next/);
+});
+
+test("interrupted dispatch and changed CI never produce a second request or a merge", () => {
+  const writes = [];
+  const api = {
+    workflow: workflowStatus, wait() {},
+    dispatch() { writes.push("dispatch"); throw new Error("EOF"); },
+    merge() { writes.push("merge"); },
+  };
+  const blocked = { ...ready, mergeState: "BLOCKED", grant: undefined, missingGate: true };
+  assert.throws(() => run(land(ready), { ...api, read: () => ({ dev, prs: [blocked] }) }), /EOF/);
+  for (const change of [{ attempt: 2 }, { runId: 78 }]) {
+    assert.throws(() => run(land(ready), {
+      ...api, read: () => ({ dev, prs: [ready] }), verify: () => ({ ...proof, ...change }),
+    }), /grant differs/);
+  }
+  assert.deepEqual(writes, ["dispatch"]);
+});
+
+test("only the reviewed dev workflow can issue the required check in this repository", () => {
+  const { readFileSync, readdirSync } = require("node:fs");
+  const dir = ".github/workflows/";
+  const file = "dev-queue.yml";
+  const writer = readFileSync(dir + file, "utf8");
+  assert.match(writer, /on:\n  workflow_dispatch:/);
+  assert.match(writer, /github.ref == 'refs\/heads\/dev'/);
+  assert.match(writer, /github.ref_protected && github.sha == inputs.dev/);
+  assert.match(writer, /ref: \$\{\{ github.sha \}\}\n          persist-credentials: false/);
+  assert.deepEqual(writer.match(/[-a-z]+: write/g), ["checks: write"]);
+  assert.doesNotMatch(writer, /pull_request_target|secrets\.|continue-on-error/);
+  for (const name of readdirSync(dir).filter(name => name !== file && /\.ya?ml$/.test(name))) {
+    assert.doesNotMatch(readFileSync(dir + name, "utf8"), /checks:\s*write|permissions:\s*write-all|name:\s*["']?Dev queue\s*["']?$/m, name);
+  }
+});
+
+test("the dev ruleset requires a merge PR and all four strict Actions checks without bypass actors", () => {
+  const policy = require("../.github/dev-queue.ruleset.json");
+  assert.equal(policy.target, "branch");
+  assert.equal(policy.enforcement, "active");
+  assert.deepEqual(policy.bypass_actors, []);
+  assert.deepEqual(policy.conditions, { ref_name: { include: ["refs/heads/dev"], exclude: [] } });
+  const rule = type => policy.rules.find(rule => rule.type === type).parameters;
+  assert.deepEqual(rule("pull_request").allowed_merge_methods, ["merge"]);
+  assert.equal(rule("pull_request").required_review_thread_resolution, true);
+  assert.equal(rule("required_status_checks").strict_required_status_checks_policy, true);
+  assert.deepEqual(rule("required_status_checks").required_status_checks,
+    ["Test", "E2E Tests", "Feature Unit and E2E", "Dev queue"].map(context => ({ context, integration_id: 15368 })));
 });

@@ -27,6 +27,11 @@ function fixture(open = false) {
   const threads = { pageInfo: { hasNextPage: false }, nodes: [{ isResolved: true }] }
   const merge = sha => ({ sha, parents: [{ sha: dev }, { sha: head }], tree: { sha: tree } })
   const routes = {
+    'rules/branches/dev': [
+      { type: 'pull_request', parameters: { required_review_thread_resolution: true, allowed_merge_methods: ['merge'] } },
+      { type: 'required_status_checks', parameters: { strict_required_status_checks_policy: true,
+        required_status_checks: [...names.slice(1), 'Dev queue'].map(context => ({ context, integration_id: 15368 })) } },
+    ],
     'branches/dev': { name: 'dev', protected: true, commit: { sha: source } },
     ['git/commits/' + source]: merge(source), ['git/commits/' + tested]: merge(tested),
     ['commits/' + source + '/pulls?per_page=100']: [pr], 'pulls/7': pr,
@@ -147,4 +152,79 @@ test('a moving dev tip cannot leave latest reporting a stale zero-distance cut',
     return value
   }
   assert.throws(() => latest(api), /Dev moved/)
+})
+
+test('final merge verifies the live ruleset with or without classic protection', () => {
+  const { api, routes, threads } = fixture(true)
+  const review = api.review
+  api.review = number => {
+    const data = review(number)
+    data.ref.branchProtectionRule = null
+    return data
+  }
+  assert.deepEqual(verifyCandidate(candidate, api), proof)
+  threads.nodes[0].isResolved = false
+  assert.throws(() => verifyCandidate(candidate, api), /Unresolved/)
+  threads.nodes[0].isResolved = true
+  routes['rules/branches/dev'][1].parameters.required_status_checks.pop()
+  assert.throws(() => verifyCandidate(candidate, api), /Dev must require/)
+  api.review = review
+  assert.throws(() => verifyCandidate(candidate, api), /Dev must require/)
+})
+
+test('only the queue admission step accepts a blocked head with a full proof and active strict rules', () => {
+  function blocked() {
+    const x = fixture(true)
+    x.pr.mergeable_state = 'blocked'
+    x.routes['branches/dev'].commit.sha = dev
+    x.routes['compare/' + dev + '...' + head] = { status: 'ahead', merge_base_commit: { sha: dev } }
+    return x
+  }
+  const admission = { ...candidate, admission: true }
+  assert.deepEqual(verifyCandidate(admission, blocked().api), proof)
+  assert.throws(() => verifyCandidate(candidate, blocked().api))
+  for (const change of [
+    x => x.routes['rules/branches/dev'][0].parameters.allowed_merge_methods.push('squash'),
+    x => x.routes['rules/branches/dev'][1].parameters.required_status_checks.pop(),
+    x => x.routes['rules/branches/dev'][1].parameters.required_status_checks[0].integration_id = 42,
+    x => x.routes['rules/branches/dev'][1].parameters.strict_required_status_checks_policy = false,
+    x => x.routes['compare/' + dev + '...' + head].merge_base_commit.sha = tip,
+    x => x.routes['branches/dev'].commit.sha = tip,
+    x => x.jobs[3].conclusion = 'skipped',
+    x => x.routes['git/commits/' + tested].tree.sha = tip,
+  ]) {
+    const x = blocked()
+    change(x)
+    assert.throws(() => verifyCandidate(admission, x.api))
+  }
+})
+
+test('only verified Markdown may follow the docs route and it never becomes a release source', () => {
+  const comparison = 'compare/' + dev + '...' + head
+  function docs(open) {
+    const x = fixture(open)
+    x.pr.changed_files = 1
+    x.jobs[3].conclusion = 'skipped'
+    x.jobs.push({ ...x.jobs[0], name: 'Quick Checks', id: 14 })
+    x.routes['actions/runs/21/jobs?filter=latest&per_page=100&page=1'].total_count++
+    x.routes[comparison] = { status: 'ahead', merge_base_commit: { sha: dev }, files: [{ filename: 'docs/help.md', status: 'modified' }] }
+    return x
+  }
+  assert.deepEqual(verifyCandidate(candidate, docs(true).api), { ...proof, documentationOnly: true })
+  assert.throws(() => verifyCut(source, docs(false).api))
+  assert.deepEqual(verifyCut(source, { ...docs(false).api, reportPush: true }), { ...proof, documentationOnly: true })
+  for (const change of [
+    x => x.pr.changed_files++,
+    x => x.routes[comparison].files[0].filename = 'lib.rs',
+    x => x.routes[comparison].files[0] = { filename: 'README.md', status: 'renamed', previous_filename: 'lib.rs' },
+    x => x.routes[comparison].files[0].status = 'renamed',
+    x => x.routes[comparison].merge_base_commit.sha = tip,
+    x => x.jobs[4].conclusion = 'skipped',
+    x => x.jobs[3].conclusion = 'failure',
+    x => x.jobs[1].conclusion = 'skipped',
+  ]) {
+    const x = docs(true)
+    change(x)
+    assert.throws(() => verifyCandidate(candidate, x.api))
+  }
 })
