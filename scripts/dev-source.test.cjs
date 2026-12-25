@@ -134,6 +134,26 @@ test('latest follows first parents past rejected sources and refuses unrelated o
   assert.throws(() => latest(api), /No verified source/)
 })
 
+test('latest skips an unverified two-parent merge and keeps the previous release cut', () => {
+  const { api, routes } = fixture()
+  const integration = '1'.repeat(40)
+  const warnings = []
+  api.warn = line => warnings.push(line)
+  routes['branches/dev'].commit.sha = tip
+  routes['git/commits/' + tip] = { sha: tip, parents: [{ sha: source }, { sha: integration }] }
+  routes['commits/' + tip + '/pulls?per_page=100'] = []
+  routes['compare/' + source + '...' + tip] = {
+    status: 'ahead', base_commit: { sha: source }, merge_base_commit: { sha: source },
+  }
+  const reads = []
+  const read = api.read
+  api.read = route => { reads.push(route); return read(route) }
+  assert.deepEqual(latest(api), { ...proof, tip, behindBy: 1 })
+  assert.equal(warnings.length, 1)
+  assert.ok(warnings[0].includes(tip))
+  assert.ok(!reads.includes('git/commits/' + integration))
+})
+
 test('each dev push records source readiness without starting a publisher or checking out a PR', () => {
   const yaml = readFileSync('.github/workflows/dev-source.yml', 'utf8')
   assert.match(yaml, /on:\n  push:\n    branches: \[dev\]/)
