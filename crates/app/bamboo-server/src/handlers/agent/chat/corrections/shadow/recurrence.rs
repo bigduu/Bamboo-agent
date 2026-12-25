@@ -120,7 +120,11 @@ trait Study: Send + Sync + Eq + 'static {
         evidence: &Self::Evidence,
     ) -> Option<(Interval, Self)>;
 
-    fn training(view: &Resolved, turns: &[Turn<'_>], evidence: &Self::Evidence) -> HashSet<usize>;
+    fn training(
+        view: &Resolved,
+        turns: &[Turn<'_>],
+        evidence: &Self::Evidence,
+    ) -> Option<HashSet<usize>>;
 
     fn record(&self, counts: &mut Self::Counts, turn: &Turn<'_>, evidence: &Self::Evidence);
 }
@@ -140,22 +144,24 @@ impl Study for JsonFence {
         Some((Interval::anchor(view, selection)?, Self))
     }
 
-    fn training(_: &Resolved, turns: &[Turn<'_>], _: &()) -> HashSet<usize> {
-        turns
-            .windows(2)
-            .filter_map(|pair| {
-                let (first, repair) = (&pair[0], &pair[1]);
-                (first.end == repair.start
-                    && candidate(
-                        &first.request.content,
-                        &first.reply.content,
-                        &repair.request.content,
-                        &repair.reply.content,
-                    )
-                    .is_some())
-                .then_some(repair.start)
-            })
-            .collect()
+    fn training(_: &Resolved, turns: &[Turn<'_>], _: &()) -> Option<HashSet<usize>> {
+        Some(
+            turns
+                .windows(2)
+                .filter_map(|pair| {
+                    let (first, repair) = (&pair[0], &pair[1]);
+                    (first.end == repair.start
+                        && candidate(
+                            &first.request.content,
+                            &first.reply.content,
+                            &repair.request.content,
+                            &repair.reply.content,
+                        )
+                        .is_some())
+                    .then_some(repair.start)
+                })
+                .collect(),
+        )
     }
 
     fn record(&self, counts: &mut Period, turn: &Turn<'_>, _: &()) {
@@ -177,7 +183,7 @@ impl<P> Comparison<P> {
         // Remove the same training pairs as shadow replay. A follow-up
         // queued before completion cannot confirm an observed error.
         let mut training = HashSet::new();
-        let repaired = S::training(view, &snapshot.turns, evidence);
+        let repaired = S::training(view, &snapshot.turns, evidence)?;
         for pair in snapshot.turns.windows(2) {
             let (first, repair) = (&pair[0], &pair[1]);
             if repaired.contains(&repair.start) {

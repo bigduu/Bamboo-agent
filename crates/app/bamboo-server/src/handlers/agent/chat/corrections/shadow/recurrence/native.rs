@@ -101,13 +101,37 @@ impl Study for Regression {
         ))
     }
 
-    fn training(view: &Resolved, _: &[Turn<'_>], evidence: &Receipts) -> HashSet<usize> {
-        view.store
+    fn training(
+        view: &Resolved,
+        turns: &[Turn<'_>],
+        evidence: &Receipts,
+    ) -> Option<HashSet<usize>> {
+        if evidence.cases.is_empty() {
+            return Some(HashSet::new());
+        }
+        let repaired: HashSet<_> = view
+            .store
             .review_evidence_history(&view.session, &evidence.cases)
             .into_iter()
             .filter(|review| review.repair().is_some())
             .map(|review| review.correction_index())
-            .collect()
+            .collect();
+        // The owner preview deliberately omits ambiguous pairs. Never turn
+        // an unresolvable retained repair into an independent attempt.
+        let section = view.section.as_ref().map(|id| hash(id.as_str()));
+        let tasks: HashSet<_> = evidence
+            .cases
+            .iter()
+            .filter(|c| c.section == section)
+            .map(|c| c.task)
+            .collect();
+        if turns
+            .iter()
+            .any(|turn| tasks.contains(&hash(&turn.request.id)) && !repaired.contains(&turn.start))
+        {
+            return None;
+        }
+        Some(repaired)
     }
 
     fn record(&self, counts: &mut Counts, turn: &Turn<'_>, evidence: &Receipts) {

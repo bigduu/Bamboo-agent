@@ -182,6 +182,17 @@ async fn compares_first_tests_excluding_retries_missing_receipts_and_repairs() {
     let empty: Value = test::call_and_read_body_json(&app, run(json!(["trained"]))).await;
     assert_eq!(empty["after"]["evaluated"], 0);
     assert_eq!(empty["after"].get("failure_rate"), Some(&Value::Null));
+    // A pair explaining both a test repair and a changed JSON wrapper
+    // cannot be selected or counted as an independent first failure.
+    trained.messages[1].content = FENCE.into();
+    trained.messages.last_mut().unwrap().content = RAW.into();
+    state.storage.save_session(&trained).await.unwrap();
+    assert_eq!(
+        test::call_service(&app, run(json!(["trained"])))
+            .await
+            .status(),
+        StatusCode::CONFLICT
+    );
     exchange(&mut session, "Another request", "OK");
     state.storage.save_session(&session).await.unwrap();
     assert_eq!(
