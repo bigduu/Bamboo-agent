@@ -226,7 +226,7 @@ pub(super) fn parameters_schema() -> Value {
                     "New untargeted chat only. Omit for worker (no builtin role is implicitly selected). ",
                     "Match exact name in Project, Global, builtin in order. Invalid or duplicate names fail closed. ",
                     "explorer reads without editing or delegating, implementer edits, reviewer reviews independently. ",
-                    "Shell needs runtime permission. ",
+                    "Roles can use shell tools when permitted by the runtime. ",
                     "Profiles fix model, prompt and tool/read-only limits. Respect what the runtime exposes to the child.",
                 )
             },
