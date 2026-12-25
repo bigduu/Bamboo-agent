@@ -737,6 +737,7 @@ fn team_advice_is_for_the_current_ready_plan_and_exact_callable_surface() {
     assert!(note.contains("SubAgent") && !note.contains("PRIVATE") && note.len() <= 256);
     assert!(note.contains("row #1") && note.contains("row #2"));
     assert!(note.contains("unassigned") && note.contains("reads"));
+    assert!(note.contains("requested or worthwhile"));
     // The second leaf can move even when the first and both IDs stay put.
     let mut reordered = session.clone();
     reordered.task_list.as_mut().unwrap().items.insert(
@@ -761,6 +762,136 @@ fn team_advice_is_for_the_current_ready_plan_and_exact_callable_surface() {
     assert!(hint(&session, &cfg, &tools).is_none());
     session.task_list.as_mut().unwrap().session_id = "foreign".into();
     assert!(reconsider_team(&session, &mut schedule).is_none());
+}
+
+#[test]
+fn team_advice_weighs_only_remaining_parallel_work() {
+    use bamboo_agent_core::{FunctionCall, Message, ToolCall};
+    use bamboo_domain::{TaskItem, TaskList};
+    let now = chrono::Utc::now();
+    let mut session = Session::new("parent", "test");
+    let item = |id: &str| TaskItem {
+        id: id.into(),
+        ..Default::default()
+    };
+    session.set_task_list(TaskList {
+        session_id: session.id.clone(),
+        created_at: now,
+        updated_at: now,
+        title: "private".into(),
+        items: vec![item("a"), item("b")],
+    });
+    let tools = [schema("Task", &[]), schema("SubAgent", &["chat"])];
+    let advised = |session: &Session| {
+        let mut cfg = config(2);
+        cfg.team_recheck = reconsider_team(session, &mut Default::default());
+        team_advisory(
+            session,
+            &cfg,
+            &tools,
+            &tools,
+            CapabilityLoadingMode::StickyFallback,
+        )
+        .is_some()
+    };
+    let call = |id: &str, name: &str, args: Value| ToolCall {
+        id: id.into(),
+        tool_type: "function".into(),
+        function: FunctionCall {
+            name: name.into(),
+            arguments: args.to_string(),
+        },
+    };
+    let receipt = |id: &str, name: &str, success: bool| {
+        let mut result = Message::tool_result_with_status(id, "", success);
+        result.metadata = Some(json!({"tool_name":name,"success":success}));
+        result
+    };
+    let left = std::env::temp_dir().join("left");
+    let right = std::env::temp_dir().join("right");
+    let batch = |last: Value, success: bool| {
+        let mut s = session.clone();
+        s.messages.extend([
+            Message::assistant(
+                "",
+                Some(vec![
+                    call(
+                        "plan",
+                        "Task",
+                        json!({"tasks":[{"content":"a"},{"content":"b"}]}),
+                    ),
+                    call("one", "Read", json!({"file_path":left})),
+                    call("two", "Read", last),
+                ]),
+            ),
+            receipt("one", "Read", true),
+            receipt("two", "Read", success),
+            receipt("plan", "Task", true),
+        ]);
+        s
+    };
+    let local = batch(json!({"file_path":right}), true);
+    assert!(
+        !advised(&local),
+        "do not suggest delegating the batch just read"
+    );
+    assert!(advised(&batch(json!({"file_path":right}), false)));
+    assert!(advised(&batch(json!({"file_path":left}), true)));
+    assert!(advised(&batch(json!({"file_path":right,"limit":3}), true)));
+    for invalid in [
+        receipt("one", "Read", true),
+        receipt("plan", "Task", false),
+        receipt("plan", "Read", true),
+    ] {
+        let mut incomplete = local.clone();
+        *incomplete.messages.last_mut().unwrap() = invalid;
+        assert!(advised(&incomplete));
+    }
+    let mut larger = local.clone();
+    larger.task_list.as_mut().unwrap().items.push(item("c"));
+    assert!(advised(&larger));
+    let mut explicit = local.clone();
+    explicit.set_root_orchestration_prompt_enabled(true);
+    assert!(advised(&explicit));
+    let mut restricted = config(2);
+    restricted.team_recheck = reconsider_team(&explicit, &mut Default::default());
+    restricted.permission_mode = Some(PermissionMode::Plan);
+    assert!(team_advisory(
+        &explicit,
+        &restricted,
+        &tools,
+        &tools,
+        CapabilityLoadingMode::StickyFallback,
+    )
+    .is_none());
+    let mut fresh = local;
+    fresh.messages.push(Message::user("next"));
+    assert!(advised(&fresh));
+}
+
+#[test]
+fn past_spawn_does_not_add_parallel_work_to_a_single_step() {
+    let now = chrono::Utc::now();
+    let mut session = Session::new("parent", "test");
+    session
+        .agent_runtime_state
+        .get_or_insert_default()
+        .round
+        .total_subagents_spawned = 1;
+    session.set_task_list(bamboo_domain::TaskList {
+        session_id: session.id.clone(),
+        created_at: now,
+        updated_at: now,
+        title: "private".into(),
+        items: vec![bamboo_domain::TaskItem {
+            id: "only".into(),
+            ..Default::default()
+        }],
+    });
+    let mut schedule = Default::default();
+    assert!(reconsider_team(&session, &mut schedule).is_none());
+    session.set_root_orchestration_prompt_enabled(true);
+    assert!(reconsider_team(&session, &mut schedule).is_some());
 }
 
 #[test]

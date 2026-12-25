@@ -559,6 +559,67 @@ pub(crate) fn guidance(
     }
 }
 
+fn orchestration_selected(session: &Session) -> bool {
+    session.root_orchestration_prompt_enabled() || session.root_orchestration_only_enabled()
+}
+
+/// Only count an immediately preceding Task + Read batch with matching,
+/// successful lifecycle receipts. Do not infer file ownership from prose.
+fn local_plan_reads(session: &Session) -> Option<usize> {
+    use bamboo_agent_core::Role;
+    use std::collections::{HashMap, HashSet};
+
+    // Bound history work to one runner round (80 calls and their request).
+    let mut rows = session.messages.iter().rev().take(81).peekable();
+    let mut receipts = HashMap::new();
+    while rows.peek()?.role == Role::Tool {
+        let row = rows.next()?;
+        let meta = row.metadata.as_ref()?;
+        let id = row.tool_call_id.as_deref()?;
+        if row.compressed
+            || id.is_empty()
+            || row.tool_success != Some(true)
+            || meta["success"] != true
+            || receipts.insert(id, meta["tool_name"].as_str()?).is_some()
+        {
+            return None;
+        }
+    }
+    let request = rows.next()?;
+    let calls = request.tool_calls.as_ref()?;
+    if request.role != Role::Assistant
+        || request.compressed
+        || calls.len() != receipts.len()
+        || calls.len() < 3
+    {
+        return None;
+    }
+    let mut planned = false;
+    let mut inputs = HashSet::new();
+    for call in calls {
+        let name = call.function.name.as_str();
+        if receipts.remove(call.id.as_str()) != Some(name) {
+            return None;
+        }
+        match name {
+            "Task" if !planned => planned = true,
+            "Read" if call.function.arguments.len() <= 16 * 1024 => {
+                let args = serde_json::from_str::<Value>(&call.function.arguments).ok()?;
+                let path = std::path::Path::new(args["file_path"].as_str()?.trim());
+                if !args["limit"].is_null()
+                    || !(args["offset"].is_null() || args["offset"] == 0)
+                    || !path.is_absolute()
+                    || !inputs.insert(path.to_owned())
+                {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    planned.then_some(inputs.len())
+}
+
 /// Compare the current plan once per reasoning round. No Host lookups or wakes.
 pub(crate) fn reconsider_team(
     session: &Session,
@@ -573,10 +634,7 @@ pub(crate) fn reconsider_team(
         return None;
     };
     let release = crate::session_app::child_completion_coordinator::released_member_event(session);
-    let team = super::super::round_lifecycle::has_team_context(session)
-        || session.root_orchestration_prompt_enabled()
-        || session.root_orchestration_only_enabled();
-    schedule.opportunity(&list.items, team, release)
+    schedule.opportunity(&list.items, orchestration_selected(session), release)
 }
 
 /// A compact conditional suggestion, never an assignment or a capacity grant.
@@ -594,6 +652,8 @@ pub(crate) fn team_advisory(
         || session.is_project_manager_session()
         || !SessionCallerReference::from(session).is_ordinary_root()
         || !work.still_matches(&list.items)
+        || (!orchestration_selected(session)
+            && !work.warrants_parallel_hint(local_plan_reads(session)))
     {
         return None;
     }
@@ -610,7 +670,7 @@ pub(crate) fn team_advisory(
             } else {
                 String::new()
             };
-            format!("[Team scheduling] If authorized and within capacity, delegate independent unassigned row #{step} via SubAgent chat before local reads. {split}Reuse a suitable member. Avoid duplicate reads and overlapping writes.")
+            format!("[Team scheduling] If authorized and within capacity, delegate independent unassigned row #{step} via SubAgent chat before local reads if requested or worthwhile. {split}Reuse a suitable member. Avoid rereads and overlapping writes.")
         })
 }
 
