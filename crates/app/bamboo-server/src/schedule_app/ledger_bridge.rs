@@ -22,7 +22,7 @@ use bamboo_domain::ledger::{LedgerRecord, LedgerScope};
 use bamboo_domain::schedule::{ScheduleRunConfig, ScheduleTrigger};
 use bamboo_server_tools::LedgerScheduleBridge;
 
-use super::store::ScheduleStore;
+use super::store::{normalize_trigger_for_storage, ScheduleStore};
 
 pub struct ScheduleLedgerBridge {
     pub(crate) store: Arc<ScheduleStore>,
@@ -99,7 +99,10 @@ impl ScheduleLedgerBridge {
                 continue;
             }
             let Some(index) = expected.iter().position(|(name, trigger)| {
-                *name == entry.name && *trigger == entry.trigger && entry.run_config == config
+                *name == entry.name
+                    && entry.run_config == config
+                    && normalize_trigger_for_storage(trigger.clone(), entry.created_at)
+                        == entry.trigger
             }) else {
                 return false;
             };
@@ -262,6 +265,26 @@ mod tests {
         assert_eq!(second.len(), 1);
         assert!(store.get_schedule(&first[0]).await.is_none());
         assert!(store.get_schedule(&second[0]).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn implicit_interval_anchor_is_stable_across_retries() {
+        let (store, _dir) = test_store().await;
+        let bridge = ScheduleLedgerBridge::new(store.clone());
+        let mut record = LedgerRecord::new("rec_interval", RecordKind::Todo, "Review");
+        record.time.recurrence = Some(ScheduleTrigger::legacy_interval(3600, None));
+        let ids = bridge.sync_record_schedules(&record).await.unwrap();
+        record.schedule_ids = ids.clone();
+        assert!(bridge.synchronized(&record).await);
+        assert_eq!(bridge.sync_record_schedules(&record).await.unwrap(), ids);
+        let entry = store.get_schedule(&ids[0]).await.unwrap();
+        record.time.recurrence = Some(ScheduleTrigger::legacy_interval(
+            3600,
+            Some(entry.created_at + Duration::minutes(1)),
+        ));
+        assert!(!bridge.synchronized(&record).await);
+        record.time.recurrence = Some(ScheduleTrigger::legacy_interval(7200, None));
+        assert!(!bridge.synchronized(&record).await);
     }
 
     #[tokio::test]
