@@ -1,5 +1,6 @@
 # Shared delivery workflow
 
+- [Sync and merge through the dev queue](../CONTRIBUTING.md#coordinate-dev-updates)
 - [Bamboo release process](../CONTRIBUTING.md#release-process)
 - [Release commands and recovery](releases/ci-publication-flow.md)
 - [Feature workflow](../.github/workflows/ci.yml) and [policy tests](../scripts/ci-policy.test.cjs)

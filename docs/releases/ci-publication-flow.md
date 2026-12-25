@@ -39,6 +39,13 @@ records the merge, original CI run and attempt, PR, head, ordered parents and
 tested tree. A missing or failed check requires investigation. It creates no
 release ref, reserves no version and publishes nothing.
 
+A Markdown-only PR can pass the queue after the controller checks the full
+file list, Quick Checks, both required summaries and the expected skip of
+the feature summary. The push summary marks this as documentation only.
+`check` and `latest` still require a successful feature summary for release.
+After a documentation merge, expect `latest` to point to an earlier commit.
+Check the excluded paths before publishing.
+
 ```sh
 node scripts/dev-source.cjs check "$CUT_SHA"
 node scripts/dev-source.cjs latest
