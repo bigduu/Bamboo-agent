@@ -48,6 +48,23 @@ test("only the oldest eligible behind PR can update and it keeps the turn throug
   assert.deepEqual(writes, [[1, first.head], [2, second.head]]);
 });
 
+test("five agents cannot refresh past a pending review even when GitHub returns a different order", () => {
+  const members = [1, 2, 3, 4, 5].map(number => pr(number, { grant: undefined }));
+  const updates = [];
+  const api = {
+    read: () => ({ dev, prs: [...members].reverse() }),
+    update: number => updates.push(number),
+  };
+  run(sync(members[0]), api);
+  members[0] = { ...members[0], ...validating, freshSync: true, labels: [], head: "e".repeat(40) };
+  for (const member of members.slice(1)) assert.throws(() => run(sync(member), api), /not next to sync/);
+  assert.deepEqual(updates, [1]);
+  members[0].draft = true;
+  for (const member of members.slice(2)) assert.throws(() => run(sync(member), api), /not next to sync/);
+  run(sync(members[1]), api);
+  assert.deepEqual(updates, [1, 2]);
+});
+
 test("invalid selectors, excluded PRs, failures and unknown states never write", () => {
   const writes = [];
   const reject = (p, args = sync(p)) => assert.throws(() => run(args, {
