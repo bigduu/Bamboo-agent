@@ -56,7 +56,7 @@ test("five agents cannot refresh past a pending review even when GitHub returns 
     update: number => updates.push(number),
   };
   run(sync(members[0]), api);
-  members[0] = { ...members[0], ...validating, freshSync: true, labels: [], head: "e".repeat(40) };
+  members[0] = { ...members[0], ...validating, syncedToDev: true, labels: [], head: "e".repeat(40) };
   for (const member of members.slice(1)) assert.throws(() => run(sync(member), api), /not next to sync/);
   assert.deepEqual(updates, [1]);
   members[0].draft = true;
@@ -166,7 +166,7 @@ test("a held turn never authorizes a grant or a merge on green CI", () => {
 });
 
 test("a newly green PR cannot take a freshly synchronized turn before review or CI finishes", () => {
-  const waiting = pr(1, { mergeState: "BLOCKED", freshSync: true, grant: undefined });
+  const waiting = pr(1, { mergeState: "BLOCKED", syncedToDev: true, grant: undefined });
   const green = pr(2, { mergeState: "BLOCKED", missingGate: true, grant: undefined });
   for (const fields of [{ labels: [] }, { checks: "PENDING" }, { missingGate: true }]) {
     const state = { dev, prs: [green, { ...waiting, ...fields }] };
@@ -800,7 +800,7 @@ test("the sixth candidate cannot evict a frozen member on expiry, but an existin
   const snapshot = api.read();
   const member = snapshot.prs.find(row => row.number === 1);
   assert.equal(selectQueue(snapshot).front.number, 6);
-  member.freshSync = false;
+  member.syncedToDev = false;
   assert.equal(selectQueue(snapshot).front.number, 6);
   refreshed.committedDate = new Date(Date.now() - 31 * 60_000).toISOString();
   assert.match(run(batch, api), /Existing batch #6/);
@@ -809,4 +809,23 @@ test("the sixth candidate cannot evict a frozen member on expiry, but an existin
     checkSuite: { app: { databaseId: 15368 } }, externalId: `dev-queue/8/${dev}/123/77/1` });
   assert.equal(selectQueue(api.read()).front.number, 8);
   assert.throws(() => run(admit, api, dispatch), /Not the next/);
+});
+
+test("a reviewed sync keeps its turn through runner congestion past the review deadline", () => {
+  const { node, commit, api, writes } = refreshedQueue();
+  node.labels.nodes = [{ name: "review:agent" }];
+  commit.committedDate = new Date(Date.now() - 69 * 60_000).toISOString();
+  const green = pr(2, { createdAt: "2026-12-24T09:50:00Z", mergeState: "BLOCKED", missingGate: true, grant: undefined });
+  const state = () => ({ dev, prs: [green, api.read().prs[0]] });
+  assert.equal(selectQueue(state()).front.number, 1);
+  assert.throws(() => run(["--admit", "2", green.head, dev], { read: state }, dispatch), /Not the next/);
+  commit.statusCheckRollup = admissionFixture().rollup;
+  assert.equal(selectQueue(state()).front.number, 1);
+  assert.equal(selectQueue(state()).front.action, "admit");
+  node.labels.nodes = [{ name: "review:needed" }];
+  assert.equal(selectQueue(state()).front.number, 2);
+  node.labels.nodes = [{ name: "review:agent" }];
+  commit.parents.nodes[1].oid = "c".repeat(40);
+  assert.equal(selectQueue(state()).front.number, 2);
+  assert.deepEqual(writes, []);
 });
