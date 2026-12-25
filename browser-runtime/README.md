@@ -64,6 +64,8 @@ This command stages an original output for feature verification or later publica
 Run this opt-in integration test from the repository root with Node, Rust and at least 1.5 GiB of available space. It needs permission to create and mount a disposable 512 MiB disk image. Unset any custom `BAMBOO_BROWSER_HOST_SCRIPT`, `BAMBOO_BROWSER_NODE` and `BAMBOO_BROWSER_EXECUTABLE` values first.
 
 ```sh
+# The Host uses a private HOME on the volume. Keep the browser binaries outside it.
+export PLAYWRIGHT_BROWSERS_PATH="$HOME/Library/Caches/ms-playwright"
 npm ci --prefix browser-runtime
 (cd browser-runtime && npx --no-install playwright-core install chromium)
 export BAMBOO_TEST_JIANDU_PLUGIN="$(python3 scripts/install-jiandu-test-plugin.py)"
