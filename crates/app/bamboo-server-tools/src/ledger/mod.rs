@@ -152,6 +152,21 @@ fn parse_kind(raw: &str) -> Result<RecordKind, ToolError> {
         .ok_or_else(|| ToolError::InvalidArguments("kind cannot be empty".to_string()))
 }
 
+impl LedgerArgs {
+    fn explicit_scope(&self) -> Result<Option<LedgerScope>, ToolError> {
+        self.scope
+            .as_deref()
+            .map(|raw| {
+                LedgerScope::parse(raw).ok_or_else(|| {
+                    ToolError::InvalidArguments(format!(
+                        "scope must be global or project, got: {raw}"
+                    ))
+                })
+            })
+            .transpose()
+    }
+}
+
 fn parse_status(raw: &str) -> Result<RecordStatus, ToolError> {
     RecordStatus::parse(raw).ok_or_else(|| {
         ToolError::InvalidArguments(format!(
@@ -290,44 +305,9 @@ impl LedgerTool {
         let Some(bridge) = &self.schedule_bridge else {
             return (doc, Vec::new());
         };
-        let mut warnings = Vec::new();
-        let record = &doc.record;
-        let wants_schedules = !record.status.is_terminal()
-            && (!record.time.remind_at.is_empty() || record.time.recurrence.is_some());
-
-        let new_ids = if wants_schedules {
-            match bridge.sync_record_schedules(record).await {
-                Ok(ids) => ids,
-                Err(error) => {
-                    warnings.push(format!("schedule sync failed: {error}"));
-                    return (doc, warnings);
-                }
-            }
-        } else {
-            if !record.schedule_ids.is_empty() {
-                if let Err(error) = bridge.release_schedules(&record.schedule_ids).await {
-                    warnings.push(format!("schedule release failed: {error}"));
-                    return (doc, warnings);
-                }
-            }
-            Vec::new()
-        };
-
-        if new_ids == record.schedule_ids {
-            return (doc, warnings);
-        }
-        let mut updated = doc.record.clone();
-        updated.schedule_ids = new_ids;
-        match self
-            .store
-            .write_record(updated, Some(doc.body.clone()))
-            .await
-        {
-            Ok(rewritten) => (rewritten, warnings),
-            Err(error) => {
-                warnings.push(format!("failed to persist schedule ids: {error}"));
-                (doc, warnings)
-            }
+        match self.store.reconcile_schedules(&doc, bridge.as_ref()).await {
+            Ok(saved) => (saved, Vec::new()),
+            Err(error) => (doc, vec![error]),
         }
     }
 
@@ -373,17 +353,7 @@ impl LedgerTool {
         args: &LedgerArgs,
         session_id: &str,
     ) -> Result<serde_json::Value, ToolError> {
-        let explicit_scope = args
-            .scope
-            .as_deref()
-            .map(|raw| {
-                LedgerScope::parse(raw).ok_or_else(|| {
-                    ToolError::InvalidArguments(format!(
-                        "scope must be global or project, got: {raw}"
-                    ))
-                })
-            })
-            .transpose()?;
+        let explicit_scope = args.explicit_scope()?;
         let project_key = self
             .resolve_project_key(args.project_key.as_deref(), session_id)
             .await?;
@@ -480,6 +450,13 @@ impl LedgerTool {
             record.source.excerpt = Some(excerpt.clone());
         }
         Self::apply_time_args(&mut record, args)?;
+        if args.remind_at.is_some() {
+            record.time.reminder_lead_minutes = None;
+        } else if let (Some(lead), Some(due)) =
+            (record.time.reminder_lead_minutes, record.time.due_at)
+        {
+            record.time.remind_at = vec![due - chrono::Duration::minutes(i64::from(lead))];
+        }
 
         let body = args.body.clone();
         let action = if existing.is_some() {
@@ -489,9 +466,12 @@ impl LedgerTool {
         };
         let doc = self
             .store
-            .write_record(record, body)
+            .write_if_current(record, body, existing.map(|d| d.record.updated_at))
             .await
-            .map_err(|error| ToolError::Execution(format!("Failed to write record: {error}")))?;
+            .map_err(|error| ToolError::Execution(format!("Failed to write record: {error}")))?
+            .ok_or_else(|| {
+                ToolError::Execution("Ledger record changed. Reload before editing.".into())
+            })?;
         let (doc, warnings) = self.sync_schedules(doc).await;
 
         Ok(json!({
@@ -519,7 +499,10 @@ impl LedgerTool {
         let project_key = self
             .resolve_project_key(args.project_key.as_deref(), session_id)
             .await?;
-        let Some(located) = self.locate_record(id, None, project_key.as_deref()).await? else {
+        let Some(located) = self
+            .locate_record(id, args.explicit_scope()?, project_key.as_deref())
+            .await?
+        else {
             return Err(ToolError::Execution(format!("record not found: {id}")));
         };
 
@@ -562,7 +545,11 @@ impl LedgerTool {
         let project_key = self
             .resolve_project_key(args.project_key.as_deref(), session_id)
             .await?;
-        let Some(doc) = self.locate_record(id, None, project_key.as_deref()).await? else {
+        let scope = args.explicit_scope()?;
+        let Some(doc) = self
+            .locate_record(id, scope, project_key.as_deref())
+            .await?
+        else {
             return Err(ToolError::Execution(format!("record not found: {id}")));
         };
 
