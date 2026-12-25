@@ -50,27 +50,58 @@ async fn review(
         Some(_) => Some(state.persistence.acquire_lock(&id).await),
         None => None,
     };
-    let Resolved {
-        session,
-        store,
-        section,
-        registered,
-    } = match resolve(&state, &id).await {
-        Ok(view) => view,
+    let view = match resolve(&state, &id).await {
+        Ok(view) if view.registered => view,
+        Ok(_) => return CorrectionError::Stale.response(),
         Err(error) => return error.response(),
     };
-    if !registered {
-        return CorrectionError::Stale.response();
-    }
     let mut response = HttpResponse::Ok();
     response.insert_header(("Cache-Control", "no-store"));
-    let Some(report) = analyze(&session, candidate, replay) else {
+    let Some(saved) = saved_preview(&view) else {
         return if proposal.is_some() {
             CorrectionError::Stale.response()
         } else {
             response.json(json!({"candidate":null}))
         };
     };
+    let Some(proposal) = proposal else {
+        return response.json(json!({"revision":saved.revision, "candidate":saved.preview}));
+    };
+    if proposal.revision != saved.revision {
+        return CorrectionError::Stale.response();
+    }
+    match view
+        .store
+        .propose_saved_format_correction(&view.session, saved.scope, &saved.snapshot)
+        .await
+    {
+        Ok(pending) => response.json(json!({"status":"pending", "id":pending.reflection.id})),
+        Err(e) => match e.kind() {
+            ErrorKind::Unsupported
+            | ErrorKind::InvalidInput
+            | ErrorKind::AlreadyExists
+            | ErrorKind::PermissionDenied
+            | ErrorKind::NotFound => CorrectionError::Stale.response(),
+            _ => CorrectionError::Unavailable.response(),
+        },
+    }
+}
+
+pub(crate) mod recurrence;
+
+struct SavedPreview {
+    scope: MemoryScope,
+    snapshot: String,
+    revision: String,
+    preview: serde_json::Value,
+    correction_start: usize,
+}
+
+fn saved_preview(view: &Resolved) -> Option<SavedPreview> {
+    let Resolved {
+        session, section, ..
+    } = view;
+    let report = analyze(session, candidate, replay)?;
     let scope = if section.is_some() {
         MemoryScope::Section
     } else {
@@ -89,28 +120,21 @@ async fn review(
     });
     // Invalidate a prior preview on transcript, destination or rule changes.
     let revision = hex::encode(Sha256::digest(
-        json!(["correction-shadow-v1", report.revision, preview]).to_string(),
+        json!([
+            "correction-shadow-v2",
+            report.revision,
+            view.workspace.as_deref()?.to_str()?,
+            preview
+        ])
+        .to_string(),
     ));
-    let Some(proposal) = proposal else {
-        return response.json(json!({"revision":revision, "candidate":preview}));
-    };
-    if proposal.revision != revision {
-        return CorrectionError::Stale.response();
-    }
-    match store
-        .propose_saved_format_correction(&session, scope, &report.revision)
-        .await
-    {
-        Ok(pending) => response.json(json!({"status":"pending", "id":pending.reflection.id})),
-        Err(e) => match e.kind() {
-            ErrorKind::Unsupported
-            | ErrorKind::InvalidInput
-            | ErrorKind::AlreadyExists
-            | ErrorKind::PermissionDenied
-            | ErrorKind::NotFound => CorrectionError::Stale.response(),
-            _ => CorrectionError::Unavailable.response(),
-        },
-    }
+    Some(SavedPreview {
+        scope,
+        snapshot: report.revision,
+        revision,
+        preview,
+        correction_start: report.correction_start,
+    })
 }
 
 #[cfg(test)]
