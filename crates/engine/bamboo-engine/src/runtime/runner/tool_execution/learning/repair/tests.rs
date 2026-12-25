@@ -24,6 +24,25 @@ fn events(regression: &str, control: &str) -> String {
 }
 
 #[test]
+fn suite_identity_tracks_package_and_all_names_but_not_results_or_order() {
+    let red = suite(&events("fail", "pass"), 1).unwrap().identity();
+    let run = events("pass", "pass");
+    let identity = |text: &str| suite(text, 0).unwrap().identity();
+    assert_eq!(red, identity(&run));
+    assert_eq!(
+        red,
+        identity(
+            &run.replace("TestA", "Temp")
+                .replace("TestControl", "TestA")
+                .replace("Temp", "TestControl")
+        )
+    );
+    assert_ne!(red, identity(&run.replace("app", "other")));
+    assert_ne!(red, identity(&run.replace("Control", "Other")));
+    assert_ne!(red, identity(&run.replace("TestA", "TestB")));
+}
+
+#[test]
 fn require_consistent_complete_native_results() {
     let red = events("fail", "pass");
     assert!(suite(&red, 1).is_some());

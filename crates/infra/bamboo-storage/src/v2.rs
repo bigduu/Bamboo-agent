@@ -161,6 +161,7 @@ pub(crate) use task_session::task_targets_match;
 mod repair_cases;
 mod side_chat;
 mod summary_segments;
+mod test_attempts;
 pub use side_chat::{SideChatRunLease, SIDE_CHAT_CLEAR_EPOCH_KEY, SIDE_CHAT_MAX_RECORD_BYTES};
 #[cfg(test)]
 mod session_compatibility_tests;
@@ -10561,6 +10562,25 @@ impl SessionStoreV2 {
 impl Storage for SessionStoreV2 {
     fn root_checkpoint_writer(&self) -> Option<&dyn bamboo_domain::RootCheckpointWriter> {
         Some(self)
+    }
+
+    async fn save_test_attempt(
+        &self,
+        scope: &bamboo_domain::storage::DerivedSessionScope,
+        project: &str,
+        attempt: bamboo_domain::storage::TestAttempt,
+    ) -> io::Result<()> {
+        self.test_attempts(scope, project, Some(attempt))
+            .await
+            .map(|_| ())
+    }
+
+    async fn load_test_attempts(
+        &self,
+        scope: &bamboo_domain::storage::DerivedSessionScope,
+        project: &str,
+    ) -> io::Result<Vec<bamboo_domain::storage::TestAttempt>> {
+        self.test_attempts(scope, project, None).await
     }
 
     async fn save_repair_case(
