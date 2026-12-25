@@ -1618,16 +1618,21 @@ impl AppState {
                 paced_loops.clone(),
                 sessions.clone(),
                 child_completion_coordinator.clone(),
+                notification_relay_deps,
             )
             .await;
             if wake_report.attempted > 0
                 || wake_report.retrying > 0
                 || wake_report.blocked > 0
-                || wake_report.queued > 0
+                || wake_report.index_remaining > 0
+                || wake_report.wake_queue_depth > 0
+                || wake_report.terminal_blocks > 0
             {
                 tracing::info!(
                     checked = wake_report.checked,
-                    queued = wake_report.queued,
+                    index_remaining = wake_report.index_remaining,
+                    wake_queue_depth = wake_report.wake_queue_depth,
+                    terminal_blocks = wake_report.terminal_blocks,
                     attempted = wake_report.attempted,
                     retrying = wake_report.retrying,
                     blocked = wake_report.blocked,
