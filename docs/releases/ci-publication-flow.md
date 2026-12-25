@@ -81,6 +81,21 @@ original archive and signed checksum cannot be confirmed, stop for recovery;
 do not rebuild it. A product fix goes through a feature branch and a new `dev`
 acceptance before a new release cut.
 
+### Resume an interrupted crate upload
+
+For a frozen publisher with a signed `uploadInterruption` checkpoint, rerun
+the failed jobs of the **original Publish Crate run**. Keep the source, tag,
+release ID, publisher and version fixed. The controller checks the prior
+attempts and the exact ordered checksum prefix. It verifies existing registry
+archives, uses the retained original for a missing interrupted upload and
+packages only the unstarted suffix. A dropped response never triggers an
+immediate second PUT.
+
+If the controller cannot establish the checkpoint or retained bytes, stop
+and use reviewed recovery. A failed compile or interrupted retention without
+a signed checkpoint does not authorize a new build. Older publishers keep
+their original recovery rules.
+
 ### Completed fixed crate recoveries
 
 These one-use recovery controllers completed before their versions were

@@ -1,4 +1,3 @@
-Use isolated worktrees in owning repos.
-Prefer redesign or refactoring over patches.
-
-Review each PR independently. For [#791](https://github.com/bigduu/Bamboo-agent/issues/791), use one cumulative dev PR with local review and skip GitHub Codex review.
+Use isolated worktrees in owning repos. Prefer redesign or refactoring to patches.
+Review PRs independently. Use `node scripts/dev-queue.cjs` before syncing dev (CONTRIBUTING.md).
+For #791 use one cumulative dev PR, local review, no GitHub Codex review.
