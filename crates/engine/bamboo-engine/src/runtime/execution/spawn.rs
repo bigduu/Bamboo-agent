@@ -1401,6 +1401,16 @@ pub(crate) async fn publish_child_completion_with<F>(
         )
         .await;
 
+    run_child_completion_handler(completion, on_completion).await;
+}
+
+/// Retry a missed parent wake without rebroadcasting an already reported outcome.
+pub(crate) async fn run_child_completion_handler<F>(
+    completion: ChildCompletion,
+    on_completion: impl FnOnce(ChildCompletion) -> F + Send,
+) where
+    F: std::future::Future<Output = ()> + Send,
+{
     // This callback can run on the child's only liveness-critical task.
     // Contain panics so watchdog recovery can deliver the missed parent wake.
     use futures::FutureExt;
