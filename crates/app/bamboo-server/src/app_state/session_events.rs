@@ -142,6 +142,34 @@ pub fn ensure_notification_relay(
     });
 }
 
+impl NotificationRelayDeps {
+    /// Publish an already classified Host notification without creating a
+    /// Session channel or injecting a terminal event into an active run.
+    pub(crate) async fn publish_notification(&self, notification: AgentEvent) {
+        let Some(payload) = crate::notify_sinks::SinkNotification::from_event(&notification) else {
+            return;
+        };
+        let session_id = &payload.session_id;
+        let tx = self
+            .session_event_senders
+            .read()
+            .await
+            .get(session_id)
+            .cloned();
+        if let Some(tx) = tx {
+            let _ = tx.send(notification);
+        }
+        let has_watcher = self.session_watchers.has_watcher(session_id);
+        let config_snapshot = self.config.read().await.clone();
+        crate::notify_sinks::dispatch_with_hook_admission(
+            &config_snapshot,
+            has_watcher,
+            &payload,
+            self.session_watchers.lifecycle_hook_admission(),
+        );
+    }
+}
+
 impl super::AppState {
     /// Get (or create) a long-lived session event sender for a session id.
     ///

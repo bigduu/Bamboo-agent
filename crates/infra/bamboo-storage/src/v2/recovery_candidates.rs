@@ -40,7 +40,7 @@ pub fn terminal_recovery_blocked_detail(error: &io::Error) -> Option<&'static st
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct TerminalRecoveryVersion {
     directory: PathBuf,
     created_at: DateTime<Utc>,
@@ -48,7 +48,7 @@ pub struct TerminalRecoveryVersion {
     live_activation: Option<LiveActivation>,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct LiveActivation {
     metadata_version: u64,
     lease_expires_at: DateTime<Utc>,
