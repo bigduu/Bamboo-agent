@@ -109,7 +109,13 @@ async fn decide(
             revision,
             send_user_text,
         } => {
-            if !send_user_text || !evidence.matches(&revision) {
+            if !send_user_text
+                || !evidence.matches(&revision)
+                || !matches!(
+                    evidence.kind(),
+                    EvidenceKind::RawJson | EvidenceKind::GoRepair
+                )
+            {
                 return Err(CorrectionError::Stale);
             }
             drop(guard);
