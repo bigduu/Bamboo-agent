@@ -5,6 +5,7 @@
 
 mod cache_usage;
 
+use super::ProviderCore;
 use crate::providers::common::log_identity;
 use async_trait::async_trait;
 use reqwest::{
@@ -105,23 +106,16 @@ pub const GPT_6_3_ASTRA: &str = "gpt-6.3-astra";
 
 /// OpenAI API provider for Responses and Chat Completions.
 pub struct OpenAIProvider {
-    client: Client,
+    core: ProviderCore,
     #[cfg(feature = "litellm-wire-types")]
     litellm_chat_messages: bool,
     #[cfg(feature = "litellm-wire-types")]
     litellm_responses_events: bool,
-    model_info_cache: model_fetcher::ModelInfoCache,
-    api_key: String,
-    base_url: String,
     responses_only_models: Vec<String>,
     wire_protocol: OpenAiWireProtocol,
     pinned_inference_client: Option<Client>,
     tool_search_execution: Option<ResponsesToolSearchExecution>,
-    summary_reasoning: crate::summary_reasoning::SummaryReasoning,
-    default_reasoning_effort: Option<ReasoningEffort>,
     explicit_prompt_cache: bool,
-    request_overrides: Option<RequestOverridesConfig>,
-    masking_config: crate::masking::ProviderMasking,
     wire_prefix_tracker: ResponsesWirePrefixTracker,
 }
 
@@ -164,6 +158,8 @@ fn observe_output_limits(
 }
 
 impl OpenAIProvider {
+    pub(crate) const DEFAULT_BASE_URL: &'static str = "https://api.openai.com/v1";
+
     /// Only log known effort labels from the final request body. Overrides can
     /// contain arbitrary values, which must not be copied into payload-free logs.
     fn wire_reasoning_effort_label(body: &Value, pointer: &str) -> &'static str {
@@ -179,24 +175,21 @@ impl OpenAIProvider {
 
     /// Creates a new OpenAI provider with an API key.
     pub fn new(api_key: impl Into<String>) -> Self {
+        Self::from_core(ProviderCore::new(api_key, Self::DEFAULT_BASE_URL))
+    }
+
+    pub(crate) fn from_core(core: ProviderCore) -> Self {
         Self {
-            client: crate::http_client::default_http_client(),
+            core,
             #[cfg(feature = "litellm-wire-types")]
             litellm_chat_messages: false,
             #[cfg(feature = "litellm-wire-types")]
             litellm_responses_events: false,
-            model_info_cache: model_fetcher::ModelInfoCache::default(),
-            api_key: api_key.into(),
-            base_url: "https://api.openai.com/v1".to_string(),
             responses_only_models: vec![],
             wire_protocol: OpenAiWireProtocol::Legacy,
             pinned_inference_client: None,
             tool_search_execution: None,
-            summary_reasoning: Default::default(),
-            default_reasoning_effort: None,
             explicit_prompt_cache: true,
-            request_overrides: None,
-            masking_config: Default::default(),
             wire_prefix_tracker: ResponsesWirePrefixTracker::default(),
         }
     }
@@ -204,19 +197,19 @@ impl OpenAIProvider {
     /// Configure keyword masking applied as a last-moment scan of every outbound
     /// request body (see [`crate::masking`]).
     pub fn with_masking(mut self, masking_config: KeywordMaskingConfig) -> Self {
-        self.masking_config = masking_config.into();
+        self.core.masking_config = masking_config.into();
         self
     }
 
     /// Sets a custom base URL (e.g., for proxies or alternative endpoints).
     pub fn with_base_url(mut self, url: impl Into<String>) -> Self {
-        self.base_url = url.into();
+        self.core.base_url = url.into();
         self
     }
 
     /// Overrides the internal HTTP client (e.g., to enable a proxy).
     pub fn with_client(mut self, client: Client) -> Self {
-        self.client = client;
+        self.core.client = client;
         self
     }
 
@@ -272,7 +265,7 @@ impl OpenAIProvider {
     fn inference_client(&self) -> &Client {
         self.pinned_inference_client
             .as_ref()
-            .unwrap_or(&self.client)
+            .unwrap_or(&self.core.client)
     }
 
     fn pinned_redirect_error(&self, status: reqwest::StatusCode) -> Option<LLMError> {
@@ -316,12 +309,7 @@ impl OpenAIProvider {
 
     /// Configure default reasoning effort for requests sent through this provider.
     pub fn with_reasoning_effort(mut self, effort: Option<ReasoningEffort>) -> Self {
-        self.default_reasoning_effort = effort;
-        self
-    }
-
-    pub(crate) fn with_summary_reasoning(mut self, config: Option<&serde_json::Value>) -> Self {
-        self.summary_reasoning = crate::summary_reasoning::SummaryReasoning::parse(config);
+        self.core.default_reasoning_effort = effort;
         self
     }
 
@@ -337,7 +325,7 @@ impl OpenAIProvider {
 
     /// Configure request overrides for this provider.
     pub fn with_request_overrides(mut self, overrides: Option<RequestOverridesConfig>) -> Self {
-        self.request_overrides = overrides;
+        self.core.request_overrides = overrides;
         self
     }
 
@@ -350,12 +338,12 @@ impl OpenAIProvider {
         let mut headers = HeaderMap::new();
         headers.insert(
             AUTHORIZATION,
-            HeaderValue::from_str(&format!("Bearer {}", self.api_key))
+            HeaderValue::from_str(&format!("Bearer {}", self.core.api_key))
                 .map_err(|e| LLMError::Auth(format!("Invalid API key: {}", e)))?,
         );
         request_overrides::apply_overrides_to_session_headers(
             &mut headers,
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             endpoint,
             model,
             session_id,
@@ -472,13 +460,13 @@ impl OpenAIProvider {
     }
 
     fn is_official_base_url(&self) -> bool {
-        let normalized = self.base_url.trim_end_matches('/');
+        let normalized = self.core.base_url.trim_end_matches('/');
         normalized.eq_ignore_ascii_case("https://api.openai.com")
             || normalized.eq_ignore_ascii_case("https://api.openai.com/v1")
     }
 
     fn uses_native_chat_token_limit(&self) -> bool {
-        reqwest::Url::parse(&self.base_url).is_ok_and(|url| {
+        reqwest::Url::parse(&self.core.base_url).is_ok_and(|url| {
             url.scheme() == "https"
                 && url.host_str().is_some_and(|host| {
                     host == "api.openai.com" || host.ends_with(".openai.azure.com")
@@ -489,9 +477,9 @@ impl OpenAIProvider {
     fn uses_legacy_compression_limit(&self, model: &str) -> bool {
         !self.uses_responses_api(model)
             && !self.uses_native_chat_token_limit()
-            && self.default_reasoning_effort.is_none()
+            && self.core.default_reasoning_effort.is_none()
             && !request_overrides::chat_completions_controls_overridden(
-                self.request_overrides.as_ref(),
+                self.core.request_overrides.as_ref(),
                 model,
             )
             && !crate::retry::work_request_budget_active()
@@ -545,13 +533,13 @@ impl OpenAIProvider {
             tool_search_execution,
         );
         request_overrides::validate_budgeted_overrides(
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             request_overrides::ENDPOINT_RESPONSES,
             Some(model),
         )?;
         request_overrides::apply_overrides_to_body(
             &mut body,
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             request_overrides::ENDPOINT_RESPONSES,
             Some(model),
         );
@@ -568,8 +556,8 @@ impl OpenAIProvider {
         // Last-moment scan: mask every text value in the fully-assembled body.
         request_overrides::mask_and_prepare_agent_request(
             &mut body,
-            &self.masking_config,
-            self.request_overrides.as_ref(),
+            &self.core.masking_config,
+            self.core.request_overrides.as_ref(),
             request_overrides::ENDPOINT_RESPONSES,
             model,
         )?;
@@ -607,7 +595,7 @@ impl OpenAIProvider {
         )?;
         // Retry the initial request on transient failures (issue #18); the
         // returned body is unread, so SSE streaming below is unaffected.
-        let responses_url = format!("{}/responses", self.base_url);
+        let responses_url = format!("{}/responses", self.core.base_url);
         let response =
             crate::retry::send_provider_request(&crate::retry::global(), "OpenAI", || {
                 observe_output_limits(
@@ -666,13 +654,13 @@ impl OpenAIProvider {
                     tool_search_execution,
                 );
                 request_overrides::validate_budgeted_overrides(
-                    self.request_overrides.as_ref(),
+                    self.core.request_overrides.as_ref(),
                     request_overrides::ENDPOINT_RESPONSES,
                     Some(model),
                 )?;
                 request_overrides::apply_overrides_to_body(
                     &mut fallback_body,
-                    self.request_overrides.as_ref(),
+                    self.core.request_overrides.as_ref(),
                     request_overrides::ENDPOINT_RESPONSES,
                     Some(model),
                 );
@@ -688,8 +676,8 @@ impl OpenAIProvider {
                 }
                 request_overrides::mask_and_prepare_agent_request(
                     &mut fallback_body,
-                    &self.masking_config,
-                    self.request_overrides.as_ref(),
+                    &self.core.masking_config,
+                    self.core.request_overrides.as_ref(),
                     request_overrides::ENDPOINT_RESPONSES,
                     model,
                 )?;
@@ -783,11 +771,12 @@ impl OpenAIProvider {
 #[async_trait]
 impl LLMProvider for OpenAIProvider {
     fn masking_activity(&self) -> crate::masking::Activity {
-        self.masking_config.activity.snapshot()
+        self.core.masking_config.activity.snapshot()
     }
 
     fn holds_unchecked_media(&self) -> bool {
-        self.masking_config
+        self.core
+            .masking_config
             .config
             .presets_v2
             .as_ref()
@@ -804,7 +793,7 @@ impl LLMProvider for OpenAIProvider {
             request_overrides::ENDPOINT_CHAT_COMPLETIONS
         };
         request_overrides::configured_tool_selection(
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             endpoint,
             model,
         )
@@ -959,17 +948,14 @@ impl LLMProvider for OpenAIProvider {
                 .await;
         }
 
-        let reasoning_effort = self.summary_reasoning.effort(
-            "openai",
-            model,
-            Some(&effective_options),
-            self.default_reasoning_effort,
-        );
+        let reasoning_effort =
+            self.core
+                .reasoning_effort("openai", model, Some(&effective_options));
         let required_tool = required_tool_from_options(Some(&effective_options), tools)?;
         let capability_loading_mode = self.capability_loading_mode(model, required_tool).await;
         let reasoning_source = if effective_options.reasoning_effort.is_some() {
             "request"
-        } else if self.default_reasoning_effort.is_some() {
+        } else if self.core.default_reasoning_effort.is_some() {
             "provider_default"
         } else {
             "none"
@@ -1020,18 +1006,13 @@ impl LLMProvider for OpenAIProvider {
                 "draft_completion" | "side_chat" | "session_category_suggestion",
                 Some(ReasoningEffort::Disabled),
             ) => Some(ReasoningEffort::Low),
-            _ => self.summary_reasoning.effort(
-                "openai",
-                model,
-                options,
-                self.default_reasoning_effort,
-            ),
+            _ => self.core.reasoning_effort("openai", model, options),
         };
         let session_id = options.and_then(|options| options.session_id.as_deref());
         let session_log_id = session_id.unwrap_or("unknown-session");
         let reasoning_source = if request_reasoning_effort.is_some() {
             "request"
-        } else if self.default_reasoning_effort.is_some() {
+        } else if self.core.default_reasoning_effort.is_some() {
             "provider_default"
         } else {
             "none"
@@ -1071,13 +1052,13 @@ impl LLMProvider for OpenAIProvider {
             use_chat_completion_limit(&mut body);
         }
         request_overrides::validate_budgeted_overrides(
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             request_overrides::ENDPOINT_CHAT_COMPLETIONS,
             Some(model),
         )?;
         request_overrides::apply_overrides_to_body(
             &mut body,
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             request_overrides::ENDPOINT_CHAT_COMPLETIONS,
             Some(model),
         );
@@ -1086,8 +1067,8 @@ impl LLMProvider for OpenAIProvider {
         }
         request_overrides::mask_and_prepare_agent_request(
             &mut body,
-            &self.masking_config,
-            self.request_overrides.as_ref(),
+            &self.core.masking_config,
+            self.core.request_overrides.as_ref(),
             request_overrides::ENDPOINT_CHAT_COMPLETIONS,
             model,
         )?;
@@ -1112,7 +1093,7 @@ impl LLMProvider for OpenAIProvider {
             Some(model),
             session_id,
         )?;
-        let chat_url = format!("{}/chat/completions", self.base_url);
+        let chat_url = format!("{}/chat/completions", self.core.base_url);
         let correction = match (request_purpose, request_reasoning_effort) {
             ("compression", Some(ReasoningEffort::Disabled)) if !self.is_official_base_url() => {
                 ChatCompletionsCorrection::ReasoningDisable
@@ -1153,7 +1134,7 @@ impl LLMProvider for OpenAIProvider {
             {
                 let chat_choice = self.request_tool_selection(model).await?;
                 let responses_choice = request_overrides::configured_tool_selection(
-                    self.request_overrides.as_ref(),
+                    self.core.request_overrides.as_ref(),
                     request_overrides::ENDPOINT_RESPONSES,
                     model,
                 )?;
@@ -1274,17 +1255,18 @@ impl LLMProvider for OpenAIProvider {
 
     async fn list_models(&self) -> Result<Vec<String>> {
         let headers = self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?;
-        let url = format!("{}/models", self.base_url.trim_end_matches('/'));
-        model_fetcher::fetch_model_list(&self.client, &url, headers, "OpenAI").await
+        let url = format!("{}/models", self.core.base_url.trim_end_matches('/'));
+        model_fetcher::fetch_model_list(&self.core.client, &url, headers, "OpenAI").await
     }
 
     async fn list_model_info(&self) -> Result<Vec<crate::provider::ProviderModelInfo>> {
         let headers = self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?;
-        let url = format!("{}/models", self.base_url.trim_end_matches('/'));
+        let url = format!("{}/models", self.core.base_url.trim_end_matches('/'));
         let models = self
+            .core
             .model_info_cache
             .get(
-                &self.client,
+                &self.core.client,
                 &url,
                 headers,
                 "OpenAI",
@@ -1293,7 +1275,7 @@ impl LLMProvider for OpenAIProvider {
             .await?;
         Ok(request_overrides::bind_catalog_limits(
             models,
-            self.request_overrides.as_ref(),
+            self.core.request_overrides.as_ref(),
             |model| {
                 if self.uses_responses_api(model) {
                     &[request_overrides::ENDPOINT_RESPONSES]
@@ -1426,8 +1408,8 @@ mod tests {
     #[test]
     fn test_new_provider() {
         let provider = OpenAIProvider::new("test_key");
-        assert_eq!(provider.api_key, "test_key");
-        assert_eq!(provider.base_url, "https://api.openai.com/v1");
+        assert_eq!(provider.core.api_key, "test_key");
+        assert_eq!(provider.core.base_url, "https://api.openai.com/v1");
         assert!(provider.explicit_prompt_cache);
     }
 
@@ -1504,8 +1486,8 @@ mod tests {
             .with_base_url("https://custom.openai.com/v1")
             .with_explicit_prompt_cache(false);
 
-        assert_eq!(provider.api_key, "test_key");
-        assert_eq!(provider.base_url, "https://custom.openai.com/v1");
+        assert_eq!(provider.core.api_key, "test_key");
+        assert_eq!(provider.core.base_url, "https://custom.openai.com/v1");
         assert!(!provider.explicit_prompt_cache);
     }
 
