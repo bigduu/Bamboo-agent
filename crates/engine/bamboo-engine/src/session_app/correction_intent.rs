@@ -87,19 +87,24 @@ fn supports_json(request: &str, correction: &str) -> bool {
     static WRAPPER: LazyLock<Regex> = LazyLock::new(|| {
         cue(r"markdown|fences?|code[ -]?blocks?|backticks?|代码块|围栏|反引号|代码框|\x60\x60\x60")
     });
+    // "Don't wrap it" and "wrap it" ask for opposite changes.
+    static REJECT_WRAPPER: LazyLock<Regex> =
+        LazyLock::new(|| cue(r"\b(?:do not|don['’]t) (?:add|include|wrap)\b"));
     static CONFLICT: LazyLock<Regex> = LazyLock::new(|| {
         cue(concat!(
-            r"\b(?:keep|retain|add|include|wrap|change|modify|rewrite)\b.{0,40}(?:fence|markdown|block|backtick|value|schema|field|payload|key)|",
+            r"\b(?:keep|retain|add|include|wrap)\b.{0,40}(?:fence|markdown|block|backtick)|",
+            r"\b(?:change|modify|rewrite)\b.{0,40}(?:value|schema|field|payload|key)|",
             r"\b(?:never|not|don['’]t|avoid) (?:remov\w*|omit\w*|strip\w*|drop\w*|delete|return|send|output)\b|\b(?:or|yaml|xml|csv)\b|",
             r"保留.{0,12}(?:围栏|代码块|反引号)|(?:不要|别|不用)(?:去掉|删除|移除|只)|改成|修改|更改|改为"
         ))
     });
+    let conflicts = |text: &str| CONFLICT.is_match(&REJECT_WRAPPER.replace_all(text, " "));
     request.contains("json")
         && ONLY.is_match(request)
         && WRAPPER.is_match(correction)
         && REMOVE.is_match(correction)
-        && !CONFLICT.is_match(request)
-        && !CONFLICT.is_match(correction)
+        && !conflicts(request)
+        && !conflicts(correction)
 }
 
 fn supports_repair(request: &str, correction: &str, continues_format: bool) -> bool {

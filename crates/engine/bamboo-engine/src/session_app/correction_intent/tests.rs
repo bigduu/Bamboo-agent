@@ -342,6 +342,8 @@ fn json_requires_exclusive_output_and_direct_wrapper_removal() {
     for (request, correction) in [
         ("只返回 JSON。", "只返回 JSON，不要代码块。"),
         ("JSON only.", "Please strip the code fences."),
+        (REQUEST, "Don't wrap the JSON in Markdown fences."),
+        (REQUEST, "Do not include code fences."),
         ("只要一份 JSON 数组。", "请把外层的代码块去掉。"),
         (
             "Give me only a JSON object.",
@@ -361,6 +363,9 @@ fn json_requires_exclusive_output_and_direct_wrapper_removal() {
         (REQUEST, "Remove the fences or leave them in?"),
         (REQUEST, "Remove the Markdown fences and change the values."),
         (REQUEST, "Do not remove the fences."),
+        (REQUEST, "Wrap the raw JSON in Markdown fences."),
+        (REQUEST, "No, include code fences."),
+        (REQUEST, "Don't wrap JSON in Markdown, but add code fences."),
         (REQUEST, "Fix the JSON schema."),
         (REQUEST, "‘Remove the code fences.’"),
         ("只返回 JSON。", "不要去掉代码块。"),
