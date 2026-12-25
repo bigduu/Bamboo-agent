@@ -94,24 +94,32 @@ async fn site() -> String {
     url
 }
 
-async fn open(browser: &BrowserManager, url: &str) -> Value {
-    let opened = browser.open(CHAT).await.unwrap();
+struct Page {
+    chat: &'static str,
+    guard: Value,
+}
+
+async fn open(browser: &BrowserManager, url: &str, chat: &'static str) -> Page {
+    let opened = browser.open(chat).await.unwrap();
     assert_eq!(opened["profile_mode"], "shared");
     let page = browser
         .command(
-            CHAT,
+            chat,
             "navigate",
             json!({"url":url,"expected_epoch":opened["page_epoch"]}),
         )
         .await
         .unwrap();
-    json!({"expected_epoch":page["page_epoch"],"expected_url":url})
+    Page {
+        chat,
+        guard: json!({"expected_epoch":page["page_epoch"],"expected_url":url}),
+    }
 }
 
-async fn evaluate(browser: &BrowserManager, page: &Value, code: &str) -> Value {
-    let mut args = page.clone();
+async fn evaluate(browser: &BrowserManager, page: &Page, code: &str) -> Value {
+    let mut args = page.guard.clone();
     args["code"] = json!(code);
-    browser.eval(CHAT, args).await.unwrap()["value"].clone()
+    browser.eval(page.chat, args).await.unwrap()["value"].clone()
 }
 
 const SEED: &str = r#"(async () => {
@@ -142,7 +150,7 @@ const PROBE: &str = r#"(async () => {
         r.onerror = () => reject(r.error);
     }) : null;
     db.close();
-    return [document.cookie, localStorage.getItem('keep'), value];
+    return [document.cookie.split('; ').sort().join('; '), localStorage.getItem('keep'), value];
 })()"#;
 
 const WRITE_BLOB: &str = r#"(async () => {
@@ -193,7 +201,7 @@ async fn chromium_recovers_after_apfs_quota_exhaustion() {
     let url = site().await;
     let profiles = root.join("browser-profiles");
     let browser = BrowserManager::with_profile_root(profiles.clone());
-    let first = open(&browser, &url).await;
+    let first = open(&browser, &url, CHAT).await;
     assert_eq!(evaluate(&browser, &first, SEED).await, true);
     browser.close(CHAT).await.unwrap();
     browser.shutdown().await;
@@ -204,7 +212,7 @@ async fn chromium_recovers_after_apfs_quota_exhaustion() {
     let expected = json!(["session=original", "original", "original"]);
 
     let writer = BrowserManager::with_profile_root(profiles.clone());
-    let page = open(&writer, &url).await;
+    let page = open(&writer, &url, CHAT).await;
     assert_eq!(evaluate(&writer, &page, PROBE).await, expected);
     let filler = fill(&root, &receipt);
     let failure = evaluate(&writer, &page, WRITE_BLOB).await;
@@ -214,11 +222,22 @@ async fn chromium_recovers_after_apfs_quota_exhaustion() {
         Some("DataError" | "UnknownError" | "AbortError" | "QuotaExceededError" | "unconfirmed")
     ));
     assert_eq!(fs::read(&checkpoint).unwrap(), original);
-    assert!(BrowserManager::with_profile_root(profiles.clone())
-        .open("other")
-        .await
-        .is_err());
+    assert!(matches!(BrowserManager::with_profile_root(profiles.clone())
+        .open("other").await,
+        Err(BrowserError::Unavailable(reason)) if reason == "browser profile directory unavailable"));
     filler.close().unwrap();
+    // Force a new checkpoint through the current owner after reclaiming space.
+    assert_eq!(
+        evaluate(
+            &writer,
+            &page,
+            "(() => { document.cookie = 'retry=ok; Path=/'; return true; })()"
+        )
+        .await,
+        true
+    );
+    let recovered = fs::read(&checkpoint).unwrap();
+    assert_ne!(recovered, original);
     writer.close(CHAT).await.unwrap();
     writer.shutdown().await;
 
@@ -227,8 +246,11 @@ async fn chromium_recovers_after_apfs_quota_exhaustion() {
             .await
             .unwrap(),
     );
-    let restored = open(&state.browser, &url).await;
-    assert_eq!(evaluate(&state.browser, &restored, PROBE).await, expected);
+    let restored = open(&state.browser, &url, CHAT).await;
+    assert_eq!(
+        evaluate(&state.browser, &restored, PROBE).await,
+        json!(["retry=ok; session=original", "original", "original"])
+    );
     assert_eq!(inspect(&root), receipt);
     state.browser.close(CHAT).await.unwrap();
 
@@ -243,7 +265,7 @@ async fn chromium_recovers_after_apfs_quota_exhaustion() {
     assert!(matches!(state.browser.open("blocked").await,
         Err(BrowserError::Unavailable(reason)) if reason == "browser writer exit unconfirmed"));
     assert!(dev::reset(state.clone()).await.is_err());
-    assert_eq!(fs::read(&checkpoint).unwrap(), original);
+    assert_eq!(fs::read(&checkpoint).unwrap(), recovered);
     assert_eq!(fs::read(&marker).unwrap(), b"synthetic unconfirmed writer");
     assert_eq!(
         fs::symlink_metadata(&marker).unwrap().ino(),
@@ -258,12 +280,16 @@ async fn chromium_recovers_after_apfs_quota_exhaustion() {
         .status()
         .is_success());
     assert!(!checkpoint.try_exists().unwrap());
-    let cleared = open(&state.browser, &url).await;
+    assert!(matches!(
+        state.browser.open(CHAT).await,
+        Err(BrowserError::NotOpen)
+    ));
+    let cleared = open(&state.browser, &url, "after-reset").await;
     assert_eq!(
         evaluate(&state.browser, &cleared, PROBE).await,
         json!(["", null, null])
     );
-    state.browser.close(CHAT).await.unwrap();
+    state.browser.close(cleared.chat).await.unwrap();
     state.shutdown().await;
     drop(state);
     assert_eq!(inspect(&root), receipt);
