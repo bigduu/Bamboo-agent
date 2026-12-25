@@ -515,7 +515,7 @@ fn compute_patch_next_run_at(
     })
 }
 
-fn normalize_trigger_for_storage(
+pub(super) fn normalize_trigger_for_storage(
     trigger: ScheduleTrigger,
     anchor_at: DateTime<Utc>,
 ) -> ScheduleTrigger {
