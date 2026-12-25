@@ -209,7 +209,7 @@ impl CompletionDiagnostics {
         endpoint: &'static str,
         output_limit: Option<u64>,
         candidate: Option<OutputLimitRecoveryControls>,
-        single_client_chat: bool,
+        private_request: bool,
     ) -> Result<bool> {
         let mut state = self.state();
         let requested = self.requested_recovery();
@@ -219,8 +219,8 @@ impl CompletionDiagnostics {
             ));
         }
         state.output_limit = output_limit;
-        if !single_client_chat {
-            state.chat_retry_block.get_or_insert("request_shape");
+        if !private_request {
+            state.replay.block("request_shape");
         }
         state.changed_protocol |= state.endpoint.is_some_and(|previous| previous != endpoint);
         state.endpoint = Some(endpoint);

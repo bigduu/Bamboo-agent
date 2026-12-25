@@ -1755,7 +1755,7 @@ async fn headless_stream_disconnect_splits_only_the_unproductive_first_wait() {
         let mut context = timeout_context(40, 30, 9);
         context.managed_response_established();
         context.stage_initial_reasoning = case != "replacement";
-        context.allocate_private_wait(Duration::from_millis(available), backoff, None);
+        context.allocate_private_wait(Duration::from_millis(available), backoff);
         let first = match case {
             "metadata" | "metadata_configured" => {
                 Some(LLMChunk::ReasoningSignature("protected".into()))
@@ -1813,11 +1813,7 @@ async fn headless_stream_disconnect_signature_releases_reserved_wait_for_origina
         let mut context = timeout_context(40, 30, 9);
         context.managed_response_established();
         context.stage_initial_reasoning = true;
-        context.allocate_private_wait(
-            Duration::from_millis(10_400),
-            Duration::from_millis(400),
-            None,
-        );
+        context.allocate_private_wait(Duration::from_millis(10_400), Duration::from_millis(400));
         let original = stream::iter([
             (at, LLMChunk::ReasoningSignature("protected".into())),
             (6 - at, LLMChunk::Token("valid".into())),

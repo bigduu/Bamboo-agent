@@ -99,10 +99,23 @@ pub(crate) fn mask_and_prepare_agent_request(
         _ => None,
     }
     .is_none_or(|count| count.as_u64() == Some(1));
-    let single_client_chat = endpoint == ENDPOINT_CHAT_COMPLETIONS
-        && client_only
-        && single_candidate
-        && body.get("web_search_options").is_none();
+    let private_request = single_candidate
+        && (client_only || client_search_only(endpoint, body))
+        && [
+            "web_search_options",
+            "previous_response_id",
+            "conversation",
+            "cachedContent",
+            "cached_content",
+            "container",
+            "mcp_servers",
+            "mcpServers",
+        ]
+        .iter()
+        .all(|key| body.get(key).is_none())
+        && ["background", "store"]
+            .iter()
+            .all(|key| body.get(key).is_none_or(|v| v == false));
     let candidate =
         (client_only && single_candidate && !crate::retry::work_request_budget_active())
             .then_some(limit)
@@ -143,12 +156,22 @@ pub(crate) fn mask_and_prepare_agent_request(
                     compatible_messages,
                 })
             });
-    if diagnostics.observe_agent_round_request(endpoint, limit, candidate, single_client_chat)? {
+    if diagnostics.observe_agent_round_request(endpoint, limit, candidate, private_request)? {
         *body
             .pointer_mut(effort_path)
             .expect("validated wire effort field") = Value::String(low.into());
     }
     Ok(())
+}
+
+fn client_search_only(endpoint: &str, body: &Value) -> bool {
+    endpoint == ENDPOINT_RESPONSES
+        && body["tools"].as_array().is_some_and(|tools| {
+            tools.iter().all(|tool| {
+                tool["type"] == "function"
+                    || (tool["type"] == "tool_search" && tool["execution"] == "client")
+            })
+        })
 }
 
 fn output_limit(

@@ -68,6 +68,9 @@ impl InitialHttpRetryObserver {
             return Err("connector_policy");
         }
         let permit = self.stream_retry.get().ok_or("no_permit")?;
+        if permit.spent.load(Ordering::Acquire) {
+            return Err("permit_spent");
+        }
         if permit.remaining().is_zero() {
             return Err("connector_deadline");
         }
@@ -234,6 +237,10 @@ pub struct StreamRetryPermit {
 }
 
 impl StreamRetryPermit {
+    fn revoke(&self) {
+        self.spent.store(true, Ordering::Release);
+    }
+
     pub fn remaining(&self) -> Duration {
         self.deadline.saturating_duration_since(Instant::now())
     }
@@ -262,6 +269,9 @@ impl ManagedRequestScope {
         Self(
             INITIAL_HTTP_RETRY_OBSERVER
                 .try_with(|observer| {
+                    if let Some(permit) = observer.stream_retry.get() {
+                        permit.revoke();
+                    }
                     observer.budget_managed.store(true, Ordering::Relaxed);
                     observer
                         .active_request_policies

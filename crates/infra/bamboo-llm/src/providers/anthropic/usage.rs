@@ -68,12 +68,11 @@ impl AnthropicUsageSnapshot {
             diagnostics
                 .record_pending_usage(ProviderProtocol::AnthropicMessages2023_06_01, self.usage());
         }
+        if let (Some(diagnostics), Some(v)) = (diagnostics, value.as_ref()) {
+            diagnostics.observe_event(event_type, v);
+        }
         if !start {
-            let v = value.as_ref()?;
-            if let Some(diagnostics) = diagnostics {
-                diagnostics.observe_event(event_type, v);
-            }
-            log_stop_reason(v);
+            log_stop_reason(value.as_ref()?);
         }
         let usage = usage?;
         let tokens = |key: &str| usage.get(key).and_then(Value::as_u64);

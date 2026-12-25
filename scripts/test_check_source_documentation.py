@@ -127,6 +127,23 @@ class SourceDocumentationTest(unittest.TestCase):
         result = self.check()
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_integration_merge_binds_the_batch_head_and_checks_all_members(self):
+        self.add("src/first.rs")
+        first = self.save()
+        self.git("checkout", "-q", "--detach", self.base)
+        self.add("docs/hidden-plan.md")
+        second = self.save()
+        self.git("merge", "-q", "--no-ff", "--no-edit", first)
+        tree = self.git("rev-parse", "HEAD^{tree}")
+        batch = self.git("commit-tree", tree, "-p", self.base, "-p", first, "-p", second, "-m", "batch")
+        merged = self.git("commit-tree", tree, "-p", self.base, "-p", batch, "-m", "dev merge")
+        for member in (first, second):
+            result = self.check(candidate=merged, pr_head=member)
+            self.assertIn("does not match", result.stderr)
+        result = self.check(candidate=merged, pr_head=batch)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("docs/hidden-plan.md", result.stderr)
+
     def test_exact_merge_and_event_head_are_bound(self):
         self.add("src/check.rs")
         pr_head = self.save()

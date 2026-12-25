@@ -53,10 +53,15 @@ async fn verify_gateway_retry(error: Value, expected: u16) {
         .mount(&server)
         .await;
     let observer = Arc::new(InitialHttpRetryObserver::default());
-    let chunks = open_stream(&server, observer.clone())
-        .await
-        .collect::<Vec<_>>()
+    let stream = open_stream(&server, observer.clone()).await;
+    let permit = observer.check_stream_retry().unwrap();
+    let chunks = stream.collect::<Vec<_>>().await;
+    assert!(observer.stream_retry_permit().is_none());
+    let provider = AnthropicProvider::new("fixture-key").with_base_url(server.uri());
+    let stale = permit
+        .scope(provider.chat_stream(&[Message::user("one turn")], &[], Some(2048), "test-model"))
         .await;
+    assert!(matches!(stale, Err(LLMError::RequestFailed(_))));
     let requests = server.received_requests().await.unwrap();
     assert_eq!(requests.len(), 2, "{chunks:?}");
     assert_eq!(requests[0].body, requests[1].body);
@@ -65,6 +70,50 @@ async fn verify_gateway_retry(error: Value, expected: u16) {
         chunks.as_slice(),
         [Ok(LLMChunk::TransportActivity), Ok(LLMChunk::Done)]
     ));
+}
+
+#[tokio::test]
+async fn replacement_cannot_retry_a_lazy_opening_error_even_under_continuous_policy() {
+    use crate::retry::{with_upstream_retry, UpstreamRetry};
+    let server = MockServer::start().await;
+    let error = gateway_error(json!({"type":"server_error","message":"Overloaded"}));
+    Mock::given(method("POST"))
+        .respond_with(sse(format!("event: message_start\ndata: {{}}\n\n{error}")))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(sse(error))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(sse("event: message_stop\ndata: {{}}\n\n"))
+        .mount(&server)
+        .await;
+
+    let first = Arc::new(InitialHttpRetryObserver::default());
+    let chunks = open_stream(&server, first.clone())
+        .await
+        .collect::<Vec<_>>()
+        .await;
+    assert!(matches!(chunks.last(), Some(Err(LLMError::Stream(_)))));
+    let permit = first.check_stream_retry().unwrap();
+    let replacement = Arc::new(InitialHttpRetryObserver::default());
+    let mut stream = with_upstream_retry(
+        UpstreamRetry::UntilCancelled,
+        permit.scope(async { Ok(open_stream(&server, replacement.clone()).await) }),
+    )
+    .await
+    .unwrap();
+    assert!(first.stream_retry_permit().is_none());
+    assert!(replacement.stream_retry_permit().is_none());
+    assert!(matches!(
+        stream.next().await,
+        Some(Err(LLMError::RequestFailed(_)))
+    ));
+    assert!(replacement.last().is_none());
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -108,9 +157,14 @@ async fn opening_service_overload_retries_with_reported_status() {
 #[test]
 fn gateway_codes_require_an_explicit_transient_error() {
     let classify = |error: Value| {
-        stream_retry::transient_status(&json!({"type":"error","error":error}).to_string())
-            .map(|s| s.as_u16())
+        stream_retry::transient_status(&json!({"type":"error","error":error})).map(|s| s.as_u16())
     };
+    assert_eq!(
+        stream_retry::transient_status(&json!({
+            "type":"error","status":401,"error":{"type":"server_error","status_code":503}
+        })),
+        None
+    );
     for code in [
         "Throttling",
         "ResourceExhausted",
@@ -127,6 +181,7 @@ fn gateway_codes_require_an_explicit_transient_error() {
     for error in [
         json!({"message":"ServiceOverloaded"}),
         json!({"code":"ServiceOverloaded","status":400}),
+        json!({"type":"server_error","status":403}),
         json!({"code":"ServiceOverloaded","type":"invalid_request_error"}),
         json!({"message":"429 tokens, 500 characters"}),
         json!({"message":"HTTP_STATUS/4290"}),
@@ -215,7 +270,7 @@ async fn http_and_opening_rejections_share_one_backoff_and_attempt_limit() {
     observer.report_progress(move |event| collected.lock().unwrap().push(event));
     let client = Client::new();
     let url = server.uri();
-    let mut stream = observe_initial_http_retries(observer, async {
+    let mut stream = observe_initial_http_retries(observer.clone(), async {
         stream_retry::open(
             config,
             InitialRequestBudget::new(&config),
@@ -226,6 +281,7 @@ async fn http_and_opening_rejections_share_one_backoff_and_attempt_limit() {
         .unwrap()
     })
     .await;
+    assert!(observer.stream_retry_permit().is_none());
     let error = stream.next().await.unwrap().unwrap_err();
     assert!(
         matches!(&error, LLMError::RequestFailed(msg) if msg.contains("after 3 request") && !msg.contains("PRIVATE_FIXTURE")),
