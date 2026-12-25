@@ -36,7 +36,22 @@ function reviewState(number) {
   return response.data.repository
 }
 
-function evidence(pr, deadline, read, log) {
+function confirmDocumentation(pr, read) {
+  const diff = read('compare/' + pr.base.sha + '...' + pr.head.sha)
+  assert.equal(diff.status, 'ahead')
+  assert.equal(diff.merge_base_commit.sha, pr.base.sha)
+  assert.equal(diff.files.length, pr.changed_files, 'Incomplete documentation diff')
+  const paths = diff.files.flatMap(file => {
+    assert.ok(['modified', 'added', 'removed', 'renamed'].includes(file.status))
+    assert.equal(typeof file.filename, 'string')
+    if (file.status !== 'renamed') return [file.filename]
+    assert.equal(typeof file.previous_filename, 'string')
+    return [file.previous_filename, file.filename]
+  })
+  assert.ok(require('./ci-change-scope.cjs').documentationOnly(paths), 'Product changes require all feature checks')
+}
+
+function evidence(pr, deadline, read, log, allowDocs = false) {
   const source = pr.merge_commit_sha
   assert.match(source, sha)
   assert.match(pr.head.sha, sha)
@@ -53,7 +68,8 @@ function evidence(pr, deadline, read, log) {
   const [run] = matches
   assert.ok(positive(run.id) && positive(run.run_attempt) && positive(run.check_suite_id))
   assert.equal(run.html_url, 'https://github.com/bigduu/Bamboo-agent/actions/runs/' + run.id)
-  const { merged, tested } = verifyFeatureTree(source, pr, run, deadline, read, log)
+  const checkDocs = allowDocs ? confirmDocumentation : undefined
+  const { merged, tested, documentationOnly } = verifyFeatureTree(source, pr, run, deadline, read, log, checkDocs)
   assert.match(merged.tree.sha, sha)
   assert.equal(merged.parents[0].sha, pr.base.sha)
   const fresh = read('actions/runs/' + run.id)
@@ -61,10 +77,22 @@ function evidence(pr, deadline, read, log) {
     assert.equal(fresh[key], run[key], 'CI changed during verification: ' + key)
   }
   return { source, number: pr.number, head: pr.head.sha, base: pr.base.sha, tree: merged.tree.sha,
-    tested: tested.sha, runId: run.id, attempt: run.run_attempt }
+    tested: tested.sha, runId: run.id, attempt: run.run_attempt, ...(documentationOnly && { documentationOnly }) }
 }
 
-function verifyCandidate({ number, head, dev }, { read = githubRead, log, review = reviewState } = {}) {
+function assertQueueRules(read) {
+  const rules = read('rules/branches/dev')
+  const checks = [...FEATURE_CHECKS.slice(1), 'Dev queue']
+  assert.ok(rules.some(({ type, parameters }) => type === 'required_status_checks' &&
+    parameters.strict_required_status_checks_policy === true && checks.every(name =>
+      parameters.required_status_checks.some(c => c.context === name && c.integration_id === 15368))),
+  'Dev must require original CI and the Actions queue check')
+  assert.ok(rules.some(({ type, parameters }) => type === 'pull_request' &&
+    parameters.required_review_thread_resolution === true && parameters.allowed_merge_methods.length === 1 &&
+    parameters.allowed_merge_methods[0] === 'merge'), 'Dev must require reviewed merge commits')
+}
+
+function verifyCandidate({ number, head, dev, admission = false }, { read = githubRead, log, review = reviewState } = {}) {
   assert.ok(positive(number))
   assert.match(head, sha)
   assert.match(dev, sha)
@@ -75,14 +103,27 @@ function verifyCandidate({ number, head, dev }, { read = githubRead, log, review
   assert.equal(pr.state, 'open')
   assert.equal(pr.merged, false)
   assert.equal(pr.mergeable, true)
-  assert.equal(pr.mergeable_state, 'clean')
-  const proof = evidence(pr, Math.floor(Date.now() / 1000) * 1000, read, log)
+  assert.equal(pr.mergeable_state, admission ? 'blocked' : 'clean')
+  const proof = evidence(pr, Math.floor(Date.now() / 1000) * 1000, read, log, true)
+  assertQueueRules(read)
+  if (admission) {
+    if (!proof.documentationOnly) {
+      const diff = read('compare/' + dev + '...' + head)
+      assert.equal(diff.status, 'ahead')
+      assert.equal(diff.merge_base_commit.sha, dev)
+    }
+    assert.equal(protectedDev(read), dev)
+    return proof
+  }
   const { ref, pullRequest } = review(number)
   assert.equal(ref.target.oid, dev)
-  assert.equal(ref.branchProtectionRule.requiresStrictStatusChecks, true)
-  for (const name of FEATURE_CHECKS.slice(1)) {
-    const required = ref.branchProtectionRule.requiredStatusChecks
-    assert.ok(required.some(c => c.context === name && c.app?.databaseId === 15368), 'Missing Actions check ' + name)
+  if (ref.branchProtectionRule !== null) {
+    const rule = ref.branchProtectionRule
+    assert.equal(rule.requiresStrictStatusChecks, true)
+    for (const name of FEATURE_CHECKS.slice(1)) {
+      assert.ok(rule.requiredStatusChecks.some(c => c.context === name && c.app?.databaseId === 15368),
+        'Missing Actions check ' + name)
+    }
   }
   assert.equal(pullRequest.headRefOid, head)
   assert.equal(pullRequest.reviewThreads.pageInfo.hasNextPage, false, 'Incomplete review history')
@@ -90,7 +131,7 @@ function verifyCandidate({ number, head, dev }, { read = githubRead, log, review
   return proof
 }
 
-function verifyCut(source, { read = githubRead, log } = {}) {
+function verifyCut(source, { read = githubRead, log, reportPush = false } = {}) {
   assert.match(source, sha)
   const dev = protectedDev(read)
   if (source !== dev) {
@@ -112,7 +153,7 @@ function verifyCut(source, { read = githubRead, log } = {}) {
   assert.equal(pr.merge_commit_sha, source)
   assert.equal(pr.state, 'closed')
   assert.equal(pr.merged, true)
-  const receipt = evidence(pr, Date.parse(pr.merged_at), read, log)
+  const receipt = evidence(pr, Date.parse(pr.merged_at), read, log, reportPush)
   assertFrozenSourceWorkflows(file => {
     const data = read('contents/' + file + '?ref=' + source)
     assert.equal(data.encoding, 'base64')
@@ -154,11 +195,16 @@ if (require.main === module) {
   if (!inspect && !(args.length === 1 && args[0] === 'latest')) {
     throw new Error('Usage: node scripts/dev-source.cjs check MERGE_SHA | latest')
   }
-  const receipt = inspect ? verifyCut(args[1]) : latest()
-  if (process.env.GITHUB_ACTIONS === 'true') {
+  const reportPush = process.env.GITHUB_ACTIONS === 'true'
+  if (reportPush) {
     assert.ok(inspect && process.env.GITHUB_EVENT_NAME === 'push' && process.env.GITHUB_REF === 'refs/heads/dev')
+    assert.equal(process.env.GITHUB_SHA, args[1])
+  }
+  const receipt = inspect ? verifyCut(args[1], { reportPush }) : latest()
+  if (reportPush) {
     assert.equal(process.env.GITHUB_SHA, receipt.source)
-    appendFileSync(process.env.GITHUB_STEP_SUMMARY, '## Verified dev source\n\n```json\n' + JSON.stringify(receipt, null, 2) + '\n```\n')
+    const title = receipt.documentationOnly ? 'Documentation only. Use latest for a verified release source.' : 'Verified dev source'
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY, '## ' + title + '\n\n```json\n' + JSON.stringify(receipt, null, 2) + '\n```\n')
   }
   console.log(JSON.stringify(receipt, null, 2))
 }

@@ -690,6 +690,7 @@ test("Bamboo workflows are CI and publication entrypoints", () => {
   const expected = [
     "bamboo-review.yml",
     "ci.yml",
+    "dev-queue.yml",
     "dev-source.yml",
     "docker-publish.yml",
     "docs.yml",
