@@ -1,6 +1,7 @@
 //! Startup and bounded recovery for durable SessionInbox wakes and Goal
 //! checkpoints. The eventual execution claim still uses the current owner.
 
+use super::session_events::NotificationRelayDeps;
 use bamboo_engine::session_app::child_completion_coordinator::ChildCompletionCoordinator;
 use std::{
     cmp::Reverse,
@@ -19,6 +20,9 @@ use chrono::{DateTime, Utc};
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 
+#[path = "wake_diagnostics.rs"]
+mod diagnostics;
+
 const INITIAL_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_RETRY_INTERVAL: Duration = Duration::from_secs(60);
 const INDEX_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
@@ -30,6 +34,7 @@ const STARTUP_INLINE_BUDGET: usize = MAX_INSPECTIONS_PER_TICK;
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct SettledRecovery {
     version: Box<TerminalRecoveryVersion>,
+    blocked: bool,
     blocks_reservation: bool,
 }
 
@@ -40,6 +45,7 @@ struct TerminalRecovery {
     cutoff: DateTime<Utc>,
     cache: Option<bamboo_engine::SessionCache>,
     child_completion: Option<Arc<ChildCompletionCoordinator>>,
+    notifications: Option<NotificationRelayDeps>,
     settled: HashMap<String, SettledRecovery>,
 }
 
@@ -129,16 +135,26 @@ impl TerminalRecovery {
                     TerminalRecoveryCandidate::Inspect(Some(after)) if after == version)
                 {
                     let blocks_reservation = blocked_detail.is_some() && root_gap;
+                    if let Some(detail) = blocked_detail {
+                        diagnostics::report_block(
+                            self.notifications.as_ref(),
+                            self.store.bamboo_home_dir(),
+                            target,
+                            &version,
+                            detail,
+                            blocks_reservation,
+                        )
+                        .await;
+                    }
                     self.settled.insert(
                         target.into(),
                         SettledRecovery {
                             version,
+                            blocked: blocked_detail.is_some(),
                             blocks_reservation,
                         },
                     );
-                    if let Some(detail) = blocked_detail {
-                        tracing::error!(session_id = %target, detail, blocks_reservation,
-                            "Session terminal reconciliation blocked until Session files change");
+                    if blocked_detail.is_some() {
                         // Inbox creation can race inspection. The caller can
                         // still notify a local owner on this first pass.
                         return true;
@@ -150,6 +166,10 @@ impl TerminalRecovery {
             tracing::warn!(session_id = %target, %error, "Session terminal reconciliation unconfirmed; retained for paced retry");
         }
         true
+    }
+
+    fn terminal_blocks(&self) -> usize {
+        self.settled.values().filter(|entry| entry.blocked).count()
     }
 
     async fn try_resume_goal(&self, session: &bamboo_domain::Session) -> std::io::Result<()> {
@@ -190,7 +210,11 @@ pub(super) struct WakeReport {
     pub retrying: usize,
     pub blocked: usize,
     pub checked: usize,
-    pub queued: usize,
+    /// Indexed Sessions left for the background scan, including idle history.
+    pub index_remaining: usize,
+    /// Unique scheduled targets, including future leases and transient retries.
+    pub wake_queue_depth: usize,
+    pub terminal_blocks: usize,
 }
 
 enum WakeError {
@@ -325,6 +349,7 @@ struct HostWakeServices {
     observers: Arc<super::observer_subscriptions::ObserverSubscriptionCoordinator>,
     paced_loops: Arc<super::paced_loop::PacedLoops>,
     child_completion: Arc<ChildCompletionCoordinator>,
+    notifications: NotificationRelayDeps,
 }
 
 /// One task handles exact due times and a paced index sweep. The index is
@@ -350,6 +375,7 @@ fn spawn_periodic(
         let mut cursor = 0;
         let mut next_refresh = tokio::time::Instant::now() + INDEX_REFRESH_INTERVAL;
         let mut initial_sweep_pending = !ids.is_empty();
+        let mut previous_depth = schedule.current.len();
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
@@ -396,13 +422,37 @@ fn spawn_periodic(
                 let outcome = reconcile_candidate(&mut terminal, activation.as_ref(), target).await;
                 schedule.observe(target.clone(), outcome, now);
             }
-            if initial_sweep_pending && cursor >= ids.len() {
-                initial_sweep_pending = false;
-                tracing::info!(
-                    queued = ids.len(),
-                    "completed paced initial SessionInbox wake sweep"
+            // The heap can contain superseded deadlines. Count only the
+            // current timer per target and report parked evidence separately.
+            let depth = schedule.current.len();
+            if examined > 0 && cursor == ids.len() {
+                let terminal_blocks = terminal.terminal_blocks();
+                if initial_sweep_pending {
+                    initial_sweep_pending = false;
+                    tracing::info!(
+                        index_scanned = ids.len(),
+                        index_remaining = 0,
+                        wake_queue_depth = depth,
+                        retrying = schedule.retry_intervals.len(),
+                        terminal_blocks,
+                        "completed paced initial SessionInbox wake sweep"
+                    );
+                } else {
+                    tracing::debug!(
+                        wake_queue_depth = depth,
+                        retrying = schedule.retry_intervals.len(),
+                        terminal_blocks,
+                        "completed periodic SessionInbox wake sweep"
+                    );
+                }
+            } else if depth != previous_depth {
+                tracing::debug!(
+                    wake_queue_depth = depth,
+                    retrying = schedule.retry_intervals.len(),
+                    "SessionInbox wake schedule changed"
                 );
             }
+            previous_depth = depth;
         }
     });
 }
@@ -427,6 +477,7 @@ pub(super) async fn reconcile_startup_with_observers(
     paced_loops: Arc<super::paced_loop::PacedLoops>,
     cache: bamboo_engine::SessionCache,
     child_completion: Arc<ChildCompletionCoordinator>,
+    notifications: NotificationRelayDeps,
 ) -> WakeReport {
     reconcile_startup_inner(
         store,
@@ -436,6 +487,7 @@ pub(super) async fn reconcile_startup_with_observers(
             observers,
             paced_loops,
             child_completion,
+            notifications,
         }),
         Some(cache),
     )
@@ -453,6 +505,7 @@ async fn reconcile_startup_inner(
         store: store.clone(),
         cutoff: Utc::now(),
         cache,
+        notifications: services.as_ref().map(|host| host.notifications.clone()),
         child_completion: services
             .as_ref()
             .map(|services| services.child_completion.clone()),
@@ -487,7 +540,9 @@ async fn reconcile_startup_inner(
         }
         schedule.observe(entry.id, outcome, now);
     }
-    report.queued = queued.len();
+    report.index_remaining = queued.len();
+    report.wake_queue_depth = schedule.current.len();
+    report.terminal_blocks = terminal.terminal_blocks();
     spawn_periodic(
         store, activation, shutdown, schedule, queued, services, terminal,
     );
@@ -864,6 +919,7 @@ mod tests {
             cutoff: Utc::now(),
             cache: None,
             child_completion: None,
+            notifications: None,
             settled: HashMap::new(),
         };
         assert!(!recovery.inspect(&archive.id).await);
@@ -1140,6 +1196,7 @@ mod tests {
             cutoff: Utc::now(),
             cache: None,
             child_completion: None,
+            notifications: None,
             settled: HashMap::new(),
         };
         if activation.status.is_live() {
@@ -1335,6 +1392,7 @@ mod tests {
             cutoff: now,
             cache: None,
             child_completion: None,
+            notifications: None,
             settled: HashMap::new(),
         };
         let mut schedule = WakeSchedule::default();
@@ -1397,6 +1455,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn restarts_recheck_the_block_but_report_each_physical_version_once() {
+        use std::io::{Read, Seek};
+
+        let home = tempfile::tempdir().unwrap();
+        let (store, _) = write_root_main_before_actor_settlement(home.path()).await;
+        let root = store.load_session(CRASH_ROOT_ID).await.unwrap().unwrap();
+        drop(store);
+        let directory = home.path().join("sessions").join(CRASH_ROOT_ID);
+        let actor = directory.join("actor-authority.json");
+        let evidence = tokio::fs::read(&actor).await.unwrap();
+        let presentation = directory.join("metadata.json");
+        let mut metadata: serde_json::Value =
+            serde_json::from_slice(&tokio::fs::read(&presentation).await.unwrap()).unwrap();
+        metadata["base_metadata_version"] = root.metadata_version.into();
+        metadata["metadata_version"] = (root.metadata_version + 2).into();
+        let damaged = serde_json::to_vec(&metadata).unwrap();
+        let mut log = tempfile::tempfile().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Mutex::new(log.try_clone().unwrap()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        for boot in 0..3 {
+            if boot != 1 {
+                // Replacing even identical bytes creates new physical evidence.
+                let replacement = directory.join("new-metadata.json");
+                tokio::fs::write(&replacement, &damaged).await.unwrap();
+                tokio::fs::rename(replacement, &presentation).await.unwrap();
+            }
+            let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
+            let inbox = Arc::new(FileSessionInbox::new(
+                store.clone(),
+                SessionInboxLimits::default(),
+            ));
+            let (router, spawner) = router(inbox, false).await;
+            let shutdown = CancellationToken::new();
+            let report = reconcile_startup(store, router, shutdown.clone()).await;
+            shutdown.cancel();
+            assert_eq!(report.blocked, 1);
+            assert_eq!(report.terminal_blocks, 1);
+            assert_eq!(report.wake_queue_depth, 0);
+            assert_eq!(report.retrying, 0);
+            assert_eq!(spawner.reservations.load(Ordering::SeqCst), 0);
+            assert_eq!(tokio::fs::read(&actor).await.unwrap(), evidence);
+            assert_eq!(tokio::fs::read(&presentation).await.unwrap(), damaged);
+            log.rewind().unwrap();
+            let mut output = String::new();
+            log.read_to_string(&mut output).unwrap();
+            assert_eq!(
+                output
+                    .lines()
+                    .filter(|line| line.contains("ERROR")
+                        && line.contains("metadata_version is outside the Actor projection window"))
+                    .count(),
+                if boot == 2 { 2 } else { 1 },
+                "boot {boot}: {output}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn unchanged_root_projection_revision_mismatch_stops_repeated_inspection() {
         use bamboo_domain::{ActorActivationStatus, ActorDirectoryPort, Message};
 
@@ -1439,6 +1558,7 @@ mod tests {
             cutoff: Utc::now(),
             cache: None,
             child_completion: None,
+            notifications: None,
             settled: HashMap::new(),
         };
         let failure = store
@@ -1627,6 +1747,7 @@ mod tests {
             cutoff: Utc::now() - chrono::Duration::hours(1),
             cache: Some(cache.clone()),
             child_completion: None,
+            notifications: None,
             settled: HashMap::new(),
         };
         for (id, typed, main, directory) in evidence {
@@ -1713,6 +1834,7 @@ mod tests {
         let report = reconcile_startup(store, router, shutdown.clone()).await;
         assert_eq!(report.attempted, 0);
         assert_eq!(report.retrying, 1);
+        assert_eq!(report.wake_queue_depth, 1);
         tokio::time::timeout(Duration::from_secs(3), async {
             while spawner.launches.load(Ordering::SeqCst) == 0 {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1759,6 +1881,8 @@ mod tests {
         let report = reconcile_startup(store, router, shutdown.clone()).await;
         assert_eq!(report.attempted, 0);
         assert_eq!(spawner.reservations.load(Ordering::SeqCst), 0);
+        assert_eq!(report.wake_queue_depth, 1);
+        assert_eq!(report.retrying, 0);
         assert!(Utc::now() < claim.lease.expires_at);
         tokio::time::timeout(Duration::from_secs(5), async {
             while spawner.launches.load(Ordering::SeqCst) == 0 {
@@ -1799,7 +1923,8 @@ mod tests {
         let shutdown = CancellationToken::new();
         let report = reconcile_startup(store, router, shutdown.clone()).await;
         assert_eq!(report.checked, STARTUP_INLINE_BUDGET);
-        assert_eq!(report.queued, 1);
+        assert_eq!(report.index_remaining, 1);
+        assert_eq!(report.wake_queue_depth, 0);
         assert_eq!(report.attempted, STARTUP_INLINE_BUDGET);
         tokio::time::timeout(Duration::from_secs(4), async {
             while spawner.launches.load(Ordering::SeqCst) <= STARTUP_INLINE_BUDGET {

@@ -923,30 +923,7 @@ async fn notify_schedule_run_outcome(
         return;
     };
 
-    // Build the sink payload before `notification` is moved into the
-    // broadcast send below (mirrors `ensure_notification_relay`).
-    let sink_notification = crate::notify_sinks::SinkNotification::from_event(&notification);
-
-    let tx = relay
-        .session_event_senders
-        .read()
-        .await
-        .get(session_id)
-        .cloned();
-    if let Some(tx) = tx {
-        let _ = tx.send(notification);
-    }
-
-    if let Some(sink_notification) = sink_notification {
-        let has_watcher = relay.session_watchers.has_watcher(session_id);
-        let config_snapshot = relay.config.read().await.clone();
-        crate::notify_sinks::dispatch_with_hook_admission(
-            &config_snapshot,
-            has_watcher,
-            &sink_notification,
-            relay.session_watchers.lifecycle_hook_admission(),
-        );
-    }
+    relay.publish_notification(notification).await;
 }
 
 fn stage_ordinary_schedule_outcome(
@@ -2603,11 +2580,13 @@ mod notify_outcome_tests {
         let notification_service = Arc::new(bamboo_notification::NotificationService::new(
             dir.path().join("prefs.json"),
         ));
+        let mut config = bamboo_llm::Config::default();
+        config.notifications.desktop.enabled = Some(false);
         let deps = NotificationRelayDeps {
             notification_service,
             session_event_senders: Arc::new(TokioRwLock::new(HashMap::new())),
             session_watchers: SessionWatchers::new(),
-            config: Arc::new(TokioRwLock::new(bamboo_llm::Config::default())),
+            config: Arc::new(TokioRwLock::new(config)),
         };
         (deps, dir)
     }
