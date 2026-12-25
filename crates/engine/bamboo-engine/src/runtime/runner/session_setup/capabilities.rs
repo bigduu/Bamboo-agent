@@ -408,6 +408,7 @@ impl<'a> RequestRoutes<'a> {
 pub(crate) struct SessionGuidance {
     pub routes: Option<ContextBlock>,
     pub project: Option<ContextBlock>,
+    pub team_chat_callable: bool,
 }
 
 /// Current routes stay out of the durable ledger and all persisted grants.
@@ -514,12 +515,13 @@ pub(crate) fn guidance(
     }
     // Reuse existing guidance space before dropping candidate IDs. Never
     // truncate an ID or remove discovery/permission facts to make it fit.
+    let team_chat_callable = routes.policy.role == SessionRole::Root
+        && routes.route("SubAgent", Some("chat")) == Callable;
     if !config.prior_team.is_empty()
-        && routes.policy.role == SessionRole::Root
-        && routes.route("SubAgent", Some("chat")) == Callable
+        && team_chat_callable
         && team_continuity::starts_request(session)
     {
-        let mut label = " Prior reusable_targets by launch. Prefer related chat now, omit role.";
+        let mut label = " Prior reusable_targets by launch. If related, target + message only.";
         for member in &config.prior_team {
             let item = format!(" {} target={}", member.role, member.target);
             if content.len() - (board_end - board_position) + label.len() + item.len() > 768 {
@@ -541,6 +543,7 @@ pub(crate) fn guidance(
         );
     }
     SessionGuidance {
+        team_chat_callable,
         project: routes.project_guidance(),
         routes: Some(ContextBlock::new(
             if supervisor {
@@ -600,11 +603,14 @@ pub(crate) fn team_advisory(
         && routes.route("SubAgent", Some("chat")) == Callable)
         .then(|| {
             let step = work.pending_step;
-            if let Some(running) = work.running_step {
-                format!("[Team scheduling] Leave active plan row #{running} with its owner. If independent, authorized and within capacity, delegate unassigned row #{step} now via SubAgent chat while #{running} runs. Reuse a suitable member. Avoid overlapping writes.")
+            let split = if let Some(running) = work.running_step {
+                format!("Keep #{running} with its owner. ")
+            } else if let Some(other) = work.other_pending_step {
+                format!("Keep row #{other} separate. ")
             } else {
-                format!("[Team scheduling] If authorized and capacity permits, send independent unassigned plan row #{step} via SubAgent chat before starting other local work. Prefer a suitable existing member. Avoid overlapping writes.")
-            }
+                String::new()
+            };
+            format!("[Team scheduling] If authorized and within capacity, delegate independent unassigned row #{step} via SubAgent chat before local reads. {split}Reuse a suitable member. Avoid duplicate reads and overlapping writes.")
         })
 }
 

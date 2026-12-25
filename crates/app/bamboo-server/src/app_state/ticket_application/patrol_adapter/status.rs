@@ -113,6 +113,8 @@ fn saved_incident(incident: &Incident) -> Value {
         "escalation": incident.escalation.as_ref().map(|entry| json!({
             "operation": entry.operation,
             "reason": entry.reason,
+            "cursor": entry.cursor,
+            "source_revision": entry.source_revision,
             "deliveries": entry.deliveries,
             "queued": entry.queued,
             "next_delivery_ms": entry.next_delivery_ms,

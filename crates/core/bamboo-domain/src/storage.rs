@@ -240,21 +240,68 @@ impl DerivedSessionScope {
     }
 }
 
-/// A Go package regression and subsequent green rerun. Digests only. The
+/// Exact native invocations admitted by both capture and transcript review.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepairRunner {
+    #[default]
+    Go,
+    Rust,
+    Typescript,
+}
+
+impl RepairRunner {
+    pub const fn command(self) -> &'static str {
+        match self {
+            Self::Go => "go test -json -count=1 .",
+            Self::Rust => "cargo test --quiet --locked --offline --test regression -- --format pretty --test-threads=1",
+            Self::Typescript => "node --test --test-reporter=tap regression.test.ts",
+        }
+    }
+
+    pub fn from_input(args: &serde_json::Value) -> Option<Self> {
+        if !(args["workdir"].is_null() || args["workdir"] == ".")
+            || !(args["interactive"].is_null() || args["interactive"] == false)
+        {
+            return None;
+        }
+        let cmd = args["cmd"].as_str()?;
+        [Self::Go, Self::Rust, Self::Typescript]
+            .into_iter()
+            .find(|runner| runner.command() == cmd)
+    }
+
+    fn is_go(&self) -> bool {
+        *self == Self::Go
+    }
+}
+
+/// A native regression and subsequent green rerun. Runner, digests and a count only. The
 /// evidence key is independent of task names, branch and session lifetime.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepairCase {
+    #[serde(default, skip_serializing_if = "RepairRunner::is_go")]
+    pub runner: RepairRunner,
     pub evidence: [u8; 32],
     pub task: [u8; 32],
     pub section: Option<[u8; 32]>,
     pub tests: [u8; 32],
     pub before: [u8; 32],
     pub after: [u8; 32],
+    /// Distinct source paths added, deleted or modified. Absent on legacy rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_files: Option<u16>,
     pub regression: [u8; 32],
     pub controls: [u8; 32],
     pub failed_call: [u8; 32],
     pub passed_call: [u8; 32],
+}
+
+impl RepairCase {
+    /// Each snapshot must include at least one test file within this cap.
+    pub const SNAPSHOT_FILE_LIMIT: u16 = 128;
+    pub const MAX_CHANGED_FILES: u16 = 2 * (Self::SNAPSHOT_FILE_LIMIT - 1);
 }
 
 /// A validated map result. Only the summarizer may combine these into a
@@ -302,6 +349,16 @@ pub trait Storage: Send + Sync {
         _case: RepairCase,
     ) -> std::io::Result<()> {
         Ok(())
+    }
+
+    /// Host-only evidence for this session generation and project. Backends
+    /// must exclude legacy observations without a source change count.
+    async fn load_repair_cases(
+        &self,
+        _scope: &DerivedSessionScope,
+        _project: &str,
+    ) -> std::io::Result<Vec<RepairCase>> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 
     /// Optional derived data, isolated from session export and transcript reads.

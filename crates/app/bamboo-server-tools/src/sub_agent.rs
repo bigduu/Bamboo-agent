@@ -2675,6 +2675,20 @@ mod tests {
     }
 
     #[test]
+    fn subagent_tool_fits_the_shared_root_and_child_prompt_budget() {
+        let tool = json!({
+            "type": "function",
+            "function": {
+                "name": "SubAgent",
+                "description": subagent_tool_description(),
+                "parameters": subagent_parameters_schema(),
+            }
+        });
+        let bytes = serde_json::to_vec(&tool).unwrap().len();
+        assert!(bytes <= 8192, "SubAgent definition grew to {bytes} bytes");
+    }
+
+    #[test]
     fn subagent_schema_advertises_the_actual_compact_logical_caller() {
         let schema = subagent_parameters_schema();
         assert!(schema.get("required").is_none());

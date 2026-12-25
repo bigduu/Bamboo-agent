@@ -109,6 +109,7 @@ pub(crate) fn plugin_scope() -> impl HttpServiceFactory {
 /// hard-deleted.
 fn ledger_scope() -> impl HttpServiceFactory {
     web::scope("/ledger")
+        .route("/todos", web::get().to(agent::ledger::todos))
         .route("/records", web::get().to(agent::ledger::list_records))
         .route("/records", web::post().to(agent::ledger::upsert_record))
         .route(
@@ -550,6 +551,11 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             web::resource("/sessions/{session_id}/messages/{message_id}/corrections")
                 .route(web::get().to(agent::chat::corrections::list))
                 .route(web::post().to(agent::chat::corrections::apply)),
+        )
+        .service(
+            web::resource("/sessions/{session_id}/correction-evidence")
+                .route(web::get().to(agent::chat::corrections::evidence::preview))
+                .route(web::post().to(agent::chat::corrections::evidence::apply)),
         )
         .service(
             web::resource("/sessions/{session_id}/correction-shadow")

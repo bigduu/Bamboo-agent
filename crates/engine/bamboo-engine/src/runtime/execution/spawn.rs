@@ -325,6 +325,11 @@ pub trait ExternalChildRunner: Send + Sync {
         Some(Default::default())
     }
 
+    /// Authenticated pool presence is a diagnostic, never a deployment handle.
+    async fn observes_pool_worker(&self, _id: &str, _pool: &str) -> bool {
+        false
+    }
+
     /// Host-only diagnostic. A placement observation never grants execution.
     fn last_pool_decision(&self) -> Option<crate::external_agents::pool_decision::PoolDecision> {
         None

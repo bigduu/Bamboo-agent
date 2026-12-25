@@ -8,8 +8,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use std::{fmt, io};
 
 use bamboo_domain::ledger::{
-    LedgerRecord, LedgerRecordChange, LedgerRecordChangeKind, LedgerScope, RecordActor, RecordKind,
-    RecordStatus,
+    LedgerRecord, LedgerRecordChange, LedgerRecordChangeKind, LedgerScope, RecordKind, RecordStatus,
 };
 use bamboo_domain::TaskPriority;
 use chrono::{DateTime, Duration, Utc};
@@ -210,10 +209,7 @@ pub fn build_agenda_snapshot(
     };
 
     for record in records {
-        if record.status.is_terminal()
-            || (record.source.created_by == RecordActor::Extractor
-                && record.tags.iter().any(|tag| tag == "suggested"))
-        {
+        if record.status.is_terminal() || record.is_suggestion() {
             continue;
         }
         match record.time_anchor() {
@@ -404,6 +400,83 @@ impl LedgerStore {
         self.write_record_locked(record, body, path, existing).await
     }
 
+    /// Optimistic editor writes compare the revision inside the same scope lock
+    /// as the write. None represents a create, never an unconditional overwrite.
+    pub async fn write_if_current(
+        &self,
+        record: LedgerRecord,
+        body: Option<String>,
+        expected: Option<DateTime<Utc>>,
+    ) -> io::Result<Option<LedgerRecordDocument>> {
+        let path = self.validated_record_path(&record)?;
+        let lock = self.scope_lock(record.scope, record.project_key.as_deref());
+        let _guard = lock.lock().await;
+        let existing = self.load_record_at(&path).await?;
+        if existing.as_ref().map(|doc| doc.record.updated_at) != expected {
+            return Ok(None);
+        }
+        self.write_record_locked(record, body, path, existing)
+            .await
+            .map(Some)
+    }
+
+    /// Serialize scheduler side effects with all record writers. A stale
+    /// snapshot must never reschedule a completed record or replace newer edits.
+    pub async fn reconcile_schedules(
+        &self,
+        doc: &LedgerRecordDocument,
+        bridge: &dyn super::LedgerScheduleBridge,
+    ) -> Result<LedgerRecordDocument, String> {
+        let record = &doc.record;
+        let lock = self.scope_lock(record.scope, record.project_key.as_deref());
+        let _guard = lock.lock().await;
+        let existing = self
+            .get_record(record.scope, record.project_key.as_deref(), &record.id)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("ledger record missing")?;
+        if existing.record != *record {
+            return Err("ledger record changed during sync".into());
+        }
+        let ids = if record.schedules_allowed()
+            && (!record.time.remind_at.is_empty() || record.time.recurrence.is_some())
+        {
+            bridge
+                .sync_record_schedules(record)
+                .await
+                .map_err(|e| format!("schedule sync failed: {e}"))?
+        } else {
+            if !record.schedule_ids.is_empty() {
+                bridge
+                    .release_schedules(&record.schedule_ids)
+                    .await
+                    .map_err(|e| format!("schedule release failed: {e}"))?;
+            }
+            Vec::new()
+        };
+        if ids == record.schedule_ids {
+            return Ok(existing);
+        }
+        let mut updated = record.clone();
+        updated.schedule_ids = ids.clone();
+        match self
+            .write_record_locked(updated, None, existing.path.clone(), Some(existing))
+            .await
+        {
+            Ok(saved) => Ok(saved),
+            Err(e) => {
+                // A failure rebuilding views can occur after the durable write.
+                let persisted = self
+                    .get_record(record.scope, record.project_key.as_deref(), &record.id)
+                    .await;
+                if matches!(persisted,Ok(Some(ref d)) if d.record.schedule_ids != ids) {
+                    let _ = bridge.release_schedules(&ids).await;
+                }
+                Err(format!("failed to persist schedule ids: {e}"))
+            }
+        }
+    }
+
     /// Insert a suggestion only once in this scope. The caller assigns an
     /// exact source id so that retries still recognize a terminal or edited
     /// record. Distinct source ids compete only with nonterminal matches.
@@ -478,8 +551,27 @@ impl LedgerStore {
         let change_permit = self.reserve_change().await?;
         atomic_write(&path, rendered.as_bytes()).await?;
         self.refresh_scope_artifacts(scope, project_key).await?;
-        self.append_audit(scope, project_key, &record.id, action, &record.title)
+        if existing
+            .as_ref()
+            .is_some_and(|previous| previous.record.status != record.status)
+        {
+            let reason = record
+                .transitions
+                .last()
+                .and_then(|change| change.reason.as_deref())
+                .unwrap_or_default();
+            self.append_audit(
+                scope,
+                project_key,
+                &record.id,
+                &format!("transition:{}", record.status.as_str()),
+                reason,
+            )
             .await?;
+        } else {
+            self.append_audit(scope, project_key, &record.id, action, &record.title)
+                .await?;
+        }
         Self::notify_change(
             change_permit,
             scope,
@@ -1143,7 +1235,7 @@ mod tests {
         let manual = todo("rec_manual", "Renew membership", overdue);
         store.write_record(manual, None).await.unwrap();
         let mut pending = todo("rec_pending", "Review a suggested appointment", overdue);
-        pending.source.created_by = RecordActor::Extractor;
+        pending.source.created_by = bamboo_domain::ledger::RecordActor::Extractor;
         pending.tags.push("suggested".to_string());
         store.write_record(pending.clone(), None).await.unwrap();
 
