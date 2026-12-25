@@ -146,6 +146,7 @@ mod tests {
 
     fn observation() -> RepairCase {
         RepairCase {
+            runner: bamboo_domain::storage::RepairRunner::Go,
             evidence: [1; 32],
             task: [2; 32],
             section: None,

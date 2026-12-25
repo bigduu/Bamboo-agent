@@ -1,7 +1,7 @@
 use super::super::shadow::tests::{exchange, fixture};
 use super::*;
 use actix_web::{test, App};
-use bamboo_domain::{FunctionCall, Message, Session, ToolCall};
+use bamboo_domain::{storage::RepairRunner, FunctionCall, Message, Session, ToolCall};
 use bamboo_llm::{LLMProvider, OpenAIProvider, ProviderRegistry};
 use bamboo_memory::memory_store::{MemoryScope, MemoryStore};
 use sha2::{Digest, Sha256};
@@ -21,13 +21,13 @@ fn post(body: Value) -> test::TestRequest {
         .set_json(body)
 }
 
-fn run(id: &str) -> [Message; 2] {
+fn run(id: &str, runner: RepairRunner) -> [Message; 2] {
     let call = ToolCall {
         id: id.into(),
         tool_type: "function".into(),
         function: FunctionCall {
             name: "exec_command".into(),
-            arguments: json!({"cmd":"go test -json -count=1 ."}).to_string(),
+            arguments: json!({"cmd":runner.command()}).to_string(),
         },
     };
     let mut result = Message::tool_result_with_status(id, "private tool output", true);
@@ -37,7 +37,7 @@ fn run(id: &str) -> [Message; 2] {
     [Message::assistant("", Some(vec![call])), result]
 }
 
-fn repair(session: &mut Session) -> RepairCase {
+fn repair(session: &mut Session, runner: RepairRunner) -> RepairCase {
     session.messages.clear();
     exchange(session, "Trim spaces in this Go package.", "Done");
     exchange(
@@ -45,10 +45,12 @@ fn repair(session: &mut Session) -> RepairCase {
         "Wrong. Fix the Go source and rerun the tests.",
         "Tests pass",
     );
-    session
-        .messages
-        .splice(3..3, run("red").into_iter().chain(run("green")));
+    session.messages.splice(
+        3..3,
+        run("red", runner).into_iter().chain(run("green", runner)),
+    );
     RepairCase {
+        runner,
         evidence: [1; 32],
         task: Sha256::digest(&session.messages[2].id).into(),
         section: None,
@@ -90,7 +92,7 @@ async fn go_requires_an_ordered_scoped_receipt_and_explicit_owner_decision() {
             .configure(crate::routes::configure_routes),
     )
     .await;
-    let case = repair(&mut session);
+    let case = repair(&mut session, RepairRunner::Go);
     state.storage.save_session(&session).await.unwrap();
     let view: Value = test::call_and_read_body_json(&app, get().to_request()).await;
     assert_eq!(view, json!({"candidate":null}));
@@ -268,13 +270,23 @@ async fn only_send_the_indexed_user_pair_with_current_consent() {
 #[ignore = "requires BAMBOO_P34_SIGNED_HOME with a validation-capable plugin"]
 async fn signed_repair_proposes_one_fixed_ungraded_procedure() {
     assert!(std::env::var_os("BAMBOO_TEST_JIANDU_PLUGIN").is_none());
+    for (runner, kind) in [
+        (RepairRunner::Go, "go_repair"),
+        (RepairRunner::Rust, "rust_repair"),
+        (RepairRunner::Typescript, "typescript_repair"),
+    ] {
+        signed_proposal(runner, kind).await;
+    }
+}
+
+async fn signed_proposal(runner: RepairRunner, kind: &str) {
     let root = tempfile::tempdir().unwrap();
     let store = MemoryStore::new(root.path().join("data")).with_plugin_home(
         std::env::var_os("BAMBOO_P34_SIGNED_HOME").unwrap().into(),
         Default::default(),
     );
     let (state, mut session) = fixture(root.path(), store.clone()).await;
-    let case = repair(&mut session);
+    let case = repair(&mut session, runner);
     state.storage.save_session(&session).await.unwrap();
     let project = session.project_id_meta().unwrap();
     let scope = DerivedSessionScope::for_session(&session).unwrap();
@@ -290,9 +302,9 @@ async fn signed_repair_proposes_one_fixed_ungraded_procedure() {
     )
     .await;
     let view: Value = test::call_and_read_body_json(&app, get().to_request()).await;
+    assert_eq!(view["candidate"]["kind"], kind);
     let approve = || {
-        post(json!({"action":"propose","revision":view["revision"],"confirm":"go_repair"}))
-            .to_request()
+        post(json!({"action":"propose","revision":view["revision"],"confirm":kind})).to_request()
     };
     let pending: Value = test::call_and_read_body_json(&app, approve()).await;
     assert_eq!(pending["status"], "pending");
@@ -316,8 +328,81 @@ async fn signed_repair_proposes_one_fixed_ungraded_procedure() {
     assert_eq!(item.experience.content, view["candidate"]["instruction"]);
     assert!(!json!(item.experience).to_string().contains("private"));
     assert!(bound
-        .recall_lessons(MemoryScope::Project, "go test")
+        .recall_lessons(MemoryScope::Project, runner.command())
         .await
         .unwrap()
         .is_empty());
+}
+
+#[actix_web::test]
+async fn repair_local_only_runners_never_classify_or_accept_cross_runner_receipts() {
+    for (runner, kind) in [
+        (RepairRunner::Rust, "rust_repair"),
+        (RepairRunner::Typescript, "typescript_repair"),
+    ] {
+        let server = wiremock::MockServer::start().await;
+        let root = tempfile::tempdir().unwrap();
+        let home = root.path().join("host");
+        std::fs::create_dir(&home).unwrap();
+        std::fs::write(
+            home.join("config.json"),
+            json!({"memory":{"auto_dream_enabled":false}}).to_string(),
+        )
+        .unwrap();
+        let store = MemoryStore::new(root.path().join("data"));
+        let (state, mut session) = fixture(root.path(), store.clone()).await;
+        let case = repair(&mut session, runner);
+        state.storage.save_session(&session).await.unwrap();
+        let project = session.project_id_meta().unwrap();
+        let scope = DerivedSessionScope::for_session(&session).unwrap();
+        let bound = store.for_project(&bamboo_domain::ProjectId::parse(&project).unwrap());
+        assert!(bound
+            .review_evidence(
+                &session,
+                &[RepairCase {
+                    runner: RepairRunner::Go,
+                    ..case.clone()
+                }]
+            )
+            .is_none());
+        assert!(bound
+            .review_evidence(
+                &session,
+                &[RepairCase {
+                    changed_files: Some(2),
+                    ..case.clone()
+                }]
+            )
+            .is_none());
+        state
+            .storage
+            .save_repair_case(&scope, &project, case)
+            .await
+            .unwrap();
+        fast(
+            &state,
+            Arc::new(OpenAIProvider::new("synthetic").with_base_url(server.uri())),
+        )
+        .await;
+        let app = test::init_service(
+            App::new()
+                .app_data(state.clone())
+                .configure(crate::routes::configure_routes),
+        )
+        .await;
+        let view: Value = test::call_and_read_body_json(&app, get().to_request()).await;
+        assert_eq!(view["candidate"]["kind"], kind);
+        for action in [
+            json!({"action":"classify","revision":view["revision"],"send_user_text":true}),
+            json!({"action":"propose","revision":view["revision"],"confirm":"go_repair"}),
+        ] {
+            assert_eq!(
+                test::call_service(&app, post(action).to_request())
+                    .await
+                    .status(),
+                StatusCode::CONFLICT
+            );
+        }
+        assert!(server.received_requests().await.unwrap().is_empty());
+    }
 }

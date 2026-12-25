@@ -240,11 +240,49 @@ impl DerivedSessionScope {
     }
 }
 
-/// A Go package regression and subsequent green rerun. Digests and a count only. The
+/// Exact native invocations admitted by both capture and transcript review.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RepairRunner {
+    #[default]
+    Go,
+    Rust,
+    Typescript,
+}
+
+impl RepairRunner {
+    pub const fn command(self) -> &'static str {
+        match self {
+            Self::Go => "go test -json -count=1 .",
+            Self::Rust => "cargo test --quiet --locked --offline --test regression -- --format pretty --test-threads=1",
+            Self::Typescript => "node --test --test-reporter=tap regression.test.ts",
+        }
+    }
+
+    pub fn from_input(args: &serde_json::Value) -> Option<Self> {
+        if !(args["workdir"].is_null() || args["workdir"] == ".")
+            || !(args["interactive"].is_null() || args["interactive"] == false)
+        {
+            return None;
+        }
+        let cmd = args["cmd"].as_str()?;
+        [Self::Go, Self::Rust, Self::Typescript]
+            .into_iter()
+            .find(|runner| runner.command() == cmd)
+    }
+
+    fn is_go(&self) -> bool {
+        *self == Self::Go
+    }
+}
+
+/// A native regression and subsequent green rerun. Runner, digests and a count only. The
 /// evidence key is independent of task names, branch and session lifetime.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RepairCase {
+    #[serde(default, skip_serializing_if = "RepairRunner::is_go")]
+    pub runner: RepairRunner,
     pub evidence: [u8; 32],
     pub task: [u8; 32],
     pub section: Option<[u8; 32]>,

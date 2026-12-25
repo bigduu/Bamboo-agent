@@ -5,7 +5,10 @@ use crate::{
     memory_store::shadow::{exchanges, Turn},
     response_format::repaired_payload,
 };
-use bamboo_domain::{storage::RepairCase, Session};
+use bamboo_domain::{
+    storage::{RepairCase, RepairRunner},
+    Session,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -16,6 +19,8 @@ use std::io;
 pub enum EvidenceKind {
     RawJson,
     GoRepair,
+    RustRepair,
+    TypescriptRepair,
 }
 
 /// Bound to the store and saved transcript that produced the preview.
@@ -72,7 +77,7 @@ fn hash(input: &str) -> [u8; 32] {
     Sha256::digest(input).into()
 }
 
-fn test_call(turn: &Turn<'_>, digest: [u8; 32]) -> Option<usize> {
+fn test_call(turn: &Turn<'_>, runner: RepairRunner, digest: [u8; 32]) -> Option<usize> {
     let (index, call) = turn
         .steps
         .iter()
@@ -80,10 +85,7 @@ fn test_call(turn: &Turn<'_>, digest: [u8; 32]) -> Option<usize> {
         .flat_map(|(i, m)| m.tool_calls.iter().flatten().map(move |c| (i, c)))
         .find(|(_, c)| hash(&c.id) == digest)?;
     let args: Value = serde_json::from_str(&call.function.arguments).ok()?;
-    (call.function.name == "exec_command"
-        && args["cmd"] == "go test -json -count=1 ."
-        && (args["workdir"].is_null() || args["workdir"] == ".")
-        && (args["interactive"].is_null() || args["interactive"] == false))
+    (call.function.name == "exec_command" && RepairRunner::from_input(&args) == Some(runner))
         .then_some(index)
 }
 
@@ -94,20 +96,25 @@ fn matches_repair(turn: &Turn<'_>, case: &RepairCase, section: Option<[u8; 32]>)
         && case.task == hash(&turn.request.id)
         && case.before != case.after
         && matches!(case.changed_files, Some(1..=RepairCase::MAX_CHANGED_FILES))
-        && matches!((test_call(turn, case.failed_call), test_call(turn, case.passed_call)),
+        && (case.runner == RepairRunner::Go || case.changed_files == Some(1))
+        && matches!((test_call(turn, case.runner, case.failed_call), test_call(turn, case.runner, case.passed_call)),
             (Some(red), Some(green)) if red < green)
 }
 
-fn go_procedure() -> Experience {
-    Experience {
+fn procedure(runner: RepairRunner) -> (EvidenceKind, Experience) {
+    let (kind, language, trigger) = match runner {
+        RepairRunner::Go => (EvidenceKind::GoRepair, "Go", "go test"),
+        RepairRunner::Rust => (EvidenceKind::RustRepair, "Rust", "cargo test"),
+        RepairRunner::Typescript => (EvidenceKind::TypescriptRepair, "TypeScript", "node --test"),
+    };
+    (kind, Experience {
         kind: LearningKind::Procedure,
-        title: "Verify Go regression fixes against unchanged tests".into(),
-        content: concat!(
-            "When correcting a Go package regression, reproduce the failing test before editing source. ",
-            "Rerun the unchanged suite and verify that the regression and passing controls all pass."
-        ).into(),
-        triggers: vec!["go test".into(), "go regression".into()],
-    }
+        title: format!("Verify {language} regression fixes against unchanged tests"),
+        content: format!(
+            "When correcting a {language} package regression, reproduce the failing test before editing source. Rerun the unchanged suite and verify that the regression and passing controls all pass."
+        ),
+        triggers: vec![trigger.into(), format!("{} regression", language.to_ascii_lowercase())],
+    })
 }
 
 impl MemoryStore {
@@ -139,9 +146,7 @@ impl MemoryStore {
             let receipt = receipts.next();
             let json_change = repaired_payload(&first.reply.content, &second.reply.content);
             let (kind, procedure) = match (receipt, json_change) {
-                (Some(_), None) if receipts.next().is_none() => {
-                    (EvidenceKind::GoRepair, go_procedure())
-                }
+                (Some(case), None) if receipts.next().is_none() => procedure(case.runner),
                 (None, Some(rule)) => (
                     EvidenceKind::RawJson,
                     Experience {
