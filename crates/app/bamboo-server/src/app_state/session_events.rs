@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use bamboo_agent_core::AgentEvent;
+use bamboo_engine::auto_dream::{DreamCooldown, DreamPauseReason, DREAM_RUNTIME_SESSION_ID};
 use tokio::sync::{broadcast, RwLock};
 
 use super::watchers::SessionWatchers;
@@ -30,6 +31,34 @@ pub struct NotificationRelayDeps {
     pub session_event_senders: Arc<RwLock<HashMap<String, broadcast::Sender<AgentEvent>>>>,
     pub session_watchers: Arc<SessionWatchers>,
     pub config: Arc<tokio::sync::RwLock<bamboo_llm::Config>>,
+}
+
+fn dream_notice(
+    service: &bamboo_notification::NotificationService,
+    cooldown: DreamCooldown,
+) -> Option<AgentEvent> {
+    let reason = match cooldown.reason {
+        DreamPauseReason::EmptyReply => "The model returned empty replies.",
+        DreamPauseReason::NoProgress => "Extraction stopped producing new candidates.",
+        DreamPauseReason::Other => "Background processing failed.",
+        DreamPauseReason::Mixed => "Several different problems interrupted processing.",
+    };
+    let seconds = cooldown.retry_after.as_secs();
+    let wait = if seconds.is_multiple_of(60) {
+        format!("{} min", seconds / 60)
+    } else {
+        format!("{seconds} s")
+    };
+    service.notify_schedule_run_occurrence(
+        DREAM_RUNTIME_SESSION_ID,
+        Some(cooldown.streak_id),
+        false,
+        "AutoDream paused",
+        format!(
+            "{} consecutive runs could not finish. {reason} Bamboo will try again in {wait}.",
+            cooldown.unsuccessful
+        ),
+    )
 }
 
 /// Server-owned observer setup injected into the engine's canonical child
@@ -143,6 +172,16 @@ pub fn ensure_notification_relay(
 }
 
 impl NotificationRelayDeps {
+    pub(super) fn dream_notifier(&self) -> impl Fn(DreamCooldown) + Send + 'static {
+        let deps = self.clone();
+        move |cooldown| {
+            if let Some(event) = dream_notice(&deps.notification_service, cooldown) {
+                let deps = deps.clone();
+                tokio::spawn(async move { deps.publish_notification(event).await });
+            }
+        }
+    }
+
     /// Publish an already classified Host notification without creating a
     /// Session channel or injecting a terminal event into an active run.
     pub(crate) async fn publish_notification(&self, notification: AgentEvent) {
@@ -235,6 +274,54 @@ mod tests {
             config: Arc::new(tokio::sync::RwLock::new(bamboo_llm::Config::default())),
         };
         (deps, dir)
+    }
+
+    #[tokio::test]
+    async fn dream_cooldown_respects_failure_preferences_and_reports_the_next_probe() {
+        let (deps, _dir) = test_deps();
+        {
+            let mut config = deps.config.write().await;
+            config.notifications.desktop.enabled = Some(false);
+            assert!(
+                crate::notify_sinks::attempted_channels(&config, false, "run_failed").is_empty()
+            );
+        }
+        let (tx, mut rx) = broadcast::channel(4);
+        deps.session_event_senders
+            .write()
+            .await
+            .insert(DREAM_RUNTIME_SESSION_ID.into(), tx);
+        let service = &deps.notification_service;
+        let cooldown = DreamCooldown {
+            streak_id: uuid::Uuid::new_v4(),
+            reason: DreamPauseReason::EmptyReply,
+            unsuccessful: 5,
+            retry_after: Duration::from_secs(3600),
+        };
+        let mut prefs = service.preferences();
+        prefs.on_run_failed = false;
+        service.set_preferences(prefs.clone()).unwrap();
+        assert!(dream_notice(service, cooldown).is_none());
+        prefs.on_run_failed = true;
+        service.set_preferences(prefs).unwrap();
+        deps.dream_notifier()(cooldown);
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let notice = crate::notify_sinks::SinkNotification::from_event(&event).unwrap();
+        assert_eq!(notice.category, "run_failed");
+        assert_eq!(notice.session_id, DREAM_RUNTIME_SESSION_ID);
+        assert_eq!(notice.title, "AutoDream paused");
+        assert!(notice.body.contains("5 consecutive runs"));
+        assert!(notice.body.contains("empty replies"));
+        assert!(notice.body.contains("60 min"));
+        assert!(dream_notice(service, cooldown).is_none());
+        let next = DreamCooldown {
+            streak_id: uuid::Uuid::new_v4(),
+            ..cooldown
+        };
+        assert!(dream_notice(service, next).is_some());
     }
 
     #[test]
