@@ -228,3 +228,28 @@ test('only verified Markdown may follow the docs route and it never becomes a re
     assert.throws(() => verifyCandidate(candidate, x.api))
   }
 })
+
+test('release tracking follows the tested integration PR and its frozen batch members', () => {
+  const { api, pr, run, routes } = fixture()
+  const members = [1, 2, 3, 4, 5].map(number => ({
+    number, head: String(number).repeat(40), runId: number + 100, attempt: 1, checks: 'f'.repeat(64),
+  }))
+  const batch = { dev, members }
+  const branch = 'bamboo/batch/' + require('./dev-batch.cjs').digest(batch)
+  pr.head.ref = run.head_branch = branch
+  const identity = routes['git/commits/' + head] = {
+    sha: head, tree: { sha: tree }, message: 'Bamboo dev batch v1\n\n' + JSON.stringify(batch),
+    parents: [dev, ...members.map(m => m.head)].map(sha => ({ sha })),
+  }
+  const merged = routes['commits/' + source + '/pulls?per_page=100']
+  merged.unshift(...members.map(m => ({ ...pr, number: m.number, head: { sha: m.head } })))
+  assert.deepEqual(latest(api), { ...proof, tip: source, behindBy: 0, members })
+  merged.push(merged[0])
+  assert.throws(() => verifyCut(source, api), /Duplicate/)
+  merged.pop()
+  merged[0].number = 99
+  assert.throws(() => verifyCut(source, api), /Unrelated/)
+  merged[0].number = 1
+  identity.parents.pop()
+  assert.throws(() => verifyCut(source, api))
+})

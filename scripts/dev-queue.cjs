@@ -2,11 +2,12 @@
 "use strict";
 
 const { execFileSync } = require("node:child_process");
-const { FEATURE_CHECKS } = require("./release-source.cjs");
+const { FEATURE_CHECKS, githubRead } = require("./release-source.cjs");
+const batches = require("./dev-batch.cjs");
 const repo = "bigduu/Bamboo-agent";
 const sha = /^[a-f0-9]{40}$/;
 const reviewHoldMs = 30 * 60 * 1000;
-const usage = "Usage: node scripts/dev-queue.cjs [--sync PR HEAD_SHA | --land PR HEAD_SHA]";
+const usage = "Usage: node scripts/dev-queue.cjs [--sync PR HEAD_SHA | --land PR HEAD_SHA | --batch PR:HEAD_SHA PR:HEAD_SHA ...]";
 const query = `query {
   repository(owner: "bigduu", name: "Bamboo-agent") {
     dev: ref(qualifiedName: "refs/heads/dev") { target { oid } }
@@ -20,13 +21,13 @@ const query = `query {
         latestOpinionatedReviews(first: 100) { pageInfo { hasNextPage } nodes { state } }
         labels(first: 100) { pageInfo { hasNextPage } nodes { name } }
         commits(last: 1) { nodes { commit {
-          oid committedDate parents(first: 3) { nodes { oid } }
+          oid message committedDate parents(first: 3) { nodes { oid } }
           statusCheckRollup {
             state
             contexts(first: 100) {
               pageInfo { hasNextPage }
               nodes {
-                ... on CheckRun { name status conclusion externalId checkSuite { app { databaseId } } }
+                ... on CheckRun { id name status conclusion externalId checkSuite { app { databaseId } } }
                 ... on StatusContext { context state }
               }
             }
@@ -62,7 +63,9 @@ function queueCheck(rollup) {
   }
   const gate = result("Dev queue");
   if (gate?.conclusion === "SUCCESS") return { grant: gate.externalId };
-  return { missingGate: !checks.some(c => c.name === "Dev queue" || c.context === "Dev queue") };
+  const full = FEATURE_CHECKS.map(result);
+  const fullChecks = full.every(c => c.id && c.conclusion === "SUCCESS") ? batches.digest(full.map(c => c.id)) : undefined;
+  return { fullChecks, missingGate: !checks.some(c => c.name === "Dev queue" || c.context === "Dev queue") };
 }
 
 function snapshot(response) {
@@ -82,6 +85,8 @@ function snapshot(response) {
     return {
       number: pr.number, createdAt: pr.createdAt, state: pr.state, base: pr.baseRefName,
       repo: owner, branch: pr.headRefName, head, draft: pr.isDraft,
+      batch: batches.parse(pr.headRefName, commit?.message),
+      reviewExpired: age >= reviewHoldMs,
       freshSync: parents?.length === 2 && parents[1].oid === dev.target.oid && age >= 0 && age < reviewHoldMs,
       labels: complete(pr.labels).map((label) => label.name.toLowerCase()),
       unresolved: pr.reviewThreads?.pageInfo?.hasNextPage !== false ||
@@ -96,8 +101,9 @@ function snapshot(response) {
 }
 
 function gh(...args) {
+  const input = typeof args.at(-1) === "object" ? JSON.stringify(args.pop()) : undefined;
   return execFileSync("gh", ["api", "--hostname", "github.com", ...args], {
-    encoding: "utf8", timeout: 30000, maxBuffer: 8 * 1024 * 1024,
+    input, encoding: "utf8", timeout: 30000, maxBuffer: 8 * 1024 * 1024,
   });
 }
 
@@ -109,6 +115,8 @@ function github(request = gh) {
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, seconds * 1000);
     },
     verify: (candidate) => require("./dev-source.cjs").verifyCandidate(candidate),
+    get: request === gh ? githubRead : route => JSON.parse(request(`repos/${repo}/${route}`)),
+    post: (route, payload) => JSON.parse(request("--method", "POST", `repos/${repo}/${route}`, "--input", "-", payload)),
     dispatch: ({ number, head, dev }) => JSON.parse(request("--method", "POST",
       `repos/${repo}/actions/workflows/dev-queue.yml/dispatches`, "-H", "X-GitHub-Api-Version: 2026-03-10",
       "-f", "ref=dev", "-f", `inputs[number]=${number}`, "-f", `inputs[head]=${head}`, "-f", `inputs[dev]=${dev}`)),
@@ -168,12 +176,13 @@ function selectQueue({ dev, prs }) {
   const priority = ["ready", "granted", "reserved", "admit", "validating", "hold", "sync", "skip"];
   const rank = pr => priority.indexOf(pr.freshSync && ["hold", "validating", "admit"].includes(pr.action)
     ? "reserved" : pr.action);
-  const rows = prs.map((pr) => {
+  const sorted = prs.map((pr) => {
     if (!Number.isSafeInteger(pr.number) || pr.number < 1 || !sha.test(pr.head) ||
         !Number.isFinite(Date.parse(pr.createdAt))) throw new Error("Invalid PR identity.");
     return { ...pr, ...classify(pr) };
   }).sort((a, b) => rank(a) - rank(b) ||
     Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.number - b.number);
+  const rows = batches.prioritize(dev, sorted);
   const first = rows[0];
   return { front: first && first.action !== "skip" ? first : null, rows };
 }
@@ -184,6 +193,13 @@ function status({ front, rows }, dev) {
   for (const row of rows) {
     const turn = row === front ? row.action : row.action === "skip" ? "skip" : `wait for #${front.number}`;
     lines.push(`#${row.number}  ${turn}  ${row.reason}  ${row.head}`);
+    if (row.batch && row.reason === "checks failed") {
+      const pins = row.batch.members.map(m => m.number + ":" + m.head);
+      const first = pins.slice(0, Math.ceil(pins.length / 2));
+      lines.push(first.length === 1
+        ? "  Verify the failure and land each reviewed member separately."
+        : "  After investigating the failure, try a smaller batch: --batch " + first.join(" "));
+    }
   }
   return lines.join("\n");
 }
@@ -293,6 +309,11 @@ function applyTurn(api, dev, pr, runId) {
   if (action === "ready" && pr.grant !== grantKey(number, dev, runId, proof)) {
     throw new Error("Dev queue grant differs from the reviewed PR, dev or CI attempt.");
   }
+  if (pr.batch) {
+    const { rows } = selectQueue(api.read());
+    if (rows[0]?.head !== head || rows[0].action !== action) throw new Error("Batch changed during verification.");
+    batches.verify(api.get, pr, proof, rows);
+  }
   const fresh = api.read();
   const { front } = selectQueue(fresh);
   if (dev !== fresh.dev || front?.number !== number || front.head !== head ||
@@ -332,6 +353,7 @@ function applyTurn(api, dev, pr, runId) {
 }
 
 function run(argv, api = github(), env = process.env) {
+  if (argv[0] === "--batch") return batches.create(argv.slice(1), api, selectQueue);
   if (argv[0] === "--admit") return admit(argv, api, env);
   const [flag, number, head] = argv;
   if (argv.length === 1 && flag === "--help") return usage;

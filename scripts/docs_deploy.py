@@ -43,9 +43,23 @@ def current(source):
 
 
 def pull_request(source, base):
-    return one([pr for pr in api(f"commits/{source}/pulls?per_page=100")
-                if pr["merged_at"] and pr["merge_commit_sha"] == source
-                and pr["base"]["ref"] == base and pr["head"]["repo"]["full_name"] == REPO])
+    rows = api(f"commits/{source}/pulls?per_page=100")
+    require(len(rows) < 100, "Incomplete documentation source history")
+    matches = [pr for pr in rows if pr["merged_at"] and pr["merge_commit_sha"] == source
+               and pr["base"]["ref"] == base and pr["head"]["repo"]["full_name"] == REPO]
+    if len(matches) > 1 and base == "dev":
+        parents = git("show", "-s", "--format=%P", source).split()
+        require(len(parents) == 2, "Expected a dev merge")
+        direct = one([pr for pr in matches if pr["head"]["sha"] == parents[1]])
+        require(re.fullmatch(r"bamboo/batch/[a-f0-9]{64}", direct["head"]["ref"]), "Ambiguous feature source")
+        group = git("show", "-s", "--format=%P", parents[1]).split()
+        require(3 <= len(group) <= 6 and group[0] == parents[0] and len(set(group)) == len(group),
+                "Unexpected batch parents")
+        indirect = [pr["head"]["sha"] for pr in matches if pr is not direct]
+        require(len(set(indirect)) == len(indirect) and set(indirect) <= set(group[1:]),
+                "Unrelated feature in batch source")
+        return direct
+    return one(matches)
 
 
 def promotion(source):
