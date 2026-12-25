@@ -34,6 +34,24 @@ concurrent writers. The provider state also stores hashes that bind saved
 credentials to their destinations. Back up the complete data directory before downgrading
 and use a pre-upgrade backup with older versions.
 
+### Diagnose a restored or damaged settings file
+
+A plain section can have a revisioned `.bak` alongside it. That is the normal
+backup format. An older reader may inspect a matching section but cannot use
+an old backup or a revision-zero write to replace the managed file. Restore
+the plain file through the current Host and leave the hidden state in place.
+When valid contents change, the Host records a new revision, logs the old
+and new digests and emits the existing configuration change event. If a live
+Host sees a reused or decreasing revision it retains its last good snapshot
+and reports the conflict as invalid.
+
+A syntax error can produce a `.corrupt.<uuid>` copy. The source stays in place.
+Check the warning for the filename, process ID, parse location, digest and any
+known revision. Identical damage reuses the copy. Schema and validation errors
+do not create those copies. A backup selection or a repair produces a separate
+warning. Removal warnings count missing object entries and reductions in list
+length when a comparison snapshot exists. They omit entry names and values.
+
 For example, change `auto_dream_interval_secs` in `memory.json` to `3600`
 and save. If the file contains `null`, replace that value with
 `{"auto_dream_interval_secs":3600}`. Bamboo reloads valid changes while

@@ -7,6 +7,9 @@
 pub(crate) mod editable;
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod macos;
+mod recovery;
+#[cfg(test)]
+mod recovery_tests;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs::{File, OpenOptions};
@@ -75,6 +78,7 @@ pub(crate) fn repairable_live_lkg_error(error: &ConfigStoreError) -> bool {
         ConfigStoreError::Json(_) => true,
         ConfigStoreError::Validation(message) => {
             message != "document schema is newer than this runtime"
+                && message != recovery::WRONG_FORMAT
         }
         ConfigStoreError::Io(_)
         | ConfigStoreError::Conflict { .. }
@@ -414,7 +418,11 @@ impl AtomicFileStore {
         }
     }
 
-    fn quarantine_primary_locked(&self, primary: &[u8]) -> ConfigStoreResult<PathBuf> {
+    fn quarantine_primary_locked(
+        &self,
+        primary: &[u8],
+        error: &serde_json::Error,
+    ) -> ConfigStoreResult<PathBuf> {
         let parent = self.path.parent().unwrap_or_else(|| Path::new("."));
         let file_name = self
             .path
@@ -435,6 +443,7 @@ impl AtomicFileStore {
         }
         let quarantine = sibling_suffix(&self.path, &format!("corrupt.{}", Uuid::new_v4()));
         self.install_at_with_mode(&quarantine, primary, existing_file_mode(&self.path))?;
+        recovery::quarantined(self, &quarantine, primary, error);
         Ok(quarantine)
     }
 }
@@ -656,13 +665,16 @@ where
     where
         F: Fn(&T) -> Result<(), String>,
     {
+        // A legacy reader must never infer revision zero or authorize a
+        // backup repair once the section belongs to the editable facade.
+        let read_only = !self.editable && recovery::managed(self.path())?;
         let Some(primary) =
             crate::credential_migration::read_section_attestation_target(self.path())?
         else {
             return Ok(None);
         };
         let decode = |bytes: &[u8]| {
-            if compatible {
+            if compatible || read_only {
                 self.decode_compatible_document_bytes(bytes)
             } else {
                 self.decode_document_bytes(bytes)
@@ -679,6 +691,8 @@ where
                 data: document.data,
                 revision: if self.editable {
                     editable::observe_bytes(self.path(), &primary, document.revision)?
+                } else if read_only {
+                    editable::matching_revision(self.path(), &primary)?
                 } else {
                     document.revision
                 },
@@ -691,7 +705,23 @@ where
                 Err(ConfigStoreError::Validation(message))
             }
             Err(DocumentDecodeError::Store(primary_error)) => {
-                let quarantine_path = Some(self.file.quarantine_primary_locked(&primary)?);
+                // Type/schema failures and rejected edits are not evidence of
+                // malformed bytes. Never replace valid settings with a backup.
+                if read_only {
+                    return Err(primary_error);
+                }
+                let quarantine_path = match &primary_error {
+                    ConfigStoreError::Json(error) if error.is_syntax() || error.is_eof() => {
+                        Some(self.file.quarantine_primary_locked(&primary, error)?)
+                    }
+                    _ if self.editable
+                        || (recovery::plain_section(self.path())
+                            && structurally_observed_revision(&primary).is_none()) =>
+                    {
+                        return Err(primary_error)
+                    }
+                    _ => None,
+                };
                 for generation in 0..self.file.backup_generations {
                     let backup = self.file.backup_path(generation);
                     if let Ok(document) = std::fs::read(&backup)
@@ -707,6 +737,11 @@ where
                                 .map(|_| document)
                         })
                     {
+                        tracing::warn!(
+                            file = ?self.path().file_name(), generation, revision = document.revision,
+                            actor = std::process::id(), quarantined = quarantine_path.is_some(),
+                            "configuration backup selected after primary rejection"
+                        );
                         return Ok(Some(StoredValue {
                             data: document.data,
                             revision: document.revision,
@@ -769,8 +804,9 @@ where
             return Ok(Some(stored));
         }
 
-        let content_changed =
-            serde_json::to_value(&stored.data)? != serde_json::to_value(current_data)?;
+        let before = serde_json::to_value(current_data)?;
+        let after = serde_json::to_value(&stored.data)?;
+        let content_changed = before != after;
         if stored.revision < current_revision
             || (stored.revision == current_revision && content_changed)
         {
@@ -778,6 +814,9 @@ where
                 ConfigStoreError::Validation("revision counter exhausted".to_string())
             })?;
             if self.editable {
+                tracing::warn!(file = ?self.path().file_name(), current_revision,
+                    observed_revision = stored.revision, actor = std::process::id(),
+                    "configuration revision went backwards or was reused, retaining the live snapshot");
                 return Err(ConfigStoreError::Conflict {
                     expected: current_revision,
                     actual: stored.revision,
@@ -786,6 +825,9 @@ where
             self.commit_document_locked(revision, stored.data.clone(), compatible)?;
             stored.revision = revision;
             stored.normalized_external_revision = true;
+        }
+        if self.editable && content_changed {
+            recovery::report_removals(self.path(), &before, &after, stored.revision, "reload");
         }
         Ok(Some(stored))
     }
@@ -1019,7 +1061,7 @@ where
                 self.revision_floor(stored)?.max(observed_revision_floor?)
             }
             Some(stored) => stored.revision,
-            None if repair_revision.is_some() => observed_revision_floor?,
+            None if self.editable || repair_revision.is_some() => observed_revision_floor?,
             None => 0,
         }
         .max(actual)
@@ -1059,7 +1101,35 @@ where
                     )?;
                 }
             }
+            let repairing = repair_revision.is_some()
+                || stored
+                    .as_ref()
+                    .is_some_and(|value| value.recovered_from_backup);
+            let before = if repairing {
+                // The selected backup can be older than the retained live
+                // configuration. Compare against what the user last saw.
+                let live = match authority {
+                    CommitAuthority::LiveSnapshot(value) => Some(value),
+                    _ => authority.retained_data(),
+                };
+                live.or_else(|| stored.as_ref().map(|s| &s.data))
+                    .map(serde_json::to_value)
+                    .transpose()?
+            } else {
+                expected_bytes
+                    .as_deref()
+                    .map(editable::contents)
+                    .transpose()?
+            };
             editable::install(&self.file, &output, revision, expected_bytes.as_deref())?;
+            if repairing {
+                tracing::warn!(file = ?self.path().file_name(), actor = std::process::id(),
+                    expected_revision, revision, compared = before.is_some(), "configuration repair committed");
+            }
+            if let Some(before) = before {
+                let operation = if repairing { "repair" } else { "commit" };
+                recovery::report_removals(self.path(), &before, &output, revision, operation);
+            }
         } else {
             self.commit_document_value_locked(revision, candidate_data, allow_unversioned)?;
         }
@@ -1102,7 +1172,13 @@ where
     }
 
     fn observed_section_revision_locked(&self) -> ConfigStoreResult<Option<u64>> {
-        let mut floor = None;
+        // A damaged plain primary no longer carries its revision. The
+        // observation may be many offline edits ahead of every backup.
+        let mut floor = if self.editable {
+            editable::last_revision(self.path())?
+        } else {
+            None
+        };
         for path in std::iter::once(self.path().to_path_buf()).chain(
             (0..self.file.backup_generations).map(|generation| self.file.backup_path(generation)),
         ) {
@@ -1134,6 +1210,7 @@ where
         candidate_data: serde_json::Value,
         allow_unversioned_backup: bool,
     ) -> ConfigStoreResult<()> {
+        recovery::guard_legacy_write(self.path())?;
         let document = RevisionedDocument {
             schema_version: self.schema_version,
             revision,
@@ -4875,9 +4952,11 @@ mod tests {
     #[test]
     fn watcher_coalesces_atomic_rename_and_ignores_self_write() {
         let dir = TempDir::new().unwrap();
-        let path = dir.path().join("example.json");
+        // Exercise a real section so the same coalescing contract applies
+        // when macOS delivers the edit via periodic reconciliation.
+        let path = dir.path().join("tools-skills.json");
         let watcher = ConfigDirectoryWatcher::watch(dir.path(), Duration::from_millis(50)).unwrap();
-        let temp = dir.path().join(".example.json.editor-tmp");
+        let temp = dir.path().join(".tools-skills.json.editor-tmp");
         std::fs::write(&temp, b"{}\n").unwrap();
         std::fs::rename(temp, &path).unwrap();
         let changed = watcher.recv_timeout(Duration::from_secs(2)).unwrap();
