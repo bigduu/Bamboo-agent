@@ -288,6 +288,54 @@ impl MemoryStore {
         Ok(report)
     }
 
+    /// Explicit owner review on the host-resolved view. Bind selections to
+    /// the exact input and generation without disclosing either to clients.
+    pub async fn owner_skill_previews<'a>(
+        &'a self,
+        session: &'a Session,
+        workspace: &str,
+        selection: Option<&str>,
+    ) -> io::Result<Vec<(String, SkillPreview<'a>)>> {
+        let scope = if self.store.section.is_some() {
+            MemoryScope::Section
+        } else {
+            MemoryScope::Project
+        };
+        let Some((input, message)) = self.preview_input(session, scope) else {
+            return Ok(Vec::new());
+        };
+        let mut results = Vec::new();
+        for lesson in self.prompt_lessons(scope, message.content.trim()).await? {
+            if lesson.scope != scope {
+                continue;
+            }
+            let Some(decision) =
+                self.lesson_decision(session, &lesson, super::PreviewAction::Consider)
+            else {
+                continue;
+            };
+            let binding = serde_json::json!([
+                "correction-skill-draft-v1",
+                workspace,
+                session.id,
+                input.birth,
+                input.input_id,
+                input.input_digest,
+                input.locator,
+                lesson.id,
+                lesson.generation
+            ]);
+            let revision = format!("{:x}", Sha256::digest(binding.to_string()));
+            if selection.is_some_and(|s| s != revision) {
+                continue;
+            }
+            if let Some(preview) = self.preview_skill(session, &lesson, &[decision]).await? {
+                results.push((revision, preview));
+            }
+        }
+        Ok(results)
+    }
+
     /// Recheck the current request, all host vetoes, a freshly recalled
     /// procedure and its validation status. Never render caller-supplied text.
     pub async fn preview_skill<'a>(
