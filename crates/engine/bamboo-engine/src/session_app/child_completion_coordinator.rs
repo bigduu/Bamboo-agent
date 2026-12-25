@@ -5817,9 +5817,8 @@ struct ChildWaitWatchdogState {
     registration: ChildWaitRegistration,
     wait: WaitingForChildrenState,
     force_resume_rejected: bool,
-    // One diagnostic per unchanged owned observation. None represents a
-    // synthetic notification for a missing or unrelated id in this wait.
-    dead_reports: HashMap<String, Option<ChildReplayObservation>>,
+    dead_reports: HashMap<String, ChildReplayObservation>,
+    synthetic_reports: HashSet<String>,
     replay_retries: HashMap<String, ChildReplayRetry>,
     acknowledged_replays: HashMap<String, AcknowledgedChildReplay>,
     progress_checks: HashMap<String, (ProgressCheck, tokio::time::Instant)>,
@@ -5832,6 +5831,7 @@ impl ChildWaitWatchdogState {
             wait,
             force_resume_rejected: false,
             dead_reports: HashMap::new(),
+            synthetic_reports: HashSet::new(),
             replay_retries: HashMap::new(),
             acknowledged_replays: HashMap::new(),
             progress_checks: HashMap::new(),
@@ -6104,18 +6104,8 @@ impl ChildCompletionCoordinator {
                 parent_session_id = %parent_id,
                 "boot reconciliation: inspecting exact Child terminal authority"
             );
-            self.reconcile_owned_child(
-                &parent_id,
-                &child_id,
-                "error",
-                Some(
-                    "orphaned by server restart: the process died while this child session \
-                     was running"
-                        .to_string(),
-                ),
-                cutoff,
-            )
-            .await;
+            self.reconcile_owned_child(&parent_id, &child_id, cutoff, true)
+                .await;
         }
 
         // (2) Re-arm the background shell backstop that died with the process.
@@ -6221,7 +6211,15 @@ impl ChildCompletionCoordinator {
         if self.runner_is_running(session_id).await {
             return None;
         }
-        let session = self.load_control_plane(session_id).await?;
+        let session = match self.storage.load_runtime_control_plane(session_id).await {
+            Ok(Some(session)) => session,
+            Ok(None) => return None,
+            Err(error) => {
+                // A transient read cannot prove that the registration changed.
+                tracing::warn!(%session_id, %error, "cannot inspect suspended session");
+                return previous;
+            }
+        };
         let runtime_state = read_runtime_state(&session);
         let suspend_reason = session
             .metadata
@@ -6262,6 +6260,7 @@ impl ChildCompletionCoordinator {
                 state.force_resume_rejected |= rejected_now;
                 (state.force_resume_rejected
                     || !state.dead_reports.is_empty()
+                    || !state.synthetic_reports.is_empty()
                     || !state.replay_retries.is_empty()
                     || !state.acknowledged_replays.is_empty())
                 .then_some(state)
@@ -6289,8 +6288,8 @@ impl ChildCompletionCoordinator {
     }
 
     /// Evaluate one armed child wait against reality and act on what the
-    /// durable state proves: dead children are synthesized terminal, an
-    /// already-satisfied wait gets its lost wake replayed, an expired lease or
+    /// durable state proves. Inspect owned children, signal missing ids,
+    /// and replay a lost wake for a satisfied wait. An expired lease or
     /// empty wait force-resumes the parent.
     #[cfg(test)]
     pub(crate) async fn sweep_child_wait_for_test(
@@ -6421,6 +6420,9 @@ impl ChildCompletionCoordinator {
         state
             .dead_reports
             .retain(|id, _| wait.child_session_ids.contains(id));
+        state
+            .synthetic_reports
+            .retain(|id| wait.child_session_ids.contains(id));
         let mut terminal = Vec::new();
         let mut dead: Vec<DeadChild> = Vec::new();
         let mut unfinished_child = false;
@@ -6642,12 +6644,20 @@ impl ChildCompletionCoordinator {
         if !dead.is_empty() {
             let mut published_synthetic_completion = false;
             for entry in dead {
-                let first = state.dead_reports.get(&entry.child_id) != Some(&entry.observation);
                 let owned = entry.observation.is_some();
+                let first = match entry.observation {
+                    Some(observed)
+                        if state.dead_reports.get(&entry.child_id) == Some(&observed) =>
+                    {
+                        false
+                    }
+                    Some(observed) => {
+                        state.dead_reports.insert(entry.child_id.clone(), observed);
+                        true
+                    }
+                    None => state.synthetic_reports.insert(entry.child_id.clone()),
+                };
                 if first {
-                    state
-                        .dead_reports
-                        .insert(entry.child_id.clone(), entry.observation);
                     tracing::warn!(
                         %parent_session_id,
                         child_session_id = %entry.child_id,
@@ -6662,9 +6672,8 @@ impl ChildCompletionCoordinator {
                     self.reconcile_owned_child(
                         parent_session_id,
                         &entry.child_id,
-                        &entry.status,
-                        Some(entry.reason),
                         Utc::now(),
+                        first,
                     )
                     .await;
                 } else {
@@ -6950,9 +6959,8 @@ impl ChildCompletionCoordinator {
         &self,
         parent_session_id: &str,
         child_session_id: &str,
-        status: &str,
-        error: Option<String>,
         before: chrono::DateTime<Utc>,
+        report: bool,
     ) {
         let Ok(Some(child)) = self.storage.load_session(child_session_id).await else {
             return;
@@ -6974,8 +6982,12 @@ impl ChildCompletionCoordinator {
             )
             .await
         {
-            tracing::warn!(%child_session_id, requested_status = status, ?error, %repair_error,
-                "Child terminal repair unconfirmed; no completion or Worker-stop proof published");
+            if report {
+                tracing::warn!(%child_session_id, %repair_error,
+                    "Child terminal repair unconfirmed; no completion or Worker-stop proof published");
+            } else {
+                tracing::debug!(%child_session_id, %repair_error, "Child terminal repair still pending");
+            }
         }
     }
 
@@ -9777,7 +9789,9 @@ mod tests {
     #[tokio::test]
     async fn watchdog_rechecks_owned_child_without_repeating_synthetic_events() {
         use std::io::{Read, Seek};
-        let (_temp, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+        let (_temp, store, inbox, mut coordinator, _, launches) = completion_inbox_fixture().await;
+        let storage = Arc::new(CountingCompletionStorage::new(store.clone()));
+        Arc::get_mut(&mut coordinator).unwrap().storage = storage.clone();
         let parent_id = "watchdog-recheck";
         let child_id = "stale-child";
         save_waiting_test_parent(
@@ -9816,8 +9830,10 @@ mod tests {
         );
         tracing::callsite::rebuild_interest_cache();
         let mut waits = HashMap::new();
-        for _ in 0..3 {
+        for fail in [Some(child_id), None, Some(parent_id), None, None] {
+            *storage.fail_control_once.lock().unwrap() = fail.map(str::to_owned);
             coordinator.sweep_child_waits(&mut waits).await;
+            assert!(storage.fail_control_once.lock().unwrap().is_none());
         }
         let mut completed = Vec::new();
         while let Ok(event) = events.try_recv() {
@@ -9921,6 +9937,7 @@ mod tests {
         inner: Arc<bamboo_storage::SessionStoreV2>,
         history_reads: AtomicUsize,
         child_index_reads: AtomicUsize,
+        fail_control_once: StdMutex<Option<String>>,
         first_reads: std::sync::Mutex<HashMap<(String, bool), Session>>,
     }
 
@@ -9930,6 +9947,7 @@ mod tests {
                 inner,
                 history_reads: AtomicUsize::new(0),
                 child_index_reads: AtomicUsize::new(0),
+                fail_control_once: Default::default(),
                 first_reads: Default::default(),
             }
         }
@@ -9966,6 +9984,17 @@ mod tests {
         }
 
         async fn load_runtime_control_plane(&self, id: &str) -> std::io::Result<Option<Session>> {
+            if self
+                .fail_control_once
+                .lock()
+                .unwrap()
+                .take_if(|target| target == id)
+                .is_some()
+            {
+                return Err(std::io::Error::other(
+                    "transient control-plane read failure",
+                ));
+            }
             self.inner.load_runtime_control_plane(id).await
         }
 
