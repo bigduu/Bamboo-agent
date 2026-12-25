@@ -521,7 +521,7 @@ pub(crate) fn guidance(
         && team_chat_callable
         && team_continuity::starts_request(session)
     {
-        let mut label = " Prior reusable_targets by launch. Prefer related chat now, omit role.";
+        let mut label = " Prior reusable_targets by launch. If related, target + message only.";
         for member in &config.prior_team {
             let item = format!(" {} target={}", member.role, member.target);
             if content.len() - (board_end - board_position) + label.len() + item.len() > 768 {
