@@ -649,12 +649,13 @@ impl Tool for TaskTool {
             "properties": {
                 "replan": {
                     "type":"object","additionalProperties":false,"required":["expected_version","reason","changes"],
-                    "properties":{"expected_version":{"type":"integer","minimum":0},"reason":{"type":"string","maxLength":512},
+                    "properties":{"expected_version":{"type":"integer","minimum":0,"description":"Copy the current Task revision (expected_version) from the Task snapshot."},"reason":{"type":"string","maxLength":512},
                     "changes":{"type":"array","minItems":1,"maxItems":32,"items":{"type":"object","additionalProperties":false,
                     "properties":{"id":{"type":"string"},"content":{"type":"string"},"phase":{"type":"string","enum":["planning","execution","verification","handoff"]},
                     "priority":{"type":"string","enum":["low","medium","high","critical"]},"completionCriteria":{"type":"array","items":{"type":"string"}},
                     "parentId":{"type":"string","description":"Group ID or empty string to detach."},
                     "approach":{"type":"string","maxLength":512,"description":"Method only. Preserve content and criteria."},
+                    "activeForm":{"type":"string","maxLength":512,"description":"Legacy alias for approach. Supply only one."},
                     "dependsOn":{"type":"array","maxItems":64,"items":{"type":"string"}}},"required":["id"]}}}
                 },
                 "tasks": {

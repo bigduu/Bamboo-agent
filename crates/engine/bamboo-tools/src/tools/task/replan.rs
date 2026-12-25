@@ -18,6 +18,7 @@ struct Change {
     dependencies: Option<Vec<String>>,
     #[serde(rename = "parentId")]
     parent: Option<String>,
+    #[serde(alias = "activeForm")]
     approach: Option<String>,
     phase: Option<TaskPhase>,
     priority: Option<TaskPriority>,
@@ -225,6 +226,33 @@ mod tests {
         assert_eq!(next.items[2].blockers, plan.items[2].blockers);
         assert_eq!(next.items[2].completion_criteria, ["reviewed"]);
         assert!(plan.items[2].active_form.is_none());
+    }
+
+    #[test]
+    fn accepts_legacy_active_form_in_replan_without_replacing_the_outcome() {
+        let plan = TaskTool::task_list_from_args(
+            &json!({"tasks":[{"id":"step","content":"Deliver report","status":"pending",
+                "completionCriteria":["Include findings"]}]}),
+            "s",
+        )
+        .unwrap();
+        let next = TaskTool::task_list_from_args_with_existing(
+            &json!({"replan":{"expected_version":5,"reason":"new evidence","changes":[
+                {"id":"step","activeForm":"Reviewing findings"}]}}),
+            "s",
+            Some(&plan),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            next.items[0].active_form.as_deref(),
+            Some("Reviewing findings")
+        );
+        assert_eq!(next.items[0].description, plan.items[0].description);
+        assert_eq!(
+            next.items[0].completion_criteria,
+            plan.items[0].completion_criteria
+        );
     }
 
     #[test]
