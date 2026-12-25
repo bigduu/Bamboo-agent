@@ -244,6 +244,9 @@ test('release tracking follows the tested integration PR and its frozen batch me
   const merged = routes['commits/' + source + '/pulls?per_page=100']
   merged.unshift(...members.map(m => ({ ...pr, number: m.number, head: { sha: m.head } })))
   assert.deepEqual(latest(api), { ...proof, tip: source, behindBy: 0, members })
+  merged.push(merged[0])
+  assert.throws(() => verifyCut(source, api), /Duplicate/)
+  merged.pop()
   merged[0].number = 99
   assert.throws(() => verifyCut(source, api), /Unrelated/)
   merged[0].number = 1

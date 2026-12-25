@@ -20,17 +20,25 @@ const separate = new Set([
 function parse(branch, message) {
   if (!branch?.startsWith(prefix) && !message?.startsWith(title)) return;
   if (!message?.startsWith(title)) return null;
+  let batch;
   try {
-    const batch = JSON.parse(message.slice(title.length));
-    const { dev, members } = batch;
-    if (branch === branchFor(batch) && message.trimEnd() === title + JSON.stringify(batch) && sha.test(dev) && typeof dev === "string" &&
-        Array.isArray(members) && members.length >= 2 && members.length <= 5 &&
-        members.every(m => positive(m.number) && typeof m.head === "string" && sha.test(m.head) && m.head !== dev && positive(m.runId) && positive(m.attempt) &&
-          /^[a-f0-9]{64}$/.test(m.checks)) &&
-        new Set(members.map(m => m.head)).size === members.length &&
-        new Set(members.map(m => m.number)).size === members.length) return batch;
-  } catch { return null; }
-  return null;
+    batch = JSON.parse(message.slice(title.length));
+  } catch {
+    return null;
+  }
+  if (branch !== branchFor(batch) || message.trimEnd() !== title + JSON.stringify(batch)) return null;
+  const { dev, members } = batch ?? {};
+  if (typeof dev !== "string" || !sha.test(dev) || !Array.isArray(members) ||
+      members.length < 2 || members.length > 5) return null;
+  const numbers = new Set(), heads = new Set([dev]);
+  for (const m of members) {
+    if (!positive(m?.number) || typeof m.head !== "string" || !sha.test(m.head) ||
+        !positive(m.runId) || !positive(m.attempt) || typeof m.checks !== "string" ||
+        !/^[a-f0-9]{64}$/.test(m.checks) || heads.has(m.head) || numbers.has(m.number)) return null;
+    heads.add(m.head);
+    numbers.add(m.number);
+  }
+  return batch;
 }
 
 function matches(dev, rows, batch, reserved = false) {
@@ -74,6 +82,7 @@ function memberRuns(read, rows, members) {
   const workflow = read("actions/workflows/ci.yml");
   return members.map(({ number, head }) => {
     const row = rows.find(r => r.number === number);
+    assert.ok(row && row.head === head, "Recheck batch member #" + number);
     const page = read("actions/workflows/ci.yml/runs?event=pull_request&head_sha=" + head + "&per_page=100");
     assert.equal(page.total_count, page.workflow_runs.length);
     const runs = page.workflow_runs.filter(run => run.head_branch === row.branch &&

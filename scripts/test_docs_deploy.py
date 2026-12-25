@@ -139,7 +139,12 @@ class Docs(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Ambiguous"):
             deploy.promotion(MAIN)
         self.feature["head"]["ref"] = "bamboo/batch/" + "a" * 64
+        self.git[("show", "-s", "--format=%P", HEAD)] = " ".join([DEV, "7" * 40, "8" * 40])
         self.assertEqual(deploy.promotion(MAIN)[0], self.feature)
+        others.append(pr("dev", DEV, CUT, "feature/unrelated", "9" * 40))
+        with self.assertRaisesRegex(ValueError, "Unrelated"):
+            deploy.promotion(MAIN)
+        others.pop()
         others.append(deepcopy(self.feature))
         with self.assertRaisesRegex(ValueError, "Expected one"):
             deploy.promotion(MAIN)

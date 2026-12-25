@@ -160,6 +160,7 @@ function verifyCut(source, { read = githubRead, log, reportPush = false } = {}) 
   if (pr.head.ref.startsWith(batches.prefix)) {
     assert.ok(!receipt.documentationOnly, 'Batch requires full feature CI')
     const batch = batches.sourceCommit(read, pr.head.sha, pr.head.ref, pr.base.sha, receipt.tree)
+    assert.equal(new Set(merged.map(p => p.number)).size, merged.length, 'Duplicate batch association')
     for (const indirect of merged.filter(p => p !== direct[0])) {
       assert.ok(batch.members.some(m => m.number === indirect.number && m.head === indirect.head.sha),
         'Unrelated PR associated with batch')
