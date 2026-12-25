@@ -90,9 +90,9 @@ async fn compares_independent_attempts_and_never_returns_transcript_content() {
     assert_eq!(
         body,
         json!({
-            "sessions":2, "corrections":1, "overlapping":1,
+            "sessions":2, "corrections":1, "training_turns":2, "overlapping":1,
             "before":{"evaluated":2,"fenced":1,"malformed":0,"abstained":0,"fence_rate":0.5},
-            "after":{"evaluated":3,"fenced":1,"malformed":1,"abstained":2,"fence_rate":1.0/3.0}
+            "after":{"evaluated":3,"fenced":0,"malformed":1,"abstained":2,"fence_rate":0.0}
         })
     );
     let zero: Value = test::call_and_read_body_json(&app, compare(json!([empty.id]))).await;
@@ -150,6 +150,7 @@ async fn rejects_non_owner_stale_foreign_or_duplicated_selections() {
     for ids in [
         json!([]),
         json!([session.id]),
+        json!(["../local"]),
         json!(["local", "local"]),
         json!(["local", "copied"]),
         json!(["local", "foreign"]),
@@ -231,4 +232,51 @@ async fn preview_expires_on_a_registered_workspace_switch_in_the_same_project() 
         test::call_service(&app, compare(&new)).await.status(),
         StatusCode::OK
     );
+}
+
+#[actix_web::test]
+async fn queued_repairs_and_inconsistent_completion_times_cannot_change_the_denominator() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, session) = fixture(root.path(), MemoryStore::new(root.path().join("data"))).await;
+    let anchor = resolve(&state, &session.id).await.unwrap();
+    let revision = saved_preview(&anchor).unwrap().revision;
+    let at = session.messages[2].created_at + chrono::Duration::days(1);
+    for (name, delta) in [("impossible", -1), ("tie", 1), ("queued", 2)] {
+        let mut other = peer(&session, name);
+        append(&mut other, at, ASK, FENCE);
+        other.messages[1].metadata.as_mut().unwrap()["turn_stats"]["completed_at"] =
+            json!(at + chrono::Duration::seconds(delta));
+        append(
+            &mut other,
+            at + chrono::Duration::seconds(1),
+            "Return raw JSON only.",
+            RAW,
+        );
+        state.storage.save_session(&other).await.unwrap();
+        let selection = Selection {
+            revision: revision.clone(),
+            sessions: vec![name.to_string()],
+        };
+        assert!(
+            matches!(
+                measure(&state, &session.id, &selection).await,
+                Err(CorrectionError::Stale)
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[actix_web::test]
+async fn an_anchor_correction_must_follow_the_original_completion() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, session) = fixture(root.path(), MemoryStore::new(root.path().join("data"))).await;
+    let mut anchor = resolve(&state, &session.id).await.unwrap();
+    let at = anchor.session.messages[4].created_at;
+    anchor.session.messages[3].metadata.as_mut().unwrap()["turn_stats"]["completed_at"] = json!(at);
+    let selection = Selection {
+        revision: saved_preview(&anchor).unwrap().revision,
+        sessions: vec!["local".into()],
+    };
+    assert!(Interval::anchor(&anchor, &selection).is_none());
 }

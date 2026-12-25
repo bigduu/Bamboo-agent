@@ -14,13 +14,18 @@ pub(in crate::handlers::agent::chat::corrections) fn exchange(
     request: &str,
     reply: &str,
 ) {
-    let input = SessionMessageEnvelope::user_input(&session.id, request)
+    // Preserve strict ordering on hosts with a coarse wall clock.
+    let at = session.created_at + chrono::Duration::seconds(session.messages.len() as i64);
+    let mut envelope = SessionMessageEnvelope::user_input(&session.id, request);
+    envelope.created_at = at;
+    let input = envelope
         .with_root_chat_prompt("private context".into())
         .unwrap()
         .to_provider_message()
         .unwrap();
     session.add_message(input);
     let mut answer = Message::assistant(reply, None);
+    answer.created_at = at + chrono::Duration::seconds(1);
     answer.metadata =
         Some(json!({"turn_stats":{"completed_at":answer.created_at,"total_tokens":12}}));
     session.add_message(answer);
@@ -41,6 +46,7 @@ pub(in crate::handlers::agent::chat::corrections) async fn fixture(
         .create_with_project_path("Format", None, workspace.to_string_lossy(), vec![])
         .unwrap();
     let mut session = Session::new("format-review", "test");
+    session.created_at = chrono::DateTime::from_timestamp(1_700_000_000, 0).unwrap();
     session.set_project_id_meta(project.id.to_string());
     session.set_workspace_path_meta(workspace.to_string_lossy());
     exchange(&mut session, ASK, FENCED);

@@ -31,10 +31,11 @@ impl Period {
     fn record(&mut self, turn: &Turn<'_>) {
         match replay(&turn.request.content, &turn.reply.content) {
             None => self.abstained += 1,
-            Some((_, false)) => self.malformed += 1,
-            Some((raw, true)) => {
+            Some((raw, repairable)) => {
+                // Use the same denominator as single-session shadow replay.
                 self.evaluated += 1;
-                self.fenced += usize::from(!raw);
+                self.malformed += usize::from(!repairable);
+                self.fenced += usize::from(!raw && repairable);
                 self.fence_rate = Some(self.fenced as f64 / self.evaluated as f64);
             }
         }
@@ -48,6 +49,7 @@ struct Comparison {
     after: Period,
     overlapping: usize,
     corrections: usize,
+    training_turns: usize,
 }
 
 fn completed(reply: &Message) -> Option<DateTime<Utc>> {
@@ -56,9 +58,10 @@ fn completed(reply: &Message) -> Option<DateTime<Utc>> {
         .as_ref()?
         .get(FinalReplyTurnStats::METADATA_KEY)?;
     let stats = FinalReplyTurnStats::deserialize(value).ok()?;
-    Some(stats.completed_at.max(reply.created_at))
+    (stats.completed_at >= reply.created_at).then_some(stats.completed_at)
 }
 
+#[derive(Clone, Copy)]
 struct Interval {
     start: DateTime<Utc>,
     end: DateTime<Utc>,
@@ -79,7 +82,7 @@ impl Interval {
         let original = completed(pair[0].reply)?;
         let correction = pair[1].request.created_at;
         let end = completed(pair[1].reply)?;
-        (start <= original && original <= correction && correction <= end)
+        (start <= original && original < correction && correction <= end)
             .then_some(Self { start, end })
     }
 }
@@ -90,35 +93,45 @@ impl Comparison {
         view: &Resolved,
         interval: &Interval,
         seen: &mut HashSet<String>,
-    ) -> Option<()> {
+    ) -> Option<String> {
         let snapshot = exchanges(&view.session)?;
         self.sessions += 1;
-        let mut prior: Option<&Turn<'_>> = None;
+        // Remove the same training pairs as shadow replay. A follow-up
+        // queued before completion cannot confirm an observed error.
+        let mut training = HashSet::new();
+        for pair in snapshot.turns.windows(2) {
+            let (first, repair) = (&pair[0], &pair[1]);
+            if first.end == repair.start
+                && candidate(
+                    &first.request.content,
+                    &first.reply.content,
+                    &repair.request.content,
+                    &repair.reply.content,
+                )
+                .is_some()
+            {
+                if completed(first.reply)? >= repair.request.created_at {
+                    return None;
+                }
+                training.insert(first.start);
+                training.insert(repair.start);
+                self.corrections += 1;
+            }
+        }
+        self.training_turns += training.len();
         for turn in &snapshot.turns {
             if !seen.insert(turn.request.id.clone()) || !seen.insert(turn.reply.id.clone()) {
                 return None;
             }
-            // A repeated failure still counts even when the user fixed it.
-            // Its repair response is not an independent attempt.
-            let repair = prior.is_some_and(|p| {
-                p.end == turn.start
-                    && candidate(
-                        &p.request.content,
-                        &p.reply.content,
-                        &turn.request.content,
-                        &turn.reply.content,
-                    )
-                    .is_some()
-            });
-            prior = Some(turn);
             let start = turn.request.created_at;
             let end = completed(turn.reply)?;
             if end < start {
                 return None;
             }
-            if repair {
-                self.corrections += 1;
-            } else if end < interval.start {
+            if training.contains(&turn.start) {
+                continue;
+            }
+            if end < interval.start {
                 self.before.record(turn);
             } else if start > interval.end {
                 self.after.record(turn);
@@ -126,7 +139,7 @@ impl Comparison {
                 self.overlapping += 1;
             }
         }
-        Some(())
+        Some(snapshot.revision)
     }
 }
 
@@ -137,10 +150,15 @@ async fn measure(
 ) -> Result<Comparison, CorrectionError> {
     let mut ids = HashSet::from([id]);
     if !(1..=8).contains(&selection.sessions.len())
-        || selection
-            .sessions
-            .iter()
-            .any(|s| s.trim().is_empty() || s.len() > 256 || !ids.insert(s.as_str()))
+        || selection.sessions.iter().any(|s| {
+            s.is_empty()
+                || s.len() > 256
+                || s.trim() != s
+                || s.contains(['/', '\\', '\0'])
+                || s == "."
+                || s.contains("..")
+                || !ids.insert(s.as_str())
+        })
     {
         return Err(CorrectionError::Stale);
     }
@@ -153,21 +171,44 @@ async fn measure(
         .map(|m| m.id.clone())
         .collect();
     let mut report = Comparison::default();
+    let same_scope = |view: &Resolved| {
+        view.registered
+            && view.session.project_id_meta() == anchor.session.project_id_meta()
+            && view.section == anchor.section
+            && view.workspace == anchor.workspace
+    };
+    let mut revisions = Vec::with_capacity(selection.sessions.len());
     for other in &selection.sessions {
         let view = resolve(state, other).await?;
-        if !view.registered
-            || view.session.project_id_meta() != anchor.session.project_id_meta()
-            || view.section != anchor.section
-            || view.workspace != anchor.workspace
+        if !same_scope(&view) {
+            return Err(CorrectionError::Stale);
+        }
+        // Large snapshots are parsed and fingerprinted off the HTTP worker.
+        let (updated, ids, revision) = tokio::task::spawn_blocking(move || {
+            let revision = report.include(&view, &interval, &mut seen)?;
+            Some((report, seen, revision))
+        })
+        .await
+        .map_err(|_| CorrectionError::Unavailable)?
+        .ok_or(CorrectionError::Stale)?;
+        report = updated;
+        seen = ids;
+        revisions.push(revision);
+    }
+    // Keep only digests between passes. Never return partial counts after
+    // a peer changed scope, reset its conversation or edited its evidence.
+    for (other, revision) in selection.sessions.iter().zip(revisions) {
+        let view = resolve(state, other).await?;
+        if !same_scope(&view)
+            || !tokio::task::spawn_blocking(move || {
+                exchanges(&view.session).is_some_and(|s| s.revision == revision)
+            })
+            .await
+            .map_err(|_| CorrectionError::Unavailable)?
         {
             return Err(CorrectionError::Stale);
         }
-        report
-            .include(&view, &interval, &mut seen)
-            .ok_or(CorrectionError::Stale)?;
     }
-    // Peers are snapshots at read time. The owner must still be looking
-    // at the same correction and registered destination after those reads.
     let current = resolve(state, id).await?;
     if !current.registered
         || current.workspace != anchor.workspace
