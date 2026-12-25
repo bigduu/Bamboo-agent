@@ -269,10 +269,132 @@ fn valid_labels_still_require_source_repair_and_retest_cues() {
         "修复 Go，但不要重跑测试。",
         "改一下测试就行。",
     ] {
-        assert!(!supports_repair(request));
+        assert_eq!(
+            nomination("GO_REPAIR", "Fix the Go package.", request),
+            Intent::Abstain
+        );
     }
-    assert!(supports_repair(
-        "Wrong, fix the Go source and rerun its tests."
-    ));
-    assert!(supports_repair("结果还是错的，请修复 Go 源码并重跑测试。"));
+    for (request, correction) in [
+        (
+            "Fix the Go code.",
+            "Don't change the tests. Fix the source and rerun tests.",
+        ),
+        ("修正 Go 函数。", "不要改测试，只修复代码并重跑测试。"),
+        (
+            "Fix the Go parser.",
+            "Correct the implementation and retest.",
+        ),
+        ("修复 Go 服务。", "还是错了，调整分页实现后再跑全套测试。"),
+        (
+            "Fix the Go package.",
+            "Patch the slice bounds in reader.go and rerun the package tests.",
+        ),
+        (
+            "Fix the Go package.",
+            "Wrong, fix the Go source and rerun its tests.",
+        ),
+        ("修正这个函数。", "结果还是错的，请修复 Go 源码并重跑测试。"),
+        (
+            "Trim spaces in Go.",
+            "Fix the implementation and run the tests again.",
+        ),
+    ] {
+        assert_eq!(
+            nomination("GO_REPAIR", request, correction),
+            Intent::GoRepair
+        );
+    }
+}
+
+#[test]
+fn repair_requires_go_and_unchanged_test_expectations() {
+    let fix = "Fix the source and rerun tests.";
+    for request in [
+        "Fix the Go package. Do not change the tests.",
+        "修一下 Go 代码，不要修改测试。",
+    ] {
+        assert_eq!(nomination("GO_REPAIR", request, fix), Intent::GoRepair);
+    }
+    for (request, correction) in [
+        ("Fix the Go package. Change the tests.", fix),
+        ("Fix the Go package. Do not fix the source.", fix),
+        ("Format my Python file.", fix),
+        ("Go through the Python code.", fix),
+        ("Write a poem.", "Fix the Go source and rerun tests."),
+        ("Translate ‘Fix the Go package’.", fix),
+        ("Fix the Go package.", "'Fix the source and rerun tests.'"),
+        (
+            "Fix the Go package.",
+            "Maybe fix the source and rerun tests.",
+        ),
+        (
+            "Fix the Go package.",
+            "Fix the source, change the expected value and rerun tests.",
+        ),
+        ("修改 Go 函数。", "修复实现，调整断言后重跑测试。"),
+        ("修改 Go 函数。", "不要修复代码并重跑测试。"),
+    ] {
+        assert_eq!(
+            nomination("GO_REPAIR", request, correction),
+            Intent::Abstain,
+            "{correction}"
+        );
+    }
+}
+
+#[test]
+fn json_requires_exclusive_output_and_direct_wrapper_removal() {
+    for (request, correction) in [
+        ("只返回 JSON。", "只返回 JSON，不要代码块。"),
+        ("JSON only.", "Please strip the code fences."),
+        (REQUEST, "Don't wrap the JSON in Markdown fences."),
+        (REQUEST, "Do not include code fences."),
+        ("只要一份 JSON 数组。", "请把外层的代码块去掉。"),
+        (
+            "Give me only a JSON object.",
+            "Strip those extra Markdown backticks.",
+        ),
+        ("Return only JSON.", "Don't use Markdown fences."),
+    ] {
+        assert_eq!(
+            nomination("RAW_JSON", request, correction),
+            Intent::RawJson,
+            "{correction}"
+        );
+    }
+    for (request, correction) in [
+        ("Give me JSON and prose.", CORRECTION),
+        ("Translate ‘return only JSON’.", CORRECTION),
+        (REQUEST, "Remove the fences or leave them in?"),
+        (REQUEST, "Remove the Markdown fences and change the values."),
+        (REQUEST, "Remove the fences and add a field."),
+        (REQUEST, "Strip fences and include a new key."),
+        (REQUEST, "Drop the code block and sort the array."),
+        ("只返回 JSON。", "去掉代码块并新增一项。"),
+        (REQUEST, "Do not remove the fences."),
+        (REQUEST, "Wrap the raw JSON in Markdown fences."),
+        (REQUEST, "No, include code fences."),
+        (REQUEST, "Don't wrap JSON in Markdown, but add code fences."),
+        (REQUEST, "Fix the JSON schema."),
+        (REQUEST, "‘Remove the code fences.’"),
+        ("只返回 JSON。", "不要去掉代码块。"),
+        ("只返回 JSON。", "去掉代码块，改成 CSV。"),
+    ] {
+        assert_eq!(
+            nomination("RAW_JSON", request, correction),
+            Intent::Abstain,
+            "{correction}"
+        );
+    }
+}
+
+#[test]
+fn mixed_wording_leaves_transcript_verification_to_the_host() {
+    let request = "只返回 JSON。";
+    let correction = "Fix the Go source and rerun tests. Return raw JSON without fences.";
+    assert_eq!(nomination("RAW_JSON", request, correction), Intent::RawJson);
+    assert_eq!(
+        nomination("GO_REPAIR", request, correction),
+        Intent::GoRepair
+    );
 }

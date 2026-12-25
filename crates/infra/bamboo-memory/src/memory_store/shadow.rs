@@ -11,9 +11,12 @@ use std::{
     io,
 };
 
-const MAX_MESSAGES: usize = 256;
+// Tool-heavy conversations can have hundreds of rows per exchange. Bound
+// row bookkeeping separately from the full serialized transcript. Never
+// truncate to a suffix: earlier rows may conflict with a later tool receipt.
+const MAX_MESSAGES: usize = 2048;
 const MAX_TEXT_BYTES: usize = 64 * 1024;
-const MAX_TRANSCRIPT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_TRANSCRIPT_BYTES: usize = 5 * 1024 * 1024;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct Counts {
@@ -40,6 +43,8 @@ impl Counts {
 // Keep the candidate (potentially borrowing private chat text) off the wire.
 pub struct Report<T> {
     pub candidate: T,
+    /// Original request index of the first turn in the latest training pair.
+    pub correction_start: usize,
     pub before: Counts,
     pub after: Counts,
     pub revision: String,
@@ -216,6 +221,7 @@ pub fn analyze<'a, T>(
     }
     Some(Report {
         candidate,
+        correction_start: split,
         before,
         after,
         revision,
@@ -303,7 +309,7 @@ impl io::Write for Fingerprint {
 }
 
 fn revision(session: &Session) -> Option<String> {
-    if !(4..=MAX_MESSAGES).contains(&session.messages.len())
+    if !(2..=MAX_MESSAGES).contains(&session.messages.len())
         || session.kind != SessionKind::Root
         || !session.authority_identity.is_ordinary()
         || session.id == bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID
