@@ -656,7 +656,8 @@ async fn default_info_diagnostics_and_export_share_ids_and_exclude_secret_canari
     let _inactive = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
     let _guard = tracing::subscriber::set_default(capture.clone());
     tracing::callsite::rebuild_interest_cache();
-    let cfg = config(2);
+    let mut cfg = config(2);
+    cfg.base_delay = Duration::from_millis(5);
     let budget = InitialRequestBudget::new(&cfg).with_session_id(Some(SECRET));
     let client = reqwest::Client::new();
     let url = format!("{}/{SECRET}?key={SECRET}", server.uri());
@@ -686,6 +687,17 @@ async fn default_info_diagnostics_and_export_share_ids_and_exclude_secret_canari
     assert!(capture.0.text().contains("retry_scheduled"));
     assert!(capture.0.text().contains("stop"));
     assert_eq!(events.last().unwrap()["stop_reason"], "attempts_exhausted");
+    let scheduled = events
+        .iter()
+        .find(|e| e["event"] == "retry_scheduled")
+        .unwrap();
+    let second = events
+        .iter()
+        .find(|e| e["event"] == "attempt_start" && e["attempt"] == 2)
+        .unwrap();
+    assert!(events.first().unwrap()["retry_delay_ms"].is_null());
+    assert!(scheduled["retry_delay_ms"].as_u64().unwrap() > 0);
+    assert_eq!(second["retry_delay_ms"], scheduled["retry_delay_ms"]);
     assert!(diagnostics_for("different-session").is_empty());
     assert!(error.contains("HTTP 503") && error.contains("temporary upstream failure"));
 }

@@ -52,7 +52,30 @@ pub(super) fn transient_status(data: &str) -> Option<StatusCode> {
     if let Some((status, _)) = message.strip_prefix('<').and_then(|s| s.split_once('>')) {
         return transient(status.parse().ok()?);
     }
+    if gateway_lookup_failed(message) {
+        return Some(StatusCode::BAD_GATEWAY);
+    }
     inferred
+}
+
+// This gateway omits the HTTP_STATUS marker. Require the complete lookup
+// diagnostic and a single host so unrelated text ending in "(502)" stays terminal.
+fn gateway_lookup_failed(message: &str) -> bool {
+    let Some(host) = message
+        .strip_prefix("dial tcp: lookup ")
+        .and_then(|text| text.strip_suffix(": no such host (502)"))
+    else {
+        return false;
+    };
+    host.len() <= 253
+        && host.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        })
 }
 
 struct Attempt {
