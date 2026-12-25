@@ -383,6 +383,29 @@ test("documentation routing uses the actual merge and never skips embedded Markd
   assert.equal(mixed.status, 0, mixed.stderr);
   assert.match(mixed.stdout, /^release_replay=full$/m);
 
+  const baseOfBatch = git("rev-parse", "HEAD");
+  git("checkout", "-qb", "combined-scope");
+  for (const file of [
+    "Cargo.lock",
+    "crates/infra/bamboo-storage/src/v2/host_root_create.rs",
+    "crates/engine/bamboo-engine/src/session_app/child_session/planner_artifact.rs",
+    "crates/core/bamboo-domain/src/observer_subscription.rs",
+    "scripts/release-cargo-upload.cjs",
+  ]) fs.appendFileSync(path.join(directory, file), "batch change\n");
+  git("commit", "-qam", "combine five independent changes");
+  git("checkout", "-q", "main");
+  git("merge", "--no-ff", "-qm", "batch", "combined-scope");
+  const batch = classify(baseOfBatch, git("rev-parse", "HEAD"), "--github-output");
+  assert.equal(batch.status, 0, batch.stderr);
+  const outputs = Object.fromEntries(batch.stdout.trim().split("\n").map(line => line.split("=")));
+  assert.equal(outputs.docs_only, "false");
+  assert.equal(outputs.release_replay, "full");
+  assert.equal(outputs.cargo_preflight, "true");
+  assert.equal(outputs.observer_e2e, "true");
+  assert.deepEqual(JSON.parse(outputs.targeted_tests).sort(), [
+    "jiandu-registry", "observer-lint", "planner-lint", "release-cargo-isolation", "root-birth-lint",
+  ]);
+
   const manual = classify("--manual");
   assert.equal(manual.status, 0, manual.stderr);
   assert.match(manual.stdout, /^cargo_preflight=true$/m);
