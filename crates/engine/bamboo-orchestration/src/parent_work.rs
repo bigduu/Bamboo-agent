@@ -143,12 +143,10 @@ impl TeamOpportunity {
         Self::select(tasks, |_| {}).as_ref() == Some(self)
     }
 
-    /// Count the active owner once, alongside all ready leaves (not only
-    /// the preview). A local batch of the same width weakens the case for
-    /// prompting a split. It never changes readiness or proves completion.
-    pub fn warrants_parallel_hint(&self, local_reads: Option<usize>) -> bool {
-        let width = self.work.ready_count + usize::from(self.running_step.is_some());
-        width > 1 && local_reads != Some(width)
+    /// The plan can show independent work. A tool receipt alone cannot
+    /// establish which step was covered or whether it was completed.
+    pub fn warrants_advice(&self, orchestration_selected: bool) -> bool {
+        orchestration_selected || self.work.ready_count > 1 || self.running_step.is_some()
     }
 }
 
@@ -187,7 +185,7 @@ impl TeamSchedule {
             ready.insert(id.to_owned());
         })
         // A release can refresh an existing split, but cannot create work.
-        .filter(|item| orchestration_selected || item.warrants_parallel_hint(None));
+        .filter(|item| item.warrants_advice(orchestration_selected));
         // An unchanged pending leaf can first become parallel when another
         // step starts. Only suppress opportunities that were already eligible.
         if proposal.is_none() {

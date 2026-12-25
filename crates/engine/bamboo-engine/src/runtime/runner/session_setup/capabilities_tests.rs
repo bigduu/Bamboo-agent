@@ -765,35 +765,25 @@ fn team_advice_is_for_the_current_ready_plan_and_exact_callable_surface() {
 }
 
 #[test]
-fn team_advice_weighs_only_remaining_parallel_work() {
+fn successful_reads_do_not_prove_a_plan_has_no_remaining_work() {
     use bamboo_agent_core::{FunctionCall, Message, ToolCall};
     use bamboo_domain::{TaskItem, TaskList};
     let now = chrono::Utc::now();
     let mut session = Session::new("parent", "test");
-    let item = |id: &str| TaskItem {
-        id: id.into(),
-        ..Default::default()
-    };
     session.set_task_list(TaskList {
         session_id: session.id.clone(),
         created_at: now,
         updated_at: now,
         title: "private".into(),
-        items: vec![item("a"), item("b")],
+        items: ["a", "b"]
+            .map(|id| TaskItem {
+                id: id.into(),
+                ..Default::default()
+            })
+            .to_vec(),
     });
     let tools = [schema("Task", &[]), schema("SubAgent", &["chat"])];
-    let advised = |session: &Session| {
-        let mut cfg = config(2);
-        cfg.team_recheck = reconsider_team(session, &mut Default::default());
-        team_advisory(
-            session,
-            &cfg,
-            &tools,
-            &tools,
-            CapabilityLoadingMode::StickyFallback,
-        )
-        .is_some()
-    };
+    let read = |file: &str| json!({"file_path":std::env::temp_dir().join(file)});
     let call = |id: &str, name: &str, args: Value| ToolCall {
         id: id.into(),
         tool_type: "function".into(),
@@ -802,71 +792,53 @@ fn team_advice_weighs_only_remaining_parallel_work() {
             arguments: args.to_string(),
         },
     };
-    let receipt = |id: &str, name: &str, success: bool| {
-        let mut result = Message::tool_result_with_status(id, "", success);
-        result.metadata = Some(json!({"tool_name":name,"success":success}));
+    let receipt = |id: &str, name: &str, content: &str| {
+        let mut result = Message::tool_result(id, content);
+        result.metadata = Some(json!({"tool_name":name,"success":true}));
         result
     };
-    let left = std::env::temp_dir().join("left");
-    let right = std::env::temp_dir().join("right");
-    let batch = |last: Value, success: bool| {
-        let mut s = session.clone();
-        s.messages.extend([
-            Message::assistant(
-                "",
-                Some(vec![
-                    call(
-                        "plan",
-                        "Task",
-                        json!({"tasks":[{"content":"a"},{"content":"b"}]}),
-                    ),
-                    call("one", "Read", json!({"file_path":left})),
-                    call("two", "Read", last),
-                ]),
-            ),
-            receipt("one", "Read", true),
-            receipt("two", "Read", success),
-            receipt("plan", "Task", true),
-        ]);
-        s
-    };
-    let local = batch(json!({"file_path":right}), true);
-    assert!(
-        !advised(&local),
-        "do not suggest delegating the batch just read"
-    );
-    assert!(advised(&batch(json!({"file_path":right}), false)));
-    assert!(advised(&batch(json!({"file_path":left}), true)));
-    assert!(advised(&batch(json!({"file_path":right,"limit":3}), true)));
-    for invalid in [
-        receipt("one", "Read", true),
-        receipt("plan", "Task", false),
-        receipt("plan", "Read", true),
+    session.messages.extend([
+        Message::assistant(
+            "",
+            Some(vec![
+                call(
+                    "plan",
+                    "Task",
+                    json!({"tasks":[{"content":"a"},{"content":"b"}]}),
+                ),
+                call("one", "Read", read("left")),
+                call("two", "Read", read("right")),
+            ]),
+        ),
+        receipt("plan", "Task", "saved"),
+        receipt("one", "Read", "     1\tinput"),
+    ]);
+    // Directory entries and file lines have the same wire format. Even
+    // complete text does not assign the corresponding work to the parent.
+    for output in [
+        "",
+        "[Binary file omitted]",
+        "     1\tentry\n[TRUNCATED] More",
+        "     1\tentry/",
+        "     1\ttext",
     ] {
-        let mut incomplete = local.clone();
-        *incomplete.messages.last_mut().unwrap() = invalid;
-        assert!(advised(&incomplete));
+        session.messages.push(receipt("two", "Read", output));
+        let mut cfg = config(2);
+        let mut schedule = Default::default();
+        cfg.team_recheck = reconsider_team(&session, &mut schedule);
+        let note = team_advisory(
+            &session,
+            &cfg,
+            &tools,
+            &tools,
+            CapabilityLoadingMode::StickyFallback,
+        )
+        .expect("keep the one chance to suggest a real split");
+        assert!(note.contains("work left"));
+        assert!(output.is_empty() || !note.contains(output));
+        assert!(reconsider_team(&session, &mut schedule).is_none());
+        session.messages.pop();
     }
-    let mut larger = local.clone();
-    larger.task_list.as_mut().unwrap().items.push(item("c"));
-    assert!(advised(&larger));
-    let mut explicit = local.clone();
-    explicit.set_root_orchestration_prompt_enabled(true);
-    assert!(advised(&explicit));
-    let mut restricted = config(2);
-    restricted.team_recheck = reconsider_team(&explicit, &mut Default::default());
-    restricted.permission_mode = Some(PermissionMode::Plan);
-    assert!(team_advisory(
-        &explicit,
-        &restricted,
-        &tools,
-        &tools,
-        CapabilityLoadingMode::StickyFallback,
-    )
-    .is_none());
-    let mut fresh = local;
-    fresh.messages.push(Message::user("next"));
-    assert!(advised(&fresh));
 }
 
 #[test]
@@ -891,7 +863,25 @@ fn past_spawn_does_not_add_parallel_work_to_a_single_step() {
     let mut schedule = Default::default();
     assert!(reconsider_team(&session, &mut schedule).is_none());
     session.set_root_orchestration_prompt_enabled(true);
-    assert!(reconsider_team(&session, &mut schedule).is_some());
+    let mut cfg = config(2);
+    cfg.team_recheck = reconsider_team(&session, &mut schedule);
+    let tools = [schema("Task", &[]), schema("SubAgent", &["chat"])];
+    let advised = |session: &Session, cfg: &AgentLoopConfig| {
+        team_advisory(
+            session,
+            cfg,
+            &tools,
+            &tools,
+            CapabilityLoadingMode::StickyFallback,
+        )
+        .is_some()
+    };
+    assert!(advised(&session, &cfg));
+    cfg.permission_mode = Some(PermissionMode::Plan);
+    assert!(!advised(&session, &cfg));
+    cfg.permission_mode = None;
+    session.set_root_orchestration_prompt_enabled(false);
+    assert!(!advised(&session, &cfg));
 }
 
 #[test]
