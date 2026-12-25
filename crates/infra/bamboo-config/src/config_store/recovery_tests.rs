@@ -7,13 +7,13 @@ fn setup() -> (TempDir, AtomicJsonStore<Value>, Value) {
     let dir = TempDir::new().unwrap();
     let path = dir.path().join("mcp.json");
     let store = AtomicJsonStore::new(&path, 1).editable();
-    let current = json!({"mcpServers":{"extra":{"command":"fixture"}}});
+    let current = json!({"extra":{"command":"fixture"}});
     std::fs::write(&path, current.to_string()).unwrap();
     editable::observe_bytes(&path, &std::fs::read(&path).unwrap(), 17).unwrap();
     std::fs::write(
         store.file.backup_path(0),
         json!({
-            "schema_version":1, "revision":16, "data":{"mcpServers":{}}
+            "schema_version":1, "revision":16, "data":{}
         })
         .to_string(),
     )
@@ -38,12 +38,14 @@ fn copies(dir: &TempDir) -> usize {
 fn envelope_reader_cannot_fall_back_and_overwrite_an_observed_plain_section() {
     let (dir, store, current) = setup();
     let legacy = AtomicJsonStore::<Value>::new(store.path(), 1);
-    let loaded = legacy.load();
-    let rollback = legacy.commit(16, json!({"mcpServers":{}}), |_| Ok(()));
-    assert!(
-        loaded.is_err() && rollback.is_err(),
-        "legacy read {loaded:?}, write {rollback:?}"
-    );
+    let loaded = legacy.load().unwrap().unwrap();
+    assert_eq!((loaded.revision, &loaded.data), (17, &current));
+    assert!(!loaded.recovered_from_backup);
+    assert!(legacy.commit(16, json!({}), |_| Ok(())).is_err());
+    assert!(legacy.commit(17, json!({}), |_| Ok(())).is_err());
+    assert!(legacy
+        .commit_allowing_unversioned(17, json!({}), |_| Ok(()))
+        .is_err());
     assert_eq!(copies(&dir), 0);
     assert_eq!(store.load().unwrap().unwrap().data, current);
 }
@@ -52,7 +54,7 @@ fn envelope_reader_cannot_fall_back_and_overwrite_an_observed_plain_section() {
 fn compatible_writer_cannot_reset_the_observed_revision_to_zero() {
     let (dir, store, current) = setup();
     let legacy = AtomicJsonStore::<Value>::new(store.path(), 1);
-    let result = legacy.commit_allowing_unversioned(0, json!({"mcpServers":{}}), |_| Ok(()));
+    let result = legacy.commit_allowing_unversioned(0, json!({}), |_| Ok(()));
     assert!(result.is_err(), "legacy write {result:?}");
     let stored = store.load().unwrap().unwrap();
     assert_eq!((stored.revision, stored.data), (17, current));
@@ -80,7 +82,7 @@ fn concurrent_reloads_of_a_restored_section_keep_the_digest_and_notify_once_per_
     let path = store.path().to_owned();
     let live = LiveSection::open("mcp", store, Value::Null, |_| Ok(())).unwrap();
     let prior = std::fs::read(&path).unwrap();
-    std::fs::write(&path, br#"{"mcpServers":{}}"#).unwrap();
+    std::fs::write(&path, br#"{}"#).unwrap();
     assert!(matches!(
         live.reload(),
         ConfigSectionEvent::Changed { revision: 18, .. }
@@ -115,4 +117,96 @@ fn repair_after_syntax_damage_advances_past_the_plain_section_revision() {
         .unwrap();
     assert!(revision > 35, "repair reused revision {revision}");
     assert_eq!(copies(&dir), 1);
+}
+#[test]
+fn recorded_revision_survives_missing_primary_on_cold_start() {
+    let (dir, store, _) = setup();
+    editable::observe_bytes(store.path(), &std::fs::read(store.path()).unwrap(), 35).unwrap();
+    std::fs::remove_file(store.path()).unwrap();
+    let section = LiveSection::open("mcp", store, json!({}), |_| Ok(())).unwrap();
+    assert!(matches!(
+        section.commit(0, json!({})).unwrap(),
+        ConfigSectionEvent::Changed { revision: 36, .. }
+    ));
+    assert_eq!(copies(&dir), 0);
+}
+
+#[test]
+fn strict_reader_does_not_recover_over_an_unmarked_plain_primary() {
+    let (dir, store, current) = setup();
+    std::fs::remove_file(editable::state_path(store.path())).unwrap();
+    let legacy = AtomicJsonStore::<Value>::new(store.path(), 1);
+    assert!(legacy.load().is_err());
+    assert!(legacy.commit(16, json!({}), |_| Ok(())).is_err());
+    assert_eq!(copies(&dir), 0);
+    assert_eq!(store.load().unwrap().unwrap().data, current);
+}
+
+#[derive(Clone, Default)]
+struct Capture(Arc<Mutex<String>>);
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target().contains("config_store")
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut output = self.0.lock().unwrap();
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                output.push_str(&format!("{}={value:?} ", field.name()));
+            },
+        );
+    }
+}
+
+#[test]
+fn live_mcp_repair_audits_removals_against_the_retained_snapshot_without_exposing_entries() {
+    let (dir, store, _) = setup();
+    let path = store.path().to_owned();
+    let capture = Capture::default();
+    tracing::subscriber::with_default(capture.clone(), || {
+        // Other test threads may already have visited the same callsites
+        // with no active subscriber.
+        tracing::callsite::rebuild_interest_cache();
+        let store = AtomicJsonStore::<crate::McpSection>::new(&path, 1).editable();
+        let live =
+            LiveSection::open("mcp", store, crate::McpSection::default(), |_| Ok(())).unwrap();
+        assert_eq!(live.snapshot().data.0.servers[0].id, "extra");
+        std::fs::write(&path, br#"{"extra":{"command":"private-command"}}"#).unwrap();
+        assert!(matches!(
+            live.reload(),
+            ConfigSectionEvent::Changed { revision: 18, .. }
+        ));
+        std::fs::write(&path, b"{private-broken").unwrap();
+        assert!(matches!(
+            live.reload(),
+            ConfigSectionEvent::Invalid { revision: 18, .. }
+        ));
+        assert_eq!(live.snapshot().data.0.servers.len(), 1);
+        live.commit(18, crate::McpSection::default()).unwrap();
+    });
+    assert_eq!(copies(&dir), 1);
+    let logs = capture.0.lock().unwrap();
+    for expected in [
+        "reconciled editable configuration",
+        "mcp.json.corrupt.",
+        "trigger=Syntax",
+        "configuration repair committed",
+        "removed_entries=1",
+        "actor=",
+        "old_digest=",
+        "new_digest=",
+    ] {
+        assert!(logs.contains(expected), "missing {expected} in {logs}");
+    }
+    for private in ["private-command", "private-broken", "extra", "fixture"] {
+        assert!(!logs.contains(private));
+    }
 }

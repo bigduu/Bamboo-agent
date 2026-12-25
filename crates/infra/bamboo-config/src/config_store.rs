@@ -667,16 +667,14 @@ where
     {
         // A legacy reader must never infer revision zero or authorize a
         // backup repair once the section belongs to the editable facade.
-        if !self.editable {
-            recovery::guard_legacy(self.path())?;
-        }
+        let read_only = !self.editable && recovery::managed(self.path())?;
         let Some(primary) =
             crate::credential_migration::read_section_attestation_target(self.path())?
         else {
             return Ok(None);
         };
         let decode = |bytes: &[u8]| {
-            if compatible {
+            if compatible || read_only {
                 self.decode_compatible_document_bytes(bytes)
             } else {
                 self.decode_document_bytes(bytes)
@@ -693,6 +691,8 @@ where
                 data: document.data,
                 revision: if self.editable {
                     editable::observe_bytes(self.path(), &primary, document.revision)?
+                } else if read_only {
+                    editable::matching_revision(self.path(), &primary)?
                 } else {
                     document.revision
                 },
@@ -707,11 +707,19 @@ where
             Err(DocumentDecodeError::Store(primary_error)) => {
                 // Type/schema failures and rejected edits are not evidence of
                 // malformed bytes. Never replace valid settings with a backup.
+                if read_only {
+                    return Err(primary_error);
+                }
                 let quarantine_path = match &primary_error {
                     ConfigStoreError::Json(error) if error.is_syntax() || error.is_eof() => {
                         Some(self.file.quarantine_primary_locked(&primary, error)?)
                     }
-                    _ if self.editable => return Err(primary_error),
+                    _ if self.editable
+                        || (recovery::plain_section(self.path())
+                            && structurally_observed_revision(&primary).is_none()) =>
+                    {
+                        return Err(primary_error)
+                    }
                     _ => None,
                 };
                 for generation in 0..self.file.backup_generations {
@@ -1053,7 +1061,7 @@ where
                 self.revision_floor(stored)?.max(observed_revision_floor?)
             }
             Some(stored) => stored.revision,
-            None if repair_revision.is_some() => observed_revision_floor?,
+            None if self.editable || repair_revision.is_some() => observed_revision_floor?,
             None => 0,
         }
         .max(actual)
@@ -1093,13 +1101,34 @@ where
                     )?;
                 }
             }
+            let repairing = repair_revision.is_some()
+                || stored
+                    .as_ref()
+                    .is_some_and(|value| value.recovered_from_backup);
+            let before = if repairing {
+                // The selected backup can be older than the retained live
+                // configuration. Compare against what the user last saw.
+                let live = match authority {
+                    CommitAuthority::LiveSnapshot(value) => Some(value),
+                    _ => authority.retained_data(),
+                };
+                live.or_else(|| stored.as_ref().map(|s| &s.data))
+                    .map(serde_json::to_value)
+                    .transpose()?
+            } else {
+                expected_bytes
+                    .as_deref()
+                    .map(editable::contents)
+                    .transpose()?
+            };
             editable::install(&self.file, &output, revision, expected_bytes.as_deref())?;
-            if let Some(Ok(before)) = expected_bytes.as_deref().map(editable::contents) {
-                recovery::report_removals(self.path(), &before, &output, revision, "commit");
-            } else if let Some(stored) = stored.as_ref() {
-                if let Ok(before) = serde_json::to_value(&stored.data) {
-                    recovery::report_removals(self.path(), &before, &output, revision, "repair");
-                }
+            if repairing {
+                tracing::warn!(file = ?self.path().file_name(), actor = std::process::id(),
+                    expected_revision, revision, compared = before.is_some(), "configuration repair committed");
+            }
+            if let Some(before) = before {
+                let operation = if repairing { "repair" } else { "commit" };
+                recovery::report_removals(self.path(), &before, &output, revision, operation);
             }
         } else {
             self.commit_document_value_locked(revision, candidate_data, allow_unversioned)?;
@@ -1181,6 +1210,7 @@ where
         candidate_data: serde_json::Value,
         allow_unversioned_backup: bool,
     ) -> ConfigStoreResult<()> {
+        recovery::guard_legacy_write(self.path())?;
         let document = RevisionedDocument {
             schema_version: self.schema_version,
             revision,

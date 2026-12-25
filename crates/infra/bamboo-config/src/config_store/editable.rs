@@ -118,6 +118,15 @@ pub(super) fn last_revision(path: &Path) -> ConfigStoreResult<Option<u64>> {
     Ok(previous(path)?.map(|state| state.revision))
 }
 
+pub(super) fn matching_revision(path: &Path, bytes: &[u8]) -> ConfigStoreResult<u64> {
+    let state = previous(path)?
+        .ok_or_else(|| ConfigStoreError::Validation(recovery::WRONG_FORMAT.into()))?;
+    if state.digest != digest(&contents(bytes)?)? {
+        return Err(ConfigStoreError::Validation(recovery::WRONG_FORMAT.into()));
+    }
+    Ok(state.revision)
+}
+
 fn record(path: &Path, observation: &Observation) -> ConfigStoreResult<()> {
     AtomicFileStore::new(state_path(path))
         .sensitive(true)
@@ -172,8 +181,11 @@ fn observe(path: &Path, value: &Value, floor: u64, publishing: bool) -> ConfigSt
         if let Some(old) =
             previous.filter(|old| old.revision != revision || old.digest != state.digest)
         {
+            let old_digest = (old.digest.len() == 64
+                && old.digest.bytes().all(|b| b.is_ascii_hexdigit()))
+            .then_some(old.digest.as_str());
             tracing::info!(file = ?path.file_name(), actor = std::process::id(),
-                old_revision = old.revision, revision, old_digest = ?(old.digest.len() == 64 && old.digest.bytes().all(|b| b.is_ascii_hexdigit())).then_some(old.digest.as_str()),
+                old_revision = old.revision, revision, ?old_digest,
                 new_digest = %state.digest, publishing, "reconciled editable configuration");
         }
     }
