@@ -15,6 +15,8 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Queue a reviewed feature head for a normal dev merge and verify its release source on each dev push.
+
 - Publish scope-specific Ledger creation, update, and cancellation notices through the account stream (#3579).
 
 ### Changed

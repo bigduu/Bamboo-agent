@@ -30,6 +30,33 @@ The canonical feature driver runs the nine retained Planner artifact and
 recovery cases serially from its compiled default engine test binary.
 Test runs the two original API-only Clippy configurations for relevant changes.
 
+## Check a dev cut before release
+
+Use the [dev queue](../../CONTRIBUTING.md#coordinate-dev-updates) to land an
+independently reviewed feature. Every push to dev starts the read-only
+[Dev source workflow](../../.github/workflows/dev-source.yml). Its job summary
+records the merge, original CI run and attempt, PR, head, ordered parents and
+tested tree. A missing or failed check requires investigation. It creates no
+release ref, reserves no version and publishes nothing.
+
+```sh
+node scripts/dev-source.cjs check "$CUT_SHA"
+node scripts/dev-source.cjs latest
+```
+
+The first command verifies one commit against protected dev history.
+The second walks at most 25 first-parent commits from the current dev tip,
+rechecking the original evidence and the workflow contract at each eligible
+merge. Completion order of the background checks cannot move the selection
+backwards. Warnings identify skipped commits. If `behindBy` is positive,
+review the excluded changes before selecting that older source. If no
+source verifies, the command fails. Investigate inaccessible logs or an
+ambiguous run instead of guessing a SHA.
+
+Use `source`, `number` and `runId` as the cut SHA, feature PR and accepted CI
+run below. A verified source still requires publisher authorization, release
+version ordering and all normal build, signature and registry checks.
+
 ## Release: build the final artifacts
 
 Create `release/<SHA>` at the accepted `dev` commit and keep that source fixed.
