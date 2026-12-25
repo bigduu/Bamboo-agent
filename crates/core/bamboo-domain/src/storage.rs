@@ -240,7 +240,7 @@ impl DerivedSessionScope {
     }
 }
 
-/// A Go package regression and subsequent green rerun. Digests only. The
+/// A Go package regression and subsequent green rerun. Digests and a count only. The
 /// evidence key is independent of task names, branch and session lifetime.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -251,10 +251,19 @@ pub struct RepairCase {
     pub tests: [u8; 32],
     pub before: [u8; 32],
     pub after: [u8; 32],
+    /// Distinct source paths added, deleted or modified. Absent on legacy rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changed_files: Option<u16>,
     pub regression: [u8; 32],
     pub controls: [u8; 32],
     pub failed_call: [u8; 32],
     pub passed_call: [u8; 32],
+}
+
+impl RepairCase {
+    /// Each snapshot must include at least one test file within this cap.
+    pub const SNAPSHOT_FILE_LIMIT: u16 = 128;
+    pub const MAX_CHANGED_FILES: u16 = 2 * (Self::SNAPSHOT_FILE_LIMIT - 1);
 }
 
 /// A validated map result. Only the summarizer may combine these into a
@@ -302,6 +311,16 @@ pub trait Storage: Send + Sync {
         _case: RepairCase,
     ) -> std::io::Result<()> {
         Ok(())
+    }
+
+    /// Host-only evidence for this session generation and project. Backends
+    /// must exclude legacy observations without a source change count.
+    async fn load_repair_cases(
+        &self,
+        _scope: &DerivedSessionScope,
+        _project: &str,
+    ) -> std::io::Result<Vec<RepairCase>> {
+        Err(std::io::ErrorKind::Unsupported.into())
     }
 
     /// Optional derived data, isolated from session export and transcript reads.

@@ -66,15 +66,12 @@ impl EnvironmentLease {
         })
     }
 
-    /// Validate before any provider/tool boundary and return a Worker-local
-    /// canonical workspace path. A lease is an admission check, not a lock on
-    /// future filesystem changes during the run.
-    pub async fn validate(
-        &self,
-        provisioned_workspace: &str,
-        run: &RunSpec,
-    ) -> Result<PathBuf, &'static str> {
+    /// Check the complete portable authority before using any of its values
+    /// to prepare a checkout. Admission still requires `validate` on the result.
+    pub fn validate_run(&self, run: &RunSpec) -> Result<(), &'static str> {
         if self.version != 1
+            || self.actor_id.is_empty()
+            || self.activation_run_id.is_empty()
             || self.actor_id
                 != run
                     .logical_session
@@ -92,6 +89,84 @@ impl EnvironmentLease {
         {
             return Err("remote_environment_lease_invalid");
         }
+        Ok(())
+    }
+
+    /// Bound disk usage before materializing a local commit. Only regular
+    /// tracked files accepted by the snapshot inspector may be checked out.
+    pub async fn validate_cached_tree(
+        &self,
+        cache: &Path,
+        run: &RunSpec,
+    ) -> Result<(), &'static str> {
+        self.validate_run(run)?;
+        let prefix = git(cache, &["rev-parse", "--show-prefix"]).await?;
+        let prefix = git_text(&prefix)?.trim_end_matches('/');
+        if !prefix.is_empty() && prefix != self.workspace_relpath {
+            return Err("remote_environment_snapshot_mismatch");
+        }
+        let commit = git(
+            cache,
+            &[
+                "rev-parse",
+                "--verify",
+                "--end-of-options",
+                &format!("{}^{{commit}}", self.git_commit),
+            ],
+        )
+        .await
+        .map_err(|error| match error {
+            "remote_environment_git_inspection_failed" => {
+                "remote_environment_git_commit_unavailable"
+            }
+            _ => error,
+        })?;
+        if git_text(&commit)? != self.git_commit {
+            return Err("remote_environment_git_commit_unavailable");
+        }
+        let entries = git(cache, &["ls-tree", "--full-tree", "-rlz", &self.git_commit]).await?;
+        let mut total = 0u64;
+        for (i, entry) in entries
+            .split(|b| *b == 0)
+            .filter(|e| !e.is_empty())
+            .enumerate()
+        {
+            let entry =
+                std::str::from_utf8(entry).map_err(|_| "remote_environment_path_unsupported")?;
+            let (meta, name) = entry
+                .split_once('\t')
+                .ok_or("remote_environment_index_invalid")?;
+            if !valid_relpath(name) || name == "." {
+                return Err("remote_environment_path_unsupported");
+            }
+            let mut fields = meta.split_ascii_whitespace();
+            if !matches!(fields.next(), Some("100644" | "100755")) || fields.next() != Some("blob")
+            {
+                return Err("remote_environment_index_unsupported");
+            }
+            let size = fields
+                .nth(1)
+                .and_then(|n| n.parse::<u64>().ok())
+                .ok_or("remote_environment_index_invalid")?;
+            total = total
+                .checked_add(size)
+                .ok_or("remote_environment_snapshot_too_large")?;
+            if i >= MAX_TRACKED_FILES || total > MAX_TRACKED_BYTES {
+                return Err("remote_environment_snapshot_too_large");
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate before any provider/tool boundary and return a Worker-local
+    /// canonical workspace path. A lease is an admission check, not a lock on
+    /// future filesystem changes during the run.
+    pub async fn validate(
+        &self,
+        provisioned_workspace: &str,
+        run: &RunSpec,
+    ) -> Result<PathBuf, &'static str> {
+        self.validate_run(run)?;
         let snapshot = inspect(provisioned_workspace).await?;
         if snapshot.relpath != self.workspace_relpath
             || snapshot.git_commit != self.git_commit
@@ -127,7 +202,7 @@ async fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, &'static str> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
-    sanitize_git_environment(&mut command);
+    sanitize_git_environment(command.as_std_mut());
     let mut child = command
         .spawn()
         .map_err(|_| "remote_environment_git_unavailable")?;
@@ -159,7 +234,8 @@ async fn git(repo: &Path, args: &[&str]) -> Result<Vec<u8>, &'static str> {
     .map_err(|_| "remote_environment_git_inspection_timed_out")?
 }
 
-fn sanitize_git_environment(command: &mut Command) {
+/// Git inspection and detached worker checkouts must use only local objects.
+pub fn sanitize_git_environment(command: &mut std::process::Command) {
     // `git -C` does not override GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE or
     // injected GIT_CONFIG_COUNT/KEY_n/VALUE_n. Inspect exactly the configured
     // checkout, independent of the Bamboo process's own Git environment.
@@ -187,7 +263,12 @@ fn sanitize_git_environment(command: &mut Command) {
     ] {
         command.env_remove(name);
     }
-    command.env("GIT_OPTIONAL_LOCKS", "0");
+    command
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_ALLOW_PROTOCOL", "")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_NO_REPLACE_OBJECTS", "1");
 }
 
 fn git_text(bytes: &[u8]) -> Result<&str, &'static str> {
@@ -444,7 +525,7 @@ mod tests {
             .env("GIT_CONFIG_COUNT", "1")
             .env("GIT_CONFIG_KEY_0", "core.bare")
             .env("GIT_CONFIG_VALUE_0", "true");
-        sanitize_git_environment(&mut polluted);
+        sanitize_git_environment(polluted.as_std_mut());
         let observed = polluted.output().await.unwrap();
         assert!(observed.status.success());
         assert_eq!(

@@ -62,6 +62,8 @@ class Comparison(unittest.TestCase):
             self.assertEqual(pairs[side]["normal_passes"], normal)
         self.assertEqual(pairs["passes"]["delta"], 3)
         self.assertEqual(pairs["normal_passes"]["delta"], -2)
+        self.assertEqual(pairs["baseline"]["other_abnormal_passes"], 1)
+        self.assertEqual(pairs["candidate"]["other_abnormal_passes"], 0)
         self.assertEqual(len(pairs["passes"]["gains"]), 10)
         self.assertEqual(len(pairs["passes"]["losses"]), 7)
         self.assertEqual(pairs["normal_pass_to_passing_timeout"], [
@@ -93,6 +95,43 @@ class Comparison(unittest.TestCase):
         self.assertIsNone(report["paired"])
         self.assertIsNone(report["full"]["baseline"]["pass_rate"])
         self.assertEqual(report["full"]["candidate"]["pass_rate"], 0)
+
+    def test_invalid_reward_with_a_numeric_score_never_counts(self):
+        header = [*HEADER, "old_reward_valid", "new_reward_valid"]
+        rows = [
+            ["a", *FAIL, *PASS, "false", "true", "false"],
+            ["b", *FAIL, *PASS, "false", "false", "true"],
+        ]
+        report = self.compare(rows, header)
+        self.assertIsNone(report["paired"])
+        self.assertEqual(report["full"]["baseline"]["invalid_reward_tasks"], ["b"])
+        self.assertEqual(report["full"]["candidate"]["invalid_reward_tasks"], ["a"])
+        self.assertEqual(report["full"]["candidate"]["infra_tasks"], [])
+        self.assertEqual(report["full"]["candidate"]["graded"], 1)
+        self.assertEqual(report["full"]["baseline"]["graded"], 1)
+        for invalid in ("", "yes", "1"):
+            self.compare([[*rows[0][:-1], invalid]], header, expect_error=True)
+        self.compare([["a", *INFRA, *PASS, "false", "true", "true"]], header, expect_error=True)
+
+    def test_repeat_distinguishes_trials_of_one_task(self):
+        header = [*HEADER, "repeat", "new_reward_valid"]
+        rows = [
+            ["a", *FAIL, *PASS, "true", "1", "true"],
+            ["a", *PASS, *FAIL, "false", "2", "true"],
+            ["a", *FAIL, *PASS, "false", "3", "false"],
+        ]
+        report = self.compare(rows, header)
+        self.assertEqual(report, self.compare(reversed(rows), header))
+        self.assertEqual(report["schema_version"], 2)
+        self.assertEqual((report["tasks"], report["trials"]), (1, 3))
+        paired = report["paired"]
+        self.assertEqual((paired["tasks"], paired["trials"]), (1, 2))
+        self.assertEqual(paired["candidate"]["pass_rate"], 0.5)
+        self.assertEqual(paired["passes"]["gains"], [{"task": "a", "repeat": "1"}])
+        self.assertEqual(paired["passes"]["losses"], [{"task": "a", "repeat": "2"}])
+        self.assertEqual(paired["candidate"]["retried_tasks"], paired["passes"]["gains"])
+        for repeat in ("1", " 1 ", "", " "):
+            self.compare([*rows, [*rows[0][:-2], repeat, "true"]], header, expect_error=True)
 
     def test_reversing_runs_reverses_the_two_deltas(self):
         run = self.run_cli(ARCHIVE, "--baseline", "dev", "--candidate", "bash")

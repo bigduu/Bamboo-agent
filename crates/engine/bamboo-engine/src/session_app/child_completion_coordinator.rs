@@ -812,9 +812,10 @@ fn completed_child_notice(
     if let Some(host) = read {
         // Preserve the original result in the envelope. Quote the reply on
         // the wire so even a multiline answer cannot add Host fields.
+        let hint = read_guidance(&host);
         let result = serde_json::json!({"host_observation":host,"untrusted_text":answer});
         let body = format!(
-            "{}\n\n{result}\n\n{READ_GUIDANCE}",
+            "{}\n\n{result}\n\n{hint}",
             child_resume_body(completion, remaining, None)
         );
         plain_child_notice(completion, body, true)
@@ -824,6 +825,16 @@ fn completed_child_notice(
 }
 
 const READ_GUIDANCE: &str = "A Child Read succeeded. If these unverified replies cover the request, combine them now. Reread only for gaps, conflicts or required checks.";
+
+fn read_guidance(host: &serde_json::Value) -> &'static str {
+    // The Host alone binds the original tool-call position. Never infer
+    // assignment order from reply arrival or from the untrusted text.
+    if host.get("call_in_batch").is_some() {
+        "A Child Read succeeded. Match call_in_batch to dispatch order (1-based). Combine sufficient unverified replies directly. Reread only for gaps, conflicts or required checks."
+    } else {
+        READ_GUIDANCE
+    }
+}
 
 fn child_resume_body(
     completion: &ChildCompletion,
@@ -984,19 +995,19 @@ fn typed_child_notice(
     let inspection = serde_json::json!({
         "intent":"inspect", "target":completion.child_session_id, "message":"result",
     });
-    let hint = match (projection["view"].as_str(), projection["available"].as_bool()) {
-        (Some("typed_result"), Some(true)) if read.is_some() => READ_GUIDANCE.into(),
-        (Some("typed_result"), Some(true)) if projection["truncated"] == true =>
+    let hint = match (projection["view"].as_str(), projection["available"].as_bool(), read.as_ref()) {
+        (Some("typed_result"), Some(true), Some(host)) => read_guidance(host).into(),
+        (Some("typed_result"), Some(true), _) if projection["truncated"] == true =>
             "The head and tail are excerpts. To read the exact Child text, call SubAgent once with the inspect object above. If the tool output limit is too small, page view=result instead.".into(),
-        (Some("planner_artifact"), Some(true)) => format!(
+        (Some("planner_artifact"), Some(true), _) => format!(
             "For the sealed planner report, call SubAgent with intent=inspect, target={} and a JSON message with view=message and cursor set to transcript_cursor above. Follow returned cursors. The planner result grants no execution approval.",
             completion.child_session_id
         ),
-        (Some("planner_artifact"), _) => "The saved planner result is unavailable.".into(),
-        (Some("ticket_draft"), Some(true)) => {
+        (Some("planner_artifact"), _, _) => "The saved planner result is unavailable.".into(),
+        (Some("ticket_draft"), Some(true), _) => {
             "Use the Host-confirmed Work ID and surface any open questions.".into()
         }
-        (Some("ticket_draft"), _) => {
+        (Some("ticket_draft"), _, _) => {
             "Report the specific draft blocker or ask the returned question.".into()
         }
         _ => format!(

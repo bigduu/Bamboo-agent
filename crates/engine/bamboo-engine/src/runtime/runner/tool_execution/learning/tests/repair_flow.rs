@@ -113,60 +113,104 @@ async fn repair_rejects_impostors_missing_receipts_and_scope_changes() {
     assert!(!file.exists());
 }
 
+async fn native_run(
+    f: &Fixture,
+    s: &Session,
+    learning: &mut Learning,
+    correct: bool,
+) -> (String, bool) {
+    let tools = bamboo_tools::BuiltinToolExecutor::new();
+    source(f, correct);
+    let call = call();
+    let attempt = Learning::begin_repair(s, &f.config, &Owner(true), &call)
+        .await
+        .unwrap();
+    let ctx = ToolExecutionContext {
+        session_id: Some(&s.id),
+        bypass_permissions: true,
+        ..ToolExecutionContext::none(&call.id)
+    };
+    let result = with_start_observer(
+        Some(attempt.clone()),
+        bamboo_agent_core::tools::with_executing_session_caller(
+            Some(Arc::new(SessionCallerReference::from(s))),
+            tools.execute_with_context(&call, ctx),
+        ),
+    )
+    .await
+    .unwrap();
+    let raw: Value = serde_json::from_str(&result.result).unwrap();
+    assert_eq!(raw["exit_code"], i32::from(!correct), "{raw}");
+    let mut outcome = reply(
+        "exec_command",
+        serde_json::from_str(&call.function.arguments).unwrap(),
+        Value::Null,
+    );
+    outcome.result = Ok(result);
+    let saved = learning
+        .finish_repair(s, &f.config, &Owner(true), attempt, &outcome)
+        .await;
+    (call.id, saved.is_some())
+}
+
+#[tokio::test]
+#[ignore = "requires local Go and the native shell"]
+async fn repair_native_shell_rejects_changed_test_even_after_real_fix() {
+    let (f, s, file) = fixture().await;
+    let mut learning = Learning::default();
+    assert!(native_run(&f, &s, &mut learning, false).await.1);
+    let test = f.source.0.join("app_test.go");
+    let contents = std::fs::read_to_string(&test).unwrap();
+    std::fs::write(test, format!("{contents}\n// edited after the failure")).unwrap();
+    assert!(!native_run(&f, &s, &mut learning, true).await.1);
+    assert!(!file.exists());
+}
+
 #[tokio::test]
 #[ignore = "requires local Go and the native shell"]
 async fn repair_native_shell_retries_and_restart() {
-    let (f, s, file) = fixture().await;
-    let tools = bamboo_tools::BuiltinToolExecutor::new();
+    use bamboo_domain::storage::DerivedSessionScope;
+    use sha2::{Digest, Sha256};
+    let digest = |id: &str| <[u8; 32]>::from(Sha256::digest(id.as_bytes()));
+    let (mut f, s, file) = fixture().await;
     let mut learning = Learning::default();
-    with_repair_writer(async {
+    let calls = with_repair_writer(async {
+        let mut calls = Vec::new();
         for (n, correct) in [true, false, true, false, true].into_iter().enumerate() {
-            source(&f, correct);
-            let call = call();
-            let attempt = Learning::begin_repair(&s, &f.config, &Owner(true), &call)
-                .await
-                .unwrap();
-            let ctx = ToolExecutionContext {
-                session_id: Some(&s.id),
-                bypass_permissions: true,
-                ..ToolExecutionContext::none(&call.id)
-            };
-            let result = with_start_observer(
-                Some(attempt.clone()),
-                bamboo_agent_core::tools::with_executing_session_caller(
-                    Some(Arc::new(SessionCallerReference::from(&s))),
-                    tools.execute_with_context(&call, ctx),
-                ),
-            )
-            .await
-            .unwrap();
-            let raw: Value = serde_json::from_str(&result.result).unwrap();
-            assert_eq!(raw["exit_code"], i32::from(!correct), "{raw}");
-            let mut outcome = reply(
-                "exec_command",
-                serde_json::from_str(&call.function.arguments).unwrap(),
-                Value::Null,
-            );
-            outcome.result = Ok(result);
-            let saved = learning
-                .finish_repair(&s, &f.config, &Owner(true), attempt, &outcome)
-                .await;
-            assert_eq!(saved.is_some(), n != 0, "{raw}");
+            let (id, saved) = native_run(&f, &s, &mut learning, correct).await;
+            assert_eq!(saved, n != 0);
+            calls.push(id);
             if n < 2 {
                 assert!(!file.exists());
             }
         }
+        calls
     })
     .await;
     assert!(file.exists());
-    let home = f._tmp.path().join("home");
-    assert_after_reopen(f, s, file, home).await;
-}
-
-async fn assert_after_reopen(mut f: Fixture, s: Session, file: PathBuf, home: PathBuf) {
     f.config.storage.take();
-    let store = SessionStoreV2::new(home).await.unwrap();
-    assert!(store.load_session(&s.id).await.unwrap().is_some());
+    let store = SessionStoreV2::new(f._tmp.path().join("home"))
+        .await
+        .unwrap();
+    let current = store.load_session(&s.id).await.unwrap().unwrap();
+    let scope = DerivedSessionScope::for_session(&current).unwrap();
+    let cases = store
+        .load_repair_cases(&scope, f.project.as_str())
+        .await
+        .unwrap();
+    assert_eq!(cases.len(), 1);
+    let case = &cases[0];
+    assert_eq!(case.changed_files, Some(1));
+    assert_ne!(case.before, case.after);
+    assert_eq!(case.task, digest(&s.messages.last().unwrap().id));
+    assert_eq!(case.section, Some(digest("first")));
+    assert_eq!(case.failed_call, digest(&calls[1]));
+    assert_eq!(case.passed_call, digest(&calls[2]));
+    assert_eq!(case.regression, digest("TestWhitespace"));
+    assert_eq!(
+        case.controls,
+        <[u8; 32]>::from(Sha256::digest(digest("TestInvalid")))
+    );
     let text = std::fs::read_to_string(&file).unwrap();
     let records: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(records["records"].as_array().unwrap().len(), 1);

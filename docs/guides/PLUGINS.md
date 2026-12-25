@@ -58,6 +58,15 @@ Nova registers the `nova` desktop MCP server. Bamboo's managed host declines a n
 planned update while MCP servers are configured, including Nova. The immediate
 update path retains its own readiness checks.
 
+For one-shot `bamboo -p` runs, local service startup and first installs share
+a wait of up to 10 seconds before the first model request. Installed plugins
+refresh in the background. For jobs that do not need plugins on the first
+turn, set `BAMBOO_PLUGIN_STARTUP=background` to start even first installs in
+the background. A short run can exit before a download finishes. Bamboo
+cancels pending downloads on exit, drains active installation transactions,
+and retries missing plugins on the next startup. Leave the variable unset
+if you need Jiandu or Nova on the first turn.
+
 Set `BAMBOO_PLUGIN_OFFLINE=1` to skip automatic installation. Removing an
 official plugin records that choice across restarts. An explicit successful
 reinstallation clears it. Older servers did not record removals.
@@ -149,7 +158,7 @@ bamboo plugin install "npm:@bigduu/nova@$NOVA_VERSION"
 bamboo plugin install "npm:@bigduu/jiandu-plugin@$JIANDU_VERSION"
 ```
 
-`install` fails if the plugin id is already installed — use [`update`](#update)
+`install` fails if the plugin id is already installed — use [`update`](#list-update-remove)
 for that. Local sources (`local_dir`/`local_archive`) install unconditionally;
 `url` sources go through the trust model below.
 

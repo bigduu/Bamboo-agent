@@ -505,6 +505,32 @@ pub struct ResolvedSchedulablePlacement {
     pub requirements: Option<bamboo_config::OperatorPlacementRequirements>,
 }
 
+type SubscriptionReaders = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+
+/// A broker owns one subscription per parent mailbox. Roles, credentials
+/// and selected workers can differ while sharing that same reader.
+#[derive(Default)]
+struct RemoteSubscriptions {
+    readers: std::sync::Mutex<SubscriptionReaders>,
+}
+
+impl RemoteSubscriptions {
+    fn reader(
+        &self,
+        endpoint: &str,
+        parent: &str,
+    ) -> Result<Arc<tokio::sync::Mutex<()>>, AgentError> {
+        let broker = url::Url::parse(endpoint).map_err(|_| remote_broker_unavailable())?;
+        let key = (broker.origin().ascii_serialization(), parent.to_owned());
+        // The runner's fixed configuration bounds the number of keys.
+        let mut readers = self
+            .readers
+            .lock()
+            .map_err(|_| remote_broker_unavailable())?;
+        Ok(readers.entry(key).or_default().clone())
+    }
+}
+
 #[derive(Clone)]
 struct ScopedPlacementRoute {
     endpoint: String,
@@ -1508,8 +1534,7 @@ pub struct ActorChildRunner {
     /// `wss://` connect, no spawn, no pool, no kill) instead of the local
     /// subprocess + warm-pool path. Empty (the default) = all-local behavior.
     remote_placements: HashMap<String, ResolvedRemotePlacement>,
-    /// Fixed parent mailbox subscription has exactly one in-process owner.
-    strict_remote_subscription: tokio::sync::Mutex<()>,
+    remote_subscriptions: RemoteSubscriptions,
     /// Roles routed to a REGISTRY-SCHEDULED worker (#181, P2b), keyed by sub-agent
     /// role. A role present here (AND not already in `remote_placements`, which
     /// wins) routes through the dedicated SCHEDULABLE branch in
@@ -1771,7 +1796,7 @@ impl ActorChildRunner {
             approval_reviewer: None,
             escalation_bridge: Arc::new(std::sync::Mutex::new(None)),
             remote_placements: HashMap::new(),
-            strict_remote_subscription: tokio::sync::Mutex::new(()),
+            remote_subscriptions: RemoteSubscriptions::default(),
             schedulable_placements: HashMap::new(),
             pool_decisions: Default::default(),
             codex_run_tokens: None,
@@ -2487,33 +2512,39 @@ impl ActorChildRunner {
                     .schedulable_placements
                     .get(&spec.identity.role)
                     .ok_or_else(remote_broker_unavailable)?;
-                let parent = placement
-                    .broker_parent
-                    .as_ref()
-                    .ok_or_else(remote_broker_unavailable)?;
-                Ok(Some(ScopedPlacementRoute {
-                    endpoint: placement.endpoint.clone(),
-                    token: placement
-                        .token
-                        .clone()
-                        .ok_or_else(remote_broker_unavailable)?,
-                    ca_cert_file: placement
-                        .ca_cert_file
-                        .clone()
-                        .ok_or_else(remote_broker_unavailable)?,
-                    parent: bamboo_subagent::AgentRef {
-                        session_id: parent.parent_mailbox.clone(),
-                        role: Some(parent.parent_role.clone()),
-                    },
-                    worker_role: placement.pool.clone(),
-                    pinned_mailbox: None,
-                    requirements: placement
-                        .requirements
-                        .clone()
-                        .ok_or_else(remote_broker_unavailable)?,
-                }))
+                Self::pool_route(placement).map(Some)
             }
         }
+    }
+
+    fn pool_route(
+        placement: &ResolvedSchedulablePlacement,
+    ) -> Result<ScopedPlacementRoute, AgentError> {
+        let parent = placement
+            .broker_parent
+            .as_ref()
+            .ok_or_else(remote_broker_unavailable)?;
+        Ok(ScopedPlacementRoute {
+            endpoint: placement.endpoint.clone(),
+            token: placement
+                .token
+                .clone()
+                .ok_or_else(remote_broker_unavailable)?,
+            ca_cert_file: placement
+                .ca_cert_file
+                .clone()
+                .ok_or_else(remote_broker_unavailable)?,
+            parent: bamboo_subagent::AgentRef {
+                session_id: parent.parent_mailbox.clone(),
+                role: Some(parent.parent_role.clone()),
+            },
+            worker_role: placement.pool.clone(),
+            pinned_mailbox: None,
+            requirements: placement
+                .requirements
+                .clone()
+                .ok_or_else(remote_broker_unavailable)?,
+        })
     }
 
     async fn select_scoped_worker(
@@ -2527,6 +2558,14 @@ impl ActorChildRunner {
     ) -> Result<String, AgentError> {
         if let Some(mailbox) = &route.pinned_mailbox {
             return Ok(mailbox.clone());
+        }
+        if let Some(config) = &self.live_provider_config {
+            let current = config.read().await;
+            attempt.paused = super::pool_decision::PausedWorkers::from_config(
+                &current,
+                &route.endpoint,
+                &route.worker_role,
+            );
         }
         let mut query = route.query().await?;
         let now = chrono::Utc::now();
@@ -2556,6 +2595,31 @@ impl ActorChildRunner {
 
 #[async_trait]
 impl ExternalChildRunner for ActorChildRunner {
+    async fn observes_pool_worker(&self, id: &str, pool: &str) -> bool {
+        for (role, placement) in &self.schedulable_placements {
+            if placement.pool != pool || self.remote_placements.contains_key(role) {
+                continue;
+            }
+            let Ok(route) = Self::pool_route(placement) else {
+                continue;
+            };
+            let Ok(mut query) = route.query().await else {
+                continue;
+            };
+            let Ok(mailboxes) = query.list_connected(pool).await else {
+                continue;
+            };
+            for mailbox in mailboxes {
+                if let Ok(Some(host)) = query.observe_host_capacity(&mailbox, pool).await {
+                    if host.host_ref == id {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
     fn pool_bindings(&self) -> Option<std::collections::BTreeMap<String, String>> {
         use super::runtime::valid_placement_identifier;
         let mut bindings = std::collections::BTreeMap::new();
@@ -3311,6 +3375,19 @@ impl ExternalChildRunner for ActorChildRunner {
                 executor_mapping,
             });
 
+        // Queue for the reader before charging a global permit, otherwise
+        // waiters on one parent can starve unrelated routes.
+        let _remote_subscription = if let Some(route) = strict_remote {
+            let reader = self
+                .remote_subscriptions
+                .reader(&route.endpoint, &route.parent.session_id)?;
+            Some(tokio::select! { biased;
+                _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                guard = reader.lock_owned() => guard,
+            })
+        } else {
+            None
+        };
         // Backpressure: hold a concurrency slot for the lifetime of the *run*
         // (cancellation still proceeds — the cancel branch in drive() runs while
         // we hold the permit). Released when this fn returns, i.e. once the worker
@@ -3326,15 +3403,6 @@ impl ExternalChildRunner for ActorChildRunner {
                 .await
                 .map_err(|_| AgentError::LLM("actor concurrency limiter closed".into()))?
         };
-        let _remote_subscription = if strict_remote.is_some() {
-            Some(tokio::select! { biased;
-                _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
-                guard = self.strict_remote_subscription.lock() => guard,
-            })
-        } else {
-            None
-        };
-
         // Bamboo-as-provider credentials are minted at the activation boundary,
         // after backpressure admits the run and never at worker provisioning.
         // This is load-bearing for warm workers: a parked process must never
@@ -4004,6 +4072,31 @@ impl ExternalChildRunner for ActorChildRunner {
             }
             let mut run_send_invoked = false;
             let dispatch = async {
+                // Serialize final admission with publication of a new live config.
+                // The guard covers only the delivery receipt, never execution.
+                let _publication = if let (Some(config), Some(attempt), Some(lease)) = (
+                    &self.live_provider_config,
+                    decision.as_mut(),
+                    active_lease.as_ref(),
+                ) {
+                    let current = tokio::select! { biased;
+                        _ = cancel_token.cancelled() => return Err(AgentError::Cancelled),
+                        guard = config.read() => guard,
+                    };
+                    if super::pool_decision::PausedWorkers::from_config(
+                        &current,
+                        &lease.route.endpoint,
+                        &lease.route.worker_role,
+                    )
+                    .contains(&lease.host_ref, &lease.mailbox)
+                    {
+                        attempt.reject(bamboo_domain::PlacementBlocker::Paused);
+                        return Err(remote_broker_unavailable());
+                    }
+                    Some(current)
+                } else {
+                    None
+                };
                 if let Some(activation) = plain_activation
                     .as_ref()
                     .filter(|activation| !activation.initial_inputs.is_empty())
@@ -9604,6 +9697,8 @@ fn remote_environment_error_code(value: &str) -> Option<&'static str> {
         "remote_environment_snapshot_mismatch",
         "remote_environment_checkout_not_clean",
         "remote_environment_checkout_unsupported",
+        "remote_environment_git_commit_unavailable",
+        "remote_environment_checkout_capacity",
         "remote_environment_workspace_unavailable",
         "remote_environment_workspace_outside_git_root",
         "remote_environment_path_unsupported",

@@ -9,7 +9,11 @@ const ASK: &str = "Return JSON only.";
 const FENCED: &str = "```json\n{\"private_record\":42}\n```";
 const RAW: &str = r#"{"private_record":42}"#;
 
-fn exchange(session: &mut Session, request: &str, reply: &str) {
+pub(in crate::handlers::agent::chat::corrections) fn exchange(
+    session: &mut Session,
+    request: &str,
+    reply: &str,
+) {
     let input = SessionMessageEnvelope::user_input(&session.id, request)
         .with_root_chat_prompt("private context".into())
         .unwrap()
@@ -22,7 +26,10 @@ fn exchange(session: &mut Session, request: &str, reply: &str) {
     session.add_message(answer);
 }
 
-async fn fixture(root: &std::path::Path, store: MemoryStore) -> (web::Data<AppState>, Session) {
+pub(in crate::handlers::agent::chat::corrections) async fn fixture(
+    root: &std::path::Path,
+    store: MemoryStore,
+) -> (web::Data<AppState>, Session) {
     let mut state = AppState::new_with_memory_store(root.join("host"), store.clone())
         .await
         .unwrap();
