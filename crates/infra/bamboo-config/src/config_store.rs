@@ -4922,9 +4922,11 @@ mod tests {
     #[test]
     fn watcher_coalesces_atomic_rename_and_ignores_self_write() {
         let dir = TempDir::new().unwrap();
-        let path = dir.path().join("example.json");
+        // Exercise a real section so the same coalescing contract applies
+        // when macOS delivers the edit via periodic reconciliation.
+        let path = dir.path().join("tools-skills.json");
         let watcher = ConfigDirectoryWatcher::watch(dir.path(), Duration::from_millis(50)).unwrap();
-        let temp = dir.path().join(".example.json.editor-tmp");
+        let temp = dir.path().join(".tools-skills.json.editor-tmp");
         std::fs::write(&temp, b"{}\n").unwrap();
         std::fs::rename(temp, &path).unwrap();
         let changed = watcher.recv_timeout(Duration::from_secs(2)).unwrap();
