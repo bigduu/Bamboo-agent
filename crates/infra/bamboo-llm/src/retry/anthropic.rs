@@ -55,6 +55,14 @@ where
         result = drive_anthropic_initial(config, budget, &build, None).await;
     }
     cancellation.completed = true;
+    if let Ok(response) = &result {
+        super::offer_stream_retry(
+            &response.response,
+            budget.deadline,
+            budget.attempts.load(Ordering::Relaxed),
+            budget.max_attempts,
+        );
+    }
     result
 }
 

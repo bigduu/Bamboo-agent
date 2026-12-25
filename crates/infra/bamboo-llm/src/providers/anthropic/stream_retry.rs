@@ -11,8 +11,7 @@ fn transient(status: u16) -> Option<StatusCode> {
 
 /// Interpret the error envelope at the parser boundary. Never search serialized
 /// assistant output or an arbitrary error string for a bare three-digit number.
-pub(super) fn transient_status(data: &str) -> Option<StatusCode> {
-    let envelope: Value = serde_json::from_str(data).ok()?;
+pub(super) fn transient_status(envelope: &Value) -> Option<StatusCode> {
     if envelope.get("type").is_some_and(|t| t != "error") {
         return None;
     }
@@ -39,13 +38,21 @@ pub(super) fn transient_status(data: &str) -> Option<StatusCode> {
         },
         value => Some(transient(value.as_u64()?.try_into().ok()?)?),
     };
+    let mut reported = None;
     for field in ["status", "status_code", "http_status"] {
-        if let Some(value) = error.get(field) {
-            return transient(match value.as_str() {
+        for value in [error.get(field), envelope.get(field)]
+            .into_iter()
+            .flatten()
+        {
+            let status = transient(match value.as_str() {
                 Some(s) => s.parse().ok()?,
                 None => value.as_u64()?.try_into().ok()?,
-            });
+            })?;
+            reported.get_or_insert(status);
         }
+    }
+    if reported.is_some() {
+        return reported;
     }
     let message = error.get("message").and_then(Value::as_str).unwrap_or("");
     if let Some((_, tail)) = message.split_once("HTTP_STATUS/") {

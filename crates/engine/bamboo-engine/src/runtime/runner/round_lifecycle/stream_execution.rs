@@ -3622,6 +3622,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .stream_retry_permit()
         .filter(|_| completion.allows_private_stream_retry());
     timeout_context.stage_initial_reasoning = fresh_permit.is_some();
+    timeout_context.stream_diagnostics = Some(completion.clone());
     let permit = fresh_permit
         .as_deref()
         .or_else(|| resume.map(|retry| retry.permit.as_ref()));
@@ -3630,7 +3631,6 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         timeout_context.allocate_private_wait(
             permit.remaining().min(available),
             std::time::Duration::from_millis(super::LLM_RETRY_BASE_DELAY_MS),
-            fresh_permit.as_ref().map(|_| completion.clone()),
         );
     }
     if provider_manages_retry_budget {
