@@ -109,6 +109,7 @@ pub(crate) fn plugin_scope() -> impl HttpServiceFactory {
 /// hard-deleted.
 fn ledger_scope() -> impl HttpServiceFactory {
     web::scope("/ledger")
+        .route("/todos", web::get().to(agent::ledger::todos))
         .route("/records", web::get().to(agent::ledger::list_records))
         .route("/records", web::post().to(agent::ledger::upsert_record))
         .route(
