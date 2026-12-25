@@ -172,6 +172,7 @@ impl Archive {
         Ok(ExecSessionResult {
             assumption_check: None,
             session_id: None,
+            stdin_writable: None,
             command_id: command,
             status: "completed",
             exit_code: Some(0),

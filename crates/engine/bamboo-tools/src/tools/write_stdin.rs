@@ -41,7 +41,7 @@ impl Tool for WriteStdinTool {
     }
 
     fn description(&self) -> &str {
-        "Continue a process started by this session's exec_command using its returned session_id. Omit chars or pass an empty string to wait up to yield_time_ms and read new output and status. Silence and exit_observed are advisory. Use terminal status and exit code to verify completion. If still running, decide whether to wait again, investigate, or stop it. Nonempty chars sends exact bytes to the interactive pipe, eof=true closes it, and a lone Ctrl-C (\\u0003) stops the process. When exec_command returns output_log, use output_offset with its session_id to read the retained log without advancing the regular output cursor."
+        "Continue a process started by this session's exec_command using its returned session_id. Omit chars or pass an empty string to wait up to yield_time_ms and read new output and status. Silence and exit_observed are advisory. Use terminal status and exit code to verify completion. If still running, decide whether to wait again, investigate, or stop it. When stdin_writable=true, nonempty chars sends exact bytes and eof=true closes the input pipe. Polling remains available after EOF. A lone Ctrl-C (\\u0003) stops the process. When exec_command returns output_log, use output_offset with its session_id to read the retained log without advancing the regular output cursor."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
