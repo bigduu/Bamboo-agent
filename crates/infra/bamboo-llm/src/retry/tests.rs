@@ -43,11 +43,14 @@ async fn stream_retry_permit_shares_the_original_deadline_and_single_send() {
         })
         .await
         .unwrap();
-    let fallback = valid
-        .clone()
-        .scope(async { claim_physical_request() })
-        .await;
+    let blocked = Arc::new(InitialHttpRetryObserver::default());
+    let fallback = observe_initial_http_retries(
+        blocked.clone(),
+        valid.scope(async { claim_physical_request() }),
+    )
+    .await;
     assert!(matches!(fallback, Err(LLMError::RequestFailed(_))));
+    assert_eq!(blocked.retry_counts(), (0, true));
 }
 
 /// Fast retry config so tests stay deterministic and quick.

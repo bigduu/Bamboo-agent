@@ -333,6 +333,7 @@ pub(super) fn claim_physical_request() -> Result<(), LLMError> {
         })
         .unwrap_or(false)
     {
+        retry_exhausted();
         return Err(LLMError::RequestFailed(
             "stream retry send budget exhausted".into(),
         ));
