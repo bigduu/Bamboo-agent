@@ -25,6 +25,7 @@ const MAX_STREAM_FRAMES: usize = 65_536;
 pub(crate) const MAX_BODY_BYTES: usize = 1024 * 1024;
 const MAX_REQUEST_TIME: Duration = Duration::from_secs(60);
 const SESSION_CATEGORY_SUGGESTION: &str = "session_category_suggestion";
+const CORRECTION_INTENT: &str = "correction_intent";
 
 tokio::task_local! {
     static WORK_TEXT: Dispatch;
@@ -250,6 +251,25 @@ pub async fn session_category_suggestion(
     provider: &dyn LLMProvider,
     request: Request<'_>,
 ) -> (WorkTextReply, WorkTextObservations) {
+    single_answer(client, provider, request, SESSION_CATEGORY_SUGGESTION).await
+}
+
+/// One opt-in stateless nomination. Keep the managed provider's native
+/// answer boundaries and tool observations even when it merges text.
+pub async fn correction_intent(
+    client: &WorkTextClient,
+    provider: &dyn LLMProvider,
+    request: Request<'_>,
+) -> (WorkTextReply, WorkTextObservations) {
+    single_answer(client, provider, request, CORRECTION_INTENT).await
+}
+
+async fn single_answer(
+    client: &WorkTextClient,
+    provider: &dyn LLMProvider,
+    request: Request<'_>,
+    purpose: &'static str,
+) -> (WorkTextReply, WorkTextObservations) {
     let mut observations = WorkTextObservations::default();
     let reply = complete_with_options(
         client,
@@ -257,7 +277,7 @@ pub async fn session_category_suggestion(
         request,
         Arc::new(|| Box::pin(async { Ok(()) })),
         LLMRequestOptions {
-            request_purpose: Some(SESSION_CATEGORY_SUGGESTION.into()),
+            request_purpose: Some(purpose.into()),
             reasoning_effort: Some(ReasoningEffort::Disabled),
             ..Default::default()
         },
@@ -288,7 +308,9 @@ async fn complete_with_options(
     let transport = WorkPhysicalRequest::default();
     let admission_refused = Arc::new(AtomicBool::new(false));
     let physical_send_started = Arc::new(AtomicBool::new(false));
-    let single_answer = options.request_purpose.as_deref() == Some(SESSION_CATEGORY_SUGGESTION);
+    let correction = options.request_purpose.as_deref() == Some(CORRECTION_INTENT);
+    let single_answer =
+        correction || options.request_purpose.as_deref() == Some(SESSION_CATEGORY_SUGGESTION);
     let completion = if single_answer {
         CompletionDiagnostics::for_single_answer()
     } else {
@@ -354,6 +376,9 @@ async fn complete_with_options(
                         }
                         match chunk {
                             LLMChunk::Done => {
+                                if correction && after_done {
+                                    observations.invalid_single_answer = true;
+                                }
                                 trailer_deadline.get_or_insert_with(|| {
                                     Instant::now() + POST_DONE_USAGE_TIMEOUT
                                 });
@@ -406,6 +431,14 @@ async fn complete_with_options(
         observations.unexpected_tools |= completion.saw_provider_tool();
     }
     observations.finish_reason = completion.finish_reason();
+    // A synthetic provider can signal completion with Done alone. For a
+    // physical request, also require a native finish reason.
+    if correction
+        && physical_send_started.load(Ordering::Acquire)
+        && observations.finish_reason == "unavailable"
+    {
+        observations.invalid_single_answer = true;
+    }
     if reply == WorkTextReply::Unknown
         && admission_refused.load(Ordering::Acquire)
         && !physical_send_started.load(Ordering::Acquire)

@@ -2,7 +2,9 @@
 
 [Quickstart](#try-it) · [Supervisor](#supervisor) · [HTTP and SDKs](#build-with-bamboo) · [Benchmarks](#benchmarks) · [简体中文](./README.zh-CN.md)
 
-**Run an AI agent from your terminal or embed it in your application.** Bamboo is a Rust runtime that connects your model to files, commands, and MCP tools. It keeps sessions on your machine and streams progress as the agent works.
+**Run a task in your terminal or coordinate several sessions with Supervisor.** Bamboo is a Rust agent runtime. Choose a model and permissions, then let the agent work with files, commands and MCP tools. Bamboo stores sessions locally and streams progress to your terminal or app.
+
+[When does delegation help?](#benchmarks) · [Run the benchmarks](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
 
 ![Bamboo starts a session, reads README.md, and returns the test command.](docs/demos/cli-en.svg)
 
@@ -82,6 +84,21 @@ The [native Bamboo desktop preview](https://github.com/bigduu/Bodhi-AI/tree/dev/
 [Bodhi downloads](https://github.com/bigduu/Bodhi-AI/releases/latest)
 
 ## Benchmarks
+
+On ten small ledger and table-join inputs, a two-worker team got one more answer right and took longer. Start with one session for work this small.
+
+| DeepSeek V4.1 Flash · local run | Correct | Median CLI time | Total requests |
+| --- | ---: | ---: | ---: |
+| One session | 9/10 | 25.81 s | 42 |
+| Two workers | 10/10 | 34.44 s | 108 |
+
+Bamboo 2026.12.33 ran each input once per mode. Across the nine pairs with complete usage, the team used **3.71×** as many tokens, including cached input. In a separate two-project test, Bamboo blocked early dispatch, rejected a bad submission and recovered after a restart to accept all three items. A script called the owner APIs. The model chose tasks and calculated answers.
+
+In a local pilot, [two Terminal-Bench 4.1 tasks and four FrontierHarness v1.1 tasks](./docs/benchmarks/deepseek-2026-12-24/public.csv) passed independent checks. Each selected task ran once, with a shorter time limit for WAL. Results apply only to the listed tasks.
+
+[Per-run data, public tasks and limitations](./docs/testing/test-groups.md#interpret-the-deepseek-results) · [Cold-start measurements](./docs/testing/test-groups.md#cold-start-results) · [Two-project recovery](./docs/testing/test-groups.md#two-project-recovery) · [Reproduction guide](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
+
+### Historical and component results
 
 | Workload | Observed result |
 | --- | --- |

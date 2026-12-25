@@ -390,6 +390,13 @@ pub struct DeployProfile {
     pub auto_recover: bool,
 }
 
+impl DeployProfile {
+    /// The role registered by a resident Worker when no override is configured.
+    pub fn worker_role(&self) -> &str {
+        self.default_role.as_deref().unwrap_or("general-purpose")
+    }
+}
+
 /// Engine-owned live state. Written by the deploy engine (P2), not the operator.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NodeState {

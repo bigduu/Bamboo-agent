@@ -166,6 +166,35 @@ async fn assigned_project_ledger_scope_is_stable_across_workspace_switches() {
     )
     .await;
     assert_eq!(queried["matched"], 2);
+    // A project and the global store can have the same externally supplied id.
+    let id = first["data"]["record"]["id"].as_str().unwrap();
+    invoke(
+        &tool,
+        "session-1",
+        serde_json::json!({
+            "action":"upsert", "scope":"global", "id":id, "title":"Global"
+        }),
+    )
+    .await;
+    let transitioned = invoke(
+        &tool,
+        "session-1",
+        serde_json::json!({
+            "action":"transition", "scope":"project", "id":id, "status":"done"
+        }),
+    )
+    .await;
+    assert_eq!(
+        transitioned["data"]["record"]["project_key"],
+        project.id.as_str()
+    );
+    let global = invoke(
+        &tool,
+        "session-1",
+        serde_json::json!({"action":"get", "scope":"global", "id":id}),
+    )
+    .await;
+    assert_eq!(global["data"]["record"]["status"], "open");
     assert!(dir
         .path()
         .join("ledger/v1/scopes/projects")
