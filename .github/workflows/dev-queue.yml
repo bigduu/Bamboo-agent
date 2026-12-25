@@ -1,0 +1,48 @@
+name: Admit dev PR
+run-name: Admit PR ${{ inputs.number }} at ${{ inputs.head }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      number:
+        required: true
+        type: string
+      head:
+        required: true
+        type: string
+      dev:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  pull-requests: read
+  issues: read
+  statuses: read
+  checks: write
+
+concurrency:
+  group: bamboo-dev-admission
+  cancel-in-progress: false
+
+jobs:
+  admit:
+    name: Validate dev admission
+    if: >-
+      github.repository == 'bigduu/Bamboo-agent' && github.ref == 'refs/heads/dev' &&
+      github.ref_protected && github.sha == inputs.dev && github.run_attempt == 1
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the queue leader and accepted tree
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ inputs.number }}
+          HEAD_SHA: ${{ inputs.head }}
+          DEV_SHA: ${{ inputs.dev }}
+        run: node scripts/dev-queue.cjs --admit "$NUMBER" "$HEAD_SHA" "$DEV_SHA"
