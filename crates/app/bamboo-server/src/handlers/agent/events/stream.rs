@@ -316,6 +316,8 @@ pub(super) fn live_stream_response(
                             }
                             let delay = startup_reconcile_delay(&state, &session_id).await;
                             startup_reconcile.as_mut().reset(tokio::time::Instant::now() + delay);
+                            #[cfg(test)]
+                            coalesce_tests::startup_rearmed();
                         }
                         _ = heartbeat.tick() => {
                             if awaiting_children && !has_running_child(&state, &session_id).await {
@@ -412,6 +414,8 @@ pub(super) fn live_stream_response(
                             }
                             let delay = startup_reconcile_delay(&state, &session_id).await;
                             startup_reconcile.as_mut().reset(tokio::time::Instant::now() + delay);
+                            #[cfg(test)]
+                            coalesce_tests::startup_rearmed();
                         }
                         _ = tokio::time::sleep_until(sleep_until), if flush_deadline.is_some() => {
                             if let Some(pending) = coalescer.take_pending() {
@@ -555,6 +559,14 @@ fn is_terminal_event(event: &AgentEvent) -> bool {
 mod coalesce_tests {
     use super::*;
     use bamboo_agent_core::{Message, Session, TokenUsage};
+
+    tokio::task_local! {
+        static STARTUP_REARMED: std::sync::Arc<tokio::sync::Notify>;
+    }
+
+    pub(super) fn startup_rearmed() {
+        let _ = STARTUP_REARMED.try_with(|signal| signal.notify_one());
+    }
 
     fn token(content: &str) -> AgentEvent {
         AgentEvent::Token {
@@ -982,15 +994,17 @@ mod coalesce_tests {
             watcher_guard,
         );
 
+        // Keep the startup live until this stream has actually checked it
+        // and scheduled the next probe, even if the first poll is delayed.
+        let rearmed = std::sync::Arc::new(tokio::sync::Notify::new());
+        let signal = rearmed.clone();
         let release_slow_startup = async move {
-            // The first expired-turn reconcile fires while this guard is still
-            // held and must re-arm. Dropping it models a slow execute handler
-            // finally returning without reserving a runner.
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            signal.notified().await;
             drop(startup_guard);
         };
         let collect_body = actix_web::body::to_bytes(response.into_body());
-        let (_, bytes) = tokio::time::timeout(Duration::from_secs(2), async {
+        let collect_body = STARTUP_REARMED.scope(rearmed, collect_body);
+        let (_, bytes) = tokio::time::timeout(Duration::from_secs(10), async {
             tokio::join!(release_slow_startup, collect_body)
         })
         .await
