@@ -93,7 +93,7 @@ fn supports_json(request: &str, correction: &str) -> bool {
     static CONFLICT: LazyLock<Regex> = LazyLock::new(|| {
         cue(concat!(
             r"\b(?:keep|retain|add|include|wrap)\b.{0,40}(?:fence|markdown|block|backtick)|",
-            r"\b(?:change|modify|rewrite)\b.{0,40}(?:value|schema|field|payload|key)|",
+            r"\b(?:add|include|change|modify|rewrite)\b.{0,40}(?:value|schema|field|payload|key)|",
             r"\b(?:never|not|don['’]t|avoid) (?:remov\w*|omit\w*|strip\w*|drop\w*|delete|return|send|output)\b|\b(?:or|yaml|xml|csv)\b|",
             r"保留.{0,12}(?:围栏|代码块|反引号)|(?:不要|别|不用)(?:去掉|删除|移除|只)|改成|修改|更改|改为"
         ))

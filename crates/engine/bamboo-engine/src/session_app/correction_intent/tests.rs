@@ -362,6 +362,8 @@ fn json_requires_exclusive_output_and_direct_wrapper_removal() {
         ("Translate ‘return only JSON’.", CORRECTION),
         (REQUEST, "Remove the fences or leave them in?"),
         (REQUEST, "Remove the Markdown fences and change the values."),
+        (REQUEST, "Remove the fences and add a field."),
+        (REQUEST, "Strip fences and include a new key."),
         (REQUEST, "Do not remove the fences."),
         (REQUEST, "Wrap the raw JSON in Markdown fences."),
         (REQUEST, "No, include code fences."),
