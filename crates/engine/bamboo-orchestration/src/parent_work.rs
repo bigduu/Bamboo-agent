@@ -142,6 +142,12 @@ impl TeamOpportunity {
     pub fn still_matches(&self, tasks: &[TaskItem]) -> bool {
         Self::select(tasks, |_| {}).as_ref() == Some(self)
     }
+
+    /// The plan can show independent work. A tool receipt alone cannot
+    /// establish which step was covered or whether it was completed.
+    pub fn warrants_advice(&self, orchestration_selected: bool) -> bool {
+        orchestration_selected || self.work.ready_count > 1 || self.running_step.is_some()
+    }
 }
 
 /// Compare selectable leaf IDs for this run, including those beyond the
@@ -157,17 +163,17 @@ impl TeamSchedule {
     pub fn reconsider(
         &mut self,
         tasks: &[TaskItem],
-        team_active: bool,
+        orchestration_selected: bool,
         release: Option<&str>,
     ) -> Option<ParentWork> {
-        self.opportunity(tasks, team_active, release)
+        self.opportunity(tasks, orchestration_selected, release)
             .map(|item| item.work)
     }
 
     pub fn opportunity(
         &mut self,
         tasks: &[TaskItem],
-        team_active: bool,
+        orchestration_selected: bool,
         release: Option<&str>,
     ) -> Option<TeamOpportunity> {
         let released = release.is_some_and(|id| self.last_release.as_deref() != Some(id));
@@ -178,9 +184,8 @@ impl TeamSchedule {
         let proposal = TeamOpportunity::select(tasks, |id| {
             ready.insert(id.to_owned());
         })
-        .filter(|item| {
-            item.work.ready_count > 1 || item.running_step.is_some() || team_active || released
-        });
+        // A release can refresh an existing split, but cannot create work.
+        .filter(|item| item.warrants_advice(orchestration_selected));
         // An unchanged pending leaf can first become parallel when another
         // step starts. Only suppress opportunities that were already eligible.
         if proposal.is_none() {
@@ -275,6 +280,20 @@ mod tests {
         assert!(TeamSchedule::default()
             .reconsider(&[task("solo")], false, None)
             .is_none());
+    }
+
+    #[test]
+    fn a_release_alone_is_not_a_parallel_split() {
+        let mut schedule = TeamSchedule::default();
+        let mut plan = [task("finish"), task("check")];
+        plan[1].status = TaskItemStatus::Completed;
+        assert!(schedule.opportunity(&plan, false, Some("done")).is_none());
+        plan[1].status = TaskItemStatus::InProgress;
+        assert!(schedule.opportunity(&plan, false, Some("done")).is_some());
+        assert!(schedule.opportunity(&plan, false, Some("done")).is_none());
+        assert!(schedule
+            .opportunity(&plan, false, Some("another"))
+            .is_some());
     }
 
     #[test]
