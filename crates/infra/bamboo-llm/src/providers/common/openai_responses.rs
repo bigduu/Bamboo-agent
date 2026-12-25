@@ -17,6 +17,7 @@ pub use parser::ResponsesSseParser;
 pub use prefix::{
     ResponsesWirePrefixDiagnostic, ResponsesWirePrefixRelation, ResponsesWirePrefixTracker,
 };
+pub(crate) use request::ResponsesRequest;
 pub use request::{
     build_responses_body, build_responses_body_with_capability_loading,
     retain_provider_transcript_family, select_responses_input_messages,

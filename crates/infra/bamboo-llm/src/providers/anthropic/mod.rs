@@ -241,12 +241,7 @@ impl LLMProvider for AnthropicProvider {
     }
 
     fn holds_unchecked_media(&self) -> bool {
-        self.core
-            .masking_config
-            .config
-            .presets_v2
-            .as_ref()
-            .is_some_and(|p| p.strict)
+        self.core.holds_unchecked_media()
     }
 
     async fn capability_loading_mode(

@@ -86,19 +86,13 @@ impl CompletionDiagnostics {
     }
 
     pub fn chat_input(&self) -> Option<ChatInput> {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .chat_input
+        self.state().chat_input
     }
 
     pub(crate) fn observe_chat_input(&self, body: &Value) {
         if self.measure_chat_input {
             let sample = ChatInput::measure(body);
-            self.state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .chat_input = sample;
+            self.state().chat_input = sample;
         }
     }
 }
