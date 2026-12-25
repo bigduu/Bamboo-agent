@@ -260,10 +260,23 @@ impl ResponsesSseParser {
     /// in the same frame; returning a vector keeps all of them without deferring
     /// state to a later event that may never arrive.
     pub fn handle_event_multi(&mut self, event: &str, data: &str) -> Result<Vec<LLMChunk>> {
+        self.handle_with_diagnostics(event, data, None)
+    }
+
+    pub(crate) fn handle_with_diagnostics(
+        &mut self,
+        event: &str,
+        data: &str,
+        diagnostics: Option<&crate::provider::CompletionDiagnostics>,
+    ) -> Result<Vec<LLMChunk>> {
         let Some((event_type, v)) = self.decode_event(event, data) else {
             // Be lenient: some upstreams occasionally send non-JSON keepalives.
             return Ok(Vec::new());
         };
+
+        if let Some(diagnostics) = diagnostics {
+            diagnostics.observe_event(event, &v);
+        }
 
         if self.terminal_seen {
             return Ok(Vec::new());
