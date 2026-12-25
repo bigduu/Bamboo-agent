@@ -13,6 +13,7 @@ use std::io;
 
 pub(crate) mod evidence;
 pub(crate) mod shadow;
+pub(crate) mod skill_draft;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
