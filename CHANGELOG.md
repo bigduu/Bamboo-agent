@@ -31,6 +31,8 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Fixed
 
+- Preserve the dev queue position during review of a newly synchronized PR.
+
 - Explain MCP initialization failures with bounded, credential-free diagnostics
   and distinguish partial runtime reloads from pre-commit rejection (#4230).
 - Report malformed tool arguments as argument errors rather than permission
