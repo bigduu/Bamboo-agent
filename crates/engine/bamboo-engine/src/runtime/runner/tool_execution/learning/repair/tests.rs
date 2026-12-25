@@ -201,3 +201,55 @@ async fn reject_embedded_tests_extra_targets_and_mutable_manifests() {
         assert!(super::snapshot(root, runner).await.is_none());
     }
 }
+
+#[tokio::test]
+async fn repair_rejects_imported_mutable_oracles() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
+    write("app.ts", "export const answer = 2;");
+    write(
+        "regression.test.ts",
+        r#"import test from 'node:test';
+import assert from 'node:assert/strict';
+import {answer} from './app.ts';
+import {expected} from './expected.ts';
+test('regression',()=>assert.equal(answer,expected));
+test('control',()=>assert.ok(answer>0));"#,
+    );
+    for value in [4, 2] {
+        write("expected.ts", &format!("export const expected = {value};"));
+        assert!(super::snapshot(root, RepairRunner::Typescript)
+            .await
+            .is_none());
+    }
+    std::fs::rename(root.join("expected.ts"), root.join("values.ts")).unwrap();
+    assert!(super::snapshot(root, RepairRunner::Typescript)
+        .await
+        .is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let write = |path: &str, text: &str| std::fs::write(root.join(path), text).unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::create_dir(root.join("tests")).unwrap();
+    write(
+        "Cargo.toml",
+        "[package]\nname=\"example\"\nversion=\"0.1.0\"",
+    );
+    write("Cargo.lock", "version = 4");
+    write("src/lib.rs", "pub const ANSWER: u8 = 2;");
+    write(
+        "tests/regression.rs",
+        r#"#[path = "../src/expected.rs"] mod expected;
+#[test] fn regression(){assert_eq!(example::ANSWER,expected::VALUE);}
+#[test] fn control(){assert!(example::ANSWER>0);}"#,
+    );
+    for value in [4, 2] {
+        write(
+            "src/expected.rs",
+            &format!("pub const VALUE: u8 = {value};"),
+        );
+        assert!(super::snapshot(root, RepairRunner::Rust).await.is_none());
+    }
+}

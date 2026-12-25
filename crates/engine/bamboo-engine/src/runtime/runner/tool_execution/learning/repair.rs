@@ -55,9 +55,12 @@ fn source_name(name: &str, suffix: &str) -> bool {
             && stem
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
-            && !stem
-                .split(['_', '-'])
-                .any(|part| matches!(part, "test" | "tests" | "spec" | "fixture" | "fixtures"))
+            && !stem.split(['_', '-']).any(|part| {
+                matches!(
+                    part,
+                    "test" | "tests" | "spec" | "fixture" | "fixtures" | "expected" | "golden"
+                )
+            })
     })
 }
 
@@ -135,12 +138,7 @@ async fn snapshot(root: &Path, runner: RepairRunner) -> Option<Snapshot> {
                 }
                 (RepairRunner::Rust, "tests/regression.rs")
                 | (RepairRunner::Typescript, "regression.test.ts") => (true, false),
-                (RepairRunner::Rust, n)
-                    if n.strip_prefix("src/")
-                        .is_some_and(|file| source_name(file, ".rs")) =>
-                {
-                    (false, false)
-                }
+                (RepairRunner::Rust, "src/lib.rs") => (false, false),
                 (RepairRunner::Typescript, n) if source_name(n, ".ts") => (false, false),
                 _ => return None,
             };
@@ -170,6 +168,10 @@ async fn snapshot(root: &Path, runner: RepairRunner) -> Option<Snapshot> {
                 &mut source
             };
             group.insert(hash(name), hash(bytes));
+        }
+        // A second source could be a mutable oracle imported by the test.
+        if runner != RepairRunner::Go && source.len() != 1 {
+            return None;
         }
         (has_test && !source.is_empty()).then(|| Snapshot {
             tests: fingerprint(&tests),
@@ -412,6 +414,8 @@ impl Learning {
         let before = red.attempt;
         let failed = before.authorized.get()?;
         if before.runner != attempt.runner
+            || (attempt.runner != RepairRunner::Go
+                && !failed.source.keys().eq(captured.source.keys()))
             || before.binding != *binding
             || before.task != attempt.task
             || before.call == attempt.call

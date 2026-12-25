@@ -365,6 +365,15 @@ async fn repair_local_only_runners_never_classify_or_accept_cross_runner_receipt
                 }]
             )
             .is_none());
+        assert!(bound
+            .review_evidence(
+                &session,
+                &[RepairCase {
+                    changed_files: Some(2),
+                    ..case.clone()
+                }]
+            )
+            .is_none());
         state
             .storage
             .save_repair_case(&scope, &project, case)

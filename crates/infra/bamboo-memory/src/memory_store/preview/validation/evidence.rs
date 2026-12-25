@@ -96,6 +96,7 @@ fn matches_repair(turn: &Turn<'_>, case: &RepairCase, section: Option<[u8; 32]>)
         && case.task == hash(&turn.request.id)
         && case.before != case.after
         && matches!(case.changed_files, Some(1..=RepairCase::MAX_CHANGED_FILES))
+        && (case.runner == RepairRunner::Go || case.changed_files == Some(1))
         && matches!((test_call(turn, case.runner, case.failed_call), test_call(turn, case.runner, case.passed_call)),
             (Some(red), Some(green)) if red < green)
 }
