@@ -1,7 +1,7 @@
 //! Observe bounded native red/green runs. A case is a lead for
 //! later analysis, never a vote for a lesson. No command is run by this code.
 use super::*;
-use bamboo_domain::storage::{DerivedSessionScope, RepairCase, RepairRunner};
+use bamboo_domain::storage::{DerivedSessionScope, RepairCase, RepairRunner, TestAttempt};
 use bamboo_tools::tools::exec_command::StartObserver;
 use sha2::{Digest, Sha256};
 use std::sync::{Arc, OnceLock};
@@ -190,6 +190,15 @@ struct Suite {
 }
 
 impl Suite {
+    fn identity(&self) -> Hash {
+        let mut digest = Sha256::new();
+        digest.update(self.package);
+        for name in self.results.keys() {
+            digest.update(name);
+        }
+        digest.finalize().into()
+    }
+
     fn repaired_by(&self, next: &Self, before: &Snapshot, after: &Snapshot) -> bool {
         self.failure.is_some()
             && next.failure.is_none()
@@ -403,14 +412,58 @@ impl Learning {
         {
             return None;
         }
-        if current.failure.is_some() {
+        let scope = DerivedSessionScope::for_session(session)?;
+        let storage = config.storage.clone()?;
+        let project = binding.project.clone();
+        let record = TestAttempt {
+            runner: attempt.runner,
+            section: binding.section.as_ref().map(|s| hash(s.as_str())),
+            workspace: hash(path),
+            task: attempt.task,
+            call: attempt.call,
+            tests: captured.tests,
+            suite: current.identity(),
+            failure: current.failure,
+        };
+        let case = if current.failure.is_some() {
             self.repair = Some(Box::new(Failure {
                 attempt,
                 suite: current,
             }));
-            return Some(());
-        }
-        let red = prior?;
+            None
+        } else {
+            prior.and_then(|red| Self::repair_case(*red, &attempt, &current, captured))
+        };
+        let admitted = self.repair.is_some() || case.is_some();
+        // One queue slot per invocation. A missing or corrupt attempts file
+        // must never prevent publication of a verified repair.
+        writer::submit(async move {
+            if let Some(case) = case {
+                if let Err(error) = storage
+                    .save_repair_case(&scope, project.as_str(), case)
+                    .await
+                {
+                    tracing::warn!(kind=?error.kind(),"could not persist repair case");
+                }
+            }
+            if let Err(error) = storage
+                .save_test_attempt(&scope, project.as_str(), record)
+                .await
+            {
+                tracing::warn!(kind=?error.kind(),"could not persist test attempt");
+            }
+        })
+        .await;
+        admitted.then_some(())
+    }
+
+    fn repair_case(
+        red: Failure,
+        attempt: &Attempt,
+        current: &Suite,
+        captured: &Snapshot,
+    ) -> Option<RepairCase> {
+        let binding = &attempt.binding;
         let before = red.attempt;
         let failed = before.authorized.get()?;
         if before.runner != attempt.runner
@@ -419,7 +472,7 @@ impl Learning {
             || before.binding != *binding
             || before.task != attempt.task
             || before.call == attempt.call
-            || !red.suite.repaired_by(&current, failed, captured)
+            || !red.suite.repaired_by(current, failed, captured)
         {
             return None;
         }
@@ -448,7 +501,7 @@ impl Learning {
             ]
             .concat(),
         );
-        let case = RepairCase {
+        Some(RepairCase {
             runner: attempt.runner,
             evidence,
             task: attempt.task,
@@ -461,20 +514,7 @@ impl Learning {
             controls,
             failed_call: before.call,
             passed_call: attempt.call,
-        };
-        let scope = DerivedSessionScope::for_session(session)?;
-        let storage = config.storage.clone()?;
-        let project = binding.project.clone();
-        writer::submit(async move {
-            if let Err(error) = storage
-                .save_repair_case(&scope, project.as_str(), case)
-                .await
-            {
-                tracing::warn!(kind=?error.kind(),"could not persist repair case");
-            }
         })
-        .await;
-        Some(())
     }
 }
 

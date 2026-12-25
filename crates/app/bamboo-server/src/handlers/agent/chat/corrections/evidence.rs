@@ -22,6 +22,29 @@ pub(crate) enum Action {
     },
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    offset: Option<usize>,
+    limit: Option<usize>,
+}
+
+impl Page {
+    fn render(&self, snapshot: &Snapshot) -> Value {
+        let reviews = snapshot
+            .view
+            .store
+            .review_evidence_history(&snapshot.view.session, &snapshot.cases);
+        let start = self.offset.unwrap_or(0).min(reviews.len());
+        let end = (start + self.limit.unwrap_or(10)).min(reviews.len());
+        let items: Vec<_> = reviews[start..end]
+            .iter()
+            .map(EvidenceReview::preview)
+            .collect();
+        json!({"items":items,"next_offset":(end < reviews.len()).then_some(end)})
+    }
+}
+
 pub(crate) async fn preview(
     state: web::Data<AppState>,
     http: HttpRequest,
@@ -51,7 +74,15 @@ async fn review(
             "Host owner authentication required",
         );
     }
-    match decide(&state, &id, action).await {
+    let page = if action.is_none() && !http.query_string().is_empty() {
+        match web::Query::<Page>::from_query(http.query_string()) {
+            Ok(page) if matches!(page.limit, None | Some(1..=20)) => Some(page.into_inner()),
+            _ => return crate::error::json_error(StatusCode::BAD_REQUEST, "Invalid evidence page"),
+        }
+    } else {
+        None
+    };
+    match decide(&state, &id, action, page).await {
         Ok(body) => HttpResponse::Ok()
             .insert_header(("Cache-Control", "no-store"))
             .json(body),
@@ -59,17 +90,25 @@ async fn review(
     }
 }
 
-struct Snapshot {
-    view: Resolved,
-    cases: Vec<RepairCase>,
+pub(super) struct Snapshot {
+    pub(super) view: Resolved,
+    pub(super) cases: Vec<RepairCase>,
 }
 
 impl Snapshot {
-    async fn load(state: &AppState, id: &str) -> Result<Self, CorrectionError> {
-        let view = resolve(state, id).await?;
+    pub(super) async fn load(state: &AppState, id: &str) -> Result<Self, CorrectionError> {
+        let mut view = resolve(state, id).await?;
         if !view.registered {
             return Err(CorrectionError::Stale);
         }
+        // Bind the resolver's actual workspace (including project defaults)
+        // to the revision. Only this in-memory review copy is updated.
+        let workspace = view
+            .workspace
+            .as_deref()
+            .and_then(|path| path.to_str())
+            .ok_or(CorrectionError::Stale)?;
+        view.session.set_workspace_path_meta(workspace);
         let scope =
             DerivedSessionScope::for_session(&view.session).ok_or(CorrectionError::Stale)?;
         let project = view
@@ -84,10 +123,10 @@ impl Snapshot {
         Ok(Self { view, cases })
     }
 
-    fn evidence(&self) -> Option<EvidenceReview<'_>> {
+    fn select(&self, revision: &str) -> Option<EvidenceReview<'_>> {
         self.view
             .store
-            .review_evidence(&self.view.session, &self.cases)
+            .review_evidence_by_revision(&self.view.session, &self.cases, revision)
     }
 }
 
@@ -95,22 +134,28 @@ async fn decide(
     state: &AppState,
     id: &str,
     action: Option<Action>,
+    page: Option<Page>,
 ) -> Result<Value, CorrectionError> {
     let guard = state.persistence.acquire_lock(id).await;
     let snapshot = Snapshot::load(state, id).await?;
     let Some(action) = action else {
+        if let Some(page) = page {
+            return Ok(page.render(&snapshot));
+        }
         return Ok(snapshot
-            .evidence()
+            .view
+            .store
+            .review_evidence(&snapshot.view.session, &snapshot.cases)
             .map_or_else(|| json!({"candidate":null}), |e| e.preview()));
     };
-    let evidence = snapshot.evidence().ok_or(CorrectionError::Stale)?;
+    let (Action::Classify { revision, .. } | Action::Propose { revision, .. }) = &action;
+    let evidence = snapshot.select(revision).ok_or(CorrectionError::Stale)?;
     match action {
         Action::Classify {
             revision,
             send_user_text,
         } => {
             if !send_user_text
-                || !evidence.matches(&revision)
                 || !matches!(
                     evidence.kind(),
                     EvidenceKind::RawJson | EvidenceKind::GoRepair
@@ -126,7 +171,7 @@ async fn decide(
             // results even if the provider returned a valid label.
             let _guard = state.persistence.acquire_lock(id).await;
             let current = Snapshot::load(state, id).await?;
-            if !current.evidence().is_some_and(|e| e.matches(&revision)) {
+            if current.select(&revision).is_none() {
                 return Err(CorrectionError::Stale);
             }
             let kind = evidence.kind();
