@@ -53,6 +53,7 @@ async fn replacement_503_cannot_restart_http_or_outer_retries() {
         storage.save_session(&session).await.unwrap();
         let (tx, _rx) = mpsc::channel(256);
         let scope = Arc::new(ExecCommandScope::headless(&session.id));
+        let (log, capture) = capture_child_log();
         let result = tokio::time::timeout(
             Duration::from_secs(10),
             scope.scope(agent.execute_with_upstream_retry(
@@ -63,6 +64,8 @@ async fn replacement_503_cannot_restart_http_or_outer_retries() {
         )
         .await
         .unwrap();
+        drop(capture);
+        retry_summary(&std::fs::read_to_string(log.path()).unwrap(), 1, 0, 1);
         assert_eq!(generation_requests(&server).await.len(), 2, "{policy:?}");
         assert!(
             matches!(result, Err(AgentError::LLMNonRetryable(_))),
@@ -158,6 +161,7 @@ async fn assert_one_retry(interrupted: ResponseTemplate, headless: bool, expecte
     storage.save_session(&session).await.unwrap();
     let (tx, mut rx) = mpsc::channel(256);
     let scope = headless.then(|| Arc::new(ExecCommandScope::headless(&session.id)));
+    let (log, capture) = capture_child_log();
     let execute = agent.execute(&mut session, direct_request(tx, CancellationToken::new()));
     tokio::time::timeout(Duration::from_secs(10), async {
         match scope {
@@ -168,6 +172,8 @@ async fn assert_one_retry(interrupted: ResponseTemplate, headless: bool, expecte
     .await
     .unwrap()
     .unwrap();
+    drop(capture);
+    retry_summary(&std::fs::read_to_string(log.path()).unwrap(), 1, 1, 0);
     let requests = generation_requests(&server).await;
     assert_eq!(requests.len(), 3);
     assert_eq!(tools.0.load(Ordering::SeqCst), 1);
@@ -315,6 +321,7 @@ async fn rejects_visible_text_unsafe_frames_other_owners_and_spent_retries() {
                 ..Default::default()
             });
         }
+        let logs = (case == "connector").then(capture_child_log);
         let execute = agent.execute_with_inputs_and_upstream_retry(
             &mut session,
             request,
@@ -327,6 +334,11 @@ async fn rejects_visible_text_unsafe_frames_other_owners_and_spent_retries() {
         } else {
             scope.scope(execute).await
         };
+        if let Some((log, capture)) = logs {
+            // A 503 retry reached 200 headers, then the body failed.
+            drop(capture);
+            retry_summary(&std::fs::read_to_string(log.path()).unwrap(), 1, 0, 0);
+        }
         assert!(result.is_err(), "{case}");
         assert_eq!(generation_requests(&server).await.len(), expected, "{case}");
         assert_eq!(tools.0.load(Ordering::SeqCst), 0);

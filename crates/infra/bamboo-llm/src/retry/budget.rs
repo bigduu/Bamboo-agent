@@ -88,14 +88,18 @@ impl InitialRequestBudget {
         let mut start = self.observation(started, "send_headers", "none", None);
         // Compatibility fallbacks also increment attempts, but have no scheduled delay.
         if previous_attempt > 0 {
-            start.diagnostic.retry_delay_ms = self
+            let previous = self
                 .latest
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .map(|previous| &previous.diagnostic)
-                .filter(|d| d.event == "retry_scheduled" && d.attempt == previous_attempt)
-                .and_then(|d| d.retry_delay_ms);
+                .filter(|d| d.attempt == previous_attempt)
+                .map(|d| (d.event, d.retry_delay_ms));
+            if let Some(("retry_scheduled" | "retry_waiting", delay)) = previous {
+                super::scope::retry_started();
+                start.diagnostic.retry_delay_ms = delay;
+            }
         }
         self.record(start);
         let deadline = started + self.attempt_timeout;

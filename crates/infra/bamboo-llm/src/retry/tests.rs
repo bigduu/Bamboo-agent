@@ -22,6 +22,19 @@ async fn stream_retry_permit_shares_the_original_deadline_and_single_send() {
     assert!(matches!(result, Err(LLMError::RequestFailed(_))));
     assert!(!expired.spent.load(Ordering::SeqCst));
 
+    let observer = Arc::new(InitialHttpRetryObserver::default());
+    let short = permit(Instant::now() + Duration::from_millis(100));
+    let result = observe_initial_http_retries(
+        observer.clone(),
+        short.scope(async {
+            claim_physical_request()?;
+            std::future::pending::<Result<(), LLMError>>().await
+        }),
+    )
+    .await;
+    assert!(matches!(result, Err(LLMError::RequestFailed(_))));
+    assert_eq!(observer.retry_counts(), (1, true));
+
     let valid = permit(Instant::now() + Duration::from_secs(5));
     valid
         .scope(async {
@@ -240,9 +253,34 @@ async fn initial_retry_observer_records_only_status_and_delay() {
         .await
         .unwrap();
     assert_eq!(response.status(), 200);
+    assert_eq!(observer.retry_counts(), (1, false));
     let retry = observer.last().expect("429 must be observed before retry");
     assert_eq!(retry.status, 429);
     assert!(retry.delay <= Duration::from_millis(5));
+}
+
+#[tokio::test]
+async fn managed_retries_count_only_admitted_attempts() {
+    for (status, expected) in [(503, (2, true)), (400, (0, false)), (200, (0, false))] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(status))
+            .mount(&server)
+            .await;
+        let observer = Arc::new(InitialHttpRetryObserver::default());
+        let client = reqwest::Client::new();
+        observe_initial_http_retries(
+            observer.clone(),
+            send_provider_request(&fast_config(3), "test", || client.post(server.uri())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(observer.retry_counts(), expected);
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            expected.0 as usize + 1
+        );
+    }
 }
 
 #[tokio::test]

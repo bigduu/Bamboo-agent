@@ -4939,7 +4939,7 @@ async fn run_pipeline_inner(
                         }
                         disconnect_retried = true;
                         previous_prompt_tokens = usage.prompt_tokens;
-                        tracing::warn!(turn = turn_counter + 1, attempt, retry_delay_ms = LLM_RETRY_BASE_DELAY_MS,
+                        tracing::warn!(turn = turn_counter + 1, turn_attempt = attempt, turn_attempt_limit = attempt_limit, retry_delay_ms = LLM_RETRY_BASE_DELAY_MS,
                             trigger = if matches!(error, AgentError::StreamTimeout(_)) { "no_semantic_output" } else { "private_disconnect" },
                             "headless_stream_disconnect: retrying interrupted private inference managed_requests=1 connector_remaining_ms={}", remaining.as_millis());
                         tokio::select! {
@@ -5098,11 +5098,11 @@ async fn run_pipeline_inner(
                         }
                         let delay_ms = LLM_RETRY_BASE_DELAY_MS * (1u64 << (attempt - 1));
                         tracing::warn!(
-                            "[{}] Turn {} LLM call failed (attempt {}/{}): {}. Retrying in {}ms",
+                            turn_attempt = attempt,
+                            turn_attempt_limit = attempt_limit,
+                            "[{}] Turn {} LLM call failed: {}. Retrying in {}ms",
                             state.session_id,
                             turn_counter + 1,
-                            attempt,
-                            MAX_LLM_TURN_ATTEMPTS,
                             error,
                             delay_ms
                         );
@@ -5175,11 +5175,11 @@ async fn run_pipeline_inner(
                             );
                         } else {
                             tracing::error!(
-                                "[{}] Turn {} LLM call failed terminally (attempt {}/{}): {}",
+                                turn_attempt = attempt,
+                                turn_attempt_limit = attempt_limit,
+                                "[{}] Turn {} LLM call failed terminally: {}",
                                 state.session_id,
                                 turn_counter + 1,
-                                attempt,
-                                MAX_LLM_TURN_ATTEMPTS,
                                 error,
                             );
                         }
@@ -5912,11 +5912,11 @@ async fn run_pipeline_inner(
                         }
                         let delay_ms = LLM_RETRY_BASE_DELAY_MS * (1u64 << (attempt - 1));
                         tracing::warn!(
-                            "[{}] Turn {} post-LLM handling failed (attempt {}/{}): {}. Retrying in {}ms",
+                            turn_attempt = attempt,
+                            turn_attempt_limit = attempt_limit,
+                            "[{}] Turn {} post-LLM handling failed: {}. Retrying in {}ms",
                             state.session_id,
                             turn_counter + 1,
-                            attempt,
-                            MAX_LLM_TURN_ATTEMPTS,
                             error,
                             delay_ms
                         );
@@ -5925,11 +5925,11 @@ async fn run_pipeline_inner(
                     }
 
                     tracing::error!(
-                        "[{}] Turn {} post-LLM handling failed terminally (attempt {}/{}): {}",
+                        turn_attempt = attempt,
+                        turn_attempt_limit = attempt_limit,
+                        "[{}] Turn {} post-LLM handling failed terminally: {}",
                         state.session_id,
                         turn_counter + 1,
-                        attempt,
-                        MAX_LLM_TURN_ATTEMPTS,
                         error,
                     );
                     terminal_error = Some(error);

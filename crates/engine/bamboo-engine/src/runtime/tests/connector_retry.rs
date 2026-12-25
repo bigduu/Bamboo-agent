@@ -1,4 +1,5 @@
 use super::*;
+use crate::execution::child_log_capture::capture_child_log;
 use bamboo_agent_core::AgentError;
 use bamboo_llm::providers::anthropic::AnthropicProvider;
 use futures::StreamExt;
@@ -18,6 +19,27 @@ async fn generation_requests(server: &MockServer) -> Vec<wiremock::Request> {
         .collect()
 }
 
+fn retry_summary(log: &str, attempted: usize, succeeded: u32, exhausted: u32) {
+    let summaries = log
+        .lines()
+        .filter(|line| line.contains("LLM request retry summary"))
+        .collect::<Vec<_>>();
+    assert_eq!(summaries.len(), 1, "{summaries:?}");
+    let summary = summaries[0];
+    for field in [
+        format!("retries_attempted={attempted}"),
+        format!("retries_succeeded={succeeded}"),
+        format!("retries_exhausted={exhausted}"),
+    ] {
+        assert!(
+            summary.split_whitespace().any(|item| item == field),
+            "{summary}"
+        );
+    }
+    assert!(!summary.contains("PRIVATE_FIXTURE"));
+    assert!(!summary.contains("fixture-key"));
+}
+
 #[tokio::test]
 async fn actual_provider_failure_receipt_reaches_the_session_and_survives_cold_storage() {
     let server = MockServer::start().await;
@@ -34,6 +56,7 @@ async fn actual_provider_failure_receipt_reaches_the_session_and_survives_cold_s
     let mut session = Session::new("persistent-provider-diagnostic", "test-model");
     session.add_message(Message::user("one synthetic request"));
     storage.save_session(&session).await.unwrap();
+    let (log, capture) = capture_child_log();
     let (tx, _rx) = mpsc::channel(128);
     let error = agent
         .execute(&mut session, direct_request(tx, CancellationToken::new()))
@@ -56,10 +79,16 @@ async fn actual_provider_failure_receipt_reaches_the_session_and_survives_cold_s
     let persisted = cold.last_run_diagnostic().unwrap();
     assert_eq!(persisted.diagnostic_id(), captured.diagnostic_id());
     assert!(persisted.matches_error_message(&cold.last_run_error().unwrap()));
-    assert_eq!(
-        generation_requests(&server).await.len(),
-        bamboo_llm::retry::global().max_attempts as usize
-    );
+    drop(capture);
+    let requests = generation_requests(&server).await.len();
+    assert_eq!(requests, bamboo_llm::retry::global().max_attempts as usize);
+    let output = std::fs::read_to_string(log.path()).unwrap();
+    assert!(output
+        .lines()
+        .any(|line| line.contains("LLM call failed terminally")
+            && line.contains("turn_attempt=1")
+            && line.contains("turn_attempt_limit=3")));
+    retry_summary(&output, requests - 1, 0, 1);
 }
 
 const RECOVERY: &str = "Authentication Error, Error in connector: Error querying the database: FATAL: the database system is not yet accepting connections\nDETAIL: Consistent recovery state has not been yet reached.";
@@ -1050,6 +1079,7 @@ async fn verify_opening_recovery(rejection: ResponseTemplate) {
     let mut session = Session::new(uuid::Uuid::new_v4().to_string(), "test-model");
     session.add_message(Message::user("one durable user message"));
     storage.save_session(&session).await.unwrap();
+    let (log, capture) = capture_child_log();
     let (tx, mut rx) = mpsc::channel(128);
     agent
         .execute(&mut session, direct_request(tx, CancellationToken::new()))
@@ -1070,6 +1100,48 @@ async fn verify_opening_recovery(rejection: ResponseTemplate) {
     while let Ok(event) = rx.try_recv() {
         assert!(!matches!(event, AgentEvent::Error { .. }));
     }
+    drop(capture);
+    retry_summary(&std::fs::read_to_string(log.path()).unwrap(), 1, 1, 0);
+}
+
+#[tokio::test]
+async fn empty_stream_after_retry_is_not_a_recovery() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(503))
+        .up_to_n_times(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string("event: message_stop\ndata: {}\n\n"),
+        )
+        .mount(&server)
+        .await;
+    let provider = Arc::new(
+        AnthropicProvider::new("fixture-key")
+            .with_max_tokens(8_000)
+            .with_base_url(server.uri()),
+    );
+    let (_temp, agent, storage) = build_direct_execute_agent(provider, None, None).await;
+    let mut session = Session::new("empty-retry", "test-model");
+    session.add_message(Message::user("one input"));
+    storage.save_session(&session).await.unwrap();
+    let (log, capture) = capture_child_log();
+    let (tx, _rx) = mpsc::channel(128);
+    let error = agent
+        .execute(&mut session, direct_request(tx, CancellationToken::new()))
+        .await
+        .unwrap_err();
+    drop(capture);
+    assert!(
+        matches!(error, AgentError::EmptyAssistantResponse { .. }),
+        "{error}"
+    );
+    assert_eq!(generation_requests(&server).await.len(), 2);
+    retry_summary(&std::fs::read_to_string(log.path()).unwrap(), 1, 0, 0);
 }
 
 #[tokio::test]
@@ -1088,6 +1160,7 @@ async fn opening_throttle_beyond_budget_keeps_the_terminal_receipt_without_turn_
     let mut session = Session::new("opening-throttle-stop", "test-model");
     session.add_message(Message::user("only once"));
     storage.save_session(&session).await.unwrap();
+    let (log, capture) = capture_child_log();
     let (tx, _rx) = mpsc::channel(128);
     let error = agent
         .execute(&mut session, direct_request(tx, CancellationToken::new()))
@@ -1101,4 +1174,6 @@ async fn opening_throttle_beyond_budget_keeps_the_terminal_receipt_without_turn_
     )
     .unwrap();
     assert!(saved.matches_error_message(&error.to_string()));
+    drop(capture);
+    retry_summary(&std::fs::read_to_string(log.path()).unwrap(), 0, 0, 1);
 }
