@@ -558,6 +558,11 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
                 .route(web::post().to(agent::chat::corrections::evidence::apply)),
         )
         .service(
+            web::resource("/sessions/{session_id}/correction-skill-draft")
+                .route(web::get().to(agent::chat::corrections::skill_draft::list))
+                .route(web::post().to(agent::chat::corrections::skill_draft::generate)),
+        )
+        .service(
             web::resource("/sessions/{session_id}/correction-recurrence")
                 .route(web::post().to(agent::chat::corrections::shadow::recurrence::compare)),
         )

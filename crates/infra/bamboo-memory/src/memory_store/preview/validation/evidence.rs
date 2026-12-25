@@ -33,6 +33,9 @@ pub struct EvidenceReview<'a> {
     kind: EvidenceKind,
     revision: String,
     preview: Value,
+    request_index: usize,
+    correction_index: usize,
+    repair: Option<RepairCase>,
     inputs: (&'a str, &'a str),
 }
 
@@ -47,6 +50,18 @@ impl EvidenceReview<'_> {
 
     pub fn kind(&self) -> EvidenceKind {
         self.kind
+    }
+
+    pub fn request_index(&self) -> usize {
+        self.request_index
+    }
+
+    pub fn correction_index(&self) -> usize {
+        self.correction_index
+    }
+
+    pub fn repair(&self) -> Option<&RepairCase> {
+        self.repair.as_ref()
     }
 
     pub fn inputs(&self) -> (&str, &str) {
@@ -125,6 +140,38 @@ impl MemoryStore {
         session: &'a Session,
         cases: &[RepairCase],
     ) -> Option<EvidenceReview<'a>> {
+        self.evidence_candidates(session, cases)?.next()
+    }
+
+    /// Resolve only an exact match against current saved evidence.
+    pub fn review_evidence_by_revision<'a>(
+        &'a self,
+        session: &'a Session,
+        cases: &[RepairCase],
+        revision: &str,
+    ) -> Option<EvidenceReview<'a>> {
+        self.evidence_candidates(session, cases)?
+            .find(|review| review.matches(revision))
+    }
+
+    /// Trusted host only. The saved transcript bounds the number of pairs.
+    /// Traverse in reverse message order, independent of receipt arrival time.
+    pub fn review_evidence_history<'a>(
+        &'a self,
+        session: &'a Session,
+        cases: &[RepairCase],
+    ) -> Vec<EvidenceReview<'a>> {
+        self.evidence_candidates(session, cases)
+            .into_iter()
+            .flatten()
+            .collect()
+    }
+
+    fn evidence_candidates<'a: 'b, 'b>(
+        &'a self,
+        session: &'a Session,
+        cases: &'b [RepairCase],
+    ) -> Option<impl Iterator<Item = EvidenceReview<'a>> + 'b> {
         let section = self.store.section.as_ref();
         let scope = if section.is_some() {
             MemoryScope::Section
@@ -135,14 +182,16 @@ impl MemoryStore {
             return None;
         }
         let snapshot = exchanges(session)?;
-        for pair in snapshot.turns.windows(2).rev() {
-            let (first, second) = (&pair[0], &pair[1]);
+        let workspace = session.workspace_path_meta();
+        let section_digest = section.map(|s| hash(s.as_str()));
+        Some((1..snapshot.turns.len()).rev().filter_map(move |index| {
+            let (first, second) = (&snapshot.turns[index - 1], &snapshot.turns[index]);
             if first.end != second.start {
-                continue;
+                return None;
             }
             let mut receipts = cases
                 .iter()
-                .filter(|c| matches_repair(second, c, section.map(|s| hash(s.as_str()))));
+                .filter(|c| matches_repair(second, c, section_digest));
             let receipt = receipts.next();
             let json_change = repaired_payload(&first.reply.content, &second.reply.content);
             let (kind, procedure) = match (receipt, json_change) {
@@ -156,7 +205,7 @@ impl MemoryStore {
                         triggers: rule.triggers,
                     },
                 ),
-                _ => continue,
+                _ => return None,
             };
             let preview = json!({
                 "project":session.project_id_meta(),"section":section,"scope":scope.as_str(),
@@ -165,13 +214,14 @@ impl MemoryStore {
                 "title":procedure.title,"instruction":procedure.content,"triggers":procedure.triggers,
             });
             let binding = json!([
-                "correction-evidence-v1",
+                "correction-evidence-v2",
+                workspace,
                 snapshot.revision,
                 preview,
                 receipt
             ]);
             let revision = format!("{:x}", Sha256::digest(binding.to_string()));
-            return Some(EvidenceReview {
+            Some(EvidenceReview {
                 store: self,
                 session,
                 scope,
@@ -179,9 +229,54 @@ impl MemoryStore {
                 kind,
                 revision,
                 preview,
+                request_index: first.start,
+                correction_index: second.start,
+                repair: receipt.cloned(),
                 inputs: (&first.request.content, &second.request.content),
-            });
-        }
-        None
+            })
+        }))
     }
+}
+
+#[test]
+fn identical_repairs_have_distinct_revisions_but_replayed_message_ids_are_invalid() {
+    use crate::memory_store::SectionId;
+    use bamboo_domain::{Message, ProjectId};
+
+    let root = tempfile::tempdir().unwrap();
+    let project = ProjectId::parse("project").unwrap();
+    let store = MemoryStore::new(root.path().join("data")).for_project(&project);
+    let mut session = Session::new("saved", "model");
+    session.set_project_id_meta(project.to_string());
+    for _ in 0..2 {
+        for (request, answer) in [("ask", "```json\n{}\n```"), ("fix", "{}")] {
+            session.add_message(Message::user(request));
+            let mut reply = Message::assistant(answer, None);
+            reply.metadata =
+                Some(json!({"turn_stats":{"completed_at":reply.created_at,"total_tokens":1}}));
+            session.add_message(reply);
+        }
+    }
+    let reviews = store.review_evidence_history(&session, &[]);
+    assert_eq!(reviews.len(), 2);
+    assert_eq!(
+        store.review_evidence(&session, &[]).unwrap().preview(),
+        reviews[0].preview()
+    );
+    assert_ne!(reviews[0].revision, reviews[1].revision);
+    let selected = store
+        .review_evidence_by_revision(&session, &[], &reviews[1].revision)
+        .unwrap();
+    assert_eq!(
+        (selected.request_index(), selected.correction_index()),
+        (0, 2)
+    );
+    assert!(selected.repair().is_none());
+    let section = store.for_section(&project, &SectionId::parse("other").unwrap());
+    assert_eq!(section.review_evidence_history(&session, &[]).len(), 2);
+    assert!(section
+        .review_evidence_by_revision(&session, &[], &reviews[1].revision)
+        .is_none());
+    session.messages[4].id = session.messages[0].id.clone();
+    assert!(store.review_evidence_history(&session, &[]).is_empty());
 }
