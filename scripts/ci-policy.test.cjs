@@ -11,6 +11,19 @@ const historical = require("./tests/main-authority-bootstrap-fixture.cjs").legac
 const legacyTest = (name, fn) => test(`historical: ${name}`, t => fn(t, historical.ci, id => job(id, historical.ci), historical.contributingRelease))
 
 const workflow = readFileSync(".github/workflows/ci.yml", "utf8")
+test("dev queue gates resolve to one CI summary per required context and one separate admission", () => {
+  const policy = JSON.parse(readFileSync(".github/dev-queue.ruleset.json", "utf8"))
+  const checks = policy.rules.find(rule => rule.type === "required_status_checks").parameters.required_status_checks
+  const names = [...workflow.matchAll(/^    name: (.+)$/gmu)].map(match => match[1])
+  const { FEATURE_CHECKS } = require("./release-source.cjs")
+  for (const context of FEATURE_CHECKS) {
+    assert.equal(names.filter(name => name === context).length, 1, context)
+  }
+  const required = checks.map(check => check.context)
+  assert.deepEqual(required.sort(), [...FEATURE_CHECKS.slice(1), "Dev queue"].sort())
+  assert.ok(!names.includes("Dev queue"))
+})
+
 const frozenCacheWriteHeader = [
   "  BAMBOO_RELEASE_CACHE_WRITE_ALLOWED: >-",
   "    ${{ !(",
