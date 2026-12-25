@@ -119,9 +119,20 @@ async fn native_run(
     learning: &mut Learning,
     correct: bool,
 ) -> (String, bool) {
-    let tools = bamboo_tools::BuiltinToolExecutor::new();
     source(f, correct);
-    let call = call();
+    run_command(f, s, learning, CMD, i32::from(!correct)).await
+}
+
+async fn run_command(
+    f: &Fixture,
+    s: &Session,
+    learning: &mut Learning,
+    cmd: &str,
+    expected: i32,
+) -> (String, bool) {
+    let tools = bamboo_tools::BuiltinToolExecutor::new();
+    let mut call = call();
+    call.function.arguments = json!({"cmd":cmd,"yield_time_ms":30000}).to_string();
     let attempt = Learning::begin_repair(s, &f.config, &Owner(true), &call)
         .await
         .unwrap();
@@ -140,7 +151,7 @@ async fn native_run(
     .await
     .unwrap();
     let raw: Value = serde_json::from_str(&result.result).unwrap();
-    assert_eq!(raw["exit_code"], i32::from(!correct), "{raw}");
+    assert_eq!(raw["exit_code"], expected, "{raw}");
     let mut outcome = reply(
         "exec_command",
         serde_json::from_str(&call.function.arguments).unwrap(),
@@ -150,6 +161,9 @@ async fn native_run(
     let saved = learning
         .finish_repair(s, &f.config, &Owner(true), attempt, &outcome)
         .await;
+    if expected != 0 {
+        assert!(saved.is_some(), "native failure was not admitted: {raw}");
+    }
     (call.id, saved.is_some())
 }
 
@@ -302,4 +316,95 @@ async fn capture_samples(reuse_store: bool) {
     );
     times.sort_unstable();
     eprintln!("repair capture p95={} us, samples={times:?}", times[18]);
+}
+
+#[tokio::test]
+#[ignore = "requires local Cargo, Node with native TypeScript and the native shell"]
+async fn repair_native_rust_and_typescript_freeze_tests() {
+    use bamboo_domain::storage::RepairRunner;
+    for runner in [RepairRunner::Rust, RepairRunner::Typescript] {
+        let (f, s, file) = fixture().await;
+        let root = &f.source.0;
+        std::fs::remove_file(root.join("go.mod")).unwrap();
+        std::fs::remove_file(root.join("app_test.go")).unwrap();
+        let (source, test, tests, code, failed) = match runner {
+            RepairRunner::Rust => {
+                std::fs::create_dir(root.join("src")).unwrap();
+                std::fs::create_dir(root.join("tests")).unwrap();
+                std::fs::write(
+                    root.join("Cargo.toml"),
+                    "[package]\nname=\"example\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    root.join("Cargo.lock"),
+                    "version = 4\n\n[[package]]\nname = \"example\"\nversion = \"0.1.0\"\n",
+                )
+                .unwrap();
+                (
+                    "src/lib.rs",
+                    "tests/regression.rs",
+                    r#"#[test] fn regression(){assert_eq!(example::answer(2),4);}
+#[test] fn control(){assert_eq!(example::answer(0),0);}"#,
+                    "pub fn answer(n:i32)->i32{n}",
+                    101,
+                )
+            }
+            RepairRunner::Typescript => {
+                std::fs::write(root.join("package.json"), r#"{"type":"module"}"#).unwrap();
+                (
+                    "app.ts",
+                    "regression.test.ts",
+                    r#"import test from 'node:test';
+import assert from 'node:assert/strict';
+import {answer} from './app.ts';
+test('regression',()=>assert.equal(answer(2),4));
+test('control',()=>assert.equal(answer(0),0));"#,
+                    "export function answer(n:number){return n}",
+                    1,
+                )
+            }
+            _ => unreachable!(),
+        };
+        let mut learning = Learning::default();
+        std::fs::write(root.join(test), tests).unwrap();
+        for changed in [true, false] {
+            std::fs::write(root.join(source), code).unwrap();
+            assert!(
+                run_command(&f, &s, &mut learning, runner.command(), failed)
+                    .await
+                    .1
+            );
+            if changed {
+                std::fs::write(root.join(test), format!("{tests}\n// changed")).unwrap();
+            }
+            std::fs::write(root.join(source), code.replace("n}", "n*n}")).unwrap();
+            assert_eq!(
+                run_command(&f, &s, &mut learning, runner.command(), 0)
+                    .await
+                    .1,
+                !changed
+            );
+            assert_eq!(file.exists(), !changed);
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        for excluded in [
+            "answer",
+            "regression.test.ts",
+            "tests/regression.rs",
+            "control()",
+            "assert",
+            "app.ts",
+            "lib.rs",
+            "FAILED",
+        ] {
+            assert!(!text.contains(excluded));
+        }
+        let data: Value = serde_json::from_str(&text).unwrap();
+        let case: bamboo_domain::storage::RepairCase =
+            serde_json::from_value(data["records"][0].clone()).unwrap();
+        assert_eq!(case.runner, runner);
+        assert_eq!(case.changed_files, Some(1));
+        assert_ne!(case.before, case.after);
+    }
 }
