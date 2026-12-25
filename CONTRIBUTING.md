@@ -219,27 +219,41 @@ Record the actual source and results, and resolve review findings before merging
 
 #### Coordinate dev updates
 
-Run `node scripts/dev-queue.cjs` with an authenticated GitHub CLI before
-refreshing a PR. The command only reads queue status. After review, use
-the existing `review:agent` label and remove `review:needed`. Do not refresh
-every open PR when dev advances.
+Keep experiments on feature branches and finish focused tests before opening
+a PR. Run the queue from a trusted checkout with an authenticated GitHub CLI.
+An independent review must cover the exact head. Use the existing
+`review:agent` label and remove `review:needed` after review. A label alone
+does not authorize a merge. Remove `review:agent` when parking a PR or when a
+new head awaits review so the next reviewed change can proceed.
 
-- Give current, reviewed PRs time to finish CI and merge through normal review.
-- If your PR is first with status `sync`, run
-  `node scripts/dev-queue.cjs --sync PR_NUMBER HEAD_SHA` with the printed
-  number and full head SHA. The command checks the queue again and requests
-  one branch update. The oldest eligible PR goes first.
-- For `hold`, `validating` or `wait`, check the queue again after the active
-  checks or merge finish. Resolve conflicts and failing tests separately.
+```sh
+node scripts/dev-queue.cjs
+node scripts/dev-queue.cjs --sync PR_NUMBER HEAD_SHA
+node scripts/dev-queue.cjs --land PR_NUMBER HEAD_SHA
+```
 
-This is a cooperative queue. It never approves or merges a PR. Verify the
-new head, current dev base, tested merge tree and all required checks before
-merging. GitHub checks the expected PR head during the update, but dev can
-advance after the last read.
+The first command is read-only. Choose **one** of the remaining commands
+for your own PR using its full reviewed SHA.
+
+- `--sync` requests one refresh only if your PR is first and behind dev.
+- `--land` requires explicit permission to merge the named head. It waits
+  locally for the queue and CI, with up to 120 waits capped at 60 seconds.
+  A refresh ends the command with a nonzero exit. Check the new diff,
+  review the new head and run again with that SHA. Never follow an unseen
+  head automatically. If a write loses its reply, inspect GitHub before retrying.
+- After all checks pass, the command verifies the original CI tree, review
+  threads and strict protection, reads the queue again and requests a normal
+  two-parent merge pinned to the head. It checks the actual parents and tree.
+  Do not squash, rebase or run a separate merge loop.
+
+The queue coordinates participating agents. It cannot lock the GitHub UI
+or stop direct updates. Keep strict checks enabled and avoid admin bypass.
+If a submission fails or review changes, resolve it before rejoining.
 
 ### Freeze the release scope
 
-After the relevant features are accepted into `dev`, create `release/<SHA>` at
+Check `node scripts/dev-source.cjs latest` and confirm the source contains the
+intended features. Create `release/<SHA>` at
 that exact accepted commit. Keep the source fixed while the release is built.
 Reserve an unused version and use the same version and source for the tag and
 all published artifacts. Source manifests may keep `0.0.0`; stamp the final

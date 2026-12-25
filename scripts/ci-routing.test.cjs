@@ -410,7 +410,7 @@ test("Quick Checks skip only historical replay for a confirmed source-only Dev P
     const [reason, flag, ...suites] = result.stdout.trim().split("\n");
     assert.match(reason, replay ? /Running all historical/ : /Skipping historical.*only Rust sources/);
     assert.equal(flag, "--test");
-    for (const file of ["ci-policy", "ci-routing", "crate-release", "sidecar-release", "dev-queue"]) {
+    for (const file of ["ci-policy", "ci-routing", "crate-release", "sidecar-release", "dev-queue", "dev-source"]) {
       assert.ok(suites.includes("scripts/" + file + ".test.cjs"));
     }
     assert.equal(suites.includes("scripts/crate-release-replay.test.cjs"), replay);
