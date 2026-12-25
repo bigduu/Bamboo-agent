@@ -58,3 +58,20 @@ The CI matrix installs the locked runtime for every shard and downloads Chromium
 From a checked-out source commit, run `node scripts/pack-browser-runtime.cjs <native-target> <existing-output-directory>` on the target's native runner. The command fetches Node and the browser using the exact `desktop.lock.json` digests, copies the Browser Host and its npm lock, and emits `bamboo-browser-runtime-v1-<native-target>.tar.gz` plus its identity on stdout. It records the source, target, and full runtime file digest in `receipt.json`. Windows ARM64 uses native Node and the pinned Windows x64 Chromium. Linux ARM64 uses the matching Playwright Chromium archive.
 
 This command stages an original output for feature verification or later publication. The frozen release workflow owns transport and public asset registration.
+
+## Reproduce an APFS quota failure on macOS
+
+Run this opt-in integration test from the repository root with Node, Rust and at least 1.5 GiB of available space. It needs permission to create and mount a disposable 512 MiB disk image. Unset any custom `BAMBOO_BROWSER_HOST_SCRIPT`, `BAMBOO_BROWSER_NODE` and `BAMBOO_BROWSER_EXECUTABLE` values first.
+
+```sh
+# The Host uses a private HOME on the volume. Keep the browser binaries outside it.
+export PLAYWRIGHT_BROWSERS_PATH="$HOME/Library/Caches/ms-playwright"
+npm ci --prefix browser-runtime
+(cd browser-runtime && npx --no-install playwright-core install chromium)
+export BAMBOO_TEST_JIANDU_PLUGIN="$(python3 scripts/install-jiandu-test-plugin.py)"
+BAMBOO_FRONTEND_BUILD_MODE=api-only cargo test --locked -p bamboo-server --test browser_apfs -- --ignored --nocapture
+```
+
+The test opens a fresh account and a loopback site through the production Chromium Host. It verifies the image and the 384 MiB quota before filling a temporary file on the mounted volume. It reports the native capacity error separately from the IndexedDB transaction failure. After releasing its own filler, it checkpoints another session cookie, closes the writer and checks both cookies, localStorage and IndexedDB on restart. A synthetic writer fence on the closed account must block both reopening and reset. The final explicit reset must clear the site.
+
+A successful run detaches the verified fixture without force and removes the temporary account. A failed run prints the fixture path and leaves it for inspection. Check for an active writer and an attached image before cleanup. Never remove a mounted tree or clear an uncertain writer fence.
