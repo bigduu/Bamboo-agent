@@ -407,10 +407,10 @@ Each period reports `evaluated` valid JSON object or array responses to strict J
 
 - `raw_json` requires identical JSON after removing one code fence as above. This review allows paraphrases. A wrapper change alone cannot establish user intent.
 - `go_repair` requires a host-recorded failing and passing `go test -json -count=1 .` pair in the second turn, a changed source snapshot, unchanged tests, one fixed regression and passing controls. The receipt must match the project, section, session generation, user message and ordered call IDs. `changed_files` counts distinct modified, added or deleted source paths in the supported flat package. A claimed success in chat is insufficient. Older receipts without a count are excluded.
-- `rust_repair` requires `cargo test --quiet --locked --offline --test regression -- --format pretty --test-threads=1` with a flat Rust library under `src/` and `tests/regression.rs`.
-- `typescript_repair` requires `node --test --test-reporter=tap regression.test.ts` with flat TypeScript sources and `regression.test.ts` on a Node runtime that supports TypeScript.
+- `rust_repair` requires `cargo test --quiet --locked --offline --test regression -- --format pretty --test-threads=1` with a single library source `src/lib.rs`, `Cargo.toml`, `Cargo.lock` and `tests/regression.rs`.
+- `typescript_repair` requires `node --test --test-reporter=tap regression.test.ts` with one top-level TypeScript source and `regression.test.ts` on a Node runtime that supports TypeScript.
 
-The Rust and TypeScript adapters use the same scoped red-to-green checks as Go. They support small packages with separate tests, an assertion failure and passing controls. Changes to tests or manifests invalidate the comparison. The host observes commands already run through native tools and never runs a project to obtain evidence.
+The Rust and TypeScript adapters use the same scoped red-to-green checks as Go. They support small packages with a single source file, separate tests and passing controls. Rust requires a reported test failure. TypeScript requires an assertion failure. Changes to tests or manifests invalidate the comparison. The host observes commands already run through native tools and never runs a project to obtain evidence.
 
 Both actions use `POST` to the same resource. They are independent.
 

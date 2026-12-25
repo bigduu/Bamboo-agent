@@ -21,6 +21,7 @@ pub(crate) struct Decision {
     action: CorrectionAction,
 }
 
+#[derive(Debug)]
 enum CorrectionError {
     NotFound,
     Stale,
