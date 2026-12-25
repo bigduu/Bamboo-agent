@@ -12,8 +12,8 @@ use wiremock::{
 };
 
 use super::super::{
-    prepare_anthropic_content, serialize_anthropic_request, AnthropicProvider,
-    PreparedAnthropicTurn, ANTHROPIC_TOOL_SEARCH_TYPE, EXTENDED_CACHE_TTL_BETA,
+    request::serialize_anthropic_request, tools::ANTHROPIC_TOOL_SEARCH_TYPE,
+    turns::PreparedAnthropicTurn, AnthropicProvider, MessagesPrompt, EXTENDED_CACHE_TTL_BETA,
 };
 use super::{clamp_thinking_budget, messages_request, PreparedAnthropicContent, ReasoningEffort};
 use crate::cache::{CacheTtl, PromptCachePlan};
@@ -271,20 +271,7 @@ fn claude_reasoning_matches_pinned_messages_transform() {
         ("claude-opus-5", 8192, None, json!({})),
     ];
     for (model, max_tokens, effort, expected_controls) in cases {
-        let content = || {
-            prepare_anthropic_content(
-                &[Message::user("Hello")],
-                &[],
-                &[],
-                false,
-                None,
-                None,
-                false,
-                &[],
-                CapabilityLoadingMode::LegacyFullCatalog,
-                false,
-            )
-        };
+        let content = || MessagesPrompt::new(&[Message::user("Hello")], &[]).prepare(false);
         let mut expected = serialize_anthropic_request(content(), model, max_tokens, true, None);
         expected
             .as_object_mut()
@@ -588,18 +575,11 @@ async fn default_and_required_thinking_replay_signed_tool_history() {
 #[test]
 fn native_tool_search_declarations_preserve_bamboo_wire_shape() {
     let content = || {
-        prepare_anthropic_content(
-            &[Message::user("Find a tool")],
-            &[],
-            &[tool_schema("Glob")],
-            false,
-            None,
-            None,
-            false,
-            &[],
-            CapabilityLoadingMode::Progressive,
-            false,
-        )
+        MessagesPrompt {
+            mode: CapabilityLoadingMode::Progressive,
+            ..MessagesPrompt::new(&[Message::user("Find a tool")], &[tool_schema("Glob")])
+        }
+        .prepare(false)
     };
     let body = serde_json::to_value(messages_request(content(), MODEL, 4096, true, None).unwrap())
         .unwrap();
@@ -625,6 +605,7 @@ fn messages_request_preserves_native_extensions_and_all_bamboo_efforts() {
     let content = || PreparedAnthropicContent {
         system: None,
         messages: vec![PreparedAnthropicTurn {
+            sources: vec![],
             role: "assistant",
             content: vec![native.clone()],
         }],
@@ -820,15 +801,15 @@ async fn replayed_client_tools_keep_distinct_ids_and_matching_results() {
         // Production selects Progressive for the Claude discovery route. Use
         // that lane explicitly so the requests can run against a loopback mock.
         let _: Vec<_> = provider
-            .stream_messages_inner(
-                &session.messages,
-                &[],
-                &groups,
-                &tools,
+            .stream_messages(
+                MessagesPrompt {
+                    native_groups: &groups,
+                    mode: CapabilityLoadingMode::Progressive,
+                    ..MessagesPrompt::new(&session.messages, &tools)
+                },
                 Some(4096),
                 MODEL,
                 None,
-                CapabilityLoadingMode::Progressive,
             )
             .await
             .unwrap()

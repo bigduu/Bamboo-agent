@@ -462,7 +462,7 @@ pub fn convert_messages_response(
     }
 
     if let Some(tool_calls) = choice.message.tool_calls {
-        let mut warnings = super::ToolInputWarnings::default();
+        let mut warnings = super::tool_input::ToolInputWarnings::default();
         for tool_call in tool_calls {
             let input = warnings.input(
                 &response.id,
