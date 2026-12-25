@@ -43,6 +43,8 @@ use crate::auto_dream_privacy::{
 };
 use crate::project_context::{ProjectContextResolver, SessionProjectIdentity};
 
+mod schedule;
+
 const DREAM_RUNTIME_SESSION_ID: &str = "__dream__";
 const DREAM_TRACING_TARGET: &str = "bamboo.auto_dream";
 const EXTRACTION_SYSTEM_PROMPT: &str = "Return one complete JSON object matching the durable-memory and Ledger extraction schema in the request. Follow its source and pagination rules.";
@@ -3677,13 +3679,9 @@ fn spawn_auto_dream_task_inner(
                 .filter(|secs| *secs > 0)
                 .unwrap_or_else(|| bamboo_config::MemoryConfig::default().auto_dream_interval_secs)
         };
-        let mut ticker = tokio::time::interval(Duration::from_secs(interval_secs));
-        while admission.while_running(ticker.tick()).await.is_some() {
-            let Some(_permit) = admission.enter().await else {
-                break;
-            };
+        schedule::run(&admission, Duration::from_secs(interval_secs), || async {
             let memory = memory_store_for_context(&ctx);
-            let result = run_auto_dream_once_for_scope(
+            run_auto_dream_once_for_scope(
                 &ctx,
                 &memory,
                 &ledger,
@@ -3692,16 +3690,9 @@ fn spawn_auto_dream_task_inner(
                 true,
                 project_resolver.as_ref(),
             )
-            .await;
-            if let Err(error) = result {
-                tracing::warn!(
-                    target: DREAM_TRACING_TARGET,
-                    event = "run_failed",
-                    "[auto_dream] run failed: {}",
-                    error
-                );
-            }
-        }
+            .await
+        })
+        .await;
     });
 }
 
