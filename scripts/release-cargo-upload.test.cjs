@@ -5,6 +5,7 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const http = require("node:http");
+const https = require("node:https");
 const crypto = require("node:crypto");
 const { spawnSync } = require("node:child_process");
 const { describeArchive, uploadArchive } = require("./release-cargo-upload.cjs");
@@ -187,6 +188,84 @@ test("local HTTP capture verifies production URL, PUT headers, exact framing and
   assert.equal(received.body.length, archiveOffset + bytes.length);
   assert.deepEqual(received.body.subarray(archiveOffset), bytes);
   assert.equal(digest(bytes), before);
+});
+
+async function localRegistry(t, respond) {
+  const server = http.createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    respond(request, response, Buffer.concat(chunks));
+  });
+  await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise(resolve => server.close(resolve)));
+  const url = `http://127.0.0.1:${server.address().port}/`;
+  const originalFetch = global.fetch;
+  t.mock.method(global, "fetch", async (endpoint, options) => {
+    assert.equal(endpoint, ENDPOINT);
+    const response = await originalFetch(url, options);
+    return new Response(response.body, { status: response.status, headers: response.headers });
+  });
+  t.mock.method(https, "request", (endpoint, options, receive) => {
+    assert.equal(endpoint, ENDPOINT);
+    return http.request(url, options, receive);
+  });
+  return url;
+}
+
+test("default upload uses a fresh connection even with idle registry GET sockets", async t => {
+  const idle = new Set();
+  const puts = [];
+  const url = await localRegistry(t, (request, response, body) => {
+    if (request.method === "GET") idle.add(request.socket);
+    else {
+      puts.push({ method: request.method, token: request.headers.authorization, body });
+      if (idle.has(request.socket)) return request.socket.destroy();
+    }
+    response.end("{}");
+  });
+  await (await fetch(ENDPOINT)).text();
+  await new Promise((resolve, reject) => {
+    http.get(url, response => response.resume().on("end", resolve)).on("error", reject);
+  });
+  assert.equal(idle.size, 2);
+  const result = await uploadArchive(Buffer.from("crate"), { name: NAME, vers: VERSION }, DUMMY_TOKEN);
+  assert.equal(puts.length, 1);
+  assert.equal(puts[0].method, "PUT");
+  assert.equal(puts[0].token, DUMMY_TOKEN);
+  assert.equal(puts[0].body.subarray(-5).toString(), "crate");
+  assert.equal(result.status, 0, result.output);
+});
+
+test("default upload never replays a PUT after the peer receives it and disconnects", async t => {
+  let attempts = 0;
+  await localRegistry(t, (request, response) => {
+    if (++attempts === 1) request.socket.destroy();
+    else response.end("{}");
+  });
+  const result = await uploadArchive(Buffer.from("crate"), { name: NAME, vers: VERSION }, DUMMY_TOKEN);
+  assert.equal(attempts, 1);
+  assert.deepEqual(result, { status: 1, output: "crates.io upload transport or response validation failed" });
+});
+
+test("default upload rejects redirects, bounds responses and preserves cooldowns without exposing secrets", async t => {
+  let reply;
+  const url = await localRegistry(t, (_request, response) => reply(response));
+  const upload = () => uploadArchive(Buffer.from("crate"), { name: NAME, vers: VERSION }, DUMMY_TOKEN);
+  const failure = { status: 1, output: "crates.io upload transport or response validation failed" };
+  let attempts = 0;
+  reply = response => ++attempts === 1 ? response.writeHead(307, { Location: url }).end("{}") : response.end("{}");
+  assert.deepEqual(await upload(), failure);
+  assert.equal(attempts, 1);
+  const date = "Sat, 10 Oct 2026 12:05:00 GMT";
+  reply = response => response.writeHead(429, { "Retry-After": date }).end(DUMMY_TOKEN);
+  assert.deepEqual(await upload(), { status: 1, output: `HTTP 429 Too Many Requests from crates.io; try again after ${date}` });
+  reply = response => response.end(" ".repeat(65535) + "{}");
+  assert.deepEqual(await upload(), failure);
+  const controller = new AbortController();
+  t.mock.method(AbortSignal, "timeout", () => controller.signal);
+  reply = response => { controller.abort(new Error(DUMMY_TOKEN)); response.end("{}"); };
+  assert.deepEqual(await upload(), failure);
+  assert.ok(controller.signal.aborted);
 });
 
 test("request holds immutable archive bytes across asynchronous transport", async () => {

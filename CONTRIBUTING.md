@@ -217,6 +217,26 @@ Keep each test selection with one CI owner and reuse compatible build output;
 separate operating systems or feature configurations may need separate output.
 Record the actual source and results, and resolve review findings before merging.
 
+#### Coordinate dev updates
+
+Run `node scripts/dev-queue.cjs` with an authenticated GitHub CLI before
+refreshing a PR. The command only reads queue status. After review, use
+the existing `review:agent` label and remove `review:needed`. Do not refresh
+every open PR when dev advances.
+
+- Give current, reviewed PRs time to finish CI and merge through normal review.
+- If your PR is first with status `sync`, run
+  `node scripts/dev-queue.cjs --sync PR_NUMBER HEAD_SHA` with the printed
+  number and full head SHA. The command checks the queue again and requests
+  one branch update. The oldest eligible PR goes first.
+- For `hold`, `validating` or `wait`, check the queue again after the active
+  checks or merge finish. Resolve conflicts and failing tests separately.
+
+This is a cooperative queue. It never approves or merges a PR. Verify the
+new head, current dev base, tested merge tree and all required checks before
+merging. GitHub checks the expected PR head during the update, but dev can
+advance after the last read.
+
 ### Freeze the release scope
 
 After the relevant features are accepted into `dev`, create `release/<SHA>` at
