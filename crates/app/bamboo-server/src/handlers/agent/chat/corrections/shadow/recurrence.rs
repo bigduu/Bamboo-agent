@@ -105,7 +105,7 @@ impl Interval {
 
 // Each metric defines its own admissible evidence and denominator. Both
 // share peer selection, timing, duplicate rejection and snapshot rechecks.
-trait Study: Send + Sync + Eq + 'static {
+trait Study: Sized + Send + Sync + Eq + 'static {
     type Evidence: Send + Eq + 'static;
     type Counts: Default + Serialize + Send + 'static;
 
