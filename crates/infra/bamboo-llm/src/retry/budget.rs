@@ -73,7 +73,8 @@ impl InitialRequestBudget {
                 "request deadline exceeded",
             ));
         }
-        self.attempts
+        let previous_attempt = self
+            .attempts
             .try_update(Ordering::Relaxed, Ordering::Relaxed, |attempts| {
                 (self.is_continuous() || attempts < self.max_attempts)
                     .then_some(attempts.saturating_add(1))
@@ -84,7 +85,19 @@ impl InitialRequestBudget {
                     "request attempt limit reached",
                 )
             })?;
-        self.record(self.observation(started, "send_headers", "none", None));
+        let mut start = self.observation(started, "send_headers", "none", None);
+        // Compatibility fallbacks also increment attempts, but have no scheduled delay.
+        if previous_attempt > 0 {
+            start.diagnostic.retry_delay_ms = self
+                .latest
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .map(|previous| &previous.diagnostic)
+                .filter(|d| d.event == "retry_scheduled" && d.attempt == previous_attempt)
+                .and_then(|d| d.retry_delay_ms);
+        }
+        self.record(start);
         let deadline = started + self.attempt_timeout;
         Ok(if self.is_continuous() {
             deadline

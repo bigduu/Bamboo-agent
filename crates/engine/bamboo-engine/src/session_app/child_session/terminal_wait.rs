@@ -19,8 +19,7 @@ mod tests;
 
 struct Launch {
     id: String,
-    assignment: String,
-    position: Option<(usize, usize)>,
+    assignment: ReadAssignment,
     role: String,
     called_at: chrono::DateTime<chrono::Utc>,
     received_at: chrono::DateTime<chrono::Utc>,
@@ -32,7 +31,7 @@ impl Launch {
             && self.called_at <= child.created_at
             && child.subagent_type().as_ref() == Some(&self.role)
             && child.created_at <= self.received_at
-            && child.metadata.get("assignment_prompt") == Some(&self.assignment)
+            && child.metadata.get("assignment_prompt") == Some(&self.assignment.message)
             && child.child_launch_generation() == 1
             && !child.is_child_launch_cancelled(1)
             && !child.has_runtime_wait()
@@ -40,10 +39,29 @@ impl Launch {
     }
 }
 
-/// Associate out-of-order replies with the parent's original call position.
-/// A missing, ambiguous or stale launch omits the label, never the answer.
-pub(super) fn batch_position(parent: &Session, child: &Session) -> Option<(usize, usize)> {
+pub(super) struct ReadAssignment {
+    pub(super) message: String,
+    pub(super) position: Option<(usize, usize)>,
+}
+
+/// Associate a Read with the parent's actual dispatch, never the order of
+/// replies or the member's account of the task. Once a member has accepted
+/// inbox input, its original launch is no longer proof of the assignment.
+pub(super) fn read_assignment(parent: &Session, child: &Session) -> Option<ReadAssignment> {
     let messages = current_request(parent);
+    if let Some(id) = child
+        .session_inbox_admission()
+        .and_then(|state| state.latest_admitted_id())
+    {
+        return admitted_assignment(parent, child, messages, id);
+    }
+    if child.messages.iter().rev().take(HISTORY).any(|m| {
+        m.metadata
+            .as_ref()
+            .is_some_and(|meta| meta.get("session_message").is_some())
+    }) {
+        return None;
+    }
     let mut matches = (0..messages.len())
         .rev()
         .filter_map(|i| launch(messages, i))
@@ -52,7 +70,61 @@ pub(super) fn batch_position(parent: &Session, child: &Session) -> Option<(usize
     if matches.next().is_some() || !first.matches(child) {
         return None;
     }
-    first.position
+    Some(first.assignment)
+}
+
+fn admitted_assignment(
+    parent: &Session,
+    child: &Session,
+    messages: &[Message],
+    id: &bamboo_domain::SessionMessageId,
+) -> Option<ReadAssignment> {
+    let [.., input, request, _, _] = child.messages.as_slice() else {
+        return None;
+    };
+    if input.id != id.as_str() || !complete(input) {
+        return None;
+    }
+    let peer: SessionMessageEnvelope =
+        serde_json::from_value(input.metadata.as_ref()?["session_message"].clone()).ok()?;
+    if peer.kind != bamboo_domain::SessionMessageKind::PeerMessage
+        || !matches!(&peer.source, SessionMessageSource::Session { session_id } if session_id == &parent.id)
+        || peer.target_session_id != child.id
+        || peer.thread_id.is_some()
+        || peer.created_at > request.created_at
+        || !bamboo_domain::is_matching_session_message(input, &peer)
+        || !matches!(&peer.body, SessionMessageBody::Content(body) if body.text == input.content && body.parts.is_empty() && body.skill_request.is_none())
+    {
+        return None;
+    }
+    let mut receipts = messages.iter().enumerate().filter(|(_, m)| {
+        receipt(m).is_some_and(|r| {
+            r["actor_id"] == child.id
+                && r["observed_status"] == "queued"
+                && r["delivery_message_id"] == input.id
+        })
+    });
+    let (i, reply) = receipts.next()?;
+    let call = chat_call(messages, i)?;
+    let target = call.args["target"].as_str()?;
+    let prior = target.strip_prefix("prior/").is_some_and(|s| {
+        s.len() == 16
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    });
+    // The resolved ActorId and exact inbox ID come from the Host receipt,
+    // including for a prior/... address. Never resolve it again here.
+    if receipts.next().is_some()
+        || child.created_at > call.called_at
+        || call.called_at > peer.created_at
+        || peer.created_at > reply.created_at
+        || call.args.get("role").is_some()
+        || !(target == child.id || prior)
+        || call.assignment.message != input.content
+    {
+        return None;
+    }
+    Some(call.assignment)
 }
 
 fn complete(message: &Message) -> bool {
@@ -70,7 +142,7 @@ fn receipt(message: &Message) -> Option<Value> {
     {
         return None;
     }
-    serde_json::from_str(&message.content).ok()
+    result_projection::unique_json(&message.content).ok()
 }
 
 // A compact chat receipt, never a child-supplied ID or a rendered notice,
@@ -85,6 +157,27 @@ fn launch(messages: &[Message], index: usize) -> Option<Launch> {
     {
         return None;
     }
+    let call = chat_call(messages, index)?;
+    if call.args.get("target").is_some() {
+        return None;
+    }
+    Some(Launch {
+        id: id.into(),
+        assignment: call.assignment,
+        role: call.args["role"].as_str().unwrap_or("worker").into(),
+        called_at: call.called_at,
+        received_at: reply.created_at,
+    })
+}
+
+struct ChatCall {
+    args: Value,
+    assignment: ReadAssignment,
+    called_at: chrono::DateTime<chrono::Utc>,
+}
+
+fn chat_call(messages: &[Message], index: usize) -> Option<ChatCall> {
+    let reply = &messages[index];
     let assistant = messages[..index]
         .iter()
         .rev()
@@ -103,29 +196,35 @@ fn launch(messages: &[Message], index: usize) -> Option<Launch> {
     {
         return None;
     }
-    let args = serde_json::from_str::<Value>(&call.function.arguments).ok()?;
+    let mut args = result_projection::unique_json(&call.function.arguments).ok()?;
+    // Match compact SubAgent routing before testing field presence. Some
+    // providers emit null or "" for an unused field. Whitespace is not empty.
+    let fields = args.as_object_mut()?;
+    for key in ["target", "role", "reply_to"] {
+        match fields.get(key) {
+            Some(value) if value.is_null() || value == "" => {
+                fields.remove(key);
+            }
+            Some(value) if !value.as_str().is_some_and(|s| s.trim() == s) => return None,
+            _ => {}
+        }
+    }
     if args.get("action").is_some()
-        || args["target"].as_str().is_some_and(|t| !t.is_empty())
-        || args["intent"]
-            .as_str()
-            .is_some_and(|intent| intent != "chat")
+        || args.get("reply_to").is_some()
+        || args.get("intent").is_some_and(|intent| intent != "chat")
     {
         return None;
     }
     let position = (2..=MAX_TARGETS)
         .contains(&batch.len())
         .then_some((index + 1, batch.len()));
-    Some(Launch {
-        id: id.into(),
-        position,
-        assignment: args["message"].as_str()?.into(),
-        role: args["role"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("worker")
-            .into(),
+    let Value::String(message) = args.get_mut("message")?.take() else {
+        return None;
+    };
+    Some(ChatCall {
+        assignment: ReadAssignment { message, position },
+        args,
         called_at: assistant.created_at,
-        received_at: reply.created_at,
     })
 }
 

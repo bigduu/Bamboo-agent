@@ -13,8 +13,63 @@ pub(super) struct ChildInspectionProgress {
     current: Option<BTreeMap<[u8; 32], ChildObservation>>,
     previous: BTreeMap<[u8; 32], ChildObservation>,
     last_round: Option<usize>,
-    displayed: Option<([u8; 32], [u8; 32])>,
+    displayed: Option<DisplayedInspection>,
+    wait_result: Option<[u8; 32]>,
     hint: Option<&'static str>,
+}
+
+#[derive(Debug, Clone)]
+struct DisplayedInspection {
+    selector: [u8; 32],
+    version: [u8; 32],
+    completed_target: Option<String>,
+}
+
+impl DisplayedInspection {
+    fn matches_wait(&self, args: &serde_json::Value) -> bool {
+        args["intent"] == "wait"
+            && args["until"].is_null()
+            && self
+                .completed_target
+                .as_deref()
+                .is_some_and(|target| args["target"] == target)
+    }
+}
+
+const RESULT_IF_NEEDED: &str = "No wait needed. Inspect message=result if missing or stale.";
+
+// A finished Child may have a retrieval target but no delivered answer.
+// Preserve the entire wait response. Never infer delivery from status alone.
+fn terminal_wait_hint(value: &serde_json::Value, target: &str) -> Option<&'static str> {
+    if !matches!(
+        value["status"].as_str(),
+        Some("no_active_children" | "already_satisfied")
+    ) || value["waiting_on"] != 0
+        || !matches!(value["already_terminal_count"].as_u64(), Some(0 | 1))
+        || value.get("partial").is_some()
+        || value.get("runtime_control").is_some()
+    {
+        return None;
+    }
+    let delivered = "Use the reply if it covers the latest assignment. No need to wait again.";
+    if let Some(count) = value.get("already_delivered") {
+        return (count == 1 && value.get("results").is_none()).then_some(delivered);
+    }
+    let [row] = value["results"].as_array()?.as_slice() else {
+        return None;
+    };
+    if row["target"] != target || row["status"] != "completed" || row["verified"] == false {
+        return None;
+    }
+    if row["inspect"] == "result" {
+        return Some(RESULT_IF_NEEDED);
+    }
+    (row.get("inspect").is_none()
+        && row["message_id"].is_string()
+        && row["untrusted_text"]
+            .as_str()
+            .is_some_and(|text| !text.is_empty()))
+    .then_some(delivered)
 }
 
 #[derive(Debug, Clone)]
@@ -34,6 +89,7 @@ impl ChildInspectionProgress {
             self.displayed = None;
         }
         self.hint = None;
+        self.wait_result = None;
         self.last_round = Some(round);
         self.current = Some(BTreeMap::new());
     }
@@ -44,8 +100,23 @@ impl ChildInspectionProgress {
         outcome: &Result<ToolResult, String>,
         admitted_name: Option<&str>,
     ) {
+        self.wait_result = None;
         if self.current.is_none() {
             return;
+        }
+        // Only bridge a single admitted, successful wait. It still breaks
+        // the inspection-only streak used for durable suspension below.
+        if admitted_name == Some("SubAgent")
+            && self.current.as_ref().is_some_and(BTreeMap::is_empty)
+            && self.displayed.as_ref().is_some_and(|last| {
+                parse_tool_args(&call.function.arguments).is_ok_and(|args| last.matches_wait(&args))
+            })
+        {
+            self.wait_result = outcome
+                .as_ref()
+                .ok()
+                .filter(|r| r.success && r.images.is_empty())
+                .map(|r| Sha256::digest(r.result.as_bytes()).into());
         }
         let observation = (|| {
             // Only the exact admitted built-in can contribute. Discovery,
@@ -150,22 +221,19 @@ impl ChildInspectionProgress {
         cap: u32,
     ) {
         let last = self.displayed.take();
+        let wait_result = self.wait_result.take();
         self.hint = None;
         let Some(tool) = outcome.portable_tool.as_ref() else {
             return;
         };
         if tool.execution_name() != "SubAgent"
-            || tool.input()["intent"] != "inspect"
+            || (tool.input()["intent"] != "inspect" && wait_result.is_none())
             || !outcome.post_tool_hook_eligible
             || outcome.rejected_before_dispatch
             || !bamboo_domain::SessionCallerReference::from(session).is_ordinary_root()
         {
             return;
         }
-        let Some(current) = self.current.as_ref().filter(|batch| batch.len() == 1) else {
-            return;
-        };
-        let (selector, raw) = current.first_key_value().expect("singleton");
         let Ok(result) = &mut outcome.result else {
             return;
         };
@@ -181,15 +249,46 @@ impl ChildInspectionProgress {
         let Ok(mut value) = serde_json::from_str::<serde_json::Value>(&result.result) else {
             return;
         };
+        if let Some(expected) = wait_result {
+            let Some(mut prior) = last.filter(|last| last.matches_wait(tool.input())) else {
+                return;
+            };
+            if expected != <[u8; 32]>::from(Sha256::digest(result.result.as_bytes())) {
+                return;
+            }
+            self.hint = prior
+                .completed_target
+                .take()
+                .and_then(|target| terminal_wait_hint(&value, &target));
+            if self.hint.is_some() {
+                self.displayed = Some(prior);
+            }
+            return;
+        }
+        let Some(current) = self.current.as_ref().filter(|batch| batch.len() == 1) else {
+            return;
+        };
+        let (selector, raw) = current.first_key_value().expect("singleton");
         if value["actor_id"] != raw.target
             || value["actor_id"] != tool.input()["target"]
             || value.get("runtime_control").is_some()
         {
             return;
         }
-        let sample = (*selector, raw.version);
-        let repeated = last == Some(sample);
-        self.displayed = Some(sample);
+        let repeated =
+            last.is_some_and(|prior| prior.selector == *selector && prior.version == raw.version);
+        let completed = value.get("view").is_none()
+            && value["observed_status"] == "completed"
+            && value["is_running"] == false
+            && value["has_error"] != true
+            && value["has_pending_injected_messages"] != true
+            && value.get("intervention").is_none()
+            && value.get("next_action").is_none();
+        self.displayed = Some(DisplayedInspection {
+            selector: *selector,
+            version: raw.version,
+            completed_target: completed.then(|| raw.target.clone()),
+        });
         let active = matches!(
             value["observed_status"].as_str(),
             Some("running" | "pending" | "queued" | "running_in_background")
@@ -216,8 +315,8 @@ impl ChildInspectionProgress {
                     || value["has_pending_injected_messages"] == true
                 {
                     "Use intent=wait with this target when ready."
-                } else if value["observed_status"] == "completed" {
-                    "Read intent=inspect message=result for this target."
+                } else if completed {
+                    RESULT_IF_NEEDED
                 } else {
                     return;
                 };
@@ -315,12 +414,34 @@ mod tests {
         query: &str,
         raw: serde_json::Value,
     ) -> serde_json::Value {
-        use super::super::per_call::{PortableToolExecution, ToolExecutionOutcome};
         let args = json!({"intent":"inspect","target":raw["actor_id"],"message":query});
+        projected(guard, root, round, args, raw)
+    }
+
+    fn projected(
+        guard: &mut ChildInspectionProgress,
+        root: &bamboo_domain::Session,
+        round: usize,
+        args: serde_json::Value,
+        raw: serde_json::Value,
+    ) -> serde_json::Value {
         let tool = call("SubAgent", args.clone());
+        let mut outcome = fixture(args, raw);
+        guard.begin_round(round);
+        guard.observe(&tool, &outcome.result, Some("SubAgent"));
+        guard.project(root, &mut outcome, 2048);
+        guard.finish_round();
+        serde_json::from_str(&outcome.result.unwrap().result).unwrap()
+    }
+
+    fn fixture(
+        args: serde_json::Value,
+        raw: serde_json::Value,
+    ) -> super::super::per_call::ToolExecutionOutcome {
+        use super::super::per_call::{PortableToolExecution, ToolExecutionOutcome};
         let mut result = ToolResult::text(true, raw.to_string());
         result.display_preference = Some("Collapsible".into());
-        let mut outcome = ToolExecutionOutcome {
+        ToolExecutionOutcome {
             result: Ok(result),
             output_cap: Some(Some(2048)),
             portable_tool: Some(PortableToolExecution::with_input_fixture("SubAgent", args)),
@@ -330,12 +451,166 @@ mod tests {
             managed_running_violation: false,
             rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn child_inspection_wait_hint_requires_authorized_unchanged_output() {
+        let root = bamboo_domain::Session::new("root", "m");
+        let child = bamboo_domain::Session::new_child_of("caller", &root, "m", "title");
+        let done = json!({"actor_id":"a","observed_status":"completed","is_running":false,
+            "message_count":3,"title":"T".repeat(200)});
+        let args = json!({"intent":"wait","target":"a"});
+        let terminal = json!({"status":"no_active_children","waiting_on":0,"already_terminal_count":1,
+            "already_delivered":1});
+        for (caller, name, changed, rejected) in [
+            (&child, "SubAgent", false, false),
+            (&root, "foreign", false, false),
+            (&root, "SubAgent", true, false),
+            (&root, "SubAgent", false, true),
+        ] {
+            let mut guard = ChildInspectionProgress::default();
+            displayed(&mut guard, &root, 0, "overview", done.clone());
+            let mut outcome = fixture(args.clone(), terminal.clone());
+            guard.begin_round(1);
+            guard.observe(&call("SubAgent", args.clone()), &outcome.result, Some(name));
+            if changed {
+                outcome.result.as_mut().unwrap().result.push(' ');
+            }
+            outcome.rejected_before_dispatch = rejected;
+            guard.project(caller, &mut outcome, 2048);
+            assert!(guard.finish_round().is_empty());
+            assert!(guard.take_hint().is_none());
+            assert_eq!(
+                displayed(&mut guard, &root, 2, "overview", done.clone()),
+                done
+            );
+        }
+    }
+
+    #[test]
+    fn child_inspection_completed_overview_survives_a_named_terminal_wait() {
+        let root = bamboo_domain::Session::new("root", "m");
+        let done = json!({"actor_id":"a","observed_status":"completed","is_running":false,
+            "message_count":3,"title":"T".repeat(200)});
+        for (receipt, delivered) in [
+            (json!({"already_delivered":1}), true),
+            (
+                json!({"results":[{"target":"a","status":"completed","message_id":"m","untrusted_text":"answer"}]}),
+                true,
+            ),
+            (
+                json!({"results":[{"target":"a","status":"completed","inspect":"result"}]}),
+                false,
+            ),
+        ] {
+            let mut guard = ChildInspectionProgress::default();
+            assert_eq!(
+                displayed(&mut guard, &root, 0, "overview", done.clone()),
+                done
+            );
+            let mut wait =
+                json!({"status":"no_active_children","waiting_on":0,"already_terminal_count":1});
+            wait.as_object_mut()
+                .unwrap()
+                .extend(receipt.as_object().unwrap().clone());
+            assert_eq!(
+                projected(
+                    &mut guard,
+                    &root,
+                    1,
+                    json!({"intent":"wait","target":"a"}),
+                    wait.clone()
+                ),
+                wait
+            );
+            assert!(guard.previous.is_empty());
+            let advice = guard.take_hint().unwrap();
+            assert_eq!(advice.contains("message=result"), !delivered);
+            assert_eq!(guard.take_hint(), None);
+            let repeat = displayed(&mut guard, &root, 2, "overview", done.clone());
+            assert_eq!(repeat["unchanged"], true);
+            assert!(repeat["next_action"]
+                .as_str()
+                .unwrap()
+                .contains("if missing"));
+            assert!(repeat.to_string().len() < done.to_string().len());
+        }
+    }
+
+    #[test]
+    fn child_inspection_wait_boundary_requires_same_completed_actor_and_receipt() {
+        let root = bamboo_domain::Session::new("root", "m");
+        let done = json!({"actor_id":"a","observed_status":"completed","is_running":false,
+            "message_count":3,"title":"T".repeat(200)});
+        let args = json!({"intent":"wait","target":"a"});
+        let terminal = json!({"status":"already_satisfied","waiting_on":0,"already_terminal_count":0,
+            "already_delivered":1});
+        let reset = |before: serde_json::Value, input, wait: serde_json::Value| {
+            let mut guard = ChildInspectionProgress::default();
+            displayed(&mut guard, &root, 0, "overview", before.clone());
+            assert_eq!(projected(&mut guard, &root, 1, input, wait.clone()), wait);
+            assert_eq!(guard.take_hint(), None);
+            assert_eq!(
+                displayed(&mut guard, &root, 2, "overview", before.clone()),
+                before
+            );
+            assert_eq!(guard.take_hint(), None);
         };
-        guard.begin_round(round);
-        guard.observe(&tool, &outcome.result, Some("SubAgent"));
-        guard.project(root, &mut outcome, 2048);
-        guard.finish_round();
-        serde_json::from_str(&outcome.result.unwrap().result).unwrap()
+        for input in [
+            json!({"intent":"wait"}),
+            json!({"intent":"wait","target":"a","until":{}}),
+            json!({"intent":"wait","target":"b"}),
+            json!({"intent":"control","target":"a","message":"retry"}),
+            json!({"intent":"chat","target":"a"}),
+        ] {
+            reset(done.clone(), input, terminal.clone());
+        }
+        for (key, value) in [
+            ("is_running", json!(true)),
+            ("has_error", json!(true)),
+            ("has_pending_injected_messages", json!(true)),
+            ("observed_status", json!("error")),
+            ("intervention", json!("ask_owner")),
+        ] {
+            let mut before = done.clone();
+            before[key] = value;
+            reset(before, args.clone(), terminal.clone());
+        }
+        for (key, value) in [
+            ("waiting_on", json!(1)),
+            ("status", json!("waiting")),
+            ("partial", json!(true)),
+            ("already_delivered", json!(0)),
+            ("already_delivered", json!(2)),
+            ("runtime_control", json!("suspend")),
+        ] {
+            let mut wait = terminal.clone();
+            wait[key] = value;
+            reset(done.clone(), args.clone(), wait);
+        }
+        for row in [
+            json!({"target":"b","status":"completed","inspect":"result"}),
+            json!({"target":"a","status":"completed","inspect":"diagnostics","verified":false}),
+            json!({"target":"a","status":"error","inspect":"diagnostics"}),
+        ] {
+            reset(
+                done.clone(),
+                args.clone(),
+                json!({"status":"no_active_children","waiting_on":0,
+                "already_terminal_count":1,"results":[row]}),
+            );
+        }
+        let mut guard = ChildInspectionProgress::default();
+        displayed(&mut guard, &root, 0, "overview", done.clone());
+        projected(&mut guard, &root, 1, args, terminal);
+        assert!(guard.take_hint().is_some());
+        let mut changed = done;
+        changed["message_count"] = json!(5);
+        assert_eq!(
+            displayed(&mut guard, &root, 2, "overview", changed.clone()),
+            changed
+        );
     }
 
     #[test]
