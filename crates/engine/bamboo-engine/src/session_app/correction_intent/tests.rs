@@ -280,6 +280,11 @@ fn valid_labels_still_require_source_repair_and_retest_cues() {
             "Don't change the tests. Fix the source and rerun tests.",
         ),
         ("修正 Go 函数。", "不要改测试，只修复代码并重跑测试。"),
+        ("修复 Go 服务。", "还是错了，调整分页实现后再跑全套测试。"),
+        (
+            "Fix the Go package.",
+            "Patch the slice bounds in reader.go and rerun the package tests.",
+        ),
         (
             "Fix the Go package.",
             "Wrong, fix the Go source and rerun its tests.",
@@ -337,6 +342,11 @@ fn json_requires_exclusive_output_and_direct_wrapper_removal() {
     for (request, correction) in [
         ("只返回 JSON。", "只返回 JSON，不要代码块。"),
         ("JSON only.", "Please strip the code fences."),
+        ("只要一份 JSON 数组。", "请把外层的代码块去掉。"),
+        (
+            "Give me only a JSON object.",
+            "Strip those extra Markdown backticks.",
+        ),
         ("Return only JSON.", "Don't use Markdown fences."),
     ] {
         assert_eq!(
