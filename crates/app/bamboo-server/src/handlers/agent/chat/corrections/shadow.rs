@@ -120,7 +120,13 @@ fn saved_preview(view: &Resolved) -> Option<SavedPreview> {
     });
     // Invalidate a prior preview on transcript, destination or rule changes.
     let revision = hex::encode(Sha256::digest(
-        json!(["correction-shadow-v1", report.revision, preview]).to_string(),
+        json!([
+            "correction-shadow-v2",
+            report.revision,
+            view.workspace.as_deref()?.to_str()?,
+            preview
+        ])
+        .to_string(),
     ));
     Some(SavedPreview {
         scope,

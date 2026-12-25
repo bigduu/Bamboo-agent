@@ -158,7 +158,7 @@ async fn measure(
         if !view.registered
             || view.session.project_id_meta() != anchor.session.project_id_meta()
             || view.section != anchor.section
-            || view.session.workspace_path_meta() != anchor.session.workspace_path_meta()
+            || view.workspace != anchor.workspace
         {
             return Err(CorrectionError::Stale);
         }
@@ -170,7 +170,7 @@ async fn measure(
     // at the same correction and registered destination after those reads.
     let current = resolve(state, id).await?;
     if !current.registered
-        || current.session.workspace_path_meta() != anchor.session.workspace_path_meta()
+        || current.workspace != anchor.workspace
         || saved_preview(&current).is_none_or(|saved| saved.revision != selection.revision)
     {
         return Err(CorrectionError::Stale);

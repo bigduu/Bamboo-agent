@@ -177,3 +177,58 @@ async fn rejects_non_owner_stale_foreign_or_duplicated_selections() {
         StatusCode::CONFLICT
     );
 }
+
+#[actix_web::test]
+async fn preview_expires_on_a_registered_workspace_switch_in_the_same_project() {
+    let root = tempfile::tempdir().unwrap();
+    let (state, mut session) =
+        fixture(root.path(), MemoryStore::new(root.path().join("data"))).await;
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(crate::routes::configure_routes),
+    )
+    .await;
+    let workspace = root.path().join("second");
+    std::fs::create_dir(&workspace).unwrap();
+    let id = session.project_id_meta().unwrap().parse().unwrap();
+    let project = state.project_store.get(&id).unwrap();
+    state
+        .project_store
+        .bind_workspace(
+            &id,
+            project.revision,
+            bamboo_domain::WorkspaceBinding {
+                path: workspace.to_string_lossy().into_owned(),
+                label: None,
+                git_common_dir: None,
+            },
+        )
+        .unwrap();
+    let old = saved_preview(&resolve(&state, &session.id).await.unwrap())
+        .unwrap()
+        .revision;
+    session.set_workspace_path_meta(workspace.to_string_lossy());
+    let mut other = peer(&session, "second-peer");
+    append(&mut other, session.messages[0].created_at, ASK, RAW);
+    state.storage.save_session(&other).await.unwrap();
+    let compare =
+        |revision: &str| post(json!({"revision":revision,"sessions":[other.id]})).to_request();
+    assert_eq!(
+        test::call_service(&app, compare(&old)).await.status(),
+        StatusCode::CONFLICT
+    );
+    state.storage.save_session(&session).await.unwrap();
+    let new = saved_preview(&resolve(&state, &session.id).await.unwrap())
+        .unwrap()
+        .revision;
+    assert_ne!(old, new);
+    assert_eq!(
+        test::call_service(&app, compare(&old)).await.status(),
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        test::call_service(&app, compare(&new)).await.status(),
+        StatusCode::OK
+    );
+}
