@@ -1476,7 +1476,10 @@ mod tests {
             .with_ansi(false)
             .with_writer(Mutex::new(log.try_clone().unwrap()))
             .finish();
+        // Keep callsite interest independent of unrelated test threads.
+        let _inactive = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
         for boot in 0..3 {
             if boot != 1 {
                 // Replacing even identical bytes creates new physical evidence.

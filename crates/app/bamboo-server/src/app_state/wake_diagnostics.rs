@@ -2,12 +2,12 @@
 //! and Actor before consulting this marker. It never grants or blocks a wake.
 
 use super::NotificationRelayDeps;
-use bamboo_config::config_store::AtomicFileStore;
 use bamboo_storage::v2::TerminalRecoveryVersion;
 use sha2::{Digest, Sha256};
 use std::{
+    fs::{self, File, OpenOptions},
     hash::{DefaultHasher, Hash, Hasher},
-    io,
+    io::{self, Read, Write},
     path::Path,
 };
 
@@ -28,12 +28,10 @@ pub(super) async fn report_block(
         .join("diagnostics")
         .join("terminal-recovery-v1")
         .join(hex::encode(Sha256::digest(target.as_bytes())));
-    // A busy diagnostics lock must not stall the paced scan or Host startup.
-    let write = tokio::task::spawn_blocking(move || record(&path, &stamp));
-    let recorded = tokio::time::timeout(std::time::Duration::from_millis(250), write).await;
+    let recorded = tokio::task::spawn_blocking(move || record(&path, &stamp)).await;
     let fresh = match recorded {
-        Ok(Ok(Ok(false))) => return,
-        Ok(Ok(Ok(true))) => true,
+        Ok(Ok(false)) => return,
+        Ok(Ok(true)) => true,
         _ => {
             tracing::warn!(session_id = %target, "Could not confirm terminal recovery diagnostic");
             false
@@ -64,24 +62,38 @@ async fn notify(relay: &NotificationRelayDeps, target: &str) {
 }
 
 fn record(path: &Path, stamp: &[u8]) -> io::Result<bool> {
-    let previous = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+    let directory = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing diagnostic directory"))?;
+    fs::create_dir_all(directory)?;
+    // Neither startup nor the paced scan should queue behind a diagnostic.
+    // Keep the lock on a stable sibling across atomic marker replacement.
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("lock"))?;
+    lock.try_lock().map_err(io::Error::other)?;
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.is_file() => return Err(io::Error::other("invalid diagnostic file")),
+        Ok(meta) if meta.len() == stamp.len() as u64 => {
+            let mut previous = Vec::new();
+            File::open(path)?
+                .take(meta.len() + 1)
+                .read_to_end(&mut previous)?;
+            if previous == stamp {
+                return Ok(false);
+            }
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
-    };
-    if previous == stamp {
-        return Ok(false);
     }
-    let base = hex::encode(Sha256::digest(previous));
-    if AtomicFileStore::new(path)
-        .write_bytes_if_hash(&base, stamp)
-        .map_err(io::Error::other)?
-    {
-        return Ok(true);
-    }
-    // Do not overwrite a concurrent Host's observation. Only suppress our
-    // report if that Host recorded the very same evidence.
-    Ok(std::fs::read(path)? != stamp)
+    let mut pending = tempfile::NamedTempFile::new_in(directory)?;
+    pending.write_all(stamp)?;
+    pending.persist(path).map_err(|err| err.error)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -131,6 +143,19 @@ mod tests {
     }
 
     #[test]
+    fn busy_marker_does_not_consume_the_next_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("marker");
+        let owner = File::create(path.with_extension("lock")).unwrap();
+        owner.try_lock().unwrap();
+        assert!(record(&path, b"first").is_err());
+        drop(owner);
+        assert!(!path.exists());
+        assert!(record(&path, b"first").unwrap());
+        assert!(!record(&path, b"first").unwrap());
+    }
+
+    #[test]
     fn only_an_identical_report_is_suppressed() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("marker");
@@ -139,6 +164,8 @@ mod tests {
         assert!(record(&path, b"second").unwrap());
         std::fs::write(&path, b"").unwrap();
         assert!(record(&path, b"second").unwrap());
-        assert!(record(dir.path(), b"first").is_err());
+        let invalid = dir.path().join("invalid");
+        fs::create_dir(&invalid).unwrap();
+        assert!(record(&invalid, b"first").is_err());
     }
 }
