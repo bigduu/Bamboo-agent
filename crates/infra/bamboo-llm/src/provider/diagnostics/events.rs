@@ -1,15 +1,11 @@
-use super::{chat_retry, CompletionDiagnostics};
+use super::CompletionDiagnostics;
 use serde_json::Value;
 
 impl CompletionDiagnostics {
     /// Observe a protocol event without retaining its payload.
     pub fn observe_event(&self, event: &str, value: &Value) {
-        if self.allows_private_stream_retry() {
-            if let Some(reason) = chat_retry::chat_frame_block(value) {
-                self.state().chat_retry_block.get_or_insert(reason);
-            }
-        }
         let event = value.get("type").and_then(Value::as_str).unwrap_or(event);
+        self.observe_replay_event(event, value);
         if self.observes_single_answer() {
             self.state().answer.observe(event, value);
         }

@@ -33,6 +33,7 @@ pub struct StreamTimeoutContext {
     answer_progress: Option<Arc<AtomicBool>>,
     turn_retry_eligible: bool,
     pub(crate) stage_initial_reasoning: bool,
+    pub(crate) stream_diagnostics: Option<bamboo_llm::provider::CompletionDiagnostics>,
     // Only the first semantic wait can borrow time from the single managed
     // retry. Productive streams keep their ordinary idle deadlines.
     private_first_wait: Option<PrivateFirstWait>,
@@ -42,7 +43,6 @@ pub struct StreamTimeoutContext {
 struct PrivateFirstWait {
     initial: Duration,
     full: Duration,
-    protocol: Option<bamboo_llm::provider::CompletionDiagnostics>,
 }
 
 impl StreamTimeoutContext {
@@ -65,6 +65,7 @@ impl StreamTimeoutContext {
             answer_progress: None,
             turn_retry_eligible: false,
             stage_initial_reasoning: false,
+            stream_diagnostics: None,
             private_first_wait: None,
         }
     }
@@ -115,12 +116,7 @@ impl StreamTimeoutContext {
     /// connector and execution clocks. Leave short runs alone when even two
     /// minimum one-second waits and the backoff cannot fit. A replacement
     /// gets only the remaining time and never earns another replacement.
-    pub(crate) fn allocate_private_wait(
-        &mut self,
-        remaining: Duration,
-        backoff: Duration,
-        protocol: Option<bamboo_llm::provider::CompletionDiagnostics>,
-    ) {
+    pub(crate) fn allocate_private_wait(&mut self, remaining: Duration, backoff: Duration) {
         let wait = if self.stage_initial_reasoning {
             let share = remaining.saturating_sub(backoff) / 2;
             if share < Duration::from_secs(1) {
@@ -136,17 +132,16 @@ impl StreamTimeoutContext {
         self.private_first_wait = Some(PrivateFirstWait {
             initial: wait.min(configured),
             full: remaining.max(Duration::from_millis(1)).min(configured),
-            protocol,
         });
     }
 
     fn private_retry_available(&self, staging: bool) -> bool {
         staging
-            && self.private_first_wait.as_ref().is_some_and(|wait| {
-                wait.protocol
-                    .as_ref()
-                    .is_none_or(|protocol| protocol.allows_private_stream_retry())
-            })
+            && self.private_first_wait.is_some()
+            && self
+                .stream_diagnostics
+                .as_ref()
+                .is_none_or(|d| d.allows_private_stream_retry())
     }
 
     // A barrier can arrive as a normalized chunk or only in the wire
