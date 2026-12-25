@@ -408,6 +408,28 @@ mod read_adoption {
                 .contains("gaps, conflicts or required checks"));
             assert!(!message.content.contains("private-"));
             assert!(fits_child_result_budget(&message));
+            for omitted in [json!(""), json!(null)] {
+                let mut copy = parent.clone();
+                let args =
+                    json!({"target":target,"message":task,"role":omitted,"reply_to":omitted});
+                copy.messages[1].tool_calls.as_mut().unwrap()[1]
+                    .function
+                    .arguments = args.to_string();
+                assert_eq!(present(&copy, &child).content, message.content, "{args}");
+                for key in ["role", "reply_to"] {
+                    for invalid in [json!(" "), json!(false), json!("worker")] {
+                        let mut changed = args.clone();
+                        changed[key] = invalid;
+                        copy.messages[1].tool_calls.as_mut().unwrap()[1]
+                            .function
+                            .arguments = changed.to_string();
+                        assert!(
+                            !present(&copy, &child).content.contains("call_in_batch"),
+                            "{changed}"
+                        );
+                    }
+                }
+            }
             for case in [
                 "newer admission",
                 "wrong target",

@@ -164,11 +164,7 @@ fn launch(messages: &[Message], index: usize) -> Option<Launch> {
     Some(Launch {
         id: id.into(),
         assignment: call.assignment,
-        role: call.args["role"]
-            .as_str()
-            .filter(|s| !s.is_empty())
-            .unwrap_or("worker")
-            .into(),
+        role: call.args["role"].as_str().unwrap_or("worker").into(),
         called_at: call.called_at,
         received_at: reply.created_at,
     })
@@ -201,6 +197,18 @@ fn chat_call(messages: &[Message], index: usize) -> Option<ChatCall> {
         return None;
     }
     let mut args = result_projection::unique_json(&call.function.arguments).ok()?;
+    // Match compact SubAgent routing before testing field presence. Some
+    // providers emit null or "" for an unused field. Whitespace is not empty.
+    let fields = args.as_object_mut()?;
+    for key in ["target", "role", "reply_to"] {
+        match fields.get(key) {
+            Some(value) if value.is_null() || value == "" => {
+                fields.remove(key);
+            }
+            Some(value) if !value.as_str().is_some_and(|s| s.trim() == s) => return None,
+            _ => {}
+        }
+    }
     if args.get("action").is_some()
         || args.get("reply_to").is_some()
         || args.get("intent").is_some_and(|intent| intent != "chat")

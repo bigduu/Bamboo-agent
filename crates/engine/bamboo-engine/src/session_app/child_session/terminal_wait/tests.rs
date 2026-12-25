@@ -252,6 +252,31 @@ fn never_surface_private_errors_restricted_members_or_cross_lifetime_content() {
 }
 
 #[test]
+fn launch_accepts_only_the_facades_empty_optional_fields() {
+    let (mut parent, child) = fixture("OK");
+    for omitted in [json!(""), Value::Null] {
+        let args =
+            json!({"message":"WEST_BILLS","role":omitted,"target":omitted,"reply_to":omitted});
+        parent.messages[1].tool_calls.as_mut().unwrap()[0]
+            .function
+            .arguments = args.to_string();
+        assert!(read_assignment(&parent, &child).is_some());
+        assert_eq!(current(&parent, &child).unwrap()["untrusted_text"], "OK");
+        for key in ["target", "role", "reply_to"] {
+            for invalid in [json!(" "), json!(false), json!("another")] {
+                let mut changed = args.clone();
+                changed[key] = invalid;
+                parent.messages[1].tool_calls.as_mut().unwrap()[0]
+                    .function
+                    .arguments = changed.to_string();
+                assert!(read_assignment(&parent, &child).is_none(), "{changed}");
+                assert_eq!(current(&parent, &child).unwrap()["inspect"], "result");
+            }
+        }
+    }
+}
+
+#[test]
 fn batch_position_uses_the_launch_pair_even_when_receipts_arrive_out_of_order() {
     let (mut parent, child) = fixture("OK");
     let mut other = parent.messages[1].tool_calls.as_ref().unwrap()[0].clone();
