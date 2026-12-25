@@ -559,6 +559,10 @@ pub(crate) fn guidance(
     }
 }
 
+fn orchestration_selected(session: &Session) -> bool {
+    session.root_orchestration_prompt_enabled() || session.root_orchestration_only_enabled()
+}
+
 /// Compare the current plan once per reasoning round. No Host lookups or wakes.
 pub(crate) fn reconsider_team(
     session: &Session,
@@ -573,10 +577,7 @@ pub(crate) fn reconsider_team(
         return None;
     };
     let release = crate::session_app::child_completion_coordinator::released_member_event(session);
-    let team = super::super::round_lifecycle::has_team_context(session)
-        || session.root_orchestration_prompt_enabled()
-        || session.root_orchestration_only_enabled();
-    schedule.opportunity(&list.items, team, release)
+    schedule.opportunity(&list.items, orchestration_selected(session), release)
 }
 
 /// A compact conditional suggestion, never an assignment or a capacity grant.
@@ -594,6 +595,7 @@ pub(crate) fn team_advisory(
         || session.is_project_manager_session()
         || !SessionCallerReference::from(session).is_ordinary_root()
         || !work.still_matches(&list.items)
+        || !work.warrants_advice(orchestration_selected(session))
     {
         return None;
     }
@@ -610,7 +612,7 @@ pub(crate) fn team_advisory(
             } else {
                 String::new()
             };
-            format!("[Team scheduling] If authorized and within capacity, delegate independent unassigned row #{step} via SubAgent chat before local reads. {split}Reuse a suitable member. Avoid duplicate reads and overlapping writes.")
+            format!("[Team scheduling] If authorized and within capacity, use SubAgent chat for independent work left on unassigned row #{step} if requested or worthwhile. {split}Reuse a suitable member. Avoid duplicate reads and overlapping writes.")
         })
 }
 

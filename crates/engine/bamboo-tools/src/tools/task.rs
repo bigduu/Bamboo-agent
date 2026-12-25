@@ -627,11 +627,11 @@ impl Tool for TaskTool {
     fn description(&self) -> &str {
         concat!(
             "Plan with updates, tasks or replan (one per call). ",
-            "Replan inserts steps with content or edits approach, priority, phase, dependsOn or parentId of pending or blocked steps. ",
+            "Replan inserts steps with content or edits pending/blocked steps' approach, priority, phase, dependsOn or parentId. ",
             "Preserve outcome, criteria and active or completed work. ",
-            "A reusable workflow is optional. ",
+            "Reusable workflows are optional. ",
             "Group via parentId. Keep dependsOn acyclic. ",
-            "For parallel work, delegate when allowed before reading assigned inputs. ",
+            "If requested or worth the overhead, delegate when allowed before reading assigned inputs. ",
             "Start only ready steps, one local step in_progress. ",
             "Completion needs all verified criteriaMet. ",
             "Host observations verify delivery.",
@@ -747,6 +747,7 @@ mod tests {
         let tool = TaskTool::new();
         let description = tool.description();
         assert!(description.contains("before reading"));
+        assert!(description.contains("worth the overhead"));
         assert!(description.contains("when allowed"));
         assert!(description.contains("verified criteriaMet"));
     }
