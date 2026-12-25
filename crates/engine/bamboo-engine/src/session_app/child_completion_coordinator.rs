@@ -829,10 +829,11 @@ const READ_GUIDANCE: &str = "A Child Read succeeded. If these unverified replies
 fn read_guidance(host: &serde_json::Value) -> &'static str {
     // The Host alone binds the original tool-call position. Never infer
     // assignment order from reply arrival or from the untrusted text.
-    if host.get("call_in_batch").is_some() {
-        "A Child Read succeeded. Match call_in_batch to dispatch order (1-based). Combine sufficient unverified replies directly. Reread only for gaps, conflicts or required checks."
-    } else {
-        READ_GUIDANCE
+    match (host.get("call_in_batch").is_some(), host["path_in_assignment"] == true) {
+        (true, true) => "A Child Read succeeded. Use dispatch order (1-based). Combine sufficient unverified replies. Reread only for gaps, conflicts or required checks.",
+        (true, false) => "A Child Read succeeded. Match call_in_batch to dispatch order (1-based). Combine sufficient unverified replies directly. Reread only for gaps, conflicts or required checks.",
+        (false, true) => "A Child Read succeeded. Combine sufficient unverified replies. Reread only for gaps, conflicts or required checks.",
+        (false, false) => READ_GUIDANCE,
     }
 }
 
