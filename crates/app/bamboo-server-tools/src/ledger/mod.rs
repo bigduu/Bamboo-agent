@@ -152,6 +152,21 @@ fn parse_kind(raw: &str) -> Result<RecordKind, ToolError> {
         .ok_or_else(|| ToolError::InvalidArguments("kind cannot be empty".to_string()))
 }
 
+impl LedgerArgs {
+    fn explicit_scope(&self) -> Result<Option<LedgerScope>, ToolError> {
+        self.scope
+            .as_deref()
+            .map(|raw| {
+                LedgerScope::parse(raw).ok_or_else(|| {
+                    ToolError::InvalidArguments(format!(
+                        "scope must be global or project, got: {raw}"
+                    ))
+                })
+            })
+            .transpose()
+    }
+}
+
 fn parse_status(raw: &str) -> Result<RecordStatus, ToolError> {
     RecordStatus::parse(raw).ok_or_else(|| {
         ToolError::InvalidArguments(format!(
@@ -338,17 +353,7 @@ impl LedgerTool {
         args: &LedgerArgs,
         session_id: &str,
     ) -> Result<serde_json::Value, ToolError> {
-        let explicit_scope = args
-            .scope
-            .as_deref()
-            .map(|raw| {
-                LedgerScope::parse(raw).ok_or_else(|| {
-                    ToolError::InvalidArguments(format!(
-                        "scope must be global or project, got: {raw}"
-                    ))
-                })
-            })
-            .transpose()?;
+        let explicit_scope = args.explicit_scope()?;
         let project_key = self
             .resolve_project_key(args.project_key.as_deref(), session_id)
             .await?;
@@ -494,7 +499,10 @@ impl LedgerTool {
         let project_key = self
             .resolve_project_key(args.project_key.as_deref(), session_id)
             .await?;
-        let Some(located) = self.locate_record(id, None, project_key.as_deref()).await? else {
+        let Some(located) = self
+            .locate_record(id, args.explicit_scope()?, project_key.as_deref())
+            .await?
+        else {
             return Err(ToolError::Execution(format!("record not found: {id}")));
         };
 
@@ -537,7 +545,7 @@ impl LedgerTool {
         let project_key = self
             .resolve_project_key(args.project_key.as_deref(), session_id)
             .await?;
-        let scope = args.scope.as_deref().and_then(LedgerScope::parse);
+        let scope = args.explicit_scope()?;
         let Some(doc) = self
             .locate_record(id, scope, project_key.as_deref())
             .await?
