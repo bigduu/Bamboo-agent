@@ -167,14 +167,34 @@ impl tracing::Subscriber for Capture {
 }
 
 #[test]
-fn live_mcp_repair_audits_removals_against_the_retained_snapshot_without_exposing_entries() {
+fn mcp_repair_logs_removal_without_disclosing_entries() {
+    // Callsite registration is process-wide. A parallel reload can register
+    // the reconciliation event with no subscriber before this test sees it.
+    const CHILD: &str = "BAMBOO_CONFIG_RECOVERY_LOG_PROBE";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "config_store::recovery_tests::mcp_repair_logs_removal_without_disclosing_entries",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success()
+                && String::from_utf8_lossy(&output.stdout).contains("audit probe passed"),
+            "audit probe failed: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let capture = Capture::default();
+    tracing::subscriber::set_global_default(capture.clone()).unwrap();
     let (dir, store, _) = setup();
     let path = store.path().to_owned();
-    let capture = Capture::default();
-    tracing::subscriber::with_default(capture.clone(), || {
-        // Other test threads may already have visited the same callsites
-        // with no active subscriber.
-        tracing::callsite::rebuild_interest_cache();
+    {
         let store = AtomicJsonStore::<crate::McpSection>::new(&path, 1).editable();
         let live =
             LiveSection::open("mcp", store, crate::McpSection::default(), |_| Ok(())).unwrap();
@@ -191,7 +211,7 @@ fn live_mcp_repair_audits_removals_against_the_retained_snapshot_without_exposin
         ));
         assert_eq!(live.snapshot().data.0.servers.len(), 1);
         live.commit(18, crate::McpSection::default()).unwrap();
-    });
+    }
     assert_eq!(copies(&dir), 1);
     let logs = capture.0.lock().unwrap();
     for expected in [
@@ -209,4 +229,5 @@ fn live_mcp_repair_audits_removals_against_the_retained_snapshot_without_exposin
     for private in ["private-command", "private-broken", "extra", "fixture"] {
         assert!(!logs.contains(private));
     }
+    println!("audit probe passed");
 }
