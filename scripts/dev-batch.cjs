@@ -33,9 +33,10 @@ function parse(branch, message) {
   return null;
 }
 
-function matches(dev, rows, batch) {
+function matches(dev, rows, batch, reserved = false) {
+  const leaders = rows.slice(0, batch.members.length);
   return batch.dev === dev && batch.members.every(({ number, head, checks }, i) => {
-    const row = rows[i];
+    const row = reserved ? leaders.find(p => p.number === number) : leaders[i];
     return row?.number === number && row.head === head && row.missingGate && row.fullChecks &&
       (!checks || row.fullChecks === checks) && ["admit", "sync"].includes(row.action);
   });
@@ -46,7 +47,7 @@ function prioritize(dev, rows) {
   const batches = rows.filter(row => row.batch !== undefined);
   for (const row of batches) {
     const entrants = ordinary.filter(r => r.createdAt <= row.createdAt || r.grant);
-    if (!row.batch || !matches(dev, entrants, row.batch) || row.action === "sync" ||
+    if (!row.batch || !matches(dev, entrants, row.batch, true) || row.action === "sync" ||
         (row.reason === "awaiting review" && row.reviewExpired)) {
       row.action = "skip";
       row.reason = "invalid or stale batch, close it and rebuild from current heads";
@@ -175,12 +176,16 @@ function create(selectors, api, selectQueue) {
   const state = api.read();
   const { dev } = state;
   const { rows, front } = selectQueue(state);
-  const normal = rows.filter(r => r.batch === undefined && (!front?.batch || r.createdAt <= front.createdAt || r.grant));
-  assert.ok(matches(dev, normal, { dev, members: requested }), "Expected the first reviewed green PRs in queue order");
-  const batch = { dev, members: memberRuns(api.get, normal, requested) };
+  if (front?.batch) {
+    assert.deepEqual(requested, front.batch.members.map(({ number, head }) => ({ number, head })),
+      "Another batch holds the queue");
+  } else {
+    assert.ok(matches(dev, rows, { dev, members: requested }), "Expected the first reviewed green PRs in queue order");
+  }
+  const batch = { dev, members: memberRuns(api.get, rows, requested) };
   const branch = branchFor(batch);
   if (front?.batch) {
-    assert.equal(front.branch, branch, "Another batch holds the queue");
+    assert.equal(front.branch, branch, "Batch CI changed, inspect the existing integration");
     return "Existing batch #" + front.number + " at " + front.head;
   }
   const { changes, check } = union(api.get, batch);
