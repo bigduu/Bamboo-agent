@@ -148,6 +148,19 @@ test("a held turn never authorizes a grant or a merge on green CI", () => {
   assert.deepEqual(writes, []);
 });
 
+test("a newly green PR cannot take a freshly synchronized turn before review or CI finishes", () => {
+  const waiting = pr(1, { mergeState: "BLOCKED", freshSync: true, grant: undefined });
+  const green = pr(2, { mergeState: "BLOCKED", missingGate: true, grant: undefined });
+  for (const fields of [{ labels: [] }, { checks: "PENDING" }, { missingGate: true }]) {
+    const state = { dev, prs: [green, { ...waiting, ...fields }] };
+    assert.equal(selectQueue(state).front.number, 1);
+    assert.throws(() => run(["--admit", "2", green.head, dev], { read: () => state }, dispatch),
+      /Not the next dev admission/);
+  }
+  const granted = pr(2, { mergeState: "CLEAN" });
+  assert.equal(selectQueue({ dev, prs: [granted, waiting] }).front.number, 2);
+});
+
 test("the next PR can sync after a parked, failed, stale or superseded refresh", () => {
   for (const change of [
     ({ node }) => node.isDraft = true,
