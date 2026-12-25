@@ -121,7 +121,13 @@ mod tests {
         let fields = &agent.function.parameters["properties"];
         for (field, required) in [
             ("message", ["unchanged next_cursor", "message_id"]),
-            ("until", ["delivery=true", "current revision"]),
+            (
+                "until",
+                [
+                    "Delivery claims need delivery=true and mode=all",
+                    "current revision",
+                ],
+            ),
             ("reply_to", ["approve_once", "deny"]),
         ] {
             let guidance = fields[field]["description"].as_str().unwrap();
