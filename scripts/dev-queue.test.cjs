@@ -542,3 +542,254 @@ test("the dev ruleset requires a merge PR and all four strict Actions checks wit
   assert.deepEqual(rule("required_status_checks").required_status_checks,
     ["Test", "E2E Tests", "Feature Unit and E2E", "Dev queue"].map(context => ({ context, integration_id: 15368 })));
 });
+
+function batchFixture() {
+  const { response, pullRequests } = graphQL();
+  const members = [1, 2, 3, 4, 5].map(n => pr(n));
+  const head = "7".repeat(40);
+  const writes = [];
+  const data = { "actions/workflows/ci.yml": { id: 9 } };
+  const nodes = pullRequests.nodes = [];
+  const add = (number, branch, sha, message = "") => {
+    const { node, checks } = admissionFixture();
+    node.number = number;
+    node.headRefName = branch;
+    node.headRefOid = node.headRef.target.oid = node.commits.nodes[0].commit.oid = sha;
+    node.commits.nodes[0].commit.message = message;
+    checks.forEach((check, i) => check.id = number + "-" + i);
+    nodes.push(node);
+    return node;
+  };
+  function put(sha, hash, files) {
+    data["git/commits/" + sha] = { sha, tree: { sha: hash } };
+    data["git/trees/" + hash + "?recursive=1"] = { sha: hash, truncated: false, tree: files };
+  }
+  const unchanged = { path: "src/main.rs", sha: "0".repeat(40), type: "blob", mode: "100644" };
+  const older = "8".repeat(40);
+  put(dev, "d".repeat(40), [unchanged]);
+  put(older, "e".repeat(40), [unchanged]);
+  const files = [], runs = [];
+  for (const member of members) {
+    const node = add(member.number, member.branch, member.head);
+    node.mergeStateStatus = "BEHIND";
+    const entry = { ...unchanged, path: "src/pr" + node.number + ".rs", sha: member.head };
+    files.push(entry);
+    put(member.head, String(node.number).repeat(40), [unchanged, entry]);
+    data["compare/" + dev + "..." + member.head + "?per_page=1"] = {
+      base_commit: { sha: dev }, merge_base_commit: { sha: older }, status: "diverged",
+    };
+    const repository = { full_name: member.repo };
+    const ci = { id: 100 + node.number, run_attempt: 1, workflow_id: 9,
+      repository, head_repository: repository, head_branch: member.branch, head_sha: member.head,
+      event: "pull_request", path: ".github/workflows/ci.yml", conclusion: "success", status: "completed",
+      pull_requests: [{ number: member.number }] };
+    runs.push(ci);
+    data["actions/runs/" + ci.id + "/jobs?filter=latest&per_page=100"] = {
+      total_count: 4, jobs: admissionFixture().checks.map(c => ({ name: c.name, status: "completed", conclusion: "success" })),
+    };
+    data["actions/workflows/ci.yml/runs?event=pull_request&head_sha=" + member.head + "&per_page=100"] =
+      { total_count: 1, workflow_runs: [ci] };
+  }
+  const api = github(() => JSON.stringify(response));
+  api.get = route => {
+    if (route.startsWith("pulls?")) return [];
+    if (route.startsWith("git/matching-refs/")) return writes.filter(w => w.ref);
+    assert.ok(data[route], route);
+    return data[route];
+  };
+  api.commit = id => api.get("git/commits/" + id);
+  api.post = (route, body) => {
+    writes.push({ route, ...body });
+    if (route === "git/trees") {
+      assert.deepEqual(body.tree, files);
+      put(head, proof.tree, [unchanged, ...structuredClone(body.tree)]);
+      return { sha: proof.tree };
+    }
+    if (route === "git/commits") {
+      assert.deepEqual(body.parents, [dev, ...members.map(m => m.head)]);
+      return Object.assign(api.commit(head), { message: body.message, parents: body.parents.map(sha => ({ sha })) });
+    }
+    if (route === "git/refs") {
+      writes.at(-1).object = { sha: head };
+      return writes.at(-1);
+    }
+    assert.equal(route, "pulls");
+    add(6, body.head, head, api.commit(head).message);
+    return { number: 6, head: { sha: head }, base: { ref: "dev", sha: dev } };
+  };
+  api.verify = () => proof;
+  api.grant = (sha, key) => {
+    writes.push({ route: "grant", sha });
+    return { head_sha: sha, name: "Dev queue", app: { id: 15368 }, conclusion: "success", external_id: key };
+  };
+  api.workflow = workflowStatus;
+  api.merge = (number, sha) => {
+    writes.push({ route: "merge", number, sha });
+    data["git/commits/" + merged.sha] = { ...commit, parents: [{ sha: dev }, { sha: head }] };
+    return merged;
+  };
+  const batch = ["--batch", ...members.map(m => m.number + ":" + m.head)];
+  const admit = ["--admit", "6", head, dev];
+  return { api, data, members, batch, admit, head, nodes, files, runs, writes, response };
+}
+
+test("five reviewed stale PRs open one recoverable batch, hold the queue and land a single tested merge", () => {
+  const { batch, admit, head, api, writes, nodes } = batchFixture();
+  assert.match(run(batch, api), /Opened batch #6/);
+  assert.match(run(batch, api), /Existing batch #6/);
+  const integration = nodes[5];
+  integration.labels.nodes = [];
+  assert.match(run([], api), /#6 +hold/);
+  assert.throws(() => run(sync(pr(1)), api), /not next to sync/);
+  assert.throws(() => run(admit, api, dispatch), /Not the next/);
+  integration.labels.nodes = [{ name: "review:agent" }];
+  assert.match(run(admit, api, dispatch), /Admitted #6/);
+  integration.mergeStateStatus = "CLEAN";
+  integration.commits.nodes[0].commit.statusCheckRollup.contexts.nodes.push({
+    name: "Dev queue", status: "COMPLETED", conclusion: "SUCCESS", checkSuite: { app: { databaseId: 15368 } },
+    externalId: `dev-queue/6/${dev}/123/77/1`,
+  });
+  nodes[2].labels.nodes = [];
+  assert.throws(() => run(["--land", "6", head], api), /cannot land/);
+  nodes[2].labels.nodes = [{ name: "review:agent" }];
+  assert.match(run(["--land", "6", head], api), /Merged #6/);
+  assert.deepEqual(writes.map(w => w.route), ["git/trees", "git/commits", "git/refs", "pulls", "grant", "merge"]);
+  assert.equal(writes.at(-1).sha, head);
+});
+
+test("invalid membership, ordering, CI, paths or stale base writes no branch", () => {
+  for (const change of [
+    x => x.batch.splice(1, 2, x.batch[2], x.batch[1]),
+    x => x.batch.splice(2), x => x.batch.push(x.batch[1]),
+    x => x.files[0].path = ".github/workflows/ci.yml",
+    x => x.files[0].path = "scripts/ci-change-scope.cjs",
+    x => x.files[0].path = "src",
+    x => x.batch[1] = x.batch[2], x => x.batch[3] += "a",
+    x => x.nodes[1].isDraft = true, x => x.nodes[1].reviewThreads.nodes.push({ isResolved: false }),
+    x => x.nodes[1].commits.nodes[0].commit.statusCheckRollup.contexts.nodes[0].conclusion = "SKIPPED",
+    x => x.runs[2].head_sha = dev, x => x.runs[3].conclusion = "failure",
+    x => x.data["actions/runs/101/jobs?filter=latest&per_page=100"].jobs[0].conclusion = "skipped",
+    x => x.files[2].path = x.files[1].path, x => x.files[0].mode = "120000",
+    x => x.data["git/trees/" + "1".repeat(40) + "?recursive=1"].tree.shift(),
+    x => x.data["git/trees/" + "2".repeat(40) + "?recursive=1"].truncated = true,
+    x => x.data["git/trees/" + dev + "?recursive=1"].tree.push(x.files[4]),
+  ]) {
+    const x = batchFixture();
+    change(x);
+    assert.throws(() => run(x.batch, x.api));
+    assert.deepEqual(x.writes, []);
+  }
+});
+
+test("admission rejects changed heads, runs, CI, manifest, tree and parents before granting a batch", () => {
+  for (const change of [
+    x => x.nodes[0].labels.nodes = [], x => x.nodes[3].headRefOid = dev,
+    x => x.nodes[2].commits.nodes[0].commit.statusCheckRollup.contexts.nodes[1].id = "changed",
+    x => x.runs[3].run_attempt++, x => x.api.commit(x.head).parents.reverse(),
+    x => x.api.commit(x.head).message += "changed",
+    x => x.data["git/trees/" + proof.tree + "?recursive=1"].tree[2].mode = "100755",
+    x => x.data["git/trees/" + proof.tree + "?recursive=1"].tree.pop(),
+    x => x.api.verify = () => ({ ...proof, documentationOnly: true }),
+    x => x.response.data.repository.dev.target.oid = x.head,
+    x => x.nodes[5].commits.nodes[0].commit.statusCheckRollup.state = "FAILURE",
+  ]) {
+    const x = batchFixture();
+    run(x.batch, x.api);
+    change(x);
+    assert.throws(() => run(x.admit, x.api, dispatch));
+    assert.equal(x.writes.length, 4);
+  }
+});
+
+test("lost branch response resumes without a second ref and withdrawing releases all members", () => {
+  const { batch, api, nodes, writes } = batchFixture();
+  const post = api.post;
+  api.post = (route, body) => {
+    const result = post(route, body);
+    if (route === "git/refs") throw new Error("EOF");
+    return result;
+  };
+  assert.throws(() => run(batch, api), /EOF/);
+  assert.match(run(batch, api), /Opened batch #6/);
+  assert.deepEqual(writes.map(w => w.route), ["git/trees", "git/commits", "git/refs", "pulls"]);
+  nodes[5].isDraft = true;
+  assert.match(run([], api), /#1 +sync/);
+});
+
+test("late arrivals cannot preempt a batch of older green PRs", () => {
+  const { batch, api, nodes, admit } = batchFixture();
+  run(batch, api);
+  const newer = admissionFixture().node;
+  newer.number = 8;
+  newer.headRefName = pr(8).branch;
+  newer.headRefOid = newer.headRef.target.oid = newer.commits.nodes[0].commit.oid = pr(8).head;
+  newer.createdAt = "2026-12-25T10:05:00Z";
+  nodes.push(newer);
+  assert.match(run([], api), /#6 +admit/);
+  assert.match(run(batch, api), /Existing batch #6/);
+  assert.match(run(admit, api, dispatch), /Admitted #6/);
+});
+
+test("a failed batch frees the queue for a smaller group and never grants itself", () => {
+  const { batch, api, nodes, writes, admit } = batchFixture();
+  run(batch, api);
+  nodes[5].commits.nodes[0].commit.statusCheckRollup.state = "FAILURE";
+  assert.match(run([], api), /#1 +sync/);
+  assert.ok(run([], api).includes(batch.slice(0, 4).join(" ")));
+  assert.throws(() => run(admit, api, dispatch), /Not the next/);
+  assert.equal(writes.length, 4);
+});
+
+test("a parked integration cannot keep the queue when its review has expired", () => {
+  const { batch, api, nodes } = batchFixture();
+  run(batch, api);
+  nodes[5].labels.nodes = [];
+  nodes[5].commits.nodes[0].commit.committedDate = new Date(Date.now() - 31 * 60_000).toISOString();
+  assert.match(run([], api), /#1 +sync/);
+});
+
+test("an existing batch retains the same five heads when a member's sync reservation expires", () => {
+  const { batch, api, nodes, admit, writes } = batchFixture();
+  for (const node of nodes) node.mergeStateStatus = "BLOCKED";
+  const refreshed = nodes[0].commits.nodes[0].commit;
+  nodes[0].createdAt = "2026-12-24T10:01:00Z";
+  refreshed.committedDate = new Date().toISOString();
+  refreshed.parents = { nodes: [{ oid: "f".repeat(40) }, { oid: dev }] };
+  run(batch, api);
+  nodes[5].createdAt = "2026-12-24T10:02:00Z";
+  refreshed.committedDate = new Date(Date.now() - 31 * 60_000).toISOString();
+  assert.match(run([], api), /#6 +admit/);
+  assert.match(run(batch, api), /Existing batch #6/);
+  assert.match(run(admit, api, dispatch), /Admitted #6/);
+  assert.equal(writes.length, 5);
+});
+
+test("the sixth candidate cannot evict a frozen member on expiry, but an existing grant wins", () => {
+  const { batch, api, nodes, admit } = batchFixture();
+  for (const node of nodes) node.mergeStateStatus = "BLOCKED";
+  nodes[0].createdAt = "2026-12-24T10:01:00Z";
+  const refreshed = nodes[0].commits.nodes[0].commit;
+  refreshed.parents = { nodes: [{ oid: "f".repeat(40) }, { oid: dev }] };
+  refreshed.committedDate = new Date().toISOString();
+  const { node: extra, checks } = admissionFixture();
+  extra.number = 8;
+  extra.headRefName = pr(8).branch;
+  extra.headRefOid = extra.headRef.target.oid = extra.commits.nodes[0].commit.oid = pr(8).head;
+  extra.createdAt = "2026-12-24T10:00:30Z";
+  checks.forEach((check, i) => check.id = "8-" + i);
+  nodes.push(extra);
+  run(batch, api);
+  nodes.at(-1).createdAt = "2026-12-24T10:02:00Z";
+  const snapshot = api.read();
+  const member = snapshot.prs.find(row => row.number === 1);
+  assert.equal(selectQueue(snapshot).front.number, 6);
+  member.freshSync = false;
+  assert.equal(selectQueue(snapshot).front.number, 6);
+  refreshed.committedDate = new Date(Date.now() - 31 * 60_000).toISOString();
+  assert.match(run(batch, api), /Existing batch #6/);
+  assert.match(run(admit, api, dispatch), /Admitted #6/);
+  checks.push({ name: "Dev queue", status: "COMPLETED", conclusion: "SUCCESS",
+    checkSuite: { app: { databaseId: 15368 } }, externalId: `dev-queue/8/${dev}/123/77/1` });
+  assert.equal(selectQueue(api.read()).front.number, 8);
+  assert.throws(() => run(admit, api, dispatch), /Not the next/);
+});

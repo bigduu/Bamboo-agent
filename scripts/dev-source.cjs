@@ -6,6 +6,7 @@ const { execFileSync } = require('node:child_process')
 const { appendFileSync } = require('node:fs')
 const { FEATURE_CHECKS, githubRead, verifyFeatureTree, assertFrozenSourceWorkflows } = require('./release-source.cjs')
 
+const batches = require('./dev-batch.cjs')
 const sha = /^[a-f0-9]{40}$/
 const positive = id => Number.isSafeInteger(id) && id > 0
 
@@ -146,14 +147,26 @@ function verifyCut(source, { read = githubRead, log, reportPush = false } = {}) 
   const prs = read('commits/' + source + '/pulls?per_page=100')
   assert.ok(prs.length < 100, 'Incomplete merge history')
   const merged = prs.filter(p => p.merge_commit_sha === source && p.base.ref === 'dev' && p.merged_at)
-  assert.equal(merged.length, 1, 'Expected one merged dev PR')
-  assert.ok(positive(merged[0].number))
-  const pr = read('pulls/' + merged[0].number)
-  assert.equal(pr.number, merged[0].number)
+  const direct = merged.filter(p => p.head.sha === commit.parents[1].sha)
+  assert.equal(direct.length, 1, 'Expected one merged dev PR')
+  assert.ok(positive(direct[0].number))
+  const pr = read('pulls/' + direct[0].number)
+  assert.equal(pr.number, direct[0].number)
+  assert.equal(pr.head.sha, commit.parents[1].sha)
   assert.equal(pr.merge_commit_sha, source)
   assert.equal(pr.state, 'closed')
   assert.equal(pr.merged, true)
   const receipt = evidence(pr, Date.parse(pr.merged_at), read, log, reportPush)
+  if (pr.head.ref.startsWith(batches.prefix)) {
+    assert.ok(!receipt.documentationOnly, 'Batch requires full feature CI')
+    const batch = batches.sourceCommit(read, pr.head.sha, pr.head.ref, pr.base.sha, receipt.tree)
+    assert.equal(new Set(merged.map(p => p.number)).size, merged.length, 'Duplicate batch association')
+    for (const indirect of merged.filter(p => p !== direct[0])) {
+      assert.ok(batch.members.some(m => m.number === indirect.number && m.head === indirect.head.sha),
+        'Unrelated PR associated with batch')
+    }
+    receipt.members = batch.members
+  } else assert.equal(merged.length, 1, 'Expected one merged dev PR')
   assertFrozenSourceWorkflows(file => {
     const data = read('contents/' + file + '?ref=' + source)
     assert.equal(data.encoding, 'base64')

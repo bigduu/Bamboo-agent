@@ -267,6 +267,36 @@ button, `gh pr merge`, or a second update loop. Do not refresh a waiting PR.
 Keep its branch stable until the queue gives it a turn. When a check fails,
 fix the problem and review any new head before rejoining.
 
+#### Combine reviewed changes
+
+To test two to five reviewed PRs together, select consecutive PRs from the
+front of the queue. Get permission for each exact head. The members must have
+all feature checks green. They may be behind dev. For example, substitute the
+numbers and full SHAs from the queue in this command.
+
+```sh
+node scripts/dev-queue.cjs --batch FIRST:SHA1 SECOND:SHA2 THIRD:SHA3
+```
+
+The operator needs permission to create a branch and PR. The command builds
+one integration PR from disjoint regular file additions and edits. If two
+changes touch the same path, or a member deletes or renames a file, land
+those PRs separately. Changes to the workflows, test selection, queue and
+release verification scripts also land separately. Retrying the same command reuses the integration PR.
+
+Review the combined diff independently. Apply the normal review labels to
+the integration PR, then run `--land` for its number and full SHA. It holds
+the queue during CI and for up to 30 minutes while awaiting review.
+The queue checks the order when creating a batch. Later changes in rank
+keep the same members, but an issued grant takes priority. A failed check,
+changed member, or new dev base invalidates the batch. To split it, close the
+integration PR before rejoining with a smaller group. Keep member branches
+unchanged through the merge.
+
+The integration PR runs full feature CI and supplies the single tested dev
+merge for publication. `node scripts/dev-source.cjs latest` also reports its
+members, their SHAs, and their original CI runs.
+
 ### Freeze the release scope
 
 Check `node scripts/dev-source.cjs latest` and confirm the source contains the
