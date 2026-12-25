@@ -11,6 +11,7 @@ pub enum DreamPauseReason {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DreamCooldown {
+    pub streak_id: uuid::Uuid,
     pub reason: DreamPauseReason,
     pub unsuccessful: u32,
     pub retry_after: Duration,
@@ -111,6 +112,7 @@ where
             // without entering this branch, and probes increment past it.
             if failures == PAUSE_AFTER {
                 notify(DreamCooldown {
+                    streak_id: uuid::Uuid::new_v4(),
                     reason: totals.leading_reason_since(last_success),
                     unsuccessful: failures,
                     retry_after: period.saturating_mul(intervals),
@@ -188,6 +190,7 @@ mod tests {
         let period = Duration::from_secs(60);
         run(&admission, period, |notice| notices.push(notice), &mut pass).await;
         assert_eq!(notices.len(), 2);
+        assert_ne!(notices[0].streak_id, notices[1].streak_id);
         assert_eq!(notices[0].reason, DreamPauseReason::EmptyReply);
         assert_eq!(notices[1].reason, DreamPauseReason::NoProgress);
         for notice in notices {

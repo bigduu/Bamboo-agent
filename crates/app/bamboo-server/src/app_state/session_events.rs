@@ -36,7 +36,7 @@ pub struct NotificationRelayDeps {
 fn dream_notice(
     service: &bamboo_notification::NotificationService,
     cooldown: DreamCooldown,
-) -> Option<crate::notify_sinks::SinkNotification> {
+) -> Option<AgentEvent> {
     let reason = match cooldown.reason {
         DreamPauseReason::EmptyReply => "The model returned empty replies.",
         DreamPauseReason::NoProgress => "Extraction stopped producing new candidates.",
@@ -49,40 +49,16 @@ fn dream_notice(
     } else {
         format!("{seconds} s")
     };
-    let event = service.notify_schedule_run(
+    service.notify_schedule_run_occurrence(
         DREAM_RUNTIME_SESSION_ID,
+        Some(cooldown.streak_id),
         false,
         "AutoDream paused",
         format!(
             "{} consecutive runs could not finish. {reason} Bamboo will try again in {wait}.",
             cooldown.unsuccessful
         ),
-    )?;
-    crate::notify_sinks::SinkNotification::from_event(&event)
-}
-
-impl NotificationRelayDeps {
-    pub(super) fn dream_notifier(&self) -> impl Fn(DreamCooldown) + Send + 'static {
-        let service = self.notification_service.clone();
-        let watchers = self.session_watchers.clone();
-        let config = self.config.clone();
-        move |cooldown| {
-            let Some(notice) = dream_notice(&service, cooldown) else {
-                return;
-            };
-            let watchers = watchers.clone();
-            let config = config.clone();
-            tokio::spawn(async move {
-                let current = config.read().await.clone();
-                crate::notify_sinks::dispatch_with_hook_admission(
-                    &current,
-                    watchers.has_watcher(DREAM_RUNTIME_SESSION_ID),
-                    &notice,
-                    watchers.lifecycle_hook_admission(),
-                );
-            });
-        }
-    }
+    )
 }
 
 /// Server-owned observer setup injected into the engine's canonical child
@@ -196,6 +172,16 @@ pub fn ensure_notification_relay(
 }
 
 impl NotificationRelayDeps {
+    pub(super) fn dream_notifier(&self) -> impl Fn(DreamCooldown) + Send + 'static {
+        let deps = self.clone();
+        move |cooldown| {
+            if let Some(event) = dream_notice(&deps.notification_service, cooldown) {
+                let deps = deps.clone();
+                tokio::spawn(async move { deps.publish_notification(event).await });
+            }
+        }
+    }
+
     /// Publish an already classified Host notification without creating a
     /// Session channel or injecting a terminal event into an active run.
     pub(crate) async fn publish_notification(&self, notification: AgentEvent) {
@@ -290,11 +276,24 @@ mod tests {
         (deps, dir)
     }
 
-    #[test]
-    fn dream_cooldown_respects_failure_preferences_and_reports_the_next_probe() {
+    #[tokio::test]
+    async fn dream_cooldown_respects_failure_preferences_and_reports_the_next_probe() {
         let (deps, _dir) = test_deps();
+        {
+            let mut config = deps.config.write().await;
+            config.notifications.desktop.enabled = Some(false);
+            assert!(
+                crate::notify_sinks::attempted_channels(&config, false, "run_failed").is_empty()
+            );
+        }
+        let (tx, mut rx) = broadcast::channel(4);
+        deps.session_event_senders
+            .write()
+            .await
+            .insert(DREAM_RUNTIME_SESSION_ID.into(), tx);
         let service = &deps.notification_service;
         let cooldown = DreamCooldown {
+            streak_id: uuid::Uuid::new_v4(),
             reason: DreamPauseReason::EmptyReply,
             unsuccessful: 5,
             retry_after: Duration::from_secs(3600),
@@ -305,7 +304,12 @@ mod tests {
         assert!(dream_notice(service, cooldown).is_none());
         prefs.on_run_failed = true;
         service.set_preferences(prefs).unwrap();
-        let notice = dream_notice(service, cooldown).unwrap();
+        deps.dream_notifier()(cooldown);
+        let event = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let notice = crate::notify_sinks::SinkNotification::from_event(&event).unwrap();
         assert_eq!(notice.category, "run_failed");
         assert_eq!(notice.session_id, DREAM_RUNTIME_SESSION_ID);
         assert_eq!(notice.title, "AutoDream paused");
@@ -313,6 +317,11 @@ mod tests {
         assert!(notice.body.contains("empty replies"));
         assert!(notice.body.contains("60 min"));
         assert!(dream_notice(service, cooldown).is_none());
+        let next = DreamCooldown {
+            streak_id: uuid::Uuid::new_v4(),
+            ..cooldown
+        };
+        assert!(dream_notice(service, next).is_some());
     }
 
     #[test]
