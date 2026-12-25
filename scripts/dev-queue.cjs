@@ -5,6 +5,7 @@ const { execFileSync } = require("node:child_process");
 const { FEATURE_CHECKS } = require("./release-source.cjs");
 const repo = "bigduu/Bamboo-agent";
 const sha = /^[a-f0-9]{40}$/;
+const reviewHoldMs = 30 * 60 * 1000;
 const usage = "Usage: node scripts/dev-queue.cjs [--sync PR HEAD_SHA | --land PR HEAD_SHA]";
 const query = `query {
   repository(owner: "bigduu", name: "Bamboo-agent") {
@@ -18,16 +19,19 @@ const query = `query {
         reviewThreads(first: 100) { pageInfo { hasNextPage } nodes { isResolved } }
         latestOpinionatedReviews(first: 100) { pageInfo { hasNextPage } nodes { state } }
         labels(first: 100) { pageInfo { hasNextPage } nodes { name } }
-        commits(last: 1) { nodes { commit { oid statusCheckRollup {
-          state
-          contexts(first: 100) {
-            pageInfo { hasNextPage }
-            nodes {
-              ... on CheckRun { name status conclusion externalId checkSuite { app { databaseId } } }
-              ... on StatusContext { context state }
+        commits(last: 1) { nodes { commit {
+          oid committedDate parents(first: 3) { nodes { oid } }
+          statusCheckRollup {
+            state
+            contexts(first: 100) {
+              pageInfo { hasNextPage }
+              nodes {
+                ... on CheckRun { name status conclusion externalId checkSuite { app { databaseId } } }
+                ... on StatusContext { context state }
+              }
             }
           }
-        } } } }
+        } } }
       }
     }
   }
@@ -64,6 +68,7 @@ function queueCheck(rollup) {
 function snapshot(response) {
   if (response.errors?.length) throw new Error("GitHub returned partial data.");
   const { dev, pullRequests } = response.data.repository;
+  const now = Date.now();
   const prs = complete(pullRequests).map((pr) => {
     const commit = pr.commits.nodes[0]?.commit;
     const head = pr.headRefOid;
@@ -71,10 +76,13 @@ function snapshot(response) {
     if (owner === repo && (pr.headRef?.target.oid !== head || commit?.oid !== head)) {
       throw new Error(`Stale head for #${pr.number}. Read the queue again.`);
     }
+    const parents = commit?.parents?.nodes;
+    const age = now - Date.parse(commit?.committedDate);
     const changes = complete(pr.latestOpinionatedReviews).some((r) => r.state === "CHANGES_REQUESTED");
     return {
       number: pr.number, createdAt: pr.createdAt, state: pr.state, base: pr.baseRefName,
       repo: owner, branch: pr.headRefName, head, draft: pr.isDraft,
+      freshSync: parents?.length === 2 && parents[1].oid === dev.target.oid && age >= 0 && age < reviewHoldMs,
       labels: complete(pr.labels).map((label) => label.name.toLowerCase()),
       unresolved: pr.reviewThreads?.pageInfo?.hasNextPage !== false ||
         !pr.reviewThreads.nodes?.every((thread) => thread.isResolved === true),
@@ -129,10 +137,13 @@ function classify(pr) {
   if (pr.labels.includes("review:changes") || pr.review === "CHANGES_REQUESTED") {
     return skip("changes requested");
   }
-  if (pr.labels.includes("review:needed") || !pr.labels.includes("review:agent") ||
-      ![null, "APPROVED"].includes(pr.review)) return skip("awaiting review");
   if (pr.mergeable === "CONFLICTING" || pr.mergeState === "DIRTY") return skip("conflicts");
   if (["FAILURE", "ERROR"].includes(pr.checks)) return skip("checks failed");
+  if (pr.labels.includes("review:needed") || !pr.labels.includes("review:agent") ||
+      ![null, "APPROVED"].includes(pr.review)) {
+    if (pr.freshSync && !pr.grant) return { action: "hold", reason: "awaiting review after dev sync" };
+    return skip("awaiting review");
+  }
 
   if (pr.mergeable === "MERGEABLE" && pr.mergeState === "BLOCKED" && pr.missingGate &&
       ["SUCCESS", "PENDING", "EXPECTED"].includes(pr.checks)) {

@@ -140,6 +140,35 @@ test("a fresh dev sync keeps its turn while the new head awaits review", () => {
   assert.match(run([], api), /#1 +validating/);
 });
 
+test("a held turn never authorizes a grant or a merge on green CI", () => {
+  const { commit, api, writes } = refreshedQueue();
+  commit.statusCheckRollup = admissionFixture().rollup;
+  assert.throws(() => run(["--admit", "1", pr(1).head, dev], api, dispatch), /Not the next dev admission/);
+  assert.throws(() => run(land(pr(1)), { ...api, wait() {} }), /Timed out/);
+  assert.deepEqual(writes, []);
+});
+
+test("the next PR can sync after a parked, failed, stale or superseded refresh", () => {
+  for (const change of [
+    ({ node }) => node.isDraft = true,
+    ({ node }) => node.labels.nodes.push({ name: "review:changes" }),
+    ({ node }) => node.reviewDecision = "CHANGES_REQUESTED",
+    ({ node }) => node.mergeable = "CONFLICTING",
+    ({ node }) => node.reviewThreads.nodes.push({ isResolved: false }),
+    ({ commit }) => commit.statusCheckRollup.state = "FAILURE",
+    ({ commit }) => commit.committedDate = new Date(Date.now() - 30 * 60_000).toISOString(),
+    ({ commit }) => commit.committedDate = new Date(Date.now() + 60_000).toISOString(),
+    ({ commit }) => commit.parents.nodes[1].oid = "b".repeat(40),
+    ({ commit }) => commit.parents.nodes.pop(),
+    ({ commit }) => commit.parents.nodes.push({ oid: "b".repeat(40) }),
+  ]) {
+    const fixture = refreshedQueue();
+    change(fixture);
+    run(sync(pr(2)), fixture.api);
+    assert.equal(fixture.writes.length, 1);
+  }
+});
+
 test("GitHub receives only the intended update with expected_head_sha after complete, consistent reads", () => {
   const writes = [];
   const attempt = ({ response }) => run(sync(pr(1)), github((...args) => {
