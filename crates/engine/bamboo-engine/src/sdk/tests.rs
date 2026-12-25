@@ -4033,6 +4033,8 @@ enum TerminalDeliveryFailure {
     Prepare,
     Checkpoint,
     Proof,
+    SlowAfterPublication,
+    FailedAfterPublication,
     Ack,
 }
 
@@ -4172,6 +4174,16 @@ impl ExternalChildRunner for TerminalDeliveryRunner {
             .await
             .map_err(|error| error.to_string())?;
         self.calls.lock().await.push("published");
+        match self.failure {
+            TerminalDeliveryFailure::SlowAfterPublication => {
+                tokio::time::sleep(Duration::from_millis(5500)).await;
+                self.calls.lock().await.push("verified");
+            }
+            TerminalDeliveryFailure::FailedAfterPublication => {
+                return Err("injected post-publication proof failure".into());
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -4214,6 +4226,8 @@ async fn terminal_delivery_failure_matrix_gates_success_before_transport_ack() {
         TerminalDeliveryFailure::Prepare,
         TerminalDeliveryFailure::Checkpoint,
         TerminalDeliveryFailure::Proof,
+        TerminalDeliveryFailure::SlowAfterPublication,
+        TerminalDeliveryFailure::FailedAfterPublication,
         TerminalDeliveryFailure::Ack,
     ] {
         let mut harness = build_harness(Arc::new(CompletedProvider), Vec::new(), &[]).await;
@@ -4288,7 +4302,11 @@ async fn terminal_delivery_failure_matrix_gates_success_before_transport_ack() {
             );
             continue;
         }
-        let success = failure == TerminalDeliveryFailure::Ack;
+        let success = matches!(
+            failure,
+            TerminalDeliveryFailure::Ack | TerminalDeliveryFailure::SlowAfterPublication
+        );
+        let published = success || failure == TerminalDeliveryFailure::FailedAfterPublication;
         assert_eq!(
             completion.status,
             if success { "completed" } else { "error" },
@@ -4325,12 +4343,12 @@ async fn terminal_delivery_failure_matrix_gates_success_before_transport_ack() {
             .unwrap();
         assert_eq!(
             durable.last_run_status().as_deref(),
-            Some(completion.status.as_str()),
+            Some(if published { "completed" } else { "error" }),
             "{failure:?}"
         );
         assert_eq!(
             crate::execution::ChildCompletionSource::from_committed_session(&durable).is_some(),
-            success,
+            published,
             "{failure:?}"
         );
         assert!(
@@ -4359,6 +4377,17 @@ async fn terminal_delivery_failure_matrix_gates_success_before_transport_ack() {
                 vec!["execute", "prepare", "unconfirmed"]
             }
             TerminalDeliveryFailure::Proof => vec!["execute", "prepare", "proof", "unconfirmed"],
+            TerminalDeliveryFailure::SlowAfterPublication => vec![
+                "execute",
+                "prepare",
+                "proof",
+                "published",
+                "verified",
+                "ack",
+            ],
+            TerminalDeliveryFailure::FailedAfterPublication => {
+                vec!["execute", "prepare", "proof", "published", "unconfirmed"]
+            }
             TerminalDeliveryFailure::Ack => vec!["execute", "prepare", "proof", "published", "ack"],
         };
         assert_eq!(*calls.lock().await, expected, "{failure:?}");

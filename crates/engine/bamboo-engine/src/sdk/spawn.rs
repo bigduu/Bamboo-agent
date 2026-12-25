@@ -253,6 +253,63 @@ fn publish_legacy_final_snapshot(
     !local && (history_committed || !parent_question_handoff)
 }
 
+const DELIVERY_PROOF_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Keep a single proof operation alive for one bounded confirmation interval
+/// if the backend has already published this exact source. Publication alone
+/// cannot certify the backend's receipt or a Ticket result.
+async fn commit_child_delivery(
+    runner: &dyn crate::runtime::execution::spawn::ExternalChildRunner,
+    storage: &dyn bamboo_agent_core::storage::Storage,
+    session: &bamboo_agent_core::Session,
+    run_id: &str,
+    deferred: bool,
+) -> Result<(), String> {
+    use crate::execution::ChildCompletionSource;
+    let commit = runner.commit_durable_child_delivery(session, run_id);
+    tokio::pin!(commit);
+    let timeout = || "Host child delivery proof commitment timed out".to_string();
+    let result = match tokio::time::timeout(DELIVERY_PROOF_TIMEOUT, &mut commit).await {
+        Ok(result) => result,
+        Err(_) if deferred => tokio::time::timeout(DELIVERY_PROOF_TIMEOUT, async {
+            let expected = ChildCompletionSource::pending_for_delivery(session, run_id)?;
+            let durable = storage.load_session(&session.id).await.ok().flatten()?;
+            if ChildCompletionSource::from_committed_session(&durable).as_ref() != Some(&expected) {
+                return None;
+            }
+            Some(commit.await)
+        })
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(timeout)?,
+        Err(_) => return Err(timeout()),
+    };
+    result.map_err(|error| format!("Host child delivery proof was not committed: {error}"))
+}
+
+/// Once a backend can have published the source, only an unchanged pending
+/// checkpoint can still accept our error projection. Storage checks the fence
+/// and publication phase again under its write lock.
+async fn still_pending(
+    storage: &dyn bamboo_agent_core::storage::Storage,
+    session: &bamboo_agent_core::Session,
+    run_id: &str,
+) -> bool {
+    use crate::execution::ChildCompletionSource;
+    if ChildCompletionSource::pending_for_delivery(session, run_id).is_none() {
+        return false;
+    }
+    matches!(
+        tokio::time::timeout(DELIVERY_PROOF_TIMEOUT, storage.load_session(&session.id)).await,
+        Ok(Ok(Some(current))) if current.created_at == session.created_at
+            && current.host_run_id() == session.host_run_id()
+            && current.child_launch_generation() == session.child_launch_generation()
+            && ChildCompletionSource::replay_record_fingerprint(&current)
+                == ChildCompletionSource::replay_record_fingerprint(session)
+    )
+}
+
 fn local_finalization_gate(
     local: bool,
     history_committed: bool,
@@ -1305,20 +1362,15 @@ async fn run_child_spawn_inner(
         // and read back the Host receipt before exposing any successful
         // completion source, history barrier, or runner finalization.
         let mut terminal_error = match &saved {
-            Ok(()) => {
-                match tokio::time::timeout(
-                    Duration::from_secs(5),
-                    external_runner.commit_durable_child_delivery(&session, &activation_run_id),
-                )
-                .await
-                {
-                    Ok(Ok(())) => None,
-                    Ok(Err(error)) => Some(format!(
-                        "Host child delivery proof was not committed: {error}"
-                    )),
-                    Err(_) => Some("Host child delivery proof commitment timed out".to_string()),
-                }
-            }
+            Ok(()) => commit_child_delivery(
+                external_runner.as_ref(),
+                agent.storage().as_ref(),
+                &session,
+                &activation_run_id,
+                source_deferred,
+            )
+            .await
+            .err(),
             Err(error) if receipt_gated => {
                 Some(format!("Final Child session was not committed: {error}"))
             }
@@ -1362,6 +1414,10 @@ async fn run_child_spawn_inner(
             }
         }
         let history_committed = saved.is_ok() && terminal_error.is_none();
+        let preserve_canonical = terminal_error.is_some()
+            && source_deferred
+            && saved.is_ok()
+            && !still_pending(agent.storage().as_ref(), &session, &activation_run_id).await;
         let result = if let Some(error) = &terminal_error {
             tracing::error!(
                 session_id = %session_id_clone,
@@ -1375,16 +1431,18 @@ async fn run_child_spawn_inner(
             // status, so replay cannot fall back to a legacy source-less success.
             // Preserve the durable transcript prefix with a checkpoint rather
             // than replacing it while correcting the public read model.
-            if let Err(save_error) = agent
-                .persistence()
-                .checkpoint_runtime_session(&mut session)
-                .await
-            {
-                tracing::error!(
-                    session_id = %session_id_clone,
-                    %save_error,
-                    "failed to persist unproved Child terminal error"
-                );
+            if !preserve_canonical {
+                if let Err(save_error) = agent
+                    .persistence()
+                    .checkpoint_runtime_session(&mut session)
+                    .await
+                {
+                    tracing::error!(
+                        session_id = %session_id_clone,
+                        %save_error,
+                        "failed to persist unproved Child terminal error"
+                    );
+                }
             }
             Err(bamboo_agent_core::AgentError::LLM(error.clone()))
         } else {
@@ -1495,19 +1553,23 @@ async fn run_child_spawn_inner(
                     .await;
             }
             let message = format!("local Child finalization outcome unknown: {error}");
-            let _ = crate::execution::ChildCompletionSource::defer_for_durable_delivery(
-                &mut session,
-                &activation_run_id,
-            );
-            session.set_last_run_status("error");
-            session.set_last_run_error(message.clone());
-            session.synchronize_terminal_runtime_status();
-            if let Err(checkpoint_error) = agent
-                .persistence()
-                .checkpoint_runtime_session(&mut session)
-                .await
-            {
-                tracing::error!(session_id = %session_id_clone, %checkpoint_error, "Could not persist quarantined Child outcome; canonical reconciliation remains required");
+            // A deferred seal was either published or handled by the proof
+            // failure path above. Never stage it a second time on quarantine.
+            if !source_deferred {
+                let _ = crate::execution::ChildCompletionSource::defer_for_durable_delivery(
+                    &mut session,
+                    &activation_run_id,
+                );
+                session.set_last_run_status("error");
+                session.set_last_run_error(message.clone());
+                session.synchronize_terminal_runtime_status();
+                if let Err(checkpoint_error) = agent
+                    .persistence()
+                    .checkpoint_runtime_session(&mut session)
+                    .await
+                {
+                    tracing::error!(session_id = %session_id_clone, %checkpoint_error, "Could not persist quarantined Child outcome; canonical reconciliation remains required");
+                }
             }
             let unknown = Err(bamboo_agent_core::AgentError::LLM(message));
             finalize_runner_exact(
@@ -1550,7 +1612,12 @@ async fn run_child_spawn_inner(
         // A local Actor-bound writer already published the canonical merged
         // snapshot. Router finish above can have dispatched a successor; an
         // unfenced cache write here would overwrite that newer run or input.
-        if publish_legacy_final_snapshot(local_backend, history_committed, parent_question_handoff)
+        if !preserve_canonical
+            && publish_legacy_final_snapshot(
+                local_backend,
+                history_committed,
+                parent_question_handoff,
+            )
         {
             sessions_cache.insert(
                 session_id_clone.clone(),
