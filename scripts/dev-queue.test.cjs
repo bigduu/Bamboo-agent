@@ -747,3 +747,19 @@ test("a parked integration cannot keep the queue when its review has expired", (
   nodes[5].commits.nodes[0].commit.committedDate = new Date(Date.now() - 31 * 60_000).toISOString();
   assert.match(run([], api), /#1 +sync/);
 });
+
+test("an existing batch retains the same five heads when a member's sync reservation expires", () => {
+  const { batch, api, nodes, admit, writes } = batchFixture();
+  for (const node of nodes) node.mergeStateStatus = "BLOCKED";
+  const refreshed = nodes[0].commits.nodes[0].commit;
+  nodes[0].createdAt = "2026-12-24T10:01:00Z";
+  refreshed.committedDate = new Date().toISOString();
+  refreshed.parents = { nodes: [{ oid: "f".repeat(40) }, { oid: dev }] };
+  run(batch, api);
+  nodes[5].createdAt = "2026-12-24T10:02:00Z";
+  refreshed.committedDate = new Date(Date.now() - 31 * 60_000).toISOString();
+  assert.match(run([], api), /#6 +admit/);
+  assert.match(run(batch, api), /Existing batch #6/);
+  assert.match(run(admit, api, dispatch), /Admitted #6/);
+  assert.equal(writes.length, 5);
+});
