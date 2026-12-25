@@ -1,4 +1,4 @@
-//! Count the same JSON fence error on independent saved conversations.
+//! Compare a chosen correction with independent attempts in saved conversations.
 //! No provider calls, lesson writes or background discovery.
 use super::{
     candidate, owner_authorized, replay, resolve, saved_preview, AppState, CorrectionError,
@@ -11,11 +11,23 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+mod native;
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Metric {
+    #[default]
+    JsonFence,
+    TestFailure,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Selection {
     revision: String,
     sessions: Vec<String>,
+    #[serde(default)]
+    metric: Metric,
 }
 
 #[derive(Default, Serialize)]
@@ -43,10 +55,10 @@ impl Period {
 }
 
 #[derive(Default, Serialize)]
-struct Comparison {
+struct Comparison<P> {
     sessions: usize,
-    before: Period,
-    after: Period,
+    before: P,
+    after: P,
     overlapping: usize,
     corrections: usize,
     training_turns: usize,
@@ -61,7 +73,7 @@ fn completed(reply: &Message) -> Option<DateTime<Utc>> {
     (stats.completed_at >= reply.created_at).then_some(stats.completed_at)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Interval {
     start: DateTime<Utc>,
     end: DateTime<Utc>,
@@ -73,11 +85,15 @@ impl Interval {
         if !view.registered || saved.revision != selection.revision {
             return None;
         }
+        Self::from_pair(view, saved.correction_start)
+    }
+
+    fn from_pair(view: &Resolved, index: usize) -> Option<Self> {
         let snapshot = exchanges(&view.session)?;
         let pair = snapshot
             .turns
             .windows(2)
-            .find(|p| p[0].start == saved.correction_start)?;
+            .find(|p| p[0].start == index && p[0].end == p[1].start)?;
         let start = pair[0].request.created_at;
         let original = completed(pair[0].reply)?;
         let correction = pair[1].request.created_at;
@@ -87,29 +103,84 @@ impl Interval {
     }
 }
 
-impl Comparison {
-    fn include(
+// Each metric defines its own admissible evidence and denominator. Both
+// share peer selection, timing, duplicate rejection and snapshot rechecks.
+trait Study: Send + Sync + Eq + 'static {
+    type Evidence: Send + Eq + 'static;
+    type Counts: Default + Serialize + Send + 'static;
+
+    async fn load(
+        state: &AppState,
+        id: &str,
+    ) -> Result<(Resolved, Self::Evidence), CorrectionError>;
+
+    fn anchor(
+        view: &Resolved,
+        selection: &Selection,
+        evidence: &Self::Evidence,
+    ) -> Option<(Interval, Self)>;
+
+    fn training(view: &Resolved, turns: &[Turn<'_>], evidence: &Self::Evidence) -> HashSet<usize>;
+
+    fn record(&self, counts: &mut Self::Counts, turn: &Turn<'_>, evidence: &Self::Evidence);
+}
+
+#[derive(PartialEq, Eq)]
+struct JsonFence;
+
+impl Study for JsonFence {
+    type Evidence = ();
+    type Counts = Period;
+
+    async fn load(state: &AppState, id: &str) -> Result<(Resolved, ()), CorrectionError> {
+        Ok((resolve(state, id).await?, ()))
+    }
+
+    fn anchor(view: &Resolved, selection: &Selection, _: &()) -> Option<(Interval, Self)> {
+        Some((Interval::anchor(view, selection)?, Self))
+    }
+
+    fn training(_: &Resolved, turns: &[Turn<'_>], _: &()) -> HashSet<usize> {
+        turns
+            .windows(2)
+            .filter_map(|pair| {
+                let (first, repair) = (&pair[0], &pair[1]);
+                (first.end == repair.start
+                    && candidate(
+                        &first.request.content,
+                        &first.reply.content,
+                        &repair.request.content,
+                        &repair.reply.content,
+                    )
+                    .is_some())
+                .then_some(repair.start)
+            })
+            .collect()
+    }
+
+    fn record(&self, counts: &mut Period, turn: &Turn<'_>, _: &()) {
+        counts.record(turn);
+    }
+}
+
+impl<P> Comparison<P> {
+    fn include<S: Study<Counts = P>>(
         &mut self,
         view: &Resolved,
         interval: &Interval,
         seen: &mut HashSet<String>,
+        study: &S,
+        evidence: &S::Evidence,
     ) -> Option<String> {
         let snapshot = exchanges(&view.session)?;
         self.sessions += 1;
         // Remove the same training pairs as shadow replay. A follow-up
         // queued before completion cannot confirm an observed error.
         let mut training = HashSet::new();
+        let repaired = S::training(view, &snapshot.turns, evidence);
         for pair in snapshot.turns.windows(2) {
             let (first, repair) = (&pair[0], &pair[1]);
-            if first.end == repair.start
-                && candidate(
-                    &first.request.content,
-                    &first.reply.content,
-                    &repair.request.content,
-                    &repair.reply.content,
-                )
-                .is_some()
-            {
+            if repaired.contains(&repair.start) {
                 if completed(first.reply)? >= repair.request.created_at {
                     return None;
                 }
@@ -132,9 +203,9 @@ impl Comparison {
                 continue;
             }
             if end < interval.start {
-                self.before.record(turn);
+                study.record(&mut self.before, turn, evidence);
             } else if start > interval.end {
-                self.after.record(turn);
+                study.record(&mut self.after, turn, evidence);
             } else {
                 self.overlapping += 1;
             }
@@ -143,11 +214,11 @@ impl Comparison {
     }
 }
 
-async fn measure(
+async fn measure<S: Study>(
     state: &AppState,
     id: &str,
     selection: &Selection,
-) -> Result<Comparison, CorrectionError> {
+) -> Result<Comparison<S::Counts>, CorrectionError> {
     let mut ids = HashSet::from([id]);
     if !(1..=8).contains(&selection.sessions.len())
         || selection.sessions.iter().any(|s| {
@@ -162,8 +233,9 @@ async fn measure(
     {
         return Err(CorrectionError::Stale);
     }
-    let anchor = resolve(state, id).await?;
-    let interval = Interval::anchor(&anchor, selection).ok_or(CorrectionError::Stale)?;
+    let (anchor, source) = S::load(state, id).await?;
+    let (interval, study) = S::anchor(&anchor, selection, &source).ok_or(CorrectionError::Stale)?;
+    let study = std::sync::Arc::new(study);
     let mut seen = anchor
         .session
         .messages
@@ -179,14 +251,16 @@ async fn measure(
     };
     let mut revisions = Vec::with_capacity(selection.sessions.len());
     for other in &selection.sessions {
-        let view = resolve(state, other).await?;
+        let (view, evidence) = S::load(state, other).await?;
         if !same_scope(&view) {
             return Err(CorrectionError::Stale);
         }
         // Large snapshots are parsed and fingerprinted off the HTTP worker.
+        let study = study.clone();
         let (updated, ids, revision) = tokio::task::spawn_blocking(move || {
-            let revision = report.include(&view, &interval, &mut seen)?;
-            Some((report, seen, revision))
+            let revision =
+                report.include(&view, &interval, &mut seen, study.as_ref(), &evidence)?;
+            Some((report, seen, (revision, evidence)))
         })
         .await
         .map_err(|_| CorrectionError::Unavailable)?
@@ -197,9 +271,10 @@ async fn measure(
     }
     // Keep only digests between passes. Never return partial counts after
     // a peer changed scope, reset its conversation or edited its evidence.
-    for (other, revision) in selection.sessions.iter().zip(revisions) {
-        let view = resolve(state, other).await?;
+    for (other, (revision, prior)) in selection.sessions.iter().zip(revisions) {
+        let (view, evidence) = S::load(state, other).await?;
         if !same_scope(&view)
+            || evidence != prior
             || !tokio::task::spawn_blocking(move || {
                 exchanges(&view.session).is_some_and(|s| s.revision == revision)
             })
@@ -209,10 +284,12 @@ async fn measure(
             return Err(CorrectionError::Stale);
         }
     }
-    let current = resolve(state, id).await?;
+    let (current, latest) = S::load(state, id).await?;
     if !current.registered
         || current.workspace != anchor.workspace
-        || saved_preview(&current).is_none_or(|saved| saved.revision != selection.revision)
+        || latest != source
+        || S::anchor(&current, selection, &latest)
+            .is_none_or(|(window, rule)| window != interval || rule != *study)
     {
         return Err(CorrectionError::Stale);
     }
@@ -231,7 +308,16 @@ pub(crate) async fn compare(
             "Host owner authentication required",
         );
     }
-    match measure(&state, &id, &selection).await {
+    match selection.metric {
+        Metric::JsonFence => respond(measure::<JsonFence>(&state, &id, &selection).await),
+        Metric::TestFailure => {
+            respond(measure::<native::Regression>(&state, &id, &selection).await)
+        }
+    }
+}
+
+fn respond(result: Result<impl Serialize, CorrectionError>) -> HttpResponse {
+    match result {
         Ok(report) => HttpResponse::Ok()
             .insert_header(("Cache-Control", "no-store"))
             .json(report),

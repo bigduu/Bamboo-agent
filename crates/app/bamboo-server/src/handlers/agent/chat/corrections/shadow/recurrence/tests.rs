@@ -6,6 +6,8 @@ use bamboo_domain::Session;
 use bamboo_memory::memory_store::MemoryStore;
 use serde_json::{json, Value};
 
+mod attempts;
+
 const ASK: &str = "Return JSON only.";
 const FENCE: &str = "```json\n{\"private_record\":42}\n```";
 const RAW: &str = r#"{"private_record":42}"#;
@@ -254,12 +256,13 @@ async fn queued_repairs_and_inconsistent_completion_times_cannot_change_the_deno
         );
         state.storage.save_session(&other).await.unwrap();
         let selection = Selection {
+            metric: Metric::JsonFence,
             revision: revision.clone(),
             sessions: vec![name.to_string()],
         };
         assert!(
             matches!(
-                measure(&state, &session.id, &selection).await,
+                measure::<JsonFence>(&state, &session.id, &selection).await,
                 Err(CorrectionError::Stale)
             ),
             "{name}"
@@ -275,6 +278,7 @@ async fn an_anchor_correction_must_follow_the_original_completion() {
     let at = anchor.session.messages[4].created_at;
     anchor.session.messages[3].metadata.as_mut().unwrap()["turn_stats"]["completed_at"] = json!(at);
     let selection = Selection {
+        metric: Metric::JsonFence,
         revision: saved_preview(&anchor).unwrap().revision,
         sessions: vec!["local".into()],
     };
