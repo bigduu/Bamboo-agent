@@ -10,6 +10,7 @@ use tokio::task;
 
 use bamboo_domain::{Role, Session, SessionKind};
 
+mod append;
 mod delta;
 #[cfg(test)]
 mod incremental_tests;
@@ -71,6 +72,7 @@ pub(super) fn register_message_matcher(conn: &Connection) -> std::io::Result<()>
 #[derive(Debug, Clone)]
 pub struct SessionSearchIndex {
     db_path: PathBuf,
+    writer: append::Writer,
 }
 
 struct SearchSourceRevision {
@@ -145,6 +147,7 @@ impl SessionSearchIndex {
     pub fn new(db_path: impl AsRef<Path>) -> Self {
         Self {
             db_path: db_path.as_ref().to_path_buf(),
+            writer: append::Writer::default(),
         }
     }
 
@@ -178,13 +181,12 @@ impl SessionSearchIndex {
             path: revision_path.to_path_buf(),
             expected: expected_revision.to_string(),
         };
-        task::spawn_blocking(move || {
-            upsert_session_db(&db_path, &session, Some(&revision)).map(|_| ())
-        })
-        .await
-        .map_err(|error| {
-            to_io_error(format!("guarded session search upsert join error: {error}"))
-        })?
+        let writer = self.writer.clone();
+        task::spawn_blocking(move || writer.upsert(&db_path, &session, &revision).map(|_| ()))
+            .await
+            .map_err(|error| {
+                to_io_error(format!("guarded session search upsert join error: {error}"))
+            })?
     }
 
     pub async fn delete_session(&self, session_id: &str) -> std::io::Result<()> {
@@ -342,6 +344,15 @@ fn upsert_session_db(
     source_revision: Option<&SearchSourceRevision>,
 ) -> std::io::Result<delta::Changes> {
     let conn = open_db(db_path)?;
+    upsert_with_connection(&conn, session, source_revision, None)
+}
+
+fn upsert_with_connection(
+    conn: &Connection,
+    session: &Session,
+    source_revision: Option<&SearchSourceRevision>,
+    mut prefixes: Option<&mut append::Prefixes>,
+) -> std::io::Result<delta::Changes> {
     conn.execute_batch("BEGIN IMMEDIATE TRANSACTION;")
         .map_err(|e| to_io_error(format!("sqlite begin transaction failed: {e}")))?;
 
@@ -385,14 +396,17 @@ fn upsert_session_db(
         }
 
         if !should_index_session(session.updated_at) {
-            delete_session_rows(&conn, &session.id)?;
+            delete_session_rows(conn, &session.id)?;
+            if let Some(cache) = prefixes.as_mut() {
+                cache.remove(&session.id);
+            }
             conn.execute_batch("COMMIT;")
                 .map_err(|e| to_io_error(format!("sqlite commit expiry delete failed: {e}")))?;
             return Ok(delta::Changes::default());
         }
 
         let indexed_source_revision = source_revision.map(|revision| revision.expected.as_str());
-        let changes = delta::sync_session(&conn, session, indexed_source_revision)
+        let changes = delta::sync_session(conn, session, indexed_source_revision, prefixes)
             .map_err(|e| to_io_error(format!("sqlite synchronize session search failed: {e}")))?;
 
         conn.execute_batch("COMMIT;")
@@ -769,23 +783,8 @@ pub(super) fn cjk_bigram_projection(value: &str) -> String {
 /// applied before grams are emitted so indexed and query projections agree
 /// even for mappings newer than SQLite's unicode61 tables.
 pub(super) fn literal_trigram_projection(value: &str) -> String {
-    // Each ASCII byte folds to one scalar. At most len - 2 trigrams
-    // can be emitted, so leave all possible truncation to the general path.
-    if value.len().saturating_sub(2) < MAX_LITERAL_TRIGRAMS_PER_TEXT && value.is_ascii() {
-        let mut projection = Vec::new();
-        for run in value.as_bytes().split(|byte| !byte.is_ascii_alphanumeric()) {
-            for [a, b, c] in run.array_windows::<3>() {
-                projection.extend_from_slice(&[
-                    a.to_ascii_lowercase(),
-                    b.to_ascii_lowercase(),
-                    c.to_ascii_lowercase(),
-                    b' ',
-                ]);
-            }
-        }
-        // Append whole grams in one write, then drop the final separator.
-        projection.pop();
-        return String::from_utf8(projection).expect("ASCII trigrams are valid UTF-8");
+    if let Some(projection) = ascii_literal_trigrams(value.as_bytes()) {
+        return projection;
     }
 
     let mut projection = String::new();
@@ -821,6 +820,42 @@ pub(super) fn literal_trigram_projection(value: &str) -> String {
         }
     }
     projection
+}
+
+// A chunk covers at most one projection budget of possible start positions.
+// Keep its final two bytes as the next chunk's lookahead. This bounds the
+// scan for a single very long word and never splits a trigram across calls.
+fn ascii_literal_trigrams(mut bytes: &[u8]) -> Option<String> {
+    let mut projection = Vec::new();
+    loop {
+        let chunk = &bytes[..bytes.len().min(MAX_LITERAL_TRIGRAMS_PER_TEXT + 2)];
+        if !chunk.is_ascii() {
+            // Restart with Unicode case folding, including the overlap.
+            return None;
+        }
+        for run in chunk.split(|byte| !byte.is_ascii_alphanumeric()) {
+            // Every gram is three bytes plus one separator. Count actual
+            // grams rather than bytes of source text toward the limit.
+            let remaining = MAX_LITERAL_TRIGRAMS_PER_TEXT - projection.len() / 4;
+            for [a, b, c] in run.array_windows::<3>().take(remaining) {
+                projection.extend_from_slice(&[
+                    a.to_ascii_lowercase(),
+                    b.to_ascii_lowercase(),
+                    c.to_ascii_lowercase(),
+                    b' ',
+                ]);
+            }
+            if projection.len() == MAX_LITERAL_TRIGRAMS_PER_TEXT * 4 {
+                projection.extend_from_slice(LITERAL_PROJECTION_TRUNCATED_TOKEN.as_bytes());
+                return String::from_utf8(projection).ok();
+            }
+        }
+        if chunk.len() == bytes.len() {
+            projection.pop();
+            return String::from_utf8(projection).ok();
+        }
+        bytes = &bytes[MAX_LITERAL_TRIGRAMS_PER_TEXT..];
+    }
 }
 
 fn quoted_fts_term(column: &str, value: &str) -> String {
@@ -1575,6 +1610,34 @@ mod tests {
         for extra in 1..=3 {
             check(&"A".repeat(MAX_LITERAL_TRIGRAMS_PER_TEXT + extra));
         }
+    }
+
+    #[test]
+    fn long_literal_projections_match_unicode_across_chunk_edges() {
+        let limit = MAX_LITERAL_TRIGRAMS_PER_TEXT;
+        let check = |text: &str| {
+            // The punctuation selects the Unicode path without adding a term.
+            assert_eq!(
+                literal_trigram_projection(text),
+                literal_trigram_projection(&format!("。{text}"))
+            );
+        };
+        for offset in 0..=3 {
+            let prefix = "-".repeat(limit - offset);
+            check(&format!("{prefix}AbC01dEF"));
+            check(&format!("{prefix}Ab-CdEf!GhI"));
+            check(&format!("{prefix}aBİcd日本語"));
+        }
+        check(&"ab ".repeat(limit));
+        // One short run, then a long run that reaches the cap on a later chunk.
+        for extra in 0..=2 {
+            check(&format!(
+                "ABC {}{}",
+                "-".repeat(limit),
+                "Z".repeat(limit + extra)
+            ));
+        }
+        check(&"A".repeat(3 * limit));
     }
 
     #[test]

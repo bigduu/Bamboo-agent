@@ -8,6 +8,11 @@ use bamboo_domain::{
     ParentQuestion, ParentQuestionOutcome, ParentQuestionResolution, ProjectId, ProjectStatus,
     RuntimeSessionPersistence, Session, SessionActivationPolicy, SessionKind,
     SessionMessageEnvelope, SessionMessageId, PARENT_QUESTION_REQUEST_KEY,
+    PARENT_QUESTION_RESOLUTION_KEY,
+};
+use bamboo_storage::{
+    v2::{TerminalRecoveryCandidate, TerminalRecoveryVersion},
+    SessionIndexEntry,
 };
 use chrono::{DateTime, Utc};
 use tokio::time::MissedTickBehavior;
@@ -19,6 +24,13 @@ use super::parent_question_outcome::{self as outcome, State};
 const SCAN_INTERVAL: Duration = Duration::from_secs(5);
 const MAX_CHILDREN_PER_TICK: usize = 16;
 const RETRY_INTERVAL: chrono::Duration = chrono::Duration::seconds(5);
+
+/// A scheduling hint for one physical Child version. No transcript or answer
+/// is retained. Unrelated pending approvals need no timer.
+struct ParkedChild {
+    version: Box<TerminalRecoveryVersion>,
+    retry_at: Option<DateTime<Utc>>,
+}
 
 #[derive(Clone)]
 pub(super) struct ParentQuestionCoordinator {
@@ -226,6 +238,13 @@ impl ParentQuestionCoordinator {
             .await
             .map_err(|_| "Canonical Child Session is unavailable")?
             .ok_or("Canonical Child Session is unavailable")?;
+        self.reconcile_loaded_child(&child).await
+    }
+
+    async fn reconcile_loaded_child(
+        &self,
+        child: &Session,
+    ) -> Result<ReconcileDisposition, String> {
         if child.kind != SessionKind::Child {
             return Ok(ReconcileDisposition::Done);
         }
@@ -258,7 +277,7 @@ impl ParentQuestionCoordinator {
         {
             // A committed answer survives temporary storage/Project loss, but
             // a Retired ancestor cannot recover and cannot wake this Child.
-            if ParentQuestionResolution::from_orphan_child(&child, &question.id).is_some_and(
+            if ParentQuestionResolution::from_orphan_child(child, &question.id).is_some_and(
                 |resolution| {
                     resolution.request == question
                         && matches!(resolution.outcome, ParentQuestionOutcome::Answer { .. })
@@ -284,9 +303,9 @@ impl ParentQuestionCoordinator {
             return Ok(ReconcileDisposition::Done);
         }
         let parent = parent.expect("checked above");
-        let mut terminal = ParentQuestionResolution::from_child(&parent, &child, &question.id);
+        let mut terminal = ParentQuestionResolution::from_child(&parent, child, &question.id);
         if terminal.is_none()
-            && ParentQuestion::for_pending(&parent, &child) != Some(question.clone())
+            && ParentQuestion::for_pending(&parent, child) != Some(question.clone())
         {
             return Err("ParentQuestion Child pending proof changed".into());
         }
@@ -389,65 +408,98 @@ impl ParentQuestionCoordinator {
         Ok(ReconcileDisposition::Done)
     }
 
+    async fn child_version(
+        &self,
+        entry: &SessionIndexEntry,
+    ) -> Option<Box<TerminalRecoveryVersion>> {
+        match self.store.recovery_candidates(entry).await.terminal {
+            TerminalRecoveryCandidate::Inspect(version) => version,
+            TerminalRecoveryCandidate::Absent => None,
+        }
+    }
+
+    async fn scan_child(
+        &self,
+        entry: &SessionIndexEntry,
+        previous: Option<ParkedChild>,
+    ) -> Option<ParkedChild> {
+        // Use the same physical evidence as wake recovery, including Main,
+        // its referenced logs, runtime and the Child's creation identity.
+        let before = self.child_version(entry).await;
+        if let Some(parked) = previous {
+            if before.as_ref() == Some(&parked.version)
+                && parked.retry_at.is_none_or(|due| due > Utc::now())
+            {
+                return Some(parked);
+            }
+        }
+
+        // Missing or changed evidence must never suppress an authoritative
+        // read. Use this exact snapshot for the ordinary reconciliation.
+        let child = self.store.load_session(&entry.id).await.ok()??;
+        if child.id != entry.id
+            || child.kind != SessionKind::Child
+            || child.pending_question.is_none()
+        {
+            return None;
+        }
+        let retry_at = if child.metadata.contains_key(PARENT_QUESTION_REQUEST_KEY) {
+            match self.reconcile_loaded_child(&child).await {
+                Ok(ReconcileDisposition::Done) => return None,
+                Ok(ReconcileDisposition::RetryAt(due)) => Some(due),
+                Err(error) => {
+                    tracing::warn!(child_id = %entry.id, %error,
+                        "ParentQuestion reconciliation unconfirmed; retrying");
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+
+        // Don't delay recovery of a committed answer or bind a stale
+        // observation to the version that replaced it during reconciliation.
+        let version = before?;
+        if child.created_at != entry.created_at
+            || child.root_session_id != entry.root_session_id
+            || child.parent_session_id != entry.parent_session_id
+            || child.metadata.contains_key(PARENT_QUESTION_RESOLUTION_KEY)
+            || self.child_version(entry).await.as_ref() != Some(&version)
+        {
+            return None;
+        }
+        Some(ParkedChild { version, retry_at })
+    }
+
     pub fn spawn(self: &Arc<Self>) {
         let this = self.clone();
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(SCAN_INTERVAL);
             tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
-            let mut known_due: HashMap<String, (SessionMessageId, DateTime<Utc>)> = HashMap::new();
+            let mut parked = HashMap::new();
             loop {
                 tokio::select! {
                     _ = this.shutdown.cancelled() => break,
                     _ = tick.tick() => {}
                 }
-                let now = Utc::now();
                 let mut candidates = this
                     .store
                     .list_index_entries()
                     .await
                     .into_iter()
                     .filter(|entry| entry.kind == SessionKind::Child && entry.has_pending_question)
-                    .map(|entry| entry.id)
                     .collect::<Vec<_>>();
-                candidates.sort();
-                for ids in candidates.chunks(MAX_CHILDREN_PER_TICK) {
+                candidates.sort_unstable_by(|a, b| a.id.cmp(&b.id));
+                // Drop observations for children no longer pending.
+                let mut previous = std::mem::take(&mut parked);
+                for batch in candidates.chunks(MAX_CHILDREN_PER_TICK) {
                     if this.shutdown.is_cancelled() {
                         return;
                     }
-                    for child_id in ids {
-                        let child = match this.store.load_session(child_id).await {
-                            Ok(Some(child)) => child,
-                            _ => continue,
-                        };
-                        let Some(question) = child
-                            .metadata
-                            .get(PARENT_QUESTION_REQUEST_KEY)
-                            .and_then(|raw| serde_json::from_str::<ParentQuestion>(raw).ok())
-                        else {
-                            continue;
-                        };
-                        if !child
-                            .metadata
-                            .contains_key(bamboo_domain::PARENT_QUESTION_RESOLUTION_KEY)
-                            && known_due
-                                .get(child_id)
-                                .is_some_and(|(id, due)| id == &question.id && *due > now)
+                    for entry in batch {
+                        if let Some(next) = this.scan_child(entry, previous.remove(&entry.id)).await
                         {
-                            continue;
-                        }
-                        match this.reconcile_child(child_id).await {
-                            Ok(ReconcileDisposition::Done) => {
-                                known_due.remove(child_id);
-                            }
-                            Ok(ReconcileDisposition::RetryAt(due)) => {
-                                known_due.insert(child_id.clone(), (question.id, due));
-                            }
-                            Err(error) => {
-                                tracing::warn!(%child_id, %error,
-                                    "ParentQuestion reconciliation unconfirmed; retrying");
-                                known_due
-                                    .insert(child_id.clone(), (question.id, now + RETRY_INTERVAL));
-                            }
+                            parked.insert(entry.id.clone(), next);
                         }
                     }
                     tokio::select! {
@@ -762,6 +814,213 @@ mod tests {
                 .unwrap()
                 .is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn scan_skips_unchanged_waits_and_unrelated_pending_questions() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tracing_subscriber::layer::SubscriberExt;
+
+        #[derive(Clone, Default)]
+        struct MainReads(Arc<AtomicUsize>);
+        impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for MainReads {
+            fn on_event(
+                &self,
+                event: &tracing::Event<'_>,
+                _: tracing_subscriber::layer::Context<'_, S>,
+            ) {
+                if event.metadata().target() == "bamboo_storage::v2::cold_main" {
+                    self.0.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+
+        let fixture = Fixture::new(Utc::now()).await;
+        fixture.deliver_parent_request().await;
+        let store = &fixture.store;
+        let coordinator = &fixture.coordinator;
+        let mut child = store.load_session("direct-child").await.unwrap().unwrap();
+        let parent = store.load_session("direct-parent").await.unwrap().unwrap();
+        let mut other = Session::new_child_of("other", &parent, "test-model", "Other");
+        other.set_pending_question(
+            "pause".into(),
+            "Pause".into(),
+            "Continue?".into(),
+            vec![],
+            true,
+        );
+        for session in [&mut child, &mut other] {
+            session
+                .messages
+                .insert(0, Message::user("x".repeat(256 * 1024)));
+            store.save_session(session).await.unwrap();
+        }
+        let entry = store.get_index_entry(&child.id).await.unwrap();
+        let unrelated = store.get_index_entry(&other.id).await.unwrap();
+        let reads = MainReads::default();
+        let subscriber = tracing_subscriber::registry().with(reads.clone());
+        let _inactive = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let mut wait = coordinator.scan_child(&entry, None).await.unwrap();
+        assert_eq!(wait.retry_at, Some(fixture.question.deadline));
+        let mut pause = coordinator.scan_child(&unrelated, None).await.unwrap();
+        assert_eq!(pause.retry_at, None);
+        assert!(reads.0.swap(0, Ordering::Relaxed) >= 2);
+
+        for _ in 0..3 {
+            wait = coordinator.scan_child(&entry, Some(wait)).await.unwrap();
+            pause = coordinator
+                .scan_child(&unrelated, Some(pause))
+                .await
+                .unwrap();
+        }
+        assert_eq!(reads.0.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn scan_rechecks_a_committed_answer_before_the_deadline() {
+        let fixture = Fixture::new(Utc::now()).await;
+        fixture.deliver_parent_request().await;
+        let coordinator = &fixture.coordinator;
+        let entry = fixture.store.get_index_entry("direct-child").await.unwrap();
+        let parked = coordinator.scan_child(&entry, None).await.unwrap();
+        assert_eq!(parked.retry_at, Some(fixture.question.deadline));
+
+        let parent = fixture
+            .store
+            .load_session("direct-parent")
+            .await
+            .unwrap()
+            .unwrap();
+        let (_, recorded) = outcome::answer(
+            &fixture.store,
+            &coordinator.sessions,
+            &parent,
+            &fixture.question,
+            "A",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(recorded);
+        // Simulate a lost immediate fanout. The original index row still says
+        // pending; the committed resolution alone must break the timer.
+        assert!(coordinator.scan_child(&entry, Some(parked)).await.is_none());
+        assert!(fixture
+            .store
+            .load_session("direct-child")
+            .await
+            .unwrap()
+            .unwrap()
+            .pending_question
+            .is_none());
+        fixture.assert_answer_fanout_once().await;
+    }
+
+    #[tokio::test]
+    async fn scan_notices_a_replaced_question_even_with_the_old_index_row() {
+        let fixture = Fixture::new(Utc::now()).await;
+        fixture.deliver_parent_request().await;
+        let store = &fixture.store;
+        let coordinator = &fixture.coordinator;
+        let entry = store.get_index_entry("direct-child").await.unwrap();
+        let parked = coordinator.scan_child(&entry, None).await.unwrap();
+        let parent = store.load_session("direct-parent").await.unwrap().unwrap();
+        let mut child = store.load_session("direct-child").await.unwrap().unwrap();
+        let replacement = ParentQuestion::issue_at(
+            &parent,
+            &child,
+            fixture.question.issued_at - chrono::Duration::seconds(1),
+        )
+        .unwrap();
+        assert_ne!(replacement.id, fixture.question.id);
+        child.metadata.insert(
+            PARENT_QUESTION_REQUEST_KEY.into(),
+            serde_json::to_string(&replacement).unwrap(),
+        );
+        store.save_session(&child).await.unwrap();
+        let _ = coordinator.scan_child(&entry, Some(parked)).await;
+        let claim = fixture
+            .inbox
+            .claim("direct-parent", 1)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(claim.envelope.id, replacement.id);
+    }
+
+    #[tokio::test]
+    async fn scan_falls_back_to_the_canonical_child_when_the_index_hint_is_unavailable() {
+        let fixture = Fixture::new(Utc::now()).await;
+        let coordinator = &fixture.coordinator;
+        let mut entry = fixture.store.get_index_entry("direct-child").await.unwrap();
+        entry.rel_path = "sessions/missing/children/direct-child".into();
+        assert!(coordinator.child_version(&entry).await.is_none());
+        assert!(coordinator.scan_child(&entry, None).await.is_none());
+        let claim = fixture
+            .inbox
+            .claim("direct-parent", 1)
+            .await
+            .unwrap()
+            .remove(0);
+        assert_eq!(claim.envelope.id, fixture.question.id);
+    }
+
+    #[tokio::test]
+    async fn scan_discards_the_timer_on_an_independent_log_replacement() {
+        let fixture = Fixture::new(Utc::now()).await;
+        fixture.deliver_parent_request().await;
+        let coordinator = &fixture.coordinator;
+        let entry = fixture.store.get_index_entry("direct-child").await.unwrap();
+        let parked = coordinator.scan_child(&entry, None).await.unwrap();
+        let dir = fixture.home.path().join(&entry.rel_path);
+        let log = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("session.messages-")
+            })
+            .unwrap();
+        let mut bytes = std::fs::read(&log).unwrap();
+        bytes[0] ^= 1;
+        let replacement = dir.join("replacement");
+        std::fs::write(&replacement, bytes).unwrap();
+        std::fs::rename(replacement, log).unwrap();
+        assert!(coordinator.scan_child(&entry, Some(parked)).await.is_none());
+        assert!(fixture
+            .inbox
+            .claim("direct-parent", 1)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn scan_does_not_defer_an_expired_timer_on_an_unchanged_version() {
+        let fixture = Fixture::new(Utc::now() - chrono::Duration::seconds(241)).await;
+        fixture.deliver_parent_request().await;
+        let coordinator = &fixture.coordinator;
+        let entry = fixture.store.get_index_entry("direct-child").await.unwrap();
+        let parked = ParkedChild {
+            version: coordinator.child_version(&entry).await.unwrap(),
+            retry_at: Some(fixture.question.deadline),
+        };
+        assert!(coordinator.scan_child(&entry, Some(parked)).await.is_none());
+        let child = fixture
+            .store
+            .load_session("direct-child")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(child.pending_question.is_none());
+        assert_eq!(
+            child.metadata["runtime.suspend_reason"],
+            "blocked_needs_input"
+        );
     }
 
     #[tokio::test]
