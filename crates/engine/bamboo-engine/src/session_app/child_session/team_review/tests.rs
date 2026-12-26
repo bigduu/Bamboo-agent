@@ -872,7 +872,25 @@ fn failed_followup_needs_one_queued_retry_of_the_same_input_and_a_fresh_frame() 
             Some('d'),
             Some(mode),
         );
+        if mode == "exact" {
+            let hint = Review::current(&s).unwrap().unwrap().hint();
+            assert!(hint.contains("message=retry") && hint.contains("target=author"));
+            assert!(!hint.contains("Wait for"));
+        }
         retry(&mut s, mode);
+        if mode == "failed" {
+            assert!(Review::current(&s).unwrap().is_err());
+        }
+        if mode == "exact" {
+            assert!(!Review::current(&s)
+                .unwrap()
+                .unwrap()
+                .hint()
+                .contains("message=retry"));
+            let mut twice = s.clone();
+            notify(&mut twice, "author", 'f', Some('d'), Some("exact"));
+            assert!(Review::current(&twice).unwrap().is_err());
+        }
         if mode == "duplicate" {
             retry(&mut s, mode);
         }

@@ -64,6 +64,7 @@ struct Step {
 pub(crate) struct Review {
     plan: Plan,
     compact_reports: bool,
+    failed_followup: bool,
     steps: [Step; 3],
     inconsistent: bool,
 }
@@ -85,6 +86,7 @@ impl Review {
         let mut state = Self {
             plan,
             compact_reports: require_validation,
+            failed_followup: false,
             steps: Default::default(),
             inconsistent: false,
         };
@@ -93,6 +95,7 @@ impl Review {
                 "team_review: request history exceeds the review window",
             ));
         }
+        let mut failed_followup = None;
         for (i, msg) in messages.iter().enumerate() {
             if msg.role == Role::Tool {
                 match review_receipt(messages, i) {
@@ -148,6 +151,18 @@ impl Review {
                     return Some(Err("team_review: required member failed report validation"));
                 }
                 if require_validation
+                    && outcome.status == "error"
+                    && meta["child_status"] == "error"
+                    && meta["child_session_id"] == outcome.child_session_id
+                    && state.steps[2].actor.as_ref() == Some(&outcome.child_session_id)
+                    && state.steps[2].source.is_none()
+                    && super::delivery::followup_failure(meta).is_some()
+                {
+                    if failed_followup.replace(i).is_some() {
+                        return Some(Err("team_review: follow-up failed after retry"));
+                    }
+                }
+                if require_validation
                     && outcome.status == "completed"
                     && meta["child_session_id"] == outcome.child_session_id
                     && meta["child_report_validated"] != true
@@ -177,6 +192,17 @@ impl Review {
         }
         if state.inconsistent {
             return Some(Err("team_review: conflicting dispatch receipts"));
+        }
+        if let Some((index, actor)) = failed_followup.zip(state.steps[2].actor.as_deref()) {
+            if !state.finished() {
+                match super::terminal_wait::queued_retry(&messages[index..], actor) {
+                    Some(false) => {
+                        return Some(Err("team_review: retry did not queue the required member"))
+                    }
+                    Some(true) => {}
+                    None => state.failed_followup = true,
+                }
+            }
         }
         if require_validation
             && state.finished()
@@ -237,6 +263,9 @@ impl Review {
         let [owner, review, follow] = &self.steps;
         let plan = &self.plan;
         if self.compact_reports {
+            if let Some(actor) = follow.actor.as_ref().filter(|_| self.failed_followup) {
+                return format!("Team review status — [{}] stopped without a result. No running task to wait for. Do not send new chats. For a transient read-only failure, if permitted, call SubAgent once with intent=control, target={actor}, message=retry. Never retry access denials, cancellations, invalid reports or exhausted budgets.", plan.followup);
+            }
             // Members receive the exact report prefix and grammar from their
             // own activated Read. Avoid repeating the entire protocol in each
             // chat and avoid a wait before a missing dispatch.

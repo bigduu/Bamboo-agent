@@ -618,6 +618,19 @@ pub(crate) fn bind_followup(
     }
 }
 
+pub(super) fn followup_failure(meta: &Value) -> Option<(&str, &str)> {
+    let input = meta["child_followup_sha256"].as_str()?;
+    let source = meta["child_failed_source_sha256"].as_str()?;
+    (meta["child_final_response_included"] == false
+        && meta["child_output_truncated"] != true
+        && meta["child_report_rejected"] != true
+        && meta["child_report_validated"] != true
+        && [input, source]
+            .into_iter()
+            .all(super::result_projection::lowercase_sha256))
+    .then_some((input, source))
+}
+
 /// Keep the original assignment pending across exactly one failed activation.
 /// Only a new validated frame can discharge it. This never initiates work.
 fn replaced_followup(
@@ -632,10 +645,7 @@ fn replaced_followup(
     let Some(meta) = failure.metadata.as_ref() else {
         return false;
     };
-    let (Some(input), Some(source)) = (
-        meta["child_followup_sha256"].as_str(),
-        meta["child_failed_source_sha256"].as_str(),
-    ) else {
+    let Some((input, source)) = followup_failure(meta) else {
         return false;
     };
     if frames.len() != 2
@@ -645,13 +655,6 @@ fn replaced_followup(
         || failure.compression_level != 0
         || failure.compressed_by_event_id.is_some()
         || meta["child_session_id"] != actor
-        || meta["child_final_response_included"] != false
-        || meta["child_output_truncated"] == true
-        || meta["child_report_rejected"] == true
-        || meta["child_report_validated"] == true
-        || ![input, source]
-            .into_iter()
-            .all(super::result_projection::lowercase_sha256)
         || !requires_full_read(parent)
     {
         return false;
@@ -670,7 +673,7 @@ fn replaced_followup(
     else {
         return false;
     };
-    super::terminal_wait::queued_retry(&messages[..=end], actor)
+    super::terminal_wait::queued_retry(&messages[..=end], actor) == Some(true)
         && next
             .metadata
             .as_ref()
@@ -749,7 +752,12 @@ impl Delivery {
         } else {
             "All dispatched tasks are complete. If any notice or code is missing, output only ACK with the available codes. Host retrieves missing results. Never dispatch again to recover a missing result."
         };
-        format!("Host transport protocol (first line removed before display): write ACK followed by all {} six-digit RECEIPT codes separated by spaces on line 1. On line 2 give the user's exact final answer. {recovery} No wait, inspect or other tools. Match records by key and verify arithmetic.", self.frames.len())
+        let arithmetic = if self.frames.len() == 3 {
+            "Match by key. If comparing filtered totals, use the same selection before and after. Recheck each by subtracting omitted rows from its unfiltered sum. Keep the requested order."
+        } else {
+            "Match records by key and verify arithmetic."
+        };
+        format!("Host transport protocol (first line removed before display): write ACK followed by all {} six-digit RECEIPT codes separated by spaces on line 1. On line 2 give the user's exact final answer. {recovery} No wait, inspect or other tools. {arithmetic}", self.frames.len())
     }
 
     fn confirmed<'a>(&self, draft: &'a str) -> Option<(Vec<&'a str>, &'a str)> {
