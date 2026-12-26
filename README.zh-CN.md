@@ -65,6 +65,7 @@ bamboo -p "读 README.md，只返回测试命令。"
 | 需求 | 从哪里开始 |
 | --- | --- |
 | 通过 HTTP 提供智能体服务 | 运行 `bamboo serve`，查看 [curl 示例](./docs/guides/GETTING_STARTED.md#b-http-server--curl)或 [API 参考](./docs/guides/API.md)。 |
+| 让成员持续跟进同一范围 | 在普通主会话中[分工、继续多批任务并核对交付](./docs/guides/AGENT_TEAM.zh-CN.md)。 |
 | 把变更实时推送给客户端 | 通过账号事件流订阅 [Ledger 变更通知](./docs/guides/API.md#ledger-change-notifications)。 |
 | 在 Rust 进程里运行智能体 | 参考 [Rust SDK 示例](./examples/sdk_quickstart.rs)。 |
 | 用其他语言编写客户端 | 查看 [Python、JavaScript、TypeScript、Go 和 Java SDK](./sdk/)。 |

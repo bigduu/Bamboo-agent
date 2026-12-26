@@ -291,6 +291,9 @@ covers child planning, progress checks, correction, scope control, and final
 evidence. Child sessions do not receive it. This prompt choice does not change
 tool permissions.
 
+See [Agent Team across batches](AGENT_TEAM.md) for first-turn assignments,
+continuation in the same session and returning to direct handling.
+
 The `session_message` tool accepts optional `delivery_intent` on send/reply:
 `queue_only` admits durable input without starting an idle/finalizing receiver;
 `trigger_turn` permits activation through the existing router. Both explicit
