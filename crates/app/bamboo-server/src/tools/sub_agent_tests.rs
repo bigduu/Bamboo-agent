@@ -9419,6 +9419,36 @@ async fn compact_named_child_reports_a_real_budget_overflow_without_creating_a_c
 }
 
 #[tokio::test]
+async fn host_routed_child_omits_and_rejects_root_condition_waits() {
+    let harness = build_test_harness().await;
+    let (bridge, mut requests) = bamboo_subagent::executor::HostBridge::channel();
+    let mut expected = harness.tool.parameters_schema();
+    expected["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("until")
+        .unwrap();
+    let tool = harness
+        .tool
+        .with_owned_tree_host(bridge, harness.child_session_id.clone(), false);
+    assert_eq!(tool.parameters_schema(), expected);
+    let denied = tokio::time::timeout(
+        Duration::from_secs(5),
+        invoke_completed(
+            &tool,
+            json!({"intent":"wait","until":{"deadline_ms":5000,
+                "conditions":[{"kind":"child_completed","target":"grandchild"}]}}),
+            child_inspection_ctx(&harness.child_session_id),
+        ),
+    )
+    .await
+    .expect("condition wait must fail before requesting the Host")
+    .unwrap_err();
+    assert!(denied.to_string().contains("writable Root"));
+    assert!(requests.try_recv().is_err());
+}
+
+#[tokio::test]
 async fn forwarded_inspection_redacts_generic_host_retry_advice() {
     let harness = build_test_harness().await;
     let (bridge, mut requests) = bamboo_subagent::executor::HostBridge::channel();

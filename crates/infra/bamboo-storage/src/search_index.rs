@@ -10,6 +10,7 @@ use tokio::task;
 
 use bamboo_domain::{Role, Session, SessionKind};
 
+mod append;
 mod delta;
 #[cfg(test)]
 mod incremental_tests;
@@ -71,6 +72,7 @@ pub(super) fn register_message_matcher(conn: &Connection) -> std::io::Result<()>
 #[derive(Debug, Clone)]
 pub struct SessionSearchIndex {
     db_path: PathBuf,
+    writer: append::Writer,
 }
 
 struct SearchSourceRevision {
@@ -145,6 +147,7 @@ impl SessionSearchIndex {
     pub fn new(db_path: impl AsRef<Path>) -> Self {
         Self {
             db_path: db_path.as_ref().to_path_buf(),
+            writer: append::Writer::default(),
         }
     }
 
@@ -178,13 +181,12 @@ impl SessionSearchIndex {
             path: revision_path.to_path_buf(),
             expected: expected_revision.to_string(),
         };
-        task::spawn_blocking(move || {
-            upsert_session_db(&db_path, &session, Some(&revision)).map(|_| ())
-        })
-        .await
-        .map_err(|error| {
-            to_io_error(format!("guarded session search upsert join error: {error}"))
-        })?
+        let writer = self.writer.clone();
+        task::spawn_blocking(move || writer.upsert(&db_path, &session, &revision).map(|_| ()))
+            .await
+            .map_err(|error| {
+                to_io_error(format!("guarded session search upsert join error: {error}"))
+            })?
     }
 
     pub async fn delete_session(&self, session_id: &str) -> std::io::Result<()> {
@@ -342,6 +344,15 @@ fn upsert_session_db(
     source_revision: Option<&SearchSourceRevision>,
 ) -> std::io::Result<delta::Changes> {
     let conn = open_db(db_path)?;
+    upsert_with_connection(&conn, session, source_revision, None)
+}
+
+fn upsert_with_connection(
+    conn: &Connection,
+    session: &Session,
+    source_revision: Option<&SearchSourceRevision>,
+    mut prefixes: Option<&mut append::Prefixes>,
+) -> std::io::Result<delta::Changes> {
     conn.execute_batch("BEGIN IMMEDIATE TRANSACTION;")
         .map_err(|e| to_io_error(format!("sqlite begin transaction failed: {e}")))?;
 
@@ -385,14 +396,17 @@ fn upsert_session_db(
         }
 
         if !should_index_session(session.updated_at) {
-            delete_session_rows(&conn, &session.id)?;
+            delete_session_rows(conn, &session.id)?;
+            if let Some(cache) = prefixes.as_mut() {
+                cache.remove(&session.id);
+            }
             conn.execute_batch("COMMIT;")
                 .map_err(|e| to_io_error(format!("sqlite commit expiry delete failed: {e}")))?;
             return Ok(delta::Changes::default());
         }
 
         let indexed_source_revision = source_revision.map(|revision| revision.expected.as_str());
-        let changes = delta::sync_session(&conn, session, indexed_source_revision)
+        let changes = delta::sync_session(conn, session, indexed_source_revision, prefixes)
             .map_err(|e| to_io_error(format!("sqlite synchronize session search failed: {e}")))?;
 
         conn.execute_batch("COMMIT;")

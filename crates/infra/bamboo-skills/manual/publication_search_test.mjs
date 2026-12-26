@@ -8,7 +8,7 @@ import test from 'node:test';
 globalThis.crypto ??= webcrypto;
 const root = resolve(process.argv[2]);
 const {verify, sha256} = await import(pathToFileURL(`${root}/verify.mjs`));
-const {search} = await import(pathToFileURL(`${root}/search.mjs`));
+const {chapterLinks, search, selectChapter} = await import(pathToFileURL(`${root}/search.mjs`));
 const manifest = await readFile(`${root}/manifest.json`);
 const index = JSON.parse(await readFile(`${root}/index.json`, 'utf8'));
 test('exported bundle verifies and contains current diagnostic/manual chapters', async () => {
@@ -49,4 +49,27 @@ test('invalid manifest paths and duplicate resources fail even with matching man
     const paired=structuredClone(index); paired.bundle_id=await sha256(bytes);
     await assert.rejects(verify(bytes, paired));
   }
+});
+
+test('chapter links reopen the exact indexed text and original Markdown in this bundle', async () => {
+  const base = pathToFileURL(`${root}/index.html`);
+  const docs = index.documents;
+  assert.equal(selectChapter(docs, '').path, 'references/index.md');
+  for (const doc of docs) {
+    const {hash, source} = chapterLinks(doc);
+    const url = new URL(hash, base);
+    assert.equal(selectChapter(docs, url.hash), doc);
+    url.hash = '';
+    assert.equal(url.href, base.href);
+    assert.equal(await readFile(new URL(source, url), 'utf8'), doc.text);
+  }
+  assert.equal(selectChapter(docs, '#chapter=references/missing.md'), undefined);
+  assert.equal(selectChapter(docs, '#chapter=%ZZ'), undefined);
+});
+
+test('chapter links preserve path segments and encode filename punctuation', () => {
+  const doc = {path:'references/章节 #1?.md'};
+  const {hash, source} = chapterLinks(doc);
+  assert.equal(selectChapter([doc], hash), doc);
+  assert.equal(source, './resources/references/%E7%AB%A0%E8%8A%82%20%231%3F.md');
 });
