@@ -248,16 +248,27 @@ pub(super) fn description() -> &'static str {
         "Each child uses only tools and permissions exposed to it by the runtime. Explicitly authorize nested delegation within scope. ",
         "Shared worktree. Missing or policy-redirected workspaces block creation. ",
         "Other checkouts/Roots need separate Host authorization. Never pass host, physical worker or mailbox IDs. ",
-        "Follow-ups return receipts. Completions resume parent. Wait only for unfinished work. Omit target for all. If blocked, prefer one intent=wait to polling. ",
-        "Finished targets return now. Broad wait may flag work_available/results_available once per ready Task or outcome. ",
-        "Inspect failed_targets. Use distinct assignments, other eligible Workers for nulls. ",
-        "Use already_delivered. Inspect for gaps, conflicts, stale data or required checks. Completion alone never proves delivery.",
+        "Follow-ups return receipts. Advance other work before intent=wait. Completions resume parent. ",
+        "Finished targets return immediately. Untargeted wait may signal work_available or results_available once per ready Task or new outcome, even without a plan. ",
+        "Inspect failed_targets. Use assignments for distinct matches and another eligible Worker for null targets. ",
+        "Wait only for unfinished work. Use already_delivered without polling. Completion alone never proves delivery.",
     )
 }
 
 /// Must run before launch-owner classification. Only legacy calls retain the
 /// previous missing-action → create behavior.
-pub(super) fn normalize(mut args: Value) -> Result<NormalizedCall, ToolError> {
+pub(super) fn normalize(args: Value) -> Result<NormalizedCall, ToolError> {
+    let example = bamboo_tools::permission::tool_permissions::subagent_wait_example(&args);
+    normalize_request(args).map_err(|error| match error {
+        ToolError::InvalidArguments(mut reason) if !example.is_empty() => {
+            reason.push_str(example);
+            ToolError::InvalidArguments(reason)
+        }
+        other => other,
+    })
+}
+
+fn normalize_request(mut args: Value) -> Result<NormalizedCall, ToolError> {
     if !args.is_object() {
         return Err(invalid("SubAgent arguments must be an object"));
     }

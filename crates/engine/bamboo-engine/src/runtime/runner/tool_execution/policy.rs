@@ -581,6 +581,10 @@ impl ToolPolicyGuard {
         self.child_inspections.finish_round()
     }
 
+    pub(crate) fn dismiss_child_batch_advice(&mut self) {
+        self.child_inspections.dismiss_batch_advice();
+    }
+
     #[cfg(test)]
     pub(crate) fn observation_progress_hint(&mut self) -> Option<&'static str> {
         self.observation_progress.finish_round()

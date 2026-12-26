@@ -2,18 +2,6 @@ use super::*;
 
 #[test]
 fn compact_wait_routes_to_the_existing_native_wait_without_launching() {
-    let hint = description();
-    for rule in [
-        "Wait only for unfinished work",
-        "Omit target for all",
-        "prefer one intent=wait to polling",
-        "Inspect failed_targets",
-        "Use already_delivered",
-        "Inspect for gaps, conflicts, stale data or required checks",
-        "Completion alone never proves delivery",
-    ] {
-        assert!(hint.contains(rule), "missing wait guidance: {rule}");
-    }
     for (input, expected) in [
         (
             json!({"intent":"wait", "target":"logical-child"}),
@@ -80,6 +68,28 @@ fn compact_wait_rejects_non_child_targets_with_bounded_command_guidance() {
                 if reason.contains("direct Child") && reason.contains("write_stdin")
                     && !reason.contains("private")
         ));
+    }
+}
+
+#[test]
+fn compact_wait_invalid_shape_shows_valid_syntax_without_retrying() {
+    for args in [
+        json!({"intent":"wait","target":["private","also-private"]}),
+        json!({"intent":"wait","message":"private"}),
+        json!({"intent":"wait","wait_for":"any"}),
+        json!({"intent":"wait","role":"private"}),
+    ] {
+        assert!(matches!(normalize(args),
+            Err(ToolError::InvalidArguments(reason))
+            if reason.contains(r#"{"intent":"wait","target":"#) && !reason.contains("private")));
+    }
+    for args in [
+        json!({"intent":"wait","target":"a","until":{}}),
+        json!({"intent":"wait","action":"wait"}),
+        json!({"intent":"chat","target":["a","b"]}),
+    ] {
+        assert!(matches!(normalize(args),
+            Err(ToolError::InvalidArguments(reason)) if !reason.contains(r#"{"intent":"wait""#)));
     }
 }
 

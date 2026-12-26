@@ -14,6 +14,7 @@ pub(super) struct ChildInspectionProgress {
     previous: BTreeMap<[u8; 32], ChildObservation>,
     last_round: Option<usize>,
     displayed: Option<DisplayedInspection>,
+    advised_batch: Vec<[u8; 32]>,
     wait_result: Option<[u8; 32]>,
     hint: Option<&'static str>,
 }
@@ -77,6 +78,26 @@ struct ChildObservation {
     version: [u8; 32],
     target: String,
     unchanged: usize,
+    overview: LiveOverview,
+}
+
+// A wait suggestion must survive both the admission and display boundaries.
+// Never use this state as a signal of stalled work or permission to suspend.
+#[derive(Debug, Clone, Copy)]
+enum LiveOverview {
+    Ineligible,
+    Raw([u8; 32]),
+    Displayed,
+}
+
+impl LiveOverview {
+    fn confirm_display(&mut self, text: &str) {
+        if let Self::Raw(expected) = *self {
+            if expected == <[u8; 32]>::from(Sha256::digest(text.as_bytes())) {
+                *self = Self::Displayed;
+            }
+        }
+    }
 }
 
 impl ChildInspectionProgress {
@@ -87,6 +108,7 @@ impl ChildInspectionProgress {
         {
             self.previous.clear();
             self.displayed = None;
+            self.advised_batch.clear();
         }
         self.hint = None;
         self.wait_result = None;
@@ -179,7 +201,8 @@ impl ChildInspectionProgress {
                 }
             }
             let target = target.to_owned();
-            let query = if args["intent"] == "inspect" {
+            let compact = args["intent"] == "inspect";
+            let query = if compact {
                 let message = args["message"].as_str().unwrap_or("overview").trim();
                 if message.starts_with('{') {
                     serde_json::from_str::<serde_json::Value>(message).ok()?
@@ -195,12 +218,35 @@ impl ChildInspectionProgress {
             value.sort_all_objects();
             let key: [u8; 32] = Sha256::digest(serde_json::to_vec(&selector).ok()?).into();
             let version = Sha256::digest(serde_json::to_vec(&value).ok()?).into();
+            let overview = if compact
+                && selector["view"] == "overview"
+                && selector["cursor"].is_null()
+                && selector["message_id"].is_null()
+                && value.get("view").is_none()
+                && value["is_running"] == true
+                && matches!(
+                    value["observed_status"].as_str(),
+                    Some("running" | "running_in_background")
+                )
+                && value["runner_completed_at"].is_null()
+                && value["has_error"] == false
+                && value["has_pending_injected_messages"] == false
+                && ["intervention", "next_action", "partial", "runtime_control"]
+                    .iter()
+                    .all(|field| value.get(*field).is_none())
+                && !self.current.as_ref()?.contains_key(&key)
+            {
+                LiveOverview::Raw(Sha256::digest(result.result.as_bytes()).into())
+            } else {
+                LiveOverview::Ineligible
+            };
             Some((
                 key,
                 ChildObservation {
                     version,
                     target,
                     unchanged: 0,
+                    overview,
                 },
             ))
         })();
@@ -265,9 +311,20 @@ impl ChildInspectionProgress {
             }
             return;
         }
-        let Some(current) = self.current.as_ref().filter(|batch| batch.len() == 1) else {
+        let Some(current) = self.current.as_mut() else {
             return;
         };
+        if value["actor_id"] == tool.input()["target"] {
+            if let Some(row) = current
+                .values_mut()
+                .find(|row| value["actor_id"] == row.target)
+            {
+                row.overview.confirm_display(&result.result);
+            }
+        }
+        if current.len() != 1 {
+            return;
+        }
         let (selector, raw) = current.first_key_value().expect("singleton");
         if value["actor_id"] != raw.target
             || value["actor_id"] != tool.input()["target"]
@@ -346,6 +403,13 @@ impl ChildInspectionProgress {
         self.hint.take()
     }
 
+    pub(super) fn dismiss_batch_advice(&mut self) {
+        if !self.advised_batch.is_empty() {
+            self.hint = None;
+            self.advised_batch.clear();
+        }
+    }
+
     /// A third unchanged observation in an inspection-only stretch hands off
     /// to the durable wait. Alternating targets cannot refund the same status.
     /// Let the model see any new evidence in this batch before suspending.
@@ -353,8 +417,25 @@ impl ChildInspectionProgress {
     pub(super) fn finish_round(&mut self) -> Vec<String> {
         let Some(current) = self.current.take().filter(|batch| !batch.is_empty()) else {
             self.previous.clear();
+            self.advised_batch.clear();
             return Vec::new();
         };
+        // Compare only the displayed group, not counters that naturally
+        // advance while work runs. Keep the full version test below intact.
+        if current.len() > 1
+            && current
+                .values()
+                .all(|row| matches!(row.overview, LiveOverview::Displayed))
+        {
+            if self.advised_batch.iter().ne(current.keys()) {
+                self.hint = Some(
+                    r#"If still blocked on all unfinished children, call SubAgent once with {"intent":"wait"}. For one, add only its target."#,
+                );
+                self.advised_batch = current.keys().copied().collect();
+            }
+        } else {
+            self.advised_batch.clear();
+        }
         let new_selectors = current
             .keys()
             .filter(|key| !self.previous.contains_key(*key))
@@ -451,6 +532,153 @@ mod tests {
             managed_running_violation: false,
             rejected_before_dispatch: false,
             tool_duration: std::time::Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn child_inspection_active_batch_nudges_once_after_rejected_wait() {
+        let root = bamboo_domain::Session::new("root", "m");
+        let mut guard = ChildInspectionProgress::default();
+        guard.begin_round(0);
+        guard.observe(
+            &call("SubAgent", json!({"intent":"wait","target":["a","b"]})),
+            &Err("target must be a string ActorId".into()),
+            Some("SubAgent"),
+        );
+        assert!(guard.finish_round().is_empty());
+        assert!(guard.take_hint().is_none());
+
+        // Both parallel and sequential dispatch may finish in a different order.
+        // Changing counters are genuine progress, not a reason to poll again.
+        for (i, targets) in [["a", "b"], ["b", "a"], ["a", "b"], ["b", "c"]]
+            .into_iter()
+            .enumerate()
+        {
+            guard.begin_round(i + 1);
+            let mut outcomes = Vec::new();
+            for target in targets {
+                let args = json!({"intent":"inspect","target":target});
+                let mut outcome = fixture(args.clone(), running_child(target, i));
+                let raw = outcome.result.as_ref().unwrap().result.clone();
+                guard.observe(&call("SubAgent", args), &outcome.result, Some("SubAgent"));
+                if i % 2 == 0 {
+                    guard.project(&root, &mut outcome, 2048);
+                }
+                outcomes.push((outcome, raw));
+            }
+            for (mut outcome, raw) in outcomes.into_iter().rev() {
+                if i % 2 == 1 {
+                    guard.project(&root, &mut outcome, 2048);
+                }
+                assert_eq!(outcome.result.unwrap().result, raw);
+            }
+            assert!(guard.finish_round().is_empty());
+            if i == 0 || i == 3 {
+                let mut policy = super::super::policy::ToolPolicyGuard::new(10, 3);
+                policy.child_inspections = guard.clone();
+                policy.dismiss_child_batch_advice();
+                assert!(policy.feedback_for_next_round(false, true).is_none());
+                policy.child_inspections = guard.clone();
+                assert!(policy.feedback_for_next_round(false, false).is_none());
+                let hint = guard
+                    .take_hint()
+                    .expect("new active group needs a wait example");
+                assert!(hint.contains(r#"{"intent":"wait"}"#));
+                assert!(hint.contains("all unfinished"));
+            }
+            assert!(guard.take_hint().is_none());
+        }
+    }
+
+    fn running_child(target: &str, round: usize) -> serde_json::Value {
+        json!({"actor_id":target,"is_running":true,"observed_status":"running",
+            "has_error":false,"has_pending_injected_messages":false,
+            "runner_completed_at":null,"round_count":round,"message_count":round+1})
+    }
+
+    #[test]
+    fn child_inspection_active_batch_requires_every_displayed_overview_to_be_safe() {
+        let root = bamboo_domain::Session::new("root", "m");
+        let child = bamboo_domain::Session::new_child_of("child", &root, "m", "task");
+        let supervisor =
+            bamboo_domain::Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "m");
+        for invalid in [
+            "child",
+            "supervisor",
+            "modified",
+            "missing",
+            "foreign",
+            "rejected",
+            "completed",
+            "stale",
+            "error",
+            "pending",
+            "intervention",
+            "next_action",
+            "mixed",
+            "duplicate",
+            "partial",
+            "result",
+        ] {
+            let mut guard = ChildInspectionProgress::default();
+            guard.begin_round(0);
+            for target in ["a", "b"] {
+                let mut args = json!({"intent":"inspect","target":target});
+                let mut value = running_child(target, 1);
+                if target == "b" {
+                    match invalid {
+                        "completed" => value["observed_status"] = json!("completed"),
+                        "stale" => value["is_running"] = json!(false),
+                        "error" => value["has_error"] = json!(true),
+                        "pending" => value["has_pending_injected_messages"] = json!(true),
+                        "intervention" => value["intervention"] = json!("ask_owner"),
+                        "next_action" => value["next_action"] = json!("verify"),
+                        "partial" => value["partial"] = json!(true),
+                        "result" => args["message"] = json!("result"),
+                        "duplicate" => {
+                            args["target"] = json!("a");
+                            value["actor_id"] = json!("a");
+                        }
+                        _ => {}
+                    }
+                }
+                let mut outcome = fixture(args.clone(), value);
+                let name = if invalid == "foreign" && target == "b" {
+                    "vendor::SubAgent"
+                } else {
+                    "SubAgent"
+                };
+                guard.observe(&call("SubAgent", args), &outcome.result, Some(name));
+                if target == "b" {
+                    match invalid {
+                        "modified" => outcome.result.as_mut().unwrap().result.push(' '),
+                        "rejected" => outcome.rejected_before_dispatch = true,
+                        "missing" => continue,
+                        _ => {}
+                    }
+                }
+                let caller = match invalid {
+                    "child" => &child,
+                    "supervisor" => &supervisor,
+                    _ => &root,
+                };
+                guard.project(caller, &mut outcome, 2048);
+            }
+            if invalid == "mixed" {
+                guard.observe(
+                    &call("Read", json!({})),
+                    &Err("failed".into()),
+                    Some("Read"),
+                );
+            }
+            assert!(guard.finish_round().is_empty());
+            // Repeated checks of one Child retain their named-target hint.
+            assert!(
+                guard
+                    .take_hint()
+                    .is_none_or(|hint| invalid == "duplicate" && hint.contains("this target")),
+                "{invalid}"
+            );
         }
     }
 
