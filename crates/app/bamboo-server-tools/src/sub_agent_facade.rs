@@ -217,8 +217,8 @@ pub(super) fn parameters_schema() -> Value {
                     "conditions":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["kind","target"],
                         "properties":{"target":{"type":"string","maxLength":256},"kind":{"type":"string","enum":condition_kinds}}}}}},
             "max_total_secs":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Shorten new local chat Worker runtime only. Idle timeout unchanged."},
-            "write_paths":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","maxLength":512},"description":"New Worker workspace-relative paths. Overlap defers launch. No permission grant."},
-            "intent": {"type":"string", "enum":["chat","inspect","control","ask_parent","wait"], "description":"Default chat. Wait omits message, role, model and reply_to. Child ask_parent pauses for direct parent to answer a bounded question in message."},
+            "write_paths":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","maxLength":512},"description":"Omit for read-only tasks. New Worker write paths only, relative to workspace. Overlap defers launch. No permission grant."},
+            "intent": {"type":"string", "enum":["chat","inspect","control","ask_parent","wait"], "description":"Default chat. For ordinary child waits send only intent=wait and optionally target. Child ask_parent pauses for the direct parent to answer a bounded question in message."},
             "target": {"type":"string", "description":"Child ActorId. For related chat copy prior/... and omit role. Omit to create or wait for all. Control needs ID. Use write_stdin for exec_command session_id."},
             "role": {
                 "type": "string",
@@ -248,10 +248,12 @@ pub(super) fn description() -> &'static str {
         "Each child uses only tools and permissions exposed to it by the runtime. Explicitly authorize nested delegation within scope. ",
         "Shared worktree. Missing or policy-redirected workspaces block creation. ",
         "Other checkouts/Roots need separate Host authorization. Never pass host, physical worker or mailbox IDs. ",
-        "Follow-ups return receipts. Advance other work before intent=wait. Completions resume parent. ",
+        "Check each requested assignment has a receipt. For follow-ups verify actor_id matches the intended Child. ",
+        "Advance other work before intent=wait. Completions resume parent. ",
         "Finished targets return immediately. Untargeted wait may signal work_available or results_available once per ready Task or new outcome, even without a plan. ",
         "Inspect failed_targets. Use assignments for distinct matches and another eligible Worker for null targets. ",
-        "Wait only for unfinished work. Use already_delivered without polling. Completion alone never proves delivery.",
+        "Wait only for unfinished work. Use already_delivered without polling. Completion alone never proves delivery. ",
+        "If a finished Child reply is missing or cut off, go directly to intent=inspect with its target and message=result. Never guess missing values.",
     )
 }
 
@@ -304,8 +306,12 @@ pub(super) fn normalize(mut args: Value) -> Result<NormalizedCall, ToolError> {
             "max_total_secs must be a positive integer in seconds",
         ));
     }
-    let parsed: FacadeArgs =
-        serde_json::from_value(args).map_err(|_| invalid("Invalid compact SubAgent arguments"))?;
+    let bad_args = if args["intent"] == "wait" && args.get("until").is_none() {
+        r#"For a child wait send only {"intent":"wait"} for all or {"intent":"wait","target":"<ActorId>"} for one. Use until for condition waits."#
+    } else {
+        "Invalid compact SubAgent arguments"
+    };
+    let parsed: FacadeArgs = serde_json::from_value(args).map_err(|_| invalid(bad_args))?;
     if let Some(wait) = &parsed.until {
         if parsed.intent != Intent::Wait || has_target {
             return Err(invalid("until requires wait without a separate target"));
@@ -1516,6 +1522,18 @@ pub(super) fn inspect_tree<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_wait_shows_valid_forms_without_relaxing_validation() {
+        let error = normalize(json!({"intent":"wait","deadline_ms":5000}))
+            .err()
+            .expect("top-level timeout is invalid");
+        assert!(error.to_string().contains(r#"{"intent":"wait"}"#));
+        assert!(normalize(json!({"intent":"wait"})).is_ok());
+        assert!(normalize(json!({"intent":"wait","target":"child"})).is_ok());
+        assert!(normalize(json!({"intent":"wait","max_total_secs":60})).is_err());
+        assert!(normalize(json!({"intent":"inspect","target":"child","message":"result"})).is_ok());
+    }
 
     #[test]
     fn subagent_permission_classification_matches_real_facade_routes() {
