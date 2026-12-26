@@ -198,12 +198,11 @@ pub async fn list_commands(
         .collect();
     append_unique(&mut commands, &mut seen, workflow_commands);
 
-    match list_mcp_tools_as_commands(app_state.get_ref()).await {
-        Ok(mcp_tools) => append_unique(&mut commands, &mut seen, mcp_tools),
-        Err(error) => {
-            tracing::warn!("Failed to load MCP tools: {error}");
-        }
-    }
+    append_unique(
+        &mut commands,
+        &mut seen,
+        list_mcp_tools_as_commands(app_state.get_ref()),
+    );
 
     commands.sort_by(|left, right| {
         left.name

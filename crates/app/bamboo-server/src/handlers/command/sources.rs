@@ -1,7 +1,6 @@
 use std::path::{Component, Path, PathBuf};
 
 use crate::app_state::AppState;
-use crate::error::AppError;
 use bamboo_skills::{
     LegacyWorkflowMigrationStatus, WorkflowCatalogEntry, WorkflowKind, WorkflowStatus,
 };
@@ -268,12 +267,10 @@ pub(super) fn legacy_workflow_catalog_entry_to_command(
     })
 }
 
-pub(super) async fn list_mcp_tools_as_commands(
-    state: &AppState,
-) -> Result<Vec<CommandItem>, AppError> {
+pub(super) fn list_mcp_tools_as_commands(state: &AppState) -> Vec<CommandItem> {
     let snapshot = state.mcp_manager.snapshot();
-    let aliases = snapshot.aliases();
-    let commands = aliases
+    snapshot
+        .aliases()
         .into_iter()
         .filter_map(|alias| {
             snapshot
@@ -281,8 +278,8 @@ pub(super) async fn list_mcp_tools_as_commands(
                 .map(|tool| CommandItem {
                     id: format!("mcp-{}-{}", alias.server_id, alias.original_name),
                     name: alias.alias.clone(),
-                    display_name: alias.alias.clone(),
-                    description: tool.description.clone(),
+                    display_name: alias.alias,
+                    description: tool.description,
                     command_type: "mcp".to_string(),
                     category: Some("MCP Tools".to_string()),
                     tags: None,
@@ -292,7 +289,5 @@ pub(super) async fn list_mcp_tools_as_commands(
                     }),
                 })
         })
-        .collect();
-
-    Ok(commands)
+        .collect()
 }
