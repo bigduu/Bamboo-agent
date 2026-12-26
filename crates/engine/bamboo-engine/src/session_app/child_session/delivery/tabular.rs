@@ -363,7 +363,11 @@ impl Check {
         let keys = selected
             .into_iter()
             .filter_map(|(k, take)| take.then_some(k))
-            .collect();
+            .collect::<BTreeSet<_>>();
+        // The compact grammar does not specify how to encode an empty list.
+        if keys.is_empty() {
+            return None;
+        }
         Some(Self(Rule::Selection {
             column: column.into(),
             value: value.into(),
@@ -387,6 +391,39 @@ impl Check {
                     .split(',')
                     .all(|s| matches!(s.as_bytes(), [id] if remaining.remove(id)))
                     && remaining.is_empty()
+            }
+        }
+    }
+
+    /// Identify arithmetic errors by submitted key only. Never name a
+    /// missing key, quote draft text or supply any expected values.
+    pub(super) fn feedback(&self, values: &str) -> String {
+        match &self.0 {
+            Rule::Update(update) => {
+                let Some(actual) = pairs(values) else {
+                    return "Recheck the integer range for every key.".into();
+                };
+                if !actual.keys().eq(update.expected.keys()) {
+                    return "Return every original key exactly once, including keys excluded from the parent's final calculation.".into();
+                }
+                let errors = actual
+                    .iter()
+                    .filter_map(|(id, n)| {
+                        (Some(n) != update.expected.get(id)).then_some(char::from(*id))
+                    })
+                    .collect::<String>();
+                format!("Recompute keys [{errors}] from their ORIGINAL values in your earlier report and the signed changes in the latest Read. Return the entire list.")
+            }
+            Rule::Selection { keys, .. } => {
+                if values
+                    .split(',')
+                    .all(|s| matches!(s.as_bytes(), [id] if keys.contains(id)))
+                {
+                    "Some matching keys are missing. Scan all rows again.".into()
+                } else {
+                    "The selection contains a nonmatching key. Check the condition on every row."
+                        .into()
+                }
             }
         }
     }
@@ -488,6 +525,7 @@ mod tests {
             assert!(!selected.accepts(answer), "{answer}");
         }
         assert!(Check::select("other", "Yes", source).is_none());
+        assert!(Check::select("valid", "Unknown", source).is_none());
         for corrupt in [
             source.replace("C\t", "B\t"),
             source.replace("No", "No\tYes"),
@@ -504,6 +542,13 @@ mod tests {
             sort: true,
         };
         assert!(report.validate("SUMMARY=checks.tsv:B", false).is_none());
+        let hint = report.correction("SUMMARY=checks.tsv:B");
+        assert!(hint.contains("missing") && !hint.contains('Y'));
+        assert!(report
+            .correction("SUMMARY=checks.tsv:B,C")
+            .contains("nonmatching"));
+        let malformed = report.correction("SUMMARY=checks.tsv:B,INJECT");
+        assert!(malformed.contains("prefix") && !malformed.contains("INJECT"));
         let (_, proof) = report.validate("SUMMARY=checks.tsv:B,Y", true).unwrap();
         assert_eq!(proof["selection_checked"], true);
         assert!(proof.get("update_checked").is_none());
@@ -528,6 +573,11 @@ mod tests {
             sort: true,
         };
         assert!(!report.hint().contains("-5"));
+        let hint = report.correction("SUMMARY=shipments.csv:P=10,R=9,Z=123");
+        assert!(hint.contains("[Z]") && !hint.contains("-5") && !hint.contains("123"));
+        assert!(report
+            .correction("SUMMARY=shipments.csv:R=9,Z=1")
+            .contains("every original key"));
         for retry in [false, true] {
             assert!(report
                 .validate("SUMMARY=shipments.csv:P=10,R=9,Z=1", retry)

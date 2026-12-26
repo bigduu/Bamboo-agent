@@ -4371,7 +4371,7 @@ async fn run_pipeline_inner(
     let mut worker_text_timeout_retried = false;
     let mut acceptance = super::acceptance::AcceptanceReview::new(session);
     let mut review_retried = false;
-    let mut report_retried = false;
+    let mut report_retry = None;
     let mut disconnect_retried = false;
     let mut discovery_correction_used = false;
     let mut discovery_correction_pending = None;
@@ -4622,7 +4622,7 @@ async fn run_pipeline_inner(
             }
             acceptance = super::acceptance::AcceptanceReview::new(session);
             review_retried = false;
-            report_retried = false;
+            report_retry = None;
             tool_policy_guard.reset_observation_progress();
         }
         // Any intervening round breaks the streak, even one without tool calls.
@@ -4754,7 +4754,9 @@ async fn run_pipeline_inner(
         } else {
             None
         };
-        let protocol_hint = team_check.as_ref().map(|c| c.hint(report_retried));
+        let protocol_hint = team_check
+            .as_ref()
+            .map(|c| c.hint(session, report_retry.as_ref()));
         let observation_progress_hint =
             if pending_review.is_some() || report_hint.is_some() || protocol_hint.is_some() {
                 let parts = [
@@ -5772,7 +5774,7 @@ async fn run_pipeline_inner(
                 let mut team_proof = None;
                 if let Some(check) = &team_check {
                     let draft = &stream_output.content;
-                    let Some((reply, proof)) = check.validate(draft, llm_output.output_truncated, report_retried) else {
+                    let Some((reply, proof)) = check.validate(draft, llm_output.output_truncated, report_retry.is_some()) else {
                         record_no_tool_calls_round_completed(
                             state.metrics_collector.as_ref(), &round_id, &state.session_id,
                             session, round_activity.token_usage(),
@@ -5782,7 +5784,7 @@ async fn run_pipeline_inner(
                         let extend = can_extend_ordinary_run(session, config, &state.runtime_state, turn_counter, 1);
                         if cancel_token.is_cancelled() {
                             terminal_error = Some(AgentError::Cancelled);
-                        } else if room && check.retry(session, config, draft, &mut report_retried, extend).await.is_some() {
+                        } else if room && check.retry(session, config, draft, &mut report_retry, extend).await.is_some() {
                             turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
                         } else {
                             terminal_error = Some(AgentError::Tool(check.error().into()));

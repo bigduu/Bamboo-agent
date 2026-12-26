@@ -357,7 +357,7 @@ impl Report {
 
     // No extraction from prose, inferred fields, digit changes or recovery of
     // truncated strings. Reject mixed lists, empty items and duplicate keys.
-    fn canonical(&self, text: &str) -> Option<String> {
+    fn normalized_values(&self, text: &str) -> Option<String> {
         if text.len() > SHORT_ANSWER_BYTES || text.trim().contains(['\r', '\n']) {
             return None;
         }
@@ -374,7 +374,7 @@ impl Report {
             data
         };
         if self.shape == Shape::Integer {
-            return integer(data).then(|| format!("{}{data}", self.prefix));
+            return integer(data).then(|| data.to_owned());
         }
         let mut fields = Vec::new();
         let mut pairs = None;
@@ -409,6 +409,21 @@ impl Report {
             })
             .collect::<Vec<_>>()
             .join(",");
+        Some(list)
+    }
+
+    pub(crate) fn correction(&self, draft: &str) -> String {
+        let Some(values) = self.normalized_values(draft) else {
+            return "Use the exact prefix and format below, with no task tags, prose or markup. Never repeat a key.".into();
+        };
+        if let Some(check) = self.check.as_ref().filter(|c| !c.accepts(&values)) {
+            return check.feedback(&values);
+        }
+        "Return the complete result in one short line using the successful Read.".into()
+    }
+
+    fn canonical(&self, text: &str) -> Option<String> {
+        let list = self.normalized_values(text)?;
         if self
             .check
             .as_ref()

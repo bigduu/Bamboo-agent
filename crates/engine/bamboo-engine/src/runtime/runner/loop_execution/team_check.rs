@@ -6,6 +6,13 @@ use bamboo_agent_core::tools::ToolSchema;
 use bamboo_domain::{Role, Session};
 use serde_json::{json, Value};
 
+/// One provisional retry. Keep only a Host-generated correction scoped
+/// to the same receipt. No part of the rejected draft enters the session.
+pub(super) enum Retry {
+    Requested,
+    Member { receipt: String, correction: String },
+}
+
 pub(super) enum TeamCheck {
     NeedRead { repeat: bool },
     Member { report: Report, local: bool },
@@ -79,14 +86,16 @@ impl TeamCheck {
                     && request.role == Role::Assistant)
     }
 
-    pub(super) fn hint(&self, retried: bool) -> String {
+    pub(super) fn hint(&self, session: &Session, retry: Option<&Retry>) -> String {
         match self {
             Self::NeedRead { repeat: true } => "No complete receipt. Call Read once on the assigned file from the start, with file_path only. Omit limit and offset. Do not answer from fragments.".into(),
             Self::NeedRead { repeat: false } => "Read the assigned file now with file_path only. Use its absolute path directly. Omit limit and offset. No directory listing.".into(),
-            Self::Member { report, .. } if retried => {
-                format!("Report rejected. Recheck each value and the exact prefix below. Use the successful Read and omit task tags, prose and markup. {}", report.hint())
-            }
-            Self::Member { report, .. } => report.hint(),
+            Self::Member { report, .. } => match retry {
+                Some(Retry::Member { receipt, correction }) if session.messages.last().is_some_and(|m| m.id == *receipt) => {
+                    format!("Report rejected. {correction} {}", report.hint())
+                }
+                _ => report.hint(),
+            },
             Self::Parent(check) => check.hint(),
             Self::WithQuery(check) => format!(
                 "Your tool query is complete. Copy each distinct code from the Host redeliveries into the private ACK line before the answer. {}", check.hint()
@@ -131,21 +140,28 @@ impl TeamCheck {
         session: &mut Session,
         config: &AgentLoopConfig,
         draft: &str,
-        retried: &mut bool,
+        retry: &mut Option<Retry>,
         parent_can_extend: bool,
     ) -> Option<()> {
-        if *retried || config.run_budget.max_total_tokens.is_some() {
+        if retry.is_some() || config.run_budget.max_total_tokens.is_some() {
             return None;
         }
         match self {
-            Self::Member { .. } | Self::NeedRead { .. } => {}
+            Self::Member { report, .. } => {
+                *retry = Some(Retry::Member {
+                    receipt: session.messages.last()?.id.clone(),
+                    correction: report.correction(draft),
+                });
+                return Some(());
+            }
+            Self::NeedRead { .. } => {}
             Self::Parent(_) | Self::WithQuery(_) if !parent_can_extend => return None,
             Self::Parent(check) => reissue(check, session, config, draft).await?,
             // The query already carried the complete frames. Only ask for
             // the missing header once. Do not duplicate the notices again.
             Self::WithQuery(_) => {}
         }
-        *retried = true;
+        *retry = Some(Retry::Requested);
         Some(())
     }
 }
@@ -246,6 +262,29 @@ mod tests {
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].function.name, "Task");
         assert!(check.validate("unverified", false, false).is_none());
+    }
+
+    #[tokio::test]
+    async fn retry_is_single_use_and_respects_an_explicit_token_budget() {
+        let mut child = Session::new_child("member", "parent", "model", "Member");
+        let check = TeamCheck::NeedRead { repeat: false };
+        let mut config = AgentLoopConfig::default();
+        let mut retry = None;
+        config.run_budget.max_total_tokens = Some(1000);
+        assert!(check
+            .retry(&mut child, &config, "", &mut retry, true)
+            .await
+            .is_none());
+        assert!(retry.is_none());
+        config.run_budget.max_total_tokens = None;
+        assert!(check
+            .retry(&mut child, &config, "", &mut retry, true)
+            .await
+            .is_some());
+        assert!(check
+            .retry(&mut child, &config, "", &mut retry, true)
+            .await
+            .is_none());
     }
 
     #[test]
