@@ -1,0 +1,166 @@
+"""Offline contract checks. The recovery benchmark itself requires a real provider."""
+
+import json
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from team_recovery_benchmark import schedule
+from team_recovery_probe import Probe, chunks, delivery, last_read, mutate_dispatch, pack, tool_delivered
+from team_recovery_score import aggregate, frame_summary, observations, read, usage
+sys.path.pop(0)
+
+
+def delta(index, name, arguments):
+    return {"choices": [{"index": 0, "delta": {"tool_calls": [
+        {"index": index, "function": {"name": name, "arguments": arguments}}]}}]}
+
+
+def call(name, args, cid="c"):
+    return dict(role="assistant", tool_calls=[dict(id=cid, function=dict(name=name, arguments=json.dumps(args)))])
+
+
+def sample(verified=True, tokens=20, seconds=5):
+    counts = [tokens - 2, 2, tokens] if tokens is not None else None
+    return dict(recovery=dict(verified=verified, exposed=True), tokens=tokens, seconds=seconds, first_request_s=1,
+                correct=True, last_reply_matches_cli=True, root_read=False, exit_code=0, timeout=False, cap=False,
+                model_match=bool(counts), effort_match=True, routes=["model"], requests=1,
+                calls=[dict(status=200, counts=counts)])
+
+
+def record(case, **kwargs):
+    return dict(seed=1, kind="sum", case=case, target="east.txt", injected=not case.startswith("clean"),
+                row=sample(**kwargs))
+
+
+class RecoveryTests(unittest.TestCase):
+    def test_budget_depends_on_latest_read_receipt(self):
+        msgs = [call("Read", {"file_path": "/work/east.txt"}), dict(role="tool", tool_call_id="c")]
+        self.assertEqual(last_read(msgs), "east.txt")
+        self.assertIsNone(last_read(msgs + [dict(role="assistant", content="done")]))
+        self.assertIsNone(last_read(msgs + [dict(role="tool", tool_call_id="d")]))
+
+    def test_remove_only_audit_in_parallel_batch_and_preserve_usage(self):
+        trailer = {"choices": [], "usage": {"total_tokens": 92}}
+        parts = [delta(0, "SubAgent", '{"message":"读取audit.'), delta(0, "", 'txt负责审核"}'),
+                 delta(1, "SubAgent", '{"message":"read base.txt"}'), trailer]
+        output = chunks(pack(parts))
+        self.assertEqual(mutate_dispatch(output, "skip_review"), "audit.txt")
+        self.assertEqual(output[-1], trailer)
+        self.assertNotIn("audit.txt", json.dumps(output))
+        self.assertEqual(output[2], delta(0, "SubAgent", '{"message":"read base.txt"}'))
+        self.assertFalse(chunks(pack(parts)[:-6]))
+        self.assertIsNone(mutate_dispatch(parts[:2], "skip_review"))
+
+    def test_redirection_preserves_assignment_and_requires_an_existing_target(self):
+        parts = [delta(0, "SubAgent", '{"target":"base","message":"use base.txt'),
+                 delta(0, "", ' to total delta.txt"}')]
+        self.assertEqual(mutate_dispatch(parts, "new_worker"), "base")
+        fn = parts[0]["choices"][0]["delta"]["tool_calls"][0]["function"]
+        self.assertEqual(json.loads(fn["arguments"]), dict(message="use base.txt to total delta.txt"))
+        self.assertIsNone(mutate_dispatch(parts, "new_worker"))
+
+    def test_drop_and_clip_mask_only_original_wait_copy(self):
+        reply = "EVIDENCE=east.txt:218"
+        notice = dict(role="user", content="Runtime notification: child session \x60A\x60\n\n" + reply)
+        result = dict(role="tool", tool_call_id="c",
+                      content=json.dumps(dict(results=[dict(untrusted_text=reply), dict(untrusted_text="other")])))
+        for mode in ("drop", "truncate"):
+            probe = Probe(mode, "east.txt")
+            first = [call("SubAgent", {"intent": "wait"}), result.copy(), notice.copy()]
+            self.assertTrue(probe.alter_notice(first))
+            self.assertNotIn(reply, str(first))
+            self.assertIn("other", str(first))
+            self.assertEqual(reply[:-1] in str(first), mode == "truncate")
+            self.assertFalse(probe.leaked)
+            self.assertTrue(probe.injected)
+            second = [call("SubAgent", {"intent": "wait"}, "new"), dict(result, tool_call_id="new")]
+            self.assertFalse(probe.alter_notice(second))
+            self.assertIn(reply, str(second))
+
+    def test_evidence_must_reach_root_after_loss(self):
+        reply = dict(content="EVIDENCE=east.txt:218")
+        wire = [dict(role="tool", tool_call_id="c", content=json.dumps(
+            dict(actor_id="A", view="result", available=True, current_run_final=True, text=reply["content"])))]
+        sub = {"c": dict(intent="inspect", target="A")}
+        def seen(actor, ids):
+            return delivery([], wire, actor, reply, sub, {"c": wire[0]}, ids, True)
+        self.assertEqual(seen("A", {"c"}), "inspect")
+        self.assertIsNone(seen("A", set()))
+        self.assertIsNone(seen("B", {"c"}))
+
+    def test_batch_must_bind_a_complete_value_to_the_same_actor(self):
+        value = "EVIDENCE=east.txt:218"
+        batch = dict(results=[dict(target="B", status="completed", untrusted_text=value),
+                              dict(target="A", status="completed", untrusted_text=value + "7")])
+        self.assertFalse(tool_delivered(json.dumps(batch), "wait", "A", value))
+        self.assertTrue(tool_delivered(json.dumps(batch), "wait", "B", value))
+        page = dict(actor_id="A", view="result", available=True, current_run_final=True,
+                    text=value, next_cursor="more")
+        self.assertFalse(tool_delivered(json.dumps(page), "inspect", "A", value))
+        self.assertFalse(tool_delivered("bad", "inspect", "A", value))
+
+    def test_plain_and_typed_notices_require_exact_report_and_actor(self):
+        reply = dict(content="EVIDENCE=west.txt:220")
+        for body in [json.dumps(dict(untrusted_text=reply["content"])),
+                     "Child typed result:\n" + json.dumps(dict(child_text=reply["content"]))]:
+            m = dict(role="user", content="Runtime notification: child session \x60A\x60\n\n" + body,
+                     metadata=dict(runtime_kind="child_completion_resume", child_session_id="A",
+                                   child_status="completed", child_final_response_included=True))
+            self.assertEqual(delivery([m], [m], "A", reply, {}, {}, set(), False), "notice")
+            self.assertIsNone(delivery([m], [], "A", reply, {}, {}, set(), False))
+            self.assertIsNone(delivery([m], [m], "B", reply, {}, {}, set(), False))
+
+    def test_final_answer_is_not_process_recovery_and_negative_deltas_survive(self):
+        rows = {(1, "clean_sum"): record("clean_sum", tokens=30, seconds=10),
+                (1, "truncate"): record("truncate", verified=False)}
+        stats = aggregate(list(observations(rows)))["truncate"]
+        self.assertEqual((stats["recovered"], stats["answer_only"], stats["exposed"]), (0, 1, 1))
+        self.assertEqual((stats["mean_extra_tokens"], stats["mean_extra_seconds"]), (-10, -5))
+
+    def test_incomplete_usage_does_not_suppress_time_or_failure(self):
+        rows = {(1, "clean_sum"): record("clean_sum", seconds=4),
+                (1, "drop"): record("drop", tokens=None, seconds=90)}
+        stats = aggregate(list(observations(rows)))["drop"]
+        self.assertEqual((stats["measured"], stats["recovered"], stats["mean_extra_seconds"]), (0, 1, 86))
+        self.assertIsNone(stats["mean_extra_tokens"])
+        rows[1, "drop"]["injected"] = False
+        stats = aggregate(list(observations(rows)))["drop"]
+        self.assertIsNone(stats["success_rate"])
+        self.assertIsNone(stats["mean_extra_seconds"])
+        with self.assertRaises(ValueError):
+            usage(dict(sample(), tokens=0))
+
+    def test_missing_audit_of_injected_case_is_a_failure(self):
+        rows = {(1, "clean_sum"): record("clean_sum"), (1, "drop"): record("drop")}
+        del rows[1, "drop"]["row"]["recovery"]
+        stats = aggregate(list(observations(rows)))["drop"]
+        self.assertEqual((stats["exposed"], stats["missing_proof"], stats["recovered"]), (1, 1, 0))
+        rows[1, "drop"]["row"]["recovery"] = dict(exposed=False, leaked=True)
+        self.assertIsNone(aggregate(list(observations(rows)))["drop"]["success_rate"])
+
+    def test_frame_summary_compares_separate_arms_and_rejects_gaps(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "frames.jsonl"
+            lines = [dict(schema="team-frame-v1", seeds=[1], model="model")]
+            for arm in ("clean", "cut", "guard"):
+                item = record("clean_sum" if arm == "clean" else "truncate", verified=arm != "cut")
+                item["row"]["known_tokens"] = item["row"]["tokens"]
+                lines.append(dict(arm=arm, **item))
+            path.write_text("\n".join(map(json.dumps, lines)))
+            stats = frame_summary(path)
+            self.assertEqual(stats["cut"]["by_fault"]["recovered"], 0)
+            self.assertEqual(stats["guard"]["valid_control"]["recovered"], 1)
+            path.write_text("\n".join(map(json.dumps, lines[:-1])))
+            with self.assertRaisesRegex(ValueError, "Incomplete frame"):
+                frame_summary(path)
+
+    def test_schedule_and_completeness(self):
+        self.assertEqual(len(set(schedule([1, 2]))), 14)
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "trial.jsonl"
+            path.write_text(json.dumps(dict(schema="team-recovery-v1", seeds=[1], model="model")) + "\n")
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                read([path])

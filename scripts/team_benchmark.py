@@ -434,7 +434,7 @@ def score(root, events, kind, files, answer, normal, meter, expected_reports=Non
 
 def trial(
     exe, kind, seed, model, meter, timeout, require_reports=False, *, mode=None, background=False,
-    require_handoff=False
+    require_handoff=False, check_recovery=None
 ):
     docs, prompt, answer = fixture(kind, seed)
     expected = None
@@ -555,6 +555,8 @@ def trial(
         snapshot = meter.snapshot(drain_seconds=20 if code == 0 else 0)
         try:
             row = score(root, events, kind, list(docs), answer, code == 0, snapshot, expected, work)
+            if check_recovery and root:
+                row["recovery"] = check_recovery(root, events, work, expected)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             # Score the CLI answer independently. A missing proof always fails the trial.
             # Preserve the terminal condition even if the session store is incomplete.

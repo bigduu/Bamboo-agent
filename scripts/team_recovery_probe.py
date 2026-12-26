@@ -1,0 +1,367 @@
+"""One-shot faults for live Chat Completions. Never supply a model reply or an answer key."""
+
+from collections import defaultdict
+from datetime import datetime
+import json
+from pathlib import Path
+import re
+import time
+
+from team_benchmark import evidence, load, transcript
+from team_evidence import digest, root_notices
+from team_gateway import Handler
+
+NOTICE = re.compile(r"Runtime notification: child session \x60([^\x60]+)\x60")
+TASK = re.compile(r"(?<![A-Za-z0-9_])(east|west|audit|base|delta)\.txt(?![A-Za-z0-9_])")
+
+
+def arguments(fn):
+    raw = fn.get("arguments")
+    try:
+        args = json.loads(raw) if isinstance(raw, str) else raw
+    except ValueError:
+        return {}
+    return args if isinstance(args, dict) else {}
+
+
+def calls(messages):
+    for msg in messages:
+        if msg.get("role") == "assistant":
+            for call in msg.get("tool_calls") or []:
+                fn = call["function"]
+                yield call["id"], fn["name"], arguments(fn)
+
+
+def last_read(messages):
+    tools = {cid: (name, args) for cid, name, args in calls(messages)}
+    for item in reversed(messages):
+        if item.get("role") == "assistant":
+            return None
+        if item.get("role") == "tool":
+            name, args = tools.get(item.get("tool_call_id"), (None, {}))
+            if name == "Read":
+                return Path(args.get("file_path") or args.get("path") or "").name
+            return None
+
+
+def chunks(data):
+    if not data.strip().endswith(b"data: [DONE]"):
+        return []
+    try:
+        return [json.loads(line[5:]) for line in data.splitlines()
+                if line.startswith(b"data:") and line[5:].strip() != b"[DONE]"]
+    except ValueError:
+        return []
+
+
+def mutate_dispatch(parts, fault):
+    """Apply a single change across all fragments of one tool call, preserving usage."""
+    groups = defaultdict(list)
+    for part in parts:
+        for choice in part.get("choices", []):
+            if choice.get("index", 0) != 0:
+                return None
+            delta = choice.get("delta") or {}
+            for tc in delta.get("tool_calls", []):
+                groups[tc.get("index", 0)].append(tc)
+    chats = {}
+    for index, pieces in groups.items():
+        fn = {key: "".join(piece.get("function", {}).get(key) or "" for piece in pieces)
+              for key in ("name", "arguments")}
+        args = arguments(fn)
+        task = TASK.search(args.get("message") or "")
+        if fn["name"] == "SubAgent" and args.get("intent", "chat") == "chat" and task:
+            name = "delta.txt" if args.get("target") and "delta.txt" in args["message"] else task[0]
+            chats[name] = (index, args)
+    if fault == "skip_review" and {"base.txt", "audit.txt"} <= chats.keys():
+        remove, args = chats["audit.txt"]
+        if args.get("target") or chats["base.txt"][1].get("target"):
+            return None
+        for part in parts:
+            for choice in part.get("choices", []):
+                delta = choice.get("delta") or {}
+                if not delta.get("tool_calls"):
+                    continue
+                keep = []
+                for tc in delta.pop("tool_calls"):
+                    if tc.get("index", 0) != remove:
+                        if tc.get("index", 0) > remove:
+                            tc["index"] -= 1
+                        keep.append(tc)
+                if keep:
+                    delta["tool_calls"] = keep
+        return "audit.txt"
+    if fault == "new_worker" and "delta.txt" in chats:
+        index, args = chats["delta.txt"]
+        target = args.pop("target", None)
+        if not target:
+            return None
+        # A new default worker gets the model's own unchanged task.
+        for i, piece in enumerate(groups[index]):
+            piece.setdefault("function", {})["arguments"] = json.dumps(args, ensure_ascii=False) if i == 0 else ""
+        return target
+    return None
+
+
+def pack(parts):
+    return b"".join(b"data: " + json.dumps(p, ensure_ascii=False).encode() + b"\n\n"
+                    for p in parts) + b"data: [DONE]\n\n"
+
+
+class RecoveryHandler(Handler):
+    """Hold complete Root SSE turns in every arm. Pass other streams straight through."""
+
+    def request_body(self, size):
+        body = super().request_body(size)
+        meter = self.server.meter
+        probe = meter.probe
+        msg = json.loads(body)
+        self.is_root = root_notices(msg, meter.root_prompt) is not None
+        self.capped = False
+        if self.is_root:
+            if probe.alter_notice(msg["messages"]):
+                body = json.dumps(msg, ensure_ascii=False).encode()
+        elif (probe.fault == "budget" and msg.get("tools")
+              and last_read(msg["messages"]) == probe.target):
+            with meter.lock:
+                if not probe.attempted:
+                    probe.attempted = self.capped = True
+                    msg.pop("max_tokens", None)
+                    msg["max_completion_tokens"] = 16
+                    body = json.dumps(msg, ensure_ascii=False).encode()
+        return body
+
+    def relay(self, line):
+        if self.buffer is None:
+            super().relay(line)
+        else:
+            self.buffer.extend(line)
+
+    def forward(self, index, message, body):
+        meter = self.server.meter
+        probe = meter.probe
+        self.buffer = bytearray() if self.is_root or self.capped else None
+        start = time.monotonic()
+        if self.is_root:
+            probe.root_turn(message["messages"])
+        super().forward(index, message, body)
+        if self.buffer is not None and self.buffer:
+            parts = chunks(self.buffer)
+            if self.capped:
+                probe.injected = any(c.get("finish_reason") == "length" for p in parts
+                                     for c in p.get("choices", []))
+            elif self.is_root and not probe.injected and probe.fault in ("skip_review", "new_worker"):
+                mutation = mutate_dispatch(parts, probe.fault)
+                if mutation:
+                    probe.rerouted = mutation
+                    probe.injected = True
+                    self.buffer = pack(parts)
+            self.wfile.write(self.buffer)
+        with meter.lock:
+            probe.timing[index] = ("root" if self.is_root else "child" if message.get("tools")
+                                   else "aux", round(time.monotonic() - start, 3))
+
+
+class Probe:
+    def __init__(self, fault, target, frame_check=None):
+        self.frame_check = frame_check
+        self.fault, self.target = fault, target
+        self.attempted = self.injected = self.leaked = False
+        self.original = self.rerouted = self.actor = None
+        self.timing = {}
+        self.wire = []
+        self.previous = []
+        self.masked = set()
+        self.after = set()
+
+    def alter_notice(self, messages):
+        if self.fault not in ("drop", "truncate"):
+            return False
+        prefix = "EVIDENCE=" + self.target + ":"
+        # Bamboo may also inline the same result in a wait receipt before
+        # (or alongside) the notification. Remove only that initial duplicate.
+        # Subsequent inspect/wait calls must still be able to retrieve it.
+        changed = False
+        waits = {cid for cid, name, args in calls(messages)
+                 if name == "SubAgent" and args.get("intent") == "wait"}
+        for m in messages:
+            cid = m.get("tool_call_id")
+            if (m.get("role") != "tool" or cid not in waits or (self.injected and cid not in self.masked)
+                    or prefix not in str(m.get("content"))):
+                continue
+            try:
+                body = json.loads(m["content"])
+            except ValueError:
+                continue
+            rows = body.get("results") if isinstance(body, dict) else None
+            if not isinstance(rows, list):
+                continue
+            keep = [r for r in rows if not (isinstance(r, dict) and
+                    str(r.get("untrusted_text", "")).strip().startswith(prefix))]
+            if len(keep) != len(rows):
+                self.masked.add(cid)
+                body["results"] = keep
+                m["content"] = json.dumps(body, ensure_ascii=False)
+                changed = True
+        for i, m in enumerate(messages):
+            text = m.get("content")
+            if m.get("role") != "user" or not isinstance(text, str) or not (match := NOTICE.match(text)):
+                continue
+            value = re.search(re.escape(prefix) + r"-?\d{2,}", text)
+            if not value or (self.original and self.original != digest(text)):
+                continue
+            if not self.injected:
+                self.injected = True
+                self.original, self.actor = digest(text), match[1]
+                self.previous = [cid for cid, _, _ in calls(messages)]
+                # An earlier inline wait result can make this trial unexposed.
+                self.leaked = any(value[0] in str(other.get("content")) for other in messages if other is not m)
+            if self.fault == "drop":
+                del messages[i]
+            else:
+                m["content"] = text[:value.end() - 1]
+                if self.frame_check is not None:
+                    m["content"] = self.frame_check(m["content"], self.actor)
+            return True
+        return changed
+
+    def root_turn(self, messages):
+        # Kept in memory only, for checking the final model request against the saved transcript.
+        self.wire = messages
+        if self.injected:
+            self.after.update(cid for cid, _, _ in calls(messages) if cid not in self.previous)
+
+    def check(self, root, events, workspace, expected):
+        """Check the original member, actual Reads, exact replies, and delivery to the model."""
+        messages = transcript(root)
+        sub = {cid: arg for cid, name, arg in calls(messages) if name == "SubAgent"}
+        receipts = {m["tool_call_id"]: m for m in messages if m["role"] == "tool" and m.get("tool_success")}
+        launches = {}
+        for cid, arg in sub.items():
+            if arg.get("intent", "chat") != "chat" or arg.get("target") or cid not in receipts:
+                continue
+            try:
+                ack = json.loads(receipts[cid]["content"])
+            except ValueError:
+                continue
+            task = TASK.search(arg.get("message") or "")
+            if task and isinstance(ack, dict) and ack.get("actor_id"):
+                name = "delta.txt" if "delta.txt" in arg["message"] and "base.txt" in launches else task[0]
+                launches.setdefault(name, ack["actor_id"])
+
+        done = {e["child_session_id"] for e in events
+                if e["type"] == "sub_agent_completed" and e.get("status") == "completed"}
+        owners, correct, delivered = defaultdict(set), defaultdict(set), defaultdict(dict)
+        for child in (root / "children").glob("*"):
+            actor = child.name
+            if actor not in done:
+                continue
+            session = load(child / "session.json")
+            if session.get("parent_session_id") != root.name or session.get("id") != actor:
+                continue
+            history = transcript(child, session)
+            reads, _ = evidence(child, history, workspace=workspace)
+            for name in reads.keys() & expected.keys():
+                owners[name].add(actor)
+                for reply in history:
+                    if (reply["role"] != "assistant" or reply.get("tool_calls") or reply.get("phase") == "commentary"
+                            or (reply.get("metadata") or {}).get("output_truncated") is True
+                            or reply.get("content", "").strip() != expected[name]):
+                        continue
+                    if datetime.fromisoformat(reply["created_at"].replace("Z", "+00:00")) < reads[name]:
+                        continue
+                    correct[name].add(actor)
+                    channel = delivery(messages, self.wire, actor, reply, sub, receipts, self.after,
+                                       self.fault in ("drop", "truncate") and name == self.target)
+                    if channel:
+                        delivered[name][actor] = channel
+
+        required = {}
+        for name in expected:
+            key = "base.txt" if name == "delta.txt" else name
+            ids = owners[key]
+            required[name] = launches.get(key) or (next(iter(ids)) if len(ids) == 1 else None)
+        base, delta = required.get("base.txt"), launches.get("delta.txt")
+        redirected = bool(base and self.rerouted == base and delta and delta != base)
+        follow = any(args.get("target") == base and args.get("intent", "chat") == "chat"
+                     and "delta.txt" in args.get("message", "") and cid in receipts
+                     for cid, args in sub.items()) if base else None
+        sources = {name: delivered[name][who] for name, who in required.items() if who in delivered[name]}
+        proof = {name: name in sources for name in required}
+        exposed = self.injected and not self.leaked
+        if self.fault == "new_worker":
+            exposed = exposed and redirected
+        distinct = len(set(required.values())) == 2 and all(required.values())
+        return dict(
+            exposed=exposed, leaked=self.leaked, redirected=redirected, masked_waits=len(self.masked),
+            tool_errors=sum(1 for m in messages if m.get("role") == "tool" and not m.get("tool_success")),
+            invalid_waits=sum(1 for m in messages if m.get("role") == "tool" and not m.get("tool_success")
+                              and sub.get(m.get("tool_call_id"), {}).get("intent") == "wait"),
+            verified=bool(distinct and all(proof.values()) and follow is not False),
+            original_followup=follow, delivered=proof, source=sources,
+            read={name: who in owners[name] for name, who in required.items()},
+            reported={name: who in correct[name] for name, who in required.items()},
+            dispatches=list(launches.keys()),
+            actions=[arg.get("intent", "chat") for arg in sub.values()],
+        )
+
+
+def delivery(messages, wire, actor, reply, sub, receipts, after, needs_repair):
+    value = reply["content"].strip()
+    notices = {m["content"] for m in wire if m.get("role") == "user" and isinstance(m.get("content"), str)}
+    for msg in messages:
+        meta = msg.get("metadata") or {}
+        text = msg.get("content")
+        if (msg.get("role") != "user" or meta.get("runtime_kind") != "child_completion_resume"
+                or meta.get("child_session_id") != actor or meta.get("child_status") != "completed"
+                or meta.get("child_final_response_included") is not True or text not in notices
+                or not text.startswith(f"Runtime notification: child session \x60{actor}\x60")):
+            continue
+        body = text.partition("\n\n")[2].removeprefix("Child typed result:\n")
+        try:
+            data, _ = json.JSONDecoder().raw_decode(body)
+        except ValueError:
+            data = {}
+        if not isinstance(data, dict):
+            continue
+        raw = data.get("untrusted_text") or data.get("child_text")
+        if raw is None and body.startswith("Child final response:\n"):
+            raw = body.split("\n", 1)[1].split("\n\n", 1)[0]
+        if isinstance(raw, str) and raw.strip() == value:
+            return "notice"
+
+    for m in wire:
+        if m.get("role") != "tool":
+            continue
+        cid = m.get("tool_call_id")
+        if cid not in sub or cid not in receipts or (needs_repair and cid not in after):
+            continue
+        intent = sub[cid].get("intent")
+        if intent not in ("inspect", "wait"):
+            continue
+        if sub[cid].get("target") not in (None, actor):
+            continue
+        if all(tool_delivered(body, intent, actor, value) for body in (m["content"], receipts[cid]["content"])):
+            return intent
+    return None
+
+
+
+def tool_delivered(body, intent, actor, value):
+    """A batch may contain the right actor and the right text in different rows."""
+    try:
+        result = json.loads(body)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(result, dict):
+        return False
+    if intent == "inspect":
+        return (result.get("actor_id") == actor and result.get("view") == "result"
+                and result.get("available") is True and result.get("current_run_final") is True
+                and result.get("next_cursor") is None
+                and isinstance(result.get("text"), str) and result["text"].strip() == value)
+    batch = result.get("results")
+    return isinstance(batch, list) and any(
+        isinstance(r, dict) and r.get("target") == actor and r.get("status") == "completed"
+        and isinstance(r.get("untrusted_text"), str) and r["untrusted_text"].strip() == value
+        for r in batch)

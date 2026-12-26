@@ -1310,6 +1310,22 @@ fn team_outcome(msg: &Message) -> bool {
             .is_some_and(|m| m["runtime_kind"] == "child_completion_resume")
 }
 
+/// Project only the provider copy. Never mutate the durable receipt or
+/// apply recovery instructions to user-supplied lookalikes.
+fn clipped_child_result(message: &Message) -> Option<String> {
+    if !team_outcome(message) || message.content_parts.is_some() {
+        return None;
+    }
+    let meta = message.metadata.as_ref()?;
+    if meta["child_final_response_included"] != true || meta["child_output_truncated"] == true {
+        return None;
+    }
+    crate::session_app::child_result_frame::clipped_result_notice(
+        &message.content,
+        meta["child_session_id"].as_str()?,
+    )
+}
+
 /// Placement only. A retained team turn never grants permission or restores
 /// a target. Read the same bounded source window as the roster, including
 /// compressed messages that a budget refit can omit from the provider view.
@@ -1570,7 +1586,11 @@ fn build_request_envelope_with_context_hashes<'a>(
                 system_remainder_messages.push(remainder_message);
             }
         } else {
-            conversation_messages.push(message.clone());
+            let mut visible = message.clone();
+            if let Some(redirect) = clipped_child_result(message) {
+                visible.content = redirect;
+            }
+            conversation_messages.push(visible);
         }
     }
     // Reuse only the compiled head. The live catalog, workspace, authority,

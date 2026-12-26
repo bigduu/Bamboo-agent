@@ -903,6 +903,87 @@ the command, as do incorrect diagnoses or any control alerts. These cases
 measure detection of controlled symptoms. They do not estimate production
 fault frequency, model recovery or task accuracy.
 
+### Live Team recovery benchmark
+
+This mode spends real provider tokens. Choose a trusted CLI and a stable
+Chat Completions model with streamed usage trailers. The meter reads
+`TEAM_API_KEY`. The CLI sees only a short-lived loopback key. Each seed
+runs seven isolated CLI sessions per binary, each capped at 22 requests by
+default. Three seeds and two binaries allow up to 924 upstream calls.
+The fixtures contain synthetic bills and stock movements. Keep the same
+model, concurrency, timeout, request limit and seeds across arms.
+
+```sh
+for arm in before after; do
+  python3 -B scripts/team_recovery_benchmark.py \
+    --binary "./bamboo-$arm" --url "$TEAM_BASE_URL" --model "$TEAM_MODEL" \
+    --jobs 3 --seeds 31 32 33 --output "$arm.jsonl"
+done
+python3 -B scripts/team_recovery_score.py --before before.jsonl --after after.jsonl
+```
+
+Each file must be new. Multiple captures of disjoint seeds from the same
+binary can follow each scoring flag. The scorer checks the full schedule
+before pairing. Replaying the records does not call the model. The proxy
+buffers Root streams in both arms so it can change a single fragmented tool
+call. It preserves the provider's original usage, including the cost of
+generating any call later removed. It never generates answers. The CLI,
+Root, workers and any auxiliary requests all use the selected model route.
+
+| Case | Exposure and recovery |
+| --- | --- |
+| `budget` | Limit the first model completion after the selected subtotal Read to 16 output tokens. Require the provider to report `length`. A correct, complete member report must subsequently reach the Root. |
+| `truncate` | Cut the first matching notification inside a numeric subtotal, hiding the last digit and suffix. Check for a full report from the original member in the final Root request. |
+| `drop` | Remove that notification. As for truncation, suppress an initial duplicate in a wait receipt. Retain later retrievals. A message from another member or an unsupported numeric format cannot establish recovery. |
+| `skip_review` | Remove the audit dispatch from a real parallel batch. Require the missing independent audit to run and deliver its report. |
+| `new_worker` | Remove the original target from a real delta follow-up. Require a fresh launch receipt and then a successful follow-up, Read and report from the original base worker. |
+
+`clean_sum` and `clean_reuse` are controls for the first three and final
+two cases respectively. Missed injections, known early leaks and proven
+routing mismatches stay in the capture outside the recovery denominator.
+An injection with a missing audit trail or a timeout counts as a failure. A successful recovery needs the
+exact CLI answer, successful assigned Reads by the intended workers,
+their exact reports in the last Root request and no Root Read. A correct
+final number alone is insufficient. These are behavioral observations,
+not proof of the model's internal reasoning.
+
+`by_fault` uses each arm's exposed cases. `paired` restricts both arms
+to common exposures. For incremental costs, `valid_control` requires a
+successful clean run, `paired_valid_control` requires this in both arms
+on common exposures, and `recovered_cost` requires a successful clean
+run and recovery within one arm. Deltas subtract the matching unmodified
+run on the same binary and seed. They include failed recoveries and normal scheduling
+variation. Inspect `control_failures` before interpreting costs. Negative
+deltas are possible. Wall time covers the CLI from launch to exit.
+`extra_active_seconds` subtracts time before the first model request.
+Usage includes cached inputs exactly once and all observed auxiliary calls.
+A missing usage trailer excludes the pair only from token statistics.
+Recovery, elapsed time and unmeasured requests remain visible. Report
+the sample counts and distinguish controlled trials from production rates.
+
+#### Local result framing
+
+The live `truncate` fault above is **after** Bamboo assembled the request.
+A local guard cannot see subsequent damage. To test a cut **before** the
+guard, run a separate triple. This costs three live CLI sessions per seed.
+Use a binary that emits the matching result frames and have `rustc` on PATH.
+
+```sh
+python3 -B scripts/team_recovery_frame.py --binary ./bamboo-after \
+  --url "$TEAM_BASE_URL" --model "$TEAM_MODEL" --jobs 3 \
+  --seeds 31 32 33 34 --output frame.jsonl
+python3 -B scripts/team_recovery_score.py --before before.jsonl \
+  --after after.jsonl --frame frame.jsonl
+```
+
+The triple rotates clean, cut and guarded runs. For the guarded arm only,
+the proxy feeds the damaged text and the original actor to the same Rust
+projection compiled from `child_result_frame.rs`. Only the model can request
+the original result. The adapter never supplies a replacement value. This
+isolates the projection and model behavior. The native prompt assembly
+test separately checks the Host metadata gate and durable history.
+Keep these results separate from the end-to-end CLI comparison.
+
 ### Usage and timing
 
 Each row's `calls` lists the requested effort, upstream HTTP status, observed

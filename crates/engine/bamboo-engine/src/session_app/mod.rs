@@ -4,6 +4,7 @@ pub mod approval_replay;
 pub mod category_suggestion;
 pub mod chat;
 pub mod child_completion_coordinator;
+pub(crate) mod child_result_frame;
 pub mod child_session;
 pub(crate) mod child_wait_policy;
 pub mod correction_intent;

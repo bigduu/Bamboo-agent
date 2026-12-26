@@ -225,6 +225,9 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             meter.finish(index)
 
+    def relay(self, line):
+        self.wfile.write(line)
+
     def forward(self, index, message, body):
         meter = self.server.meter
         effort = message.get("reasoning_effort")
@@ -276,12 +279,12 @@ class Handler(BaseHTTPRequestHandler):
                     if payload.strip() == b"[DONE]":
                         self.publish(index, final, routes, limit)
                         if connected:
-                            self.wfile.write(line)
+                            self.relay(line)
                         return
                     final = usage(payload, routes, limit)
                 if connected:
                     try:
-                        self.wfile.write(line)
+                        self.relay(line)
                     except (BrokenPipeError, ConnectionResetError):
                         # Finish metering this existing response after a client exit.
                         connected = False

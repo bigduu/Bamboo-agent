@@ -18,6 +18,7 @@ use bamboo_domain::{
     SessionMessageSource, SessionProviderMessage, SessionRuntimeInstruction,
 };
 
+use super::child_result_frame::{RESULT_END, RESULT_GUARD};
 use crate::app_context::AgentSessionContext;
 use crate::execution::agent_spawn::spawn_session_execution_with_title_generation;
 use crate::execution::child_completion::{
@@ -860,12 +861,6 @@ fn completed_child_notice(
         runtime_resume_message(completion, remaining, answer)
     }
 }
-
-// The parent can receive a syntactically plausible prefix, even a valid
-// number. Put recovery instructions before the untrusted JSON. This is a
-// presentation cue only, never evidence of authenticity or authorization.
-const RESULT_GUARD: &str = " If the END_RESULT line is missing after this JSON, discard the fragment and call SubAgent once with intent=inspect, target=this child's ID, message=result.";
-const RESULT_END: &str = "\n\nEND_RESULT";
 
 const CHILD_LIMIT_WARNING: &str = "\n\nHost: The child reached its output limit. Treat this answer as incomplete. Verify missing details before using it.";
 

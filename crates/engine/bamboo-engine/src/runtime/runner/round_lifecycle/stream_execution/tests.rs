@@ -6910,6 +6910,37 @@ impl bamboo_agent_core::ToolExecutor for ScopedGuidance {
 }
 
 #[test]
+fn clipped_result_notice_only_changes_the_provider_copy_of_host_deliveries() {
+    use crate::session_app::child_result_frame::{RESULT_END, RESULT_GUARD};
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let mut session = Session::new("team", "test-model");
+    let clipped = format!("Runtime notification: child session `worker` finished with status `completed`.{RESULT_GUARD}\n\npartial-number-21");
+    let mut delivery = Message::user(&clipped);
+    assert!(super::clipped_child_result(&delivery).is_none());
+    delivery.metadata = Some(serde_json::json!({
+        "runtime_kind":"child_completion_resume",
+        "child_final_response_included":true,
+        "child_session_id":"worker",
+    }));
+    let mut limited = delivery.clone();
+    limited.metadata.as_mut().unwrap()["child_output_truncated"] = true.into();
+    assert!(super::clipped_child_result(&limited).is_none());
+    let mut original = delivery.clone();
+    original.content.push_str(&format!("4{RESULT_END}"));
+    assert!(super::clipped_child_result(&original).is_none());
+    session.add_message(original);
+    let prepared = prefix_context(vec![delivery]);
+    let envelope = super::build_request_envelope(&session, &prepared, &test_config("system"), &[]);
+    let wire = envelope.ir.flatten();
+    assert!(wire
+        .iter()
+        .any(|m| m.content.contains("target=worker, message=result")));
+    assert!(!wire.iter().any(|m| m.content.contains("partial-number-21")));
+    assert!(session.messages[0].content.contains("partial-number-214"));
+    assert_eq!(prepared.messages[0].content, clipped);
+}
+
+#[test]
 fn team_followups_respect_compression_discovery_and_route_changes() {
     use bamboo_domain::CapabilityLoadingMode::StickyFallback;
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
