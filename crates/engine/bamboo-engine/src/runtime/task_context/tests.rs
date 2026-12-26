@@ -337,6 +337,76 @@ fn format_for_prompt_with_many_items() {
     assert!(prompt.contains("Progress: 3/5 tasks completed"));
 }
 
+fn task_prompts(
+    status: TaskItemStatus,
+    description: &str,
+    notes: &str,
+    active_form: Option<&str>,
+) -> [String; 2] {
+    let mut session = create_test_session();
+    let task = &mut session.task_list.as_mut().unwrap().items[0];
+    task.status = status;
+    task.description = description.into();
+    task.notes = notes.into();
+    task.active_form = active_form.map(str::to_owned);
+    [
+        session.format_task_list_for_prompt(),
+        TaskLoopContext::from_session(&session)
+            .unwrap()
+            .format_for_prompt(),
+    ]
+}
+
+#[test]
+fn task_prompts_description_once_even_with_default_notes_and_active_fallback() {
+    use TaskItemStatus::*;
+    let description = format!("  核对{}的结果  ", "记录".repeat(90));
+    for status in [InProgress, Pending, Blocked, Completed] {
+        for prompt in task_prompts(status, &description, &description, None) {
+            assert!(prompt.contains(&format!("task-1: {description}\n")));
+            assert!(!prompt.contains("\n    Notes:"), "{prompt}");
+            assert!(!prompt.contains("\n    Active:"), "{prompt}");
+        }
+    }
+}
+
+#[test]
+fn task_prompts_description_suppresses_only_the_matching_field() {
+    use TaskItemStatus::*;
+    for status in [Pending, Blocked, InProgress] {
+        let [list, context] = task_prompts(status, "  审核", "独立备注", Some("审核\n"));
+        for prompt in [context, list] {
+            assert!(prompt.contains("\n    Notes: 独立备注"));
+            assert!(!prompt.contains("\n    Active:"), "{prompt}");
+            assert!(!prompt.contains("\n    Approach:"), "{prompt}");
+        }
+    }
+    for prompt in task_prompts(InProgress, "审核", " 审核\t", Some("正在核对")) {
+        assert!(prompt.contains("\n    Active: 正在核对"));
+        assert!(!prompt.contains("\n    Notes:"), "{prompt}");
+    }
+}
+
+#[test]
+fn task_prompts_description_compares_before_truncation_or_newline_replacement() {
+    use TaskItemStatus::*;
+    let prefix = "数".repeat(160);
+    let [list, context] = task_prompts(
+        InProgress,
+        &format!("{prefix}甲"),
+        &format!("{prefix}乙"),
+        Some(&format!("{prefix}丙")),
+    );
+    assert!(list.contains(&format!("\n    Active: {prefix}…")));
+    assert!(context.contains(&format!("\n    Active: {}…", "数".repeat(140))));
+    for prompt in [list, context] {
+        assert!(prompt.contains(&format!("\n    Notes: {prefix}…")));
+    }
+    let [list, context] = task_prompts(Pending, "A B", "a b", Some("A\nB"));
+    assert!(!list.contains("\n    Approach:"));
+    assert!(context.contains("\n    Approach: A B\n    Notes: a b"));
+}
+
 #[test]
 fn task_prompts_keep_the_last_tool_source_separate_from_later_notes() {
     let mut session = create_test_session();
