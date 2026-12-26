@@ -49,14 +49,13 @@ impl Envelope {
         frame(chunk)
     }
 
-    fn result(&self, snapshot: SelectedRunOutputSnapshot) -> Result<Value, OutputError> {
-        check_finish(&snapshot)?;
-        Ok(json!({
+    fn result(&self, snapshot: SelectedRunOutputSnapshot) -> Value {
+        json!({
             "id": self.id, "object": "chat.completion", "created": self.created, "model": MODEL,
             "choices": [{"index": 0, "message": {"role": "assistant", "content": visible_text(&snapshot)},
                          "finish_reason": "stop"}],
             "usage": snapshot.provider_usage,
-        }))
+        })
     }
 }
 
@@ -152,14 +151,8 @@ pub(super) async fn complete(
             .content_type("text/event-stream")
             .streaming(sse(observation, envelope, include_usage));
     }
-    let mut updates = Box::pin(observation.updates(false));
-    match updates
-        .next()
-        .await
-        .unwrap_or(Err(UNAVAILABLE))
-        .and_then(|snapshot| envelope.result(snapshot))
-    {
-        Ok(body) => response(&run, StatusCode::OK).json(body),
+    match observation.finished().await {
+        Ok(snapshot) => response(&run, StatusCode::OK).json(envelope.result(snapshot)),
         Err(error) => response(&run, error.status).json(error_body(error)),
     }
 }

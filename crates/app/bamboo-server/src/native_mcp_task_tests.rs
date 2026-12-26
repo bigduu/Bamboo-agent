@@ -248,6 +248,63 @@ fn running_handle(message: &Message) -> String {
 }
 
 #[actix_web::test]
+async fn mcp_tool_lists_preserve_details_and_filter_by_server() {
+    let _proof = HTTP_PROOF.lock().await;
+    let home = tempfile::tempdir().unwrap();
+    let state = state(home.path(), OutputProvider::new(false)).await;
+    let peer = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(TaskPeer {
+            trace: Arc::default(),
+            immediate: true,
+        })
+        .mount(&peer)
+        .await;
+    let config = serde_json::from_value(json!({
+        "alpha": {"url": peer.uri()},
+        "beta": {"url": peer.uri()},
+    }))
+    .unwrap();
+    state
+        .mcp_manager
+        .reconcile_from_config_transactional(&config)
+        .await
+        .unwrap();
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(crate::configure_routes),
+    )
+    .await;
+    let all: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::get()
+            .uri("/api/v1/mcp/tools")
+            .to_request(),
+    )
+    .await;
+    let tools = all["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    for id in ["alpha", "beta"] {
+        let expected = json!({
+            "alias": state.mcp_manager.tool_index().generate_alias(id, "lookup"),
+            "server_id": id, "original_name": "lookup",
+            "description": "Controlled Host MCP lookup", "parameters": {"type": "object"},
+        });
+        assert!(tools.contains(&expected), "{all}");
+        let scoped: Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::get()
+                .uri(&format!("/api/v1/mcp/servers/{id}/tools"))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(scoped, json!({"tools": [expected]}));
+    }
+    state.mcp_manager.shutdown_all().await;
+}
+
+#[actix_web::test]
 async fn native_root_mcp_task_acknowledges_then_wakes_the_idle_host() {
     let _proof = HTTP_PROOF.lock().await;
     let mut fixture = HostFixture::new("native-mcp-task-wake", false, 1).await;

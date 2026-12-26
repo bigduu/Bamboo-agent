@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::path::PathBuf;
 
 use actix_web::{web, HttpResponse};
 
@@ -13,25 +13,44 @@ use super::sources::{
 use super::types::{CommandItem, CommandListResponse, GetCommandQuery, ListCommandsQuery};
 
 struct SessionResourceContext {
-    workspace: Option<std::path::PathBuf>,
+    workspace: Option<PathBuf>,
     project_id: Option<bamboo_domain::ProjectId>,
-    project_home: Option<std::path::PathBuf>,
+    project_home: Option<PathBuf>,
 }
 
-pub(super) fn append_unique(
-    commands: &mut Vec<CommandItem>,
-    seen: &mut HashSet<(String, String)>,
-    items: Vec<CommandItem>,
-) {
-    for item in items {
-        if seen.insert((item.command_type.clone(), item.name.clone())) {
-            commands.push(item);
+impl SessionResourceContext {
+    fn markdown_sources(&self, app_state: &AppState) -> Vec<(PathBuf, &'static str)> {
+        let mut sources = Vec::new();
+        if let Some(workspace_path) = self.workspace.as_ref() {
+            if let Some(dir) = safe_project_commands_dir(workspace_path.to_string_lossy().as_ref())
+            {
+                sources.push((dir, "workspace"));
+            }
         }
+        if let Some(project_id) = self.project_id.as_ref() {
+            sources.push((
+                app_state.project_store.paths().commands_dir(project_id),
+                "project",
+            ));
+        }
+        sources.push((
+            bamboo_config::paths::commands_dir_in(&app_state.app_data_dir),
+            "global",
+        ));
+
+        sources
     }
 }
 
-pub(super) fn expand_arguments(template: &str, arguments: &str) -> String {
-    template.replace("$ARGUMENTS", arguments)
+fn prompt_response(command: CommandItem, arguments: &str) -> HttpResponse {
+    let template = command.metadata["prompt"].as_str().unwrap_or_default();
+    HttpResponse::Ok().json(serde_json::json!({
+        "id": command.id,
+        "name": command.name,
+        "content": template.replace("$ARGUMENTS", arguments),
+        "type": command.command_type,
+        "metadata": command.metadata,
+    }))
 }
 
 async fn session_resource_context(
@@ -135,8 +154,6 @@ pub async fn list_commands(
     app_state: web::Data<AppState>,
     query: web::Query<ListCommandsQuery>,
 ) -> Result<HttpResponse, AppError> {
-    let mut commands = Vec::new();
-    let mut seen = HashSet::new();
     let context = session_resource_context(
         app_state.get_ref(),
         query.session_id.as_deref(),
@@ -144,72 +161,34 @@ pub async fn list_commands(
     )
     .await?;
 
-    // Conflict precedence is deliberately source-based and stable:
-    // workspace markdown > Project markdown > global markdown > global preset
-    // > workflow/skill catalog > MCP.
-    if let Some(workspace_path) = context.workspace.as_ref() {
-        if let Some(dir) = safe_project_commands_dir(workspace_path.to_string_lossy().as_ref()) {
-            let workspace_commands = list_markdown_commands(&dir, "workspace")
-                .await
-                .into_iter()
-                .map(|command| command.item)
-                .collect();
-            append_unique(&mut commands, &mut seen, workspace_commands);
-        }
+    let mut commands = Vec::new();
+    for (dir, source) in context.markdown_sources(&app_state) {
+        commands.extend(list_markdown_commands(&dir, source).await);
     }
-    if let Some(project_id) = context.project_id.as_ref() {
-        let project = list_markdown_commands(
-            &app_state.project_store.paths().commands_dir(project_id),
-            "project",
-        )
-        .await
-        .into_iter()
-        .map(|command| command.item)
-        .collect();
-        append_unique(&mut commands, &mut seen, project);
-    }
-
-    let global_dir = bamboo_config::paths::commands_dir_in(&app_state.app_data_dir);
-    let global = list_markdown_commands(&global_dir, "global")
-        .await
-        .into_iter()
-        .map(|command| command.item)
-        .collect();
-    append_unique(&mut commands, &mut seen, global);
-
-    append_unique(
-        &mut commands,
-        &mut seen,
-        list_prompt_presets_as_commands(&app_state.app_data_dir).await,
-    );
+    commands.extend(list_prompt_presets_as_commands(&app_state.app_data_dir).await);
 
     let store = scoped_skill_store(app_state.get_ref(), &context).await?;
     let (skill_catalog, workflow_catalog) = store.command_catalog_snapshots().await;
-    let skill_commands = skill_catalog
-        .entries
-        .into_iter()
-        .filter_map(|entry| skill_catalog_entry_to_command(&entry))
-        .collect();
-    append_unique(&mut commands, &mut seen, skill_commands);
-    let workflow_commands = workflow_catalog
-        .entries
-        .into_iter()
-        .filter_map(|entry| legacy_workflow_catalog_entry_to_command(&entry))
-        .collect();
-    append_unique(&mut commands, &mut seen, workflow_commands);
-
-    match list_mcp_tools_as_commands(app_state.get_ref()).await {
-        Ok(mcp_tools) => append_unique(&mut commands, &mut seen, mcp_tools),
-        Err(error) => {
-            tracing::warn!("Failed to load MCP tools: {error}");
-        }
-    }
+    commands.extend(
+        skill_catalog
+            .entries
+            .into_iter()
+            .filter_map(|entry| skill_catalog_entry_to_command(&entry)),
+    );
+    commands.extend(
+        workflow_catalog
+            .entries
+            .into_iter()
+            .filter_map(|entry| legacy_workflow_catalog_entry_to_command(&entry)),
+    );
+    commands.extend(list_mcp_tools_as_commands(app_state.get_ref()));
 
     commands.sort_by(|left, right| {
         left.name
             .cmp(&right.name)
             .then_with(|| left.command_type.cmp(&right.command_type))
     });
+    commands.dedup_by(|a, b| a.name == b.name && a.command_type == b.command_type);
     Ok(HttpResponse::Ok().json(CommandListResponse {
         total: commands.len(),
         commands,
@@ -232,58 +211,22 @@ pub async fn get_command(
 
     match command_type.as_str() {
         "prompt" => {
-            let mut sources = Vec::new();
-            if let Some(workspace_path) = context.workspace.as_ref() {
-                if let Some(dir) =
-                    safe_project_commands_dir(workspace_path.to_string_lossy().as_ref())
-                {
-                    sources.push((dir, "workspace"));
-                }
-            }
-            if let Some(project_id) = context.project_id.as_ref() {
-                sources.push((
-                    app_state.project_store.paths().commands_dir(project_id),
-                    "project",
-                ));
-            }
-            sources.push((
-                bamboo_config::paths::commands_dir_in(&app_state.app_data_dir),
-                "global",
-            ));
-
-            for (dir, source) in sources {
+            let arguments = query.arguments.as_deref().unwrap_or_default();
+            for (dir, source) in context.markdown_sources(&app_state) {
                 if let Some(command) = list_markdown_commands(&dir, source)
                     .await
                     .into_iter()
-                    .find(|command| command.item.name == id)
+                    .find(|command| command.name == id)
                 {
-                    let arguments = query.arguments.as_deref().unwrap_or_default();
-                    let content = expand_arguments(&command.content, arguments);
-                    return Ok(HttpResponse::Ok().json(serde_json::json!({
-                        "id": command.item.id,
-                        "name": command.item.name,
-                        "content": content,
-                        "type": "prompt",
-                        "metadata": command.item.metadata,
-                    })));
+                    return Ok(prompt_response(command, arguments));
                 }
             }
-            if let Some(preset) = list_prompt_presets_as_commands(&app_state.app_data_dir)
+            list_prompt_presets_as_commands(&app_state.app_data_dir)
                 .await
                 .into_iter()
                 .find(|command| command.name == id)
-            {
-                let arguments = query.arguments.as_deref().unwrap_or_default();
-                let content = preset.metadata["prompt"].as_str().unwrap_or_default();
-                return Ok(HttpResponse::Ok().json(serde_json::json!({
-                    "id": preset.id,
-                    "name": preset.name,
-                    "content": expand_arguments(content, arguments),
-                    "type": "prompt",
-                    "metadata": preset.metadata,
-                })));
-            }
-            Err(AppError::NotFound(format!("Prompt command {id} not found")))
+                .map(|command| prompt_response(command, arguments))
+                .ok_or_else(|| AppError::NotFound(format!("Prompt command {id} not found")))
         }
         "workflow" => {
             if !is_safe_workflow_name(&id) {
