@@ -4,7 +4,7 @@
 
 **在终端完成一项任务，或让 Supervisor 协调多个会话。** 班布是用 Rust 编写的智能体运行时。你选择模型和权限，班布负责调用文件、命令和 MCP 工具，在本机保存会话，并实时返回执行进度。
 
-[何时值得分工？](#评测) · [用自己的模型复测](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
+[CLI 启动](#cli-启动) · [何时值得分工？](#何时值得分工) · [用自己的模型复测](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
 
 ![班布启动会话、读取 README.md，返回测试命令。](docs/demos/cli-zh.svg)
 
@@ -85,6 +85,30 @@ curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://bigduu.g
 
 ## 评测
 
+### CLI 启动
+
+**多次运行时，复用班布的数据目录。** 在默认插件设置下，用已装好简牍和 Nova 的目录启动新进程，与全新目录相比，6 组输入中有 5 组更早发出了任务请求。
+
+| DeepSeek V4.1 Flash · 6 组配对输入 | 发出任务的中位耗时 | CLI 退出的中位耗时 | 严格通过 |
+| --- | ---: | ---: | ---: |
+| 默认，全新目录 | 34.28 秒 | 46.21 秒 | 5/6 |
+| 默认，已初始化目录 | **7.88 秒** | 27.49 秒 | 6/6 |
+| 后台安装，全新目录 | 18.55 秒 | 29.12 秒 | 6/6 |
+
+本地 release 构建在高负载的 M1 Pro 上实测。发出任务的耗时从进程启动算到网关收到首个任务请求，不含等待模型回答的时间。18 次都答对了，其中一次全新目录下的默认运行还读取了测试目录外的路径。
+
+**只跑一次，无需专门预热。** 单独初始化的中位耗时为 27.40 秒。计入这一步后，发出任务的中位耗时为 42.01 秒。
+
+首轮用不到这两个插件时，可以让它们在后台安装。短任务退出时，插件可能还没装完。
+
+```sh
+BAMBOO_PLUGIN_STARTUP=background bamboo -p "读 README.md，列出测试命令。"
+```
+
+[18 次实测数据](./docs/benchmarks/deepseek-2026-12-26/startup.csv) · [准备耗时和复测步骤](./docs/testing/test-groups.md#release-cli-startup)
+
+### 何时值得分工
+
 在相同的 10 组账单和跨表输入上，双成员团队多答对了 1 组，耗时也更长。对于这种小任务，建议先用单会话。
 
 | DeepSeek V4.1 Flash · 本地实测 | 答对 | CLI 耗时中位数 | 总请求数 |
@@ -96,7 +120,7 @@ Bamboo 2026.12.33，每组只跑一次。只看双方用量完整的 9 对，团
 
 公开题库本地抽测中，[Terminal-Bench 4.1 的两题和 FrontierHarness v1.1 的四题](./docs/benchmarks/deepseek-2026-12-24/public.csv)均通过了独立验证。每题只跑一次，WAL 题缩短了时限。结果仅适用于列出的题目。
 
-[逐次数据、公开题目与限制](./docs/testing/test-groups.md#interpret-the-deepseek-results) · [冷启动实测](./docs/testing/test-groups.md#cold-start-results) · [双项目恢复流程](./docs/testing/test-groups.md#two-project-recovery) · [复测命令](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
+[逐次数据、公开题目与限制](./docs/testing/test-groups.md#interpret-the-deepseek-results) · [双项目恢复流程](./docs/testing/test-groups.md#two-project-recovery) · [复测命令](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
 
 ### 历史结果与组件性能
 

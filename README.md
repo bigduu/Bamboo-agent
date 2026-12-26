@@ -4,7 +4,7 @@
 
 **Run a task in your terminal or coordinate several sessions with Supervisor.** Bamboo is a Rust agent runtime. Choose a model and permissions, then let the agent work with files, commands and MCP tools. Bamboo stores sessions locally and streams progress to your terminal or app.
 
-[When does delegation help?](#benchmarks) · [Run the benchmarks](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
+[CLI startup](#cli-startup) · [When to delegate](#when-to-delegate) · [Run the benchmarks](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
 
 ![Bamboo starts a session, reads README.md, and returns the test command.](docs/demos/cli-en.svg)
 
@@ -86,6 +86,30 @@ The [native Bamboo desktop preview](https://github.com/bigduu/Bodhi-AI/tree/dev/
 
 ## Benchmarks
 
+### CLI startup
+
+**Keep your Bamboo data directory between runs.** With the default plugin settings, a new process sent the task sooner on five of six inputs when it reused a profile with Jiandu and Nova installed.
+
+| DeepSeek V4.1 Flash · six paired inputs | Median time to send the task | Median time to exit | Strict passes |
+| --- | ---: | ---: | ---: |
+| Default, fresh profile | 34.28 s | 46.21 s | 5/6 |
+| Default, initialized profile | **7.88 s** | 27.49 s | 6/6 |
+| Background install, fresh profile | 18.55 s | 29.12 s | 6/6 |
+
+We timed a local release build on a busy M1 Pro. The task clock stops when the gateway receives the first request for the task, before the model answers. All 18 answers were correct. One fresh default run also read outside the test directory.
+
+**For a single command, skip the separate setup.** It took a median 27.40 s. Including setup, the median time to send the task was 42.01 s.
+
+If the first turn needs neither plugin, you can start installation in the background. A short process can exit before installation finishes.
+
+```sh
+BAMBOO_PLUGIN_STARTUP=background bamboo -p "Read README.md and list the test commands."
+```
+
+[All 18 runs](./docs/benchmarks/deepseek-2026-12-26/startup.csv) · [Setup costs and reproduction](./docs/testing/test-groups.md#release-cli-startup)
+
+### When to delegate
+
 On ten small ledger and table-join inputs, a two-worker team got one more answer right and took longer. Start with one session for work this small.
 
 | DeepSeek V4.1 Flash · local run | Correct | Median CLI time | Total requests |
@@ -97,7 +121,7 @@ Bamboo 2026.12.33 ran each input once per mode. Across the nine pairs with compl
 
 In a local pilot, [two Terminal-Bench 4.1 tasks and four FrontierHarness v1.1 tasks](./docs/benchmarks/deepseek-2026-12-24/public.csv) passed independent checks. Each selected task ran once, with a shorter time limit for WAL. Results apply only to the listed tasks.
 
-[Per-run data, public tasks and limitations](./docs/testing/test-groups.md#interpret-the-deepseek-results) · [Cold-start measurements](./docs/testing/test-groups.md#cold-start-results) · [Two-project recovery](./docs/testing/test-groups.md#two-project-recovery) · [Reproduction guide](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
+[Per-run data, public tasks and limitations](./docs/testing/test-groups.md#interpret-the-deepseek-results) · [Two-project recovery](./docs/testing/test-groups.md#two-project-recovery) · [Reproduction guide](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
 
 ### Historical and component results
 
