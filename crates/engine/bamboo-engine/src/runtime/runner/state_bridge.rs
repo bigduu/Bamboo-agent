@@ -2295,6 +2295,9 @@ mod tests {
         }
     }
 
+    /// The control view can skip admission only on a proven empty Inbox with
+    /// no legacy source. The runner rechecks tool authority after admission.
+    /// The SDK path without an Inbox needs the full durable user history.
     #[tokio::test]
     async fn empty_turn_uses_only_its_bound_store_run_and_current_input() {
         use bamboo_domain::RuntimeSessionPersistence;
@@ -2384,6 +2387,29 @@ mod tests {
             .iter()
             .any(|m| m.id == envelope.id.as_str()));
         assert!(snapshot.messages.iter().all(|m| m.content != "live only"));
+
+        // An initialized, empty Inbox can still have a legacy source. The
+        // control read must run migration and admit it exactly once.
+        let mut legacy = snapshot;
+        let pending = serde_json::json!({"content": "legacy turn input"});
+        let legacy_id = SessionMessageId::legacy(&root.id, 0, &pending);
+        legacy.set_pending_injected_messages(vec![pending]);
+        storage.save_runtime_state(&legacy).await.unwrap();
+        let migrated = refresh_bound_root_turn(&mut legacy, &config, run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!migrated.authority_checked);
+        assert_eq!(migrated.refresh.merged, 1);
+        assert!(!legacy.has_pending_injected_messages());
+        assert!(inbox.was_admitted(&root.id, &legacy_id).await.unwrap());
+        let next = refresh_bound_root_turn(&mut legacy, &config, run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(next.authority_checked);
+        assert!(next.observation.is_successful_no_new_input());
+
         config.guidance_active_run_id = Some("other".into());
         assert!(refresh_bound_root_turn(&mut root, &config, run)
             .await
