@@ -8,6 +8,9 @@ use serde_json::{json, Value};
 pub(super) enum TeamCheck {
     Member(Report),
     Parent(Delivery),
+    // Only the immediate response to a successful result query. The frames
+    // rode on an existing tool round. No draft has been rejected yet.
+    WithQuery(Delivery),
 }
 
 impl TeamCheck {
@@ -22,7 +25,7 @@ impl TeamCheck {
                 && config.run_budget.max_total_tokens.is_none()
                 && reissue(&check, session, config, "").await.is_some()
             {
-                return Delivery::current(session).map(Self::Parent);
+                return Delivery::current(session).map(Self::WithQuery);
             }
             return Some(Self::Parent(check));
         }
@@ -57,6 +60,9 @@ impl TeamCheck {
             }
             Self::Member(report) => report.hint(),
             Self::Parent(check) => check.hint(),
+            Self::WithQuery(check) => format!(
+                "Your tool query is complete. Copy each distinct code from the Host redeliveries into the private ACK line before the answer. {}", check.hint()
+            ),
         }
     }
 
@@ -74,8 +80,9 @@ impl TeamCheck {
                 let (text, proof) = report.validate(draft, retried)?;
                 Some((text, json!({"team_report":proof})))
             }
-            Self::Parent(check) => {
-                let (text, proof) = check.validate(draft)?;
+            Self::Parent(check) | Self::WithQuery(check) => {
+                let (text, mut proof) = check.validate(draft)?;
+                proof["draft_retried"] = json!(retried);
                 Some((text, json!({"team_delivery":proof})))
             }
         }
@@ -84,7 +91,9 @@ impl TeamCheck {
     pub(super) fn error(&self) -> &'static str {
         match self {
             Self::Member(_) => INVALID_REPORT,
-            Self::Parent(_) => "team_delivery: missing or invalid result receipts",
+            Self::Parent(_) | Self::WithQuery(_) => {
+                "team_delivery: missing or invalid result receipts"
+            }
         }
     }
 
@@ -99,11 +108,13 @@ impl TeamCheck {
         if *retried || config.run_budget.max_total_tokens.is_some() {
             return None;
         }
-        if let Self::Parent(check) = self {
-            if !parent_can_extend {
-                return None;
-            }
-            reissue(check, session, config, draft).await?;
+        match self {
+            Self::Member(_) => {}
+            Self::Parent(_) | Self::WithQuery(_) if !parent_can_extend => return None,
+            Self::Parent(check) => reissue(check, session, config, draft).await?,
+            // The query already carried the complete frames. Only ask for
+            // the missing header once. Do not duplicate the notices again.
+            Self::WithQuery(_) => {}
         }
         *retried = true;
         Some(())

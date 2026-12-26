@@ -1144,7 +1144,10 @@ the Host reloads the original admitted notices from the parent store and
 reissues unconfirmed ones once. When the header cannot identify a subset,
 all outstanding frames are reissued. A completed result inspection or
 wait can carry the reissue on the existing next model turn after the
-original frames were admitted. This creates no new completion,
+original frames were admitted. Attaching those notices to an existing
+query leaves one chance to correct the receipt header. That retry reuses
+the same frames. The trial records `draft_retried` on a confirmed reply.
+This creates no new completion,
 Read, dispatch, or review credit. The codes detect lost or clipped frames.
 They do not authenticate a transport or rule out an interior edit that
 preserves a footer.
