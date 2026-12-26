@@ -31,6 +31,7 @@ use chrono::Utc;
 use super::super::PromptMemoryExposureFrame;
 
 mod lesson_exposure;
+mod selected_root_prefix;
 
 #[tokio::test]
 async fn full_event_queue_replays_latest_wait_and_clears_before_returning() {
