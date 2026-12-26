@@ -718,7 +718,7 @@ pub(crate) fn bind_check(child: &Session, message: &mut Message) {
     }
 }
 
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Frame {
     id: String,
     actor: String,
@@ -902,9 +902,18 @@ fn replaced_followup(
         && Frame::admitted(parent, next).is_some_and(|f| f.actor == actor && f.source != source)
 }
 
+/// Private to one buffered answer. No draft values or text are retained.
 pub(crate) struct Recheck {
-    sources: Vec<String>,
-    hint: String,
+    frames: Vec<Frame>,
+    hint: Option<String>,
+    wrong: Option<Vec<usize>>,
+    final_pass: bool,
+}
+
+impl Recheck {
+    pub(crate) fn final_pass(&self) -> bool {
+        self.final_pass
+    }
 }
 
 pub(crate) struct Delivery {
@@ -982,10 +991,10 @@ impl Delivery {
         let recovery = if self.replayed {
             "Use the full redeliveries. Count repeated codes once. Ignore fragments."
         } else {
-            "All dispatched tasks are complete. If any notice or code is missing, output only ACK with the available codes. Host retrieves missing results. Never dispatch again to recover a missing result."
+            "Check codes first. If fewer, stop after ACK with the visible codes. Host retrieves missing results. Never guess."
         };
         let arithmetic = if self.frames.len() == 3 {
-            "Match by key. If comparing filtered totals, use the same selection before and after. Recheck each by subtracting omitted rows from its unfiltered sum. Keep the requested order."
+            "Match by key. Use the same filter before and after. Check each total by subtracting omitted rows. Keep the requested order."
         } else {
             "Match records by key and verify arithmetic."
         };
@@ -1008,8 +1017,22 @@ impl Delivery {
         Some((seen, answer.trim()))
     }
 
-    /// A complete ACK with a rejected final answer needs at most one
-    /// correction and no replay. Do not pass draft text to the next turn.
+    pub(crate) fn structured_answer(&self) -> bool {
+        self.answer.is_some()
+    }
+
+    /// A missing ACK is transport work, distinct from an answer error.
+    pub(crate) fn receipt_retry(&self) -> Recheck {
+        Recheck {
+            frames: self.frames.clone(),
+            hint: None,
+            wrong: None,
+            final_pass: false,
+        }
+    }
+
+    /// A complete ACK with a rejected final answer needs no replay.
+    /// Do not pass draft text to the next turn.
     pub(crate) fn recheck(&self, draft: &str) -> Option<Recheck> {
         let check = self.answer.as_ref()?;
         let (seen, answer) = self.confirmed(draft)?;
@@ -1017,14 +1040,35 @@ impl Delivery {
             return None;
         }
         Some(Recheck {
-            sources: self.frames.iter().map(|f| f.source.clone()).collect(),
-            hint: check.correction(answer)?,
+            hint: Some(check.correction(answer)?),
+            wrong: check.wrong_fields(answer),
+            ..self.receipt_retry()
         })
+    }
+
+    /// One last turn only for a newly provable arithmetic fault. Progress
+    /// means a missing receipt/layout was repaired, or all previously bad
+    /// columns are now correct. Never replay the same error.
+    pub(crate) fn late_correction(&self, prior: &Recheck, draft: &str) -> Option<Recheck> {
+        if prior.final_pass || prior.frames != self.frames {
+            return None;
+        }
+        let mut next = self.recheck(draft)?;
+        let wrong = next.wrong.as_ref()?;
+        if prior
+            .wrong
+            .as_ref()
+            .is_some_and(|old| old.iter().any(|i| wrong.contains(i)))
+        {
+            return None;
+        }
+        next.final_pass = true;
+        Some(next)
     }
 
     pub(crate) fn correction(&self, recheck: &Recheck) -> Option<String> {
         let answer = self.answer.as_ref()?;
-        if !self.frames.iter().map(|f| &f.source).eq(&recheck.sources) {
+        if self.frames != recheck.frames {
             return None;
         }
         // This correction follows an authenticated, complete ACK. The first
@@ -1032,7 +1076,7 @@ impl Delivery {
         // Still require fresh confirmation without quoting codes or draft text.
         Some(format!(
             "{} Host transport protocol (first line removed before display): reply again with exactly two plain lines. Line 1 must repeat ACK followed by all {} distinct six-digit RECEIPT codes separated by spaces. {} No tools or commentary.",
-            recheck.hint,
+            recheck.hint.as_deref()?,
             self.frames.len(),
             answer.retry_layout(),
         ))

@@ -117,6 +117,18 @@ class TeamFaultTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Incomplete"):
             bench.summary([], [11])
 
+    def test_tool_free_answer_requires_task_notice_and_live_protocol(self):
+        prompt = dict(role="user", content="task")
+        note = dict(role="user", content="Runtime notification: child session `x`\nbody")
+        guide = dict(role="user", content="Host transport protocol (first line removed before display): ACK")
+        replay = dict(role="user", content="Host redelivery from the admitted result.\nbody")
+        self.assertEqual(root_notices(dict(messages=[prompt, note, guide]), "task"),
+                         {digest(note["content"])})
+        self.assertEqual(root_notices(dict(messages=[prompt, replay, guide]), "task"), set())
+        for messages in ([prompt, note], [guide, note], [prompt, guide], [prompt, note, guide,
+                         dict(role="user", content="Delegated child assignment\ntext")]):
+            self.assertIsNone(root_notices(dict(messages=messages), "task"))
+
     def test_incomplete_or_structured_messages_do_not_prove_absence(self):
         request = dict(tools=[{}], messages=[dict(role="user", content="prompt"),
                                            dict(role="user", content=[dict(text="child")])])

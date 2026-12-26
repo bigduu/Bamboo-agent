@@ -271,6 +271,16 @@ impl Answer {
         Some(errors)
     }
 
+    /// Only well-formed integers with independent value evidence can
+    /// establish progress on an earlier error. Ignore layout-only contracts.
+    pub(in super::super) fn wrong_fields(&self, answer: &str) -> Option<Vec<usize>> {
+        self.value_check()?;
+        let errors = self.mismatches(answer)?;
+        let (_, values) = answer.split_once('=')?;
+        (!errors.is_empty() && values.split(',').all(|s| s.trim().parse::<i64>().is_ok()))
+            .then_some(errors)
+    }
+
     pub(in super::super) fn accepts(&self, answer: &str) -> bool {
         self.mismatches(answer).is_some_and(|v| v.is_empty())
     }
@@ -370,6 +380,9 @@ mod tests {
             );
         }
         let correction = delivery.recheck("ACK 446622 987001\nNET_1=1").unwrap();
+        assert!(delivery
+            .late_correction(&correction, "ACK 446622 987001\nNET_1=4,8,6")
+            .is_none());
         delivery.frames[0].source = "replaced".to_owned();
         assert!(delivery.correction(&correction).is_none());
     }
@@ -422,6 +435,43 @@ mod tests {
         assert_eq!(proof["totals_checked"], true);
         let recheck = delivery.recheck(bad).unwrap();
         let hint = delivery.correction(&recheck).unwrap();
+        assert!(!recheck.final_pass());
+        // Correct the earlier field, then damage a different one.
+        let later = "ACK 123456 424242 002211\nCHECK=11,24,19";
+        let last = delivery.late_correction(&recheck, later).unwrap();
+        assert!(last.final_pass());
+        assert!(delivery.correction(&last).unwrap().contains("Field 1"));
+        assert!(delivery.late_correction(&last, bad).is_none());
+        assert!(delivery.late_correction(&recheck, good).is_none());
+        assert!(delivery.late_correction(&recheck, bad).is_none());
+        for invalid in [
+            "CHECK=0,24,0",
+            "CHECK=8,24,20",
+            "CHECK=8,24",
+            "CHECK=?,24,19",
+            "CHECK=8.3,24,19",
+            "CHECK=999999999999999999999999,24,19",
+        ] {
+            let draft = format!("ACK 123456 424242 002211\n{invalid}");
+            assert!(
+                delivery.late_correction(&recheck, &draft).is_none(),
+                "{invalid}"
+            );
+        }
+        let replay = delivery.receipt_retry();
+        assert!(delivery.correction(&replay).is_none());
+        assert!(delivery.late_correction(&replay, bad).is_some());
+        assert!(delivery
+            .late_correction(&replay, "ACK 123456 424242\nCHECK=8,24,0")
+            .is_none());
+        let layout = delivery
+            .recheck("ACK 123456 424242 002211\nCHECK=8")
+            .unwrap();
+        assert!(delivery.late_correction(&layout, bad).is_some());
+        delivery.frames[0].id.push('x');
+        assert!(delivery.late_correction(&recheck, later).is_none());
+        assert!(delivery.late_correction(&replay, later).is_none());
+        delivery.frames[0].id.pop();
         assert!(hint.contains("Field 3") && hint.contains("[8, 11]"));
         assert!(hint.contains("all 3 distinct") && hint.contains("CHECK="));
         assert!(!hint.contains("ACK complete") && !hint.contains("output only ACK"));

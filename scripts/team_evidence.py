@@ -39,7 +39,7 @@ class NoticeProofs(frozenset):
 def root_notices(request, prompt):
     """Return None for unrelated calls, including auxiliary memory extraction."""
     messages = request.get("messages")
-    if not prompt or not isinstance(messages, list) or not request.get("tools"):
+    if not prompt or not isinstance(messages, list):
         return None
     if any(not isinstance(m, dict) or (m.get("role") == "user" and not isinstance(m.get("content"), str))
            for m in messages):
@@ -47,6 +47,15 @@ def root_notices(request, prompt):
     users = [m["content"] for m in messages if m.get("role") == "user"]
     if prompt not in users or any(s.startswith("Delegated child assignment\n") for s in users):
         return None
+    if not request.get("tools"):
+        # A final answer can be text-only. A matching user task by itself
+        # also occurs in auxiliary memory calls. Require the live protocol
+        # and an admitted notification or its replacement on this request.
+        hint = "Host transport protocol (first line removed before display)"
+        if not (any(hint in s for s in users if s != prompt)
+                and any(s.startswith(("Runtime notification: child session `",
+                                      "Host redelivery from the admitted result.")) for s in users if s != prompt)):
+            return None
     return NoticeProofs(users)
 
 

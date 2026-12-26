@@ -6,11 +6,11 @@ use bamboo_agent_core::tools::ToolSchema;
 use bamboo_domain::{Role, Session};
 use serde_json::{json, Value};
 
-/// One provisional retry. Keep only a Host-generated correction scoped
-/// to the same receipt. No part of the rejected draft enters the session.
+/// Member corrections and transport replay are single-use. A parent may
+/// correct a new arithmetic fault after verified progress on the same frames.
 pub(super) enum Retry {
     Requested,
-    Answer(delivery::Recheck),
+    Parent(delivery::Recheck),
     Member { receipt: String, correction: String },
 }
 
@@ -234,7 +234,7 @@ impl TeamCheck {
     }
 
     pub(super) fn hint(&self, session: &Session, retry: Option<&Retry>) -> String {
-        if let (Self::Parent(check) | Self::WithQuery(check), Some(Retry::Answer(recheck))) =
+        if let (Self::Parent(check) | Self::WithQuery(check), Some(Retry::Parent(recheck))) =
             (self, retry)
         {
             if let Some(hint) = check.correction(recheck) {
@@ -304,8 +304,17 @@ impl TeamCheck {
         retry: &mut Option<Retry>,
         parent_can_extend: bool,
     ) -> Option<()> {
-        if retry.is_some() || config.run_budget.max_total_tokens.is_some() {
+        if config.run_budget.max_total_tokens.is_some() {
             return None;
+        }
+        if let Some(previous) = retry.as_mut() {
+            let (Self::Parent(check) | Self::WithQuery(check), Retry::Parent(prior), true) =
+                (self, previous, parent_can_extend)
+            else {
+                return None;
+            };
+            *prior = check.late_correction(prior, draft)?;
+            return Some(());
         }
         match self {
             Self::Member { report, .. } => {
@@ -322,13 +331,15 @@ impl TeamCheck {
             Self::Parent(_) | Self::WithQuery(_) if !parent_can_extend => return None,
             Self::Parent(check) | Self::WithQuery(check) => {
                 if let Some(recheck) = check.recheck(draft) {
-                    *retry = Some(Retry::Answer(recheck));
+                    *retry = Some(Retry::Parent(recheck));
                     return Some(());
                 }
                 // A query already carried the complete frames.
                 if matches!(self, Self::Parent(_)) {
                     reissue(check, session, config, draft).await?;
                 }
+                *retry = Some(Retry::Parent(check.receipt_retry()));
+                return Some(());
             }
         }
         *retry = Some(Retry::Requested);
@@ -373,9 +384,17 @@ pub(super) fn narrow_catalog(
     // round_schemas recomputes this flag from scratch on the next round.
     config.native_exec_guidance = false;
     config.compact_read_context = schemas.len() == 1;
-    name == "SubAgent"
+    let direct = name == "SubAgent"
         && config.compact_read_context
-        && crate::session_app::child_session::dispatch_schema::compact_read(&mut schemas[0])
+        && crate::session_app::child_session::dispatch_schema::compact_read(&mut schemas[0]);
+    // The exact built-in and a host-verified ordered answer are required.
+    // This turn can only ACK or answer. The Host owns result recovery.
+    if direct
+        && matches!(check, Some(TeamCheck::Parent(d) | TeamCheck::WithQuery(d)) if d.structured_answer())
+    {
+        schemas.clear();
+    }
+    direct
 }
 
 async fn reissue(

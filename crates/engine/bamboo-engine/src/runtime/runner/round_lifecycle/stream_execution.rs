@@ -1699,11 +1699,14 @@ fn build_request_envelope_with_context_hashes<'a>(
     // same tools can still require the ordinary event format.
     let compact_read = config.compact_read_context
         && !standalone_discovery
-        && matches!((session.kind, tool_schemas, wire_tool_schemas),
+        && (matches!(
+            (session.kind, tool_schemas, wire_tool_schemas),
+            (bamboo_domain::SessionKind::Root, [], [])
+        ) || matches!((session.kind, tool_schemas, wire_tool_schemas),
             (kind, [tool], [wire]) if tool.function.name == wire.function.name
                 && matches!((kind, tool.function.name.as_str()),
                     (bamboo_domain::SessionKind::Child, "Read")
-                        | (bamboo_domain::SessionKind::Root, "SubAgent")));
+                        | (bamboo_domain::SessionKind::Root, "SubAgent"))));
     if compact_read {
         cache_scope["read_orientation_version"] = 1.into();
     }

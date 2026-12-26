@@ -296,6 +296,13 @@ mod tests {
         let draft = "ACK 431129 655123\nUSE=16,7,-6,9999";
         assert!(d.validate(draft).is_none());
         let retry = d.recheck(draft).unwrap();
+        assert!(d.structured_answer());
+        assert!(d.late_correction(&retry, draft).is_none());
+        let second = "ACK 431129 655123\nUSE=16,8,-6,20";
+        let final_try = d.late_correction(&retry, second).unwrap();
+        assert!(final_try.final_pass());
+        assert!(d.correction(&final_try).unwrap().contains("Field 2"));
+        assert!(d.late_correction(&final_try, draft).is_none());
         let hint = d.correction(&retry).unwrap();
         assert!(
             hint.contains("Field 4")

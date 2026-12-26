@@ -5606,7 +5606,10 @@ async fn run_pipeline_inner(
                     // An interrupted report already has a committed receipt.
                     // Do not let a replacement replay even a single Read.
                     let replay = disconnect.get().is_some() && matches!(check, TeamCheck::Member { local: true, .. });
-                    if replay || check.invalid_correction(session, &stream_output.tool_calls)
+                    // An unadvertised call on the answer-only path cannot execute,
+                    // even if a provider emits it despite the empty catalog.
+                    let answer_only = direct_dispatch && tool_schemas.is_empty();
+                    if answer_only || replay || check.invalid_correction(session, &stream_output.tool_calls)
                         || (stream_output.tool_calls.len() > 1
                         && check.redundant_reads(session, config, &stream_output.tool_calls).await) {
                         // Discard the whole private proposal before dispatch.
@@ -5829,7 +5832,8 @@ async fn run_pipeline_inner(
                         let extend = can_extend_ordinary_run(session, config, &state.runtime_state, turn_counter, 1);
                         if cancel_token.is_cancelled() {
                             terminal_error = Some(AgentError::Cancelled);
-                        } else if room && check.retry(session, config, draft, &mut report_retry, extend).await.is_some() {
+                        } else if room && (report_retry.is_none() || !llm_output.output_truncated)
+                            && check.retry(session, config, draft, &mut report_retry, extend).await.is_some() {
                             turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
                         } else {
                             terminal_error = Some(AgentError::Tool(check.rejection(draft).into()));
@@ -5841,6 +5845,11 @@ async fn run_pipeline_inner(
                         stream_output.provider_transcript_items.clear();
                         stream_output.reasoning_content.clear();
                         stream_output.reasoning_signature = None;
+                    }
+                    let mut proof = proof;
+                    if matches!(&report_retry, Some(super::team_check::Retry::Parent(state)) if state.final_pass())
+                        && proof.get("team_delivery").is_some() {
+                        proof["team_delivery"]["late_correction"] = serde_json::json!(true);
                     }
                     team_proof = Some(proof);
                 }
