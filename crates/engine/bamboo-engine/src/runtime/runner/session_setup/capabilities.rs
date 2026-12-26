@@ -562,16 +562,12 @@ pub(crate) fn guidance(
         && team_chat_callable
         && team_continuity::starts_request(session)
     {
-        let mut label = " Prior reusable_targets by launch. If related, target + message only.";
-        for member in &config.prior_team {
-            let item = format!(" {} target={}", member.role, member.target);
-            if content.len() - (board_end - board_position) + label.len() + item.len() > 768 {
-                break;
-            }
-            content.push_str(label);
-            content.push_str(&item);
-            label = "";
-        }
+        append_prior_targets(
+            &mut content,
+            &config.prior_team,
+            " Prior reusable_targets by launch. If related, target + message only.",
+            768 + (board_end - board_position),
+        );
     }
     // Keep the live capability facts and discovery instructions intact when
     // a task or project already fills most of the 768-byte guide.
@@ -600,6 +596,27 @@ pub(crate) fn guidance(
     }
 }
 
+/// Fit completely copyable targets in launch order. Only trusted roles
+/// and Host-generated, decision-local handles are eligible for display.
+fn append_prior_targets(
+    content: &mut String,
+    team: &[team_continuity::TeamMember],
+    mut label: &str,
+    limit: usize,
+) -> bool {
+    let original = content.len();
+    for member in team {
+        let item = format!(" {} target={}", member.role, member.target);
+        if content.len() + label.len() + item.len() > limit {
+            break;
+        }
+        content.push_str(label);
+        content.push_str(&item);
+        label = "";
+    }
+    content.len() > original
+}
+
 fn orchestration_selected(session: &Session) -> bool {
     session.root_orchestration_prompt_enabled() || session.root_orchestration_only_enabled()
 }
@@ -608,6 +625,7 @@ fn orchestration_selected(session: &Session) -> bool {
 pub(crate) fn reconsider_team(
     session: &Session,
     schedule: &mut bamboo_orchestration::parent_work::TeamSchedule,
+    prior_team: &[team_continuity::TeamMember],
 ) -> Option<bamboo_orchestration::parent_work::TeamOpportunity> {
     let Some(list) = session
         .task_list
@@ -617,8 +635,13 @@ pub(crate) fn reconsider_team(
         *schedule = Default::default();
         return None;
     };
-    let release = crate::session_app::child_completion_coordinator::released_member_event(session);
-    schedule.opportunity(&list.items, orchestration_selected(session), release)
+    let route_event = if prior_team.is_empty() {
+        None
+    } else {
+        team_continuity::first_plan_receipt(session)
+    }
+    .or_else(|| crate::session_app::child_completion_coordinator::released_member_event(session));
+    schedule.opportunity(&list.items, orchestration_selected(session), route_event)
 }
 
 /// A compact conditional suggestion, never an assignment or a capacity grant.
@@ -653,6 +676,14 @@ pub(crate) fn team_advisory(
             } else {
                 String::new()
             };
+            // Planning can fill the capabilities guide. Use the existing
+            // one-shot advisory instead of repeating the earlier roster.
+            if !config.prior_team.is_empty() && team_continuity::first_plan_receipt(session).is_some() {
+                let mut hint = format!("[Team scheduling] Within scope and capacity, reuse matches via SubAgent chat on unassigned #{step}. {split}Avoid rereads.");
+                if append_prior_targets(&mut hint, &config.prior_team, " By launch, target + message only:", 256) {
+                    return hint;
+                }
+            }
             format!("[Team scheduling] If authorized and within capacity, use SubAgent chat for independent work left on unassigned row #{step} if requested or worthwhile. {split}Reuse a suitable member. Avoid duplicate reads and overlapping writes.")
         })
 }

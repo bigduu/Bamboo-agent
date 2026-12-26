@@ -4764,6 +4764,11 @@ async fn run_pipeline_inner(
             super::super::session_setup::refresh_prompt_snapshot(session);
         }
         config.team_recheck = None;
+        // Observe eligible routes before deciding whether a planning receipt
+        // has renewed a target, even when the ready rows kept their IDs.
+        let tool_schemas = super::super::session_setup::capabilities::round_schemas(
+            session, config, tools.as_ref(),
+        ).await;
         if delivery_eligible && !standalone_discovery && !buffer_acceptance && !reporting_only
             && !delivery.private_reply && !delivery.pending() && session.pending_question.is_none()
         {
@@ -4771,12 +4776,9 @@ async fn run_pipeline_inner(
                 team_schedule = Default::default();
             }
             config.team_recheck = super::super::session_setup::capabilities::reconsider_team(
-                session, &mut team_schedule,
+                session, &mut team_schedule, &config.prior_team,
             );
         }
-        let tool_schemas = super::super::session_setup::capabilities::round_schemas(
-            session, config, tools.as_ref(),
-        ).await;
 
         if config.goal_loop_active() {
             let goal = crate::runtime::goal_state::ensure_goal_state(
