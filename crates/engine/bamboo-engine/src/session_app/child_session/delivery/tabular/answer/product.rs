@@ -276,22 +276,28 @@ mod tests {
         }
     }
 
+    impl Delivery {
+        pub(crate) fn example_product() -> Self {
+            Delivery {
+                answer: prepare(TASK, SPEC, [X, Y]),
+                replayed: false,
+                frames: ["655123", "431129"]
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, token)| Frame {
+                        id: i.to_string(),
+                        actor: i.to_string(),
+                        source: i.to_string(),
+                        token: token.to_owned(),
+                    })
+                    .collect(),
+            }
+        }
+    }
+
     #[test]
     fn correction_requires_both_receipts_and_does_not_supply_the_answer() {
-        let mut d = Delivery {
-            answer: prepare(TASK, SPEC, [X, Y]),
-            replayed: false,
-            frames: ["655123", "431129"]
-                .into_iter()
-                .enumerate()
-                .map(|(i, token)| Frame {
-                    id: i.to_string(),
-                    actor: i.to_string(),
-                    source: i.to_string(),
-                    token: token.to_owned(),
-                })
-                .collect(),
-        };
+        let mut d = Delivery::example_product();
         assert!(d.recheck("ACK 655123\nUSE=16,7,-6,9999").is_none());
         let draft = "ACK 431129 655123\nUSE=16,7,-6,9999";
         assert!(d.validate(draft).is_none());

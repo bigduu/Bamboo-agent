@@ -84,6 +84,10 @@ pub(crate) fn compact_read(schema: &mut ToolSchema) -> bool {
     true
 }
 
+pub(crate) fn is_read_projection(wire: &[ToolSchema]) -> bool {
+    matches!(wire, [tool] if tool.function.name == "SubAgent" && tool.function.description == READ_DESCRIPTION)
+}
+
 /// Legacy sessions can have a metadata-only catalog chosen before the
 /// round filter. Never hide a pin, activated workflow or explicit selection.
 pub(crate) fn omits_suggestions(session: &bamboo_domain::Session, wire: &[ToolSchema]) -> bool {
@@ -91,7 +95,7 @@ pub(crate) fn omits_suggestions(session: &bamboo_domain::Session, wire: &[ToolSc
         LOADED_SKILL_IDS_METADATA_KEY, SKILL_RUNTIME_PINNED_SNAPSHOT_KEY,
         SKILL_RUNTIME_SELECTION_SOURCE_KEY,
     };
-    matches!(wire, [tool] if tool.function.name == "SubAgent" && tool.function.description == READ_DESCRIPTION)
+    is_read_projection(wire)
         && session
             .metadata
             .get(SKILL_RUNTIME_SELECTION_SOURCE_KEY)

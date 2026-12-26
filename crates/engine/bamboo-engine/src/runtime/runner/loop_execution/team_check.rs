@@ -313,6 +313,12 @@ impl TeamCheck {
             else {
                 return None;
             };
+            if config
+                .run_deadline
+                .is_some_and(|clock| clock.remaining() <= clock.delivery_reserve())
+            {
+                return None;
+            }
             *prior = check.late_correction(prior, draft)?;
             return Some(());
         }
@@ -722,6 +728,49 @@ mod tests {
         assert!(!check.exhausted(&child));
     }
 
+    #[tokio::test]
+    async fn a_late_arithmetic_retry_requires_time_budget_and_the_original_frames() {
+        use crate::runtime::config::RunDeadline;
+        let mut parent = Session::new("parent", "model");
+        let mut config = AgentLoopConfig::default();
+        let delivery = Delivery::example_product();
+        let mut state = Some(Retry::Parent(delivery.receipt_retry()));
+        let check = TeamCheck::Parent(delivery);
+        let bad = "ACK 655123 431129\nUSE=16,8,-6,20";
+        assert!(check
+            .retry(&mut parent, &config, bad, &mut state, false)
+            .await
+            .is_none());
+        config.run_budget.max_total_tokens = Some(1000);
+        assert!(check
+            .retry(&mut parent, &config, bad, &mut state, true)
+            .await
+            .is_none());
+        config.run_budget.max_total_tokens = None;
+        config.run_deadline = Some(RunDeadline::new(std::time::Duration::ZERO));
+        assert!(check
+            .retry(&mut parent, &config, bad, &mut state, true)
+            .await
+            .is_none());
+        config.run_deadline = None;
+        assert!(check
+            .retry(&mut parent, &config, bad, &mut state, true)
+            .await
+            .is_some());
+        assert!(matches!(&state, Some(Retry::Parent(prior)) if prior.final_pass()));
+        assert!(check
+            .retry(
+                &mut parent,
+                &config,
+                "ACK 655123 431129\nUSE=18,7,-6,20",
+                &mut state,
+                true
+            )
+            .await
+            .is_none());
+        assert!(parent.messages.is_empty());
+    }
+
     #[test]
     fn only_the_unmodified_dispatch_can_skip_automatic_suggestions() {
         use crate::session_app::child_session::dispatch_schema;
@@ -759,6 +808,25 @@ mod tests {
             &mut actual
         ));
         assert!(actual[0].function.description.len() < tool.function.description.len());
+        let terminal = TeamCheck::Parent(Delivery::example_product());
+        let mut answer = vec![tool.clone()];
+        assert!(narrow_catalog(
+            &parent,
+            &mut config,
+            Some(&terminal),
+            true,
+            &mut answer
+        ));
+        assert!(answer.is_empty());
+        let mut changed = vec![schema("SubAgent")];
+        assert!(!narrow_catalog(
+            &parent,
+            &mut config,
+            Some(&terminal),
+            true,
+            &mut changed
+        ));
+        assert_eq!(changed.len(), 1);
         let mut selected = vec![tool.clone()];
         config.selected_skill_ids = Some(vec!["required".into()]);
         assert!(!narrow_catalog(

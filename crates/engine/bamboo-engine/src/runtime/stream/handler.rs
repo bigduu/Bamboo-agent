@@ -146,6 +146,16 @@ impl StreamTimeoutContext {
         });
     }
 
+    /// Bound the *gap* after private progress without abbreviating a
+    /// healthy slow first token. The connector still owns both sends.
+    pub(crate) fn cap_staged_idle(&mut self, cap: Duration) {
+        if self.stage_initial_reasoning {
+            if let Some(wait) = &mut self.private_first_wait {
+                wait.staged_idle = Some(wait.staged_idle.unwrap_or(wait.initial).min(cap));
+            }
+        }
+    }
+
     fn private_retry_available(&self, staging: bool) -> bool {
         staging
             && self.private_first_wait.is_some()

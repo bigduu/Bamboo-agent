@@ -3713,6 +3713,23 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             std::time::Duration::from_millis(super::LLM_RETRY_BASE_DELAY_MS),
             (member_read && reads.is_none()).then_some(std::time::Duration::from_secs(15)),
         );
+        // The parent's first token can take longer than a member's. Only
+        // tighten inactivity *after* a private delta, under the existing
+        // run deadline and dispatch permit. Never reissue public text.
+        if disconnect.is_some()
+            && !resuming
+            && config.compact_read_context
+            && session.kind == bamboo_domain::SessionKind::Root
+            && config.run_budget.max_total_tokens.is_none()
+            && reads.is_none()
+            && !standalone_discovery
+            && (base_tool_schemas.is_empty()
+                || crate::session_app::child_session::dispatch_schema::is_read_projection(
+                    base_tool_schemas,
+                ))
+        {
+            timeout_context.cap_staged_idle(std::time::Duration::from_secs(15));
+        }
     }
     if provider_manages_retry_budget {
         timeout_context.managed_response_established();

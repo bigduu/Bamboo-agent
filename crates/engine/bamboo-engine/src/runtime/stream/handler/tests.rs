@@ -1821,6 +1821,8 @@ async fn direct_read_watchdog_only_replaces_unissued_private_progress() {
         ("private", 15, true),
         ("short_idle", 6, true),
         ("private_tool", 15, true),
+        ("dispatch_parent", 15, true),
+        ("dispatch_parent_replacement", 40, false),
         ("private_transport", 15, true),
         ("continued", 25, true),
         ("visible", 40, false),
@@ -1830,12 +1832,20 @@ async fn direct_read_watchdog_only_replaces_unissued_private_progress() {
     ] {
         let mut context = timeout_context(60, 50, if case == "short_idle" { 6 } else { 40 });
         context.managed_response_established();
-        context.stage_initial_reasoning = case != "replacement";
+        let parent = case.starts_with("dispatch_parent");
+        context.stage_initial_reasoning = !case.ends_with("replacement");
         context.allocate_private_wait(
             Duration::from_secs(90),
             Duration::from_millis(400),
-            (case != "ordinary").then_some(Duration::from_secs(15)),
+            (case != "ordinary" && !parent).then_some(Duration::from_secs(15)),
         );
+        if parent {
+            let original_wait = context.first_semantic_wait(true);
+            context.cap_staged_idle(Duration::from_secs(15));
+            assert_eq!(context.first_semantic_wait(true), original_wait);
+            assert!(original_wait > Duration::from_secs(15));
+            assert_eq!(context.semantic_idle_wait(false), Duration::from_secs(40));
+        }
         let mut frames = vec![(0, LLMChunk::ReasoningToken("staged".into()))];
         match case {
             "private_tool" => frames.push((
