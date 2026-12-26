@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::path::PathBuf;
 
 use actix_web::{web, HttpResponse};
 
@@ -13,9 +14,33 @@ use super::sources::{
 use super::types::{CommandItem, CommandListResponse, GetCommandQuery, ListCommandsQuery};
 
 struct SessionResourceContext {
-    workspace: Option<std::path::PathBuf>,
+    workspace: Option<PathBuf>,
     project_id: Option<bamboo_domain::ProjectId>,
-    project_home: Option<std::path::PathBuf>,
+    project_home: Option<PathBuf>,
+}
+
+impl SessionResourceContext {
+    fn markdown_sources(&self, app_state: &AppState) -> Vec<(PathBuf, &'static str)> {
+        let mut sources = Vec::new();
+        if let Some(workspace_path) = self.workspace.as_ref() {
+            if let Some(dir) = safe_project_commands_dir(workspace_path.to_string_lossy().as_ref())
+            {
+                sources.push((dir, "workspace"));
+            }
+        }
+        if let Some(project_id) = self.project_id.as_ref() {
+            sources.push((
+                app_state.project_store.paths().commands_dir(project_id),
+                "project",
+            ));
+        }
+        sources.push((
+            bamboo_config::paths::commands_dir_in(&app_state.app_data_dir),
+            "global",
+        ));
+
+        sources
+    }
 }
 
 pub(super) fn append_unique(
@@ -144,39 +169,14 @@ pub async fn list_commands(
     )
     .await?;
 
-    // Conflict precedence is deliberately source-based and stable:
-    // workspace markdown > Project markdown > global markdown > global preset
-    // > workflow/skill catalog > MCP.
-    if let Some(workspace_path) = context.workspace.as_ref() {
-        if let Some(dir) = safe_project_commands_dir(workspace_path.to_string_lossy().as_ref()) {
-            let workspace_commands = list_markdown_commands(&dir, "workspace")
-                .await
-                .into_iter()
-                .map(|command| command.item)
-                .collect();
-            append_unique(&mut commands, &mut seen, workspace_commands);
-        }
+    for (dir, source) in context.markdown_sources(&app_state) {
+        let items = list_markdown_commands(&dir, source)
+            .await
+            .into_iter()
+            .map(|command| command.item)
+            .collect();
+        append_unique(&mut commands, &mut seen, items);
     }
-    if let Some(project_id) = context.project_id.as_ref() {
-        let project = list_markdown_commands(
-            &app_state.project_store.paths().commands_dir(project_id),
-            "project",
-        )
-        .await
-        .into_iter()
-        .map(|command| command.item)
-        .collect();
-        append_unique(&mut commands, &mut seen, project);
-    }
-
-    let global_dir = bamboo_config::paths::commands_dir_in(&app_state.app_data_dir);
-    let global = list_markdown_commands(&global_dir, "global")
-        .await
-        .into_iter()
-        .map(|command| command.item)
-        .collect();
-    append_unique(&mut commands, &mut seen, global);
-
     append_unique(
         &mut commands,
         &mut seen,
@@ -231,26 +231,7 @@ pub async fn get_command(
 
     match command_type.as_str() {
         "prompt" => {
-            let mut sources = Vec::new();
-            if let Some(workspace_path) = context.workspace.as_ref() {
-                if let Some(dir) =
-                    safe_project_commands_dir(workspace_path.to_string_lossy().as_ref())
-                {
-                    sources.push((dir, "workspace"));
-                }
-            }
-            if let Some(project_id) = context.project_id.as_ref() {
-                sources.push((
-                    app_state.project_store.paths().commands_dir(project_id),
-                    "project",
-                ));
-            }
-            sources.push((
-                bamboo_config::paths::commands_dir_in(&app_state.app_data_dir),
-                "global",
-            ));
-
-            for (dir, source) in sources {
+            for (dir, source) in context.markdown_sources(&app_state) {
                 if let Some(command) = list_markdown_commands(&dir, source)
                     .await
                     .into_iter()
