@@ -66,39 +66,42 @@ fn is_api_path(path: &str) -> bool {
         || path.starts_with("/gemini/")
 }
 
-/// Static assets and SPA fallback shared by desktop and production servers.
-fn frontend_files(static_path: &Path) -> fs::Files {
-    let index_file = static_path.join("index.html");
+pub(super) fn static_files(static_path: &Path) -> fs::Files {
     fs::Files::new("/", static_path)
         .index_file("index.html")
         .prefer_utf8(true)
         .disable_content_disposition()
-        .default_handler(fn_service(move |req: ServiceRequest| {
-            let index_file = index_file.clone();
-            async move {
-                if is_api_path(req.path()) {
-                    return Ok(ServiceResponse::new(
-                        req.into_parts().0,
-                        HttpResponse::NotFound().finish(),
-                    ));
-                }
-
-                let (http_req, _) = req.into_parts();
-                match fs::NamedFile::open(index_file) {
-                    Ok(file) => Ok(ServiceResponse::new(
-                        http_req.clone(),
-                        file.into_response(&http_req),
-                    )),
-                    Err(_) => Ok(ServiceResponse::new(
-                        http_req,
-                        HttpResponse::NotFound().finish(),
-                    )),
-                }
-            }
-        }))
 }
 
-fn canonicalize_static_dir(path: &Path) -> Result<PathBuf, String> {
+/// Desktop and standalone frontends also serve the SPA for deep links.
+fn frontend_files(static_path: &Path) -> fs::Files {
+    let index_file = static_path.join("index.html");
+    static_files(static_path).default_handler(fn_service(move |req: ServiceRequest| {
+        let index_file = index_file.clone();
+        async move {
+            if is_api_path(req.path()) {
+                return Ok(ServiceResponse::new(
+                    req.into_parts().0,
+                    HttpResponse::NotFound().finish(),
+                ));
+            }
+
+            let (http_req, _) = req.into_parts();
+            match fs::NamedFile::open(index_file) {
+                Ok(file) => Ok(ServiceResponse::new(
+                    http_req.clone(),
+                    file.into_response(&http_req),
+                )),
+                Err(_) => Ok(ServiceResponse::new(
+                    http_req,
+                    HttpResponse::NotFound().finish(),
+                )),
+            }
+        }
+    }))
+}
+
+pub(super) fn canonicalize_static_dir(path: &Path) -> Result<PathBuf, String> {
     let canonicalized = path
         .canonicalize()
         .map_err(|e| format!("Static directory not found: {:?}: {}", path, e))?;

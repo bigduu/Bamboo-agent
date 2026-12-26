@@ -1,10 +1,10 @@
 use std::path::PathBuf;
 
-use actix_files as fs;
 use actix_web::{web, App};
 use tokio::sync::oneshot;
 use tracing::{error, info};
 
+use super::entrypoints::{canonicalize_static_dir, static_files};
 use super::h1::build_h1_server;
 use super::listeners::{build_resolved_listeners, DEFAULT_WORKER_COUNT};
 use super::tls::build_rustls_config;
@@ -173,15 +173,7 @@ impl WebService {
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         self.port = port;
 
-        let static_dir = static_dir
-            .canonicalize()
-            .map_err(|e| format!("Static directory not found: {:?}: {}", static_dir, e))?;
-        if !static_dir.is_dir() {
-            return Err(format!(
-                "Static path is not a directory: {}",
-                static_dir.display()
-            ));
-        }
+        let static_dir = canonicalize_static_dir(&static_dir)?;
 
         let app_state = AppState::new(self.bamboo_home_dir.clone())
             .await
@@ -219,13 +211,7 @@ impl WebService {
                 crate::config::add_asset_cache_headers,
             ))
             .configure(configure_routes_with_rate_limiting)
-            .service(
-                fs::Files::new("/", static_dir.clone())
-                    .index_file("index.html")
-                    .prefer_utf8(true)
-                    .disable_content_disposition()
-                    .disable_content_disposition(),
-            )
+            .service(static_files(&static_dir))
         };
 
         // Fail-fast: build the rustls config before binding; `None` → unchanged
