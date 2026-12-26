@@ -4,11 +4,11 @@ use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 mod chat_input;
-mod chat_retry;
 mod events;
 mod output_limit;
 mod prompt_lines;
 mod single_answer;
+mod stream_retry;
 mod usage;
 
 pub use chat_input::ChatInput;
@@ -51,7 +51,7 @@ struct CompletionDiagnosticState {
     finish_reason: Option<&'static str>,
     messages_stopped: bool,
     provider_tool_seen: bool,
-    chat_retry_block: Option<&'static str>,
+    replay: stream_retry::Replay,
     responses_incomplete_with_client_items_only: bool,
     response_progress_seen: bool,
     repeated_reasoning_tokens: u64,

@@ -15,6 +15,8 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Let the browser tool run a separate temporary Chromium process with its own tabs and login state (#4498).
+
 - Validate up to five reviewed, non-overlapping dev PRs in one integration PR and show the member commits in the release source.
 
 - Require queue admission for dev pull requests and bind it to the reviewed head, dev revision, and CI attempt.
@@ -33,7 +35,7 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Fixed
 
-- Preserve the dev queue position during review of a newly synchronized PR.
+- Keep a synchronized dev PR at the front during review and through long CI runs once reviewed.
 
 - Explain MCP initialization failures with bounded, credential-free diagnostics
   and distinguish partial runtime reloads from pre-commit rejection (#4230).

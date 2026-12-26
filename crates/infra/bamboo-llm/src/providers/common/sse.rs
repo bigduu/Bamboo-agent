@@ -90,8 +90,14 @@ where
     let raw_body_activity = Arc::new(AtomicBool::new(false));
     let observed_activity = Arc::clone(&raw_body_activity);
     let mut remaining = crate::work_text::active().then_some(crate::work_text::MAX_BODY_BYTES);
+    let transport = completion.clone();
     let observed_body = response.bytes_stream().map(move |result| {
-        let bytes = result.map_err(std::io::Error::other)?;
+        let bytes = result.map_err(|error| {
+            if let Some(diagnostics) = &transport {
+                diagnostics.observe_body_error(&error);
+            }
+            std::io::Error::other(error)
+        })?;
         if let Some(remaining) = &mut remaining {
             *remaining = remaining.checked_sub(bytes.len()).ok_or_else(|| {
                 std::io::Error::other("Work text response exceeded its byte limit")
@@ -247,6 +253,46 @@ mod tests {
                 .body(body)
                 .expect("http response"),
         )
+    }
+
+    #[tokio::test]
+    async fn truncated_http_body_preserves_disconnect_before_error_formatting() {
+        use crate::provider::{scope_completion_diagnostics, CompletionDiagnostics};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(socket.read_u8().await.unwrap());
+            }
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 500\r\n\r\nevent: ping\ndata: {}\n\n").await.unwrap();
+        });
+        let diagnostics =
+            CompletionDiagnostics::for_agent_round(None).with_private_stream_retry(true);
+        let response = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap();
+        let stream = scope_completion_diagnostics(diagnostics.clone(), async {
+            llm_stream_from_sse_multi(response, |_, _| Ok(Vec::new()))
+        })
+        .await;
+        let error = stream
+            .filter_map(|chunk| async move { chunk.err() })
+            .boxed()
+            .next()
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert!(error.is_stream_disconnect(Some(&diagnostics)));
+        assert!(!error.is_stream_disconnect(None));
     }
 
     #[test]

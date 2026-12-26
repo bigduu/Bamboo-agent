@@ -326,10 +326,12 @@ fn download_request(args: &Value, epoch: u64) -> Result<Value, ToolError> {
             "browser download accepts only a CSS selector and expected_epoch".into(),
         )
     })?;
-    if fields
-        .keys()
-        .any(|key| !matches!(key.as_str(), "action" | "selector" | "expected_epoch"))
-    {
+    if fields.keys().any(|key| {
+        !matches!(
+            key.as_str(),
+            "action" | "instance" | "selector" | "expected_epoch"
+        )
+    }) {
         return Err(ToolError::InvalidArguments(
             "browser download accepts only a CSS selector and expected_epoch".into(),
         ));
@@ -380,14 +382,15 @@ impl Tool for BrowserTool {
     }
 
     fn description(&self) -> &str {
-        "Default for web navigation and page interaction in this chat's built-in workbench browser. Start with tabs to check the current page and page_epoch. Chats normally reuse one account browser and persistent site storage, with separate owned tabs; this is shared login state, not security isolation. A clean mode selected for this chat uses a fresh temporary context. Native desktop views follow the window size and support verified downloads up to 256 KiB. Automatic tool open preserves the chat's active mode. List, create, activate or close tabs; read the active tab's DOM snapshot or screenshot; navigate, use history, resize the viewport, click, hover, drag, fill or press a target, select native HTML options, set one in-memory file input, type into the focused element, scroll, or download one file through a CSS selector. set_file_input requires a CSS selector, basename filename, MIME type and strict base64 bytes of at most 1 MiB; it never reads a local path. Download resolves an actionable main-frame CSS <a href> in the shared page, then follows its direct HTTP(S) link from a script-free private page in the same BrowserContext; it does not run the source page's onclick/JavaScript or change shared tabs. It returns at most 256 KiB as Base64 with filename, byte_count and SHA-256. It accepts up to five verifiable HTTP(S) redirects (301, 302, 303, 307, 308) in the same private main frame; URL credentials and HTTPS-to-HTTP downgrade are rejected. A selected element without a direct href may return one Blob created and activated inside its direct synchronous click handler; delegated, delayed/async, or ambiguous script downloads fail closed. Unverifiable redirect chains, final HTML/Refresh responses, sites requiring Referer or enforcing CSP sandbox, and pages with unverified response provenance (including some popups) return download_unverifiable. It cannot fetch an arbitrary URL or save to a chosen path. Hover accepts a CSS selector or viewport x/y; drag accepts source_selector/target_selector or x/y/to_x/to_y. A page handler may navigate during hover or drag and advance page_epoch; use the returned state before the next action. A page JavaScript dialog appears as pending_dialog in the action result or tabs state; answer its exact dialog_id and page_epoch with dialog_respond before another mutation. Snapshot [ref=e...] markers are not stable locators; use a target or CSS selector. The tabs belong to the current chat session; no session ID argument is accepted. Take a snapshot and pass its page_epoch before interacting with a previously seen view."
+        "Operate this chat's workbench by default. For a separate temporary Chromium process, pass instance=isolated on EVERY call, including tabs and close_isolated. One active isolated browser per account. It never shares workbench tabs or logins. Omit profile_mode for isolated calls. Use its own page_epoch. Start with tabs to check the current page and page_epoch. Chats normally reuse one account browser and persistent site storage, with separate owned tabs; this is shared login state, not security isolation. A clean mode selected for this chat uses a fresh temporary context. Native desktop views follow the window size and support verified downloads up to 256 KiB. Automatic tool open preserves the chat's active mode. List, create, activate or close tabs; read the active tab's DOM snapshot or screenshot; navigate, use history, resize the viewport, click, hover, drag, fill or press a target, select native HTML options, set one in-memory file input, type into the focused element, scroll, or download one file through a CSS selector. set_file_input requires a CSS selector, basename filename, MIME type and strict base64 bytes of at most 1 MiB; it never reads a local path. Download resolves an actionable main-frame CSS <a href> in the shared page, then follows its direct HTTP(S) link from a script-free private page in the same BrowserContext; it does not run the source page's onclick/JavaScript or change shared tabs. It returns at most 256 KiB as Base64 with filename, byte_count and SHA-256. It accepts up to five verifiable HTTP(S) redirects (301, 302, 303, 307, 308) in the same private main frame; URL credentials and HTTPS-to-HTTP downgrade are rejected. A selected element without a direct href may return one Blob created and activated inside its direct synchronous click handler; delegated, delayed/async, or ambiguous script downloads fail closed. Unverifiable redirect chains, final HTML/Refresh responses, sites requiring Referer or enforcing CSP sandbox, and pages with unverified response provenance (including some popups) return download_unverifiable. It cannot fetch an arbitrary URL or save to a chosen path. Hover accepts a CSS selector or viewport x/y; drag accepts source_selector/target_selector or x/y/to_x/to_y. A page handler may navigate during hover or drag and advance page_epoch; use the returned state before the next action. A page JavaScript dialog appears as pending_dialog in the action result or tabs state; answer its exact dialog_id and page_epoch with dialog_respond before another mutation. Snapshot [ref=e...] markers are not stable locators; use a target or CSS selector. The tabs belong to the current chat session; no session ID argument is accepted. Take a snapshot and pass its page_epoch before interacting with a previously seen view."
     }
 
     fn parameters_schema(&self) -> Value {
         json!({
             "type":"object",
             "properties": {
-                "action":{"type":"string","enum":["tabs","new_tab","activate_tab","close_tab","navigate","history","viewport","snapshot","click","click_at","hover","drag","fill","select_option","set_file_input","type","press","key","scroll","download","screenshot","dialog_respond"]},
+                "instance":{"type":"string","enum":["isolated"],"description":"Optional. Omit for the workbench. Use isolated on every call for the independent browser."},
+                "action":{"type":"string","enum":["tabs","close_isolated","new_tab","activate_tab","close_tab","navigate","history","viewport","snapshot","click","click_at","hover","drag","fill","select_option","set_file_input","type","press","key","scroll","download","screenshot","dialog_respond"]},
                 "profile_mode":{"type":"string","enum":["shared","clean"],"description":"Optional with tabs only. Omit for the shared default on a new scope or to preserve an active scope. Request clean explicitly only when a fresh session without shared site state is needed. An active scope must be closed in the workbench before switching; unsupported shared never becomes clean automatically."},
                 "tab_id":{"type":"string","description":"Opaque tab ID from tabs/state; required for activate_tab and close_tab"},
                 "dialog_id":{"type":"string","description":"Opaque pending_dialog ID from this chat; required for dialog_respond"},
@@ -413,7 +416,7 @@ impl Tool for BrowserTool {
                 "button":{"type":"string","enum":["left","right","middle"],"description":"Mouse button for click_at or coordinate drag; defaults to left"},
                 "delta_x":{"type":"number"},
                 "delta_y":{"type":"number"},
-                "expected_epoch":{"type":"integer","description":"Required for new_tab/activate_tab/close_tab/history/viewport/click/click_at/hover/drag/fill/select_option/set_file_input/type/press/key/scroll/download/dialog_respond: page_epoch from a prior snapshot or action result; rejects stale actions"},
+                "expected_epoch":{"type":"integer","description":"Required for close_isolated/new_tab/activate_tab/close_tab/history/viewport/click/click_at/hover/drag/fill/select_option/set_file_input/type/press/key/scroll/download/dialog_respond: page_epoch from a prior snapshot or action result; rejects stale actions"},
                 "include_html":{"type":"boolean","description":"Include bounded raw HTML in snapshot output"}
             },
             "required":["action"],
@@ -441,6 +444,10 @@ impl Tool for BrowserTool {
         let session_id = ctx
             .session_id()
             .ok_or_else(|| ToolError::Execution("browser requires a chat session".into()))?;
+        let isolated = bamboo_tools::permission::tool_permissions::isolated_browser_request(&args)
+            .map_err(|_| {
+                ToolError::InvalidArguments("invalid browser instance or page epoch".into())
+            })?;
         let action = text_arg(&args, "action")?;
         if action != "set_file_input" && args.get("data_base64").is_some() {
             return Err(ToolError::InvalidArguments(
@@ -486,9 +493,28 @@ impl Tool for BrowserTool {
                 ToolError::InvalidArguments("invalid browser in-memory file input".into())
             })?;
         }
-        let state = self
+        if action == "close_isolated" {
+            let epoch = args
+                .get("expected_epoch")
+                .and_then(Value::as_u64)
+                .filter(|_| isolated)
+                .ok_or_else(|| {
+                    ToolError::InvalidArguments(
+                        "close_isolated requires instance=isolated and expected_epoch".into(),
+                    )
+                })?;
+            self.browser
+                .close_isolated(session_id, epoch)
+                .await
+                .map_err(browser_error)?;
+            return Ok(ToolOutcome::Completed(ToolResult::text(
+                true,
+                "Isolated browser closed",
+            )));
+        }
+        let (target, state) = self
             .browser
-            .open_with_mode(session_id, profile_mode_arg(&args)?)
+            .tool_target(session_id, isolated, profile_mode_arg(&args)?)
             .await
             .map_err(browser_error)?;
         let epoch = args
@@ -498,43 +524,43 @@ impl Tool for BrowserTool {
             .ok_or_else(|| ToolError::Execution("browser page epoch missing".into()))?;
         let mut result = match action {
             "tabs" => state,
-            "new_tab" => self.browser.command(session_id, "tab_create", json!({"expected_epoch":epoch})).await.map_err(browser_error)?,
-            "activate_tab" => self.browser.command(session_id, "tab_activate", json!({"tab_id":tab_id_arg(&args)?,"expected_epoch":epoch})).await.map_err(browser_error)?,
-            "close_tab" => self.browser.command(session_id, "tab_close", json!({"tab_id":tab_id_arg(&args)?,"expected_epoch":epoch})).await.map_err(browser_error)?,
+            "new_tab" => target.command("tab_create", json!({"expected_epoch":epoch})).await.map_err(browser_error)?,
+            "activate_tab" => target.command("tab_activate", json!({"tab_id":tab_id_arg(&args)?,"expected_epoch":epoch})).await.map_err(browser_error)?,
+            "close_tab" => target.command("tab_close", json!({"tab_id":tab_id_arg(&args)?,"expected_epoch":epoch})).await.map_err(browser_error)?,
             "navigate" => {
                 let url = text_arg(&args, "url")?;
                 let parsed = url::Url::parse(url).map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
                 if !matches!(parsed.scheme(), "http" | "https") || !parsed.username().is_empty() || parsed.password().is_some() {
                     return Err(ToolError::InvalidArguments("browser requires an http(s) URL without credentials".into()));
                 }
-                self.browser.command(session_id, "navigate", json!({"url":parsed.as_str(),"expected_epoch":epoch})).await.map_err(browser_error)?
+                target.command("navigate", json!({"url":parsed.as_str(),"expected_epoch":epoch})).await.map_err(browser_error)?
             }
             "history" => {
                 let direction = text_arg(&args, "direction")?;
                 if !matches!(direction, "back" | "forward" | "reload") {
                     return Err(ToolError::InvalidArguments("browser history direction must be back, forward, or reload".into()));
                 }
-                self.browser.command(session_id, "history", json!({"direction":direction,"expected_epoch":epoch})).await.map_err(browser_error)?
+                target.command("history", json!({"direction":direction,"expected_epoch":epoch})).await.map_err(browser_error)?
             }
-            "viewport" => self.browser.command(session_id, "viewport", json!({
+            "viewport" => target.command("viewport", json!({
                 "width":viewport_arg(&args,"width",320,u64::from(MAX_VIEWPORT_AXIS))?,
                 "height":viewport_arg(&args,"height",240,u64::from(MAX_VIEWPORT_AXIS))?,
                 "expected_epoch":epoch,
             })).await.map_err(browser_error)?,
-            "click" => self.browser.command(session_id, "click_selector", locator_request(&args, epoch, false)?).await.map_err(browser_error)?,
-            "click_at" | "type" | "key" => self.browser.command(session_id, "input", input_request(action, &args, epoch)?).await.map_err(browser_error)?,
+            "click" => target.command("click_selector", locator_request(&args, epoch, false)?).await.map_err(browser_error)?,
+            "click_at" | "type" | "key" => target.command("input", input_request(action, &args, epoch)?).await.map_err(browser_error)?,
             "hover" | "drag" => {
                 let (command, request) = pointer_request(action, &args, epoch)?;
-                self.browser.command(session_id, command, request).await.map_err(browser_error)?
+                target.command(command, request).await.map_err(browser_error)?
             },
             "fill" => {
                 let mut request = locator_request(&args, epoch, false)?;
                 request["text"] = json!(args.get("text").and_then(Value::as_str).ok_or_else(|| ToolError::InvalidArguments("browser requires text for fill".into()))?);
-                self.browser.command(session_id, "fill_selector", request).await.map_err(browser_error)?
+                target.command("fill_selector", request).await.map_err(browser_error)?
             },
-            "select_option" => self.browser.command(session_id, "select_option", select_option_request(&args, epoch)?).await.map_err(browser_error)?,
-            "download" => self.browser.command(session_id, "download", download_request(&args, epoch)?).await.map_err(browser_error)?,
-            "set_file_input" => self.browser.command(session_id, "set_file_input", json!({
+            "select_option" => target.command("select_option", select_option_request(&args, epoch)?).await.map_err(browser_error)?,
+            "download" => target.command("download", download_request(&args, epoch)?).await.map_err(browser_error)?,
+            "set_file_input" => target.command("set_file_input", json!({
                 "selector":args["selector"],
                 "filename":args["filename"],
                 "mime_type":args["mime_type"],
@@ -544,13 +570,16 @@ impl Tool for BrowserTool {
             "press" => {
                 let mut request = locator_request(&args, epoch, true)?;
                 request["key"] = json!(text_arg(&args,"key")?);
-                self.browser.command(session_id, "press_selector", request).await.map_err(browser_error)?
+                target.command("press_selector", request).await.map_err(browser_error)?
             },
-            "scroll" => self.browser.command(session_id, "input", json!({"kind":"scroll","x":args.get("x").and_then(Value::as_f64).unwrap_or(500.0),"y":args.get("y").and_then(Value::as_f64).unwrap_or(360.0),"delta_x":args.get("delta_x").and_then(Value::as_f64).unwrap_or(0.0),"delta_y":args.get("delta_y").and_then(Value::as_f64).unwrap_or(500.0),"expected_epoch":epoch})).await.map_err(browser_error)?,
-            "dialog_respond" => self.browser.command(session_id, "dialog_respond", dialog_response_args(&args, epoch)?).await.map_err(browser_error)?,
+            "scroll" => target.command("input", json!({"kind":"scroll","x":args.get("x").and_then(Value::as_f64).unwrap_or(500.0),"y":args.get("y").and_then(Value::as_f64).unwrap_or(360.0),"delta_x":args.get("delta_x").and_then(Value::as_f64).unwrap_or(0.0),"delta_y":args.get("delta_y").and_then(Value::as_f64).unwrap_or(500.0),"expected_epoch":epoch})).await.map_err(browser_error)?,
+            "dialog_respond" => target.command("dialog_respond", dialog_response_args(&args, epoch)?).await.map_err(browser_error)?,
             "snapshot" => {
-                let dom = self.browser.command(session_id, "dom", json!({})).await.map_err(browser_error)?;
+                let dom = target.command("dom", json!({})).await.map_err(browser_error)?;
                 let mut text = format!("page_epoch: {}\nactive_tab_id: {}\nurl: {}\ntitle: {}\n\n{}", dom["page_epoch"], dom["active_tab_id"].as_str().unwrap_or(""), dom["url"].as_str().unwrap_or(""), dom["title"].as_str().unwrap_or(""), dom["snapshot"].as_str().unwrap_or(""));
+                if isolated {
+                    text.insert_str(0, "instance: isolated\n");
+                }
                 if args.get("include_html").and_then(Value::as_bool) == Some(true) {
                     text.push_str("\n\nHTML:\n");
                     text.push_str(dom["html"].as_str().unwrap_or(""));
@@ -558,11 +587,11 @@ impl Tool for BrowserTool {
                 return Ok(ToolOutcome::Completed(ToolResult::text(true, text)));
             }
             "screenshot" => {
-                let image = self.browser.command(session_id, "screenshot", json!({})).await.map_err(browser_error)?;
+                let image = target.command("screenshot", json!({})).await.map_err(browser_error)?;
                 let data = image.get("data").and_then(Value::as_str).ok_or_else(|| ToolError::Execution("browser screenshot missing data".into()))?;
                 return Ok(ToolOutcome::Completed(ToolResult {
                     success: true,
-                    result: format!("Screenshot of {} (tab {}, page_epoch {})", image["url"].as_str().unwrap_or(""), image["active_tab_id"].as_str().unwrap_or(""), image["page_epoch"]),
+                    result: format!("{}Screenshot of {} (tab {}, page_epoch {})", if isolated { "Isolated browser · " } else { "" }, image["url"].as_str().unwrap_or(""), image["active_tab_id"].as_str().unwrap_or(""), image["page_epoch"]),
                     display_preference: None,
                     images: vec![ToolResultImage { mime_type: "image/jpeg".into(), data: data.into() }],
                 }));
@@ -572,6 +601,9 @@ impl Tool for BrowserTool {
         // Desktop compositor metadata is never a model-facing target.
         if let Some(state) = result.as_object_mut() {
             state.remove("native_view_id");
+            if isolated {
+                state.insert("instance".to_string(), json!("isolated"));
+            }
         }
         Ok(ToolOutcome::Completed(ToolResult::text(
             true,

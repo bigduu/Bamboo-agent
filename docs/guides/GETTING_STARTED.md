@@ -506,14 +506,16 @@ compares the entire copy with the source bytes before publication. A mismatch
 stops admission. A byte match establishes only that the checkpoint was
 copied intact. Check the content before relying on a recovered draft.
 
-A time-limited ordinary headless Chat turn can reserve a second attempt
-when only transport heartbeats arrive before the first semantic deadline.
-It shares one replacement allowance with recovery after a transient stream
-disconnect. Ordinary interactive Chat also supports disconnect recovery.
+An ordinary interactive or headless turn can replace a disconnected stream
+once before the answer starts. Chat Completions, Responses, Messages and
+Gemini share that policy. A time-limited headless turn can also spend the
+same allowance when only heartbeats arrive before the first semantic deadline.
 While Bamboo buffers initial reasoning, empty reasoning events signal activity.
 A retry discards unpublished reasoning and unexecuted indexed function
 arguments, keeping completed tool results. Answer text, provider-side
-actions and stateful continuations close the retry window.
+actions and stateful continuations close the retry window. A response ID
+alone does not start an answer. An earlier HTTP retry or compatibility
+fallback uses up the opportunity to replace a stream.
 A gateway error type or a 5xx code alone cannot trigger a retry. The
 consumer must also recognize a disconnect and the request must still
 have its original retry allowance. A denial for a recognized disconnect

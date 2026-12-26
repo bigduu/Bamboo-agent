@@ -54,14 +54,6 @@ pub(in crate::providers) fn anthropic_response_stream(
             let mut state = parser_state
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if !state.response_started && event != "ping" {
-                // Even an empty block start commits this stream. It may have
-                // recorded provider state before emitting a normalized chunk.
-                state.response_started = true;
-                if event == "error" {
-                    state.opening_error = stream_retry::transient_status(data);
-                }
-            }
             parse_anthropic_sse_event_multi(&mut state, event, data)
         });
     finish_anthropic_stream(stream, state)
@@ -176,6 +168,9 @@ fn parse_event(
     data: &str,
     capture_native: bool,
 ) -> Result<Option<LLMChunk>> {
+    // Even an empty block start may commit provider state before a normalized chunk.
+    let opening = !state.response_started;
+    state.response_started |= event_type != "ping";
     match event_type {
         "message_start" | "message_delta" => Ok(state.usage_snapshot.message_event(
             event_type,
@@ -213,7 +208,16 @@ fn parse_event(
             state.thinking.clear();
             Ok(Some(LLMChunk::Done))
         }
-        "error" => Err(LLMError::Api(format!("Anthropic error event: {data}"))),
+        "error" => {
+            let value = serde_json::from_str(data).unwrap_or(Value::Null);
+            if opening {
+                state.opening_error = stream_retry::transient_status(&value);
+            }
+            if let Some(diagnostics) = &state.completion_diagnostics {
+                diagnostics.observe_event(event_type, &value);
+            }
+            Err(LLMError::Api(format!("Anthropic error event: {data}")))
+        }
 
         "content_block_start" | "content_block_delta" | "content_block_stop" => {
             let value: Value = match serde_json::from_str(data) {
@@ -228,6 +232,9 @@ fn parse_event(
                     return Err(error.into());
                 }
             };
+            if let Some(diagnostics) = &state.completion_diagnostics {
+                diagnostics.observe_event(event_type, &value);
+            }
             if capture_native {
                 state.capture_block(event_type, &value);
             }
@@ -352,13 +359,6 @@ fn block_delta(
     v: &Value,
     payload_len: usize,
 ) -> Option<LLMChunk> {
-    if let Some(diagnostics) = state
-        .completion_diagnostics
-        .as_ref()
-        .filter(|diagnostics| diagnostics.observes_single_answer())
-    {
-        diagnostics.observe_event("content_block_delta", v);
-    }
     let delta = v.get("delta")?;
     let delta_type = delta
         .get("type")

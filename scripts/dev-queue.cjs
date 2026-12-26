@@ -87,7 +87,7 @@ function snapshot(response) {
       repo: owner, branch: pr.headRefName, head, draft: pr.isDraft,
       batch: batches.parse(pr.headRefName, commit?.message),
       reviewExpired: age >= reviewHoldMs,
-      freshSync: parents?.length === 2 && parents[1].oid === dev.target.oid && age >= 0 && age < reviewHoldMs,
+      syncedToDev: parents?.length === 2 && parents[1].oid === dev.target.oid && age >= 0,
       labels: complete(pr.labels).map((label) => label.name.toLowerCase()),
       unresolved: pr.reviewThreads?.pageInfo?.hasNextPage !== false ||
         !pr.reviewThreads.nodes?.every((thread) => thread.isResolved === true),
@@ -149,7 +149,9 @@ function classify(pr) {
   if (["FAILURE", "ERROR"].includes(pr.checks)) return skip("checks failed");
   if (pr.labels.includes("review:needed") || !pr.labels.includes("review:agent") ||
       ![null, "APPROVED"].includes(pr.review)) {
-    if (pr.freshSync && !pr.grant) return { action: "hold", reason: "awaiting review after dev sync" };
+    if (pr.syncedToDev && !pr.reviewExpired && !pr.grant) {
+      return { action: "hold", reason: "awaiting review after dev sync" };
+    }
     return skip("awaiting review");
   }
 
@@ -174,8 +176,11 @@ function classify(pr) {
 function selectQueue({ dev, prs }) {
   if (!sha.test(dev)) throw new Error("Missing or invalid dev SHA.");
   const priority = ["ready", "granted", "reserved", "admit", "validating", "hold", "sync", "skip"];
-  const rank = pr => priority.indexOf(pr.freshSync && ["hold", "validating", "admit"].includes(pr.action)
-    ? "reserved" : pr.action);
+  const rank = pr => {
+    const validating = pr.action === "validating" || pr.action === "admit";
+    const held = pr.action === "hold" && !pr.reviewExpired;
+    return priority.indexOf(pr.syncedToDev && (held || validating) ? "reserved" : pr.action);
+  };
   const sorted = prs.map((pr) => {
     if (!Number.isSafeInteger(pr.number) || pr.number < 1 || !sha.test(pr.head) ||
         !Number.isFinite(Date.parse(pr.createdAt))) throw new Error("Invalid PR identity.");

@@ -166,6 +166,8 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
     let home = tempfile::tempdir().unwrap();
     let hook_file = home.path().join("vertical-session-start");
     let mut config = bamboo_llm::Config::from_data_dir(Some(home.path().into()));
+    config.notifications.desktop.enabled = Some(false);
+    assert!(crate::notify_sinks::attempted_channels(&config, false, "run_failed").is_empty());
     config.provider = "anthropic".into();
     config.providers_mut().anthropic = Some(bamboo_config::AnthropicConfig {
         api_key: "fixture-key".into(),
@@ -264,9 +266,16 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
     let run_id = first["run_id"].as_str().unwrap().to_owned();
     if case.automatic_retry() {
         use bamboo_agent_core::AgentEvent;
+        let assert_no_failure = |event: &AgentEvent| {
+            assert!(!matches!(event, AgentEvent::Error { .. }));
+            assert!(
+                !matches!(event, AgentEvent::Notification { category, .. } if category == "run_failed")
+            );
+        };
         let wait = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 let event = events.recv().await.unwrap();
+                assert_no_failure(&event);
                 if let AgentEvent::UpstreamConnectionRetry {
                     run_id: ref observed,
                     waiting,
@@ -315,11 +324,13 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
         }
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
+                let event = events.recv().await.unwrap();
+                assert_no_failure(&event);
                 if let AgentEvent::UpstreamConnectionRetry {
                     run_id: observed,
                     waiting,
                     retry_at,
-                } = events.recv().await.unwrap()
+                } = event
                 {
                     assert_eq!(observed.as_deref(), Some(run_id.as_str()));
                     assert!(!waiting);
@@ -361,6 +372,28 @@ async fn run_live_retry_vertical(case: LiveVerticalCase) {
                 })
                 .await
                 .expect("the last failed attempt terminates the run");
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    let mut failed = false;
+                    loop {
+                        match events.recv().await.unwrap() {
+                            AgentEvent::Error { .. } => failed = true,
+                            AgentEvent::Notification {
+                                category,
+                                session_id,
+                                priority,
+                                ..
+                            } if category == "run_failed" => {
+                                assert!(failed, "failure notice preceded the terminal error");
+                                assert_eq!(session_id, id);
+                                assert_eq!(priority, "high");
+                                break;
+                            }
+                            _ => {}
+                        }
+                    }
+                })
+                .await
+                .expect("the terminal error reaches session subscribers as a failure notice");
             }
             _ => unreachable!(),
         }
