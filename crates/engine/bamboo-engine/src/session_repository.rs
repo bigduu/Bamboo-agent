@@ -861,7 +861,40 @@ fn root_authority_storage_preference(
         )
 }
 
+struct BoundRootTurn<'a> {
+    directory: &'a dyn bamboo_domain::ActorDirectoryPort,
+    owner: &'a bamboo_domain::RootActorRuntimeWrite,
+    inbox: Arc<dyn bamboo_domain::SessionInboxPort>,
+}
+
 impl SessionRepository {
+    fn bound_root_turn(
+        &self,
+        session: &Session,
+        storage: &Arc<dyn Storage>,
+        inbox: Arc<dyn bamboo_domain::SessionInboxPort>,
+        active_run_id: Option<&str>,
+    ) -> std::io::Result<Option<BoundRootTurn<'_>>> {
+        let Some((directory, owner)) = &self.root_actor_owner else {
+            return Ok(None);
+        };
+        if !Arc::ptr_eq(storage, &self.storage)
+            || self.root_inbox_receipt.is_some()
+            || crate::ticket_runtime::is_managed_work_root(session)
+            || session.id != owner.fence.actor_id
+            || session.created_at != owner.created_at
+            || active_run_id.is_some_and(|id| id != owner.fence.run_id)
+        {
+            return Ok(None);
+        }
+        let inbox = self.storage.bind_root_actor_inbox(owner, inbox)?;
+        Ok(Some(BoundRootTurn {
+            directory: directory.as_ref(),
+            owner,
+            inbox,
+        }))
+    }
+
     fn usage_owner(
         &self,
         session_id: &str,
@@ -1369,28 +1402,41 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
         inbox: Arc<dyn bamboo_domain::SessionInboxPort>,
         active_run_id: Option<&str>,
     ) -> std::io::Result<Option<Box<Session>>> {
-        let Some((directory, owner)) = &self.root_actor_owner else {
+        let Some(turn) = self.bound_root_turn(session, storage, inbox, active_run_id)? else {
             return Ok(None);
         };
-        if !Arc::ptr_eq(storage, &self.storage)
-            || self.root_inbox_receipt.is_some()
-            || crate::ticket_runtime::is_managed_work_root(session)
-            || session.id != owner.fence.actor_id
-            || session.created_at != owner.created_at
-            || active_run_id.is_some_and(|id| id != owner.fence.run_id)
-        {
-            return Ok(None);
-        }
-        let inbox = self.storage.bind_root_actor_inbox(owner, inbox)?;
-        let Some((entry, latest)) = directory
-            .observe_empty_root_turn(owner, inbox.as_ref())
+        let Some((entry, latest)) = turn
+            .directory
+            .observe_empty_root_turn(turn.owner, turn.inbox.as_ref())
             .await
             .map_err(std::io::Error::other)?
         else {
             return Ok(None);
         };
-        root_inbox::running_owner(entry, owner)?;
+        root_inbox::running_owner(entry, turn.owner)?;
         Ok(Some(latest))
+    }
+
+    async fn observe_root_turn_controls(
+        &self,
+        session: &Session,
+        storage: &Arc<dyn bamboo_domain::storage::Storage>,
+        inbox: Arc<dyn bamboo_domain::SessionInboxPort>,
+        active_run_id: Option<&str>,
+    ) -> std::io::Result<Option<bamboo_domain::RootTurnControls>> {
+        let Some(turn) = self.bound_root_turn(session, storage, inbox, active_run_id)? else {
+            return Ok(None);
+        };
+        let Some((entry, controls)) = turn
+            .directory
+            .observe_root_turn_controls(turn.owner, turn.inbox.as_ref())
+            .await
+            .map_err(std::io::Error::other)?
+        else {
+            return Ok(None);
+        };
+        root_inbox::running_owner(entry, turn.owner)?;
+        Ok(Some(controls))
     }
 
     async fn admit_root_inbox(
