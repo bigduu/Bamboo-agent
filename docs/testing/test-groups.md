@@ -1118,6 +1118,44 @@ transition or unrelated work retains the ordinary handling. A fresh
 built-in Read team may also overlap first installs and end the CLI idle
 grace after verified final persistence. See [plugin startup](../guides/PLUGINS.md).
 
+##### Compact Read reports and delivery receipts
+
+These same two commands exercise an additional Host check when the
+current human request explicitly asks two members to use only Read in
+parallel, then wait, and declares a one-line report template. For example,
+`Reply in one line PROOF=<filename>.csv:<result> with one integer`.
+The compact grammar supports an integer, a comma list of letters or
+letter/integer pairs. An explicit request for alphabetical order permits
+sorting. A member must have a matching assignment and a complete Read
+receipt for the current activation. Only unambiguous presentation changes
+are allowed. A wrong label, wrong filename, duplicate key, mixed list or
+partial output cannot be silently repaired. The check does not validate
+calculations. Follow-up tasks can depend on the original member's earlier
+answer. Ordinary prose and general structured reports keep their own paths.
+
+The parent binds each complete Read frame to its admitted source and
+dispatch. A short code after each frame must be echoed on a private first
+line in the final turn. The Host removes this line before publication.
+A missing or repeated code holds the draft back. Within the run budget
+the Host reloads the original admitted notices from the parent store and
+reissues unconfirmed ones once. When the header cannot identify a subset,
+all outstanding frames are reissued. This creates no new completion,
+Read, dispatch, or review credit. The codes detect lost or clipped frames.
+They do not authenticate a transport or rule out an interior edit that
+preserves a footer.
+
+Use the `delivery` block in the offline comparison alongside the usual
+accuracy and timing checks. Compare `raw_first` before Host formatting,
+`exact_validated` for exact saved reports with Host validation,
+`normalized` and `retried` for repairs, and `strict_confirmed` for tasks
+with both process success and verified wire receipts for every member.
+Budget-limited first streams can be empty. Missing observations stay
+visible in `raw_observed` versus `expected`. The proxy checks the final
+stream's codes and public answer against the transcript. The redelivery
+channel also requires the exact originally faulted notification in a later
+request, the same actor and notice ID, and an exact reply after a verified
+Read. No raw prompts, drafts, receipt IDs or codes are saved in the exports.
+
 #### Explicit review and return to the original worker
 
 For a single ordinary Root task, put a declaration on the first line

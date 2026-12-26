@@ -110,6 +110,14 @@ def pack(parts):
                     for p in parts) + b"data: [DONE]\n\n"
 
 
+def stream_text(parts):
+    return "".join(
+        fragment for p in parts for choice in p.get("choices", [])
+        if choice.get("index", 0) == 0
+        and isinstance((fragment := (choice.get("delta") or {}).get("content")), str)
+    )
+
+
 class RecoveryHandler(Handler):
     """Hold complete Root SSE turns in every arm. Pass other streams straight through."""
 
@@ -134,6 +142,11 @@ class RecoveryHandler(Handler):
         return body
 
     def relay(self, line):
+        if self.monitor is not None and line.startswith(b"data:"):
+            if len(self.monitor) + len(line) <= 256 * 1024:
+                self.monitor.extend(line)
+            else:
+                self.monitor = None
         if self.buffer is None:
             super().relay(line)
         else:
@@ -143,12 +156,20 @@ class RecoveryHandler(Handler):
         meter = self.server.meter
         probe = meter.probe
         self.buffer = bytearray() if self.is_root or self.capped else None
+        name = None if self.is_root or not message.get("tools") else last_read(message["messages"])
+        # Observe streamed bytes without changing when child replies reach Bamboo.
+        self.monitor = bytearray() if name and TASK.fullmatch(name) else None
         start = time.monotonic()
         if self.is_root:
             probe.root_turn(message["messages"])
         super().forward(index, message, body)
+        if self.monitor:
+            with meter.lock:
+                probe.member_streams[name].append(digest(stream_text(chunks(self.monitor)).strip()))
         if self.buffer is not None and self.buffer:
             parts = chunks(self.buffer)
+            if self.is_root:
+                probe.capture_receipt(parts)
             if self.capped:
                 probe.injected = any(c.get("finish_reason") == "length" for p in parts
                                      for c in p.get("choices", []))
@@ -212,6 +233,9 @@ class Probe:
         self.previous = []
         self.masked = set()
         self.after = set()
+        self.raw_answer = ""
+        self.member_streams = defaultdict(list)
+        self.fault_turns = 0
 
     def alter_notice(self, messages):
         if self.fault not in ("drop", "truncate"):
@@ -270,7 +294,12 @@ class Probe:
         self.review_seen |= any("Team review status" in str(m.get("content", ""))
                                 for m in messages if m.get("role") in ("system", "user"))
         if self.injected:
+            self.fault_turns += 1
             self.after.update(cid for cid, _, _ in calls(messages) if cid not in self.previous)
+
+    def capture_receipt(self, parts):
+        # Never export provider text. Confirmations must be present in the real SSE stream.
+        self.raw_answer = stream_text(parts)
 
     def prevented_dispatch(self, base, delta, guard_errors):
         """Require a rejection on the exact mutated call, not an unrelated tool error."""
@@ -299,6 +328,7 @@ class Probe:
         done = {e["child_session_id"] for e in events
                 if e["type"] == "sub_agent_completed" and e.get("status") == "completed"}
         owners, correct, delivered = defaultdict(set), defaultdict(set), defaultdict(dict)
+        formats = {}
         for child in (root / "children").glob("*"):
             actor = child.name
             if actor not in done:
@@ -318,8 +348,13 @@ class Probe:
                     if datetime.fromisoformat(reply["created_at"].replace("Z", "+00:00")) < reads[name]:
                         continue
                     correct[name].add(actor)
+                    validation = (reply.get("metadata") or {}).get("team_report")
+                    if isinstance(validation, dict):
+                        formats[name, actor] = {k: validation.get(k) is True for k in ("normalized", "retried")}
                     channel = delivery(messages, self.wire, actor, reply, sub, receipts, self.after,
-                                       self.fault in ("drop", "truncate") and name == self.target)
+                                       self.fault in ("drop", "truncate") and name == self.target,
+                                       original=self.original if self.fault_turns > 1 else None,
+                                       model_reply=self.raw_answer)
                     if channel:
                         delivered[name][actor] = channel
 
@@ -350,6 +385,10 @@ class Probe:
         distinct = len(set(required.values())) == 2 and all(required.values())
         return dict(
             exposed=exposed, leaked=self.leaked, redirected=redirected, masked_waits=len(self.masked),
+            raw_first={k: streams[0] == digest(expected[k]) for k, streams in self.member_streams.items()
+                       if k in expected and streams},
+            formats={k: formats[k, actor] for k, actor in required.items() if (k, actor) in formats},
+            **receipt_audit(messages, self.raw_answer),
             **(inline_summary(messages) if self.review else {}),
             prevented=prevented, review_read=audit_done, guard_errors=len(guard_errors),
             guard_hint=guard_hint, review_seen=self.review_seen, launch_count=len(set(launches.values())),
@@ -365,7 +404,31 @@ class Probe:
         )
 
 
-def delivery(messages, wire, actor, reply, sub, receipts, after, needs_repair):
+REISSUE = "Host redelivery from the admitted result. Replace the earlier fragment for this child.\n"
+CODE = re.compile(r"^RECEIPT ([0-9]{6})$", re.MULTILINE)
+
+
+def receipt_audit(messages, raw, required_id=None):
+    last = next((m for m in reversed(messages) if m.get("role") == "assistant"), {})
+    proof = (last.get("metadata") or {}).get("team_delivery") or {}
+    ids = proof.get("notice_ids") or []
+    frames = [m for m in messages if m.get("role") == "user" and m.get("id") in ids
+              and (m.get("metadata") or {}).get("runtime_kind") == "child_completion_resume"]
+    codes = [match[0] for m in frames if len(match := CODE.findall(m.get("content", ""))) == 1]
+    ack, _, answer = raw.strip().partition("\n")
+    parts = ack.split()
+    confirmed = (2 <= len(ids) <= 3 and len(set(ids)) == len(codes) == len(ids) == proof.get("confirmed")
+                 and [m["id"] for m in frames] == ids and (required_id is None or required_id in ids)
+                 and len(set(codes)) == len(codes) and parts[:1] == ["ACK"]
+                 and sorted(parts[1:]) == sorted(codes) and bool(answer.strip())
+                 and answer.strip() == last.get("content"))
+    return dict(receipt_active=bool(proof), confirmed=confirmed,
+                receipt_count=len(codes) if confirmed else 0,
+                redeliveries=sum((m.get("metadata") or {}).get("runtime_kind") == "child_result_redelivery"
+                                 for m in messages))
+
+
+def delivery(messages, wire, actor, reply, sub, receipts, after, needs_repair, *, original=None, model_reply=""):
     value = reply["content"].strip()
     notices = {m["content"] for m in wire if m.get("role") == "user" and isinstance(m.get("content"), str)}
     for msg in messages:
@@ -373,7 +436,7 @@ def delivery(messages, wire, actor, reply, sub, receipts, after, needs_repair):
         text = msg.get("content")
         if (msg.get("role") != "user" or meta.get("runtime_kind") != "child_completion_resume"
                 or meta.get("child_session_id") != actor or meta.get("child_status") != "completed"
-                or meta.get("child_final_response_included") is not True or text not in notices
+                or meta.get("child_final_response_included") is not True or not isinstance(text, str)
                 or not text.startswith(f"Runtime notification: child session \x60{actor}\x60")):
             continue
         body = text.partition("\n\n")[2].removeprefix("Child typed result:\n")
@@ -387,7 +450,17 @@ def delivery(messages, wire, actor, reply, sub, receipts, after, needs_repair):
         if raw is None and body.startswith("Child final response:\n"):
             raw = body.split("\n", 1)[1].split("\n\n", 1)[0]
         if isinstance(raw, str) and raw.strip() == value:
-            return "notice"
+            if text in notices:
+                return "notice"
+            # A second, separately delivered copy must be identical to the entire
+            # original notice that the proxy actually removed or truncated.
+            if (needs_repair and original == digest(text) and REISSUE + text in notices
+                    and msg.get("id") and receipt_audit(messages, model_reply, msg["id"])["confirmed"] and any(
+                        m.get("role") == "user" and m.get("content") == REISSUE + text
+                        and (meta2 := m.get("metadata") or {}).get("runtime_kind") == "child_result_redelivery"
+                        and meta2.get("original_notice_id") == msg["id"] and meta2.get("child_session_id") == actor
+                        for m in messages)):
+                return "redelivery"
 
     for m in wire:
         if m.get("role") != "tool":

@@ -48,12 +48,20 @@ pub(super) struct ReadAssignment {
 /// replies or the member's account of the task. Once a member has accepted
 /// inbox input, its original launch is no longer proof of the assignment.
 pub(super) fn read_assignment(parent: &Session, child: &Session) -> Option<ReadAssignment> {
+    assignment(parent, child, false)
+}
+
+pub(super) fn assignment(
+    parent: &Session,
+    child: &Session,
+    before_answer: bool,
+) -> Option<ReadAssignment> {
     let messages = current_request(parent);
     if let Some(id) = child
         .session_inbox_admission()
         .and_then(|state| state.latest_admitted_id())
     {
-        return admitted_assignment(parent, child, messages, id);
+        return admitted_assignment(parent, child, messages, id, before_answer);
     }
     if child.messages.iter().rev().take(HISTORY).any(|m| {
         m.metadata
@@ -78,8 +86,14 @@ fn admitted_assignment(
     child: &Session,
     messages: &[Message],
     id: &bamboo_domain::SessionMessageId,
+    before_answer: bool,
 ) -> Option<ReadAssignment> {
-    let [.., input, request, _, _] = child.messages.as_slice() else {
+    let history = if before_answer {
+        child.messages.as_slice()
+    } else {
+        child.messages.split_last()?.1
+    };
+    let [.., input, request, _] = history else {
         return None;
     };
     if input.id != id.as_str() || !complete(input) {

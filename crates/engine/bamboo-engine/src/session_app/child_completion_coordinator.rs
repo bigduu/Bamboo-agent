@@ -845,7 +845,12 @@ fn completed_child_notice(
                 && value["truncated"] != true
                 && value["child_text"].as_str() == answer
         });
-        return typed_child_notice(completion, remaining, value, evidence);
+        let framed = evidence.is_some();
+        let mut message = typed_child_notice(completion, remaining, value, evidence);
+        if framed {
+            super::child_session::delivery::frame(parent, &mut message);
+        }
+        return message;
     }
     if let Some(host) = read {
         // Preserve the original result in the envelope. Quote the reply on
@@ -856,7 +861,9 @@ fn completed_child_notice(
             "{}{RESULT_GUARD}\n\n{result}{RESULT_END}\n\n{hint}",
             child_resume_body(completion, remaining, None)
         );
-        plain_child_notice(completion, body, true)
+        let mut message = plain_child_notice(completion, body, true);
+        super::child_session::delivery::frame(parent, &mut message);
+        message
     } else {
         runtime_resume_message(completion, remaining, answer)
     }

@@ -5,6 +5,7 @@
 //!
 //! "Round" is kept only as a counter for metrics compatibility.
 
+use super::team_check::TeamCheck;
 use bamboo_domain::future::boxed_for_debug;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -4370,6 +4371,7 @@ async fn run_pipeline_inner(
     let mut worker_text_timeout_retried = false;
     let mut acceptance = super::acceptance::AcceptanceReview::new(session);
     let mut review_retried = false;
+    let mut report_retried = false;
     let mut disconnect_retried = false;
     let mut discovery_correction_used = false;
     let mut discovery_correction_pending = None;
@@ -4620,6 +4622,7 @@ async fn run_pipeline_inner(
             }
             acceptance = super::acceptance::AcceptanceReview::new(session);
             review_retried = false;
+            report_retried = false;
             tool_policy_guard.reset_observation_progress();
         }
         // Any intervening round breaks the streak, even one without tool calls.
@@ -4706,7 +4709,22 @@ async fn run_pipeline_inner(
         } else {
             None
         };
-        let acceptance_stage = if pending_review.is_some() {
+        let check_team = split_request.is_none()
+            && !max_rounds_summary_used
+            && !budget_summary_used
+            && !standalone_discovery
+            && !delivery.private_reply
+            && !delivery.pending()
+            && session.pending_question.is_none()
+            && config.paced_loop_turn.is_none()
+            && acceptance_stage != AcceptanceStage::Review;
+        let team_check =
+            if check_team && pending_review.is_none() && (!ordinary_root || delivery_eligible) {
+                TeamCheck::prepare(session, config, ordinary_root).await
+            } else {
+                None
+            };
+        let acceptance_stage = if pending_review.is_some() || team_check.is_some() {
             AcceptanceStage::Buffer
         } else {
             acceptance_stage
@@ -4721,21 +4739,28 @@ async fn run_pipeline_inner(
             _ => tool_policy_guard.feedback_for_next_round(quiet_poll_active, delivery_eligible),
         };
 
-        let report_hint = if delivery_eligible && turn_counter == 0 && !standalone_discovery {
+        let report_hint = if team_check.is_none()
+            && delivery_eligible
+            && turn_counter == 0
+            && !standalone_discovery
+        {
             crate::session_app::child_session::team_review::report_hint(session)
         } else {
             None
         };
-        let observation_progress_hint = if pending_review.is_some() || report_hint.is_some() {
-            let parts = [
-                pending_review.as_ref().map(|r| r.hint()),
-                report_hint.map(str::to_owned),
-                observation_progress_hint,
-            ];
-            Some(parts.into_iter().flatten().collect::<Vec<_>>().join("\n"))
-        } else {
-            observation_progress_hint
-        };
+        let protocol_hint = team_check.as_ref().map(|c| c.hint(report_retried));
+        let observation_progress_hint =
+            if pending_review.is_some() || report_hint.is_some() || protocol_hint.is_some() {
+                let parts = [
+                    protocol_hint,
+                    pending_review.as_ref().map(|r| r.hint()),
+                    report_hint.map(str::to_owned),
+                    observation_progress_hint,
+                ];
+                Some(parts.into_iter().flatten().collect::<Vec<_>>().join("\n"))
+            } else {
+                observation_progress_hint
+            };
 
         // --- Task round state ---
         if let Some(ctx) = state.task_context.as_mut() {
@@ -5624,7 +5649,7 @@ async fn run_pipeline_inner(
                                 state.runtime_state.waiting_for_children.as_ref() == Some(wait)
                             });
                         if (inherited_untagged_wait || supervisor_reasoning_reply)
-                            && pending_review.is_none()
+                            && pending_review.is_none() && team_check.is_none()
                             && !delivery.private_reply
                         {
                             // This safety-net wait can also survive a real user
@@ -5733,6 +5758,36 @@ async fn run_pipeline_inner(
                     });
                     break;
                 }
+                // A failed transport check is provisional. Account for it once,
+                // then replay the exact admitted data without a new dispatch.
+                let mut team_proof = None;
+                if let Some(check) = &team_check {
+                    let draft = &stream_output.content;
+                    let Some((reply, proof)) = check.validate(draft, llm_output.output_truncated, report_retried) else {
+                        record_no_tool_calls_round_completed(
+                            state.metrics_collector.as_ref(), &round_id, &state.session_id,
+                            session, round_activity.token_usage(),
+                        );
+                        let room = config.run_budget.max_rounds
+                            .is_none_or(|max| turn_counter.saturating_add(1) < max);
+                        let extend = can_extend_ordinary_run(session, config, &state.runtime_state, turn_counter, 1);
+                        if cancel_token.is_cancelled() {
+                            terminal_error = Some(AgentError::Cancelled);
+                        } else if room && check.retry(session, config, draft, &mut report_retried, extend).await.is_some() {
+                            turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                        } else {
+                            terminal_error = Some(AgentError::Tool(check.error().into()));
+                        }
+                        break;
+                    };
+                    if reply != stream_output.content {
+                        stream_output.content = reply;
+                        stream_output.provider_transcript_items.clear();
+                        stream_output.reasoning_content.clear();
+                        stream_output.reasoning_signature = None;
+                    }
+                    team_proof = Some(proof);
+                }
                 // Terminal handling for a no-tool-calls round. The Gold
                 // goal-continuation gate is evaluated FIRST inside
                 // `handle_no_tool_calls`; the adversarial guardian review gate
@@ -5764,6 +5819,9 @@ async fn run_pipeline_inner(
                         .with_reasoning_signature(reasoning_signature),
                     stream_output.visible_message,
                 );
+                if let Some(proof) = team_proof {
+                    assistant.metadata = Some(proof);
+                }
                 // Preserve the provider stop reason on public worker answers too.
                 if !delivery.private_reply && llm_output.output_truncated {
                     assistant.metadata = Some(serde_json::json!({"output_truncated": true}));

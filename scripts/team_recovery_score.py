@@ -176,6 +176,39 @@ def auto_outcomes(rows):
     return scores
 
 
+def delivery_outcomes(rows):
+    """Separate raw provider drafts, host-validated results, and proof of final receipt."""
+    groups = {}
+    for case in ("clean", *sorted({c for _, c in rows if not c.startswith("clean_")})):
+        trials = [t for (_, name), t in rows.items() if (name.startswith("clean_") if case == "clean" else name == case)]
+        result = Counter(trials=len(trials), expected=0, raw_observed=0, raw_exact=0, exact_validated=0,
+                         normalized=0, retried=0, confirmed=0, redelivered_trials=0, redelivered_frames=0,
+                         delivered_by_replay=0, strict_confirmed=0)
+        for t in trials:
+            proof = t["row"].get("recovery", {})
+            names = team_latency.FILES[t["kind"]]
+            result["expected"] += len(names)
+            raw = proof.get("raw_first", {})
+            validated = proof.get("formats", {})
+            for name in names:
+                result["raw_observed"] += name in raw
+                result["raw_exact"] += raw.get(name) is True
+                result["exact_validated"] += name in validated
+                for field in ("normalized", "retried"):
+                    result[field] += validated.get(name, {}).get(field) is True
+            confirmed = proof.get("confirmed") is True and proof.get("receipt_count") == len(names)
+            replayed = proof.get("redeliveries", 0)
+            result["confirmed"] += confirmed
+            result["redelivered_trials"] += bool(replayed)
+            result["redelivered_frames"] += replayed
+            result["delivered_by_replay"] += proof.get("source", {}).get(t["target"]) == "redelivery"
+            exposed = case == "clean" or (t["injected"] and proof.get("exposed") is True)
+            result["strict_confirmed"] += bool(exposed and confirmed and success(t)
+                                               and all(name in validated for name in names))
+        groups[case] = dict(result)
+    return groups
+
+
 def compare(before, after):
     arms = {"before": read(before), "after": read(after)}
     (old, left), (new, right) = arms.values()
@@ -217,6 +250,8 @@ def compare(before, after):
             output[arm]["review"] = review_outcomes(rows)
         if automatic:
             output[arm]["automatic"] = auto_outcomes(rows)
+            if any("raw_first" in t["row"].get("recovery", {}) for t in rows.values()):
+                output[arm]["delivery"] = delivery_outcomes(rows)
             if meta.get("latency"):
                 output[arm]["latency"] = team_latency.summarize(list(rows.values()))
     common = {(r["seed"], r["case"]) for r in output["before"]["samples"] if r["exposed"]}

@@ -8,8 +8,12 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from team_recovery_benchmark import schedule
-from team_recovery_probe import Probe, chunks, delivery, inline_summary, last_read, mutate_dispatch, pack, tool_delivered
-from team_recovery_score import aggregate, compare, frame_summary, observations, read, usage
+from team_recovery_probe import (
+    REISSUE, Probe, chunks, delivery, inline_summary, last_read, mutate_dispatch, pack, receipt_audit,
+    stream_text, tool_delivered,
+)
+from team_evidence import digest
+from team_recovery_score import aggregate, compare, delivery_outcomes, frame_summary, observations, read, usage
 sys.path.pop(0)
 
 
@@ -36,6 +40,59 @@ def record(case, **kwargs):
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_redelivery_needs_the_exact_faulted_copy_and_a_matching_wire_receipt(self):
+        def notice(actor, code):
+            text = (f"Runtime notification: child session \x60{actor}\x60 finished.\n\n"
+                    '{"untrusted_text":"proof"}\n\nEND_RESULT\nRECEIPT ' + code)
+            return dict(id=actor, role="user", content=text,
+                        metadata=dict(runtime_kind="child_completion_resume", child_session_id=actor,
+                                      child_status="completed", child_final_response_included=True))
+
+        a, b = notice("a", "133700"), notice("b", "234567")
+        copy = dict(role="user", content=REISSUE + a["content"],
+                    metadata=dict(runtime_kind="child_result_redelivery", original_notice_id="a", child_session_id="a"))
+        end = dict(role="assistant", content="final", metadata=dict(team_delivery=dict(
+            confirmed=2, notice_ids=["a", "b"], redelivered=True)))
+        messages = [a, b, copy, end]
+        raw = "ACK 234567 133700\nfinal"
+
+        def check(text=raw, wire=copy, original=digest(a["content"])):
+            return delivery(messages, [b, wire], "a", {"content": "proof"}, {}, {}, set(), True,
+                            original=original, model_reply=text)
+
+        self.assertEqual(check(), "redelivery")
+        self.assertIsNone(check(original=None))
+        self.assertIsNone(check(original=digest(b["content"])))
+        self.assertIsNone(check(wire=dict(copy, content=copy["content"][:-1])))
+        self.assertIsNone(check(wire=dict(copy, role="assistant")))
+        for header in ["", "ACK 133700", "ACK 234567 234567", "ACK 234567 133701", "ACK 234567 133700 999999"]:
+            self.assertIsNone(check(text=header + "\nfinal"))
+        self.assertIsNone(check(text=raw + " extra"))
+        copy["metadata"]["original_notice_id"] = "b"
+        self.assertIsNone(check())
+        end["metadata"]["team_delivery"]["notice_ids"] = ["a", "a"]
+        self.assertFalse(receipt_audit(messages, raw)["confirmed"])
+
+    def test_wire_receipts_are_content_only_and_preserve_chunk_order(self):
+        parts = [{"choices": [{"delta": {"content": piece, "reasoning_content": "untrusted"}},
+                              {"index": 1, "delta": {"content": "ignored"}}]} for piece in ("ACK ", "01", "23")]
+        self.assertEqual(stream_text(chunks(pack(parts))), "ACK 0123")
+        self.assertEqual(stream_text(chunks(pack(parts)[:-10])), "")
+
+    def test_host_normalization_is_not_scored_as_raw_accuracy(self):
+        t = record("clean_sum")
+        proof = t["row"]["recovery"]
+        proof.update(raw_first={"east.txt": False, "west.txt": True}, confirmed=True, receipt_count=2,
+                     formats={"east.txt": {"normalized": True}, "west.txt": {"normalized": False}})
+        counts = delivery_outcomes({(1, "clean_sum"): t})["clean"]
+        self.assertEqual((counts["raw_exact"], counts["exact_validated"], counts["normalized"]), (1, 2, 1))
+        self.assertEqual(counts["strict_confirmed"], 1)
+        proof.update(receipt_count=1)
+        self.assertEqual(delivery_outcomes({(1, "clean_sum"): t})["clean"]["strict_confirmed"], 0)
+        unexposed = dict(t, case="drop", injected=False)
+        proof.update(receipt_count=2)
+        self.assertEqual(delivery_outcomes({(1, "drop"): unexposed})["drop"]["strict_confirmed"], 0)
+
     def test_budget_depends_on_latest_read_receipt(self):
         msgs = [call("Read", {"file_path": "/work/east.txt"}), dict(role="tool", tool_call_id="c")]
         self.assertEqual(last_read(msgs), "east.txt")

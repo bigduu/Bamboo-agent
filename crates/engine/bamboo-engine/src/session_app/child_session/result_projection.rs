@@ -87,11 +87,32 @@ fn read_before_answer(
     child: &Session,
     source: &crate::execution::ChildCompletionSource,
 ) -> Option<String> {
-    use super::super::child_completion_coordinator::READ_ACTIVATION;
     use bamboo_domain::Role;
     let [.., request, receipt, answer] = child.messages.as_slice() else {
         return None;
     };
+    (source.status == "completed"
+        && source.error_sha256.is_none()
+        && source.child_session_id == child.id
+        && source.parent_session_id == parent.id
+        && !source.activation_run_id.is_empty()
+        && answer.role == Role::Assistant
+        && answer.content.len() <= SHORT_ANSWER_BYTES
+        && source.result_message_id.as_ref() == Some(&answer.id)
+        && plain_child_report_message(answer))
+    .then_some(())?;
+    read_path(parent, child, request, receipt, &source.activation_run_id)
+}
+
+pub(super) fn read_path(
+    parent: &Session,
+    child: &Session,
+    request: &Message,
+    receipt: &Message,
+    run: &str,
+) -> Option<String> {
+    use super::super::child_completion_coordinator::READ_ACTIVATION;
+    use bamboo_domain::Role;
     let Some([call]) = request.tool_calls.as_deref() else {
         return None;
     };
@@ -103,11 +124,7 @@ fn read_before_answer(
     let Value::String(path) = args.get_mut("file_path")?.take() else {
         return None;
     };
-    (source.status == "completed"
-        && source.error_sha256.is_none()
-        && source.child_session_id == child.id
-        && source.parent_session_id == parent.id
-        && !source.activation_run_id.is_empty()
+    (!run.is_empty()
         && request.role == Role::Assistant
         && !call.id.is_empty()
         && !path.trim().is_empty()
@@ -126,8 +143,8 @@ fn read_before_answer(
         && receipt.tool_success == Some(true)
         && meta["tool_name"] == "Read"
         && meta["success"] == true
-        && meta[READ_ACTIVATION] == source.activation_run_id
-        && child.host_run_id() == Some(source.activation_run_id.as_str())
+        && meta[READ_ACTIVATION] == run
+        && child.host_run_id() == Some(run)
         && child.host_run_matches_launch()
         && !child.has_runtime_wait()
         && child.last_run_error().is_none()
@@ -135,10 +152,6 @@ fn read_before_answer(
         && [request, receipt].iter().all(|m| {
             !m.compressed && m.compressed_by_event_id.is_none() && m.compression_level == 0
         })
-        && answer.role == Role::Assistant
-        && answer.content.len() <= SHORT_ANSWER_BYTES
-        && source.result_message_id.as_ref() == Some(&answer.id)
-        && plain_child_report_message(answer)
         && bamboo_domain::SessionCallerReference::from(parent).is_ordinary_root()
         && !parent.is_project_manager_session()
         && observable_member(parent, child))

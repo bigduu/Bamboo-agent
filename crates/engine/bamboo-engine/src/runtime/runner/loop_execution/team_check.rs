@@ -1,0 +1,116 @@
+//! Provisional replies use the existing acceptance buffer. Check only public
+//! compact team turns, leaving the normal output-limit recovery path first.
+use crate::runtime::config::AgentLoopConfig;
+use crate::session_app::child_session::delivery::{Delivery, Report};
+use bamboo_domain::{Role, Session};
+use serde_json::{json, Value};
+
+pub(super) enum TeamCheck {
+    Member(Report),
+    Parent(Delivery),
+}
+
+impl TeamCheck {
+    pub(super) async fn prepare(
+        session: &Session,
+        config: &AgentLoopConfig,
+        root: bool,
+    ) -> Option<Self> {
+        if root {
+            return Delivery::current(session).map(Self::Parent);
+        }
+        // Avoid a parent snapshot on unrelated tool turns, managed workers,
+        // failed Reads and calls without a directly assigned file.
+        let receipt = session.messages.last()?;
+        if receipt.role != Role::Tool
+            || receipt.tool_success != Some(true)
+            || receipt.metadata.as_ref()?["tool_name"] != "Read"
+            || session.metadata.get("assignment_prompt")?.len() > 64 * 1024
+            || !matches!(
+                session.subagent_type().as_deref(),
+                Some("worker" | "explorer")
+            )
+            || config.loop_control.is_some()
+            || config.effective_counted_loop().is_some()
+            || config.guardian_active()
+            || config.goal_loop_active()
+            || config.host_gold_run.is_some()
+        {
+            return None;
+        }
+        let id = session.parent_session_id.as_deref()?;
+        let parent = config.storage.as_ref()?.load_session(id).await.ok()??;
+        Report::prepare(&parent, session).map(Self::Member)
+    }
+
+    pub(super) fn hint(&self, retried: bool) -> String {
+        match self {
+            Self::Member(report) if retried => {
+                format!("Previous draft failed the format check. {}", report.hint())
+            }
+            Self::Member(report) => report.hint(),
+            Self::Parent(check) => check.hint(),
+        }
+    }
+
+    pub(super) fn validate(
+        &self,
+        draft: &str,
+        truncated: bool,
+        retried: bool,
+    ) -> Option<(String, Value)> {
+        if truncated {
+            return None;
+        }
+        match self {
+            Self::Member(report) => {
+                let (text, proof) = report.validate(draft, retried)?;
+                Some((text, json!({"team_report":proof})))
+            }
+            Self::Parent(check) => {
+                let (text, proof) = check.validate(draft)?;
+                Some((text, json!({"team_delivery":proof})))
+            }
+        }
+    }
+
+    pub(super) fn error(&self) -> &'static str {
+        match self {
+            Self::Member(_) => "team_report: invalid or incomplete compact Read report",
+            Self::Parent(_) => "team_delivery: missing or invalid result receipts",
+        }
+    }
+
+    pub(super) async fn retry(
+        &self,
+        session: &mut Session,
+        config: &AgentLoopConfig,
+        draft: &str,
+        retried: &mut bool,
+        parent_can_extend: bool,
+    ) -> Option<()> {
+        if *retried || config.run_budget.max_total_tokens.is_some() {
+            return None;
+        }
+        if let Self::Parent(check) = self {
+            if !parent_can_extend {
+                return None;
+            }
+            let saved = config
+                .storage
+                .as_ref()?
+                .load_session(&session.id)
+                .await
+                .ok()??;
+            if saved.id != session.id || saved.created_at != session.created_at {
+                return None;
+            }
+            let reissues = check.replay(&saved, draft)?;
+            for m in reissues {
+                session.add_message(m);
+            }
+        }
+        *retried = true;
+        Some(())
+    }
+}

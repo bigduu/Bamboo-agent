@@ -552,3 +552,48 @@ fn matching_guidance_is_limited_to_keyed_joins_without_an_active_review() {
         base
     );
 }
+
+#[test]
+fn report_replay_requires_the_same_admitted_frame_and_cannot_satisfy_another_step() {
+    use crate::session_app::child_result_frame::{RESULT_END, RESULT_GUARD};
+    use crate::session_app::child_session::delivery::{frame, Delivery};
+    let mut parent = natural(
+        "请并行派出两名成员，再等待结果。每人只用 Read，只回复一行 CHECK=文件名.csv:结果，整数。",
+    );
+    dispatch(&mut parent, "first", "alpha", false);
+    dispatch(&mut parent, "second", "beta", false);
+    let mut codes = Vec::new();
+    for (actor, key) in [("alpha", 'a'), ("beta", 'b')] {
+        let mut m=Message::user(format!("Runtime notification: child session `{actor}` finished.{RESULT_GUARD}\n\n{{\"untrusted_text\":\"CHECK={actor}.csv:3\"}}{RESULT_END}"));
+        m.metadata = Some(
+            json!({"child_session_id":actor,"child_typed_result_included":true,
+                                      "child_completion_source_sha256":key.to_string().repeat(64)}),
+        );
+        frame(&parent, &mut m);
+        codes.push(m.content.rsplit_once("\nRECEIPT ").unwrap().1.to_owned());
+        let id = outcome_message(&mut parent, actor, key, false, &m.content);
+        assert!(Delivery::current(&parent).is_none());
+        parent.session_inbox_admission_mut().record(id, 1);
+    }
+    let check = Delivery::current(&parent).unwrap();
+    let partial = format!("ACK {}", codes[0]);
+    let full = format!("ACK {} {}\ncombined", codes[0], codes[1]);
+    assert!(check.validate(&partial).is_none());
+    assert_eq!(check.validate(&full).unwrap().0, "combined");
+    let mut stale = parent.clone();
+    stale.messages.last_mut().unwrap().content.pop();
+    assert!(check.replay(&stale, &partial).is_none());
+    stale = parent.clone();
+    stale.add_message(Message::user("another request"));
+    assert!(check.replay(&stale, &partial).is_none());
+    let replay = check.replay(&parent, &partial).unwrap();
+    assert_eq!(replay.len(), 1);
+    assert!(replay[0]
+        .content
+        .ends_with(&parent.messages.last().unwrap().content));
+    assert!(admitted_outcome(&parent, &replay[0]).is_none());
+    parent.add_message(replay.into_iter().next().unwrap());
+    let next = Delivery::current(&parent).unwrap();
+    assert!(next.replay(&parent, &partial).is_none());
+    assert_eq!(next.validate(&full).unwrap().1["redelivered"], true);
+}

@@ -12,7 +12,7 @@ use bamboo_domain::{Role, Session, SessionCallerReference, SessionMessageBody};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-mod intent;
+pub(super) mod intent;
 
 const PREFIX: &str = "Bamboo-Team-Review: ";
 const HISTORY: usize = 128;
@@ -219,7 +219,11 @@ impl Review {
 
 // The coordinator carries the full seal on plain completions and its digest
 // on typed outcomes. Use a single identity so replays cannot fill two steps.
-fn completion_key(meta: &serde_json::Value, actor: &str, parent: &str) -> Option<String> {
+pub(super) fn completion_key(
+    meta: &serde_json::Value,
+    actor: &str,
+    parent: &str,
+) -> Option<String> {
     if meta["child_typed_result_included"] == true {
         let digest = meta["child_completion_source_sha256"].as_str()?;
         return (digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()))
