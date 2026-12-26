@@ -1,0 +1,78 @@
+name: Warm executable dependencies
+on:
+  workflow_dispatch:
+    inputs:
+      snapshot_sha:
+        description: Exact dev SHA to prepare for release builds
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency: bamboo-warm-executable-cache
+
+jobs:
+  warm:
+    if: github.repository == 'bigduu/Bamboo-agent' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' && github.ref_protected == true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {target: aarch64-apple-darwin, os: macos-latest}
+          - {target: aarch64-pc-windows-msvc, os: windows-11-arm}
+          - {target: aarch64-unknown-linux-gnu, os: ubuntu-22.04-arm}
+          - {target: x86_64-pc-windows-msvc, os: windows-latest}
+          - {target: x86_64-unknown-linux-gnu, os: ubuntu-22.04}
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: lts/*
+          architecture: ${{ startsWith(matrix.target, 'aarch64-') && 'arm64' || 'x64' }}
+          package-manager-cache: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Check source and native cache policy
+        id: policy
+        env:
+          EXPECTED_SHA: ${{ inputs.snapshot_sha }}
+          TARGET: ${{ matrix.target }}
+        shell: bash
+        run: |
+          node <<'NODE'
+          const assert = require('node:assert/strict')
+          const { git, sourceContractVersion } = require('./scripts/sidecar-release.cjs')
+          const { nativeTarget, nativeCachePolicy } = require('./scripts/sidecar-build.cjs')
+          const { GITHUB_SHA, EXPECTED_SHA, RUNNER_TEMP, TARGET, GITHUB_OUTPUT } = process.env
+          assert.equal(EXPECTED_SHA, GITHUB_SHA)
+          assert.equal(git(['rev-parse', 'HEAD']), GITHUB_SHA)
+          assert.equal(nativeTarget(), TARGET)
+          const policy = nativeCachePolicy({ root: process.cwd(), temporary: RUNNER_TEMP, contractVersion: sourceContractVersion(),
+            target: TARGET, cutRevision: GITHUB_SHA, sourceParents: git(['show', '-s', '--format=%P', 'HEAD']),
+            sourceMessage: git(['show', '-s', '--format=%B', 'HEAD']) })
+          assert.equal(policy.save, true, 'This source forbids release cache writes')
+          require('node:fs').appendFileSync(GITHUB_OUTPUT, `workspace=${policy.workspace}\nkey=${policy.key}\n`)
+          NODE
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        id: cache
+        with:
+          workspaces: ${{ steps.policy.outputs.workspace }}
+          shared-key: ${{ steps.policy.outputs.key }}
+          cache-workspace-crates: false
+          lookup-only: true
+      - name: Compile missing dependencies using the standard embedded build
+        if: steps.cache.outputs.cache-hit == 'false'
+        env:
+          BAMBOO_FRONTEND_BUILD_MODE: embedded
+          CARGO_TARGET_DIR: ${{ runner.temp }}/bamboo-executable-target
+        run: cargo build --locked --release --bin bamboo --target ${{ matrix.target }}
