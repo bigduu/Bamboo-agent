@@ -576,6 +576,23 @@ fn report_replay_requires_the_same_admitted_frame_and_cannot_satisfy_another_ste
         parent.session_inbox_admission_mut().record(id, 1);
     }
     let check = Delivery::current(&parent).unwrap();
+    assert!(!check.queried(&parent));
+    let mut queried = parent.clone();
+    wait_reply(
+        &mut queried,
+        "alpha",
+        json!({"target":"alpha","status":"completed"}),
+    );
+    assert!(check.queried(&queried));
+    queried.messages.last_mut().unwrap().tool_success = Some(false);
+    assert!(!check.queried(&queried));
+    let mut other = parent.clone();
+    wait_reply(
+        &mut other,
+        "other",
+        json!({"target":"other","status":"completed"}),
+    );
+    assert!(!check.queried(&other));
     let partial = format!("ACK {}", codes[0]);
     let full = format!("ACK {} {}\ncombined", codes[0], codes[1]);
     assert!(check.validate(&partial).is_none());
@@ -595,5 +612,6 @@ fn report_replay_requires_the_same_admitted_frame_and_cannot_satisfy_another_ste
     parent.add_message(replay.into_iter().next().unwrap());
     let next = Delivery::current(&parent).unwrap();
     assert!(next.replay(&parent, &partial).is_none());
+    assert!(!next.queried(&queried));
     assert_eq!(next.validate(&full).unwrap().1["redelivered"], true);
 }

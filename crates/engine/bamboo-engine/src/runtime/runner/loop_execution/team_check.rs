@@ -12,12 +12,19 @@ pub(super) enum TeamCheck {
 
 impl TeamCheck {
     pub(super) async fn prepare(
-        session: &Session,
+        session: &mut Session,
         config: &AgentLoopConfig,
         root: bool,
     ) -> Option<Self> {
         if root {
-            return Delivery::current(session).map(Self::Parent);
+            let check = Delivery::current(session)?;
+            if check.queried(session)
+                && config.run_budget.max_total_tokens.is_none()
+                && reissue(&check, session, config, "").await.is_some()
+            {
+                return Delivery::current(session).map(Self::Parent);
+            }
+            return Some(Self::Parent(check));
         }
         // Avoid a parent snapshot on unrelated tool turns, managed workers,
         // failed Reads and calls without a directly assigned file.
@@ -96,21 +103,31 @@ impl TeamCheck {
             if !parent_can_extend {
                 return None;
             }
-            let saved = config
-                .storage
-                .as_ref()?
-                .load_session(&session.id)
-                .await
-                .ok()??;
-            if saved.id != session.id || saved.created_at != session.created_at {
-                return None;
-            }
-            let reissues = check.replay(&saved, draft)?;
-            for m in reissues {
-                session.add_message(m);
-            }
+            reissue(check, session, config, draft).await?;
         }
         *retried = true;
         Some(())
     }
+}
+
+async fn reissue(
+    check: &Delivery,
+    session: &mut Session,
+    config: &AgentLoopConfig,
+    draft: &str,
+) -> Option<()> {
+    let saved = config
+        .storage
+        .as_ref()?
+        .load_session(&session.id)
+        .await
+        .ok()??;
+    if saved.id != session.id || saved.created_at != session.created_at {
+        return None;
+    }
+    let messages = check.replay(&saved, draft)?;
+    for m in messages {
+        session.add_message(m);
+    }
+    Some(())
 }

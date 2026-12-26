@@ -348,7 +348,12 @@ impl Delivery {
     }
 
     pub(crate) fn hint(&self) -> String {
-        format!("Host transport protocol (first line removed before display): write ACK followed by all {} six-digit RECEIPT codes separated by spaces on line 1. On line 2 give the user's exact final answer. Missing code or partial notice? Output ACK with available codes only. Host will fetch missing results automatically. Do not call tools. Use full redeliveries over fragments. Match records by key and verify arithmetic.", self.frames.len())
+        let recovery = if self.replayed {
+            "Use the full redeliveries. Count repeated codes once. Ignore fragments."
+        } else {
+            "If ANY notice or code is missing, just output ACK with the available codes. Host retrieves missing results."
+        };
+        format!("Host transport protocol (first line removed before display): write ACK followed by all {} six-digit RECEIPT codes separated by spaces on line 1. On line 2 give the user's exact final answer. {recovery} No wait, inspect or other tools. Match records by key and verify arithmetic.", self.frames.len())
     }
 
     fn confirmed<'a>(&self, draft: &'a str) -> Option<(Vec<&'a str>, &'a str)> {
@@ -383,6 +388,24 @@ impl Delivery {
             json!({"confirmed":seen.len(),"redelivered":self.replayed,
             "notice_ids":self.frames.iter().map(|f|&f.id).collect::<Vec<_>>()}),
         ))
+    }
+
+    /// A real query already paid for the next turn. Fill in unconfirmed
+    /// frames alongside its receipt in the same request.
+    pub(crate) fn queried(&self, session: &Session) -> bool {
+        if self.replayed {
+            return false;
+        }
+        let Some(last) = self.frames.last() else {
+            return false;
+        };
+        let Some(i) = session.messages.iter().rposition(|m| m.id == last.id) else {
+            return false;
+        };
+        super::terminal_wait::result_queried(&session.messages[i + 1..], |actor| {
+            self.frames.iter().any(|f| f.actor == actor)
+        })
+        .is_some()
     }
 
     pub(crate) fn replay(&self, saved: &Session, draft: &str) -> Option<Vec<Message>> {

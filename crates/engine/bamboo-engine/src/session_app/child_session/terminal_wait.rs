@@ -282,6 +282,50 @@ fn paired_call(messages: &[Message], index: usize) -> Option<(Value, usize, &Mes
     ))
 }
 
+/// A successful, single result query after the notices may be a request
+/// to retrieve a missed frame. No new work or delegated authority here.
+pub(super) fn result_queried(messages: &[Message], member: impl Fn(&str) -> bool) -> Option<()> {
+    let [.., request, reply] = messages else {
+        return None;
+    };
+    if request.role != Role::Assistant || request.tool_calls.as_ref()?.len() != 1 {
+        return None;
+    }
+    let result = receipt(reply)?;
+    let (args, _, _) = paired_call(messages, messages.len() - 1)?;
+    if args.get("action").is_some()
+        || args.get("until").is_some()
+        || request.created_at > reply.created_at
+    {
+        return None;
+    }
+    let target = match args.get("target") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s.is_empty() => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        _ => return None,
+    };
+    match args["intent"].as_str()? {
+        "wait"
+            if result["status"] == "no_active_children"
+                && target.as_deref().is_none_or(&member) =>
+        {
+            Some(())
+        }
+        "inspect"
+            if args["message"] == "result"
+                && target
+                    .as_deref()
+                    .is_some_and(|actor| member(actor) && result["actor_id"] == actor)
+                && result["view"] == "result"
+                && result["current_run_final"] == true =>
+        {
+            Some(())
+        }
+        _ => None,
+    }
+}
+
 fn chat_call(messages: &[Message], index: usize) -> Option<ChatCall> {
     let (args, position, assistant) = paired_call(messages, index)?;
     compact_chat(args, position, assistant)
