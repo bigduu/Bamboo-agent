@@ -116,13 +116,18 @@ impl StreamTimeoutContext {
     /// connector and execution clocks. Leave short runs alone when even two
     /// minimum one-second waits and the backoff cannot fit. A replacement
     /// gets only the remaining time and never earns another replacement.
-    pub(crate) fn allocate_private_wait(&mut self, remaining: Duration, backoff: Duration) {
+    pub(crate) fn allocate_private_wait(
+        &mut self,
+        remaining: Duration,
+        backoff: Duration,
+        initial_cap: Option<Duration>,
+    ) {
         let wait = if self.stage_initial_reasoning {
             let share = remaining.saturating_sub(backoff) / 2;
             if share < Duration::from_secs(1) {
                 return;
             }
-            share
+            initial_cap.map_or(share, |cap| share.min(cap))
         } else {
             // A clock can expire while establishing the replacement. Even
             // then give a ready response a chance before the biased timer.

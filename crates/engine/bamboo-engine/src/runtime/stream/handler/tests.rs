@@ -1747,6 +1747,10 @@ async fn headless_stream_disconnect_splits_only_the_unproductive_first_wait() {
         ("short", 2_399, 30_000, false),
         ("replacement", 5_000, 5_000, false),
         ("configured_limit", 90_000, 30_000, true),
+        ("member", 90_000, 15_000, true),
+        ("member_short", 6_400, 3_000, true),
+        ("member_retry", 90_000, 30_000, false),
+        ("member_barrier", 90_000, 30_000, false),
         ("metadata", 10_400, 10_400, false),
         ("metadata_configured", 90_000, 30_000, false),
         ("started", 10_400, 9_000, false),
@@ -1754,10 +1758,15 @@ async fn headless_stream_disconnect_splits_only_the_unproductive_first_wait() {
     ] {
         let mut context = timeout_context(40, 30, 9);
         context.managed_response_established();
-        context.stage_initial_reasoning = case != "replacement";
-        context.allocate_private_wait(Duration::from_millis(available), backoff);
+        context.stage_initial_reasoning = !matches!(case, "replacement" | "member_retry");
+        context.allocate_private_wait(
+            Duration::from_millis(available),
+            backoff,
+            case.starts_with("member")
+                .then_some(Duration::from_secs(15)),
+        );
         let first = match case {
-            "metadata" | "metadata_configured" => {
+            "metadata" | "metadata_configured" | "member_barrier" => {
                 Some(LLMChunk::ReasoningSignature("protected".into()))
             }
             "started" => Some(LLMChunk::ReasoningToken("productive".into())),
@@ -1813,7 +1822,11 @@ async fn headless_stream_disconnect_signature_releases_reserved_wait_for_origina
         let mut context = timeout_context(40, 30, 9);
         context.managed_response_established();
         context.stage_initial_reasoning = true;
-        context.allocate_private_wait(Duration::from_millis(10_400), Duration::from_millis(400));
+        context.allocate_private_wait(
+            Duration::from_millis(10_400),
+            Duration::from_millis(400),
+            None,
+        );
         let original = stream::iter([
             (at, LLMChunk::ReasoningSignature("protected".into())),
             (6 - at, LLMChunk::Token("valid".into())),

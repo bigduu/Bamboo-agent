@@ -4909,8 +4909,8 @@ async fn run_pipeline_inner(
         } else {
             MAX_LLM_TURN_ATTEMPTS + extra_attempts
         };
-        // A verified direct member may use the same private-stream permit
-        // before its first Read. The provider and consumer still have vetoes.
+        // At most one private replacement across a verified direct member's
+        // opening and reporting rounds. The wire and consumer retain vetoes.
         let disconnect = std::sync::OnceLock::new();
         let may_resume = !disconnect_retried && attempt_limit > 1
             && !budget_summary_used && !config.goal_loop_active()
@@ -4919,8 +4919,8 @@ async fn run_pipeline_inner(
                 bamboo_tools::tools::exec_command::ExecCommandScope::current()
                     .is_none_or(|scope| scope.owns_live_root(&session.id))
             } else {
-                turn_counter == 0 && report_retry.is_none()
-                    && team_check.as_ref().is_some_and(|c| c.may_resume_read(session, config))
+                report_retry.is_none()
+                    && team_check.as_ref().is_some_and(|c| c.may_resume_read(session, config, turn_counter))
             };
         for attempt in 1..=attempt_limit {
             if attempt > 1 {
@@ -5595,9 +5595,13 @@ async fn run_pipeline_inner(
                 ));
                 break;
             }
-            if !llm_output.output_truncated && stream_output.tool_calls.len() > 1 {
+            if !llm_output.output_truncated && !stream_output.tool_calls.is_empty() {
                 if let Some(check) = &team_check {
-                    if check.redundant_reads(session, config, &stream_output.tool_calls).await {
+                    // An interrupted report already has a committed receipt.
+                    // Do not let a replacement replay even a single Read.
+                    let replay = disconnect.get().is_some() && matches!(check, TeamCheck::Member { local: true, .. });
+                    if replay || (stream_output.tool_calls.len() > 1
+                        && check.redundant_reads(session, config, &stream_output.tool_calls).await) {
                         // Discard the whole private proposal before dispatch.
                         // Never execute a selected subset of a tool batch.
                         if let Some(visible) = stream_output.visible_message {

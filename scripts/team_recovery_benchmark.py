@@ -39,7 +39,7 @@ def schedule(seeds, review=False):
             yield seed, case
 
 
-def run(args, seed, case, *, frame_check=None, history=None):
+def run(args, seed, case, *, frame_check=None, history=None, configure_meter=None):
     kind = CASES[case]
     target = {"skip_review": "audit.txt", "new_worker": "delta.txt"}.get(
         case, "east.txt" if seed % 2 else "west.txt")
@@ -51,6 +51,8 @@ def run(args, seed, case, *, frame_check=None, history=None):
     timed = getattr(args, "latency", False)
     if timed:
         team_latency.enable(meter, kind)
+    if configure_meter:
+        configure_meter(meter)
     row = trial(args.binary, kind, seed, args.model, meter, args.timeout, require_handoff=True,
                 check_recovery=probe.check, review_contract=review, auto_review=auto, history=history)
     for i, call in enumerate(row["calls"]):

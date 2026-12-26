@@ -2637,6 +2637,10 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .and_then(|policy| policy.disconnect);
     let resume = disconnect.and_then(|receipt| receipt.get());
     let resuming = resume.is_some();
+    // Only the pipeline can grant a direct, single-Read member this permit.
+    let member_read = disconnect.is_some()
+        && config.compact_read_context
+        && session.kind == bamboo_domain::SessionKind::Child;
 
     let task_split = frame
         .output_limit_recovery
@@ -2677,9 +2681,19 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     // Keep recovery advice out of durable history. The first request may
     // have spent a substantial part of its budget on private inference.
     // Avoid asking the model to reconstruct any lost private reasoning.
-    let mut resume_hint = (resuming && config.run_deadline.is_some()).then_some(
+    let mut resume_hint = if resuming
+        && member_read
+        && session
+            .messages
+            .last()
+            .is_some_and(|m| m.role == Role::Tool)
+    {
+        Some("Use the completed Read above. Return the requested report only. Do not call any tools.")
+    } else {
+        (resuming && config.run_deadline.is_some()).then_some(
         "Host inference recovery\nUse completed results already present. Do not repeat side effects. Take the smallest useful authorized step now. Save verifiable progress before extended analysis, or finish concisely if the evidence suffices.",
-    );
+    )
+    };
     let recovery = frame.output_limit_recovery.and_then(|policy| policy.retry);
     let convergence_hint = task_split.map(|split| split.advisory).or_else(|| {
         recovery
@@ -3682,11 +3696,18 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let permit = fresh_permit
         .as_deref()
         .or_else(|| resume.map(|retry| retry.permit.as_ref()));
-    if let (Some(permit), Some(run)) = (permit, config.run_deadline) {
-        let available = run.remaining().saturating_sub(run.delivery_reserve());
+    if let Some(permit) = permit.filter(|_| config.run_deadline.is_some() || member_read) {
+        // A member may only inherit cancellation, without the root's clock.
+        // Never renew its connector budget. Cap only the silent first wait
+        // for these short, private calls. Any barrier restores the full wait.
+        let remaining = permit.remaining();
+        let available = config.run_deadline.map_or(remaining, |run| {
+            remaining.min(run.remaining().saturating_sub(run.delivery_reserve()))
+        });
         timeout_context.allocate_private_wait(
-            permit.remaining().min(available),
+            available,
             std::time::Duration::from_millis(super::LLM_RETRY_BASE_DELAY_MS),
+            member_read.then_some(std::time::Duration::from_secs(15)),
         );
     }
     if provider_manages_retry_budget {

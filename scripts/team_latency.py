@@ -60,6 +60,35 @@ def wait_rounds(messages):
 
 
 class LatencyHandler(RecoveryHandler):
+    def relay(self, line):
+        # Preserve bounded progress evidence even if a stream never finishes.
+        # Upstream timing only. The CLI may receive a buffered or faulted reply.
+        self.observe_progress(line)
+        super().relay(line)
+
+    def observe_progress(self, line):
+        if "first_delta_ms" in self.progress:
+            return
+        marks = []
+        if "first_wire_ms" not in self.progress:
+            marks.append("first_wire_ms")
+        if line.startswith(b"data:") and len(line) <= 256 * 1024:
+            try:
+                frame = json.loads(line[5:])
+            except (UnicodeError, ValueError, RecursionError):
+                frame = None
+            choices = frame.get("choices") if isinstance(frame, dict) else None
+            if isinstance(choices, list) and any(
+                isinstance(c, dict) and isinstance(c.get("delta"), dict)
+                and any(c["delta"].get(k) for k in ("content", "tool_calls", "reasoning_content", "reasoning"))
+                for c in choices
+            ):
+                marks.append("first_delta_ms")
+        if marks:
+            now = round((time.monotonic() - self.server.meter.first_request_at) * 1000, 2)
+            with self.server.meter.lock:
+                self.progress.update(dict.fromkeys(marks, now))
+
     def forward(self, index, message, body):
         meter = self.server.meter
         since = meter.first_request_at
@@ -86,11 +115,12 @@ class LatencyHandler(RecoveryHandler):
             # An abandoned or still draining stream may outlive the CLI.
             # Publish bounded request facts first, without a duration, a
             # response, or a receipt. Replace the snapshot only on return.
-            meter.trace[index] = dict(info, route=route, trace_incomplete=True)
+            self.progress = dict(info, route=route, trace_incomplete=True)
+            meter.trace[index] = self.progress
         super().forward(index, message, body)
-        info["end_ms"] = round((time.monotonic()-since)*1000, 2)
         with meter.lock:
-            meter.trace[index] = info
+            self.progress["end_ms"] = round((time.monotonic()-since)*1000, 2)
+            self.progress.pop("trace_incomplete")
 
 
 def enable(meter, kind):

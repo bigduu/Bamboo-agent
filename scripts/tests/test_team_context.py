@@ -2,11 +2,15 @@
 import json
 from pathlib import Path
 import sys
+from threading import Lock
+import time
+from types import SimpleNamespace
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from team_context import DREAM_PROMPTS, context_outcomes, dispatch_context, read_context, request_context
 from team_context_probe import perturb, tool_fragments
+from team_stream_check import SilentMember
 sys.path.pop(0)
 
 
@@ -20,6 +24,20 @@ def stream(name, args):
 
 
 class TeamContext(unittest.TestCase):
+    def test_withheld_heartbeat_is_not_a_delta_or_a_delivered_report(self):
+        handler = SilentMember.__new__(SilentMember)
+        handler.server = SimpleNamespace(meter=SimpleNamespace(lock=Lock(), first_request_at=time.monotonic()))
+        handler.lost, handler.progress = True, {}
+        for frame in (b": ping\n", b"data: \xff", b"data: null", b'data: {"choices":[{"delta":{"role":"assistant"}}]}'):
+            handler.relay(frame)
+        self.assertEqual(set(handler.progress), {"withheld", "first_wire_ms"})
+        for key in ("content", "reasoning_content", "reasoning", "tool_calls"):
+            handler.progress.pop("first_delta_ms", None)
+            data = dict(choices=[dict(delta={key: "NEVER-EXPORT"})])
+            handler.relay(b"data: " + json.dumps(data).encode())
+            self.assertGreaterEqual(handler.progress["first_delta_ms"], handler.progress["first_wire_ms"])
+            self.assertNotIn("NEVER-EXPORT", json.dumps(handler.progress))
+
     def test_request_counts_serialize_without_content(self):
         message = dict(tools=[dict(function=dict(name="Read", description="DO-NOT-EXPORT"))],
                        messages=[dict(role="system", content="DO-NOT-EXPORT"),
