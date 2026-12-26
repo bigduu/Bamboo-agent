@@ -1,6 +1,7 @@
 //! Check an explicitly ordered integer answer after full delivery.
-//! Two independent file reports establish its layout only. Verified
-//! original, exclusion and update reports can also establish the values.
+//! Verified selections, updates and explicitly matched products can also
+//! establish values. Unknown operations retain the layout check alone.
+mod product;
 use super::{
     local_request, notice_text, pairs, selection, specification, BTreeSet, Frame, LazyLock,
     Message, Regex, Session, Values,
@@ -89,6 +90,7 @@ fn declared(task: &str) -> Option<Order<'_>> {
 enum Fields {
     Integers(usize),
     Totals(Vec<Field>),
+    Products(Vec<product::Field>),
 }
 
 pub(in super::super) struct Answer {
@@ -111,16 +113,25 @@ impl Answer {
         let messages = &parent.messages[parent.messages.len().saturating_sub(128)..];
         let read = |frame, marker| checked(messages, frame, marker, contract.label);
         if let [a, b] = frames {
-            let file = |f| {
-                ["sum_checked", "copy_checked"]
-                    .into_iter()
-                    .find_map(|marker| read(f, marker))
-                    .map(|(file, _)| file)
+            let report = |f| {
+                read(f, "copy_checked")
+                    .map(|(file, body)| (file, Some(body)))
+                    .or_else(|| read(f, "sum_checked").map(|(file, _)| (file, None)))
             };
-            if a.actor == b.actor || file(a)? == file(b)? {
+            let (left, x) = report(a)?;
+            let (right, y) = report(b)?;
+            if a.actor == b.actor || left == right {
                 return None;
             }
-            return Self::layout(task.strip_suffix(contract.spec)?);
+            let instruction = task.strip_suffix(contract.spec)?;
+            if let (Some(x), Some(y)) = (x, y) {
+                if let Some(plan) =
+                    product::prepare(instruction, contract.spec, [(&left, &x), (&right, &y)])
+                {
+                    return Some(plan);
+                }
+            }
+            return Self::layout(instruction);
         }
         let [a, b, next] = frames else { return None };
         let (original, filter) = if a.actor == next.actor {
@@ -216,14 +227,19 @@ impl Answer {
         })
     }
 
-    pub(in super::super) fn has_totals(&self) -> bool {
-        matches!(self.fields, Fields::Totals(_))
+    pub(in super::super) fn value_check(&self) -> Option<&'static str> {
+        match self.fields {
+            Fields::Integers(_) => None,
+            Fields::Totals(_) => Some("totals_checked"),
+            Fields::Products(_) => Some("matched_products_checked"),
+        }
     }
 
     fn count(&self) -> usize {
         match &self.fields {
             Fields::Integers(n) => *n,
             Fields::Totals(values) => values.len(),
+            Fields::Products(values) => values.len(),
         }
     }
 
@@ -240,22 +256,19 @@ impl Answer {
         if parts.len() != self.count() {
             return None;
         }
-        let Fields::Totals(fields) = &self.fields else {
-            return parts
-                .iter()
-                .all(|x| super::super::integer(x.trim()))
-                .then(Vec::new);
-        };
-        Some(
-            parts
-                .iter()
-                .zip(fields)
-                .enumerate()
-                .filter_map(|(i, (n, f))| {
-                    (n.trim().parse::<i64>().ok() != Some(f.expected)).then_some(i)
-                })
-                .collect(),
-        )
+        let mut errors = Vec::new();
+        for (i, text) in parts.into_iter().map(str::trim).enumerate() {
+            let expected = match &self.fields {
+                Fields::Integers(_) if super::super::integer(text) => continue,
+                Fields::Integers(_) => return None,
+                Fields::Totals(values) => values[i].expected,
+                Fields::Products(values) => values[i].expected,
+            };
+            if text.parse::<i64>().ok() != Some(expected) {
+                errors.push(i);
+            }
+        }
+        Some(errors)
     }
 
     pub(in super::super) fn accepts(&self, answer: &str) -> bool {
@@ -272,6 +285,9 @@ impl Answer {
         };
         if errors.is_empty() {
             return None;
+        }
+        if let Fields::Products(fields) = &self.fields {
+            return Some(product::hint(fields, errors));
         }
         let Fields::Totals(fields) = &self.fields else {
             return None;

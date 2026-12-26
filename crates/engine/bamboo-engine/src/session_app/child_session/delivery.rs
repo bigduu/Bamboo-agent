@@ -1042,8 +1042,8 @@ impl Delivery {
                 return None;
             }
             proof["integer_layout_checked"] = json!(true);
-            if check.has_totals() {
-                proof["totals_checked"] = json!(true);
+            if let Some(marker) = check.value_check() {
+                proof[marker] = json!(true);
             }
         }
         Some((answer.to_owned(), proof))
