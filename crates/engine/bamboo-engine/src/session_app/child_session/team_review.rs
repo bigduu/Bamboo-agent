@@ -69,6 +69,23 @@ pub(crate) struct Review {
     inconsistent: bool,
 }
 
+/// Read the failure only from an admitted Host outcome. Plain envelopes
+/// carry the terminal error. Typed results carry a sealed reason instead.
+fn report_rejected(outcome: &bamboo_domain::SessionChildOutcome, meta: &serde_json::Value) -> bool {
+    outcome.status == "error"
+        && meta["child_status"] == "error"
+        && meta["child_session_id"] == outcome.child_session_id
+        && (outcome
+            .error
+            .as_deref()
+            .is_some_and(|e| e.ends_with(super::delivery::INVALID_REPORT))
+            || (meta["child_typed_result_included"] == true
+                && meta["child_report_rejected"] == true
+                && meta["child_completion_source_sha256"]
+                    .as_str()
+                    .is_some_and(super::result_projection::lowercase_sha256)))
+}
+
 /// An explicit compact Read pair may have no independent review plan.
 /// A sealed, terminal validation failure still cannot be replaced with a
 /// guess or an unrequested third worker. Ignore ordinary transport errors,
@@ -84,7 +101,6 @@ fn rejected_read_member(session: &Session, start: usize) -> bool {
         };
         if meta["runtime_kind"] != "child_completion_resume"
             || meta["child_status"] != "error"
-            || meta["child_report_rejected"] != true
             || !super::delivery::requires_full_read(session)
         {
             continue;
@@ -95,8 +111,7 @@ fn rejected_read_member(session: &Session, start: usize) -> bool {
         let SessionMessageBody::ChildOutcome(outcome) = event.body else {
             continue;
         };
-        if outcome.status == "error"
-            && meta["child_session_id"] == outcome.child_session_id
+        if report_rejected(&outcome, meta)
             && (0..i).rev().any(|k| {
                 matches!(review_receipt(messages,k),
                 Some(ReviewReceipt::Dispatch(_, actor, false)) if actor == outcome.child_session_id)
@@ -175,18 +190,7 @@ impl Review {
             if let SessionMessageBody::ChildOutcome(outcome) = event.body {
                 // A terminal format failure has already used the member's
                 // correction budget. Polling cannot turn it into a receipt.
-                if outcome.status == "error"
-                    && meta["child_status"] == "error"
-                    && meta["child_session_id"] == outcome.child_session_id
-                    && (outcome
-                        .error
-                        .as_deref()
-                        .is_some_and(|e| e.ends_with(super::delivery::INVALID_REPORT))
-                        || (meta["child_typed_result_included"] == true
-                            && meta["child_report_rejected"] == true
-                            && meta["child_completion_source_sha256"]
-                                .as_str()
-                                .is_some_and(super::result_projection::lowercase_sha256)))
+                if report_rejected(&outcome, meta)
                     && state.steps.iter().any(|step| {
                         step.source.is_none()
                             && step.actor.as_ref() == Some(&outcome.child_session_id)

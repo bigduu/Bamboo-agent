@@ -675,6 +675,24 @@ fn a_rejected_report_stops_only_an_admitted_same_request_read_pair() {
         .session_inbox_admission_mut()
         .record(id.clone(), 1);
     assert!(Review::current(&transient).is_none());
+    let mut plain = parent.clone();
+    let mut plain_record = envelope.clone();
+    let SessionMessageBody::ChildOutcome(ref mut failure) = plain_record.body else {
+        unreachable!()
+    };
+    failure.error = Some(format!(
+        "execution failed: {}",
+        super::super::delivery::INVALID_REPORT
+    ));
+    failure
+        .provider_message
+        .as_mut()
+        .unwrap()
+        .metadata
+        .remove("child_typed_result_included");
+    plain.add_message(plain_record.to_provider_message().unwrap());
+    plain.session_inbox_admission_mut().record(id.clone(), 1);
+    assert!(matches!(Review::current(&plain), Some(Err(_))));
     let SessionMessageBody::ChildOutcome(ref mut child) = envelope.body else {
         unreachable!()
     };

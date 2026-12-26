@@ -479,14 +479,15 @@ impl Check {
                 };
                 let ids = source
                     .iter()
-                    .filter(|(id, n)| actual.get(*id) != Some(*n))
+                    .filter(|(id, n)| actual.get(*id).is_some_and(|value| value != *n))
                     .take(6)
                     .map(|(id, _)| char::from(*id))
                     .collect::<String>();
-                if ids.is_empty() {
-                    return "Remove any keys outside the requested selection.".into();
+                let mut hint = format!("Rebuild the complete list from the Read. Include exactly {} requested pairs, preserving the original value of every matching row.",source.len());
+                if !ids.is_empty() {
+                    hint.push_str(&format!(" Pay special attention to key(s) {ids}."));
                 }
-                format!("Recheck the following requested keys against the Read: {ids}.")
+                hint
             }
             Rule::Sum(check) => check.feedback(),
             Rule::Update(update) => {
@@ -683,6 +684,8 @@ mod tests {
                 assert!(!c.accepts(bad), "{bad}");
             }
             assert!(c.feedback("R=1,Z=-2,P=10").ends_with("R."));
+            assert!(c.feedback("P=10,Z=-2").contains("3 requested pairs"));
+            assert!(!c.feedback("P=10,Z=-2").contains("key(s) R"));
             assert!(!c.feedback("R=1,Z=-2,P=10").contains('8'));
         }
         for bad in [
