@@ -80,18 +80,26 @@ impl TeamCheck {
         .then_some(Self::NeedRead { repeat: read })
     }
 
-    /// Only the opening inference or the report immediately following its
-    /// verified full Read. Corrections and partial receipts stay ineligible.
+    /// The opening inference, or the first report after a verified full Read.
+    /// A preceding range may have required one corrective Read. Neither that
+    /// tool request nor a partial receipt is eligible for report recovery.
     pub(super) fn may_resume_read(
         &self,
         session: &Session,
         config: &AgentLoopConfig,
         turn: u32,
     ) -> bool {
-        matches!(
-            (turn, self),
-            (0, Self::NeedRead { repeat: false }) | (1, Self::Member { local: true, .. })
-        ) && config.compact_read_context
+        let eligible = match (turn, self) {
+            (0, Self::NeedRead { repeat: false }) | (1, Self::Member { local: true, .. }) => true,
+            (2, Self::Member { local: true, .. }) => {
+                crate::session_app::child_session::result_projection::full_read_follows_range(
+                    session,
+                )
+            }
+            _ => false,
+        };
+        eligible
+            && config.compact_read_context
             && config.run_budget.max_total_tokens.is_none()
             && session.kind == bamboo_domain::SessionKind::Child
             && session.parent_session_id.as_deref() == Some(session.root_session_id.as_str())
@@ -381,6 +389,98 @@ mod tests {
         }
         config.run_budget.max_total_tokens = Some(50_000);
         assert!(!initial.may_resume_read(&child, &config, 0));
+    }
+
+    #[test]
+    fn report_replacement_needs_the_first_complete_read_of_a_live_direct_member() {
+        use bamboo_domain::{FunctionCall, Message, ToolCall};
+        let call = |id: &str, name: &str, args: Value| {
+            Message::assistant(
+                "",
+                Some(vec![ToolCall {
+                    id: id.into(),
+                    tool_type: "function".into(),
+                    function: FunctionCall {
+                        name: name.into(),
+                        arguments: args.to_string(),
+                    },
+                }]),
+            )
+        };
+        let mut parent = Session::new("parent", "model");
+        parent.add_message(Message::user(
+            "Use two agents in parallel via SubAgent, use only Read on local files, then wait. Do not read files yourself. Reply in one line DATA=<filename>.log:<result> with one integer.",
+        ));
+        let task = "Total the values in a.log";
+        parent.add_message(call("dispatch", "SubAgent", json!({"message":task})));
+        let mut child = Session::new_child_of("member", &parent, "model", "Member");
+        child.set_subagent_type("worker");
+        child.parent_created_at = Some(parent.created_at);
+        child.advance_child_launch_generation().unwrap();
+        child.set_host_run_id("launch");
+        child
+            .metadata
+            .insert("assignment_prompt".into(), task.into());
+        let mut started = Message::tool_result(
+            "dispatch",
+            json!({"actor_id":"member","observed_status":"running_in_background"}).to_string(),
+        );
+        started.metadata = Some(json!({"tool_name":"SubAgent"}));
+        parent.add_message(started);
+        child.add_message(Message::user(task));
+        child.add_message(call("read", "Read", json!({"file_path":"/work/a.log"})));
+        let mut receipt = Message::tool_result("read", "3");
+        receipt.metadata =
+            Some(json!({"tool_name":"Read","success":true,"direct_read_activation":"launch"}));
+        child.add_message(receipt);
+        let report = Report::prepare(&parent, &child).unwrap();
+        let check = TeamCheck::Member {
+            report,
+            local: delivery::requires_full_read(&parent),
+        };
+        let mut config = AgentLoopConfig::default();
+        narrow_catalog(
+            &child,
+            &mut config,
+            Some(&check),
+            false,
+            &mut vec![schema("Read")],
+        );
+        for round in [0, 1, 2, 3] {
+            assert_eq!(check.may_resume_read(&child, &config, round), round == 1);
+        }
+        let other = TeamCheck::Member {
+            report: Report::prepare(&parent, &child).unwrap(),
+            local: false,
+        };
+        assert!(!other.may_resume_read(&child, &config, 1));
+        for (prior, expected) in [
+            (json!({"file_path":"/work/a.log","limit":1}), true),
+            (json!({"file_path":"/work/a.log","offset":3}), true),
+            (json!({"file_path":"/work/b.log","limit":1}), false),
+            (json!({"file_path":"/work/a.log"}), false),
+        ] {
+            let mut repaired = child.clone();
+            let start = repaired.messages.len() - 2;
+            let mut partial = Message::tool_result("range", "1");
+            partial.metadata = Some(json!({"tool_name":"Read","success":true}));
+            repaired
+                .messages
+                .insert(start, call("range", "Read", prior));
+            repaired.messages.insert(start + 1, partial);
+            let check = TeamCheck::Member {
+                report: Report::prepare(&parent, &repaired).unwrap(),
+                local: true,
+            };
+            assert_eq!(check.may_resume_read(&repaired, &config, 2), expected);
+            assert!(!check.may_resume_read(&repaired, &config, 3));
+            repaired.messages[start + 1].tool_success = Some(false);
+            assert!(!check.may_resume_read(&repaired, &config, 2));
+        }
+        config.run_budget.max_total_tokens = Some(5_000);
+        assert!(!check.may_resume_read(&child, &config, 1));
+        child.set_host_run_id("later");
+        assert!(Report::prepare(&parent, &child).is_none());
     }
 
     #[tokio::test]

@@ -3698,8 +3698,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .or_else(|| resume.map(|retry| retry.permit.as_ref()));
     if let Some(permit) = permit.filter(|_| config.run_deadline.is_some() || member_read) {
         // A member may only inherit cancellation, without the root's clock.
-        // Never renew its connector budget. Cap only the silent first wait
-        // for these short, private calls. Any barrier restores the full wait.
+        // Never renew its connector budget. Bound silence before and during
+        // staged private output. A barrier restores the ordinary wait. Keep
+        // speculative tool work ineligible even if its scope later expands.
         let remaining = permit.remaining();
         let available = config.run_deadline.map_or(remaining, |run| {
             remaining.min(run.remaining().saturating_sub(run.delivery_reserve()))
@@ -3707,7 +3708,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         timeout_context.allocate_private_wait(
             available,
             std::time::Duration::from_millis(super::LLM_RETRY_BASE_DELAY_MS),
-            member_read.then_some(std::time::Duration::from_secs(15)),
+            (member_read && reads.is_none()).then_some(std::time::Duration::from_secs(15)),
         );
     }
     if provider_manages_retry_budget {

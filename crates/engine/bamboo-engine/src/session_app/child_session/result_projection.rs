@@ -108,6 +108,49 @@ fn read_before_answer(
     read_path(parent, child, request, receipt, &source.activation_run_id)
 }
 
+/// Supplement an already verified full receipt only when the immediately
+/// preceding single Read was a range of that same file. The range itself
+/// never grants a receipt or authorizes a new tool execution.
+pub(crate) fn full_read_follows_range(child: &Session) -> bool {
+    use bamboo_domain::Role;
+    let [.., first, partial, current, _] = child.messages.as_slice() else {
+        return false;
+    };
+    let (Some([range]), Some([full])) =
+        (first.tool_calls.as_deref(), current.tool_calls.as_deref())
+    else {
+        return false;
+    };
+    if first.role != Role::Assistant
+        || partial.role != Role::Tool
+        || partial.tool_success != Some(true)
+        || partial.tool_call_id.as_deref() != Some(range.id.as_str())
+        || range.id.is_empty()
+        || range.id == full.id
+        || range.function.name != "Read"
+        || full.function.name != "Read"
+        || range.function.arguments.len() > 16 * 1024
+        || full.function.arguments.len() > 16 * 1024
+        || !partial
+            .metadata
+            .as_ref()
+            .is_some_and(|m| m["tool_name"] == "Read" && m["success"] == true)
+    {
+        return false;
+    }
+    let (Ok(args), Ok(target)) = (
+        unique_json(&range.function.arguments),
+        unique_json(&full.function.arguments),
+    ) else {
+        return false;
+    };
+    args["file_path"].is_string()
+        && args["file_path"] == target["file_path"]
+        && ["limit", "offset"]
+            .iter()
+            .any(|&k| args[k].as_u64().is_some_and(|n| n > 0))
+}
+
 pub(super) fn read_path(
     parent: &Session,
     child: &Session,

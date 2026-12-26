@@ -12,6 +12,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from team_context import DREAM_PROMPTS, context_outcomes, dispatch_context, read_context, request_context
 from team_context_probe import EventBuffer, perturb, tool_fragments
 from team_stream_check import SilentMember
+from team_interruption_benchmark import PrivatePause, assignment, matches_prefix
 sys.path.pop(0)
 
 
@@ -25,6 +26,33 @@ def stream(name, args):
 
 
 class TeamContext(unittest.TestCase):
+    def test_pause_only_forwards_one_unfinished_private_delta(self):
+        def frame(delta, stop=None):
+            return b"data: " + json.dumps(dict(choices=[dict(delta=delta,finish_reason=stop)])).encode() + b"\n"
+
+        first = frame(dict(reasoning_content="synthetic"))
+        tool = dict(index=0, type="function", function=dict(name="Read", arguments=""))
+        prefix = frame(dict(tool_calls=[tool]))
+        self.assertTrue(matches_prefix(prefix, "arguments"))
+        self.assertFalse(matches_prefix(prefix, "private"))
+        self.assertTrue(matches_prefix(first, "private"))
+        self.assertFalse(matches_prefix(first, "range"))
+        for data in (b": ping\n", b"data: null", b"data: [DONE]", first[:8], frame(dict(content="answer")),
+                     frame(dict(reasoning="text",content="also text")), frame(dict(reasoning="test"),"stop"),
+                     frame(dict(tool_calls=[dict(tool,function=dict(name="Read",arguments="{}"))])),
+                     frame(dict(tool_calls=[tool,tool]))):
+            for stage in ("private", "arguments"):
+                self.assertFalse(matches_prefix(data,stage))
+        handler = PrivatePause.__new__(PrivatePause)
+        handler.server = SimpleNamespace(meter=SimpleNamespace(lock=Lock(), first_request_at=time.monotonic(),stage="private"))
+        handler.lost, handler.progress, handler.sent_prefix, handler.wfile = True, {}, False, BytesIO()
+        for data in (first, first, prefix, frame(dict(content="result")), b"data: [DONE]"):
+            handler.relay(data)
+        self.assertEqual(handler.wfile.getvalue(), first + b"\n")
+        self.assertNotIn("synthetic", str(handler.progress))
+        self.assertEqual(assignment([dict(role="user", content="read a.txt")], ("a.txt","b.txt")), "a.txt")
+        self.assertIsNone(assignment([dict(role="user",content="read a.txt/b.txt")], ("a.txt","b.txt")))
+
     def test_withheld_heartbeat_is_not_a_delta_or_a_delivered_report(self):
         handler = SilentMember.__new__(SilentMember)
         handler.server = SimpleNamespace(meter=SimpleNamespace(lock=Lock(), first_request_at=time.monotonic()))

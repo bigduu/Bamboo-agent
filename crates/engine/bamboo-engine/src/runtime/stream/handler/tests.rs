@@ -1816,6 +1816,96 @@ async fn headless_stream_disconnect_splits_only_the_unproductive_first_wait() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn direct_read_watchdog_only_replaces_unissued_private_progress() {
+    for (case, expected, eligible) in [
+        ("private", 15, true),
+        ("short_idle", 6, true),
+        ("private_tool", 15, true),
+        ("private_transport", 15, true),
+        ("continued", 25, true),
+        ("visible", 40, false),
+        ("signature", 40, false),
+        ("replacement", 40, false),
+        ("ordinary", 40, false),
+    ] {
+        let mut context = timeout_context(60, 50, if case == "short_idle" { 6 } else { 40 });
+        context.managed_response_established();
+        context.stage_initial_reasoning = case != "replacement";
+        context.allocate_private_wait(
+            Duration::from_secs(90),
+            Duration::from_millis(400),
+            (case != "ordinary").then_some(Duration::from_secs(15)),
+        );
+        let mut frames = vec![(0, LLMChunk::ReasoningToken("staged".into()))];
+        match case {
+            "private_tool" => frames.push((
+                0,
+                LLMChunk::ToolCallsIndexed(vec![(
+                    0,
+                    ToolCall {
+                        id: "call".into(),
+                        tool_type: "function".into(),
+                        function: FunctionCall {
+                            name: "Read".into(),
+                            arguments: "{\"file".into(),
+                        },
+                    },
+                )]),
+            )),
+            "continued" => frames.push((10, LLMChunk::ReasoningToken("progress".into()))),
+            "visible" => frames.push((0, LLMChunk::Token("visible".into()))),
+            "signature" => frames.push((0, LLMChunk::ReasoningSignature("protected".into()))),
+            _ => {}
+        }
+        let prefix = stream::iter(frames).then(|(delay, frame)| async move {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
+            Ok(frame)
+        });
+        let pending = stream::repeat(()).then(move |_| async move {
+            if case != "private_transport" {
+                std::future::pending::<()>().await;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            Ok(LLMChunk::TransportActivity)
+        });
+        let (tx, mut rx) = mpsc::channel(16);
+        let start = tokio::time::Instant::now();
+        let failure = super::consume_llm_stream_for_round(
+            Box::pin(prefix.chain(pending)),
+            Some(&tx),
+            &CancellationToken::new(),
+            "watchdog",
+            &context,
+            None,
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(start.elapsed(), Duration::from_secs(expected), "{case}");
+        assert_eq!(
+            failure.partial_output.private_stream_retry.is_ok(),
+            eligible,
+            "{case}"
+        );
+        let AgentError::StreamTimeout(timeout) = failure.error else {
+            panic!("{case}")
+        };
+        assert!(timeout.semantic_output_started());
+        assert!(!timeout.retry_safe(), "never a generic turn retry");
+        if eligible {
+            while let Ok(event) = rx.try_recv() {
+                assert!(
+                    matches!(event, AgentEvent::ReasoningToken { content } if content.is_empty())
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn headless_stream_disconnect_signature_releases_reserved_wait_for_original_stream() {
     // A barrier can also arrive exactly when the split timer becomes ready.
     for at in [0, 5] {

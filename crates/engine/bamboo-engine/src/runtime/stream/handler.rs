@@ -34,8 +34,8 @@ pub struct StreamTimeoutContext {
     turn_retry_eligible: bool,
     pub(crate) stage_initial_reasoning: bool,
     pub(crate) stream_diagnostics: Option<bamboo_llm::provider::CompletionDiagnostics>,
-    // Only the first semantic wait can borrow time from the single managed
-    // retry. Productive streams keep their ordinary idle deadlines.
+    // Only a private managed attempt can borrow time from its one retry.
+    // A direct Read may also stall while a private delta is still staged.
     private_first_wait: Option<PrivateFirstWait>,
 }
 
@@ -43,6 +43,9 @@ pub struct StreamTimeoutContext {
 struct PrivateFirstWait {
     initial: Duration,
     full: Duration,
+    // Only for the initial, scoped member attempt. The timer restarts on
+    // progress and reverts to the configured idle limit at any barrier.
+    staged_idle: Option<Duration>,
 }
 
 impl StreamTimeoutContext {
@@ -137,6 +140,9 @@ impl StreamTimeoutContext {
         self.private_first_wait = Some(PrivateFirstWait {
             initial: wait.min(configured),
             full: remaining.max(Duration::from_millis(1)).min(configured),
+            staged_idle: initial_cap
+                .filter(|_| self.stage_initial_reasoning)
+                .map(|_| wait),
         });
     }
 
@@ -158,6 +164,17 @@ impl StreamTimeoutContext {
             Some(wait) => wait.full,
             None => Duration::from_secs(self.policy.first_semantic_timeout_secs),
         }
+    }
+
+    fn private_idle_wait(&self, staging: bool) -> Option<Duration> {
+        let idle = self.private_first_wait.as_ref()?.staged_idle?;
+        self.private_retry_available(staging).then_some(idle)
+    }
+
+    fn semantic_idle_wait(&self, staging: bool) -> Duration {
+        let configured = Duration::from_secs(self.policy.semantic_idle_timeout_secs);
+        self.private_idle_wait(staging)
+            .map_or(configured, |wait| wait.min(configured))
     }
 
     pub(crate) fn disable_turn_retry(&mut self) {
