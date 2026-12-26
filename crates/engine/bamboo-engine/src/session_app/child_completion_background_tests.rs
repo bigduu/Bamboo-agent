@@ -1030,6 +1030,217 @@ mod background_outcomes {
         assert_eq!(launches.load(Ordering::SeqCst), successor, "{case}");
     }
 
+    // Stop at the real Chat provider boundary, after request preparation and
+    // before any reply. Only count synthetic report markers in the lowered IR.
+    struct ReportProbe {
+        sent: tokio::sync::mpsc::Sender<[usize; 2]>,
+        reply: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl bamboo_llm::LLMProvider for ReportProbe {
+        async fn chat_stream(
+            &self,
+            messages: &[Message],
+            tools: &[bamboo_agent_core::tools::ToolSchema],
+            limit: Option<u32>,
+            model: &str,
+        ) -> bamboo_llm::provider::Result<bamboo_llm::LLMStream> {
+            let counts = ["result-first", "result-second"].map(|report| {
+                messages
+                    .iter()
+                    .map(|m| m.content.matches(report).count())
+                    .sum()
+            });
+            self.sent.send(counts).await.unwrap();
+            self.reply.notified().await;
+            bamboo_llm::LLMProvider::chat_stream(
+                &CompletedTestProvider,
+                messages,
+                tools,
+                limit,
+                model,
+            )
+            .await
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SecondPublication {
+        BeforeObservation,
+        BeforeRequest,
+        DuringRequest,
+    }
+
+    #[tokio::test]
+    async fn broad_wait_provider_visibility_tracks_the_admitted_batch() {
+        use SecondPublication::*;
+        for phase in [BeforeObservation, BeforeRequest, DuringRequest] {
+            tokio::time::timeout(Duration::from_secs(30), observe_pair_dispatch(phase))
+                .await
+                .unwrap_or_else(|_| panic!("{phase:?}: dispatch stalled"));
+        }
+    }
+
+    async fn observe_pair_dispatch(phase: SecondPublication) {
+        use crate::runtime::config::AgentLoopConfig;
+        use crate::runtime::runner::{
+            round_lifecycle::execute_llm_round,
+            round_prelude::refresh_round_boundary_with_observation,
+        };
+        use bamboo_agent_core::{FunctionCall, ToolCall};
+        use SecondPublication::*;
+
+        let (_home, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+        let (id, run) = ("pair-dispatch", "resumed");
+        save_waiting_test_parent(
+            &store,
+            id,
+            vec!["first".into(), "second".into()],
+            ChildWaitPolicy::All,
+        )
+        .await;
+        let mut parent = store.load_session(id).await.unwrap().unwrap();
+        parent.set_root_orchestration_prompt_enabled(true);
+        parent.add_message(Message::user("Summarize both reports."));
+        parent.add_message(Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: "wait".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "SubAgent".into(),
+                    arguments: r#"{"intent":"wait"}"#.into(),
+                },
+            }]),
+        ));
+        let mut receipt = Message::tool_result("wait", r#"{"status":"waiting"}"#);
+        receipt.metadata = Some(serde_json::json!({
+            "tool_name":"SubAgent", (PARENT_WAIT_ALL): true, (PARENT_WORK_CONSIDERED): true,
+        }));
+        parent.add_message(receipt);
+        store.save_session(&parent).await.unwrap();
+        assert!(explicit_pair_wait(&parent).is_some());
+        let router = coordinator.agent.activation_router().unwrap();
+        router.set_inbox(inbox.clone());
+        let mut owner = router.register_session_run(&parent, run).await.unwrap();
+        let config = AgentLoopConfig {
+            model_name: Some("model".into()),
+            storage: Some(coordinator.agent.storage().clone()),
+            persistence: Some(coordinator.agent.persistence().clone()),
+            session_inbox: Some(inbox.clone()),
+            guidance_active_run_id: Some(run.into()),
+            session_update_router: Some(router.clone()),
+            session_activation_notifications: Some(Arc::new(parking_lot::Mutex::new(
+                router.subscribe(id).await,
+            ))),
+            ..Default::default()
+        };
+        save_completion_test_child(&store, id, "second", "running").await;
+        let publish = async |child: &str| {
+            let completion = save_completion_test_child(&store, id, child, "completed").await;
+            coordinator.on_child_completed(completion).await;
+            let mut pending = inbox.pending_child_outcomes(id, child).await.unwrap();
+            assert_eq!(pending.len(), 1);
+            let outcome = pending.pop().unwrap();
+            assert!(!outcome.child_outcome_waits_for_run(run));
+            assert!(!inbox.was_admitted(id, &outcome.id).await.unwrap());
+            outcome
+        };
+        let first = publish("first").await;
+        let mut second = None;
+        if phase == BeforeObservation {
+            second = Some(publish("second").await);
+        }
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut runtime = read_runtime_state(&parent);
+        let (_, _, admitted) = refresh_round_boundary_with_observation(
+            &mut parent,
+            &mut runtime,
+            &config,
+            None,
+            &cancel,
+            None,
+            "execution",
+            false,
+        )
+        .await
+        .unwrap();
+        let together = phase == BeforeObservation;
+        assert_eq!(admitted.len(), 1 + usize::from(together));
+        assert!(inbox.was_admitted(id, &first.id).await.unwrap());
+        if phase == BeforeRequest {
+            second = Some(publish("second").await);
+            let backlog = inbox.inspect(id).await.unwrap();
+            assert_eq!((backlog.pending, backlog.claimed), (1, 0));
+            assert_eq!(backlog.oldest_generation, Some(2));
+        }
+
+        // As in the normal pipeline, render from this turn's session, without
+        // reloading the transcript. A final model reply gives no further turn.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let probe = Arc::new(ReportProbe {
+            sent: tx,
+            reply: Default::default(),
+        });
+        let provider: Arc<dyn bamboo_llm::LLMProvider> = probe.clone();
+        let (events, _receiver) = tokio::sync::mpsc::channel(128);
+        {
+            let round = execute_llm_round(
+                &mut parent,
+                &config,
+                &provider,
+                &events,
+                &cancel,
+                id,
+                "model",
+                &[],
+                None,
+                None,
+                None,
+            );
+            tokio::pin!(round);
+            tokio::select! {
+                result = &mut round => panic!("no provider request: {:?}", result.err()),
+                counts = rx.recv() => assert_eq!(counts, Some([1, usize::from(together)]), "{phase:?}"),
+            }
+            if phase == DuringRequest {
+                second = Some(publish("second").await);
+            }
+            probe.reply.notify_one();
+            assert_eq!(round.await.unwrap().stream_output.content, "done");
+        }
+        let second = second.unwrap();
+        assert_eq!(inbox.was_admitted(id, &second.id).await.unwrap(), together);
+        owner.begin_finalization().await;
+        let cursor = parent.session_inbox_admission().unwrap();
+        owner.finish(cursor.last_admitted_sequence).await.unwrap();
+        assert_eq!(launches.load(Ordering::SeqCst), usize::from(!together));
+        if !together {
+            let next = router.current_run_id(id).await.unwrap();
+            parent = store.load_session(id).await.unwrap().unwrap();
+            admit_at_safe_point(&coordinator, &inbox, &mut parent, &next).await;
+        }
+        let saved = store.load_session(id).await.unwrap().unwrap();
+        let cursor = saved.session_inbox_admission().unwrap();
+        for (outcome, generation) in [(first, 1), (second, 2)] {
+            let receipt = cursor.receipt_for(outcome.id.as_str()).unwrap();
+            assert_eq!(receipt.generation, generation);
+            assert!(inbox.was_admitted(id, &outcome.id).await.unwrap());
+            assert_eq!(
+                saved
+                    .messages
+                    .iter()
+                    .filter(|m| bamboo_domain::is_matching_session_message(m, &outcome))
+                    .count(),
+                1
+            );
+        }
+        let backlog = inbox.inspect(id).await.unwrap();
+        assert_eq!((backlog.pending, backlog.claimed), (0, 0));
+    }
+
     #[tokio::test]
     async fn ready_sibling_pair_joins_only_at_an_actual_safe_point() {
         for consume in [true, false] {
@@ -1097,6 +1308,157 @@ mod background_outcomes {
                     1
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn targeted_wait_joins_only_the_root_resumed_by_a_current_sibling() {
+        check_targeted_wait(AgentStatusState::Running).await;
+    }
+
+    #[tokio::test]
+    async fn targeted_wait_joins_during_the_first_resumed_provider_turn() {
+        check_targeted_wait(AgentStatusState::Initializing).await;
+    }
+
+    async fn check_targeted_wait(status: AgentStatusState) {
+        for case in [
+            "admit",
+            "no_turn",
+            "rearmed",
+            "replaced",
+            "new_owner",
+            "steering",
+            "finalizing",
+        ] {
+            let (_home, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+            let id = "targeted-parent";
+            save_waiting_test_parent(&store, id, vec!["target".into()], ChildWaitPolicy::All).await;
+            let mut parent = store.load_session(id).await.unwrap().unwrap();
+            parent.add_message(Message::user("Compare both reports"));
+            let mut state = read_runtime_state(&parent);
+            state
+                .waiting_for_children
+                .as_mut()
+                .unwrap()
+                .registered_by_tool_call_id = Some("wait".into());
+            write_runtime_state(&mut parent, &state);
+            let mut receipt = Message::tool_result(
+                "wait",
+                r#"{"status":"waiting","waiting_on":1,"wait_for":"all","runtime_control":"waiting_for_children"}"#,
+            );
+            receipt.metadata = Some(
+                serde_json::json!({"tool_name":"SubAgent","success":true,(PARENT_WAIT_ALL):false}),
+            );
+            parent.add_message(receipt);
+            store.save_session(&parent).await.unwrap();
+            let router = coordinator.agent.activation_router().unwrap();
+            router.set_inbox(inbox.clone());
+
+            // A different Child interrupts the single-target wait. Adopt the
+            // actual reservation, then commit and ACK its typed outcome.
+            let mut first = typed_test_child(&parent, "first", "First report");
+            first.parent_created_at = Some(parent.created_at);
+            store.save_session(&first).await.unwrap();
+            let mut target = Session::new_child_of("target", &parent, "model", "Child");
+            target.set_last_run_status("running");
+            store.save_session(&target).await.unwrap();
+            coordinator
+                .on_child_completed(typed_test_completion(&first))
+                .await;
+            let mut run = router.current_run_id(id).await.unwrap();
+            let mut owner = router.register_session_run(&parent, &run).await.unwrap();
+            let mut state = read_runtime_state(&parent);
+            // Startup checkpoints Initializing before only the in-memory runner
+            // advances to Running. The previous run's label can still be suspended.
+            state.status = status;
+            if status == AgentStatusState::Initializing {
+                parent.set_last_run_status("suspended");
+            }
+            state.suspension = None;
+            write_runtime_state(&mut parent, &state);
+            parent.metadata.remove("runtime.suspend_reason");
+            store.save_session(&parent).await.unwrap();
+            let mut generation = admit_at_safe_point(&coordinator, &inbox, &mut parent, &run).await;
+            if status == AgentStatusState::Initializing {
+                let saved = store.load_session(id).await.unwrap().unwrap();
+                let runtime = read_runtime_state(&saved);
+                assert_eq!(runtime.status, status);
+                assert!(runtime.suspension.is_none() && runtime.waiting_for_children.is_some());
+                assert_eq!(saved.last_run_status().as_deref(), Some("suspended"));
+            }
+            match case {
+                "rearmed" => {
+                    let mut state = read_runtime_state(&parent);
+                    state.waiting_for_children.as_mut().unwrap().registered_at = Utc::now();
+                    write_runtime_state(&mut parent, &state);
+                    store.save_session(&parent).await.unwrap();
+                }
+                "replaced" => {
+                    // The same answer from another generation is not proof.
+                    ChildCompletionSource::prepare(&mut first, "new-run", &Default::default());
+                    store.save_session(&first).await.unwrap();
+                }
+                "new_owner" => {
+                    owner.begin_finalization().await;
+                    owner.finish(generation).await.unwrap();
+                    run = "manual-owner".into();
+                    owner = router.register_session_run(&parent, &run).await.unwrap();
+                }
+                "steering" => {
+                    let user = SessionMessageEnvelope::user_input(id, "Recheck the scope");
+                    inbox
+                        .deliver_with_activation_intent(
+                            &user,
+                            SessionActivationPolicy::InterruptSpecificWait,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                }
+                "finalizing" => owner.begin_finalization().await,
+                _ => {}
+            }
+            let mut second = typed_test_child(&parent, "target", "Second report");
+            second.created_at = target.created_at;
+            second.parent_created_at = Some(parent.created_at);
+            ChildCompletionSource::prepare(&mut second, "target-run", &Default::default());
+            store.save_session(&second).await.unwrap();
+            let completion = typed_test_completion(&second);
+            coordinator.on_child_completed(completion.clone()).await;
+            let pending = inbox.pending_child_outcomes(id, "target").await.unwrap();
+            assert_eq!(pending.len(), 1, "{case}");
+            let joined = matches!(case, "admit" | "no_turn");
+            assert_eq!(
+                pending[0].child_outcome_waits_for_run(&run),
+                !joined,
+                "{case}"
+            );
+            if case == "admit" {
+                generation = admit_at_safe_point(&coordinator, &inbox, &mut parent, &run).await;
+                let message = parent.messages.last().unwrap();
+                assert!(bamboo_domain::is_matching_session_message(
+                    message,
+                    &pending[0]
+                ));
+                assert_eq!(
+                    message.metadata.as_ref().unwrap()["child_typed_result_included"],
+                    true
+                );
+                assert!(message.content.contains("Second report"));
+                assert!(inbox.was_admitted(id, &pending[0].id).await.unwrap());
+                coordinator.on_child_completed(completion).await;
+                assert_eq!(inbox.inspect(id).await.unwrap().pending, 0);
+            }
+            if case != "finalizing" {
+                owner.begin_finalization().await;
+            }
+            owner.finish(generation).await.unwrap();
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                if case == "admit" { 1 } else { 2 },
+                "{case}"
+            );
         }
     }
 

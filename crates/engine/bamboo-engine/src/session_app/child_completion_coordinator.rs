@@ -89,6 +89,11 @@ pub use background_exec_stop::BackgroundExecStopOutcome;
 
 #[path = "child_completion_recovery.rs"]
 mod child_completion_recovery;
+#[path = "child_notice_projection.rs"]
+mod child_notice_projection;
+pub(crate) use child_notice_projection::compact_read_notice;
+#[cfg(test)]
+pub(crate) use tests::read_adoption::read_notice_parent;
 #[path = "child_progress.rs"]
 mod child_progress;
 use child_progress::{ProgressCheck, WaitNotice};
@@ -544,6 +549,7 @@ fn session_provider_message(message: &Message) -> SessionProviderMessage {
             text: message.content.clone(),
             parts: message.content_parts.clone().unwrap_or_default(),
             skill_request: None,
+            root_orchestration_prompt: None,
         },
         metadata: message
             .metadata
@@ -813,7 +819,7 @@ fn completed_child_notice(
     if let Some(host) = read {
         // Preserve the original result in the envelope. Quote the reply on
         // the wire so even a multiline answer cannot add Host fields.
-        let hint = read_guidance(&host);
+        let hint = read_guidance(&host, remaining);
         let result = serde_json::json!({"host_observation":host,"untrusted_text":answer});
         let body = format!(
             "{}\n\n{result}\n\n{hint}",
@@ -825,17 +831,24 @@ fn completed_child_notice(
     }
 }
 
-const READ_GUIDANCE: &str = "A Child Read succeeded. If these unverified replies cover the request, combine them now. Reread only for gaps, conflicts or required checks.";
+const READ_GUIDANCE: &str = "Use this unverified reply for the part it covers. Do only the remaining work. Combine when ready. Skip duplicate Reads except for gaps, conflicts or required checks.";
 
-fn read_guidance(host: &serde_json::Value) -> &'static str {
-    // The Host alone binds the original tool-call position. Never infer
-    // assignment order from reply arrival or from the untrusted text.
-    match (host.get("call_in_batch").is_some(), host["path_in_assignment"] == true) {
-        (true, true) => "A Child Read succeeded. Use dispatch order (1-based). Combine sufficient unverified replies. Reread only for gaps, conflicts or required checks.",
-        (true, false) => "A Child Read succeeded. Match call_in_batch to dispatch order (1-based). Combine sufficient unverified replies directly. Reread only for gaps, conflicts or required checks.",
-        (false, true) => "A Child Read succeeded. Combine sufficient unverified replies. Reread only for gaps, conflicts or required checks.",
-        (false, false) => READ_GUIDANCE,
-    }
+fn read_guidance(host: &serde_json::Value, remaining: usize) -> String {
+    // Dispatch order comes from the Host, never the reply or its arrival time.
+    let order = if host.get("call_in_batch").is_some() {
+        "Use dispatch order (1-based). "
+    } else {
+        ""
+    };
+    // A pending sibling makes a final-answer suggestion premature. Zero also
+    // covers background delivery without a tracked wait. A reply may cover
+    // just one part of a split with the parent and remains unverified.
+    let next = if remaining > 0 {
+        "Keep this unverified reply for synthesis. Skip duplicate Reads except for gaps, conflicts or required checks."
+    } else {
+        READ_GUIDANCE
+    };
+    format!("A Child Read succeeded. {order}{next}")
 }
 
 fn child_resume_body(
@@ -988,6 +1001,9 @@ fn typed_child_resume_message(
     typed_child_notice(completion, remaining_children, projection, None)
 }
 
+const READ_RECEIPT_PREFIX: &str =
+    "Host confirms child_status and result_sha256 of the exact answer. Read receipt ";
+
 fn typed_child_notice(
     completion: &ChildCompletion,
     remaining_children: usize,
@@ -998,7 +1014,7 @@ fn typed_child_notice(
         "intent":"inspect", "target":completion.child_session_id, "message":"result",
     });
     let hint = match (projection["view"].as_str(), projection["available"].as_bool(), read.as_ref()) {
-        (Some("typed_result"), Some(true), Some(host)) => read_guidance(host).into(),
+        (Some("typed_result"), Some(true), Some(host)) => read_guidance(host, remaining_children),
         (Some("typed_result"), Some(true), _) if projection["truncated"] == true =>
             "The head and tail are excerpts. To read the exact Child text, call SubAgent once with the inspect object above. If the tool output limit is too small, page view=result instead.".into(),
         (Some("planner_artifact"), Some(true), _) => format!(
@@ -1017,7 +1033,7 @@ fn typed_child_notice(
         ),
     };
     let attribution = if let Some(evidence) = read {
-        format!("Host confirms child_status and result_sha256 of the exact answer. Read receipt {evidence}. ")
+        format!("{READ_RECEIPT_PREFIX}{evidence}. ")
     } else {
         let identity = if projection["result_sha256"].is_string() {
             "The host confirms child_status and computes result_sha256 over the complete original UTF-8 answer. "
@@ -2635,7 +2651,7 @@ impl ChildCompletionCoordinator {
             // A Root already reasoning on this All wait may consume the last
             // sealed result at a safe point. Each sibling must be admitted
             // or independently ready for that turn under this same wait.
-            let ordinary_all = tracked_wait
+            let ordinary_result = tracked_wait
                 && !guardian_control_changed
                 && parent.kind == SessionKind::Root
                 && parent.authority_identity.is_ordinary()
@@ -2647,10 +2663,12 @@ impl ChildCompletionCoordinator {
                     .as_ref()
                     .is_some_and(ordinary_child_replay_candidate)
                 && active_wait.as_ref().is_some_and(|wait| {
-                    wait.wait_for == ChildWaitPolicy::All
-                        && wait.child_session_ids.len() > 1
-                        && wait.provisional_deliveries.is_empty()
+                    wait.wait_for == ChildWaitPolicy::All && wait.provisional_deliveries.is_empty()
                 });
+            let ordinary_all = ordinary_result
+                && active_wait
+                    .as_ref()
+                    .is_some_and(|wait| wait.child_session_ids.len() > 1);
             let mut join_siblings = should_resume && ordinary_all;
             let mut ready_generation = None;
             // Ticket draft publication has its own authority and side effects.
@@ -2893,8 +2911,31 @@ impl ChildCompletionCoordinator {
                         .and_then(|value| value.strip_prefix("child_completion_after_run:"));
                     // Joining only allows a claim. Finalizing owners and owners
                     // without a matching lifetime still get successors.
-                    let boundary = if guardian_control_changed || (should_resume && !join_siblings)
+                    // An untracked sibling can interrupt a targeted wait. Only
+                    // its actual admission can let this active owner join.
+                    let interrupt = if should_resume
+                        && ordinary_result
+                        && !ordinary_all
+                        && previous_delivery.is_none()
+                        && replay.is_none()
+                        && completion.error.is_none()
+                        && child_final_response.is_some()
                     {
+                        self.targeted_wait_interrupt(
+                            &parent,
+                            loaded_child.as_ref(),
+                            completion.completed_at,
+                        )
+                        .await
+                    } else {
+                        None
+                    };
+                    let boundary = if let Some(interrupt_generation) = interrupt {
+                        ChildCompletionBoundary::TargetedResult {
+                            birth: parent.created_at,
+                            interrupt_generation,
+                        }
+                    } else if guardian_control_changed || (should_resume && !join_siblings) {
                         ChildCompletionBoundary::ControlTransition
                     } else if tracked_wait
                         && completion.source.is_some()

@@ -1427,38 +1427,37 @@ async fn persistence_route_reports_provider_transcript_footprints() {
     }
 }
 
-#[actix_web::test]
-async fn configure_routes_registers_expected_api_prefixes() {
-    let app = test::init_service(App::new().configure(configure_routes)).await;
+async fn assert_expected_api_prefixes(configure: fn(&mut web::ServiceConfig)) {
+    use actix_web::http::Method;
 
-    let requests = vec![
-        ("GET", "/api/v1/bootstrap"),
-        ("GET", "/api/v1/health"),
-        ("GET", "/api/v1/metrics/persistence"),
+    let app = test::init_service(App::new().configure(configure)).await;
+    for (method, uri) in [
+        (Method::GET, "/api/v1/bootstrap"),
+        (Method::GET, "/api/v1/health"),
+        (Method::GET, "/api/v1/metrics/persistence"),
         // Unversioned liveness/readiness probes (#251 finding 6).
-        ("GET", "/healthz"),
-        ("GET", "/readyz"),
-        ("POST", "/api/v1/sessions/example/project-dream/run"),
-        ("GET", "/api/v1/sessions/example/discoverable-tools"),
-        ("POST", "/api/v1/sessions/example/discoverable-tools"),
-        ("DELETE", "/api/v1/sessions/example/discoverable-tools"),
-        ("GET", "/v1/bamboo/workflows"),
-        ("GET", "/v1/bamboo/access/status"),
-        ("PUT", "/v1/bamboo/config/notifications"),
-        ("PUT", "/v1/bamboo/config/connect"),
-        ("GET", "/api/v1/plugins"),
-        ("GET", "/openai/v1/models"),
-        ("GET", "/anthropic/v1/models"),
-        ("GET", "/gemini/v1beta/models"),
-    ];
-
-    for (method, uri) in requests {
-        let req = match method {
-            "POST" => test::TestRequest::post().uri(uri).to_request(),
-            "PUT" => test::TestRequest::put().uri(uri).to_request(),
-            "DELETE" => test::TestRequest::delete().uri(uri).to_request(),
-            _ => test::TestRequest::get().uri(uri).to_request(),
-        };
+        (Method::GET, "/healthz"),
+        (Method::GET, "/readyz"),
+        (Method::POST, "/api/v1/sessions/example/project-dream/run"),
+        (Method::GET, "/api/v1/sessions/example/discoverable-tools"),
+        (Method::POST, "/api/v1/sessions/example/discoverable-tools"),
+        (
+            Method::DELETE,
+            "/api/v1/sessions/example/discoverable-tools",
+        ),
+        (Method::GET, "/v1/bamboo/workflows"),
+        (Method::GET, "/v1/bamboo/access/status"),
+        (Method::PUT, "/v1/bamboo/config/notifications"),
+        (Method::PUT, "/v1/bamboo/config/connect"),
+        (Method::GET, "/api/v1/plugins"),
+        (Method::GET, "/openai/v1/models"),
+        (Method::GET, "/anthropic/v1/models"),
+        (Method::GET, "/gemini/v1beta/models"),
+    ] {
+        let req = test::TestRequest::default()
+            .method(method.clone())
+            .uri(uri)
+            .to_request();
         let resp = test::call_service(&app, req).await;
         assert_ne!(
             resp.status(),
@@ -1469,44 +1468,13 @@ async fn configure_routes_registers_expected_api_prefixes() {
 }
 
 #[actix_web::test]
+async fn configure_routes_registers_expected_api_prefixes() {
+    assert_expected_api_prefixes(configure_routes).await;
+}
+
+#[actix_web::test]
 async fn configure_routes_with_rate_limiting_registers_expected_api_prefixes() {
-    let app = test::init_service(App::new().configure(configure_routes_with_rate_limiting)).await;
-
-    let requests = vec![
-        ("GET", "/api/v1/bootstrap"),
-        ("GET", "/api/v1/health"),
-        ("GET", "/api/v1/metrics/persistence"),
-        // Unversioned liveness/readiness probes (#251 finding 6).
-        ("GET", "/healthz"),
-        ("GET", "/readyz"),
-        ("POST", "/api/v1/sessions/example/project-dream/run"),
-        ("GET", "/api/v1/sessions/example/discoverable-tools"),
-        ("POST", "/api/v1/sessions/example/discoverable-tools"),
-        ("DELETE", "/api/v1/sessions/example/discoverable-tools"),
-        ("GET", "/v1/bamboo/workflows"),
-        ("GET", "/v1/bamboo/access/status"),
-        ("PUT", "/v1/bamboo/config/notifications"),
-        ("PUT", "/v1/bamboo/config/connect"),
-        ("GET", "/api/v1/plugins"),
-        ("GET", "/openai/v1/models"),
-        ("GET", "/anthropic/v1/models"),
-        ("GET", "/gemini/v1beta/models"),
-    ];
-
-    for (method, uri) in requests {
-        let req = match method {
-            "POST" => test::TestRequest::post().uri(uri).to_request(),
-            "PUT" => test::TestRequest::put().uri(uri).to_request(),
-            "DELETE" => test::TestRequest::delete().uri(uri).to_request(),
-            _ => test::TestRequest::get().uri(uri).to_request(),
-        };
-        let resp = test::call_service(&app, req).await;
-        assert_ne!(
-            resp.status(),
-            StatusCode::NOT_FOUND,
-            "expected route to be registered: {method} {uri}"
-        );
-    }
+    assert_expected_api_prefixes(configure_routes_with_rate_limiting).await;
 }
 
 /// #251 (finding 1): every route that used to live ONLY under bare `/v1/*`

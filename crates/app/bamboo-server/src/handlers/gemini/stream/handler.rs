@@ -5,10 +5,10 @@ use crate::services::gemini_model_mapping_service::resolve_model;
 use crate::{app_state::AppState, error::AppError};
 use bamboo_metrics::types::ForwardStatus;
 
-use super::super::conversion::convert_gemini_tools;
+use super::super::conversion::prepare_forward;
 use super::super::{request::GeminiHttpRequest, selected};
 use super::runtime::{build_gemini_event_stream, StreamRuntimeContext};
-use crate::handlers::llm_compat::{activation, usage::estimate_prompt_tokens};
+use crate::handlers::llm_compat::activation;
 
 /// Stream generate content.
 pub async fn stream_generate_content(
@@ -42,34 +42,13 @@ pub async fn stream_generate_content(
         }
     );
 
-    let internal_tools = convert_gemini_tools(&request.tools)?;
-    let mut internal_messages = request
-        .into_messages()
-        .map_err(|error| AppError::BadRequest(error.to_string()))?;
-
-    let model_to_use = resolution.mapped_model.trim().to_string();
-    if model_to_use.is_empty() {
-        return Err(AppError::BadRequest(
-            "No Gemini model mapping configured for requested model. Please configure gemini_model_mapping.".to_string(),
-        ));
-    }
-
-    let config_snapshot = state.config.read().await.clone();
-    bamboo_engine::message_hooks::apply_message_preflight_hooks(
-        Some(state.session_store.as_ref() as &dyn bamboo_agent_core::storage::AttachmentReader),
-        &config_snapshot,
-        model_to_use.as_str(),
-        &mut internal_messages,
-    )
-    .await
-    .map_err(|error| AppError::BadRequest(error.to_string()))?;
-    let estimated_prompt_tokens = estimate_prompt_tokens(&internal_messages);
+    let prepared = prepare_forward(&state, &resolution.mapped_model, request).await?;
 
     let metrics = state.metrics_service.collector();
     metrics.forward_started(
         forward_id.clone(),
         "gemini.stream_generate_content",
-        model_to_use.clone(),
+        prepared.model.clone(),
         true,
         chrono::Utc::now(),
     );
@@ -77,12 +56,7 @@ pub async fn stream_generate_content(
     let stream = match state
         .get_provider()
         .await
-        .chat_stream(
-            &internal_messages,
-            &internal_tools,
-            None,
-            model_to_use.as_str(),
-        )
+        .chat_stream(&prepared.messages, &prepared.tools, None, &prepared.model)
         .await
     {
         Ok(stream) => stream,
@@ -102,7 +76,7 @@ pub async fn stream_generate_content(
     let runtime = StreamRuntimeContext {
         metrics,
         forward_id,
-        estimated_prompt_tokens,
+        estimated_prompt_tokens: prepared.estimated_prompt_tokens,
     };
     let gemini_stream = build_gemini_event_stream(stream, runtime);
 

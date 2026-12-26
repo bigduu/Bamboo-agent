@@ -614,14 +614,10 @@ fn build_conversation_lines(app: &App, width: u16, workspace: bool) -> RenderedC
                 }
             }
             ConversationBlockKind::ToolCall { tool, streaming } => {
-                let tick = app.spinner_tick % theme::BRAILLE_SPINNER.len();
                 let (icon, style) = match tool.phase.as_str() {
                     "complete" => ("✓", Style::default().fg(colors::tool_done())),
                     "error" => ("✗", Style::default().fg(colors::tool_error())),
-                    _ if streaming => (
-                        theme::BRAILLE_SPINNER[tick],
-                        Style::default().fg(colors::tool_running()),
-                    ),
+                    _ if streaming => (app.spinner(), Style::default().fg(colors::tool_running())),
                     _ => ("●", Style::default().fg(colors::tool_running())),
                 };
                 lines.push(Line::from(Span::styled(
@@ -636,13 +632,9 @@ fn build_conversation_lines(app: &App, width: u16, workspace: bool) -> RenderedC
                 push_tool_detail(&mut lines, app, &block.id, tool, &state, focused, width);
             }
             ConversationBlockKind::SubAgent { child } => {
-                let tick = app.spinner_tick % theme::BRAILLE_SPINNER.len();
                 let (icon, style) = match child.status.as_str() {
                     "running" | "running_in_background" | "queued" | "starting" | "in_progress" => {
-                        (
-                            theme::BRAILLE_SPINNER[tick],
-                            Style::default().fg(colors::tool_running()),
-                        )
+                        (app.spinner(), Style::default().fg(colors::tool_running()))
                     }
                     "completed" => ("✓", Style::default().fg(colors::tool_done())),
                     "error" | "cancelled" => ("✗", Style::default().fg(colors::tool_error())),

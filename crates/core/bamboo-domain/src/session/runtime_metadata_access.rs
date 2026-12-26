@@ -474,6 +474,22 @@ impl Session {
     // root_orchestration_prompt
     // ------------------------------------------------------------------
 
+    /// Only a standard interactive Root can carry this choice across a
+    /// queued turn. Check both at ingress and against the owner's checkpoint.
+    pub fn accepts_queued_root_delegation(&self) -> bool {
+        self.kind == SessionKind::Root
+            && self.parent_session_id.is_none()
+            && self.spawn_depth == 0
+            && self.root_session_id == self.id
+            && self.authority_identity.is_ordinary()
+            && self.id != super::DEFAULT_SUPERVISOR_SESSION_ID
+            && !self.root_orchestration_only_enabled()
+            && !self.is_project_manager_session()
+            && !self
+                .metadata
+                .contains_key(super::inbox::TICKET_DISPATCH_KEY)
+    }
+
     /// Host-selected delegation guidance is scoped to a genuine root Session.
     /// An imported or malformed child cannot acquire it from inherited metadata.
     pub fn root_orchestration_prompt_enabled(&self) -> bool {
@@ -593,6 +609,39 @@ impl Session {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn root_chat_delegation_requires_an_ordinary_standard_root() {
+        let root = Session::new("root", "model");
+        assert!(root.accepts_queued_root_delegation());
+        let mut ultra = root.clone();
+        ultra.set_root_orchestration_only(true).unwrap();
+        let mut manager = root.clone();
+        manager.set_project_id_meta("project");
+        manager.metadata.insert(
+            crate::PROJECT_MANAGER_SESSION_HINT.into(),
+            manager.id.clone(),
+        );
+        let mut worker = root.clone();
+        worker.metadata.insert(
+            crate::session::inbox::TICKET_DISPATCH_KEY.into(),
+            "managed".into(),
+        );
+        let mut supervisor = root.clone();
+        supervisor.authority_identity = crate::SessionAuthorityIdentity::Supervisor {
+            incarnation_id: uuid::Uuid::new_v4(),
+        };
+        for other in [
+            ultra,
+            manager,
+            worker,
+            supervisor,
+            Session::new(crate::DEFAULT_SUPERVISOR_SESSION_ID, "model"),
+            Session::new_child_of("child", &root, "model", "child"),
+        ] {
+            assert!(!other.accepts_queued_root_delegation());
+        }
+    }
 
     #[test]
     fn root_orchestration_selection_survives_reload_but_never_applies_to_child() {

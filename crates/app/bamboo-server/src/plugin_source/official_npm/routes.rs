@@ -1,5 +1,4 @@
-//! Match Bodhi's two-round npm selection. A probe can only reorder
-//! authorized transports for one immutable package.
+//! Cache and prioritize only authorized transports for one pinned archive.
 use super::{invalid, sha256_hex, OfficialRelease, PluginError, PluginResult, PluginTrustConfig};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use futures::{stream::FuturesUnordered, StreamExt};
@@ -10,6 +9,8 @@ use reqwest::{
 use sha2::{Digest, Sha512};
 use std::time::Duration;
 use tokio::time::{timeout, Instant};
+
+mod cache;
 
 pub(super) struct Archive<'a> {
     total: u64,
@@ -98,6 +99,43 @@ impl FetchError {
     }
 }
 
+impl Archive<'_> {
+    fn limit(&self) -> u64 {
+        if self.total == 0 {
+            128 * 1024 * 1024
+        } else {
+            self.total
+        }
+    }
+
+    fn valid_length(&self, length: u64) -> bool {
+        length <= self.limit() && (self.total == 0 || self.total == length)
+    }
+
+    // Disk and network bytes must match the same current pin. The installer
+    // independently verifies the signed bundle, manifest and executable.
+    async fn verify(&self, bytes: Vec<u8>) -> Result<Vec<u8>, FetchError> {
+        if !self.valid_length(bytes.len() as u64) {
+            return Err(FetchError::Download("body_length"));
+        }
+        let sri = self.integrity.starts_with("sha512-");
+        let (hash, bytes) = tokio::task::spawn_blocking(move || {
+            let digest = if sri {
+                format!("sha512-{}", STANDARD.encode(Sha512::digest(&bytes)))
+            } else {
+                sha256_hex(&bytes)
+            };
+            (digest, bytes)
+        })
+        .await
+        .map_err(|_| FetchError::HashWorker)?;
+        if hash != self.integrity {
+            return Err(FetchError::Integrity(hash));
+        }
+        Ok(bytes)
+    }
+}
+
 impl Route {
     async fn request(&self, sample: Option<u64>) -> Result<Response, FetchError> {
         let get = |url: &str| {
@@ -128,11 +166,7 @@ impl Route {
         let mut response = self.request(None).await?;
         // Legacy archives have an exact reviewed size. npm SRI covers the
         // compressed bytes of newer archives, with a separate transfer cap.
-        let limit = if pin.total == 0 {
-            128 * 1024 * 1024
-        } else {
-            pin.total
-        };
+        let limit = pin.limit();
         if response.status() != StatusCode::OK {
             return Err(FetchError::Http(response.status()));
         }
@@ -141,7 +175,7 @@ impl Route {
         }
         if response
             .content_length()
-            .is_some_and(|len| len > limit || (pin.total != 0 && len != pin.total))
+            .is_some_and(|len| !pin.valid_length(len))
         {
             return Err(FetchError::Download("content_length"));
         }
@@ -152,24 +186,7 @@ impl Route {
             }
             bytes.extend_from_slice(&chunk);
         }
-        if pin.total != 0 && bytes.len() as u64 != pin.total {
-            return Err(FetchError::Download("body_length"));
-        }
-        let sri = pin.integrity.starts_with("sha512-");
-        let (hash, bytes) = tokio::task::spawn_blocking(move || {
-            let digest = if sri {
-                format!("sha512-{}", STANDARD.encode(Sha512::digest(&bytes)))
-            } else {
-                sha256_hex(&bytes)
-            };
-            (digest, bytes)
-        })
-        .await
-        .map_err(|_| FetchError::HashWorker)?;
-        if hash != pin.integrity {
-            return Err(FetchError::Integrity(hash));
-        }
-        Ok(bytes)
+        pin.verify(bytes).await
     }
 }
 const WINDOW: Duration = Duration::from_millis(1250);
@@ -300,7 +317,7 @@ async fn transfer(
     mut routes: Vec<Route>,
     pin: &Archive<'_>,
 ) -> PluginResult<(Vec<u8>, &'static str)> {
-    if routes.len() > 1 {
+    if routes.len() > 1 && routes[OFFICIAL].source == "npm" {
         let first = round(&routes, pin.total).await;
         if winner(first) != OFFICIAL {
             let choice = choose(first, round(&routes, pin.total).await);
@@ -353,7 +370,14 @@ pub(in crate::plugin_source) async fn download(
             format!("https://cdn.npmmirror.com/packages/%40bigduu/{package}/{version}/{package}-{version}.tgz")
         }),
     }).collect();
-    transfer(routes, &pin).await
+    cache::download(
+        routes,
+        &pin,
+        release.id,
+        bamboo_config::paths::official_npm_cache_dir(),
+        std::env::var("BAMBOO_PLUGIN_NPM_MIRROR").ok().as_deref(),
+    )
+    .await
 }
 
 #[cfg(test)]
