@@ -402,14 +402,13 @@ pub(super) fn request_tool_schemas_for_loading_mode<'a>(
         }
         projected.push(gateway);
     }
-    // Keep existing tools (including discovery, when still eligible)
-    // in place as the board becomes resident. Only reorder after filtering.
+    // Keep the ordinary prefix (including discovery) stable across human
+    // turns and team activation. Move only controls that survived filtering.
     if session.kind == SessionKind::Root {
-        if let Some(index) = projected
-            .iter()
-            .position(|s| s.function.name == "team_board")
-        {
-            projected[index..].rotate_left(1);
+        for name in [bamboo_domain::SESSION_LOOP_TOOL_NAME, "team_board"] {
+            if let Some(index) = projected.iter().position(|s| s.function.name == name) {
+                projected[index..].rotate_left(1);
+            }
         }
     }
     Cow::Owned(projected)
