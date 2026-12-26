@@ -2,6 +2,18 @@ use super::*;
 
 #[test]
 fn compact_wait_routes_to_the_existing_native_wait_without_launching() {
+    let hint = description();
+    for rule in [
+        "Wait only for unfinished work",
+        "Omit target for all",
+        "prefer one intent=wait to polling",
+        "Inspect failed_targets",
+        "Use already_delivered",
+        "Inspect for gaps, conflicts, stale data or required checks",
+        "Completion alone never proves delivery",
+    ] {
+        assert!(hint.contains(rule), "missing wait guidance: {rule}");
+    }
     for (input, expected) in [
         (
             json!({"intent":"wait", "target":"logical-child"}),

@@ -248,10 +248,10 @@ pub(super) fn description() -> &'static str {
         "Each child uses only tools and permissions exposed to it by the runtime. Explicitly authorize nested delegation within scope. ",
         "Shared worktree. Missing or policy-redirected workspaces block creation. ",
         "Other checkouts/Roots need separate Host authorization. Never pass host, physical worker or mailbox IDs. ",
-        "Follow-ups return receipts. Advance other work before intent=wait. Completions resume parent. ",
-        "Finished targets return immediately. Untargeted wait may signal work_available or results_available once per ready Task or new outcome, even without a plan. ",
-        "Inspect failed_targets. Use assignments for distinct matches and another eligible Worker for null targets. ",
-        "Wait only for unfinished work. Use already_delivered without polling. Completion alone never proves delivery.",
+        "Follow-ups return receipts. Completions resume parent. Wait only for unfinished work. Omit target for all. If blocked, prefer one intent=wait to polling. ",
+        "Finished targets return now. Broad wait may flag work_available/results_available once per ready Task or outcome. ",
+        "Inspect failed_targets. Use distinct assignments, other eligible Workers for nulls. ",
+        "Use already_delivered. Inspect for gaps, conflicts, stale data or required checks. Completion alone never proves delivery.",
     )
 }
 
