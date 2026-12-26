@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 /// to the same receipt. No part of the rejected draft enters the session.
 pub(super) enum Retry {
     Requested,
+    Totals(delivery::Recheck),
     Member { receipt: String, correction: String },
 }
 
@@ -106,6 +107,13 @@ impl TeamCheck {
     }
 
     pub(super) fn hint(&self, session: &Session, retry: Option<&Retry>) -> String {
+        if let (Self::Parent(check) | Self::WithQuery(check), Some(Retry::Totals(recheck))) =
+            (self, retry)
+        {
+            if let Some(hint) = check.correction(recheck) {
+                return hint;
+            }
+        }
         match self {
             Self::NeedRead { repeat: true } => "No complete receipt. Call Read once on the assigned file from the start, with file_path only. Omit limit and offset. Do not answer from fragments.".into(),
             Self::NeedRead { repeat: false } => "Read the assigned file now with file_path only. Use its absolute path directly. Omit limit and offset. No directory listing.".into(),
@@ -175,10 +183,16 @@ impl TeamCheck {
             }
             Self::NeedRead { .. } => {}
             Self::Parent(_) | Self::WithQuery(_) if !parent_can_extend => return None,
-            Self::Parent(check) => reissue(check, session, config, draft).await?,
-            // The query already carried the complete frames. Only ask for
-            // the missing header once. Do not duplicate the notices again.
-            Self::WithQuery(_) => {}
+            Self::Parent(check) | Self::WithQuery(check) => {
+                if let Some(recheck) = check.recheck(draft) {
+                    *retry = Some(Retry::Totals(recheck));
+                    return Some(());
+                }
+                // A query already carried the complete frames.
+                if matches!(self, Self::Parent(_)) {
+                    reissue(check, session, config, draft).await?;
+                }
+            }
         }
         *retry = Some(Retry::Requested);
         Some(())

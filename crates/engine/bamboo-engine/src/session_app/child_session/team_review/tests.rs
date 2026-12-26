@@ -653,6 +653,64 @@ fn only_a_bound_terminal_format_failure_ends_a_pending_review() {
 }
 
 #[test]
+fn a_rejected_report_stops_only_an_admitted_same_request_read_pair() {
+    let mut parent = Session::new("root", "model");
+    parent.add_message(Message::user("Use two agents in parallel via SubAgent, use only Read on local files, then wait. Reply in one line NOTE=<filename>.log:<result> with one integer."));
+    dispatch(&mut parent, "north", "one", false);
+    dispatch(&mut parent, "south", "two", false);
+    let id = outcome(&mut parent, "one", 'a', false);
+    let message = parent.messages.pop().unwrap();
+    let mut envelope: SessionMessageEnvelope =
+        serde_json::from_value(message.metadata.unwrap()["session_message"].clone()).unwrap();
+    let SessionMessageBody::ChildOutcome(ref mut child) = envelope.body else {
+        unreachable!()
+    };
+    child.status = "error".to_owned();
+    let attrs = &mut child.provider_message.as_mut().unwrap().metadata;
+    attrs.insert("child_status".into(), json!("error"));
+    attrs.insert("child_final_response_included".into(), json!(false));
+    let mut transient = parent.clone();
+    transient.add_message(envelope.to_provider_message().unwrap());
+    transient
+        .session_inbox_admission_mut()
+        .record(id.clone(), 1);
+    assert!(Review::current(&transient).is_none());
+    let SessionMessageBody::ChildOutcome(ref mut child) = envelope.body else {
+        unreachable!()
+    };
+    child
+        .provider_message
+        .as_mut()
+        .unwrap()
+        .metadata
+        .insert("child_report_rejected".into(), json!(true));
+    parent.add_message(envelope.to_provider_message().unwrap());
+    assert!(Review::current(&parent).is_none());
+    parent.session_inbox_admission_mut().record(id, 1);
+    assert!(matches!(
+        Review::current(&parent),
+        Some(Err(
+            "team_delivery: required member failed report validation"
+        ))
+    ));
+    let mut unrelated = parent.clone();
+    unrelated.messages[2].content =
+        json!({"actor_id":"other","observed_status":"running_in_background"}).to_string();
+    assert!(Review::current(&unrelated).is_none());
+    let mut untrusted = transient;
+    untrusted
+        .messages
+        .last_mut()
+        .unwrap()
+        .metadata
+        .as_mut()
+        .unwrap()["child_report_rejected"] = json!(true);
+    assert!(Review::current(&untrusted).is_none());
+    parent.add_message(Message::user("Please summarize my new task"));
+    assert!(Review::current(&parent).is_none());
+}
+
+#[test]
 fn explicit_complete_reads_cannot_be_satisfied_by_wait_or_a_plain_completion() {
     let mut parent = natural("请安排两名成员进行独立审核。用 SubAgent 并行派出两名成员，再等待。每人只用 Read 读取本地文件。只回复一行 DOC=文件名.log:结果，整数。");
     assert!(super::super::delivery::requires_full_read(&parent));

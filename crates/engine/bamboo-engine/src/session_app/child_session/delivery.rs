@@ -367,7 +367,7 @@ impl Report {
             && Self::for_file(parent, child, task, path)
                 .filter(|report| {
                     let applied = report.check.as_ref().map(tabular::Check::marker);
-                    ["update_checked", "selection_checked"]
+                    tabular::MARKERS
                         .iter()
                         .all(|&k| (applied == Some(k)) == (meta[k] == true))
                 })
@@ -539,6 +539,25 @@ pub(crate) fn frame(parent: &Session, message: &mut Message, validated: bool) {
     if validated {
         if let Some(metadata) = message.metadata.as_mut() {
             metadata["child_report_validated"] = json!(true);
+        }
+    }
+}
+
+/// Keep the content check in the admitted envelope. This does not enlarge
+/// the provider prompt. Only frame() can mark a fully revalidated report.
+pub(crate) fn bind_check(child: &Session, message: &mut Message) {
+    let Some(meta) = message.metadata.as_mut() else {
+        return;
+    };
+    if meta["child_report_validated"] != true || meta["child_session_id"] != child.id {
+        return;
+    }
+    if let Some(proof) = child.messages.last().and_then(|m| m.metadata.as_ref()) {
+        if let Some(marker) = tabular::MARKERS
+            .iter()
+            .find(|&&s| proof["team_report"][s] == true)
+        {
+            meta["child_report_check"] = json!(marker);
         }
     }
 }
@@ -727,7 +746,13 @@ fn replaced_followup(
         && Frame::admitted(parent, next).is_some_and(|f| f.actor == actor && f.source != source)
 }
 
+pub(crate) struct Recheck {
+    sources: Vec<String>,
+    hint: String,
+}
+
 pub(crate) struct Delivery {
+    totals: Option<tabular::Totals>,
     frames: Vec<Frame>,
     replayed: bool,
 }
@@ -789,7 +814,12 @@ impl Delivery {
         {
             return None;
         }
-        Some(Self { frames, replayed })
+        let totals = tabular::Totals::prepare(parent, &frames);
+        Some(Self {
+            frames,
+            replayed,
+            totals,
+        })
     }
 
     pub(crate) fn hint(&self) -> String {
@@ -822,6 +852,25 @@ impl Delivery {
         Some((seen, answer.trim()))
     }
 
+    /// A complete ACK with inconsistent arithmetic needs at most one
+    /// correction and no replay. Do not pass draft text to the next turn.
+    pub(crate) fn recheck(&self, draft: &str) -> Option<Recheck> {
+        let totals = self.totals.as_ref()?;
+        let (seen, answer) = self.confirmed(draft)?;
+        if seen.len() != self.frames.len() {
+            return None;
+        }
+        Some(Recheck {
+            sources: self.frames.iter().map(|f| f.source.clone()).collect(),
+            hint: totals.correction(answer)?,
+        })
+    }
+
+    pub(crate) fn correction(&self, recheck: &Recheck) -> Option<String> {
+        (self.totals.is_some() && self.frames.iter().map(|f| &f.source).eq(&recheck.sources))
+            .then(|| format!("{} {}", recheck.hint, self.hint()))
+    }
+
     pub(crate) fn validate(&self, draft: &str) -> Option<(String, Value)> {
         let (seen, answer) = self.confirmed(draft)?;
         if seen.len() != self.frames.len()
@@ -833,11 +882,15 @@ impl Delivery {
         {
             return None;
         }
-        Some((
-            answer.to_owned(),
-            json!({"confirmed":seen.len(),"redelivered":self.replayed,
-            "notice_ids":self.frames.iter().map(|f|&f.id).collect::<Vec<_>>()}),
-        ))
+        let mut proof = json!({"confirmed":seen.len(),"redelivered":self.replayed,
+            "notice_ids":self.frames.iter().map(|f|&f.id).collect::<Vec<_>>()});
+        if let Some(totals) = &self.totals {
+            if !totals.accepts(answer) {
+                return None;
+            }
+            proof["totals_checked"] = json!(true);
+        }
+        Some((answer.to_owned(), proof))
     }
 
     /// A real query already paid for the next turn. Fill in unconfirmed
@@ -992,6 +1045,38 @@ mod tests {
     }
 
     #[test]
+    fn a_sealed_sum_must_match_both_the_current_table_and_the_original_marker() {
+        let mut parent = Session::new("parent", "model");
+        parent.add_message(Message::user("Use two agents in parallel via SubAgent, use only Read on local files, then wait. For n.csv and s.csv, separately sum net where flag=Yes. Reply in one line PROOF=<filename>.csv:<result> with one integer for the net total."));
+        let mut child = Session::new_child_of("child", &parent, "model", "child");
+        let mut read = Message::tool_result("tool", " 1\tflag,net\n 2\tYes,5\n 3\tNo,3\n 4\tYes,4");
+        read.tool_success = Some(true);
+        child.add_message(read);
+        let check = Report::for_file(&parent, &child, "Read n.csv", "n.csv").unwrap();
+        assert!(check.validate("PROOF=n.csv:12", false).is_none());
+        let (reply, proof) = check.validate("PROOF=n.csv:9", true).unwrap();
+        assert_eq!(proof["sum_checked"], true);
+        let mut answer = Message::assistant(reply, None);
+        answer.metadata = Some(json!({"team_report":proof}));
+        child.add_message(answer);
+        let valid =
+            |member: &Session| Report::validated_reply(&parent, member, "Read n.csv", "n.csv");
+        assert!(valid(&child));
+        for kind in ["missing", "wrong_rule", "source", "number"] {
+            let mut changed = child.clone();
+            let meta = changed.messages[1].metadata.as_mut().unwrap();
+            match kind {
+                "missing" => meta["team_report"]["sum_checked"] = json!(false),
+                "wrong_rule" => meta["team_report"]["copy_checked"] = json!(true),
+                "source" => changed.messages[0].content.push_str("\n 5\tYes,1"),
+                "number" => changed.messages[1].content = "PROOF=n.csv:8".into(),
+                _ => unreachable!(),
+            }
+            assert!(!valid(&changed), "{kind}");
+        }
+    }
+
+    #[test]
     fn limited_to_explicit_unambiguous_member_templates() {
         assert!(parse_contract("summarize facts in one line").is_none());
         assert!(parse_contract("PROOF=文件名.csv:结果").is_none());
@@ -1122,6 +1207,7 @@ mod tests {
             })
             .collect();
         let delivery = Delivery {
+            totals: None,
             frames,
             replayed: false,
         };

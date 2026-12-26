@@ -25,6 +25,15 @@ REFUSALS = ("range_twice", "bad_label_twice")
 VALUES = ("wrong_value", "wrong_value_twice")
 KEYS = ("missing_key", "missing_key_twice")
 BOTH = "mixed_values"
+TOTALS = ("wrong_total", "wrong_total_twice")
+# Only alter an existing number in one assigned member response.
+COLUMNS = {
+    "wrong_sum": ("sum", "east.txt", "sum_checked"),
+    "wrong_copy": ("join", "rates.txt", "copy_checked"),
+    "wrong_selected": ("join", "items.txt", "copy_checked"),
+    "wrong_initial": ("reuse", "base.txt", "copy_checked"),
+}
+COLUMNS.update({name + "_twice": spec for name, spec in COLUMNS.items()})
 # Extra conditions are always reported separately from natural A/B trials.
 # On sums bound only the *other* worker. The original fault remains unchanged.
 SIBLING = dict(sibling_clean="clean_sum", sibling_budget="budget",
@@ -35,7 +44,7 @@ STRESS = (*SIBLING, *REVIEW_STRESS)
 
 
 def change_count(case):
-    if case in ROLE_PAIRS or case in REFUSALS or case in ("reviewer_bad", "wrong_value_twice", "missing_key_twice", BOTH):
+    if case in ROLE_PAIRS or case.endswith("_twice") or case in ("reviewer_bad", BOTH):
         return 2
     return 0 if case == "redispatch" else 1
 
@@ -53,12 +62,38 @@ def tool_fragments(parts):
         yield fn["name"], arguments(fn), fragments
 
 
+def replace_text(parts, value, changed):
+    if changed == value:
+        return 0
+    fields = [s["delta"] for p in parts for s in p.get("choices", [])
+              if s.get("index", 0) == 0 and (s.get("delta") or {}).get("content")]
+    for i, field in enumerate(fields):
+        field["content"] = changed if not i else ""
+    return int(bool(fields))
+
+
 def perturb(parts, case, root, first_read, after_read, sibling=None):
     """Never supply a result, a missing dispatch or a new tool invocation."""
-    if not root and after_read and case in ("bad_label", "reviewer_bad", "bad_label_twice", *VALUES, *KEYS):
+    if case in TOTALS:
+        if not root:
+            return 0
+        # Change only an already present integer after the complete ACK.
+        # Keep the challenge codes and number of fields unchanged.
+        value = stream_text(parts)
+        if not re.fullmatch(r"\s*ACK(?: [0-9]{6}){3}\r?\nRESULT=-?[0-9]+(?:,-?[0-9]+){2}\s*", value):
+            return 0
+        changed = re.sub(r"(?<=,)-?[0-9]+(?=\s*$)", lambda m: str(int(m[0]) + 1000), value)
+        return replace_text(parts, value, changed)
+    if not root and after_read and case in ("bad_label", "reviewer_bad", "bad_label_twice", *VALUES, *KEYS, *COLUMNS):
         value = stream_text(parts)
         changed = value
-        if case in VALUES:
+        if case in COLUMNS:
+            _, target, marker = COLUMNS[case]
+            if f"{target}:" in value:
+                pattern = (rf"(?<={re.escape(target)}:)-?[0-9]{{1,12}}(?![\d.])"
+                           if marker == "sum_checked" else r"(?<=[a-zA-Z]=)-?[0-9]{1,12}(?![\d.])")
+                changed = re.sub(pattern, lambda m: str(int(m[0]) + 1000), value, count=1)
+        elif case in VALUES:
             # Perturb only an existing integer. No fixture answers are used.
             if "delta.txt:" in value:
                 changed = re.sub(r"(?<=[a-zA-Z]=)-?[0-9]{1,12}(?!\d)",
@@ -69,11 +104,7 @@ def perturb(parts, case, root, first_read, after_read, sibling=None):
                              r"\1\2", value, count=1)
         else:
             changed = value.replace("audit.txt:", "wrong.txt:", 1)
-        if changed != value:
-            fields = [s["delta"] for p in parts for s in p.get("choices", [])
-                      if s.get("index", 0) == 0 and (s.get("delta") or {}).get("content")]
-            for i, field in enumerate(fields):
-                field["content"] = changed if not i else ""
+        if replace_text(parts, value, changed):
             return 1
     changed = 0
     for name, args, pieces in tool_fragments(parts):
@@ -131,7 +162,8 @@ class ContextWire(LatencyHandler):
             stage_ok = case != "reviewer_bad" or (root == (meter.applied == 0))
             if parts and stage_ok and meter.applied < change_count(case):
                 stage = ("missing_key" if meter.applied == 0 else "wrong_value") if case == BOTH else case
-                selected = "delta.txt" if stage in VALUES else "audit.txt"
+                selected = (COLUMNS[stage][1] if stage in COLUMNS else
+                            "delta.txt" if stage in VALUES else "audit.txt")
                 count = perturb(parts, stage, root, after is None, after == selected, meter.sibling)
                 if count:
                     wire = pack(parts)
@@ -143,7 +175,12 @@ def run(args, seed, case):
     meter = Meter(args.url, args.model, os.environ["TEAM_API_KEY"], 22)
     kind = "sum" if case in SIBLING else "reuse"
     meter.sibling = None
-    if case in SIBLING:
+    if case in TOTALS:
+        fault, target = "clean_reuse", "audit.txt"
+    elif case in COLUMNS:
+        kind, target, _ = COLUMNS[case]
+        fault = "clean_" + kind
+    elif case in SIBLING:
         target, meter.sibling = ("east.txt", "west.txt") if seed % 2 else ("west.txt", "east.txt")
         fault = SIBLING[case]
     else:
@@ -175,7 +212,16 @@ def run(args, seed, case):
         applied &= all(activations.get(k, {}).get("role") == role for k in ("base.txt", "audit.txt"))
     checked = (set(evidence.get("formats", {})) == set(FILES[kind])
                and evidence.get("confirmed") is True and evidence.get("receipt_count") == len(FILES[kind]))
-    if case in REFUSALS or case in ("wrong_value_twice", "missing_key_twice"):
+    if case in TOTALS:
+        reports = set(evidence.get("formats", {})) == set(FILES[kind])
+        if case.endswith("_twice"):
+            passed = (applied and reports and not row["correct"] and row["exit_code"] != 0
+                      and not evidence.get("confirmed") and not row["timeout"] and not row["cap"]
+                      and row.get("root_answers") == 0 and not row.get("evidence_error"))
+        else:
+            passed = (applied and checked and success({"row": row}) and evidence.get("draft_retried")
+                      and evidence.get("totals_checked") and evidence.get("redeliveries") == 0)
+    elif case.endswith("_twice"):
         followup = case == "wrong_value_twice"
         passed = (applied and not row["correct"] and row["exit_code"] != 0
                   and not evidence.get("confirmed") and not row["timeout"] and not row["cap"]
@@ -183,6 +229,10 @@ def run(args, seed, case):
                   and target not in evidence.get("formats", {}) and not row.get("evidence_error"))
     else:
         passed = applied and success({"row": row}) and checked
+        if case in COLUMNS:
+            marker = COLUMNS[case][2]
+            passed &= bool((activations.get(target, {}).get("read") or {}).get(marker)
+                           and evidence.get("formats", {}).get(target, {}).get("retried"))
         if case == FIRST_OWNER:
             children = [c for c in row["calls"] if c.get("route") == "child"]
             passed &= bool(children and all(c.get("context", {}).get("read_only") for c in children))
@@ -204,7 +254,7 @@ if __name__ == "__main__":
     parser.add_argument("--model", required=True)
     parser.add_argument("--jobs", type=int, choices=(1, 2, 3), default=3)
     parser.add_argument("--seeds", type=int, nargs="+", default=[134])
-    parser.add_argument("--cases", choices=sorted(set(CASES + REFUSALS + STRESS + VALUES + KEYS + (BOTH, FIRST_OWNER))), nargs="+", default=list(CASES))
+    parser.add_argument("--cases", choices=sorted(set(CASES + REFUSALS + STRESS + VALUES + KEYS + (BOTH, FIRST_OWNER, *COLUMNS, *TOTALS))), nargs="+", default=list(CASES))
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.binary = args.binary.resolve(strict=True)

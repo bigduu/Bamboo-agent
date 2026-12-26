@@ -801,6 +801,7 @@ fn completed_child_notice(
 ) -> Message {
     let mut notice = child_notice_body(parent, child, completion, remaining, answer, projection);
     if let Some(child) = child {
+        super::child_session::delivery::bind_check(child, &mut notice);
         super::child_session::delivery::bind_followup(parent, child, completion, &mut notice);
     }
     notice

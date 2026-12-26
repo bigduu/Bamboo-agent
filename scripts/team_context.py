@@ -97,6 +97,8 @@ def read_context(history, name, expected):
                             canonical_parameter="file_path" in args, plain=plain,
                             status=report_status(name, reply, expected) if plain else None,
                             marked=isinstance(marker, dict),
+                            sum_checked=isinstance(marker, dict) and marker.get("sum_checked") is True,
+                            copy_checked=isinstance(marker, dict) and marker.get("copy_checked") is True,
                             update_checked=isinstance(marker, dict) and marker.get("update_checked") is True,
                             selection_checked=isinstance(marker, dict) and marker.get("selection_checked") is True,
                             truncated=metadata.get("output_truncated") is True)
@@ -115,7 +117,8 @@ def context_outcomes(rows, files):
         data = dict(trials=len(items), expected=0, marked=0, exact_validated=0, confirmed=0,
                     review_expected=0, review_marked=0, review_exact=0,
                     review_observed=0, review_confirmed=0, ranged_reads=0,
-                    validated_notices=0, complete_notices=0, updates_checked=0, selections_checked=0)
+                    validated_notices=0, complete_notices=0, updates_checked=0, selections_checked=0,
+                    sums_checked=0, copies_checked=0, totals_checked=0)
         calls = [c for t in items for c in t["row"]["calls"]]
         for t in items:
             proof = t["row"].get("recovery", {})
@@ -124,6 +127,7 @@ def context_outcomes(rows, files):
             complete = proof.get("confirmed") is True and proof.get("receipt_count") == len(names)
             data["expected"] += len(names)
             data["confirmed"] += complete
+            data["totals_checked"] += complete and proof.get("totals_checked") is True
             notices = proof.get("validated_notices")
             data["validated_notices"] += notices or 0
             data["complete_notices"] += notices == len(names)
@@ -133,6 +137,8 @@ def context_outcomes(rows, files):
                 data["marked"] += read.get("marked") is True
                 data["exact_validated"] += name in exact
                 data["ranged_reads"] += read.get("ranged", 0)
+                data["sums_checked"] += read.get("sum_checked") is True
+                data["copies_checked"] += read.get("copy_checked") is True
                 data["updates_checked"] += read.get("update_checked") is True
                 data["selections_checked"] += read.get("selection_checked") is True
                 if name == "audit.txt":

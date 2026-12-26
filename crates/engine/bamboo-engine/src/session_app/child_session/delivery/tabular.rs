@@ -1,4 +1,4 @@
-//! Bounded checks on two-column Read receipts. The operation is declared by
+//! Bounded checks on complete tabular Read receipts. The operation is declared by
 //! the user, never by file contents. No file access, edits or answer injection.
 use super::{
     local_request, mentions_file, team_review, Contract, Frame, Message, Role, Session, Shape,
@@ -10,6 +10,17 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     sync::LazyLock,
 };
+
+mod filtered_sum;
+mod totals;
+pub(super) use totals::Totals;
+
+pub(super) const MARKERS: &[&str] = &[
+    "update_checked",
+    "selection_checked",
+    "sum_checked",
+    "copy_checked",
+];
 
 type Values = BTreeMap<u8, i64>;
 
@@ -38,14 +49,25 @@ static OP: LazyLock<Regex> = LazyLock::new(|| {
     .unwrap()
 });
 
-fn operation<'a>(input: &'a str, spec: &str, name: &str) -> Option<(Op, &'a str)> {
+fn specification<'a>(spec: &'a str, name: &str) -> Option<&'a str> {
     let stem = std::path::Path::new(name).file_stem()?.to_str()?;
-    let all = spec.split(['，', '。', ',', '\n', ';', '；']).any(|s| {
-        let s = s.trim();
-        let Some(rest) = s.strip_prefix(name).or_else(|| s.strip_prefix(stem)) else {
-            return false;
-        };
-        let rest = rest.trim_start_matches([' ', ':', '：']);
+    let mut matches = spec
+        .split(['，', '。', ',', '\n', ';', '；'])
+        .filter_map(|s| {
+            let s = s.trim();
+            let rest = s.strip_prefix(name).or_else(|| s.strip_prefix(stem))?;
+            if !rest.starts_with([' ', ':', '：']) && !rest.starts_with(['列', '只', '所', '全'])
+            {
+                return None;
+            }
+            Some(rest.trim_start_matches([' ', ':', '：']))
+        });
+    let result = matches.next()?;
+    matches.next().is_none().then_some(result)
+}
+
+fn all_keys(spec: &str, name: &str) -> bool {
+    specification(spec, name).is_some_and(|s| {
         [
             "列出所有",
             "列出全部",
@@ -56,9 +78,12 @@ fn operation<'a>(input: &'a str, spec: &str, name: &str) -> Option<(Op, &'a str)
             "every key",
         ]
         .iter()
-        .any(|prefix| rest.starts_with(prefix))
-    });
-    if !all {
+        .any(|prefix| s.starts_with(prefix))
+    })
+}
+
+fn operation<'a>(input: &'a str, spec: &str, name: &str) -> Option<(Op, &'a str)> {
+    if !all_keys(spec, name) {
         return None;
     }
     let mut ops = OP.captures_iter(input);
@@ -124,19 +149,23 @@ fn pairs(text: &str) -> Option<Values> {
     Some(values)
 }
 
-// Require an intact, consecutively numbered two-column Read. Additional
-// columns, missing rows, quotes, duplicate IDs and overflows are ambiguous.
+// Require an intact, consecutively numbered Read. Never interpret quoted
+// fields or infer rows from a malformed line.
+fn numbered(body: &str) -> Option<impl Iterator<Item = Option<&str>>> {
+    if body.len() > MAX_READ_RECEIPT_BYTES || body.contains('"') {
+        return None;
+    }
+    Some(body.lines().enumerate().map(|(i, line)| {
+        let (n, row) = line.split_once('\t')?;
+        (n.trim().parse::<usize>().ok()? == i + 1).then_some(row)
+    }))
+}
+
 fn table<T>(
     body: &str,
     parse: impl Fn(&str) -> Option<T>,
 ) -> Option<(&str, &str, BTreeMap<u8, T>)> {
-    if body.len() > MAX_READ_RECEIPT_BYTES || body.contains('"') {
-        return None;
-    }
-    let mut lines = body.lines().enumerate().map(|(i, line)| {
-        let (n, row) = line.split_once('\t')?;
-        (n.trim().parse::<usize>().ok()? == i + 1).then_some(row)
-    });
+    let mut lines = numbered(body)?;
     let header = lines.next()??;
     let separator = if header.contains(',') { ',' } else { '\t' };
     let (id, field) = header.split_once(separator)?;
@@ -157,6 +186,16 @@ fn table<T>(
         insert(&mut rows, key, parse(value.trim())?)?;
     }
     (!rows.is_empty()).then_some((id, field, rows))
+}
+
+fn notice_text(notice: &Message) -> Option<String> {
+    let (_, body) = notice.content.split_once("\n\n")?;
+    let body = body.strip_prefix("Child typed result:\n").unwrap_or(body);
+    let frame = unique_json(body.lines().next()?).ok()?;
+    frame["child_text"]
+        .as_str()
+        .or_else(|| frame["untrusted_text"].as_str())
+        .map(str::to_owned)
 }
 
 fn prior_message<'a>(parent: &'a Session, child: &Session) -> Option<&'a Message> {
@@ -220,12 +259,7 @@ impl Update {
         if notice.created_at > history[i].created_at {
             return None;
         }
-        let (_, body) = notice.content.split_once("\n\n")?;
-        let body = body.strip_prefix("Child typed result:\n").unwrap_or(body);
-        let frame = unique_json(body.lines().next()?).ok()?;
-        let text = frame["child_text"]
-            .as_str()
-            .or_else(|| frame["untrusted_text"].as_str())?;
+        let text = notice_text(notice)?;
         if text != report.content {
             return None;
         }
@@ -326,7 +360,12 @@ fn selection<'a>(input: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
     Some((rule.get(1)?.as_str(), rule.get(2)?.as_str()))
 }
 
+mod extraction;
+use extraction::direct_copy;
+
 enum Rule {
+    Copy(Values),
+    Sum(filtered_sum::FilteredSum),
     Update(Update),
     Selection {
         column: String,
@@ -350,8 +389,8 @@ impl Check {
             (Shape::Pairs, true) => {
                 Update::prepare(parent, child, contract, name).map(|v| Self(Rule::Update(v)))
             }
-            (Shape::Letters, false) => {
-                let (column, value) = selection(local_request(parent)?, name)?;
+            (Shape::Integer | Shape::Letters | Shape::Pairs, false) => {
+                let input = local_request(parent)?;
                 let history = child.messages.as_slice();
                 let receipt = match history {
                     [.., receipt, reply] if reply.role == Role::Assistant => receipt,
@@ -361,6 +400,20 @@ impl Check {
                 if receipt.role != Role::Tool || receipt.tool_success != Some(true) {
                     return None;
                 }
+                if shape == Shape::Pairs {
+                    let values = direct_copy(input, contract.spec, name, &receipt.content)?;
+                    return Some(Self(Rule::Copy(values)));
+                }
+                if shape == Shape::Integer {
+                    let rule = filtered_sum::FilteredSum::prepare(
+                        input,
+                        name,
+                        contract.spec,
+                        &receipt.content,
+                    )?;
+                    return Some(Self(Rule::Sum(rule)));
+                }
+                let (column, value) = selection(input, name)?;
                 Self::select(column, value, &receipt.content)
             }
             _ => None,
@@ -394,6 +447,8 @@ impl Check {
 
     pub(super) fn marker(&self) -> &'static str {
         match self.0 {
+            Rule::Copy(_) => "copy_checked",
+            Rule::Sum(_) => "sum_checked",
             Rule::Update(_) => "update_checked",
             Rule::Selection { .. } => "selection_checked",
         }
@@ -401,6 +456,8 @@ impl Check {
 
     pub(super) fn accepts(&self, values: &str) -> bool {
         match &self.0 {
+            Rule::Copy(source) => pairs(values).as_ref() == Some(source),
+            Rule::Sum(check) => check.accepts(values),
             Rule::Update(check) => check.accepts(values),
             Rule::Selection { keys, .. } => {
                 let mut remaining = keys.clone();
@@ -416,6 +473,22 @@ impl Check {
     /// Never name a missing key, quote draft text or supply computed results.
     pub(super) fn feedback(&self, values: &str) -> String {
         match &self.0 {
+            Rule::Copy(source) => {
+                let Some(actual) = pairs(values) else {
+                    return "Copy only the integer column, one pair per original key.".into();
+                };
+                let ids = source
+                    .iter()
+                    .filter(|(id, n)| actual.get(*id) != Some(*n))
+                    .take(6)
+                    .map(|(id, _)| char::from(*id))
+                    .collect::<String>();
+                if ids.is_empty() {
+                    return "Remove any keys outside the requested selection.".into();
+                }
+                format!("Recheck the following requested keys against the Read: {ids}.")
+            }
+            Rule::Sum(check) => check.feedback(),
             Rule::Update(update) => {
                 let Some(actual) = pairs(values) else {
                     return "Recheck the integer range for every key.".into();
@@ -455,6 +528,10 @@ impl Check {
 
     pub(super) fn hint(&self) -> String {
         match &self.0 {
+            Rule::Copy(_) => {
+                " Copy each requested key and its original integer exactly once.".into()
+            }
+            Rule::Sum(_) => " Recheck the sum of matching rows, including signs.".into(),
             Rule::Update(update) => update.hint().to_owned(),
             Rule::Selection { column, value, .. } => format!(
                 " Select every key with {column}={value} and no others. Recheck the marked rows."
@@ -577,6 +654,49 @@ mod tests {
         let (_, proof) = report.validate("SUMMARY=checks.tsv:B,Y", true).unwrap();
         assert_eq!(proof["selection_checked"], true);
         assert!(proof.get("update_checked").is_none());
+    }
+
+    #[test]
+    fn copying_a_complete_two_column_table_checks_missing_and_misdirected_values() {
+        let spec = "原始说明。incoming 列出所有原值，other 列出所有新值。";
+        let check = |s: &str, data: &str| {
+            direct_copy(&format!("{s}{spec}"), spec, "incoming.csv", data)
+                .map(|v| Check(Rule::Copy(v)))
+        };
+        let task = "一人只读 incoming.csv 提取所有键和数量，另一人负责复核。";
+        for clause in [
+            task,
+            "只读 incoming.csv 取各项记录。",
+            "From incoming.csv copy all keys.",
+        ] {
+            let c = check(clause, ORIGINAL).expect(clause);
+            assert_eq!(c.marker(), "copy_checked");
+            assert!(c.accepts(PRIOR));
+            assert!(c.accepts("R=8,Z=-2,P=10"));
+            for bad in [
+                "P=10,Z=-2",
+                "P=8,R=10,Z=-2",
+                "P=10,R=8,Z=2",
+                "P=10,R=8,Z=-2,S=0",
+                "R=8,R=10,Z=-2",
+            ] {
+                assert!(!c.accepts(bad), "{bad}");
+            }
+            assert!(c.feedback("R=1,Z=-2,P=10").ends_with("R."));
+            assert!(!c.feedback("R=1,Z=-2,P=10").contains('8'));
+        }
+        for bad in [
+            "只读 incoming.csv 提取所有键并加上税。",
+            "不要读 incoming.csv 取各项记录。",
+            "只读 old-incoming.csv 取各项记录。",
+            "From incoming.csv copy all keys where flag=1.",
+            "读 incoming.csv 取各项值。再读 incoming.csv。",
+        ] {
+            assert!(check(bad, ORIGINAL).is_none(), "{bad}");
+        }
+        assert!(check(task, &ORIGINAL.replace("P,10", "R,1")).is_none());
+        assert!(check(task, &ORIGINAL.replace("P,10", "P,1,3")).is_none());
+        assert!(direct_copy(task, "incoming 列出部分键。", "incoming.csv", ORIGINAL).is_none());
     }
 
     #[test]

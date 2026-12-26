@@ -1235,10 +1235,43 @@ match. Only a complete, duplicate-free set of matching keys can earn
 `team_report.selection_checked`. This is a case-sensitive comparison.
 On rejection the retry can state the count of matching rows without
 revealing the identifiers. It does not interpret expressions in file
-contents. Ambiguous
-instructions and incompatible sources keep ordinary report validation.
-Other calculations, including the Root's final answer, still require
+contents. Ambiguous instructions and incompatible sources keep ordinary
+report validation.
+
+For a one-integer report an explicit per-file sum such as
+`For n.csv and s.csv, separately sum net where flag=Yes.` can earn
+`team_report.sum_checked`. The report specification must also mention a
+sum and the relevant field or literal. Only complete, consecutively
+numbered CSV or TSV tables with unique headers, a single exact predicate,
+at least one matching row and checked integer arithmetic are eligible.
+A correction may name the count and at most twelve original operands.
+It never substitutes the computed sum.
+
+For an explicit direct copy such as `From prices.csv copy all keys.`
+with `prices.csv: all keys` in the member specification, the Host compares
+the reported single-letter keys and integers with the entire two-column
+table. It also handles a third column with one explicitly named equality
+when both the extraction and output specification identify the same
+selected fields. Rejection can name up to six keys to recheck. Only a
+successful comparison earns `team_report.copy_checked`. The Host verifies
+the exact set of check markers and the actual values again on admission.
+A complete receipt confirms delivery independently of arithmetic. When
+two members return a checked key/value copy, a checked exclusion list
+and a checked update from the original worker, the Host can also check
+an explicitly ordered set of integer totals. For example, after a request
+to omit keys flagged `X`, `最后输出一行 TOTAL=两个整数，使用英文逗号分隔，依次为排除前原始余额合计,移除X后更新余额总额。`
+declares a before/after comparison for one measure. The flag, measure,
+key set, field count and order must agree with the request and the three
+admitted sources. On a mismatch with a complete ACK, the same bounded
+correction budget permits one recalculation without resending the
+reports or using new tools. A successful check sets
+`team_delivery.totals_checked`. Other calculations still require
 independent verification.
+
+A sealed terminal report rejection from a member dispatched for this
+compact pair also stops a run with no independent review plan. A
+different actor, unadmitted event, transport error or prior request
+does not satisfy this test.
 
 Run the previous two paired captures for end-to-end metrics. The
 `context` block reports observed provider usage for Root, child and
@@ -1291,6 +1324,21 @@ delivery. The second requires a stopped run with no published Root answer.
 Use `--cases missing_key missing_key_twice mixed_values` for a missing
 identifier, repeated omission and a combined omission and wrong integer.
 Both members must correct their own reports in the combined check.
+
+Use `--cases wrong_sum wrong_copy wrong_selected wrong_initial` to perturb
+one existing integer in a filtered sum, an all-keys copy, a filtered copy,
+or the original worker's table. Append `_twice` to each case name to
+exercise rejection after a second corrupted report. An unmodified
+response never counts as an injection. Single corruptions require a
+successful retry with the expected check marker and all receipts. Double
+corruptions require a nonzero exit without a final answer or a receipt
+for the corrupt report.
+
+Use `--cases wrong_total wrong_total_twice` for the Root. These change
+only the final integer after an intact acknowledgment. A single error
+requires a checked corrected result and no retransmission. Two errors
+must stop without publishing a result. These probes use a real response
+and do not change the member reports or the acknowledgment codes.
 
 #### Explicit review and return to the original worker
 

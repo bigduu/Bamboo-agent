@@ -69,6 +69,45 @@ pub(crate) struct Review {
     inconsistent: bool,
 }
 
+/// An explicit compact Read pair may have no independent review plan.
+/// A sealed, terminal validation failure still cannot be replaced with a
+/// guess or an unrequested third worker. Ignore ordinary transport errors,
+/// unrelated completions, unadmitted messages and earlier user requests.
+fn rejected_read_member(session: &Session, start: usize) -> bool {
+    let messages = &session.messages[start + 1..];
+    if messages.len() > HISTORY {
+        return false;
+    }
+    for (i, m) in messages.iter().enumerate().rev() {
+        let Some(meta) = m.metadata.as_ref() else {
+            continue;
+        };
+        if meta["runtime_kind"] != "child_completion_resume"
+            || meta["child_status"] != "error"
+            || meta["child_report_rejected"] != true
+            || !super::delivery::requires_full_read(session)
+        {
+            continue;
+        }
+        let Some(event) = admitted_outcome(session, m) else {
+            continue;
+        };
+        let SessionMessageBody::ChildOutcome(outcome) = event.body else {
+            continue;
+        };
+        if outcome.status == "error"
+            && meta["child_session_id"] == outcome.child_session_id
+            && (0..i).rev().any(|k| {
+                matches!(review_receipt(messages,k),
+                Some(ReviewReceipt::Dispatch(_, actor, false)) if actor == outcome.child_session_id)
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 impl Review {
     pub(crate) fn current(session: &Session) -> Option<Result<Self, &'static str>> {
         let start = intent::request(session)?;
@@ -79,7 +118,12 @@ impl Review {
             };
             plan
         } else {
-            intent::infer(input)?
+            let Some(plan) = intent::infer(input) else {
+                return rejected_read_member(session, start).then_some(Err(
+                    "team_delivery: required member failed report validation",
+                ));
+            };
+            plan
         };
         let messages = &session.messages[start + 1..];
         let require_validation = super::delivery::requires_full_read(session);

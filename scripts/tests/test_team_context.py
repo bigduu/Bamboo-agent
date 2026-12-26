@@ -56,6 +56,10 @@ class TeamContext(unittest.TestCase):
         base = read_context(history, "base.txt", "EVIDENCE=base.txt:A=11")
         self.assertTrue(base["marked"])
         self.assertEqual(base["status"], "format")
+        self.assertFalse(base["sum_checked"] or base["copy_checked"])
+        history[2]["metadata"]["team_report"]["copy_checked"] = True
+        self.assertTrue(read_context(history, "base.txt", "x")["copy_checked"])
+        self.assertFalse(read_context(history, "delta.txt", "x")["copy_checked"])
         self.assertEqual(read_context(history, "delta.txt", "EVIDENCE=delta.txt:A=12")["status"], "exact")
         history[1]["tool_success"] = False
         self.assertIsNone(read_context(history, "base.txt", "x"))
@@ -162,6 +166,34 @@ class TeamContext(unittest.TestCase):
             self.assertEqual(parts[0]["choices"][0]["delta"]["content"], "EVIDENCE=delta.txt:R=998,V=17")
             for s in ("EVIDENCE=delta.txt:", "EVIDENCE=base.txt:R=10", "R=1", ""):
                 self.assertEqual(perturb(draft(s), case, False, False, True), 0)
+
+    def test_parent_arithmetic_probe_keeps_the_complete_receipts_and_all_other_fields(self):
+        ack = "ACK 012300 025031 712342\n"
+        def frames(prefix):
+            return [dict(choices=[dict(index=0, delta=dict(content=s))]) for s in (prefix, "RESULT=15,12,-6")]
+        for case in ("wrong_total", "wrong_total_twice"):
+            parts = frames(ack)
+            self.assertFalse(perturb(parts, case, False, False, True))
+            self.assertFalse(perturb(frames("ACK 012300 025031\n"), case, True, True, False))
+            self.assertTrue(perturb(parts, case, True, True, False))
+            self.assertEqual(parts[0]["choices"][0]["delta"]["content"], ack+"RESULT=15,12,994")
+            self.assertEqual(parts[1]["choices"][0]["delta"]["content"], "")
+
+    def test_copy_and_sum_probes_only_touch_the_assigned_member_after_its_read(self):
+        def draft(s):
+            return [dict(choices=[dict(index=0, delta=dict(content=s))])]
+        for scenario, name, value in (("wrong_sum", "east", "-3"), ("wrong_copy", "rates", "B=-3,A=2"),
+                                      ("wrong_initial", "base", "M=-3"), ("wrong_selected", "items", "C=-3")):
+            for suffix in ("", "_twice"):
+                case = scenario + suffix
+                text = f"EVIDENCE={name}.txt:{value}"
+                parts = draft(text)
+                self.assertFalse(perturb(parts, case, True, False, True))
+                self.assertFalse(perturb(parts, case, False, True, False))
+                self.assertFalse(perturb(draft(text.replace(name+".txt", "other.txt")), case, False, False, True))
+                self.assertFalse(perturb(draft(text.replace("-3", "n/a").replace("A=2","")), case, False, False, True))
+                self.assertEqual(perturb(parts, case, False, False, True), 1)
+                self.assertEqual(parts[0]["choices"][0]["delta"]["content"], text.replace("-3", "997"))
 
     def test_missing_key_drops_one_existing_label_without_changing_the_format(self):
         def draft(s):
