@@ -300,17 +300,11 @@ pub(super) async fn complete(
             .content_type("text/event-stream")
             .streaming(stream(observation, projection));
     }
-    let mut updates = Box::pin(observation.updates(false));
-    let result = updates
-        .next()
-        .await
-        .unwrap_or(Err(UNAVAILABLE))
-        .and_then(|snapshot| {
-            check_finish(&snapshot)?;
-            Ok(projection.completed(projection.output(visible_text(&snapshot)), &snapshot))
-        });
-    match result {
-        Ok(body) => response(&run, StatusCode::OK).json(body),
+    match observation.finished().await {
+        Ok(snapshot) => {
+            let output = projection.output(visible_text(&snapshot));
+            response(&run, StatusCode::OK).json(projection.completed(output, &snapshot))
+        }
         Err(error) => response(&run, error.status).json(error_body(
             error.status,
             Some(error.code),

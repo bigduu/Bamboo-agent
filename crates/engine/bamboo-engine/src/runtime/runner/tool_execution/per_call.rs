@@ -2115,6 +2115,9 @@ async fn apply_completed_tool_execution_outcome(
     let tool_call_id_for_meta = ctx.tool_call.id.clone();
     let tool_duration_ms = outcome.tool_duration.as_millis() as u64;
     let dispatch_success = outcome.result.as_ref().is_ok_and(|result| result.success);
+    let watch_child_clarification = ctx.session.kind == bamboo_domain::SessionKind::Child
+        && !ctx.state.awaiting_clarification
+        && outcome.needs_human.is_none();
 
     let checkpointed_failure = ctx
         .state
@@ -2239,11 +2242,26 @@ async fn apply_completed_tool_execution_outcome(
         }
     };
 
-    // ── Persist lifecycle metadata on the tool result message ──────────
-    // Find the last tool-result message matching this tool_call_id and
-    // attach execution metadata so it is persisted in session.json and
-    // available when the frontend reloads the session later.
-    if !checkpointed_failure {
+    // A Child clarification's exact Tool result must remain metadata-free.
+    // A single call may already be normalized to DirectParent here, while
+    // a batch is still awaiting its first durable question checkpoint.
+    let paired_child_question = watch_child_clarification
+        && ctx.state.awaiting_clarification
+        && ctx
+            .session
+            .pending_question
+            .as_ref()
+            .is_some_and(|pending| {
+                use bamboo_domain::PendingQuestionSource;
+                matches!(
+                    pending.source,
+                    PendingQuestionSource::AgenticClarification
+                        | PendingQuestionSource::DirectParent
+                ) && pending.tool_call_id == tool_call_id_for_meta
+                    && pending.tool_name == tool_name_for_meta
+            });
+    // Preserve lifecycle metadata for other calls, including the rest of the batch.
+    if !checkpointed_failure && !paired_child_question {
         use crate::session_app::child_completion_coordinator::{ready_ids, PARENT_READY_IDS};
         let ready_snapshot = considered_work.then(|| ready_ids(ctx.session));
         if let Some((index, msg)) =

@@ -2497,9 +2497,10 @@ mod tests {
             .metadata
             .as_mut()
             .unwrap()[PENDING_TOOL_OPERATION_METADATA_KEY] = original.metadata_value();
+        let started = chrono::Utc::now();
         let next = ToolResult {
             success: true,
-            result: serde_json::json!({"status":"awaiting_permission_approval", "question":"second context", "options":["Approve","Deny"],
+            result: serde_json::json!({"status":"awaiting_permission_approval", "approval_started_at":started, "question":"second context", "options":["Approve","Deny"],
                 "permission_request":permission_request(&session.id, "generation-2", "context-two", vec![PermissionDecisionKind::AllowOnce])}).to_string(),
             display_preference: Some("request_permissions".into()), images: Vec::new(),
         };
@@ -2507,6 +2508,10 @@ mod tests {
             repark_permission_replay(&mut session, &target, &next, "multi_context")
                 .unwrap()
                 .is_some()
+        );
+        assert_eq!(
+            bamboo_domain::pending_permission_since(&session),
+            Some(started)
         );
         let next_target =
             find_permission_replay_target(&session, "call-1", Some("generation-2")).unwrap();

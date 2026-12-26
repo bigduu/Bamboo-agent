@@ -1,5 +1,5 @@
 import {verify} from './verify.mjs';
-import {search} from './search.mjs';
+import {chapterLinks, search, selectChapter} from './search.mjs';
 const el = id => document.getElementById(id);
 try {
   const loopback = ['localhost','127.0.0.1','[::1]'].includes(location.hostname);
@@ -12,19 +12,41 @@ try {
   const [manifest, index] = await Promise.all([fetchLocal('./manifest.json').then(r => r.arrayBuffer()), fetchLocal('./index.json').then(r => r.json())]);
   const bundle = await verify(manifest, index);
   el('identity').textContent = `Bamboo ${bundle.package_version} · source ${JSON.stringify(bundle.source)} · bundle ${bundle.bundle_id}`;
-  function show(doc) { el('title').textContent = doc.title; el('document').textContent = doc.text; }
+  function showChapter() {
+    const doc = selectChapter(bundle.documents, location.hash);
+    el('title').textContent = doc?.title ?? 'Chapter not found in this version';
+    el('document').textContent = doc?.text ?? '';
+    el('citation').replaceChildren();
+    if (doc) {
+      const source = document.createElement('a');
+      source.id = 'source';
+      source.href = chapterLinks(doc).source;
+      source.textContent = 'Markdown source · ' + doc.path;
+      el('citation').append(source);
+    }
+    if (location.hash) {
+      el('title').focus({preventScroll: true});
+      el('title').scrollIntoView();
+    }
+  }
   function render() {
     const results = search(bundle.documents, el('query').value);
     el('results').replaceChildren();
     el('status').textContent = `${results.length} matching chapters`;
     for (const doc of results) {
-      const li = document.createElement('li'), button = document.createElement('button');
-      button.textContent = `${doc.title} (${doc.path})`;
-      button.addEventListener('click', () => show(doc)); li.append(button); el('results').append(li);
+      const li = document.createElement('li'), link = document.createElement('a');
+      link.href = chapterLinks(doc).hash;
+      link.textContent = `${doc.title} (${doc.path})`;
+      link.addEventListener('click', () => {
+        if (link.hash === location.hash) showChapter();
+      });
+      li.append(link);
+      el('results').append(li);
     }
   }
   el('query').disabled = false; el('query').addEventListener('input', render); render();
-  show(bundle.documents.find(doc => doc.path === 'references/index.md') ?? bundle.documents[0]);
+  window.addEventListener('hashchange', showChapter);
+  showChapter();
 } catch {
   el('identity').textContent = 'Manual unavailable or failed integrity verification. Use the installed bamboo-manual Skill. This site requires HTTPS or localhost and a complete matching bundle.';
 }

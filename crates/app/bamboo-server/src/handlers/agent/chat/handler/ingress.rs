@@ -21,6 +21,13 @@ fn error(status: StatusCode, reason: impl ToString) -> HttpResponse {
     crate::error::json_error(status, reason.to_string())
 }
 
+pub(super) fn has_input_references(request: &ChatRequest) -> bool {
+    request.message_id.is_some()
+        || request.thread_id.is_some()
+        || request.in_reply_to.is_some()
+        || request.correlation_id.is_some()
+}
+
 pub(super) fn root_chat_mode_conflict(session_id: &str) -> HttpResponse {
     HttpResponse::Conflict().json(serde_json::json!({
         "error": {
@@ -324,17 +331,7 @@ pub(super) async fn queue(
         )
         .into());
     }
-    if !ticket
-        && !plain_standard
-        && [
-            &request.message_id,
-            &request.thread_id,
-            &request.in_reply_to,
-            &request.correlation_id,
-        ]
-        .into_iter()
-        .all(Option::is_none)
-    {
+    if !ticket && !plain_standard && !has_input_references(request) {
         return Ok(None);
     }
     let principal = tickets::user(state, http)
