@@ -1031,9 +1031,8 @@ async fn headless_guidance_requires_native_proof_and_a_live_owning_root() {
         .await;
 }
 
-#[test]
-fn prior_team_after_planning_fits_the_existing_advisory_budget() {
-    use bamboo_domain::{FunctionCall, Message, SessionMessageId, ToolCall};
+fn prior_team_parent_with_plan() -> Session {
+    use bamboo_domain::{Message, SessionMessageId};
     let mut parent = Session::new("p", "m");
     parent
         .session_inbox_admission_mut()
@@ -1052,6 +1051,13 @@ fn prior_team_after_planning_fits_the_existing_advisory_budget() {
         created_at: now,
         updated_at: now,
     });
+    parent
+}
+
+#[test]
+fn prior_team_after_planning_fits_the_existing_advisory_budget() {
+    use bamboo_domain::{FunctionCall, Message, ToolCall};
+    let mut parent = prior_team_parent_with_plan();
     let mut cfg = config(2);
     let mut schedule = Default::default();
     cfg.team_recheck = reconsider_team(&parent, &mut schedule, &[]);
@@ -1076,7 +1082,7 @@ fn prior_team_after_planning_fits_the_existing_advisory_budget() {
     );
     facts(&first);
     let initial = first.routes.unwrap().content;
-    let copy = "If related, copy target as-is + message only";
+    let copy = "Match? Copy target as-is + message only";
     let pair = "\nimplementer \"prior/0000000000000001\"\nimplementer \"prior/0000000000000002\"";
     assert!(initial.contains(&format!("Prior reusable_targets by launch. {copy}{pair}")));
     assert_eq!(initial.matches(copy).count(), 1);
@@ -1152,6 +1158,59 @@ fn prior_team_is_request_local_and_needs_a_callable_chat_route() {
     assert!(!hint(&session, &config, &tools).contains("worker target=west"));
 }
 
+// ACP's first and subsequent wire tool sets for an ordinary team.
+fn prior_team_catalog() -> [ToolSchema; 8] {
+    [
+        schema("Read", &[]),
+        schema(
+            "SubAgent",
+            &["chat", "inspect", "control", "ask_parent", "wait"],
+        ),
+        schema("Task", &[]),
+        schema("session_history_current", &[]),
+        bamboo_domain::discovery_control_fallback_schema(),
+        schema("team_board", &["post", "receive", "search"]),
+        schema("session_message", &["send"]),
+        schema("spawn_session", &[]),
+    ]
+}
+
+#[test]
+fn prior_team_keeps_a_single_target_with_task_and_discovery_guidance() {
+    let mut parent = prior_team_parent_with_plan();
+    parent.set_task_list_version_meta("1");
+    let mut config = config(1);
+    config.permission_mode = Some(PermissionMode::Auto);
+    let catalog = prior_team_catalog();
+    // Task and discovery facts leave only 111 bytes for the first offer.
+    for role in ["explorer", "implementer"] {
+        config.prior_team = vec![team_continuity::TeamMember {
+            target: "prior/0000000000000001".into(),
+            role,
+        }];
+        let view = guidance(
+            &parent,
+            &config,
+            &catalog,
+            &catalog[..5],
+            CapabilityLoadingMode::StickyFallback,
+        );
+        let routes = facts(&view);
+        assert_eq!(routes["Task"]["ready_count"], 2);
+        assert_eq!(routes["Task"]["expected_version"], 1);
+        assert_eq!(routes["team_board"], "discoverable");
+        let text = view.routes.unwrap().content;
+        assert!(text.contains("discover_capabilities"), "{text}");
+        assert!(text.contains("The Host checks"), "{text}");
+        let start = text.find(" Prior reusable_targets by launch.").unwrap();
+        assert!(text.len() - start <= 111, "{text}");
+        assert!(
+            text.ends_with(&format!("\n{role} \"prior/0000000000000001\"")),
+            "{text}"
+        );
+    }
+}
+
 #[test]
 fn prior_team_preserves_two_targets_with_board_and_discovery_guidance() {
     use bamboo_domain::{Message, SessionMessageId};
@@ -1172,20 +1231,7 @@ fn prior_team_preserves_two_targets_with_board_and_discovery_guidance() {
             role: "explorer",
         });
     }
-    // ACP's first and subsequent wire tool sets for an ordinary team.
-    let catalog = [
-        schema("Read", &[]),
-        schema(
-            "SubAgent",
-            &["chat", "inspect", "control", "ask_parent", "wait"],
-        ),
-        schema("Task", &[]),
-        schema("session_history_current", &[]),
-        bamboo_domain::discovery_control_fallback_schema(),
-        schema("team_board", &["post", "receive", "search"]),
-        schema("session_message", &["send"]),
-        schema("spawn_session", &[]),
-    ];
+    let catalog = prior_team_catalog();
     let mode = CapabilityLoadingMode::StickyFallback;
     for (len, board) in [(5, "discoverable"), (6, "callable")] {
         let view = guidance(&parent, &config, &catalog, &catalog[..len], mode);
