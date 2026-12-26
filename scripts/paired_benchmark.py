@@ -160,10 +160,12 @@ class StartupMeter(Meter):
         }
 
 
-def schedule(scenario, pairs, baseline=False, installed=False):
+def schedule(scenario, pairs, baseline=False, installed=False, defaults_only=False):
     if scenario == "startup":
         for i in range(pairs):
-            if baseline or installed:
+            if defaults_only:
+                arms = ("previous", "default")
+            elif baseline or installed:
                 # Rotate the starting arm, reversing alternate blocks. All six
                 # orderings occur once per six inputs, without choosing a winner.
                 arms = (
@@ -198,10 +200,17 @@ def main():
         type=Path,
         help="Also time the previous CLI with its defaults in startup runs",
     )
+    cli.add_argument(
+        "--defaults-only",
+        action="store_true",
+        help="Compare fresh defaults only with --baseline. Use an even pair count to balance order.",
+    )
     cli.add_argument("--scenario", choices=("delegation", "startup"), required=True)
     cli.add_argument("--output", type=Path, required=True)
     cli.add_argument("--pairs", type=int, default=1, help="Pairs per task type")
     args = cli.parse_args()
+    if args.defaults_only and (not args.baseline or args.scenario != "startup"):
+        cli.error("--defaults-only requires --baseline and --scenario startup")
     if args.with_installed and args.scenario != "startup":
         cli.error("--with-installed requires --scenario startup")
     # The isolated CLI environment has no display. Linux skips Nova in
@@ -230,6 +239,7 @@ def main():
         cli.error(
             "Set BAMBOO_OPENAI_BASE_URL, BAMBOO_OPENAI_MODEL and BAMBOO_OPENAI_API_KEY"
         )
+    observe_startup = args.with_installed or args.defaults_only
     complete = True
     with args.output.open("x", encoding="utf8") as out:
 
@@ -239,6 +249,7 @@ def main():
         record(
             scenario=args.scenario,
             with_installed=args.with_installed,
+            defaults_only=args.defaults_only,
             pairs=args.pairs,
             binary_sha256=fingerprint(binary),
             baseline_sha256=fingerprint(baseline) if baseline else None,
@@ -248,13 +259,17 @@ def main():
             max_requests=22,
         )
         for kind, seed, arms in schedule(
-            args.scenario, args.pairs, baseline is not None, args.with_installed
+            args.scenario,
+            args.pairs,
+            baseline=baseline is not None,
+            installed=args.with_installed,
+            defaults_only=args.defaults_only,
         ):
             for arm in arms:
                 start = datetime.now().astimezone().isoformat()
                 meter = (
                     StartupMeter(url, model, key, 22, prime=arm == "installed")
-                    if args.with_installed
+                    if observe_startup
                     else Meter(url, model, key, 22)
                 )
                 row = trial(
@@ -267,7 +282,7 @@ def main():
                     mode="team" if arm == "team" else "solo",
                     background=arm == "background",
                 )
-                if args.with_installed and (
+                if observe_startup and (
                     row["task_request_s"] is None or row["plugin_observation_error"]
                 ):
                     row["passed"] = False

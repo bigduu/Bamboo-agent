@@ -1,13 +1,23 @@
+import io
 import json
+import os
 import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stderr
 from itertools import permutations
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from paired_benchmark import StartupMeter, installed_plugins, is_task_request, schedule
+from paired_benchmark import (
+    StartupMeter,
+    installed_plugins,
+    is_task_request,
+    main,
+    schedule,
+)
 from team_tasks import paired_prompt
 
 sys.path.pop(0)
@@ -51,6 +61,88 @@ class PairedTests(unittest.TestCase):
             [order for _, _, order in rows],
             permutations(("default", "installed", "background")),
         )
+
+    def test_defaults_only_requires_startup_and_baseline(self):
+        common = [
+            "paired",
+            "--live",
+            "--binary",
+            "new",
+            "--defaults-only",
+            "--output",
+            "unused",
+        ]
+        for flags in (
+            ["--scenario", "startup"],
+            ["--scenario", "delegation", "--baseline", "old"],
+            ["--scenario", "startup", "--with-installed"],
+        ):
+            with self.subTest(flags=flags), patch.object(sys, "argv", common + flags):
+                with (
+                    redirect_stderr(io.StringIO()) as errors,
+                    self.assertRaises(SystemExit),
+                ):
+                    main()
+                self.assertIn("--defaults-only requires", errors.getvalue())
+
+    @unittest.skipUnless(os.name == "posix", "the runner requires POSIX")
+    def test_defaults_only_alternates_binaries_and_requires_task_evidence(self):
+        seen = []
+
+        def simulate(exe, kind, seed, model, meter, timeout, *, mode, background):
+            self.assertIsInstance(meter, StartupMeter)
+            self.assertFalse(meter.prime or background)
+            self.assertEqual((kind, mode), ("sum", "solo"))
+            seen.append((seed, exe.name))
+            return {
+                "passed": True,
+                "model_match": True,
+                "effort_match": True,
+                "tokens": 10,
+                "task_request_s": None if len(seen) == 2 else 1.0,
+                "plugin_observation_error": len(seen) == 3,
+            }
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            for name in ("old", "new"):
+                (root / name).write_text(name)
+                (root / name).chmod(0o700)
+            output = root / "output.jsonl"
+            args = [
+                "paired",
+                "--live",
+                "--scenario",
+                "startup",
+                "--defaults-only",
+                "--pairs",
+                "2",
+                "--baseline",
+                str(root / "old"),
+                "--binary",
+                str(root / "new"),
+                "--output",
+                str(output),
+            ]
+            env = {
+                "BAMBOO_OPENAI_BASE_URL": "https://example.invalid",
+                "BAMBOO_OPENAI_MODEL": "test",
+                "BAMBOO_OPENAI_API_KEY": "unused",
+            }
+            with (
+                patch.object(sys, "argv", args),
+                patch.dict(os.environ, env, clear=True),
+                patch("paired_benchmark.trial", simulate),
+            ):
+                self.assertEqual(main(), 1)
+            meta, *rows = map(json.loads, output.read_text().splitlines())
+            self.assertTrue(meta["defaults_only"])
+            self.assertNotEqual(meta["binary_sha256"], meta["baseline_sha256"])
+            self.assertEqual(seen, [(11, "old"), (11, "new"), (12, "new"), (12, "old")])
+            self.assertEqual(
+                [r["arm"] for r in rows], ["previous", "default", "default", "previous"]
+            )
+            self.assertEqual([r["passed"] for r in rows], [True, False, False, True])
 
     def test_count_only_committed_local_plugins(self):
         with tempfile.TemporaryDirectory() as temp:
