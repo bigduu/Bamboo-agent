@@ -16,9 +16,6 @@ mod intent;
 
 const PREFIX: &str = "Bamboo-Team-Review: ";
 const HISTORY: usize = 128;
-// Separate literal output syntax from variable fields. Otherwise a
-// placeholder delimiter can become part of a well-formed but wrong reply.
-const REPLY_FORMAT: &str = "For exact replies, give the literal prefix and separators. Describe variable fields in words without example values or extra brackets.";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -190,10 +187,10 @@ impl Review {
         let [owner, review, follow] = &self.steps;
         let plan = &self.plan;
         if self.steps[..2].iter().all(|s| s.actor.is_none()) {
-            return format!("Team review status — send two SubAgent chats together. Start each message with its tag and a space: [{}] primary, [{}] independent reviewer. No target. {REPLY_FORMAT}", plan.owner, plan.review);
+            return format!("Team review status — send two SubAgent chats together. Start each message with its tag and a space: [{}] primary, [{}] independent reviewer. No target. Specify each reply format.", plan.owner, plan.review);
         }
         if self.reviewed() && !plan.followup.is_empty() && follow.actor.is_none() {
-            return format!("Team review status — both done. Send [{}] by SubAgent chat to target={} only. Use the current assignment and path in its reply template. {REPLY_FORMAT}", plan.followup, owner.actor.as_deref().unwrap_or_default());
+            return format!("Team review status — both done. Send [{}] by SubAgent chat to target={} only. Specify the reply format.", plan.followup, owner.actor.as_deref().unwrap_or_default());
         }
         if self.finished() {
             return "Team review status — all required replies received. No further dispatch needed."
@@ -212,7 +209,7 @@ impl Review {
                 text.push_str(&format!(" [{label}] dispatched. Wait for target={actor}."));
             } else if label != &plan.followup {
                 text.push_str(&format!(
-                    " Dispatch [{label}] independently now. Omit unrequested fields. {REPLY_FORMAT}"
+                    " Dispatch [{label}] independently now. Give its exact reply template and omit unrequested fields."
                 ));
             }
         }
@@ -417,17 +414,40 @@ pub(crate) fn report_hint(session: &Session) -> Option<&'static str> {
         return None;
     }
     if messages.iter().any(|m| m.role == Role::Tool) {
-        // A completed review can include a third delivery. At this point
-        // a two-result reminder is stale. Keep the independent check on
-        // the final synthesis turn, without dispatching any more work.
-        if let Some(Ok(review)) = Review::current(session) {
-            if review.finished() && !review.plan.followup.is_empty() {
-                return Some("Review and follow-up complete. Match the replies by key. Keep original and updated values distinct, apply the requested filters, and verify each derived total from its inputs. Follow the requested output format.");
-            }
+        if !framed_pair(session, messages) {
+            return None;
         }
-        return framed_pair(session, messages).then_some("Check both Read notifications separately before combining. Each must have its own END_RESULT before the next message. Missing notification or footer, even after a plausible number? Discard just that fragment. Use SubAgent intent=inspect, target=that actor, message=result once. Do not wait or restart. With complete data, match records by key and cross-check each contribution and the total before replying.");
+        // Cross-source arithmetic needs one more check during synthesis.
+        // Keep that instruction out of unrelated work and review dispatches.
+        let input = &session.messages[intent::request(session)?].content;
+        return Some(pair_check(input));
     }
     Some("Parallel Read: send both short explorer chats in one call batch. Give each its exact path, reply template and separators. Omit values for identifiers alone. No example data. The host waits after both launches. Verify the combined result from the replies without polling completed members.")
+}
+
+fn pair_check(input: &str) -> &'static str {
+    macro_rules! integrity {
+        () => {
+            "Check both Read notifications separately before combining. Each must have its own END_RESULT before the next message. Missing notification or footer, even after a plausible number? Discard just that fragment. Use SubAgent intent=inspect, target=that actor, message=result once. Do not wait or restart."
+        };
+    }
+    let text = input.to_ascii_lowercase();
+    let join = [
+        "匹配",
+        "按键关联",
+        "按标识关联",
+        "join by",
+        "join on",
+        "match by",
+        "match each",
+    ]
+    .iter()
+    .any(|word| text.contains(word));
+    if join && !input.starts_with(PREFIX) && intent::infer(input).is_none() {
+        concat!(integrity!(), " With complete data, match records by key and cross-check each contribution and the total before replying.")
+    } else {
+        integrity!()
+    }
 }
 
 // A check outside the result frames can survive loss of the last frame.
@@ -508,14 +528,6 @@ pub(crate) fn rejection(session: &Session, name: Option<&str>, raw: &str) -> Opt
     } else {
         target.is_none()
     };
-    if i == 2 && !ok && state.reviewed() && state.steps[i].actor.is_none() {
-        // Do not echo the rejected message or change its destination here.
-        // A model retry must still go through the ordinary dispatch checks.
-        return Some(format!(
-            "team_review: no dispatch. Correct only the target. Keep the assignment and required reply template intact. {}",
-            state.hint()
-        ));
-    }
     (!ok || state.steps[i].actor.is_some())
         .then(|| format!("team_review: no dispatch. {}", state.hint()))
 }

@@ -1104,6 +1104,10 @@ the exposure. Always report both the scheduled and paired exposure counts.
   `pair_check` records whether the request carries this reminder.
   `other_read` classifies unexpected Read names without saving a path.
   Neither marker counts toward successful delivery.
+- For a requested match by key outside an independent review, the same
+  reminder asks the parent to verify the aggregate from each contribution.
+  The guidance uses the current user request only and adds no model round.
+  Review dispatch and result scoring do not parse or rewrite reply values.
 
 For an implicit All wait on an explicitly parallel Read pair, the Host
 persists the first complete result without requesting a separate model

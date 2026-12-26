@@ -108,11 +108,7 @@ fn review_requires_distinct_launch_receipts_and_a_new_outcome_from_the_owner() {
     assert!(!blocked(&s, json!({"intent":"wait","target":"beta"})));
     assert!(blocked(&s, update.clone()));
     admit(&mut s, "beta", 'b');
-    let retry = rejection(&s, Some("SubAgent"), r#"{"message":"[fix] new work"}"#).unwrap();
-    assert!(retry.contains("Correct only the target"));
-    assert!(retry.contains("target=alpha"));
-    assert!(retry.contains("reply template"));
-    assert!(!retry.contains("new work"));
+    assert!(blocked(&s, json!({"message":"[fix] new work"})));
     assert!(blocked(
         &s,
         json!({"message":"[fix] new work","target":"beta"})
@@ -529,39 +525,30 @@ fn combined_read_check_needs_two_admitted_framed_results_and_no_later_tools() {
     let b = outcome_message(&mut s, "alice", '2', false, &frame);
     assert!(report_hint(&s).is_none());
     s.session_inbox_admission_mut().record(b, 2);
-    let hint = report_hint(&s).unwrap();
-    assert!(hint.contains("intent=inspect"));
-    assert!(hint.contains("match records by key"));
+    assert!(report_hint(&s).unwrap().contains("intent=inspect"));
     dispatch(&mut s, "later", "alice", true);
     assert!(report_hint(&s).is_none());
 }
 
 #[test]
-fn synthesis_check_follows_the_verified_owner_reply_only() {
-    let mut s = root();
-    s.messages[0]
-        .content
-        .push_str("请用 SubAgent 并行派出两名成员，再等待。每人只用 Read 查工作区文件。");
-    let plan = Review::current(&s).unwrap().unwrap();
-    assert!(plan.hint().contains(REPLY_FORMAT));
-    dispatch(&mut s, "build", "author", false);
-    assert!(Review::current(&s)
-        .unwrap()
-        .unwrap()
-        .hint()
-        .contains(REPLY_FORMAT));
-    dispatch(&mut s, "lint", "reviewer", false);
-    admit(&mut s, "author", 'a');
-    admit(&mut s, "reviewer", 'b');
-    assert!(Review::current(&s)
-        .unwrap()
-        .unwrap()
-        .hint()
-        .contains(REPLY_FORMAT));
-    dispatch(&mut s, "fix", "author", true);
-    assert!(report_hint(&s).is_none());
-    admit(&mut s, "author", 'c');
-    assert!(report_hint(&s).unwrap().contains("original and updated"));
-    s.add_message(Message::user("New task"));
-    assert!(report_hint(&s).is_none());
+fn matching_guidance_is_limited_to_keyed_joins_without_an_active_review() {
+    let base = pair_check("Read two local files and compare their sizes");
+    assert!(base.contains("intent=inspect"));
+    assert!(!base.contains("match records by key"));
+    for task in [
+        "请按编号匹配并汇总",
+        "Join by account ID",
+        "MATCH EACH invoice to a customer",
+    ] {
+        let check = pair_check(task);
+        assert!(check.starts_with(base));
+        assert!(check.contains("match records by key"));
+    }
+    let mut task = root().messages[0].content.clone();
+    task.push_str(" Join by ID");
+    assert_eq!(pair_check(&task), base);
+    assert_eq!(
+        pair_check("Use two agents for an independent review. Match each row."),
+        base
+    );
 }
