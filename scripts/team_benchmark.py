@@ -115,6 +115,9 @@ def evidence(folder, messages=None, workspace=None):
                 path = Path(args.get("file_path") or args.get("path") or "")
                 if workspace is not None:
                     resolved = (workspace / path).resolve()
+                    # Listing the root is valid but proves no individual file read.
+                    if resolved == workspace:
+                        continue
                     # A file with the same basename elsewhere is not fixture evidence.
                     if resolved.parent != workspace:
                         raise OutsideWorkspace("Read outside the assigned fixture directory")

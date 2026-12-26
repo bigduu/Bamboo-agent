@@ -5,7 +5,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stderr
+from contextlib import nullcontext, redirect_stderr
 from itertools import permutations
 from pathlib import Path
 from unittest.mock import patch
@@ -143,6 +143,61 @@ class PairedTests(unittest.TestCase):
                 [r["arm"] for r in rows], ["previous", "default", "default", "previous"]
             )
             self.assertEqual([r["passed"] for r in rows], [True, False, False, True])
+
+    def test_setup_failure_preserves_the_untimed_trial(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "runs.jsonl"
+            argv = [
+                "paired",
+                "--live",
+                "--scenario",
+                "startup",
+                "--with-installed",
+                "--binary",
+                sys.executable,
+                "--output",
+                str(path),
+            ]
+            env = {
+                "BAMBOO_OPENAI_BASE_URL": "https://example.invalid",
+                "BAMBOO_OPENAI_MODEL": "test",
+                "BAMBOO_OPENAI_API_KEY": "unused",
+            }
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(sys, "platform", "darwin"),
+                patch.dict(os.environ, env, clear=True),
+                patch.object(
+                    StartupMeter,
+                    "listen",
+                    return_value=nullcontext("http://127.0.0.1:1/v1"),
+                ),
+                patch(
+                    "paired_benchmark.prime_plugins",
+                    side_effect=RuntimeError("sensitive detail"),
+                ),
+            ):
+                self.assertEqual(main(), 1)
+            _, row = map(json.loads, path.read_text().splitlines())
+            self.assertEqual(
+                (row["arm"], row["seed"], row["phase"], row["error"]),
+                ("installed", 11, "setup", "RuntimeError"),
+            )
+            self.assertFalse(row["timed"] or row["passed"])
+            self.assertNotIn("sensitive detail", path.read_text())
+
+    def test_malformed_task_shape_still_releases_the_reservation(self):
+        with tempfile.TemporaryDirectory() as temp:
+            meter = StartupMeter("https://example.invalid", "m", "unused", 2)
+            meter.prepare_trial(None, None, Path(temp), {})
+            for body in (
+                {"tools": 1, "messages": []},
+                {"tools": [{"function": {"name": "Read"}}], "messages": 1},
+            ):
+                index = meter.reserve(body)
+                meter.finish(index)
+                self.assertFalse(meter.pending)
+                self.assertIsNone(meter.task_at)
 
     def test_count_only_committed_local_plugins(self):
         with tempfile.TemporaryDirectory() as temp:

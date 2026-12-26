@@ -572,6 +572,8 @@ emit(type="result",status="finished",result="RESULT=271,237,508")
                 ]
                 return bench.evidence(workspace, messages, workspace=workspace)[0]
 
+            self.assertEqual(reads("."), {})
+            self.assertEqual(reads(workspace), {})
             self.assertEqual(reads("east.txt"), reads(workspace / "east.txt"))
             for path in ("other/east.txt", workspace.parent / "east.txt"):
                 with self.assertRaisesRegex(ValueError, "outside"):

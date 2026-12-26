@@ -96,7 +96,7 @@ The [native Bamboo desktop preview](https://github.com/bigduu/Bodhi-AI/tree/dev/
 | Default, initialized profile | **7.88 s** | 27.49 s | 6/6 |
 | Background install, fresh profile | 18.55 s | 29.12 s | 6/6 |
 
-We timed a local release build on a busy M1 Pro. The task clock stops when the gateway receives the first request for the task, before the model answers. All 18 answers were correct. One fresh default run also read outside the test directory.
+We timed a local release build on a busy M1 Pro. The task clock stops when the gateway receives the first request for the task, before the model answers. All 18 answers were correct. The original path check rejected one read. It also rejected listings of the test directory itself.
 
 **For a single command, skip the separate setup.** It took a median 27.40 s. Including setup, the median time to send the task was 42.01 s.
 

@@ -661,6 +661,8 @@ including service initialization and request preparation. `seconds` ends at
 CLI exit. A post-exit wait of up to 20 seconds to collect outstanding
 receipts is excluded. Exit 1 indicates a failed check or missing usage.
 An unverified route or effort stops the run with exit 2. Keep every row.
+An initialization failure records the input and arm with `phase=setup`,
+`timed=false` and the error type, then exits 1 before launching the task.
 
 ### Release CLI startup
 
@@ -724,8 +726,11 @@ launch, at the first task request and after exit.
 At exit, both plugins were registered in four fresh defaults and one
 background run. Registration alone does not prove a tool call would succeed.
 
-All 18 answers were exact. A successful read outside the fixture directory
-on default seed 14 failed the strict check. The runner exited 1. Keeping
+All 18 answers were exact. The original path check rejected a read on
+fresh default seed 14 and the runner exited 1. It also rejected directory
+listings of the workspace itself. The saved summaries omit paths, so the
+failure does not establish that an external file was read. We kept the
+original score. The corrected check gives no file credit for listings. Keeping
 only the five fully passing blocks gives paired savings of 32.32 s and
 22.55 s respectively. All 52 requests matched OpenCode Go usage records
 for DeepSeek V4.1 Flash at low effort with no model swap. A separate
@@ -756,9 +761,9 @@ The new default beat the previous one on only three inputs. The median of
 the six paired differences was a 0.03 s slowdown, so a consistent default
 speedup remains unproven. Different request counts also affect exit time.
 
-All 18 answers were exact. Two runs recorded a successful read outside the
-fixture directory (previous seed 11 and default seed 15). They failed the
-strict check and remain in the timings. The runner returned exit 1. All 61
+All 18 answers were exact. Two runs failed the original path check
+(previous seed 11 and default seed 15). That check also rejected listings
+of the workspace root. Both remain in the timings and retain their scores. The runner returned exit 1. All 61
 requests matched OpenCode Go receipts with no model swap.
 
 The first local request can be an auxiliary call. We did not measure time

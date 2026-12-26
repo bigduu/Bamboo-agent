@@ -84,14 +84,16 @@ def prime_plugins(exe, work, data, env):
 
 def is_task_request(message):
     """Distinguish the file task from title or memory requests without saving text."""
-    if not message or not any(
+    if not isinstance(message, dict) or not isinstance(message.get("messages"), list):
+        return False
+    if not isinstance(message.get("tools"), list) or not any(
         tool.get("function", {}).get("name") == "Read"
-        for tool in message.get("tools") or []
+        for tool in message["tools"]
         if isinstance(tool, dict) and isinstance(tool.get("function"), dict)
     ):
         return False
     prompt = paired_prompt("sum", "solo")
-    for item in message.get("messages") or []:
+    for item in message["messages"]:
         if not isinstance(item, dict) or item.get("role") != "user":
             continue
         content = item.get("content")
@@ -272,16 +274,40 @@ def main():
                     if observe_startup
                     else Meter(url, model, key, 22)
                 )
-                row = trial(
-                    baseline if arm == "previous" else binary,
-                    kind,
-                    seed,
-                    model,
-                    meter,
-                    180,
-                    mode="team" if arm == "team" else "solo",
-                    background=arm == "background",
-                )
+                try:
+                    row = trial(
+                        baseline if arm == "previous" else binary,
+                        kind,
+                        seed,
+                        model,
+                        meter,
+                        180,
+                        mode="team" if arm == "team" else "solo",
+                        background=arm == "background",
+                    )
+                except (
+                    OSError,
+                    RuntimeError,
+                    ValueError,
+                    KeyError,
+                    TypeError,
+                    subprocess.SubprocessError,
+                ) as exc:
+                    if not isinstance(meter, StartupMeter) or meter.ready:
+                        raise
+                    # No timed process was started. Avoid persisting paths or credentials.
+                    record(
+                        kind=kind,
+                        seed=seed,
+                        arm=arm,
+                        start=start,
+                        end=datetime.now().astimezone().isoformat(),
+                        phase="setup",
+                        timed=False,
+                        error=type(exc).__name__,
+                        passed=False,
+                    )
+                    return 1
                 if observe_startup and (
                     row["task_request_s"] is None or row["plugin_observation_error"]
                 ):
