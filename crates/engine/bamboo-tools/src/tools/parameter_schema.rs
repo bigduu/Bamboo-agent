@@ -9,8 +9,8 @@ pub(super) fn for_arguments<T: schemars::JsonSchema>() -> serde_json::Value {
     schema.to_value()
 }
 
-// Read/Glob/Grep historically advertise a plain number while serde parses usize.
-// Keep that provider contract without integer bounds or a float format.
+// Preserve the plain number schema for both integer and fractional arguments
+// without adding Rust-specific integer bounds or a float format.
 pub(super) fn number(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({"type": "number"})
 }
@@ -22,7 +22,7 @@ mod tests {
     use bamboo_llm::providers::common::tool_schema::sanitize_openai_function_parameters_schema;
     use serde_json::json;
 
-    use crate::tools::{GlobTool, GrepTool, ReadTool, ViewImageTool, WriteTool};
+    use crate::tools::{GlobTool, GrepTool, ReadTool, SleepTool, ViewImageTool, WriteTool};
 
     fn anthropic_input_schema(
         tool: &dyn Tool,
@@ -64,6 +64,28 @@ mod tests {
         assert_eq!(
             anthropic_input_schema(tool, &generated).to_string(),
             anthropic_input_schema(tool, &previous).to_string()
+        );
+    }
+
+    #[test]
+    fn sleep_schema_preserves_existing_parameter_contract() {
+        assert_unchanged(
+            &SleepTool,
+            json!({
+                "type": "object",
+                "properties": {
+                    "seconds": {
+                        "type": "number",
+                        "description": "Seconds to sleep, can be fractional"
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "Optional reason for logging"
+                    }
+                },
+                "required": ["seconds"],
+                "additionalProperties": false
+            }),
         );
     }
 
