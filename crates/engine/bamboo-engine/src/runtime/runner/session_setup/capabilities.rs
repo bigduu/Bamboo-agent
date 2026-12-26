@@ -450,6 +450,7 @@ pub(crate) struct SessionGuidance {
     pub routes: Option<ContextBlock>,
     pub project: Option<ContextBlock>,
     pub team_chat_callable: bool,
+    pub root_task_visible: bool,
 }
 
 /// Current routes stay out of the durable ledger and all persisted grants.
@@ -565,7 +566,7 @@ pub(crate) fn guidance(
         append_prior_targets(
             &mut content,
             &config.prior_team,
-            " Prior reusable_targets by launch. If related, target + message only.",
+            " Prior reusable_targets by launch.",
             768 + (board_end - board_position),
         );
     }
@@ -581,6 +582,7 @@ pub(crate) fn guidance(
     }
     SessionGuidance {
         team_chat_callable,
+        root_task_visible: routes.policy.role == SessionRole::Root && facts.get("Task").is_some(),
         project: routes.project_guidance(),
         routes: Some(ContextBlock::new(
             if supervisor {
@@ -601,12 +603,16 @@ pub(crate) fn guidance(
 fn append_prior_targets(
     content: &mut String,
     team: &[team_continuity::TeamMember],
-    mut label: &str,
+    order: &str,
     limit: usize,
 ) -> bool {
+    // Each quoted value is the whole address for this decision. The role
+    // describes the member and is not part of the follow-up arguments.
+    let heading = format!("{order} Match? Copy target as-is + message only");
+    let mut label = heading.as_str();
     let original = content.len();
     for member in team {
-        let item = format!(" {} target={}", member.role, member.target);
+        let item = format!("\n{} \"{}\"", member.role, member.target);
         if content.len() + label.len() + item.len() > limit {
             break;
         }
@@ -679,8 +685,8 @@ pub(crate) fn team_advisory(
             // Planning can fill the capabilities guide. Use the existing
             // one-shot advisory instead of repeating the earlier roster.
             if !config.prior_team.is_empty() && team_continuity::first_plan_receipt(session).is_some() {
-                let mut hint = format!("[Team scheduling] Within scope and capacity, reuse matches via SubAgent chat on unassigned #{step}. {split}Avoid rereads.");
-                if append_prior_targets(&mut hint, &config.prior_team, " By launch, target + message only:", 256) {
+                let mut hint = format!("[Team scheduling] Within scope and capacity, SubAgent chat for unassigned #{step}. {split}Avoid rereads.");
+                if append_prior_targets(&mut hint, &config.prior_team, " By launch.", 256) {
                     return hint;
                 }
             }
