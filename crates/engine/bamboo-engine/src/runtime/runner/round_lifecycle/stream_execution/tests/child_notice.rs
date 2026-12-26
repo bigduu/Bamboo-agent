@@ -129,6 +129,8 @@ fn compact_child_notice_skips_unproven_or_transformed_evidence() {
         "duplicate",
         "duplicate-prepared",
         "duplicate-body",
+        "duplicate-receipt-key",
+        "noncanonical-payload",
         "replaced",
         "pinned",
         "masked",
@@ -170,7 +172,11 @@ fn compact_child_notice_skips_unproven_or_transformed_evidence() {
                     .metadata
                     .insert("responses.previous_response_id".into(), "resp".into());
             }
-            "unknown" | "missing" | "duplicate-body" => {
+            "unknown"
+            | "missing"
+            | "duplicate-body"
+            | "duplicate-receipt-key"
+            | "noncanonical-payload" => {
                 let mut event: SessionMessageEnvelope = serde_json::from_value(
                     msg.metadata.as_ref().unwrap()["session_message"].clone(),
                 )
@@ -181,15 +187,29 @@ fn compact_child_notice_skips_unproven_or_transformed_evidence() {
                 let text = &mut body.provider_message.as_mut().unwrap().content.text;
                 let mut value = projection(text);
                 let original = value.to_string();
-                let host = value["host_observation"].as_object_mut().unwrap();
-                if case == "duplicate-body" {
-                    *text = format!("{text}\n\n{text}");
-                } else if case == "unknown" {
-                    host.insert("future".into(), json!(true));
-                } else {
-                    host.remove("required_source_count");
+                match case {
+                    "duplicate-body" => *text = format!("{text}\n\n{text}"),
+                    "duplicate-receipt-key" => {
+                        // A value-only parse would retain the final true flag.
+                        let anchor = "answer. Read receipt {";
+                        assert!(text.contains(anchor));
+                        *text =
+                            text.replacen(anchor, &format!("{anchor}\"read_succeeded\":false,"), 1);
+                    }
+                    "noncanonical-payload" => {
+                        assert!(text.contains(&original));
+                        *text = text.replacen(&original, &format!(" {original}"), 1);
+                    }
+                    _ => {
+                        let host = value["host_observation"].as_object_mut().unwrap();
+                        if case == "unknown" {
+                            host.insert("future".into(), json!(true));
+                        } else {
+                            host.remove("required_source_count");
+                        }
+                        *text = text.replacen(&original, &value.to_string(), 1);
+                    }
                 }
-                *text = text.replacen(&original, &value.to_string(), 1);
                 *msg = event.to_provider_message().unwrap();
                 parent.messages[1] = msg.clone();
             }
