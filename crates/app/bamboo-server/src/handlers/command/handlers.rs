@@ -1,4 +1,3 @@
-use std::collections::HashSet;
 use std::path::PathBuf;
 
 use actix_web::{web, HttpResponse};
@@ -40,18 +39,6 @@ impl SessionResourceContext {
         ));
 
         sources
-    }
-}
-
-pub(super) fn append_unique(
-    commands: &mut Vec<CommandItem>,
-    seen: &mut HashSet<(String, String)>,
-    items: Vec<CommandItem>,
-) {
-    for item in items {
-        if seen.insert((item.command_type.clone(), item.name.clone())) {
-            commands.push(item);
-        }
     }
 }
 
@@ -167,8 +154,6 @@ pub async fn list_commands(
     app_state: web::Data<AppState>,
     query: web::Query<ListCommandsQuery>,
 ) -> Result<HttpResponse, AppError> {
-    let mut commands = Vec::new();
-    let mut seen = HashSet::new();
     let context = session_resource_context(
         app_state.get_ref(),
         query.session_id.as_deref(),
@@ -176,45 +161,34 @@ pub async fn list_commands(
     )
     .await?;
 
+    let mut commands = Vec::new();
     for (dir, source) in context.markdown_sources(&app_state) {
-        append_unique(
-            &mut commands,
-            &mut seen,
-            list_markdown_commands(&dir, source).await,
-        );
+        commands.extend(list_markdown_commands(&dir, source).await);
     }
-    append_unique(
-        &mut commands,
-        &mut seen,
-        list_prompt_presets_as_commands(&app_state.app_data_dir).await,
-    );
+    commands.extend(list_prompt_presets_as_commands(&app_state.app_data_dir).await);
 
     let store = scoped_skill_store(app_state.get_ref(), &context).await?;
     let (skill_catalog, workflow_catalog) = store.command_catalog_snapshots().await;
-    let skill_commands = skill_catalog
-        .entries
-        .into_iter()
-        .filter_map(|entry| skill_catalog_entry_to_command(&entry))
-        .collect();
-    append_unique(&mut commands, &mut seen, skill_commands);
-    let workflow_commands = workflow_catalog
-        .entries
-        .into_iter()
-        .filter_map(|entry| legacy_workflow_catalog_entry_to_command(&entry))
-        .collect();
-    append_unique(&mut commands, &mut seen, workflow_commands);
-
-    append_unique(
-        &mut commands,
-        &mut seen,
-        list_mcp_tools_as_commands(app_state.get_ref()),
+    commands.extend(
+        skill_catalog
+            .entries
+            .into_iter()
+            .filter_map(|entry| skill_catalog_entry_to_command(&entry)),
     );
+    commands.extend(
+        workflow_catalog
+            .entries
+            .into_iter()
+            .filter_map(|entry| legacy_workflow_catalog_entry_to_command(&entry)),
+    );
+    commands.extend(list_mcp_tools_as_commands(app_state.get_ref()));
 
     commands.sort_by(|left, right| {
         left.name
             .cmp(&right.name)
             .then_with(|| left.command_type.cmp(&right.command_type))
     });
+    commands.dedup_by(|a, b| a.name == b.name && a.command_type == b.command_type);
     Ok(HttpResponse::Ok().json(CommandListResponse {
         total: commands.len(),
         commands,
