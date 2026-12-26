@@ -440,6 +440,13 @@ async fn submit_actor(
     }
 }
 
+fn delegation_control_conflict() -> HttpResponse {
+    crate::error::json_error(
+        actix_web::http::StatusCode::CONFLICT,
+        "Change Root delegation guidance in an ordinary chat message before using a control command",
+    )
+}
+
 async fn handle_chat(
     state: web::Data<AppState>,
     req: web::Json<ChatRequest>,
@@ -465,9 +472,9 @@ async fn handle_chat(
     #[cfg(test)]
     let finish_preparation = begin(barrier, Phase::Preparation);
     let loop_command = paced_loop::parse_chat_command(&req.message);
+    let goal_command = parse_goal_command(&req.message);
     if req.expected_root_mode.is_some()
-        && (matches!(loop_command, Some(LoopChatInput::Control(_)))
-            || parse_goal_command(&req.message).is_some())
+        && (matches!(loop_command, Some(LoopChatInput::Control(_))) || goal_command.is_some())
     {
         return crate::error::json_error(
             actix_web::http::StatusCode::BAD_REQUEST,
@@ -476,6 +483,28 @@ async fn handle_chat(
     }
     let loop_prompt = match loop_command {
         Some(LoopChatInput::Control(command)) => {
+            // Controls have no queued User turn to carry a change. Keep
+            // explicit repeats of the current value compatible.
+            if let (Ok(id), Some(requested)) = (
+                paced_loop::validate_chat_request(&req),
+                req.root_orchestration_prompt,
+            ) {
+                match state.storage.load_session(id).await {
+                    Ok(Some(current))
+                        if current.accepts_queued_root_delegation()
+                            && current.root_orchestration_prompt_enabled() != requested =>
+                    {
+                        return delegation_control_conflict();
+                    }
+                    Err(error) => {
+                        return crate::error::json_error(
+                            actix_web::http::StatusCode::SERVICE_UNAVAILABLE,
+                            format!("Cannot verify Root delegation guidance: {error}"),
+                        )
+                    }
+                    _ => {}
+                }
+            }
             return paced_loop::handle_chat_command(&state, &req, command).await;
         }
         Some(LoopChatInput::Natural) => {
@@ -680,7 +709,7 @@ async fn handle_chat(
         "[{}] Chat requested: message_len={}, is_goal_command={}, image_count={}",
         session_id,
         req.message.len(),
-        parse_goal_command(&req.message).is_some(),
+        goal_command.is_some(),
         req.images.as_ref().map(|i| i.len()).unwrap_or(0),
     );
     let config_snapshot = state.config.read().await.clone();
@@ -952,6 +981,37 @@ async fn handle_chat(
                 )
             }
         }
+    } else {
+        None
+    };
+    // Once an Actor owns the context, only its exact human input checkpoint
+    // can rotate both lanes. A stable ID already selects the Inbox before
+    // first activation: bind its choice there from the first delivery, even
+    // for the current value. Retrying across activation must keep one digest.
+    let ordinary = authoritative_session.as_ref().map_or_else(
+        || {
+            session_id != bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID
+                && !input.root_orchestration_only.unwrap_or(false)
+        },
+        |session| session.accepts_queued_root_delegation(),
+    );
+    if ordinary
+        && root_input_messages.is_some()
+        && goal_command.is_some()
+        && input.root_orchestration_prompt.is_some_and(|choice| {
+            authoritative_session
+                .as_ref()
+                .is_some_and(|session| session.root_orchestration_prompt_enabled() != choice)
+        })
+    {
+        return delegation_control_conflict();
+    }
+    let queued_delegation = if ordinary
+        && (root_input_messages.is_some() || req.message_id.is_some())
+        && goal_command.is_none()
+        && delivery.task_retry().is_none()
+    {
+        input.root_orchestration_prompt.take()
     } else {
         None
     };
@@ -1268,7 +1328,7 @@ async fn handle_chat(
     #[cfg(test)]
     finish_hooks();
     // ---- Goal command interception ----
-    if let Some(goal_cmd) = parse_goal_command(&req.message) {
+    if let Some(goal_cmd) = goal_command {
         tracing::debug!(
             "[{}] Chat intercepted as /goal command: {:?}",
             session_id,
@@ -1393,6 +1453,7 @@ async fn handle_chat(
             &effective_message,
             http_request,
             first_chat.as_deref_mut(),
+            queued_delegation,
         )
         .await
     };
@@ -1495,6 +1556,7 @@ async fn handle_chat(
                 },
                 parts: message.content_parts.unwrap_or_default(),
                 skill_request,
+                root_orchestration_prompt: queued_delegation,
             });
         Some(envelope)
     } else {

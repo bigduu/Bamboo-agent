@@ -543,6 +543,7 @@ fn session_provider_message(message: &Message) -> SessionProviderMessage {
             text: message.content.clone(),
             parts: message.content_parts.clone().unwrap_or_default(),
             skill_request: None,
+            root_orchestration_prompt: None,
         },
         metadata: message
             .metadata
