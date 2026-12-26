@@ -473,8 +473,9 @@ def trial(
         )
         if background:
             env["BAMBOO_PLUGIN_STARTUP"] = "background"
-        start = time.monotonic()
+        meter.prepare_trial(exe, work, data, env)
         with (home / "events").open("w+b") as out, (home / "log").open("w+b") as log:
+            start = time.monotonic()
             proc = subprocess.Popen(
                 cmd,
                 cwd=work,
@@ -528,6 +529,7 @@ def trial(
             timeout=code == 124
             or any(e["type"] == "result" and "timed out" in str(e.get("error")) for e in events),
         )
+        row.update(meter.trial_metrics(start))
         if mode == "solo":
             row["passed"] = (
                 row["correct"]
