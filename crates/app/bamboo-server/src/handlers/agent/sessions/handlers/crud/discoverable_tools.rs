@@ -1,4 +1,5 @@
 use actix_web::{web, HttpResponse, Result};
+use bamboo_agent_core::Session;
 
 use crate::app_state::AppState;
 
@@ -57,43 +58,10 @@ pub async fn activate_discoverable_tools(
     path: web::Path<String>,
     req: web::Json<ActivateDiscoverableToolsRequest>,
 ) -> Result<HttpResponse> {
-    let session_id = path.into_inner();
-
-    let Some(mut session) = state
-        .storage
-        .load_session(&session_id)
-        .await
-        .map_err(|error| {
-            crate::error::json_internal_server_error(format!("Failed to load session: {error}"))
-        })?
-    else {
-        return Ok(HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Session not found"),
-            "session_id": session_id
-        })));
-    };
-
-    bamboo_tools::exposure::activate_discoverable_tools(&mut session, &req.tools);
-    session.updated_at = chrono::Utc::now();
-
-    state
-        .persistence
-        .merge_save_runtime(&mut session)
-        .await
-        .map_err(|error| {
-            crate::error::json_internal_server_error(format!("Failed to save session: {error}"))
-        })?;
-
-    state.sessions.insert(
-        session_id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session.clone())),
-    );
-
-    let activated = bamboo_tools::exposure::activated_discoverable_tools(&session);
-    Ok(HttpResponse::Ok().json(serde_json::json!({
-        "session_id": session_id,
-        "activated": activated,
-    })))
+    update_discoverable_tools(&state, path.into_inner(), |session| {
+        bamboo_tools::exposure::activate_discoverable_tools(session, &req.tools)
+    })
+    .await
 }
 
 /// `DELETE /api/v1/sessions/{session_id}/discoverable-tools`
@@ -104,8 +72,17 @@ pub async fn deactivate_discoverable_tools(
     path: web::Path<String>,
     req: web::Json<ActivateDiscoverableToolsRequest>,
 ) -> Result<HttpResponse> {
-    let session_id = path.into_inner();
+    update_discoverable_tools(&state, path.into_inner(), |session| {
+        bamboo_tools::exposure::deactivate_discoverable_tools(session, &req.tools)
+    })
+    .await
+}
 
+async fn update_discoverable_tools(
+    state: &AppState,
+    session_id: String,
+    update: impl FnOnce(&mut Session),
+) -> Result<HttpResponse> {
     let Some(mut session) = state
         .storage
         .load_session(&session_id)
@@ -120,7 +97,7 @@ pub async fn deactivate_discoverable_tools(
         })));
     };
 
-    bamboo_tools::exposure::deactivate_discoverable_tools(&mut session, &req.tools);
+    update(&mut session);
     session.updated_at = chrono::Utc::now();
 
     state
@@ -131,12 +108,12 @@ pub async fn deactivate_discoverable_tools(
             crate::error::json_internal_server_error(format!("Failed to save session: {error}"))
         })?;
 
+    let activated = bamboo_tools::exposure::activated_discoverable_tools(&session);
     state.sessions.insert(
         session_id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session.clone())),
+        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session)),
     );
 
-    let activated = bamboo_tools::exposure::activated_discoverable_tools(&session);
     Ok(HttpResponse::Ok().json(serde_json::json!({
         "session_id": session_id,
         "activated": activated,
