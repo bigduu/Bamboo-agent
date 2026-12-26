@@ -98,6 +98,22 @@ async fn save_and_cache_session_locked(
         })
 }
 
+/// The owned consumer replaces all System messages with one leading prompt.
+/// Compare the composed result, including any Project refresh, on both paths.
+fn changed_root_chat_prompt<'a>(
+    session: &'a bamboo_domain::Session,
+    original: &[bamboo_domain::Message],
+) -> Option<&'a str> {
+    use bamboo_domain::Role;
+    let desired = session.messages.iter().find(|m| m.role == Role::System)?;
+    let unchanged = original.split_first().is_some_and(|(first, rest)| {
+        first.role == Role::System
+            && first.content == desired.content
+            && !rest.iter().any(|m| m.role == Role::System)
+    });
+    (!unchanged).then_some(desired.content.as_str())
+}
+
 fn publish_committed_chat(state: &web::Data<AppState>, session: &bamboo_agent_core::Session) {
     if let Some(message) = session.messages.last() {
         state.account_sink.record(
@@ -1125,6 +1141,26 @@ async fn handle_chat(
     }
     #[cfg(test)]
     finish_refresh();
+    // Referenced User inputs enter the Inbox before the final save. They
+    // cannot switch to the RuntimeInstruction wrapper without changing their
+    // receipt identity. Reject before even the base prompt metadata is saved.
+    if req.expected_root_mode.is_none()
+        && delivery.task_retry().is_none()
+        && ingress::has_input_references(&req)
+        && root_input_messages
+            .as_ref()
+            .is_some_and(|original| changed_root_chat_prompt(&session, original).is_some())
+        && parse_goal_command(&req.message).is_none()
+    {
+        return HttpResponse::Conflict().json(serde_json::json!({
+            "error": {
+                "type": "api_error",
+                "code": "root_chat_prompt_conflict",
+                "message": "This Root cannot change its system prompt in a referenced turn. Keep the current prompt or send the change separately without message_id, thread_id, in_reply_to or correlation_id.",
+            },
+            "session_id": session_id,
+        }));
+    }
     // A plain follow-up must not revoke a live Native Source before its input
     // is admitted. Compare after Project-default resolution, before the first
     // save or hook. Idle legacy paths may still be repaired without resolving
@@ -1361,15 +1397,8 @@ async fn handle_chat(
         source_scope_guard
     };
 
-    let native_skills = crate::skill_runtime::registered_main(&session)
-        && [
-            &req.message_id,
-            &req.thread_id,
-            &req.in_reply_to,
-            &req.correlation_id,
-        ]
-        .into_iter()
-        .all(Option::is_none);
+    let native_skills =
+        crate::skill_runtime::registered_main(&session) && !ingress::has_input_references(&req);
     let queue_root_input = root_input_messages.is_some();
     let metadata_before_input = session.metadata.clone();
     let runtime_metadata_before_input = session.runtime_metadata.clone();
@@ -1607,39 +1636,24 @@ async fn handle_chat(
         if let (Some(envelope), Some(original)) =
             (queued_input.take(), root_input_messages.as_ref())
         {
-            let desired = session
-                .messages
-                .iter()
-                .find(|message| message.role == bamboo_domain::Role::System);
-            let original_prompts: Vec<_> = original
-                .iter()
-                .filter(|message| message.role == bamboo_domain::Role::System)
-                .collect();
-            let prompt_changed = desired.is_some_and(|desired| {
-                original_prompts.len() != 1
-                    || original_prompts[0].content != desired.content
-                    || original
-                        .first()
-                        .is_none_or(|message| message.role != bamboo_domain::Role::System)
-            });
-            queued_input = Some(if prompt_changed {
-                match envelope
-                    .with_root_chat_prompt(desired.expect("changed prompt").content.clone())
-                {
-                    Ok(envelope) => envelope,
-                    Err(error) => {
-                        if let Some(staging) = staging.as_mut() {
-                            staging.release().await;
+            queued_input = Some(
+                if let Some(prompt) = changed_root_chat_prompt(&session, original) {
+                    match envelope.with_root_chat_prompt(prompt.to_owned()) {
+                        Ok(envelope) => envelope,
+                        Err(error) => {
+                            if let Some(staging) = staging.as_mut() {
+                                staging.release().await;
+                            }
+                            return crate::error::json_error(
+                                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+                                format!("Invalid Root chat prompt: {error}"),
+                            );
                         }
-                        return crate::error::json_error(
-                            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-                            format!("Invalid Root chat prompt: {error}"),
-                        );
                     }
-                }
-            } else {
-                envelope
-            });
+                } else {
+                    envelope
+                },
+            );
             // All default ingress saves retain canonical Main. The owned
             // consumer publishes prompt + typed turn + cursor together.
             session.messages = original.clone();
