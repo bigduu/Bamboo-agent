@@ -8,10 +8,111 @@ use notify::Event;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Weak};
 use std::time::{Duration, Instant};
 
 const INTERVAL: Duration = Duration::from_millis(500);
+
+// Native registration and teardown may both wait on fseventsd. One worker
+// bounds outstanding OS calls across rapid restarts. Every live subscription
+// keeps reconciliation running, even if native registration fails or stalls.
+type Request = (PathBuf, Weak<NativeWatch>);
+type Queue = mpsc::SyncSender<Option<Request>>;
+
+pub(super) struct NativeWatch {
+    events: mpsc::Sender<notify::Result<Event>>,
+    queue: Queue,
+}
+
+impl NativeWatch {
+    #[cfg(target_os = "macos")]
+    pub(super) fn start(
+        directory: &Path,
+        events: mpsc::Sender<notify::Result<Event>>,
+    ) -> super::ConfigStoreResult<Arc<Self>> {
+        use notify::{RecursiveMode, Watcher};
+        use std::sync::OnceLock;
+        static QUEUE: OnceLock<Result<Queue, String>> = OnceLock::new();
+
+        if !directory.metadata()?.is_dir() {
+            return Err(std::io::Error::from(std::io::ErrorKind::NotADirectory).into());
+        }
+        let queue = QUEUE
+            .get_or_init(|| {
+                Self::worker(|directory, lease| {
+                    let mut watcher = notify::recommended_watcher(move |event| {
+                        if let Some(watch) = lease.upgrade() {
+                            let _ = watch.events.send(event);
+                        }
+                    })?;
+                    watcher.watch(&directory, RecursiveMode::NonRecursive)?;
+                    Ok(watcher)
+                })
+                .map_err(|error| error.to_string())
+            })
+            .as_ref()
+            .map_err(|error| notify::Error::generic(error))?;
+        Ok(Self::subscribe(queue, directory, events))
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub(super) fn silent(events: mpsc::Sender<notify::Result<Event>>) -> Arc<Self> {
+        Arc::new(Self {
+            events,
+            queue: mpsc::sync_channel(1).0,
+        })
+    }
+
+    fn subscribe(
+        queue: &Queue,
+        directory: &Path,
+        events: mpsc::Sender<notify::Result<Event>>,
+    ) -> Arc<Self> {
+        let lease = Arc::new(Self {
+            events,
+            queue: queue.clone(),
+        });
+        let request = (directory.to_owned(), Arc::downgrade(&lease));
+        if queue.try_send(Some(request)).is_err() {
+            tracing::warn!("configuration watcher busy, using periodic reconciliation");
+        }
+        lease
+    }
+
+    fn worker<W: 'static>(
+        register: impl Fn(PathBuf, Weak<Self>) -> notify::Result<W> + Send + 'static,
+    ) -> std::io::Result<Queue> {
+        let (queue, requests) = mpsc::sync_channel::<Option<Request>>(32);
+        std::thread::Builder::new()
+            .name("bamboo-config-watch".into())
+            .spawn(move || {
+                let mut active: Vec<(Weak<Self>, W)> = Vec::new();
+                for request in requests {
+                    active.retain(|(lease, _)| lease.strong_count() != 0);
+                    let Some((directory, lease)) = request else {
+                        continue;
+                    };
+                    if lease.strong_count() == 0 {
+                        continue;
+                    }
+                    match register(directory, lease.clone()) {
+                        Ok(watcher) => active.push((lease, watcher)),
+                        Err(error) => tracing::warn!(
+                            %error, "configuration watch failed, using periodic reconciliation"
+                        ),
+                    }
+                }
+            })?;
+        Ok(queue)
+    }
+}
+
+impl Drop for NativeWatch {
+    fn drop(&mut self) {
+        // A full mailbox already guarantees another cleanup pass.
+        let _ = self.queue.try_send(None);
+    }
+}
 
 #[derive(PartialEq, Eq)]
 enum Stamp {
@@ -108,6 +209,70 @@ impl Reconciliation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_registration_neither_delays_reconciliation_nor_retains_closed_receiver() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("core.json");
+        let mut check = Reconciliation::new(root.path());
+        let (tx, rx) = mpsc::channel();
+        let (entered, started) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        struct Registered(mpsc::Sender<()>, Weak<NativeWatch>);
+        impl Drop for Registered {
+            fn drop(&mut self) {
+                if self.1.upgrade().is_none() {
+                    let _ = self.0.send(());
+                }
+            }
+        }
+        let (retained, dropped) = mpsc::channel();
+        let queue = NativeWatch::worker(move |_, lease| {
+            entered.send(()).unwrap();
+            gate.recv_timeout(Duration::from_secs(10)).unwrap();
+            Ok(Registered(retained.clone(), lease))
+        })
+        .unwrap();
+        let watch = NativeWatch::subscribe(&queue, root.path(), tx);
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        check.next = Instant::now();
+        assert_eq!(check.wait(&rx), Some(BTreeSet::from([path])));
+        drop(watch);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+        release.send(()).unwrap();
+        // The late handle is released while the shared worker is still alive.
+        dropped.recv_timeout(Duration::from_secs(2)).unwrap();
+    }
+
+    #[test]
+    fn failed_registration_keeps_periodic_checks_and_event_channel_alive() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap().join("mcp.json");
+        let mut check = Reconciliation::new(root.path());
+        let (tx, rx) = mpsc::channel();
+        let (failed, failure) = mpsc::channel();
+        let queue = NativeWatch::worker(move |_, lease| {
+            let watch = lease.upgrade().unwrap();
+            watch
+                .events
+                .send(Ok(Event::new(notify::EventKind::Any)))
+                .unwrap();
+            failed.send(()).unwrap();
+            Err::<(), _>(notify::Error::generic("injected failure"))
+        })
+        .unwrap();
+        let _watch = NativeWatch::subscribe(&queue, root.path(), tx);
+        failure.recv_timeout(Duration::from_secs(2)).unwrap();
+        rx.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
+        std::fs::write(&path, "{}").unwrap();
+        check.next = Instant::now();
+        assert_eq!(check.wait(&rx), Some(BTreeSet::from([path])));
+    }
 
     #[test]
     fn busy_watcher_checks_only_due_changes_and_stops_on_disconnect() {
