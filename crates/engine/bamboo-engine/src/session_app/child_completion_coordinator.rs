@@ -2979,6 +2979,13 @@ impl ChildCompletionCoordinator {
                     refreshed_batch = true;
                     continue 'check_wait;
                 }
+                #[cfg(test)]
+                if let Ok((entered, release)) =
+                    tests::BEFORE_CHILD_PUBLICATION.try_with(Clone::clone)
+                {
+                    entered.notify_one();
+                    release.notified().await;
+                }
                 match messenger.admit_child_outcome(envelope, sample).await {
                     Ok(admission) => {
                         if !should_resume && !guardian_control_changed {
@@ -7286,6 +7293,11 @@ impl ChildCompletionCoordinator {
         );
         Ok(())
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static OBSERVING_CHILD_PUBLICATION: Arc<tokio::sync::Notify>;
 }
 
 #[cfg(test)]

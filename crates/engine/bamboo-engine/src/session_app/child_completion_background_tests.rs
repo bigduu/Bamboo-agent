@@ -1,3 +1,7 @@
+tokio::task_local! {
+    pub(super) static BEFORE_CHILD_PUBLICATION: (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>);
+}
+
 mod background_outcomes {
     use super::*;
     use crate::runtime::runner::state_bridge::refresh_turn_boundary_with_inbox_for_run;
@@ -656,6 +660,125 @@ mod background_outcomes {
             }
             assert_eq!(launches.load(Ordering::SeqCst), 1);
         }
+    }
+
+    #[tokio::test]
+    async fn resumed_provider_snapshot_includes_the_sibling_already_being_published() {
+        tokio::time::timeout(Duration::from_secs(15), publishing_sibling_at_startup())
+            .await
+            .expect("publication, provider observation and owner finalization must finish");
+    }
+
+    async fn publishing_sibling_at_startup() {
+        use crate::runtime::config::AgentLoopConfig;
+        use crate::runtime::runner::round_prelude::refresh_round_boundary_with_observation;
+        let (_home, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+        let id = "pair-publication";
+        save_waiting_test_parent(
+            &store,
+            id,
+            vec!["first".into(), "second".into()],
+            ChildWaitPolicy::All,
+        )
+        .await;
+        let mut parent = store.load_session(id).await.unwrap().unwrap();
+        let mut runtime = read_runtime_state(&parent);
+        runtime
+            .waiting_for_children
+            .as_mut()
+            .unwrap()
+            .registered_by_tool_call_id = Some("launch".into());
+        write_runtime_state(&mut parent, &runtime);
+        parent.set_root_orchestration_prompt_enabled(true);
+        let mut receipt = Message::tool_result("wait", "waiting");
+        receipt.metadata = Some(serde_json::json!({
+            (PARENT_WAIT_ALL): true,
+            (PARENT_WORK_CONSIDERED): true,
+        }));
+        parent.add_message(receipt);
+        store.save_session(&parent).await.unwrap();
+        let router = coordinator.agent.activation_router().unwrap();
+        router.set_inbox(inbox.clone());
+        let run = "resumed";
+        let mut owner = router.register_session_run(&parent, run).await.unwrap();
+        save_completion_test_child(&store, id, "second", "running").await;
+        let first = save_completion_test_child(&store, id, "first", "completed").await;
+        coordinator.on_child_completed(first).await;
+        let second = save_completion_test_child(&store, id, "second", "completed").await;
+        let config = AgentLoopConfig {
+            storage: Some(coordinator.agent.storage().clone()),
+            persistence: Some(coordinator.agent.persistence().clone()),
+            session_inbox: Some(inbox.clone()),
+            guidance_active_run_id: Some(run.into()),
+            session_update_router: Some(router.clone()),
+            session_activation_notifications: Some(Arc::new(parking_lot::Mutex::new(
+                router.subscribe(id).await,
+            ))),
+            ..Default::default()
+        };
+        // Both child runs have finished. Pause only the second callback, after
+        // the coordinator has chosen the live owner and before Inbox delivery.
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let publisher = tokio::spawn(
+            BEFORE_CHILD_PUBLICATION.scope((entered.clone(), release.clone()), async move {
+                coordinator.on_child_completed(second).await
+            }),
+        );
+        entered.notified().await;
+        let cancel = tokio_util::sync::CancellationToken::new();
+        {
+            let refresh = refresh_round_boundary_with_observation(
+                &mut parent,
+                &mut runtime,
+                &config,
+                None,
+                &cancel,
+                None,
+                "execution",
+                false,
+            );
+            let observing = Arc::new(tokio::sync::Notify::new());
+            let refresh = OBSERVING_CHILD_PUBLICATION.scope(observing.clone(), refresh);
+            tokio::pin!(refresh);
+            // Release on a real observation or an actual premature snapshot.
+            // A slow filesystem cannot stand in for a joined publication.
+            let premature = tokio::select! {
+                result = &mut refresh => Some(result),
+                _ = observing.notified() => None,
+            };
+            release.notify_one();
+            publisher.await.unwrap();
+            let (_, _, admitted) = match premature {
+                Some(result) => result,
+                None => refresh.await,
+            }
+            .unwrap();
+            assert_eq!(
+                admitted.len(),
+                2,
+                "first provider request missed a sealed sibling"
+            );
+            for (message, expected) in admitted.iter().zip(["first", "second"]) {
+                let envelope = child_completion_recovery::inbox_envelope(message).unwrap();
+                let SessionMessageBody::ChildOutcome(outcome) = envelope.body else {
+                    panic!("expected a ChildOutcome");
+                };
+                assert_eq!(outcome.child_session_id, expected);
+            }
+        }
+        owner.begin_finalization().await;
+        owner
+            .finish(
+                parent
+                    .session_inbox_admission()
+                    .unwrap()
+                    .last_admitted_sequence,
+            )
+            .await
+            .unwrap();
+        assert_eq!(inbox.inspect(id).await.unwrap().pending, 0);
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
