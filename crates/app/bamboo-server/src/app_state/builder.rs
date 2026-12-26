@@ -1320,7 +1320,7 @@ impl AppState {
         );
 
         let ledger_store = account_sink.ledger_store(data_dir.clone());
-        bamboo_engine::auto_dream::spawn_guarded_auto_dream_task_with_ledger(
+        bamboo_engine::auto_dream::spawn_auto_dream_task_with_notices(
             bamboo_engine::auto_dream::AutoDreamContext {
                 session_store: session_store.clone(),
                 storage: storage.clone(),
@@ -1329,9 +1329,10 @@ impl AppState {
                 config: config.clone(),
                 provider_registry: provider_registry.clone(),
             },
-            project_context_resolver.as_ref().clone(),
+            Some(project_context_resolver.as_ref().clone()),
             memory_maintenance_admission.clone(),
             ledger_store.clone(),
+            notification_relay_deps.dream_notifier(),
         );
 
         // Background memory "gardener": opt-in blob remediation + near-duplicate
@@ -1617,16 +1618,21 @@ impl AppState {
                 paced_loops.clone(),
                 sessions.clone(),
                 child_completion_coordinator.clone(),
+                notification_relay_deps,
             )
             .await;
             if wake_report.attempted > 0
                 || wake_report.retrying > 0
                 || wake_report.blocked > 0
-                || wake_report.queued > 0
+                || wake_report.index_remaining > 0
+                || wake_report.wake_queue_depth > 0
+                || wake_report.terminal_blocks > 0
             {
                 tracing::info!(
                     checked = wake_report.checked,
-                    queued = wake_report.queued,
+                    index_remaining = wake_report.index_remaining,
+                    wake_queue_depth = wake_report.wake_queue_depth,
+                    terminal_blocks = wake_report.terminal_blocks,
                     attempted = wake_report.attempted,
                     retrying = wake_report.retrying,
                     blocked = wake_report.blocked,

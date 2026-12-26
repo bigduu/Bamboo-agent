@@ -44,11 +44,12 @@ use crate::auto_dream_privacy::{
 use crate::project_context::{ProjectContextResolver, SessionProjectIdentity};
 
 mod schedule;
+pub use schedule::{DreamCooldown, DreamPauseReason};
 
 const EMPTY_REPLY: &str = "auto-dream returned empty content";
 const EXTRACTION_STALLED: &str = "AutoDream extraction declared remaining candidates but its continuation page made no safe, deduplicated progress";
 
-const DREAM_RUNTIME_SESSION_ID: &str = "__dream__";
+pub const DREAM_RUNTIME_SESSION_ID: &str = "__dream__";
 const DREAM_TRACING_TARGET: &str = "bamboo.auto_dream";
 const EXTRACTION_SYSTEM_PROMPT: &str = "Return one complete JSON object matching the durable-memory and Ledger extraction schema in the request. Follow its source and pagination rules.";
 const NOTEBOOK_SYSTEM_PROMPT: &str = "You are Bamboo's background Dream consolidator. Return only the Dream notebook body sections as plain markdown. Do not return an outer '# Bamboo Dream Notebook' title, metadata lines, or markdown fences.";
@@ -3658,6 +3659,18 @@ fn spawn_auto_dream_task_inner(
     admission: MemoryMaintenanceAdmission,
     ledger: LedgerStore,
 ) {
+    spawn_auto_dream_task_with_notices(ctx, project_resolver, admission, ledger, |_| {});
+}
+
+/// Runs the scheduled task and reports entry into cooldown once per failure streak.
+/// The host callback must return promptly.
+pub fn spawn_auto_dream_task_with_notices(
+    ctx: AutoDreamContext,
+    project_resolver: Option<ProjectContextResolver>,
+    admission: MemoryMaintenanceAdmission,
+    ledger: LedgerStore,
+    notify: impl FnMut(DreamCooldown) + Send + 'static,
+) {
     tokio::spawn(async move {
         // A Tokio interval fires immediately. Keep its first pass behind
         // plugin activation, without taking a maintenance permit while waiting.
@@ -3679,19 +3692,24 @@ fn spawn_auto_dream_task_inner(
                 .filter(|secs| *secs > 0)
                 .unwrap_or_else(|| bamboo_config::MemoryConfig::default().auto_dream_interval_secs)
         };
-        schedule::run(&admission, Duration::from_secs(interval_secs), || async {
-            let memory = memory_store_for_context(&ctx);
-            run_auto_dream_once_for_scope(
-                &ctx,
-                &memory,
-                &ledger,
-                MemoryScope::Global,
-                None,
-                true,
-                project_resolver.as_ref(),
-            )
-            .await
-        })
+        schedule::run(
+            &admission,
+            Duration::from_secs(interval_secs),
+            notify,
+            || async {
+                let memory = memory_store_for_context(&ctx);
+                run_auto_dream_once_for_scope(
+                    &ctx,
+                    &memory,
+                    &ledger,
+                    MemoryScope::Global,
+                    None,
+                    true,
+                    project_resolver.as_ref(),
+                )
+                .await
+            },
+        )
         .await;
     });
 }

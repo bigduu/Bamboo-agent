@@ -10,10 +10,12 @@ fn running_command_guidance_keeps_control_with_write_stdin() {
     let start = exec.description();
     assert!(start.contains("write_stdin"));
     assert!(start.contains("session_id"));
+    assert!(start.contains("stdin_writable"));
     assert!(!start.contains("SubAgent"));
     assert!(!start.contains("automatically"));
     let poll = WriteStdinTool::new();
     assert!(poll.description().contains("Ctrl-C"));
+    assert!(poll.description().contains("stdin_writable"));
     assert!(
         poll.parameters_schema()["properties"]["yield_time_ms"]["description"]
             .as_str()
@@ -561,6 +563,7 @@ mod process_tests {
             .await
             .is_err());
         let first = payload(tool.invoke(read(0), context(owner)).await.unwrap());
+        assert!(first.get("stdin_writable").is_none());
         assert_eq!(
             first,
             payload(tool.invoke(read(0), context(owner)).await.unwrap())
@@ -1474,6 +1477,7 @@ mod process_tests {
         )
         .await;
         assert!(first["polling"].get("advisory").is_none());
+        assert_eq!(first["stdin_writable"], false);
         let id = first["session_id"].as_str().unwrap();
         let tool = WriteStdinTool::new();
         for index in 1..=4 {
@@ -1486,6 +1490,7 @@ mod process_tests {
                 .unwrap(),
             );
             assert_eq!(delivered["session_id"], id);
+            assert_eq!(delivered["stdin_writable"], false);
             assert_eq!(delivered["status"], "running");
             assert_eq!(delivered["output"], "");
             assert_eq!(delivered["polling"]["exit_observed"], false);
@@ -1503,6 +1508,7 @@ mod process_tests {
         assert_eq!(terminal["status"], "completed");
         assert_eq!(terminal["output"], "tail");
         assert_eq!(terminal["exit_code"], 7);
+        assert!(terminal.get("stdin_writable").is_none());
         assert!(terminal.get("session_id").is_none());
         assert!(terminal.get("polling").is_none());
     }
@@ -1771,6 +1777,7 @@ mod process_tests {
         );
         assert_eq!(yielded["status"], "running");
         assert_eq!(yielded["session_id"], id);
+        assert_eq!(yielded["stdin_writable"], false);
         let last = timeout(Duration::from_secs(5), poll(id, "broken-stdin-drain-exec"))
             .await
             .unwrap();
@@ -1854,6 +1861,44 @@ mod process_tests {
     }
 
     #[tokio::test]
+    async fn eof_closes_input_while_a_running_command_remains_pollable() {
+        let _environment = environment();
+        let directory = tempfile::tempdir().unwrap();
+        let owner = format!("stdin-state-{}", uuid::Uuid::new_v4());
+        let release = directory.path().join("release");
+        let _cleanup = InitialProcessCleanup {
+            owner: &owner,
+            release: release.clone(),
+        };
+        workspace_state::publish_resolved_workspace(&owner, directory.path().to_path_buf());
+        let first = start(
+            "cat; while [ ! -f release ]; do sleep 0.01; done; printf done".into(),
+            &owner,
+            true,
+        )
+        .await;
+        let id = first["session_id"].as_str().unwrap();
+        let tool = WriteStdinTool::new();
+        for (eof, writable) in [(false, true), (true, false), (false, false)] {
+            let result = payload(
+                tool.invoke(
+                    json!({"session_id":id,"eof":eof,"yield_time_ms":250}),
+                    context(&owner),
+                )
+                .await
+                .unwrap(),
+            );
+            assert_eq!(result["session_id"], id);
+            assert_eq!(result["stdin_writable"], writable);
+        }
+        std::fs::write(release, b"release").unwrap();
+        let last = poll(id, &owner).await;
+        assert_eq!(last["output"], "done");
+        assert_eq!(last["status"], "completed");
+        assert!(last.get("stdin_writable").is_none());
+    }
+
+    #[tokio::test]
     async fn interactive_bytes_and_eof_finish_without_implicit_newline() {
         let _environment = environment();
         let first = start("cat".into(), "interactive-exec", true).await;
@@ -1868,6 +1913,8 @@ mod process_tests {
                 .unwrap(),
         );
         assert_eq!(last["status"], "completed");
+        assert_eq!(first["stdin_writable"], true);
+        assert!(last.get("stdin_writable").is_none());
         assert_eq!(last["output"], "answer");
         assert_eq!(last["exit_code"], 0);
     }

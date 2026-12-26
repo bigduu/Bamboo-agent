@@ -111,10 +111,26 @@ impl NotificationService {
         title: impl Into<String>,
         body: impl Into<String>,
     ) -> Option<AgentEvent> {
-        let classified = {
+        self.notify_schedule_run_occurrence(session_id, None, success, title, body)
+    }
+
+    /// Use a stable occurrence ID for a recurring background task with a single
+    /// session. Ordinary scheduled runs share deduplication with the session relay.
+    pub fn notify_schedule_run_occurrence(
+        &self,
+        session_id: &str,
+        occurrence: Option<uuid::Uuid>,
+        success: bool,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) -> Option<AgentEvent> {
+        let mut classified = {
             let prefs = self.preferences.read().recover_poison();
             policy::classify_schedule_run(session_id, success, title.into(), body.into(), &prefs)?
         };
+        if let Some(id) = occurrence {
+            classified.dedup_key = format!("{}:{id}", classified.dedup_key);
+        }
         self.dedup_and_mint(session_id, classified)
     }
 
@@ -498,6 +514,25 @@ mod tests {
         assert!(first.is_some());
         let second = svc.notify_schedule_run("sess-3", false, "Schedule 'nightly' failed", "boom");
         assert!(second.is_none());
+    }
+
+    #[test]
+    fn different_failure_streaks_can_notify_in_one_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let svc = NotificationService::new(dir.path().join("prefs.json"));
+        let notify = |streak| {
+            svc.notify_schedule_run_occurrence(
+                "same-session",
+                Some(streak),
+                false,
+                "Paused",
+                "Retry later",
+            )
+        };
+        let first = uuid::Uuid::new_v4();
+        assert!(notify(first).is_some());
+        assert!(notify(first).is_none());
+        assert!(notify(uuid::Uuid::new_v4()).is_some());
     }
 
     #[test]

@@ -3,6 +3,7 @@
 // BAMBOO_BROWSER_LAUNCH_ADMISSION_V1
 // BAMBOO_BROWSER_EPHEMERAL_CLEAN_V1
 // BAMBOO_BROWSER_CEF_V1
+// BAMBOO_BROWSER_ISOLATED_V1
 // One host owns the account browser; chats own pages and optional clean contexts.
 // Bamboo is the only client: newline-delimited JSON over stdio never exposes a CDP port.
 // Load Playwright only inside main, after installing native child tracking.
@@ -19,6 +20,7 @@ const { execFileSync } = require('node:child_process');
 
 // Shared by the production host and the read-only inspection CLI. No method
 // here creates, mounts, detaches or deletes a backing image.
+const ISOLATED = process.env.BAMBOO_BROWSER_ISOLATED === '1';
 const IMAGE_BYTES = 536_870_912;
 const QUOTA_BYTES = 402_653_184;
 const ACCOUNT_KEY = createHash('sha256')
@@ -538,7 +540,8 @@ function createNativeRootTracker(spawns, expectedProfile, policy = {}) {
         if (!profiles.length) return Reflect.apply(original, spawns, [executable, args, options]);
         const actual = profiles[0].slice('--user-data-dir='.length);
         if (profiles.length !== 1 || roots.length || !path.isAbsolute(actual) ||
-            expectedProfile && actual !== expectedProfile) throw unconfirmed();
+            expectedProfile && actual !== expectedProfile ||
+            ISOLATED && path.dirname(actual) !== process.env.BAMBOO_BROWSER_DOWNLOAD_ROOT) throw unconfirmed();
         // Pinned Playwright normally detaches Chromium into a second group.
         // The production owner has first checked its own dedicated group;
         // inherit it so native deadline cancellation includes this root.
@@ -1691,7 +1694,8 @@ function createChatScope({ id, generation, profileMode, context, downloadDir,
     downloadContextId, runtime }) {
   const browser = runtime.browser;
   const downloadCdp = runtime.downloadCdp;
-  let epoch = randomBytes(6).readUIntBE(0, 6);
+  // Reserve disjoint safe-integer epochs for the dedicated tool process.
+  let epoch = randomBytes(6).readUIntBE(0, 6) + (ISOLATED ? 2 ** 52 : 0);
   const tabs = [];
   const tabByPage = new WeakMap();
   let activeTabId;
@@ -4716,7 +4720,7 @@ function createHostRuntime({ browser, sharedContext, downloadCdp, contextOptions
       }
       return entry.promise;
     }
-    if (cleanOnly && args.profile_mode !== 'clean') {
+    if ((cleanOnly || ISOLATED) && args.profile_mode !== 'clean') {
       throw storageUnavailable('browser_shared_profile_unsupported');
     }
     if (spentGenerations.has(scopeKey(request))) throw closed();
@@ -4752,7 +4756,9 @@ function createHostRuntime({ browser, sharedContext, downloadCdp, contextOptions
   }
   async function handle(request) {
     if (request.action === 'runtime_state') return { protocol_version: 2, host_generation: hostGeneration,
-      browser_instance_id: instanceId, scope_count: entries.size, profile_modes: cleanOnly ? ['clean'] : ['shared', 'clean'],
+      browser_instance_id: instanceId, scope_count: entries.size,
+      ...(ISOLATED ? { instance: 'isolated' } : {}),
+      profile_modes: cleanOnly || ISOLATED ? ['clean'] : ['shared', 'clean'],
       storage_boundary: cleanOnly ? { provider: 'ephemeral_clean_v1', persistent: false } :
         hostStorageSettings ? { provider: 'mac_apfs_fixed_v1', image_bytes: IMAGE_BYTES,
           quota_bytes: QUOTA_BYTES, native_root_tracking: 1, native_group: 'host_inherited_v1' } : null };
@@ -4917,7 +4923,9 @@ function recordClosedLaunch(control, generation) {
 }
 
 async function launchHeadlessRuntime(managedGroup) {
-  const sessionCookies = await readProfile();
+  // Keep native admission and writer tracking, but never open an account
+  // profile or import credentials in the isolated process.
+  const sessionCookies = ISOLATED ? [] : await readProfile();
   // Chromium caps screencasts at the compositor density, independently of
   // the per-tab emulated DPR. Bound the encoded size separately for each tab.
   const launchOptions = { headless: true, downloadsPath: downloadDir,
@@ -4965,6 +4973,9 @@ async function main() {
   const downloadRoot = process.env.BAMBOO_BROWSER_DOWNLOAD_ROOT || os.tmpdir();
   downloadDir = await fs.mkdtemp(path.join(downloadRoot, 'bamboo-browser-download-'));
   const nativeBridge = nativeBrowserBridge();
+  if (ISOLATED && nativeBridge) {
+    throw storageUnavailable('browser_isolation_unsupported');
+  }
   const managedGroup = hostStorageSettings && !hostStorageSettings.cleanOnly ? verifyOwnedHostGroup() : false;
   // Native mode owns all views, including clean chats. It never starts a
   // fallback Chromium, opens its profile or acquires a browser-wide debugger.
