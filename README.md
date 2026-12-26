@@ -1,4 +1,9 @@
-# Bamboo
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/bamboo-logo-dark.svg">
+    <img src="./docs/assets/bamboo-logo-light.svg" width="320" alt="Bamboo">
+  </picture>
+</h1>
 
 [Quickstart](#try-it) · [Supervisor](#supervisor) · [HTTP and SDKs](#build-with-bamboo) · [Benchmarks](#benchmarks) · [简体中文](./README.zh-CN.md)
 

@@ -1,4 +1,9 @@
-# 班布 Bamboo
+<h1>
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="./docs/assets/bamboo-logo-dark.svg">
+    <img src="./docs/assets/bamboo-logo-light.svg" width="320" alt="班布 Bamboo">
+  </picture>
+</h1>
 
 [快速开始](#开始使用) · [Supervisor](#supervisor) · [HTTP 和 SDK](#接入应用) · [评测](#评测) · [English](./README.md)
 
