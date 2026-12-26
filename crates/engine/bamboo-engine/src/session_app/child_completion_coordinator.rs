@@ -7296,6 +7296,9 @@ impl ChildCompletionCoordinator {
 }
 
 #[cfg(test)]
+pub(crate) use tests::read_adoption::read_notice_parent;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     include!("child_completion_gold_origin_tests.rs");
