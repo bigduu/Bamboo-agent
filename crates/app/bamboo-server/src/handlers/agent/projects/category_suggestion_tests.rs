@@ -350,34 +350,38 @@ async fn invalid_outputs_and_provider_failures_abstain_with_bounded_outcomes() {
         (Reply::Pending, "timeout"),
     ];
     let replies: Vec<_> = cases.iter().map(|(reply, _)| *reply).collect();
-    let (state, provider) = fixture(home.path(), &replies).await;
+    let (state, provider) = fixture_with_scans(home.path(), &replies, ProjectScans::Disabled).await;
     let target = project(&state, home.path(), "outcomes");
-    let before_sessions = session_ids(&state).await;
-    let app = http_test::init_service(
-        App::new()
-            .app_data(state.clone())
-            .configure(configure_routes),
-    )
-    .await;
-    for (_, outcome) in cases {
-        let response = tokio::time::timeout(
-            Duration::from_secs(5),
-            http_test::call_service(
-                &app,
-                suggestion(&target.id, "Review a short note").to_request(),
-            ),
+    let request_state = state.clone();
+
+    with_parked_maintenance(move || async move {
+        let before_sessions = session_ids(&request_state).await;
+        let app = http_test::init_service(
+            App::new()
+                .app_data(request_state.clone())
+                .configure(configure_routes),
         )
-        .await
-        .expect("bounded response");
-        assert_eq!(response.status(), StatusCode::OK);
-        let body: Value = http_test::read_body_json(response).await;
-        assert_eq!(
-            body,
-            json!({"project_id": target.id, "category": null, "outcome": outcome})
-        );
-    }
-    assert_eq!(provider.inputs.lock().unwrap().len(), cases.len());
-    assert_eq!(session_ids(&state).await, before_sessions);
+        .await;
+        for (_, outcome) in cases {
+            let response = tokio::time::timeout(
+                Duration::from_secs(5),
+                http_test::call_service(
+                    &app,
+                    suggestion(&target.id, "Review a short note").to_request(),
+                ),
+            )
+            .await
+            .expect("bounded response");
+            assert_eq!(response.status(), StatusCode::OK);
+            let body: Value = http_test::read_body_json(response).await;
+            assert_eq!(
+                body,
+                json!({"project_id": target.id, "category": null, "outcome": outcome})
+            );
+        }
+        assert_eq!(provider.inputs.lock().unwrap().len(), cases.len());
+        assert_eq!(session_ids(&request_state).await, before_sessions);
+    });
     state.shutdown().await;
 }
 

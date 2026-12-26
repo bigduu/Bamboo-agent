@@ -230,8 +230,10 @@ for review. Once reviewed, the same head keeps its turn through CI and
 admission, even if runners take longer. Existing grants take precedence.
 The reservation applies only while the sync commit is the head and its
 second parent is current dev. A failed check or request for changes frees
-the turn. To park a PR immediately, mark it as a draft and remove
-`review:agent`.
+the turn. If another PR then syncs to the same dev, retrying the earlier PR
+does not displace the newer sync. The latest eligible sync commit holds the
+turn. Equal sync times fall back to PR creation time and number. To park a
+PR immediately, mark it as a draft and remove `review:agent`.
 
 ```sh
 node scripts/dev-queue.cjs
