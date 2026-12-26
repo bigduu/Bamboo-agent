@@ -131,19 +131,36 @@ mod read_adoption {
         let child = read_child(&parent, "explorer");
         let completion = typed_test_completion(&child);
         let projection = sealed_child_report(&completion, &child, &parent).unwrap();
-        let present = |child: &Session, value: &serde_json::Value| {
+        let present = |child: &Session, value: Option<&serde_json::Value>, remaining| {
             let answer = completion.source.as_ref().unwrap().result(child, &parent);
             completed_child_notice(
                 &parent,
                 Some(child),
                 &completion,
-                0,
+                remaining,
                 answer.as_deref(),
-                Some(value),
+                value,
             )
             .content
         };
-        assert!(present(&child, &projection).contains(READ_GUIDANCE));
+        for value in [Some(&projection), None] {
+            assert!(present(&child, value, 0).contains(READ_GUIDANCE));
+            assert!(present(&child, value, 2).contains("Keep this unverified reply"));
+        }
+        // Testing only READ_GUIDANCE would miss the pending-sibling variant.
+        let no_adoption = |child: &Session, value: Option<&serde_json::Value>, case: &str| {
+            for remaining in [0, 2] {
+                let notice = present(child, value, remaining);
+                assert!(
+                    !notice.contains("A Child Read succeeded."),
+                    "{case} ({remaining})"
+                );
+                assert!(
+                    !notice.contains("Skip duplicate Reads"),
+                    "{case} ({remaining})"
+                );
+            }
+        };
         for case in [
             "old run",
             "lost receipt",
@@ -181,10 +198,8 @@ mod read_adoption {
                 "new input" => changed.add_message(Message::user("new assignment")),
                 _ => changed.parent_created_at = None,
             }
-            assert!(
-                !present(&changed, &projection).contains(READ_GUIDANCE),
-                "{case}"
-            );
+            no_adoption(&changed, Some(&projection), case);
+            no_adoption(&changed, None, case);
         }
         for key in ["available", "truncated", "child_text"] {
             let mut fallback = projection.clone();
@@ -193,7 +208,7 @@ mod read_adoption {
                 "truncated" => json!(true),
                 _ => json!("different"),
             };
-            assert!(!present(&child, &fallback).contains(READ_GUIDANCE), "{key}");
+            no_adoption(&child, Some(&fallback), key);
         }
     }
 
