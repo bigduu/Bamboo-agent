@@ -1361,7 +1361,14 @@ async fn observation_progress_over_budget_advice_is_dropped_before_dispatch() {
 #[tokio::test]
 async fn team_reassessment_is_optional_and_never_persisted() {
     let _env_lock = isolate_prompt_safe_env_cache().await;
-    for (reserve, direct) in [(0, false), (0, true), (4096, true)] {
+    for (reserve, direct, batch_wait) in [
+        (0, false, false),
+        (0, true, false),
+        (4096, true, false),
+        (0, false, true),
+        (0, true, true),
+        (4096, true, true),
+    ] {
         let mut session = Session::new("team-budget", "test-model");
         session.add_message(Message::user("original request"));
         let original_messages = session.messages.clone();
@@ -1408,6 +1415,12 @@ async fn team_reassessment_is_optional_and_never_persisted() {
             &tools,
             "test-model",
         );
+        let marker = if batch_wait {
+            config.team_recheck = None;
+            "all unfinished children"
+        } else {
+            "[Team scheduling]"
+        };
         let llm = mock_llm(vec![LLMChunk::Done]);
         let llm_dyn: Arc<dyn LLMProvider> = llm.clone();
         let footprint = llm_dyn
@@ -1431,7 +1444,10 @@ async fn team_reassessment_is_optional_and_never_persisted() {
                 provider_name: None,
                 provider_type: None,
                 reasoning_effort: None,
-                output_limit_recovery: None,
+                output_limit_recovery: batch_wait.then_some(super::RoundRecoveryPolicy {
+                    child_batch_wait: true,
+                    ..Default::default()
+                }),
                 // Make the dispatch-fit and final-window limits identical.
                 budget: &TokenBudget::with_safety_margin(
                     baseline_usage.input_tokens + 128 + reserve,
@@ -1455,7 +1471,7 @@ async fn team_reassessment_is_optional_and_never_persisted() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|message| message.content.contains("[Team scheduling]")),
+                .any(|message| message.content.contains(marker)),
             reserve > 0
         );
         assert_eq!(session.model_context_state, expected.model_context_state);
