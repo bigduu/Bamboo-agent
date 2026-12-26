@@ -769,6 +769,9 @@ fn shared_snapshot_checks_physical_rows_and_releases_its_permit() -> io::Result<
     assert!(proof.matches_rows(0, &rows));
     assert!(!proof.matches_rows(1, &rows));
     assert!(!proof.matches_rows(0, &rows[1..]));
+    let mut extended = rows.clone();
+    extended.extend_from_slice(b"{}\n");
+    assert!(!proof.matches_rows(0, &extended));
     let separator = memchr::memchr(b'\n', &rows).unwrap();
     let end = rows.len() - 1;
     for (index, replacement) in [(0, b'!'), (separator, b','), (end, b']')] {
@@ -779,5 +782,19 @@ fn shared_snapshot_checks_physical_rows_and_releases_its_permit() -> io::Result<
     drop(proof);
     assert!(weak.upgrade().is_none());
     assert_eq!(BUDGET.available_permits(), LIMIT);
+
+    // A dead weak entry must fall back to a fresh check of both the
+    // stream and its commit. Reject an edit before rebuilding the proof.
+    let reopened = ProofCache::default();
+    let changed = std::mem::replace(&mut rows[separator], b',');
+    fs::write(log.path(), &rows)?;
+    assert!(reopened
+        .read(&path, fs::read(&path)?, &BUDGET, ProofView::Snapshot)
+        .is_err());
+    rows[separator] = changed;
+    fs::write(log.path(), rows)?;
+    let restored = reopened.read(&path, fs::read(&path)?, &BUDGET, ProofView::Snapshot)?;
+    assert!(restored.messages == session.messages);
+    assert!(restored.provider_transcript == session.provider_transcript);
     Ok(())
 }
