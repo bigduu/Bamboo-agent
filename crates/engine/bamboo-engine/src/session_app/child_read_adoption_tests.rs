@@ -81,6 +81,49 @@ mod read_adoption {
     }
 
     #[test]
+    fn read_guidance_keeps_partial_data_distinct_from_a_possible_final_answer() {
+        let mut parent = Session::new("parent", "model");
+        parent.add_message(Message::user("combine independent replies"));
+        for kind in ["worker", "explorer"] {
+            let child = read_child(&parent, kind);
+            let completion = typed_test_completion(&child);
+            let projection = sealed_child_report(&completion, &child, &parent);
+            let answer = completion.source.as_ref().unwrap().result(&child, &parent);
+            let present = |remaining| {
+                completed_child_notice(
+                    &parent,
+                    Some(&child),
+                    &completion,
+                    remaining,
+                    answer.as_deref(),
+                    projection.as_ref(),
+                )
+            };
+            let pending = present(1);
+            let last = present(0);
+            for message in [&pending, &last] {
+                assert_eq!(message.content.matches("Total is 451").count(), 1);
+                assert!(message.content.contains("unverified"));
+                assert!(message
+                    .content
+                    .contains("gaps, conflicts or required checks"));
+                assert!(!message.content.contains("private-"));
+                assert!(fits_child_result_budget(message));
+            }
+            assert!(
+                pending.content.contains("Keep this unverified reply"),
+                "{kind}"
+            );
+            assert!(!pending.content.contains("answer from them now"));
+            assert!(last
+                .content
+                .contains("If the unverified replies cover this request"));
+            assert!(last.content.contains("answer from them now"));
+            assert!(last.content.contains("Skip duplicate Reads"));
+        }
+    }
+
+    #[test]
     fn read_guidance_needs_an_intact_current_pair_and_a_complete_plain_answer() {
         let mut parent = Session::new("parent", "model");
         parent.add_message(Message::user("compare totals"));
@@ -307,6 +350,8 @@ mod read_adoption {
                 kind == "worker"
             );
             assert!(message.content.contains("dispatch order"));
+            assert!(message.content.contains("Keep this unverified reply"));
+            assert!(!message.content.contains("answer from them now"));
             assert!(message.content.contains("unverified"));
             assert!(message
                 .content
@@ -402,6 +447,8 @@ mod read_adoption {
                 message.content
             );
             assert!(message.content.contains(r#""path_in_assignment":true"#));
+            assert!(message.content.contains("dispatch order"));
+            assert!(message.content.contains("answer from them now"));
             assert!(message.content.contains("unverified"));
             assert!(message
                 .content
