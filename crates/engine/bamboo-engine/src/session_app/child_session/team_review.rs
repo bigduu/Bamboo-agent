@@ -190,7 +190,7 @@ impl Review {
             return format!("Team review status — send two SubAgent chats together. Start each message with its tag and a space: [{}] primary, [{}] independent reviewer. No target. Specify each reply format.", plan.owner, plan.review);
         }
         if self.reviewed() && !plan.followup.is_empty() && follow.actor.is_none() {
-            return format!("Team review status — both done. Send [{}] by SubAgent chat to target={} only. Specify the reply format.", plan.followup, owner.actor.as_deref().unwrap_or_default());
+            return format!("Team review status — both done. Send [{}] by SubAgent chat to target={} only. Include the exact reply template for this new assignment, with the current file name when required. Preserve field order and separators.", plan.followup, owner.actor.as_deref().unwrap_or_default());
         }
         if self.finished() {
             return "Team review status — all required replies received. No further dispatch needed."
@@ -299,7 +299,10 @@ pub(crate) fn parallel_read(session: &Session) -> bool {
     let Some(i) = intent::request(session) else {
         return false;
     };
-    let input = &session.messages[i].content;
+    parallel_read_input(&session.messages[i].content)
+}
+
+fn parallel_read_input(input: &str) -> bool {
     intent::parallel_input(input)
         && [
             "只用 Read",
@@ -315,15 +318,143 @@ pub(crate) fn parallel_read(session: &Session) -> bool {
             .any(|s| input.contains(s))
 }
 
-pub(crate) fn report_hint(session: &Session) -> Option<&'static str> {
-    if !parallel_read(session)
-        || session.messages[intent::request(session)? + 1..]
+/// A fresh one-shot host can schedule first installs in the background
+/// when the first turn explicitly restricts the team to built-in file reads.
+/// This changes no tool policy. A plugin-dependent turn keeps normal readiness.
+pub fn builtin_read_team(input: &str) -> bool {
+    if !parallel_read_input(input) {
+        return false;
+    }
+    let text = input.to_ascii_lowercase();
+    text.contains("subagent")
+        && ["工作区文件", "本地文件", "workspace file", "local file"]
             .iter()
-            .any(|m| m.role == Role::Tool)
+            .any(|word| text.contains(word))
+        && ![
+            "插件",
+            "记忆",
+            "简牍",
+            "浏览器",
+            "网页",
+            "历史",
+            "桌面",
+            "之前的",
+            "上次",
+            "plugin",
+            "jiandu",
+            "nova",
+            "mcp",
+            "memory",
+            "recall",
+            "browser",
+            "desktop",
+            "skill",
+            "http://",
+            "https://",
+            "扩展",
+            "技能",
+            "搜索",
+            "previous session",
+        ]
+        .iter()
+        .any(|word| text.contains(word))
+}
+
+/// An implicit All wait can keep a successful first outcome queued only
+/// for the exact pair launched in this request. A third actor, a follow-up,
+/// a provisional delivery or a model-controlled wait has its own semantics.
+pub(crate) fn join_read_pair(
+    session: &Session,
+    wait: &bamboo_domain::WaitingForChildrenState,
+) -> bool {
+    if wait.wait_for != bamboo_domain::ChildWaitPolicy::All
+        || wait.registered_by_tool_call_id.is_some()
+        || !wait.provisional_deliveries.is_empty()
+        || wait.child_session_ids.len() != 2
+        || wait.child_session_ids[0] == wait.child_session_ids[1]
+        || !parallel_read(session)
     {
+        return false;
+    }
+    let Some(start) = intent::request(session) else {
+        return false;
+    };
+    let messages = &session.messages[start + 1..];
+    if messages.len() > HISTORY {
+        return false;
+    }
+    let mut seen = [false; 2];
+    for (idx, m) in messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == Role::Tool)
+    {
+        if let Some(receipt) = review_receipt(messages, idx) {
+            let ReviewReceipt::Dispatch(_, actor, false) = receipt else {
+                return false;
+            };
+            let Some(position) = wait.child_session_ids.iter().position(|id| *id == actor) else {
+                return false;
+            };
+            if seen[position] || m.created_at > wait.registered_at {
+                return false;
+            }
+            seen[position] = true;
+        }
+    }
+    seen == [true, true]
+}
+
+pub(crate) fn report_hint(session: &Session) -> Option<&'static str> {
+    if !parallel_read(session) {
         return None;
     }
-    Some("Parallel Read: send two short explorer chats together. Give each its own exact template and separators. For identifiers alone omit values. No example data.")
+    let messages = &session.messages[intent::request(session)? + 1..];
+    if messages.len() > HISTORY {
+        return None;
+    }
+    if messages.iter().any(|m| m.role == Role::Tool) {
+        return framed_pair(session, messages).then_some("Check both Read notifications separately before combining. Each must have its own END_RESULT before the next message. Missing notification or footer, even after a plausible number? Discard just that fragment. Use SubAgent intent=inspect, target=that actor, message=result once. Do not wait or restart. With complete data, match records by key and cross-check each contribution and the total before replying.");
+    }
+    Some("Parallel Read: send both short explorer chats in one call batch. Give each its exact path, reply template and separators. Omit values for identifiers alone. No example data. The host waits after both launches. Verify the combined result from the replies without polling completed members.")
+}
+
+// A check outside the result frames can survive loss of the last frame.
+// This is presentation guidance only. Never infer completion from a footer.
+fn framed_pair(session: &Session, messages: &[bamboo_domain::Message]) -> bool {
+    use crate::session_app::child_result_frame::{RESULT_END, RESULT_GUARD};
+    let mut launches = Vec::new();
+    let mut results = Vec::new();
+    for (i, message) in messages.iter().enumerate() {
+        if message.role == Role::Tool {
+            let Some(ReviewReceipt::Dispatch(_, actor, false)) = review_receipt(messages, i) else {
+                return false;
+            };
+            if launches.len() == 2 || launches.contains(&actor) {
+                return false;
+            }
+            launches.push(actor);
+        } else if let Some(event) = admitted_outcome(session, message) {
+            let SessionMessageBody::ChildOutcome(outcome) = event.body else {
+                return false;
+            };
+            if outcome.status != "completed"
+                || outcome.error.is_some()
+                || results.contains(&outcome.child_session_id)
+                || !message
+                    .content
+                    .split_once("\n\n")
+                    .is_some_and(|(header, body)| {
+                        header.ends_with(RESULT_GUARD)
+                            && body.lines().any(|line| line == RESULT_END.trim())
+                    })
+            {
+                return false;
+            }
+            results.push(outcome.child_session_id);
+        }
+    }
+    launches.len() == 2 && results.len() == 2 && launches.iter().all(|id| results.contains(id))
 }
 
 /// Reject an ambiguous operation before the executor can create a new worker.
@@ -366,6 +497,14 @@ pub(crate) fn rejection(session: &Session, name: Option<&str>, raw: &str) -> Opt
     } else {
         target.is_none()
     };
+    if i == 2 && !ok && state.reviewed() && state.steps[i].actor.is_none() {
+        // Do not echo the rejected message or change its destination here.
+        // A model retry must still go through the ordinary dispatch checks.
+        return Some(format!(
+            "team_review: no dispatch. Correct only the target. Keep the assignment and required reply template intact. {}",
+            state.hint()
+        ));
+    }
     (!ok || state.steps[i].actor.is_some())
         .then(|| format!("team_review: no dispatch. {}", state.hint()))
 }

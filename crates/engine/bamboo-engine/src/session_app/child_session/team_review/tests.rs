@@ -43,8 +43,18 @@ fn dispatch(root: &mut Session, label: &str, actor: &str, follow: bool) {
 }
 
 fn outcome(root: &mut Session, actor: &str, key: char, truncated: bool) -> SessionMessageId {
+    outcome_message(root, actor, key, truncated, "untrusted worker claim")
+}
+
+fn outcome_message(
+    root: &mut Session,
+    actor: &str,
+    key: char,
+    truncated: bool,
+    body: &str,
+) -> SessionMessageId {
     let provider = SessionProviderMessage {
-        content:SessionMessageContent::text("untrusted worker claim"),
+        content:SessionMessageContent::text(body),
         metadata:json!({"runtime_kind":"child_completion_resume","hidden_from_ui":true,
               "child_session_id":actor, "child_status":"completed","child_final_response_included":true,
               "child_typed_result_included":true, "child_output_truncated":truncated,
@@ -98,7 +108,11 @@ fn review_requires_distinct_launch_receipts_and_a_new_outcome_from_the_owner() {
     assert!(!blocked(&s, json!({"intent":"wait","target":"beta"})));
     assert!(blocked(&s, update.clone()));
     admit(&mut s, "beta", 'b');
-    assert!(blocked(&s, json!({"message":"[fix] new work"})));
+    let retry = rejection(&s, Some("SubAgent"), r#"{"message":"[fix] new work"}"#).unwrap();
+    assert!(retry.contains("Correct only the target"));
+    assert!(retry.contains("target=alpha"));
+    assert!(retry.contains("reply template"));
+    assert!(!retry.contains("new work"));
     assert!(blocked(
         &s,
         json!({"message":"[fix] new work","target":"beta"})
@@ -439,4 +453,85 @@ fn descriptive_or_larger_teams_never_take_the_two_member_shortcut() {
     assert!(intent::parallel_input(
         "请并行派出 2 名 Agent，再等待结果。"
     ));
+}
+
+#[test]
+fn builtin_first_turn_is_limited_to_local_reads_without_plugin_dependencies() {
+    let input = "请用 SubAgent 并行派出两名成员，再等待。每人只用 Read 查工作区文件。";
+    assert!(builtin_read_team(input));
+    assert!(builtin_read_team(
+        "Use two agents in parallel via SubAgent, use only Read on local files, then wait."
+    ));
+    for postfix in [
+        "请查插件记录。",
+        "调用简牍。",
+        "Use NOVA",
+        "Check memory",
+        "with MCP",
+        "需要审批",
+        "用浏览器",
+    ] {
+        assert!(
+            !builtin_read_team(&format!("{input}{postfix}")),
+            "{postfix}"
+        );
+    }
+    assert!(!builtin_read_team(&input.replace("工作区文件", "材料")));
+    assert!(!builtin_read_team(&input.replace("只用", "可以用")));
+    assert!(!builtin_read_team(&input.replace("两名", "三名")));
+    assert!(!builtin_read_team("请告诉我有哪些插件。"));
+}
+
+#[test]
+fn pair_join_requires_exact_launch_receipts_and_an_implicit_all_wait() {
+    use bamboo_domain::{ChildWaitPolicy, WaitingForChildrenState};
+    let mut s = natural("请用 SubAgent 并行派出两名成员，再等待。每人只用 Read 查工作区文件。");
+    dispatch(&mut s, "owner", "left", false);
+    dispatch(&mut s, "review", "right", false);
+    let mut wait = WaitingForChildrenState::for_children(
+        vec!["right".into(), "left".into()],
+        ChildWaitPolicy::All,
+        chrono::Utc::now(),
+    );
+    assert!(join_read_pair(&s, &wait));
+    for policy in [ChildWaitPolicy::Any, ChildWaitPolicy::FirstError] {
+        wait.wait_for = policy;
+        assert!(!join_read_pair(&s, &wait));
+    }
+    wait.wait_for = ChildWaitPolicy::All;
+    wait.registered_by_tool_call_id = Some("call".into());
+    assert!(!join_read_pair(&s, &wait));
+    wait.registered_by_tool_call_id = None;
+    wait.child_session_ids[0] = "other".into();
+    assert!(!join_read_pair(&s, &wait));
+    wait.child_session_ids[0] = "right".into();
+    s.messages.last_mut().unwrap().tool_success = Some(false);
+    assert!(!join_read_pair(&s, &wait));
+    s.messages.last_mut().unwrap().tool_success = Some(true);
+    s.add_message(Message::user("继续处理另一项任务"));
+    assert!(!join_read_pair(&s, &wait));
+}
+
+#[test]
+fn combined_read_check_needs_two_admitted_framed_results_and_no_later_tools() {
+    use crate::session_app::child_result_frame::{RESULT_END, RESULT_GUARD};
+    let mut s = natural("请并行派出两名独立成员，先派完再等待结果。每人只用 Read。");
+    dispatch(&mut s, "one", "alice", false);
+    dispatch(&mut s, "two", "bob", false);
+    let frame = format!("Runtime notification:{RESULT_GUARD}\n\n{{}}{RESULT_END}");
+    let a = outcome_message(&mut s, "bob", '1', false, &frame);
+    s.session_inbox_admission_mut().record(a, 1);
+    assert!(report_hint(&s).is_none());
+    let mut unrelated = s.clone();
+    let id = outcome_message(&mut unrelated, "eve", '2', false, &frame);
+    unrelated.session_inbox_admission_mut().record(id, 2);
+    assert!(report_hint(&unrelated).is_none());
+    let b = outcome_message(&mut s, "alice", '2', false, &frame);
+    assert!(report_hint(&s).is_none());
+    s.session_inbox_admission_mut().record(b, 2);
+    let hint = report_hint(&s).unwrap();
+    assert!(hint.contains("intent=inspect"));
+    assert!(hint.contains("match records by key"));
+    dispatch(&mut s, "later", "alice", true);
+    assert!(report_hint(&s).is_none());
 }

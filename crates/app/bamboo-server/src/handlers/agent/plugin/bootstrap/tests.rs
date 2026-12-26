@@ -612,3 +612,14 @@ async fn removal_survives_bootstrap_until_a_successful_manual_reinstall() {
     }
     state.shutdown().await;
 }
+
+#[test]
+fn turn_readiness_respects_explicit_startup_and_limits_automatic_background() {
+    use std::ffi::OsStr;
+    assert!(turn_readiness(None, true).is_none());
+    assert!(turn_readiness(None, false).is_some());
+    for explicit in ["", "blocking", "unknown"] {
+        assert!(turn_readiness(Some(OsStr::new(explicit)), true).is_some());
+    }
+    assert!(turn_readiness(Some(OsStr::new("BACKGROUND")), false).is_none());
+}

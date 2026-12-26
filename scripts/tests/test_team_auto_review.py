@@ -51,6 +51,26 @@ class AutoReviewTests(unittest.TestCase):
             if kind == "join":
                 self.assertIn("不要独立审核", request)
 
+    def test_timed_transfer_faults_share_a_clean_control_and_do_not_pool_with_dispatch(self):
+        pairs_to_run = list(pairs([101, 102], transfers=True))
+        self.assertEqual(len(pairs_to_run), 16)
+        self.assertEqual({p[2] for p in pairs_to_run}, {"clean_sum", "budget", "truncate", "drop"})
+        with tempfile.TemporaryDirectory() as temp:
+            a, b = Path(temp) / "before", Path(temp) / "after"
+            data = [dict(schema="team-transfer-v1", model="model", latency=True, seeds=[101, 102])]
+            data += [record(seed, case) for seed, case in auto_schedule([101, 102], True)]
+            for f in (a, b):
+                f.write_text("\n".join(map(json.dumps, data)))
+            report = compare([a], [b])
+            self.assertEqual(set(report["after"]["paired"]), {"budget", "truncate", "drop"})
+            self.assertEqual(report["after"]["automatic"]["all_clean"]["trials"], 2)
+            self.assertEqual(report["after"]["latency"]["fault"]["root"]["n"], 6)
+            data[-1]["prompt_sha256"] = "mismatch"
+            for f in (a, b):
+                f.write_text("\n".join(map(json.dumps, data)))
+            with self.assertRaisesRegex(ValueError, "Different fault"):
+                compare([a], [b])
+
     def test_activation_is_seen_even_when_the_final_round_has_no_hint(self):
         probe = Probe("clean_reuse", "unused", review=True)
         probe.root_turn([dict(role="assistant", content="Team review status")])

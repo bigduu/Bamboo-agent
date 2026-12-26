@@ -58,14 +58,25 @@ Nova registers the `nova` desktop MCP server. Bamboo's managed host declines a n
 planned update while MCP servers are configured, including Nova. The immediate
 update path retains its own readiness checks.
 
-For one-shot `bamboo -p` runs, local service startup and first installs share
-a wait of up to 10 seconds before the first model request. Installed plugins
-refresh in the background. For jobs that do not need plugins on the first
-turn, set `BAMBOO_PLUGIN_STARTUP=background` to start even first installs in
-the background. A short run can exit before a download finishes. Bamboo
-cancels pending downloads on exit, drains active installation transactions,
-and retries missing plugins on the next startup. Leave the variable unset
-if you need Jiandu or Nova on the first turn.
+For one-shot `bamboo -p` runs, local service startup and first installs
+normally share a wait of up to 10 seconds before the first model request.
+Installed plugins refresh in the background.
+
+A new standalone CLI task can start while missing plugins install when the
+user explicitly delegates two parallel, local file reads to SubAgent, limits
+the members to Read and asks to wait for them. Local services retain their
+readiness check. Resumed sessions, selected projects, skill modes, protected
+workspace capture and recognized plugin dependencies keep the normal wait.
+The check uses bounded Chinese and English phrases. It does not decide tool
+permissions or guarantee that it will recognize a dependency.
+
+Set `BAMBOO_PLUGIN_STARTUP=blocking` to keep the normal wait even for a
+matching request, particularly when the first turn needs Jiandu or Nova.
+Set `BAMBOO_PLUGIN_STARTUP=background` to overlap first installs for
+other tasks that can proceed without them. An explicit setting takes
+precedence. A short run can exit before a download finishes. Bamboo cancels
+pending downloads on exit, drains active installation transactions and
+retries missing plugins on the next startup.
 
 Set `BAMBOO_PLUGIN_OFFLINE=1` to skip automatic installation. Removing an
 official plugin records that choice across restarts. An explicit successful

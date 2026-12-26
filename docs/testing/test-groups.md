@@ -1032,6 +1032,88 @@ the actual Reads, independent actors, exact delivery and final answer.
 Keep this series separate from manually declared review triples.
 
 
+##### Team latency and recovery checks
+
+Use two different builds and a route with streamed usage trailers. The
+following run starts 48 real CLI processes. It can spend up to 1,056
+requests. Set `TEAM_API_KEY`, `TEAM_BASE_URL` and `TEAM_MODEL` privately.
+Use an empty destination path. The harness starts each CLI with its own
+HOME and the default plugin startup policy for that binary.
+
+```sh
+python3 -B scripts/team_auto_review.py --before ./before --after ./after \
+  --url "$TEAM_BASE_URL" --model "$TEAM_MODEL" --jobs 3 --latency \
+  --seeds 91 92 93 94 95 96 --output latency-run
+
+python3 -B scripts/team_recovery_score.py \
+  --before latency-run/before.jsonl --after latency-run/after.jsonl
+
+python3 -B scripts/team_latency.py \
+  --before latency-run/before.jsonl --after latency-run/after.jsonl
+```
+
+Only the first command contacts a model. The last two work offline. Compare
+the `automatic` controls and per-fault recovery results alongside `latency`.
+The last command exits nonzero on a drop in observed strict success,
+answer correctness or exact first or final reports across the control and
+review groups. It also requires common exposure to both injected faults
+on all seeds and checks the recovery rate of each fault separately.
+These are observed rates on a small paired sample.
+
+For the other three faults, capture a separate set with the same
+model, builds and limits. This adds 24 live CLI processes and up to
+528 requests. It pairs a normal two-file task with a member output
+limit, a clipped message and a lost message. Use a fresh output directory
+and distinct seeds for each subsequent replication.
+
+```sh
+python3 -B scripts/team_auto_review.py --before ./before --after ./after \
+  --url "$TEAM_BASE_URL" --model "$TEAM_MODEL" --jobs 3 --transfers \
+  --seeds 101 102 103 --output transfer-run
+
+python3 -B scripts/team_latency.py \
+  --before transfer-run/before.jsonl --after transfer-run/after.jsonl
+```
+
+The transfer mode includes timing. Its `all_clean` group contains only
+the normal controls. Its `ordinary` group also includes the three faults.
+Truncation and loss are applied to messages headed to the model, after
+Host delivery. An already visible unmodified inline result invalidates
+the exposure. Always report both the scheduled and paired exposure counts.
+
+- `first_ms` measures launch to first request, which may be auxiliary.
+  `tail_ms` measures the final Root response to CLI exit. Both include
+  local scheduling, and neither is time to first token.
+- `join_ms` measures from the last post-Read response among the two
+  initial members to the first Root request carrying both report markers.
+  `followup_ms` measures the equivalent gap for an additional assignment.
+  This includes delivery, persistence, scheduling and any intervening
+  model work. Missing markers have no duration. A visible marker alone
+  never proves that the data or actor was correct.
+- `partial_rounds` counts Root requests with just one initial report marker.
+  `wait_rounds` counts assistant turns containing only SubAgent waits in
+  observed Root history. `wait_calls` counts individual waits, including
+  parallel waits. `duplicate_payloads` counts identical upstream request
+  bodies within a trial, using in-memory comparisons only. An additional
+  wait typically changes the history and produces a different payload.
+- On a resumed Read pair, a separate reminder asks the model to check each
+  notification for its own footer and inspect missing results once. It
+  requires two distinct dispatches with matching admitted, framed outcomes
+  and no further tool use. A footer is a presentation cue only. The model
+  may still miss a cut made after the Host assembled the messages.
+  `pair_check` records whether the request carries this reminder.
+  `other_read` classifies unexpected Read names without saving a path.
+  Neither marker counts toward successful delivery.
+
+For an implicit All wait on an explicitly parallel Read pair, the Host
+persists the first complete result without requesting a separate model
+turn. The terminal sibling releases the wait and the two durable messages
+can be processed together. This requires matching launch receipts. A
+failure, a provisional send, an explicit tool wait, a guardian control
+transition or unrelated work retains the ordinary handling. A fresh
+built-in Read team may also overlap first installs and end the CLI idle
+grace after verified final persistence. See [plugin startup](../guides/PLUGINS.md).
+
 #### Explicit review and return to the original worker
 
 For a single ordinary Root task, put a declaration on the first line

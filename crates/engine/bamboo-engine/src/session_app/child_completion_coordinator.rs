@@ -2624,12 +2624,6 @@ impl ChildCompletionCoordinator {
                 }
                 return;
             }
-            let activation_policy =
-                if should_resume || guardian_control_changed || recovering_released_wait {
-                    SessionActivationPolicy::RespectSpecificWait
-                } else {
-                    SessionActivationPolicy::InterruptSpecificWait
-                };
             let mut typed_result = if let Some(child) = loaded_child.as_ref() {
                 match self
                     .project_child_completion(&completion, child, &parent)
@@ -2697,6 +2691,38 @@ impl ChildCompletionCoordinator {
                         && wait.child_session_ids.len() > 1
                         && wait.provisional_deliveries.is_empty()
                 });
+            // For an explicit parallel Read and wait, a single successful
+            // result cannot finish the task. Keep the same durable admission,
+            // but let the last sibling upgrade and activate the entire batch.
+            // Recovery can re-observe this same durable wait. Unrelated
+            // controllers, incomplete results and failures interrupt normally.
+            let defer_pair = ordinary_all
+                && !should_resume
+                && remaining_children == 1
+                && !recovering_released_wait
+                && !crate::ticket_runtime::is_managed_work_root(&parent)
+                && loaded_child.as_ref().is_some_and(|child| {
+                    !super::child_session::named_profile::is_ticket_creator(child)
+                })
+                && child_final_response
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                && resume_message.metadata.as_ref().is_some_and(|m| {
+                    m["child_final_response_included"] == true
+                        && m["child_output_truncated"] != true
+                })
+                && active_wait.as_ref().is_some_and(|wait| {
+                    super::child_session::team_review::join_read_pair(&parent, wait)
+                });
+            let activation_policy = if should_resume
+                || guardian_control_changed
+                || recovering_released_wait
+                || defer_pair
+            {
+                SessionActivationPolicy::RespectSpecificWait
+            } else {
+                SessionActivationPolicy::InterruptSpecificWait
+            };
             let mut join_siblings = should_resume && ordinary_all;
             // Ticket draft publication has its own authority and side effects.
             let mut may_refresh = ordinary_all
@@ -3131,7 +3157,13 @@ impl ChildCompletionCoordinator {
             // particular, do not stamp Suspended over a parent already reasoning
             // on an earlier result. The original wait is left byte-for-byte intact.
             if !should_resume && !guardian_control_changed && child_admission.is_some() {
-                break (parent, true, messenger, child_admission, child_admissions);
+                break (
+                    parent,
+                    !defer_pair,
+                    messenger,
+                    child_admission,
+                    child_admissions,
+                );
             }
 
             if should_resume {
@@ -9649,6 +9681,90 @@ mod tests {
             assert_eq!(launches.load(Ordering::SeqCst), 1);
             assert!(!inbox.was_admitted(parent_id, &unrelated.id).await.unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn parallel_read_wait_persists_first_outcome_then_activates_both_once() {
+        use bamboo_domain::{FunctionCall, ToolCall};
+        let (_temp, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+        let id = "paired-root";
+        let ids = ["reader-a", "reader-b"];
+        save_waiting_test_parent(
+            &store,
+            id,
+            ids.iter().map(|s| s.to_string()).collect(),
+            ChildWaitPolicy::All,
+        )
+        .await;
+        let mut parent = store.load_session(id).await.unwrap().unwrap();
+        parent.add_message(Message::user(
+            "请用 SubAgent 并行派出两名成员，再等待。每人只用 Read 查工作区文件。",
+        ));
+        let calls = ids
+            .iter()
+            .map(|child| ToolCall {
+                id: child.to_string(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "SubAgent".into(),
+                    arguments: serde_json::json!({"intent":"chat","message":"Read one document"})
+                        .to_string(),
+                },
+            })
+            .collect();
+        parent.add_message(Message::assistant("", Some(calls)));
+        for child in ids {
+            let mut result = Message::tool_result(
+                child,
+                serde_json::json!({
+                    "actor_id":child,"observed_status":"running_in_background"
+                })
+                .to_string(),
+            );
+            result.metadata = Some(serde_json::json!({"tool_name":"SubAgent"}));
+            parent.add_message(result);
+        }
+        let mut state = read_runtime_state(&parent);
+        state.waiting_for_children.as_mut().unwrap().registered_at = Utc::now();
+        write_runtime_state(&mut parent, &state);
+        store.save_session(&parent).await.unwrap();
+        let a = save_completion_test_child(&store, id, ids[0], "completed").await;
+        save_completion_test_child(&store, id, ids[1], "running").await;
+        coordinator.on_child_completed(a.clone()).await;
+        coordinator.on_child_completed(a).await;
+        assert_eq!(
+            launches.load(Ordering::SeqCst),
+            0,
+            "no speculative model turn"
+        );
+        let snapshot = inbox.inspect(id).await.unwrap();
+        assert_eq!(snapshot.pending, 1);
+        assert!(!snapshot.interrupt_pending());
+        assert_eq!(
+            read_runtime_state(&store.load_session(id).await.unwrap().unwrap())
+                .waiting_for_children,
+            state.waiting_for_children
+        );
+        let b = save_completion_test_child(&store, id, ids[1], "completed").await;
+        coordinator.on_child_completed(b).await;
+        assert_eq!(launches.load(Ordering::SeqCst), 1);
+        let claims = inbox.claim(id, 8).await.unwrap();
+        let mut observed: Vec<_> = claims
+            .iter()
+            .map(|claim| {
+                let SessionMessageBody::ChildOutcome(outcome) = &claim.envelope.body else {
+                    panic!("expected outcome");
+                };
+                outcome.child_session_id.clone()
+            })
+            .collect();
+        observed.sort();
+        assert_eq!(observed, ids);
+        assert!(
+            read_runtime_state(&store.load_session(id).await.unwrap().unwrap())
+                .waiting_for_children
+                .is_none()
+        );
     }
 
     #[tokio::test]

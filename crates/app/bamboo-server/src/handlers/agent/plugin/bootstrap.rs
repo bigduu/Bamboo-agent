@@ -303,15 +303,33 @@ pub async fn start_official_plugins(state: &web::Data<AppState>) {
 /// One-shot CLI hosts wait for local services and first installs under a
 /// single deadline. A timed-out wait leaves the Host in charge of shutdown.
 pub async fn start_headless_plugins(state: &web::Data<AppState>, budget: Duration) {
+    start_headless_plugins_for_turn(state, budget, false).await;
+}
+
+/// The caller has already admitted the prompt. Always wait for local
+/// services. Only first installs may overlap a self-contained first turn.
+pub async fn start_headless_plugins_for_turn(
+    state: &web::Data<AppState>,
+    budget: Duration,
+    builtin_only: bool,
+) {
     let deadline = tokio::time::Instant::now() + budget;
     let _ = tokio::time::timeout_at(deadline, state.wait_for_boot_reconcile_services()).await;
 
-    let ready = headless_readiness(std::env::var("BAMBOO_PLUGIN_STARTUP").ok().as_deref());
+    let setting = std::env::var_os("BAMBOO_PLUGIN_STARTUP");
+    let ready = turn_readiness(setting.as_deref(), builtin_only);
     schedule_official_plugins(state, ready.as_ref()).await;
     if let Some(ready) = ready {
         ready.close();
         let _ = tokio::time::timeout_at(deadline, ready.wait()).await;
     }
+}
+
+fn turn_readiness(setting: Option<&std::ffi::OsStr>, builtin_only: bool) -> Option<TaskTracker> {
+    if builtin_only && setting.is_none() {
+        return None;
+    }
+    headless_readiness(setting.and_then(std::ffi::OsStr::to_str))
 }
 
 fn headless_readiness(mode: Option<&str>) -> Option<TaskTracker> {

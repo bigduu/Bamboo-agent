@@ -162,6 +162,11 @@ fn format_child_assignment_has_six_ordered_sections_and_preserves_complete_brief
     ));
     assert!(result.contains("cleanup, documentation, commits, pushes, publishing, and release"));
     assert!(result.contains("concrete evidence"));
+    assert!(result.contains("Read named files directly at the assigned paths"));
+    assert!(
+        !format_child_assignment("Proof", "Check work", "reviewer", "Verify the sum")
+            .contains("Read named files")
+    );
     assert!(result.contains("remaining uncertainty or blocker"));
 }
 

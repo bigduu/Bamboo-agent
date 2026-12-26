@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sys
 
+import team_latency
 from team_benchmark import fingerprint, trial
 from team_gateway import Meter
 from team_recovery_probe import Probe, RecoveryHandler
@@ -17,9 +18,10 @@ CASES = {"budget": "sum", "truncate": "sum", "drop": "sum",
          "clean_sum": "sum", "clean_join": "join", "clean_reuse": "reuse"}
 
 
-def auto_schedule(seeds):
+def auto_schedule(seeds, transfers=False):
     for i, seed in enumerate(seeds):
-        order = ["clean_sum" if seed % 2 else "clean_join", "clean_reuse", "skip_review", "new_worker"]
+        order = (["clean_sum", "budget", "truncate", "drop"] if transfers else
+                 ["clean_sum" if seed % 2 else "clean_join", "clean_reuse", "skip_review", "new_worker"])
         offset = i % len(order)
         yield from ((seed, item) for item in order[offset:] + order[:offset])
 
@@ -46,10 +48,15 @@ def run(args, seed, case, *, frame_check=None):
     auto = getattr(args, "auto_review", False)
     probe = Probe(case, target, frame_check, review=review or auto)
     meter.handler, meter.probe = RecoveryHandler, probe
+    timed = getattr(args, "latency", False)
+    if timed:
+        team_latency.enable(meter, kind)
     row = trial(args.binary, kind, seed, args.model, meter, args.timeout, require_handoff=True,
                 check_recovery=probe.check, review_contract=review, auto_review=auto)
     for i, call in enumerate(row["calls"]):
         call["route"], call["seconds"] = probe.timing.get(i, (None, None))
+    if timed:
+        team_latency.attach(meter, row)
     record = dict(seed=seed, case=case, kind=kind, target=target, injected=probe.injected,
                   cap_requested=probe.attempted, row=row)
     if auto:

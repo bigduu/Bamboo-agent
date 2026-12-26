@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from statistics import mean, median
 
+import team_latency
 from team_recovery_benchmark import CASES, auto_schedule, schedule
 
 
@@ -14,7 +15,7 @@ def read(paths):
     for path in paths:
         with path.open() as source:
             meta = json.loads(next(source))
-            if meta.get("schema") not in ("team-recovery-v1", "team-review-v1", "team-auto-review-v1"):
+            if meta.get("schema") not in ("team-recovery-v1", "team-review-v1", "team-auto-review-v1", "team-transfer-v1"):
                 raise ValueError("Invalid recovery capture schema")
             seeds = meta.pop("seeds")
             if not seeds or len(set(seeds)) != len(seeds):
@@ -22,8 +23,10 @@ def read(paths):
             if header is not None and meta != header:
                 raise ValueError("Inconsistent run configuration within an arm")
             header = meta
-            expected = set(auto_schedule(seeds) if meta["schema"] == "team-auto-review-v1"
-                           else schedule(seeds, meta["schema"] == "team-review-v1"))
+            if meta["schema"] in ("team-auto-review-v1", "team-transfer-v1"):
+                expected = set(auto_schedule(seeds, meta["schema"] == "team-transfer-v1"))
+            else:
+                expected = set(schedule(seeds, meta["schema"] == "team-review-v1"))
             for line in source:
                 r = json.loads(line)
                 key = (r["seed"], r["case"])
@@ -181,12 +184,13 @@ def compare(before, after):
             or left.keys() != right.keys() or any(left[k]["target"] != right[k]["target"] for k in left)):
         raise ValueError("Unmatched capture design")
     review = old["schema"] in ("team-review-v1", "team-auto-review-v1")
-    faults = ("skip_review", "new_worker") if review else CASES
+    transfer = old["schema"] == "team-transfer-v1"
+    faults = ("budget", "truncate", "drop") if transfer else ("skip_review", "new_worker") if review else CASES
 
     def summarize(samples):
         return aggregate(samples, faults)
 
-    automatic = old["schema"] == "team-auto-review-v1"
+    automatic = transfer or old["schema"] == "team-auto-review-v1"
     if automatic:
         for key, trial in left.items():
             signature = trial.get("prompt_sha256")
@@ -194,7 +198,7 @@ def compare(before, after):
                 raise ValueError("Unmatched auto-review prompt")
         for entries in (left, right):
             for (seed, case), trial in entries.items():
-                if trial["kind"] == "reuse" and trial["prompt_sha256"] != entries[seed, "clean_reuse"]["prompt_sha256"]:
+                if trial["prompt_sha256"] != entries[seed, "clean_" + trial["kind"]]["prompt_sha256"]:
                     raise ValueError("Different fault and clean prompts")
 
     output = {}
@@ -213,6 +217,8 @@ def compare(before, after):
             output[arm]["review"] = review_outcomes(rows)
         if automatic:
             output[arm]["automatic"] = auto_outcomes(rows)
+            if meta.get("latency"):
+                output[arm]["latency"] = team_latency.summarize(list(rows.values()))
     common = {(r["seed"], r["case"]) for r in output["before"]["samples"] if r["exposed"]}
     common &= {(r["seed"], r["case"]) for r in output["after"]["samples"] if r["exposed"]}
     healthy = common.copy()

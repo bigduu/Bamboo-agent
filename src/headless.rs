@@ -849,11 +849,22 @@ async fn run_session(
         }
     }
 
+    let builtin_team = owns_host
+        && args.session.is_none()
+        && requested_project.is_none()
+        && args.skill_mode.is_none()
+        && args.protect_workspace_originals.is_none()
+        && bamboo_engine::session_app::child_session::builtin_read_team(&args.prompt);
     if owns_host {
         let budget = admission_deadline.map_or(Duration::from_secs(10), |d| {
             d.remaining().min(Duration::from_secs(10))
         });
-        bamboo_server::handlers::agent::plugin::start_headless_plugins(&state, budget).await;
+        bamboo_server::handlers::agent::plugin::start_headless_plugins_for_turn(
+            &state,
+            budget,
+            builtin_team,
+        )
+        .await;
     }
 
     match output {
@@ -1088,6 +1099,20 @@ async fn run_session(
                             break;
                         }
                     }
+                    // An idle period is only a fallback. A completed runner,
+                    // saved final answer and two terminal children let a new
+                    // built-in team invocation finish at this poll instead.
+                    if builtin_team
+                        && saw_terminal
+                        && last_event.elapsed() <= Duration::from_millis(1200)
+                        && !invocation.active()
+                        && events.is_empty()
+                        && settled_team_reply(&data, &session_id).await
+                        && events.is_empty()
+                        && !invocation.active()
+                    {
+                        break;
+                    }
                     if saw_terminal
                         && last_event.elapsed() > Duration::from_millis(1200)
                         && !invocation.active()
@@ -1292,6 +1317,57 @@ mod model_routing_tests;
 #[cfg(all(test, unix))]
 #[path = "headless_quiet_exec_tests.rs"]
 mod quiet_exec_tests;
+
+fn team_reply_saved(session: &Session) -> bool {
+    session.last_run_status().as_deref() == Some("completed")
+        && !session.has_runtime_wait()
+        && session.last_run_error().is_none()
+        && session.messages.last().is_some_and(|m| {
+            m.role == Role::Assistant
+                && m.phase
+                    .as_ref()
+                    .is_none_or(|phase| phase.as_str() == "final_answer")
+                && m.tool_calls.as_ref().is_none_or(Vec::is_empty)
+                && !m.content.trim().is_empty()
+                && !m
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|meta| meta["output_truncated"] == true)
+        })
+}
+
+async fn settled_team_reply(state: &AppState, session_id: &str) -> bool {
+    use bamboo_server::app_state::AgentStatus;
+    let Some(run) = state
+        .agent_runners
+        .read()
+        .await
+        .get(session_id)
+        .filter(|r| matches!(r.status, AgentStatus::Completed))
+        .map(|r| r.run_id.clone())
+    else {
+        return false;
+    };
+    let Ok(Some(saved)) = state.storage.load_session(session_id).await else {
+        return false;
+    };
+    if !team_reply_saved(&saved) || saved.host_run_id().is_some_and(|id| id != run) {
+        return false;
+    }
+    let Ok(children) = state.storage.list_child_run_statuses(session_id).await else {
+        return false;
+    };
+    children.len() == 2
+        && children
+            .iter()
+            .all(|(_, status)| status.as_deref() == Some("completed"))
+        && state
+            .agent_runners
+            .read()
+            .await
+            .get(session_id)
+            .is_some_and(|r| r.run_id == run && matches!(r.status, AgentStatus::Completed))
+}
 
 /// The tree is done when the root runner is not running, the root is not
 /// suspended waiting for children, and no child runner is still running.
@@ -1775,4 +1851,29 @@ mod tests {
         let err = validate_timeout_secs(Some(0)).unwrap_err();
         assert!(err.contains("--timeout"), "got: {err}");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn early_team_exit_requires_a_durable_complete_final_reply() {
+    let mut root = Session::new("root", "model");
+    root.add_message(Message::user("test"));
+    assert!(!team_reply_saved(&root));
+    root.add_message(Message::assistant("answer", None));
+    assert!(!team_reply_saved(&root));
+    root.set_last_run_status("completed");
+    assert!(team_reply_saved(&root));
+    root.metadata.insert(
+        "runtime.suspend_reason".into(),
+        "waiting_for_children".into(),
+    );
+    assert!(!team_reply_saved(&root));
+    root.metadata.remove("runtime.suspend_reason");
+    root.messages.last_mut().unwrap().metadata =
+        Some(serde_json::json!({"output_truncated": true}));
+    assert!(!team_reply_saved(&root));
+    root.add_message(Message::assistant("", None));
+    assert!(!team_reply_saved(&root));
+    root.add_message(Message::user("next"));
+    assert!(!team_reply_saved(&root));
 }
