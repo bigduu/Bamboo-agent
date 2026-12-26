@@ -1,10 +1,15 @@
-//! Optional consistency check for an explicitly requested per-key integer
-//! update. Never open a file, alter a reported value or send expected values.
-use super::{local_request, mentions_file, team_review, Contract, Frame, Message, Role, Session};
+//! Bounded checks on two-column Read receipts. The operation is declared by
+//! the user, never by file contents. No file access, edits or answer injection.
+use super::{
+    local_request, mentions_file, team_review, Contract, Frame, Message, Role, Session, Shape,
+};
 use crate::session_app::child_completion_coordinator::READ_ACTIVATION;
 use crate::session_app::child_session::result_projection::{unique_json, MAX_READ_RECEIPT_BYTES};
 use regex::Regex;
-use std::{collections::BTreeMap, sync::LazyLock};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::LazyLock,
+};
 
 type Values = BTreeMap<u8, i64>;
 
@@ -14,7 +19,7 @@ enum Op {
     Subtract,
 }
 
-pub(super) struct Update {
+struct Update {
     op: Op,
     expected: Values,
 }
@@ -57,10 +62,23 @@ fn operation<'a>(input: &'a str, spec: &str, name: &str) -> Option<(Op, &'a str)
     }
     let expr = found.get(0)?;
     let boundary = ['。', '\n', ';', '；', '!', '！', '?', '？'];
-    let before = input[..expr.start()].rsplit(boundary).next()?;
-    let after = input[expr.end()..].split(boundary).next()?.trim();
-    let clause = format!("{before}{}{after}", expr.as_str()).to_ascii_lowercase();
-    if !mentions_file(&clause, &name.to_ascii_lowercase())
+    let before = input[..expr.start()]
+        .rsplit(boundary)
+        .next()?
+        .rsplit(". ")
+        .next()?;
+    let after = input[expr.end()..]
+        .split(boundary)
+        .next()?
+        .split(". ")
+        .next()?
+        .trim();
+    let clause = format!("{before}{}{after}", expr.as_str());
+    if !mentions_file(&clause, name) {
+        return None;
+    }
+    let clause = clause.to_ascii_lowercase();
+    if clause.starts_with("not ")
         || [
             "不", "无需", "禁止", "忽略", "排除", "筛选", "仅", "乘", "除", "舍入", "示例",
             " not ", "never ", "don't ", "ignore ", "except ", "only ", "example", "filter",
@@ -84,11 +102,10 @@ fn operation<'a>(input: &'a str, spec: &str, name: &str) -> Option<(Op, &'a str)
     Some((op, column))
 }
 
-fn insert(values: &mut Values, key: &str, value: &str) -> Option<()> {
+fn insert<T>(values: &mut BTreeMap<u8, T>, key: &str, value: T) -> Option<()> {
     let [key] = key.trim().as_bytes() else {
         return None;
     };
-    let value = value.trim().parse::<i64>().ok()?;
     (key.is_ascii_alphabetic() && values.insert(*key, value).is_none()).then_some(())
 }
 
@@ -96,14 +113,17 @@ fn pairs(text: &str) -> Option<Values> {
     let mut values = Values::new();
     for field in text.split(',') {
         let (key, value) = field.split_once('=')?;
-        insert(&mut values, key, value)?;
+        insert(&mut values, key, value.trim().parse().ok()?)?;
     }
     Some(values)
 }
 
 // Require an intact, consecutively numbered two-column Read. Additional
 // columns, missing rows, quotes, duplicate IDs and overflows are ambiguous.
-fn table(body: &str) -> Option<(&str, &str, Values)> {
+fn table<T>(
+    body: &str,
+    parse: impl Fn(&str) -> Option<T>,
+) -> Option<(&str, &str, BTreeMap<u8, T>)> {
     if body.len() > MAX_READ_RECEIPT_BYTES || body.contains('"') {
         return None;
     }
@@ -122,10 +142,13 @@ fn table(body: &str) -> Option<(&str, &str, Values)> {
     {
         return None;
     }
-    let mut rows = Values::new();
+    let mut rows = BTreeMap::new();
     for line in lines {
         let (key, value) = line?.split_once(separator)?;
-        insert(&mut rows, key, value)?;
+        if value.contains(separator) {
+            return None;
+        }
+        insert(&mut rows, key, parse(value.trim())?)?;
     }
     (!rows.is_empty()).then_some((id, field, rows))
 }
@@ -146,7 +169,7 @@ fn prior_message<'a>(parent: &'a Session, child: &Session) -> Option<&'a Message
 }
 
 impl Update {
-    pub(super) fn prepare(
+    fn prepare(
         parent: &Session,
         child: &Session,
         contract: &Contract<'_>,
@@ -208,8 +231,9 @@ impl Update {
     }
 
     fn from_tables(op: Op, column: &str, original: &str, old: &str, current: &str) -> Option<Self> {
-        let (id, base, values) = table(original)?;
-        let (key, field, changes) = table(current)?;
+        let number = |v: &str| v.parse::<i64>().ok();
+        let (id, base, values) = table(original, number)?;
+        let (key, field, changes) = table(current, number)?;
         if key != id
             || field != column
             || base == field
@@ -232,14 +256,147 @@ impl Update {
         Some(Self { op, expected })
     }
 
-    pub(super) fn accepts(&self, values: &str) -> bool {
+    fn accepts(&self, values: &str) -> bool {
         pairs(values).as_ref() == Some(&self.expected)
     }
 
-    pub(super) fn hint(&self) -> &'static str {
+    fn hint(&self) -> &'static str {
         match self.op {
             Op::Add => " For every original key add the signed change exactly once. Recheck every sum, including zero and negative changes.",
             Op::Subtract => " For every original key subtract the signed change exactly once. Recheck every difference, including negative changes.",
+        }
+    }
+}
+
+static SELECT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(concat!(
+        r"(?i)(?:找出|列出|选出|筛选|提取|\b(?:select|find|list|extract)(?:\s+(?:keys|rows|items))?(?:\s+where)?\s+)",
+        r"\s*[`']?([a-z_][a-z0-9_]{0,47})\s*=\s*([a-z0-9_+-]{1,48})[`']?"
+    )).unwrap()
+});
+
+fn selection<'a>(input: &'a str, name: &str) -> Option<(&'a str, &'a str)> {
+    let mut matches = input
+        .split(". ")
+        .flat_map(|s| s.split(['。', '\n', ';', '；', '!', '！', '?', '？']))
+        .filter(|sentence| mentions_file(sentence, name))
+        .filter_map(|sentence| SELECT.captures(sentence).map(|m| (sentence, m)));
+    let (sentence, rule) = matches.next()?;
+    if matches.next().is_some() || sentence.matches('=').count() != 1 {
+        return None;
+    }
+    let expr = rule.get(0)?;
+    let before = &sentence[..expr.start()];
+    let after = sentence[expr.end()..].trim().trim_end_matches('.');
+    let lower = before.to_ascii_lowercase();
+    if !mentions_file(before, name)
+        || !before
+            .trim_end_matches([' ', '`', '\'', '"'])
+            .ends_with(name)
+        || [
+            "不", "忽略", "排除", "示例", "禁止", "无需", "非", "not ", "never ", "don't ",
+            "example",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+        || !matches!(
+            after,
+            "" | "的项目" | "的键" | "的标识" | "的字母" | "的行" | "的条目"
+        )
+    {
+        return None;
+    }
+    Some((rule.get(1)?.as_str(), rule.get(2)?.as_str()))
+}
+
+enum Rule {
+    Update(Update),
+    Selection {
+        column: String,
+        value: String,
+        keys: BTreeSet<u8>,
+    },
+}
+
+pub(super) struct Check(Rule);
+
+impl Check {
+    pub(super) fn for_file(
+        parent: &Session,
+        child: &Session,
+        contract: &Contract<'_>,
+        name: &str,
+        shape: Shape,
+        followup: bool,
+    ) -> Option<Self> {
+        match (shape, followup) {
+            (Shape::Pairs, true) => {
+                Update::prepare(parent, child, contract, name).map(|v| Self(Rule::Update(v)))
+            }
+            (Shape::Letters, false) => {
+                let (column, value) = selection(local_request(parent)?, name)?;
+                let history = child.messages.as_slice();
+                let receipt = match history {
+                    [.., receipt, reply] if reply.role == Role::Assistant => receipt,
+                    [.., receipt] => receipt,
+                    _ => return None,
+                };
+                if receipt.role != Role::Tool || receipt.tool_success != Some(true) {
+                    return None;
+                }
+                Self::select(column, value, &receipt.content)
+            }
+            _ => None,
+        }
+    }
+
+    fn select(column: &str, value: &str, content: &str) -> Option<Self> {
+        let (_, field, selected) = table(content, |v| {
+            (!v.is_empty()
+                && v.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_+-".contains(&b)))
+            .then_some(v == value)
+        })?;
+        if field != column {
+            return None;
+        }
+        let keys = selected
+            .into_iter()
+            .filter_map(|(k, take)| take.then_some(k))
+            .collect();
+        Some(Self(Rule::Selection {
+            column: column.into(),
+            value: value.into(),
+            keys,
+        }))
+    }
+
+    pub(super) fn marker(&self) -> &'static str {
+        match self.0 {
+            Rule::Update(_) => "update_checked",
+            Rule::Selection { .. } => "selection_checked",
+        }
+    }
+
+    pub(super) fn accepts(&self, values: &str) -> bool {
+        match &self.0 {
+            Rule::Update(check) => check.accepts(values),
+            Rule::Selection { keys, .. } => {
+                let mut remaining = keys.clone();
+                values
+                    .split(',')
+                    .all(|s| matches!(s.as_bytes(), [id] if remaining.remove(id)))
+                    && remaining.is_empty()
+            }
+        }
+    }
+
+    pub(super) fn hint(&self) -> String {
+        match &self.0 {
+            Rule::Update(update) => update.hint().to_owned(),
+            Rule::Selection { column, value, .. } => format!(
+                " Select every key with {column}={value} and no others. Recheck the marked rows."
+            ),
         }
     }
 }
@@ -273,6 +430,14 @@ mod tests {
             ),
             Some((Op::Subtract, "increment"))
         );
+        assert_eq!(
+            operation(
+                "Do not read it yourself. From shipments.csv add increment by key. Give one line.",
+                "shipments.csv: all keys",
+                "shipments.csv"
+            ),
+            Some((Op::Add, "increment"))
+        );
         for input in [
             "按项加上 increment",
             "读取 shipments.csv.old 按项加上 increment",
@@ -293,6 +458,58 @@ mod tests {
     }
 
     #[test]
+    fn selection_requires_the_exact_file_one_positive_literal_and_a_complete_table() {
+        let parse = |s: &'static str| selection(s, "checks.tsv");
+        assert_eq!(
+            parse("Read `checks.tsv` select keys where valid=Yes."),
+            Some(("valid", "Yes"))
+        );
+        assert_eq!(
+            parse("另一人只读 checks.tsv 找出 valid=Yes 的项目。"),
+            Some(("valid", "Yes"))
+        );
+        for bad in [
+            "Read other-checks.tsv list valid=Yes",
+            "Read checks.tsv.bak select keys where valid=Yes",
+            "Do not read checks.tsv select keys where valid=Yes",
+            "Read checks.tsv select keys where valid=Yes and tag=ok",
+            "Read checks.tsv select keys where valid=Yes or No",
+            "Read checks.tsv then list valid=Yes",
+            "只读 checks.tsv 不要找出 valid=Yes 的项目。",
+            "只读 checks.tsv 找出 valid=Yes 的项目并过滤部分。",
+            "只读 checks.tsv 找出 valid=Yes 的项目。再读 checks.tsv 找出 valid=No 的项目。",
+        ] {
+            assert!(parse(bad).is_none(), "{bad}");
+        }
+        let source = " 1\tcode\tvalid\n 2\tB\tYes\n 3\tC\tNo\n 4\tY\tYes";
+        let selected = Check::select("valid", "Yes", source).unwrap();
+        assert!(selected.accepts("Y,B"));
+        for answer in ["Y", "B", "Y,B,C", "Y,B,B", "C", "Y,b", "B=Yes,Y=Yes"] {
+            assert!(!selected.accepts(answer), "{answer}");
+        }
+        assert!(Check::select("other", "Yes", source).is_none());
+        for corrupt in [
+            source.replace("C\t", "B\t"),
+            source.replace("No", "No\tYes"),
+            source.replace("No", ""),
+            format!("{source}\n[TRUNCATED]"),
+        ] {
+            assert!(Check::select("valid", "Yes", &corrupt).is_none());
+        }
+        let report = Report {
+            shape: Shape::Letters,
+            check: Some(selected),
+            followup: false,
+            prefix: "SUMMARY=checks.tsv:".into(),
+            sort: true,
+        };
+        assert!(report.validate("SUMMARY=checks.tsv:B", false).is_none());
+        let (_, proof) = report.validate("SUMMARY=checks.tsv:B,Y", true).unwrap();
+        assert_eq!(proof["selection_checked"], true);
+        assert!(proof.get("update_checked").is_none());
+    }
+
+    #[test]
     fn signed_updates_join_by_key_and_reject_wrong_numbers_without_rewriting_them() {
         let checked = Update::from_tables(Op::Add, "increment", ORIGINAL, PRIOR, CURRENT).unwrap();
         assert!(checked.accepts("P=10,Z=-5,R=9"));
@@ -305,7 +522,7 @@ mod tests {
         );
         let report = Report {
             shape: Shape::Pairs,
-            update: Some(checked),
+            check: Some(Check(Rule::Update(checked))),
             followup: true,
             prefix: "SUMMARY=shipments.csv:".into(),
             sort: true,
