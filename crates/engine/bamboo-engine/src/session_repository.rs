@@ -19,7 +19,9 @@ use bamboo_agent_core::Session;
 use bamboo_domain::RetrievalWindowCheckpointOutcome;
 use bamboo_storage::LockedSessionStore;
 
-use crate::{read_cached_session, SessionCache};
+#[cfg(test)]
+use crate::read_cached_session;
+use crate::SessionCache;
 
 #[path = "session_repository_root_inbox.rs"]
 mod root_inbox;
@@ -523,12 +525,12 @@ impl SessionRepository {
     /// Load a session from the memory cache, falling back to durable storage
     /// (and back-filling the cache on a storage hit). `None` if absent in both.
     pub async fn load(&self, session_id: &str) -> Option<Session> {
-        if let Some(session) = read_cached_session(&self.cache, session_id) {
+        if let Some(session) = self.cache.read_owned(session_id) {
             return Some(session);
         }
 
         let _guard = self.persistence.acquire_lock(session_id).await;
-        if let Some(session) = read_cached_session(&self.cache, session_id) {
+        if let Some(session) = self.cache.read_owned(session_id) {
             return Some(session);
         }
 
@@ -571,12 +573,12 @@ impl SessionRepository {
     /// swallowing them to `None`. Cache hit short-circuits; a storage hit
     /// back-fills the cache.
     pub async fn try_load(&self, session_id: &str) -> std::io::Result<Option<Session>> {
-        if let Some(session) = read_cached_session(&self.cache, session_id) {
+        if let Some(session) = self.cache.read_owned(session_id) {
             return Ok(Some(session));
         }
 
         let _guard = self.persistence.acquire_lock(session_id).await;
-        if let Some(session) = read_cached_session(&self.cache, session_id) {
+        if let Some(session) = self.cache.read_owned(session_id) {
             return Ok(Some(session));
         }
 
@@ -755,7 +757,7 @@ impl SessionRepository {
                     session_id,
                     error
                 );
-                read_cached_session(&self.cache, session_id)
+                self.cache.read_owned(session_id)
             }
         }
     }

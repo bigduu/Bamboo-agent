@@ -226,6 +226,11 @@ impl SessionCacheMap {
         self.entries.get(id)?.value().read()
     }
 
+    /// A detached value does not grant mutation rights to the underlying slot.
+    pub(crate) fn read_owned(&self, id: &str) -> Option<Session> {
+        self.read(id).map(|session| session.clone())
+    }
+
     /// The host holds the runner and sender reservation guards while checking
     /// ownership. Only unclaimed snapshots populated by cold reads can retire.
     pub fn evict_read_backfills(
