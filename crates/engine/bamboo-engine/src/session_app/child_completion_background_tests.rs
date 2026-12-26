@@ -730,6 +730,15 @@ mod background_outcomes {
 
     #[tokio::test]
     async fn targeted_wait_joins_only_the_root_resumed_by_a_current_sibling() {
+        check_targeted_wait(AgentStatusState::Running).await;
+    }
+
+    #[tokio::test]
+    async fn targeted_wait_joins_during_the_first_resumed_provider_turn() {
+        check_targeted_wait(AgentStatusState::Initializing).await;
+    }
+
+    async fn check_targeted_wait(status: AgentStatusState) {
         for case in [
             "admit",
             "no_turn",
@@ -777,12 +786,24 @@ mod background_outcomes {
             let mut run = router.current_run_id(id).await.unwrap();
             let mut owner = router.register_session_run(&parent, &run).await.unwrap();
             let mut state = read_runtime_state(&parent);
-            state.status = AgentStatusState::Running;
+            // Startup checkpoints Initializing before only the in-memory runner
+            // advances to Running. The previous run's label can still be suspended.
+            state.status = status;
+            if status == AgentStatusState::Initializing {
+                parent.set_last_run_status("suspended");
+            }
             state.suspension = None;
             write_runtime_state(&mut parent, &state);
             parent.metadata.remove("runtime.suspend_reason");
             store.save_session(&parent).await.unwrap();
             let mut generation = admit_at_safe_point(&coordinator, &inbox, &mut parent, &run).await;
+            if status == AgentStatusState::Initializing {
+                let saved = store.load_session(id).await.unwrap().unwrap();
+                let runtime = read_runtime_state(&saved);
+                assert_eq!(runtime.status, status);
+                assert!(runtime.suspension.is_none() && runtime.waiting_for_children.is_some());
+                assert_eq!(saved.last_run_status().as_deref(), Some("suspended"));
+            }
             match case {
                 "rearmed" => {
                     let mut state = read_runtime_state(&parent);
