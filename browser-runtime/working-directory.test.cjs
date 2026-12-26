@@ -11,7 +11,7 @@ const start = source.indexOf('async function launchHeadlessRuntime(managedGroup)
 const end = source.indexOf('\nif (require.main === module)', start);
 assert(start >= 0 && end > start);
 
-function fixture({ legacy = false, cwdFailure = false, permitPending = false } = {}) {
+function fixture({ isolated = false, legacy = false, cwdFailure = false, permitPending = false } = {}) {
   const events = [];
   const cwdError = new Error('synthetic cwd refusal');
   const playwright = new Error('stop before loading Playwright');
@@ -19,6 +19,7 @@ function fixture({ legacy = false, cwdFailure = false, permitPending = false } =
   let grant, refuse;
   const permit = new Promise((resolve, reject) => { grant = resolve; refuse = reject; });
   const scope = vm.createContext({
+    ISOLATED: isolated,
     path, os: { tmpdir: () => '/synthetic/unbounded' },
     process: { env: { BAMBOO_BROWSER_DOWNLOAD_ROOT: '/synthetic/volume/tmp/owned' },
       chdir(target) { events.push(['cwd', target]); if (cwdFailure) throw cwdError; } },
@@ -30,7 +31,8 @@ function fixture({ legacy = false, cwdFailure = false, permitPending = false } =
     verifyOwnedHostGroup: () => { events.push(['group']); return true; },
     createNativeRootTracker: () => ({ launch(fn) { return fn(); } }),
     require(name) { if (name === 'playwright-core') { events.push(['playwright']); throw playwright; } return {}; },
-    profileDirectory: '/synthetic/volume/profiles/account',
+    profileDirectory: isolated ? undefined : '/synthetic/volume/profiles/account',
+    browser: undefined,
   });
   vm.runInContext(source.slice(start, end), scope);
   return { events, cwdError, playwright, grant, refuse, settingsEnvironments, run: () => scope.main() };
@@ -41,6 +43,18 @@ test('bounded main enters its verified scratch before any artifact or Playwright
   assert.deepEqual(f.events[0], ['admission']);
   assert.deepEqual(f.events[1], ['cwd', '/synthetic/volume/tmp/owned']);
   assert(f.events.findIndex(([kind]) => kind === 'cwd') < f.events.findIndex(([kind]) => kind === 'mkdir'));
+});
+
+test('isolated launch still requires admission and skips the account profile', async () => {
+  const f = fixture({ isolated: true, permitPending: true });
+  const running = f.run();
+  await Promise.resolve();
+  assert.deepEqual(f.events, []);
+  f.grant({ environment: {} });
+  await assert.rejects(running, error => error === f.playwright);
+  assert.deepEqual(f.events, [
+    ['admission'], ['cwd', '/synthetic/volume/tmp/owned'], ['mkdir'], ['group'], ['playwright'],
+  ]);
 });
 
 test('cwd refusal fails closed before creating artifacts or importing Playwright', async () => {

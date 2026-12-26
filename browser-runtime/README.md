@@ -2,6 +2,14 @@
 
 The server runs `host.cjs` in a Node process shared by chat browsers. Each chat owns its pages. Both backends use the pinned `playwright-core` package. Without a Bodhi native transport the Host uses Chromium headless shell. Lotus and Nova are not runtime dependencies.
 
+## Isolated browser
+
+The browser tool targets the chat workbench by default. To use a separate headless Chromium process, start with `{"action":"tabs","instance":"isolated"}`. Include `"instance":"isolated"` on every subsequent call. Omit `profile_mode` and session IDs. Navigate, read a snapshot and pass the latest isolated `page_epoch` as `expected_epoch` for interactions. The same permission checks apply. Workbench epochs are invalid here.
+
+Use `close_isolated` with the same instance and its latest epoch to end the process. The Host also closes it on chat deletion, account reset, shutdown or the first idle sweep after 15 minutes. Only one isolated process per account can run at once. A busy caller can retry after release. The next process starts with an empty temporary profile.
+
+The macOS headless Host uses its own quota volume under `browser-isolated-v1`. Its temporary files are removed on confirmed close and the fixed volume can be reused. Linux and Windows use the existing temporary clean provider without an APFS quota. Native desktop and CEF-only hosts reject isolated calls without opening workbench views.
+
 ## Streamed workbench viewports
 
 An active headless tab reports `device_scale_factor` alongside its CSS `viewport`. Clients can send a scale from 1 to 2 with a width of 320–2048 and a height of 240–2048 CSS pixels. An omitted scale selects 1×. Changing either size or scale advances the page epoch. Older hosts without this field accept the original 1200 × 1000 maximum.
@@ -59,9 +67,9 @@ From a checked-out source commit, run `node scripts/pack-browser-runtime.cjs <na
 
 This command stages an original output for feature verification or later publication. The frozen release workflow owns transport and public asset registration.
 
-## Reproduce an APFS quota failure on macOS
+## Verify isolation and APFS quota failures on macOS
 
-Run this opt-in integration test from the repository root with Node, Rust and at least 1.5 GiB of available space. It needs permission to create and mount a disposable 512 MiB disk image. Unset any custom `BAMBOO_BROWSER_HOST_SCRIPT`, `BAMBOO_BROWSER_NODE` and `BAMBOO_BROWSER_EXECUTABLE` values first.
+Run these opt-in integration tests from the repository root with Node, Rust and at least 1.5 GiB of available space. It needs permission to create and mount up to two disposable 512 MiB disk images at a time. Unset any custom `BAMBOO_BROWSER_HOST_SCRIPT`, `BAMBOO_BROWSER_NODE` and `BAMBOO_BROWSER_EXECUTABLE` values first.
 
 ```sh
 # The Host uses a private HOME on the volume. Keep the browser binaries outside it.
@@ -69,9 +77,11 @@ export PLAYWRIGHT_BROWSERS_PATH="$HOME/Library/Caches/ms-playwright"
 npm ci --prefix browser-runtime
 (cd browser-runtime && npx --no-install playwright-core install chromium)
 export BAMBOO_TEST_JIANDU_PLUGIN="$(python3 scripts/install-jiandu-test-plugin.py)"
-BAMBOO_FRONTEND_BUILD_MODE=api-only cargo test --locked -p bamboo-server --test browser_apfs -- --ignored --nocapture
+BAMBOO_FRONTEND_BUILD_MODE=api-only cargo test --locked -p bamboo-server --test browser_apfs -- --ignored --nocapture --test-threads=1
 ```
 
-The test opens a fresh account and a loopback site through the production Chromium Host. It verifies the image and the 384 MiB quota before filling a temporary file on the mounted volume. It reports the native capacity error separately from the IndexedDB transaction failure. After releasing its own filler, it checkpoints another session cookie, closes the writer and checks both cookies, localStorage and IndexedDB on restart. A synthetic writer fence on the closed account must block both reopening and reset. The final explicit reset must clear the site.
+The isolation test opens both browsers on separate verified volumes. It checks login state, tabs, interaction, screenshots, downloads and the removal of temporary profiles after close and chat deletion.
+
+The quota test opens a fresh account and a loopback site through the production Chromium Host. It verifies the image and the 384 MiB quota before filling a temporary file on the mounted volume. It reports the native capacity error separately from the IndexedDB transaction failure. After releasing its own filler, it checkpoints another session cookie, closes the writer and checks both cookies, localStorage and IndexedDB on restart. A synthetic writer fence on the closed account must block both reopening and reset. The final explicit reset must clear the site.
 
 A successful run detaches the verified fixture without force and removes the temporary account. A failed run prints the fixture path and leaves it for inspection. Check for an active writer and an attached image before cleanup. Never remove a mounted tree or clear an uncertain writer fence.

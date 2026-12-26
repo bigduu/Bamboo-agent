@@ -85,8 +85,28 @@ async fn site() -> String {
         while let Ok((mut stream, _)) = listener.accept().await {
             tokio::spawn(async move {
                 let mut request = [0; 4096];
-                if stream.read(&mut request).await.is_ok() {
-                    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 4\r\nConnection: close\r\n\r\ntest").await;
+                if let Ok(n) = stream.read(&mut request).await {
+                    let (kind, body) = if request[..n].starts_with(b"GET /download ") {
+                        ("application/octet-stream", "test")
+                    } else {
+                        (
+                            "text/html",
+                            r#"<!doctype html><title>Account test</title>
+                        <p id="state"></p><input id="text">
+                        <button id="apply">Apply</button><a id="download" href="/download" download>Download</a>
+                        <script>
+                        const statusText = document.querySelector('#state');
+                        statusText.textContent = document.cookie || localStorage.getItem('keep') ? 'Has login' : 'No login';
+                        document.querySelector('#apply').onclick = () => {
+                            statusText.textContent = 'Applied ' + document.querySelector('#text').value;
+                            localStorage.setItem('keep','isolated');
+                            document.cookie='session=isolated; Path=/';
+                        };
+                        </script>"#,
+                        )
+                    };
+                    let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    let _ = stream.write_all(reply.as_bytes()).await;
                 }
             });
         }
@@ -178,9 +198,7 @@ fn only_profile(root: &Path) -> PathBuf {
     profile.path()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires macOS, managed Chromium and a disposable 512 MiB APFS image"]
-async fn chromium_recovers_after_apfs_quota_exhaustion() {
+fn account() -> PathBuf {
     for name in [
         "BAMBOO_BROWSER_HOST_SCRIPT",
         "BAMBOO_BROWSER_NODE",
@@ -198,6 +216,13 @@ async fn chromium_recovers_after_apfs_quota_exhaustion() {
         .canonicalize()
         .unwrap();
     eprintln!("Disposable APFS account {}", root.display());
+    root
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires macOS, managed Chromium and a disposable 512 MiB APFS image"]
+async fn chromium_recovers_after_apfs_quota_exhaustion() {
+    let root = account();
     let url = site().await;
     let profiles = root.join("browser-profiles");
     let browser = BrowserManager::with_profile_root(profiles.clone());
@@ -292,14 +317,19 @@ async fn chromium_recovers_after_apfs_quota_exhaustion() {
     state.browser.close(cleared.chat).await.unwrap();
     state.shutdown().await;
     drop(state);
-    assert_eq!(inspect(&root), receipt);
+    detach(&root, &receipt);
+    fs::remove_dir_all(root).unwrap();
+}
+
+fn detach(root: &Path, receipt: &Value) {
+    assert_eq!(inspect(root), *receipt);
     assert!(Command::new("/usr/bin/hdiutil")
         .arg("detach")
-        .arg(mounted(&root))
+        .arg(mounted(root))
         .status()
         .unwrap()
         .success());
-    let mount = mounted(&root);
+    let mount = mounted(root);
     if mount.try_exists().unwrap() {
         assert_eq!(
             mount.metadata().unwrap().dev(),
@@ -307,5 +337,143 @@ async fn chromium_recovers_after_apfs_quota_exhaustion() {
         );
         fs::remove_dir(mount).unwrap();
     }
+}
+
+/// The workbench and the isolated tool share a deletion fence only. Both
+/// processes exercise the real Host on distinct, OS-verified volumes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires managed Chromium and two disposable APFS images"]
+async fn isolated_tool_cannot_change_workbench_state() {
+    use bamboo_agent_core::tools::{Tool, ToolCtx, ToolOutcome, ToolResult};
+    use bamboo_server::tools::BrowserTool;
+    use std::sync::Arc;
+
+    async fn call(tool: &BrowserTool, mut args: Value) -> ToolResult {
+        let mut ctx = ToolCtx::none("isolated-browser");
+        ctx.session_id = Some(Arc::from(CHAT));
+        args["instance"] = json!("isolated");
+        let ToolOutcome::Completed(result) = tool.invoke(args, ctx).await.unwrap() else {
+            panic!("browser call did not finish")
+        };
+        assert!(result.success);
+        result
+    }
+
+    let root = account();
+    let url = site().await;
+    let isolated = root.join("browser-isolated-v1");
+    let browser = Arc::new(BrowserManager::with_profile_root(
+        root.join("browser-profiles"),
+    ));
+    let tool = BrowserTool::new(browser.clone());
+    let workbench = open(&browser, &url, CHAT).await;
+    assert_eq!(evaluate(&browser, &workbench, SEED).await, true);
+    let before = browser.state(CHAT).await.unwrap();
+    let main = inspect(&root);
+    let nav = call(&tool, json!({"action":"navigate","url":url})).await;
+    let tab: Value = serde_json::from_str(&nav.result).unwrap();
+    let epoch = &tab["page_epoch"];
+    assert_ne!(epoch, &before["page_epoch"]);
+    assert_ne!(tab["active_tab_id"], before["active_tab_id"]);
+    assert_eq!(tab["profile_mode"], "clean");
+    let scratch = inspect(&isolated);
+    assert_ne!(main["volumeUuid"], scratch["volumeUuid"]);
+    assert_ne!(main["mountDevice"], scratch["mountDevice"]);
+    let snapshot = call(&tool, json!({"action":"snapshot"})).await;
+    assert!(
+        snapshot.result.contains("No login"),
+        "unexpected account state"
+    );
+    call(
+        &tool,
+        json!({"action":"fill","selector":"#text","text":"priv","expected_epoch":epoch}),
+    )
+    .await;
+    call(
+        &tool,
+        json!({"action":"type","text":"ate","expected_epoch":epoch}),
+    )
+    .await;
+    call(
+        &tool,
+        json!({"action":"click","selector":"#apply","expected_epoch":epoch}),
+    )
+    .await;
+    assert!(call(&tool, json!({"action":"snapshot"}))
+        .await
+        .result
+        .contains("Applied private"));
+    call(
+        &tool,
+        json!({"action":"scroll","delta_y":50,"expected_epoch":epoch}),
+    )
+    .await;
+    let screenshot = call(&tool, json!({"action":"screenshot"})).await;
+    assert_eq!(screenshot.images.len(), 1);
+    let download = call(
+        &tool,
+        json!({"action":"download","selector":"#download","expected_epoch":epoch}),
+    )
+    .await;
+    let downloaded: Value = serde_json::from_str(&download.result).unwrap();
+    assert_eq!(downloaded["byte_count"], 4);
+    let after = browser.state(CHAT).await.unwrap();
+    for field in ["page_epoch", "active_tab_id", "tabs"] {
+        assert_eq!(before[field], after[field]);
+    }
+    assert_eq!(
+        evaluate(&browser, &workbench, PROBE).await,
+        json!(["session=original", "original", "original"])
+    );
+    call(
+        &tool,
+        json!({"action":"close_isolated","expected_epoch":epoch}),
+    )
+    .await;
+    assert_eq!(
+        fs::read_dir(mounted(&isolated).join("tmp"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(fs::read_dir(only_profile(&isolated)).unwrap().count(), 0);
+    assert_eq!(
+        browser.state(CHAT).await.unwrap()["page_epoch"],
+        before["page_epoch"]
+    );
+    call(&tool, json!({"action":"navigate","url":url})).await;
+    let mut ctx = ToolCtx::none("previous-instance");
+    ctx.session_id = Some(Arc::from(CHAT));
+    assert!(tool
+        .invoke(
+            json!({"action":"close_isolated","instance":"isolated","expected_epoch":epoch}),
+            ctx
+        )
+        .await
+        .is_err());
+    let reopened = call(&tool, json!({"action":"tabs"})).await;
+    let tabs: Value = serde_json::from_str(&reopened.result).unwrap();
+    assert_ne!(tabs["page_epoch"], *epoch);
+    assert_eq!(tabs["tabs"].as_array().unwrap().len(), 1);
+    assert!(call(&tool, json!({"action":"snapshot"}))
+        .await
+        .result
+        .contains("No login"));
+    browser.retire(CHAT).await.unwrap();
+    assert_eq!(
+        fs::read_dir(mounted(&isolated).join("tmp"))
+            .unwrap()
+            .count(),
+        0
+    );
+    let mut ctx = ToolCtx::none("deleted-chat");
+    ctx.session_id = Some(Arc::from(CHAT));
+    assert!(tool
+        .invoke(json!({"instance":"isolated","action":"tabs"}), ctx)
+        .await
+        .is_err());
+    browser.shutdown().await;
+    detach(&isolated, &scratch);
+    detach(&root, &main);
     fs::remove_dir_all(root).unwrap();
 }

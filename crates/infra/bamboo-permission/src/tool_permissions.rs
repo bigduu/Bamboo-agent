@@ -307,14 +307,42 @@ pub fn is_private_browser_file_input(tool_name: &str, args: &Value) -> bool {
 const MAX_BROWSER_FILE_BYTES: usize = 1024 * 1024;
 const MAX_BROWSER_FILE_BASE64: usize = MAX_BROWSER_FILE_BYTES.div_ceil(3) * 4;
 
+/// Isolated page epochs occupy the upper half of JavaScript's safe integers.
+/// Preserve the existing browser fingerprint grammar while separating grants.
+pub const ISOLATED_BROWSER_EPOCH: u64 = 1 << 52;
+
+/// Validate the destination before permission checks and again at dispatch.
+/// Never reinterpret a malformed isolated request as a workbench action.
+pub fn isolated_browser_request(args: &Value) -> Result<bool, PermissionError> {
+    let invalid =
+        || PermissionError::InvalidArguments("invalid browser instance or page epoch".into());
+    let isolated = match args.get("instance") {
+        None => false,
+        Some(Value::String(name)) if name == "isolated" => true,
+        _ => return Err(invalid()),
+    };
+    if isolated && args.get("profile_mode").is_some() {
+        return Err(invalid());
+    }
+    if let Some(epoch) = args.get("expected_epoch") {
+        let value = epoch.as_u64().ok_or_else(invalid)?;
+        if value >= 2 * ISOLATED_BROWSER_EPOCH || (value >= ISOLATED_BROWSER_EPOCH) != isolated {
+            return Err(invalid());
+        }
+    }
+    Ok(isolated)
+}
+
 /// Validate before a browser is opened or a grant is considered. The host
 /// repeats these checks because its stdio interface is an independent boundary.
 pub fn validate_browser_file_input(args: &Value) -> Result<(), PermissionError> {
     let invalid =
         || PermissionError::InvalidArguments("invalid browser in-memory file input".into());
     let object = args.as_object().ok_or_else(invalid)?;
+    isolated_browser_request(args)?;
     let allowed = [
         "action",
+        "instance",
         "selector",
         "filename",
         "mime_type",
@@ -890,9 +918,9 @@ pub fn check_permissions(
             )]))
         }
         "browser_eval" => {
-            if args.get("session_id").is_some() {
+            if args.get("session_id").is_some() || args.get("instance").is_some() {
                 return Err(PermissionError::InvalidArguments(
-                    "browser_eval session is bound to the current chat".into(),
+                    "browser_eval is bound to the current chat workbench".into(),
                 ));
             }
             let code = required_string_arg(args, "code")?;
@@ -904,7 +932,7 @@ pub fn check_permissions(
             let epoch = args
                 .get("expected_epoch")
                 .and_then(Value::as_u64)
-                .filter(|epoch| *epoch < (1_u64 << 53))
+                .filter(|epoch| *epoch < ISOLATED_BROWSER_EPOCH)
                 .ok_or_else(|| {
                     PermissionError::InvalidArguments(
                         "browser_eval requires a safe expected_epoch".into(),
@@ -947,13 +975,29 @@ pub fn check_permissions(
             )]))
         }
         "browser" => {
+            let isolated = isolated_browser_request(args)?;
             let action = required_string_arg(args, "action")?;
             if action != "set_file_input" && args.get("data_base64").is_some() {
                 return Err(PermissionError::InvalidArguments(
                     "browser file bytes require set_file_input".into(),
                 ));
             }
-            match action {
+            let mut permissions = match action {
+                "close_isolated" if isolated => {
+                    let epoch = args
+                        .get("expected_epoch")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| {
+                            PermissionError::InvalidArguments(
+                                "close_isolated requires expected_epoch".into(),
+                            )
+                        })?;
+                    Ok(Some(vec![PermissionContext::new(
+                        PermissionType::BrowserInteraction,
+                        format!("browser:{epoch}:close_isolated:instance"),
+                        "Close this chat's isolated browser",
+                    )]))
+                }
                 "navigate" => {
                     let raw = required_string_arg(args, "url")?;
                     let url = url::Url::parse(raw).map_err(|error| {
@@ -1062,7 +1106,10 @@ pub fn check_permissions(
                         )
                     })?;
                     if fields.keys().any(|key| {
-                        !matches!(key.as_str(), "action" | "selector" | "expected_epoch")
+                        !matches!(
+                            key.as_str(),
+                            "action" | "instance" | "selector" | "expected_epoch"
+                        )
                     }) {
                         return Err(PermissionError::InvalidArguments(
                             "browser download accepts only a CSS selector and expected_epoch"
@@ -1283,7 +1330,15 @@ pub fn check_permissions(
                 _ => Err(PermissionError::InvalidArguments(
                     "unknown browser action".into(),
                 )),
+            }?;
+            if isolated {
+                for context in permissions.iter_mut().flatten() {
+                    context
+                        .operation_description
+                        .insert_str(0, "Isolated browser · ");
+                }
             }
+            Ok(permissions)
         }
         "WebSearch" => {
             let query = required_string_arg(args, "query")?;
@@ -2043,6 +2098,53 @@ mod tests {
             json!({"code":"1","expected_epoch":17,"expected_url":"about:blank","session_id":"other"}),
         ] {
             assert!(check_permissions("browser_eval", &args).is_err(), "{args}");
+        }
+    }
+
+    #[test]
+    fn isolated_browser_permissions_reject_cross_instance_replay() {
+        let epoch = ISOLATED_BROWSER_EPOCH + 17;
+        for action in ["click", "close_isolated"] {
+            let request = json!({"instance":"isolated", "action":action,"selector":"#apply","expected_epoch":epoch});
+            let permissions = check_permissions("browser", &request).unwrap().unwrap();
+            assert_eq!(
+                permissions[0].permission_type,
+                PermissionType::BrowserInteraction
+            );
+            assert!(permissions[0]
+                .resource
+                .starts_with(&format!("browser:{epoch}:{action}:")));
+            assert!(permissions[0].operation_description.contains("Isolated"));
+            let mut workbench = request.clone();
+            workbench.as_object_mut().unwrap().remove("instance");
+            assert!(check_permissions("browser", &workbench).is_err());
+            let mut stale = request;
+            stale["expected_epoch"] = json!(17);
+            assert!(check_permissions("browser", &stale).is_err());
+        }
+        for request in [
+            json!({"instance":"isolated","code":"1","expected_epoch":17,"expected_url":"https://example.test/"}),
+            json!({"instance":null,"code":"1","expected_epoch":17,"expected_url":"about:blank"}),
+            json!({"code":"1","expected_epoch":epoch,"expected_url":"about:blank"}),
+        ] {
+            assert!(matches!(
+                check_permissions("browser_eval", &request),
+                Err(PermissionError::InvalidArguments(_))
+            ));
+        }
+        let url = "https://example.test/isolated";
+        let nav = json!({"instance":"isolated","action":"navigate","url":url});
+        let permission = check_permissions("browser", &nav).unwrap().unwrap();
+        assert_eq!(permission[0].permission_type, PermissionType::HttpRequest);
+        assert_eq!(permission[0].resource, url);
+        for invalid in [
+            json!({"instance":"other","action":"tabs"}),
+            json!({"instance":null,"action":"snapshot"}),
+            json!({"instance":"isolated","action":"tabs","profile_mode":"shared"}),
+            json!({"instance":"isolated","action":"close_isolated"}),
+            json!({"instance":"isolated","action":"navigate","url":"file:///private"}),
+        ] {
+            assert!(check_permissions("browser", &invalid).is_err());
         }
     }
 
