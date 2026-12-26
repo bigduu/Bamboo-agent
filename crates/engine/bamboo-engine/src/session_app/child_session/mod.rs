@@ -21,6 +21,7 @@ pub mod owned_tree;
 pub mod planner_artifact;
 pub(crate) mod result_projection;
 mod shared_workspace;
+pub(crate) mod team_review;
 mod terminal_wait;
 pub mod ticket_creator;
 

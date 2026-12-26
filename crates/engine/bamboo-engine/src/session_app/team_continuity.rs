@@ -35,7 +35,7 @@ pub(crate) fn starts_request(parent: &Session) -> bool {
     request_input(parent, &parent.messages).is_some_and(|msg| confirmed_input(parent, msg))
 }
 
-fn confirmed_input(parent: &Session, msg: &Message) -> bool {
+pub(crate) fn confirmed_input(parent: &Session, msg: &Message) -> bool {
     if msg
         .metadata
         .as_ref()

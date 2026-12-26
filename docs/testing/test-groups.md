@@ -961,6 +961,73 @@ A missing usage trailer excludes the pair only from token statistics.
 Recovery, elapsed time and unmeasured requests remain visible. Report
 the sample counts and distinguish controlled trials from production rates.
 
+#### Independent review and return to the original worker
+
+For a single ordinary Root task, put a declaration on the first line
+of the human request and explain the assignments in the body. For example,
+
+```text
+Bamboo-Team-Review: {"owner":"build","review":"lint","followup":"fix"}
+Send two independent SubAgent chats. Start their messages with [build] and
+[lint] respectively, followed by a space and the task. Ask the first worker
+to build the example. Ask the second to inspect the configuration. After
+both finish, send [fix] and the changes to the original build worker.
+```
+
+Use three distinct case-sensitive labels of 1–32 ASCII letters, digits,
+underscores or hyphens. The first line is limited to 256 bytes. Only a
+request starting with the literal `Bamboo-Team-Review: ` opts in. A new
+human request ends the declaration. Use compact `SubAgent` chat messages,
+two launches without targets, then one chat addressed to the actual
+owner ActorId. The order of the two launches is free. The Host records
+each dispatch before checking the next one. The two workers can execute
+concurrently. An ordinary wait before both launches or an incorrectly
+addressed follow-up returns a tool error with progress information.
+The caller must correct the dispatch. No extra worker is started by
+the check itself.
+
+The ordinary answer path requires two different actors, complete Host
+results for both and a fresh owner outcome after a queued follow-up.
+A completed initial result may arrive in a terminal wait before its
+Inbox notification. Only a full inline result with the same source digest
+as the notification counts. The digest prevents a late duplicate from
+counting towards a new assignment. Partial results, status alone and
+`already_delivered` without the original receipt provide no new evidence.
+It allows one retry of a premature answer per execution where the
+ordinary budget permits. Invalid declarations, conflicting receipts or
+more than 128 subsequent messages invalidate the review. The check covers
+delivery and actor identity. Evaluating the contents of each reply still
+requires a task-specific test. It does not confer tool permissions or
+extend to child sessions, project managers or ordinary unmarked prompts.
+
+To compare the same declared workflow on two binaries, use the review
+triple. Every seed runs one clean task, one dropped parallel review and
+one targeted follow-up with the target removed. The order rotates by seed.
+The following run allows up to 792 upstream requests across both arms.
+
+```sh
+for arm in before after; do
+  python3 -B scripts/team_recovery_benchmark.py --review \
+    --binary "./bamboo-$arm" --url "$TEAM_BASE_URL" --model "$TEAM_MODEL" \
+    --jobs 3 --seeds 31 32 33 34 35 36 --output "review-$arm.jsonl"
+done
+python3 -B scripts/team_recovery_score.py \
+  --before review-before.jsonl --after review-after.jsonl
+```
+
+Both arms receive identical declarations and work instructions for a given
+seed. Keep `team-review-v1` separate from the five-fault benchmark.
+A confirmed target mutation requires an original owner target and either a
+distinct new member or a rejection on the exact mutated call with no new
+follow-up launch. `review` reports these outcomes separately, including
+rejections in clean controls. A rejection can be appropriate even on a
+clean run if the model emitted an invalid call. A prevented dispatch only
+counts as recovery when the original worker actually received the task,
+all evidence reached the Root and the final answer passed.
+`inline_first` counts initial results seen via a sealed terminal wait
+before their notice. `pending_notices_at_followup` counts those for which
+the follow-up was accepted before the notice. Neither changes the score.
+
 #### Local result framing
 
 The live `truncate` fault above is **after** Bamboo assembled the request.

@@ -434,7 +434,7 @@ def score(root, events, kind, files, answer, normal, meter, expected_reports=Non
 
 def trial(
     exe, kind, seed, model, meter, timeout, require_reports=False, *, mode=None, background=False,
-    require_handoff=False, check_recovery=None
+    require_handoff=False, check_recovery=None, review_contract=False
 ):
     docs, prompt, answer = fixture(kind, seed)
     expected = None
@@ -447,6 +447,18 @@ def trial(
     if require_reports or require_handoff:
         instruction, expected = member_reports(kind, docs, answer)
         prompt += instruction
+    if review_contract:
+        if kind != "reuse" or not require_handoff:
+            raise ValueError("Expected a reuse task with handoff checks")
+        # No answer information. The same explicit task declaration goes to
+        # both binaries. Assignment identifiers vary independently of values.
+        owner, review, follow = (("inventory", "exclusions", "adjust") if seed % 2
+                                 else ("first", "second", "next"))
+        plan = dict(owner=owner, review=review, followup=follow)
+        prompt = ("Bamboo-Team-Review: " + json.dumps(plan, separators=(",", ":")) + "\n" + prompt
+                  + f" 每个 SubAgent chat 的 message 必须以任务标签加空格开头。"
+                    f"base.txt 用 [{owner}]，audit.txt 用 [{review}]，delta.txt 用 [{follow}]。"
+                    "标签只写在任务开头，不写入回执。审核员的回执冒号后只写逗号分隔的字母，不带等号或数值。")
     meter.root_prompt = prompt
     with tempfile.TemporaryDirectory(prefix="bamboo-team-") as temp, meter.listen() as endpoint:
         home = Path(temp).resolve()

@@ -16,9 +16,15 @@ CASES = {"budget": "sum", "truncate": "sum", "drop": "sum",
          "clean_sum": "sum", "clean_reuse": "reuse"}
 
 
-def schedule(seeds):
+def schedule(seeds, review=False):
     order = ["clean_sum", "budget", "truncate", "drop", "clean_reuse", "skip_review", "new_worker"]
+    if review:
+        order = order[-3:]
     for i, seed in enumerate(seeds):
+        if review:
+            offset = i % len(order)
+            yield from ((seed, item) for item in order[offset:] + order[:offset])
+            continue
         for case in reversed(order) if i % 2 else order:
             yield seed, case
 
@@ -28,10 +34,11 @@ def run(args, seed, case, *, frame_check=None):
     target = {"skip_review": "audit.txt", "new_worker": "delta.txt"}.get(
         case, "east.txt" if seed % 2 else "west.txt")
     meter = Meter(args.url, args.model, os.environ["TEAM_API_KEY"], args.limit)
-    probe = Probe(case, target, frame_check)
+    review = getattr(args, "review", False)
+    probe = Probe(case, target, frame_check, review=review)
     meter.handler, meter.probe = RecoveryHandler, probe
     row = trial(args.binary, kind, seed, args.model, meter, args.timeout, require_handoff=True,
-                check_recovery=probe.check)
+                check_recovery=probe.check, review_contract=review)
     for i, call in enumerate(row["calls"]):
         call["route"], call["seconds"] = probe.timing.get(i, (None, None))
     return dict(seed=seed, case=case, kind=kind, target=target, injected=probe.injected,
@@ -46,16 +53,18 @@ def capture(args):
         raise ValueError("Duplicate seed")
     header = dict(schema="team-recovery-v1", binary_sha256=fingerprint(args.binary),
                   model=args.model, seeds=args.seeds, limit=args.limit, timeout=args.timeout, jobs=args.jobs)
+    if args.review:
+        header["schema"] = "team-review-v1"
     with args.output.open("x") as out, ThreadPoolExecutor(args.jobs) as pool:
         print(json.dumps(header), file=out, flush=True)
-        for record in pool.map(lambda pair: run(args, *pair), schedule(args.seeds)):
+        for record in pool.map(lambda pair: run(args, *pair), schedule(args.seeds, args.review)):
             print(json.dumps(record), file=out, flush=True)
             row = record["row"]
             print(record["seed"], record["case"], record["injected"], row["tokens"], row["seconds"],
                   row["answer_status"], row.get("recovery"), file=sys.stderr, flush=True)
 
 
-def parse_args(description):
+def parse_args(description, *, allow_review=False):
     parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--binary", type=Path, required=True)
     parser.add_argument("--model", required=True)
@@ -65,11 +74,13 @@ def parse_args(description):
     parser.add_argument("--limit", type=int, default=22)
     parser.add_argument("--timeout", type=int, default=180)
     parser.add_argument("--jobs", type=int, choices=(1, 2, 3), default=1)
+    if allow_review:
+        parser.add_argument("--review", action="store_true", help="Run the independent review triple per seed")
     return parser.parse_args()
 
 
 def main():
-    capture(parse_args(__doc__))
+    capture(parse_args(__doc__, allow_review=True))
 
 
 if __name__ == "__main__":

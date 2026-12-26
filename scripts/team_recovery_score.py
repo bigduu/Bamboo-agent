@@ -13,7 +13,7 @@ def read(paths):
     for path in paths:
         with path.open() as source:
             meta = json.loads(next(source))
-            if meta.get("schema") != "team-recovery-v1":
+            if meta.get("schema") not in ("team-recovery-v1", "team-review-v1"):
                 raise ValueError("Invalid recovery capture schema")
             seeds = meta.pop("seeds")
             if not seeds or len(set(seeds)) != len(seeds):
@@ -21,7 +21,7 @@ def read(paths):
             if header is not None and meta != header:
                 raise ValueError("Inconsistent run configuration within an arm")
             header = meta
-            expected = set(schedule(seeds))
+            expected = set(schedule(seeds, meta["schema"] == "team-review-v1"))
             for line in source:
                 r = json.loads(line)
                 key = (r["seed"], r["case"])
@@ -87,9 +87,9 @@ def active_delta(row, control):
     return round(row["seconds"] - row["first_request_s"] - control["seconds"] + control["first_request_s"], 3)
 
 
-def aggregate(samples):
+def aggregate(samples, cases_to_score=CASES):
     result = {}
-    for case in CASES:
+    for case in cases_to_score:
         if case.startswith("clean_"):
             continue
         cases = [item for item in samples if item["case"] == case]
@@ -110,6 +110,26 @@ def aggregate(samples):
     return result
 
 
+def review_outcomes(rows):
+    """Count controls and confirmed faults separately, including incomplete recoveries."""
+    result = {}
+    for case in ("clean_reuse", "skip_review", "new_worker"):
+        records = [item for (_, name), item in rows.items() if name == case and (
+            case == "clean_reuse" or item["injected"] and item["row"].get("recovery", {}).get("exposed", True))]
+        proofs = [item["row"].get("recovery", {}) for item in records]
+        result[case] = dict(
+            trials=len(records), strict_success=sum(map(success, records)),
+            correct_answer=sum(r["row"]["correct"] for r in records),
+            missing_evidence=sum(not p for p in proofs),
+            trials_with_rejection=sum(bool(p.get("guard_errors")) for p in proofs),
+            rejections=sum(p.get("guard_errors", 0) for p in proofs),
+            extra_members=sum(p.get("launch_count", 0) > 2 for p in proofs),
+            incomplete_reports=sum(any(not ok for ok in p.get("reported", {}).values()) for p in proofs),
+            **{k: sum(p.get(k) is True for p in proofs)
+               for k in ("prevented", "redirected", "review_read", "original_followup")})
+    return result
+
+
 def compare(before, after):
     arms = {"before": read(before), "after": read(after)}
     (old, left), (new, right) = arms.values()
@@ -117,6 +137,12 @@ def compare(before, after):
             != {k: v for k, v in new.items() if k != "binary_sha256"}
             or left.keys() != right.keys() or any(left[k]["target"] != right[k]["target"] for k in left)):
         raise ValueError("Unmatched capture design")
+    review = old["schema"] == "team-review-v1"
+    faults = ("skip_review", "new_worker") if review else CASES
+
+    def summarize(samples):
+        return aggregate(samples, faults)
+
     output = {}
     for arm, (meta, rows) in arms.items():
         samples = list(observations(rows))
@@ -125,18 +151,20 @@ def compare(before, after):
                            successful_controls=sum(map(success, controls)), trials=len(rows),
                            known_tokens=sum(r["row"]["known_tokens"] or 0 for r in rows.values()),
                            missing_usage=sum(usage(r["row"]) is None for r in rows.values()),
-                           by_fault=aggregate(samples),
-                           valid_control=aggregate([s for s in samples if s["control_success"]]),
-                           recovered_cost=aggregate([s for s in samples if s["control_success"] and s["recovered"]]),
+                           by_fault=summarize(samples),
+                           valid_control=summarize([s for s in samples if s["control_success"]]),
+                           recovered_cost=summarize([s for s in samples if s["control_success"] and s["recovered"]]),
                            samples=samples)
+        if review:
+            output[arm]["review"] = review_outcomes(rows)
     common = {(r["seed"], r["case"]) for r in output["before"]["samples"] if r["exposed"]}
     common &= {(r["seed"], r["case"]) for r in output["after"]["samples"] if r["exposed"]}
     healthy = common.copy()
     for arm in output.values():
         healthy &= {(s["seed"], s["case"]) for s in arm["samples"] if s["control_success"]}
     for arm in output.values():
-        arm["paired"] = aggregate([s for s in arm["samples"] if (s["seed"], s["case"]) in common])
-        arm["paired_valid_control"] = aggregate([s for s in arm["samples"] if (s["seed"], s["case"]) in healthy])
+        arm["paired"] = summarize([s for s in arm["samples"] if (s["seed"], s["case"]) in common])
+        arm["paired_valid_control"] = summarize([s for s in arm["samples"] if (s["seed"], s["case"]) in healthy])
     return output
 
 

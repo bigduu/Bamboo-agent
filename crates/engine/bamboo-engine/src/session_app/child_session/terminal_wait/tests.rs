@@ -319,3 +319,21 @@ fn batch_position_uses_the_launch_pair_even_when_receipts_arrive_out_of_order() 
         assert_eq!(batch_position(&copy, &actor), None, "{case}");
     }
 }
+
+#[test]
+fn an_inline_completion_shares_the_notices_source_key_only_for_a_declared_review() {
+    let (mut parent, child) = fixture("WEST_OK 170");
+    assert!(current(&parent, &child)
+        .unwrap()
+        .get("child_completion_source_sha256")
+        .is_none());
+    parent.messages[0].content =
+        "Bamboo-Team-Review: {\"owner\":\"west\",\"review\":\"audit\",\"followup\":\"fix\"}\nCompare bills.".into();
+    let source = ChildCompletionSource::from_committed_session(&child).unwrap();
+    let row = current(&parent, &child).unwrap();
+    assert_eq!(row["untrusted_text"], "WEST_OK 170");
+    assert_eq!(
+        row["child_completion_source_sha256"],
+        hex::encode(Sha256::digest(serde_json::to_vec(&source).unwrap()))
+    );
+}

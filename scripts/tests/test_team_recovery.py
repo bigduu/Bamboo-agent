@@ -8,8 +8,8 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from team_recovery_benchmark import schedule
-from team_recovery_probe import Probe, chunks, delivery, last_read, mutate_dispatch, pack, tool_delivered
-from team_recovery_score import aggregate, frame_summary, observations, read, usage
+from team_recovery_probe import Probe, chunks, delivery, inline_summary, last_read, mutate_dispatch, pack, tool_delivered
+from team_recovery_score import aggregate, compare, frame_summary, observations, read, usage
 sys.path.pop(0)
 
 
@@ -156,6 +156,72 @@ class RecoveryTests(unittest.TestCase):
             path.write_text("\n".join(map(json.dumps, lines[:-1])))
             with self.assertRaisesRegex(ValueError, "Incomplete frame"):
                 frame_summary(path)
+
+    def test_review_rejection_needs_the_mutated_id_the_owner_and_no_new_launch(self):
+        parts = [delta(0, "SubAgent", '{"target":"owner","message":"[fix] '),
+                 delta(0, "", 'read delta.txt"}')]
+        for part, fragment in zip(parts, ["id-", "2"]):
+            part["choices"][0]["delta"]["tool_calls"][0]["id"] = fragment
+        probe = Probe("new_worker", "delta.txt", review=True)
+        probe.rerouted = mutate_dispatch(parts, "new_worker", probe)
+        rejected = [dict(tool_call_id="id-2")]
+        self.assertTrue(probe.prevented_dispatch("owner", None, rejected))
+        self.assertFalse(probe.prevented_dispatch("other", None, rejected))
+        self.assertFalse(probe.prevented_dispatch("owner", "extra", rejected))
+        self.assertFalse(probe.prevented_dispatch("owner", None, [dict(tool_call_id="id-3")]))
+        probe.review = False
+        self.assertFalse(probe.prevented_dispatch("owner", None, rejected))
+
+    def test_wait_delivery_timing_is_distinct_from_later_notification(self):
+        def pair(cid, args, result):
+            return [call("SubAgent", args, cid),
+                    dict(role="tool", metadata={"tool_name": "SubAgent"}, tool_success=True,
+                         tool_call_id=cid, content=json.dumps(result))]
+        start = pair("start", dict(message="[build] task"),
+                     dict(actor_id="A", observed_status="running_in_background"))
+        reply = dict(target="A", status="completed", message_id="m", child_completion_source_sha256="a"*64,
+                     untrusted_text="read item")
+        wait = pair("read", dict(intent="wait", target="A"), dict(status="no_active_children", results=[reply]))
+        follow = pair("next", dict(message="[fix] task", target="A"),
+                      dict(actor_id="A", observed_status="queued", delivery_message_id="d"))
+        notice = [dict(role="user", metadata=dict(runtime_kind="child_completion_resume", child_status="completed",
+                                                  child_session_id="A", child_final_response_included=True))]
+        self.assertEqual(inline_summary(start+wait+follow+notice),
+                         dict(inline_first=1, pending_notices_at_followup=1))
+        self.assertEqual(inline_summary(start+wait+notice+follow)["pending_notices_at_followup"], 0)
+        self.assertEqual(inline_summary(start+notice+wait+follow)["inline_first"], 0)
+        self.assertEqual(inline_summary(wait+follow)["inline_first"], 0)
+
+    def test_review_triples_separate_prevention_controls_and_end_to_end_recovery(self):
+        order = list(schedule([1, 2, 3], review=True))
+        self.assertEqual(len(set(order)), 9)
+        self.assertEqual([name for _, name in order[::3]], ["clean_reuse", "skip_review", "new_worker"])
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "cases.jsonl"
+            lines = [dict(schema="team-review-v1", seeds=[1], model="model")]
+            for seed, case in schedule([1], review=True):
+                item = record(case, verified=case != "new_worker")
+                item["kind"] = "reuse"
+                item["row"]["known_tokens"] = item["row"]["tokens"]
+                item["row"]["recovery"].update(
+                    prevented=case == "new_worker", guard_errors=int(case != "skip_review"),
+                    original_followup=True, review_read=True, launch_count=2)
+                lines.append(item)
+            path.write_text("\n".join(map(json.dumps, lines)))
+            report = compare([path], [path])["before"]
+            self.assertEqual(set(report["by_fault"]), {"skip_review", "new_worker"})
+            self.assertEqual(report["review"]["new_worker"]["prevented"], 1)
+            self.assertEqual(report["review"]["new_worker"]["strict_success"], 0)
+            self.assertEqual(report["review"]["clean_reuse"]["trials_with_rejection"], 1)
+            self.assertEqual(report["paired"]["new_worker"]["answer_only"], 1)
+            other = Path(d) / "other.jsonl"
+            lines[-1]["target"] = "other"
+            other.write_text("\n".join(map(json.dumps, lines)))
+            with self.assertRaisesRegex(ValueError, "Unmatched"):
+                compare([path], [other])
+            path.write_text("\n".join(map(json.dumps, lines[:-1])))
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                read([path])
 
     def test_schedule_and_completeness(self):
         self.assertEqual(len(set(schedule([1, 2]))), 14)

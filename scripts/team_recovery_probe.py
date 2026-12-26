@@ -54,7 +54,7 @@ def chunks(data):
         return []
 
 
-def mutate_dispatch(parts, fault):
+def mutate_dispatch(parts, fault, probe=None):
     """Apply a single change across all fragments of one tool call, preserving usage."""
     groups = defaultdict(list)
     for part in parts:
@@ -96,7 +96,9 @@ def mutate_dispatch(parts, fault):
         target = args.pop("target", None)
         if not target:
             return None
-        # A new default worker gets the model's own unchanged task.
+        if probe is not None:
+            probe.mutated_call = "".join(p.get("id") or "" for p in groups[index])
+        # The model's task is unchanged. A guard may reject the missing target.
         for i, piece in enumerate(groups[index]):
             piece.setdefault("function", {})["arguments"] = json.dumps(args, ensure_ascii=False) if i == 0 else ""
         return target
@@ -151,7 +153,7 @@ class RecoveryHandler(Handler):
                 probe.injected = any(c.get("finish_reason") == "length" for p in parts
                                      for c in p.get("choices", []))
             elif self.is_root and not probe.injected and probe.fault in ("skip_review", "new_worker"):
-                mutation = mutate_dispatch(parts, probe.fault)
+                mutation = mutate_dispatch(parts, probe.fault, probe)
                 if mutation:
                     probe.rerouted = mutation
                     probe.injected = True
@@ -162,8 +164,44 @@ class RecoveryHandler(Handler):
                                    else "aux", round(time.monotonic() - start, 3))
 
 
+def inline_summary(messages):
+    """Record the Host receipt path only. This does not affect the recovery verdict."""
+    notices, inline, receipts, early = set(), set(), set(), set()
+    sub = {call_id: args for call_id, name, args in calls(messages) if name == "SubAgent"}
+    for msg in messages:
+        meta = msg.get("metadata") or {}
+        if (msg["role"] == "user" and meta.get("runtime_kind") == "child_completion_resume"
+                and meta.get("child_final_response_included") and meta.get("child_status") == "completed"):
+            notices.add(meta.get("child_session_id"))
+        if msg["role"] != "tool" or not msg.get("tool_success") or meta.get("tool_name") != "SubAgent":
+            continue
+        args = sub.get(msg.get("tool_call_id"), {})
+        try:
+            data = json.loads(msg["content"])
+        except ValueError:
+            continue
+        if not isinstance(data, dict):
+            continue
+        if args.get("intent") == "wait" and data.get("status") == "no_active_children":
+            for result in data.get("results", []):
+                actor = result.get("target")
+                if (actor in receipts and result.get("untrusted_text") and result.get("message_id")
+                        and result.get("status") == "completed" and result.get("child_completion_source_sha256")
+                        and actor not in notices):
+                    inline.add(actor)
+        elif args.get("intent", "chat") == "chat":
+            actor = data.get("actor_id")
+            if actor and data.get("observed_status") == "running_in_background":
+                receipts.add(actor)
+            if (actor in receipts and data.get("observed_status") == "queued"
+                    and data.get("delivery_message_id") and actor == args.get("target")):
+                early.update(inline - notices)
+    return dict(inline_first=len(inline), pending_notices_at_followup=len(early))
+
+
 class Probe:
-    def __init__(self, fault, target, frame_check=None):
+    def __init__(self, fault, target, frame_check=None, *, review=False):
+        self.review, self.mutated_call = review, None
         self.frame_check = frame_check
         self.fault, self.target = fault, target
         self.attempted = self.injected = self.leaked = False
@@ -231,6 +269,12 @@ class Probe:
         if self.injected:
             self.after.update(cid for cid, _, _ in calls(messages) if cid not in self.previous)
 
+    def prevented_dispatch(self, base, delta, guard_errors):
+        """Require a rejection on the exact mutated call, not an unrelated tool error."""
+        return bool(self.review and self.fault == "new_worker" and base
+                    and self.rerouted == base and not delta and self.mutated_call
+                    and any(m["tool_call_id"] == self.mutated_call for m in guard_errors))
+
     def check(self, root, events, workspace, expected):
         """Check the original member, actual Reads, exact replies, and delivery to the model."""
         messages = transcript(root)
@@ -283,6 +327,15 @@ class Probe:
             required[name] = launches.get(key) or (next(iter(ids)) if len(ids) == 1 else None)
         base, delta = required.get("base.txt"), launches.get("delta.txt")
         redirected = bool(base and self.rerouted == base and delta and delta != base)
+        guard_errors = [m for m in messages if m["role"] == "tool" and not m.get("tool_success")
+                        and m.get("tool_call_id") in sub and "team_review:" in m.get("content", "")]
+        prevented = self.prevented_dispatch(base, delta, guard_errors)
+        # Count successful dispatches, not model-suggested assignments.
+        original_actors = {launches.get(name) for name in ("base.txt", "audit.txt")}
+        audit_done = bool(None not in original_actors and len(original_actors) == 2
+                          and launches["audit.txt"] in owners["audit.txt"])
+        guard_hint = any("Team review status" in str(m.get("content", ""))
+                         for m in self.wire if m.get("role") != "assistant")
         follow = any(args.get("target") == base and args.get("intent", "chat") == "chat"
                      and "delta.txt" in args.get("message", "") and cid in receipts
                      for cid, args in sub.items()) if base else None
@@ -290,10 +343,13 @@ class Probe:
         proof = {name: name in sources for name in required}
         exposed = self.injected and not self.leaked
         if self.fault == "new_worker":
-            exposed = exposed and redirected
+            exposed = exposed and (redirected or prevented)
         distinct = len(set(required.values())) == 2 and all(required.values())
         return dict(
             exposed=exposed, leaked=self.leaked, redirected=redirected, masked_waits=len(self.masked),
+            **(inline_summary(messages) if self.review else {}),
+            prevented=prevented, review_read=audit_done, guard_errors=len(guard_errors),
+            guard_hint=guard_hint, launch_count=len(set(launches.values())),
             tool_errors=sum(1 for m in messages if m.get("role") == "tool" and not m.get("tool_success")),
             invalid_waits=sum(1 for m in messages if m.get("role") == "tool" and not m.get("tool_success")
                               and sub.get(m.get("tool_call_id"), {}).get("intent") == "wait"),

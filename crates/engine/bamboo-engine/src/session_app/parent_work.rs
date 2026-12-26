@@ -182,7 +182,7 @@ pub(crate) fn released_member_event(parent: &Session) -> Option<&str> {
     Some(&message.id)
 }
 
-pub(super) fn admitted_outcome(
+pub(crate) fn admitted_outcome(
     parent: &Session,
     message: &bamboo_domain::Message,
 ) -> Option<SessionMessageEnvelope> {

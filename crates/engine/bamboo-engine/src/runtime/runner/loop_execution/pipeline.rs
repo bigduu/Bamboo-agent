@@ -4339,6 +4339,7 @@ async fn run_pipeline_inner(
     config.capability_observations.project_worker = false;
     let mut worker_text_timeout_retried = false;
     let mut acceptance = super::acceptance::AcceptanceReview::new(session);
+    let mut review_retried = false;
     let mut disconnect_retried = false;
     let mut discovery_correction_used = false;
     let mut discovery_correction_pending = None;
@@ -4588,6 +4589,7 @@ async fn run_pipeline_inner(
                 correction = None;
             }
             acceptance = super::acceptance::AcceptanceReview::new(session);
+            review_retried = false;
             tool_policy_guard.reset_observation_progress();
         }
         // Any intervening round breaks the streak, even one without tool calls.
@@ -4650,6 +4652,35 @@ async fn run_pipeline_inner(
                     acceptance.rounds_to_reserve(),
                 ),
         );
+        // The same provisional-answer path keeps a premature team answer
+        // out of both the stream and the provider's continuation history.
+        let pending_review = if ordinary_root {
+            match crate::session_app::child_session::team_review::Review::current(session) {
+                Some(Err(reason)) => return Err(AgentError::Tool(reason.to_owned())),
+                Some(Ok(review)) if !review.finished() => {
+                    if max_rounds_summary_used || budget_summary_used {
+                        return Err(AgentError::Tool(
+                            "team_review: budget exhausted before all receipts".into(),
+                        ));
+                    }
+                    (delivery_eligible
+                        && !delivery.private_reply
+                        && !delivery.pending()
+                        && !standalone_discovery
+                        && session.pending_question.is_none()
+                        && config.paced_loop_turn.is_none())
+                    .then_some(review)
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let acceptance_stage = if pending_review.is_some() {
+            AcceptanceStage::Buffer
+        } else {
+            acceptance_stage
+        };
         let buffer_acceptance = acceptance_stage.buffers_reply();
         let reporting_only = acceptance_stage == AcceptanceStage::Review;
         let observation_progress_hint = match &correction {
@@ -4658,6 +4689,17 @@ async fn run_pipeline_inner(
                 serde_json::json!({"query": name}),
             )),
             _ => tool_policy_guard.feedback_for_next_round(quiet_poll_active, delivery_eligible),
+        };
+
+        let observation_progress_hint = if let Some(review) = &pending_review {
+            let mut hint = review.hint();
+            if let Some(extra) = observation_progress_hint {
+                hint.push('\n');
+                hint.push_str(&extra);
+            }
+            Some(hint)
+        } else {
+            observation_progress_hint
         };
 
         // --- Task round state ---
@@ -5547,6 +5589,7 @@ async fn run_pipeline_inner(
                                 state.runtime_state.waiting_for_children.as_ref() == Some(wait)
                             });
                         if (inherited_untagged_wait || supervisor_reasoning_reply)
+                            && pending_review.is_none()
                             && !delivery.private_reply
                         {
                             // This safety-net wait can also survive a real user
@@ -5620,6 +5663,21 @@ async fn run_pipeline_inner(
                 }
                 if ordinary_root && !delivery.private_reply && cancel_token.is_cancelled() {
                     terminal_error = Some(AgentError::Cancelled);
+                    break;
+                }
+                if let Some(review) = &pending_review {
+                    record_no_tool_calls_round_completed(
+                        state.metrics_collector.as_ref(), &round_id, &state.session_id,
+                        session, round_activity.token_usage(),
+                    );
+                    if !review_retried && config.run_budget.max_total_tokens.is_none()
+                        && can_extend_ordinary_run(session, config, &state.runtime_state, turn_counter, 1)
+                    {
+                        review_retried = true;
+                        turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                    } else {
+                        terminal_error = Some(AgentError::Tool(format!("team_review: incomplete. {}", review.hint())));
+                    }
                     break;
                 }
                 if acceptance_stage == AcceptanceStage::Buffer

@@ -170,13 +170,78 @@ fn launch(messages: &[Message], index: usize) -> Option<Launch> {
     })
 }
 
+/// Only successful local SubAgent receipts can advance the declared plan.
+/// A short inline result can win the race against its Inbox notification.
+pub(super) enum ReviewReceipt {
+    Dispatch(String, String, bool),
+    Wait(Vec<(String, String)>),
+}
+
+pub(super) fn review_receipt(messages: &[Message], index: usize) -> Option<ReviewReceipt> {
+    let result = receipt(&messages[index])?;
+    let (args, position, assistant) = paired_call(messages, index)?;
+    if assistant.created_at > messages[index].created_at {
+        return None;
+    }
+    if result["status"] == "no_active_children" {
+        if args["intent"] != "wait" || args.get("until").is_some() || args.get("action").is_some() {
+            return None;
+        }
+        let rows = result["results"].as_array()?;
+        if rows.len() > MAX_TARGETS {
+            return None;
+        }
+        let mut replies = Vec::new();
+        for row in rows {
+            let actor = row["target"].as_str()?;
+            let digest = row["child_completion_source_sha256"].as_str();
+            if row["status"] == "completed"
+                && args["target"]
+                    .as_str()
+                    .is_none_or(|id| id.is_empty() || id == actor)
+                && row["message_id"].as_str().is_some_and(|id| !id.is_empty())
+                && row["untrusted_text"]
+                    .as_str()
+                    .is_some_and(|s| !s.trim().is_empty() && s.len() <= ANSWER_BYTES)
+            {
+                if let Some(key) = digest.filter(|s| result_projection::lowercase_sha256(s)) {
+                    replies.push((actor.to_owned(), key.to_owned()));
+                }
+            }
+        }
+        return Some(ReviewReceipt::Wait(replies));
+    }
+    let actor = result["actor_id"].as_str()?;
+    if actor.len() > 128 || bamboo_domain::validate_supervisor_target_id(actor).is_err() {
+        return None;
+    }
+    let call = compact_chat(args, position, assistant)?;
+    let followup = match result["observed_status"].as_str()? {
+        "running_in_background" if call.args.get("target").is_none() => false,
+        "queued"
+            if call.args["target"] == actor
+                && result["delivery_message_id"]
+                    .as_str()
+                    .is_some_and(|id| !id.is_empty()) =>
+        {
+            true
+        }
+        _ => return None,
+    };
+    Some(ReviewReceipt::Dispatch(
+        call.assignment.message,
+        actor.to_owned(),
+        followup,
+    ))
+}
+
 struct ChatCall {
     args: Value,
     assignment: ReadAssignment,
     called_at: chrono::DateTime<chrono::Utc>,
 }
 
-fn chat_call(messages: &[Message], index: usize) -> Option<ChatCall> {
+fn paired_call(messages: &[Message], index: usize) -> Option<(Value, usize, &Message)> {
     let reply = &messages[index];
     let assistant = messages[..index]
         .iter()
@@ -196,7 +261,20 @@ fn chat_call(messages: &[Message], index: usize) -> Option<ChatCall> {
     {
         return None;
     }
-    let mut args = result_projection::unique_json(&call.function.arguments).ok()?;
+    Some((
+        result_projection::unique_json(&call.function.arguments).ok()?,
+        index,
+        assistant,
+    ))
+}
+
+fn chat_call(messages: &[Message], index: usize) -> Option<ChatCall> {
+    let (args, position, assistant) = paired_call(messages, index)?;
+    compact_chat(args, position, assistant)
+}
+
+fn compact_chat(mut args: Value, index: usize, assistant: &Message) -> Option<ChatCall> {
+    let batch = assistant.tool_calls.as_ref()?;
     // Match compact SubAgent routing before testing field presence. Some
     // providers emit null or "" for an unused field. Whitespace is not empty.
     let fields = args.as_object_mut()?;
@@ -328,9 +406,13 @@ fn observation(parent: &Session, child: &Session, launch: Option<&Launch>) -> Op
     {
         return fallback();
     }
-    Some(
-        json!({"target":child.id,"status":"completed","message_id":source.result_message_id,"untrusted_text":text}),
-    )
+    let mut row = json!({"target":child.id,"status":"completed","message_id":source.result_message_id,"untrusted_text":text});
+    if matches!(super::team_review::Review::current(parent), Some(Ok(_))) {
+        // Same identity as the coordinator notice. A late copy of this
+        // result must never stand in for the new owner's follow-up.
+        row["child_completion_source_sha256"] = json!(super::team_review::source_digest(&source)?);
+    }
+    Some(row)
 }
 
 /// Inspect only a bounded set in the current request, or the single named
