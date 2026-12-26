@@ -397,6 +397,83 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn bulk_checks_duplicates_then_all_values_before_secret_actions() {
+        let _serial = encryption_test_lock().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let invalid = serde_json::json!({
+            "name": "TOKEN", "secret": true,
+            "credential_change": {"action": "replace", "value": " "}
+        });
+        for (name, value, expected) in [
+            (
+                "TOKEN",
+                "****",
+                "Duplicate environment variable name: 'TOKEN'",
+            ),
+            (
+                "OTHER",
+                "****",
+                "environment variable value must not be a mask",
+            ),
+            (
+                "OTHER",
+                "ok",
+                "environment credential replace requires a nonempty value",
+            ),
+        ] {
+            let req = serde_json::from_value(serde_json::json!({
+                "expected_revision": 0,
+                "entries": [invalid, {"name": name, "value": value}]
+            }))
+            .unwrap();
+            let result = replace_env_vars(state.clone(), web::Json(req)).await;
+            assert!(matches!(result, Err(AppError::BadRequest(msg)) if msg == expected));
+        }
+    }
+
+    #[actix_web::test]
+    async fn bulk_accepts_legacy_whitespace_and_clears_only_on_empty_value() {
+        let _serial = encryption_test_lock().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let app = test::init_service(
+            App::new()
+                .app_data(state)
+                .route("/env-vars", web::put().to(replace_env_vars))
+                .route("/env-vars/{name}", web::delete().to(delete_env_var)),
+        )
+        .await;
+        for (revision, value, configured) in [(0, " ", true), (1, "", false)] {
+            let body: serde_json::Value = test::call_and_read_body_json(
+                &app,
+                test::TestRequest::put()
+                    .uri("/env-vars")
+                    .set_json(serde_json::json!({
+                        "expected_revision": revision,
+                        "entries": [{"name": "TOKEN", "secret": true, "value": value}]
+                    }))
+                    .to_request(),
+            )
+            .await;
+            assert_eq!(body["revision"], revision + 1);
+            assert_eq!(body["section"]["revision"], revision + 1);
+            assert_eq!(body["entries"][0]["configured"], configured);
+            assert!(body["entries"][0].get("value").is_none());
+        }
+        let deleted: serde_json::Value = test::call_and_read_body_json(
+            &app,
+            test::TestRequest::delete()
+                .uri("/env-vars/TOKEN?expected_revision=2")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(deleted["revision"], 3);
+        assert_eq!(deleted["section"]["revision"], 3);
+        assert_eq!(deleted["entries"], serde_json::json!([]));
+    }
+
+    #[actix_web::test]
     async fn api_redacts_secret_rejects_masks_and_returns_stale_cas_as_conflict() {
         let _serial = encryption_test_lock().lock().await;
         let dir = tempfile::tempdir().unwrap();
