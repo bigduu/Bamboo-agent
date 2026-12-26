@@ -6910,6 +6910,99 @@ impl bamboo_agent_core::ToolExecutor for ScopedGuidance {
 }
 
 #[test]
+fn task_capabilities_only_move_for_a_current_root_plan_on_sticky_openai() {
+    use bamboo_domain::CapabilityLoadingMode::{LegacyFullCatalog, Progressive, StickyFallback};
+
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let root = Session::new("plan-owner", "test-model");
+    let catalog = [provider_visible_schema(
+        "Task",
+        "task",
+        serde_json::json!({}),
+    )];
+    let discovery = [bamboo_domain::discovery_control_fallback_schema()];
+    let placement =
+        |mut session: Session, provider: &str, permission, mode, wire: &[ToolSchema]| {
+            let now = chrono::Utc::now();
+            session.set_task_list(TaskList {
+                session_id: session.id.clone(),
+                created_at: now,
+                updated_at: now,
+                title: "Plan".into(),
+                items: vec![TaskItem {
+                    id: "step".into(),
+                    ..Default::default()
+                }],
+            });
+            session.add_message(Message::user("visible request"));
+            let prepared = prefix_context(session.messages.clone());
+            let mut config = test_config("system");
+            config.provider_type = Some(provider.into());
+            config.permission_mode = permission;
+            config.capability_observations.max_spawn_depth = Some(2);
+            let envelope = super::build_request_envelope_reconciled_for_loading_mode(
+                &mut session,
+                &prepared,
+                &config,
+                &catalog,
+                wire,
+                "test-model",
+                mode,
+                None,
+                false,
+                Some("[Team scheduling] current suggestion"),
+            );
+            let messages = envelope.ir.flatten();
+            let index = |needle: &str| {
+                messages
+                    .iter()
+                    .position(|m| m.content.contains(needle))
+                    .unwrap()
+            };
+            let guide = index("Current Session capabilities: ");
+            let user = index("visible request");
+            let advice = index("[Team scheduling] current suggestion");
+            assert!(advice > user);
+            (
+                guide > advice,
+                messages[guide].content.contains("expected_version"),
+            )
+        };
+    assert_eq!(
+        placement(root.clone(), "openai", None, StickyFallback, &catalog),
+        (true, true)
+    );
+    assert_eq!(
+        placement(root.clone(), "openai", None, StickyFallback, &discovery),
+        (false, false)
+    );
+    assert_eq!(
+        placement(
+            root.clone(),
+            "openai",
+            Some(bamboo_domain::PermissionMode::Plan),
+            StickyFallback,
+            &catalog
+        ),
+        (false, false)
+    );
+    assert!(!placement(root.clone(), "openai", None, Progressive, &catalog).0);
+    assert_eq!(
+        placement(root.clone(), "openai", None, LegacyFullCatalog, &catalog),
+        (false, true)
+    );
+    assert_eq!(
+        placement(root.clone(), "copilot", None, StickyFallback, &catalog),
+        (false, true)
+    );
+    let child = Session::new_child_of("child", &root, "test-model", "Worker");
+    assert_eq!(
+        placement(child, "openai", None, StickyFallback, &catalog),
+        (false, true)
+    );
+}
+
+#[test]
 fn team_followups_respect_compression_discovery_and_route_changes() {
     use bamboo_domain::CapabilityLoadingMode::StickyFallback;
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
