@@ -40,6 +40,21 @@ def record(case, **kwargs):
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_late_stream_cannot_replace_the_final_ack_or_supply_a_missing_one(self):
+        probe = Probe("drop", "east.txt")
+        frame = lambda text: [dict(choices=[dict(index=0, delta=dict(content=text))])]
+        probe.root_turn([], 1)
+        self.assertTrue(probe.capture_receipt(frame("old"), 1))
+        probe.root_turn([dict(role="user", content="current")], 4)
+        self.assertEqual(probe.raw_answer, "")
+        self.assertFalse(probe.capture_receipt(frame("wrong"), 2))
+        self.assertEqual(probe.raw_answer, "")
+        self.assertTrue(probe.capture_receipt(frame("current"), 4))
+        probe.root_turn([], 3)
+        self.assertFalse(probe.capture_receipt(frame("late"), 3))
+        self.assertEqual(probe.wire[0]["content"], probe.raw_answer)
+        self.assertEqual(probe.late_root_streams, 2)
+
     def test_redelivery_needs_the_exact_faulted_copy_and_a_matching_wire_receipt(self):
         def notice(actor, code):
             text = (f"Runtime notification: child session \x60{actor}\x60 finished.\n\n"

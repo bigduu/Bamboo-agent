@@ -130,8 +130,9 @@ class RecoveryHandler(Handler):
         self.is_root = root_notices(msg, meter.root_prompt) is not None
         self.capped = False
         if self.is_root:
-            if probe.alter_notice(msg["messages"]):
-                body = json.dumps(msg, ensure_ascii=False).encode()
+            with meter.lock:
+                if probe.alter_notice(msg["messages"]):
+                    body = json.dumps(msg, ensure_ascii=False).encode()
         elif (probe.fault == "budget" and msg.get("tools")
               and last_read(msg["messages"]) == probe.target):
             with meter.lock:
@@ -162,24 +163,25 @@ class RecoveryHandler(Handler):
         self.monitor = bytearray() if name and TASK.fullmatch(name) else None
         start = time.monotonic()
         if self.is_root:
-            probe.root_turn(message["messages"])
+            with meter.lock:
+                probe.root_turn(message["messages"], index)
         super().forward(index, message, body)
         if self.monitor:
             with meter.lock:
                 probe.member_streams[name].append(digest(stream_text(chunks(self.monitor)).strip()))
         if self.buffer is not None and self.buffer:
             parts = chunks(self.buffer)
-            if self.is_root:
-                probe.capture_receipt(parts)
-            if self.capped:
-                probe.injected = any(c.get("finish_reason") == "length" for p in parts
-                                     for c in p.get("choices", []))
-            elif self.is_root and not probe.injected and probe.fault in ("skip_review", "new_worker"):
-                mutation = mutate_dispatch(parts, probe.fault, probe)
-                if mutation:
-                    probe.rerouted = mutation
-                    probe.injected = True
-                    self.buffer = pack(parts)
+            with meter.lock:
+                if self.capped:
+                    probe.injected = any(c.get("finish_reason") == "length" for p in parts
+                                         for c in p.get("choices", []))
+                elif self.is_root and probe.capture_receipt(parts, index):
+                    if not probe.injected and probe.fault in ("skip_review", "new_worker"):
+                        mutation = mutate_dispatch(parts, probe.fault, probe)
+                        if mutation:
+                            probe.rerouted = mutation
+                            probe.injected = True
+                            self.buffer = pack(parts)
             self.wfile.write(self.buffer)
         with meter.lock:
             probe.timing[index] = ("root" if self.is_root else "child" if message.get("tools")
@@ -236,6 +238,8 @@ class Probe:
         self.masked = set()
         self.after = set()
         self.raw_answer = ""
+        self.root_index = -1
+        self.late_root_streams = 0
         self.member_streams = defaultdict(list)
         self.fault_turns = 0
         self.retained_original = None
@@ -297,7 +301,13 @@ class Probe:
             return True
         return changed
 
-    def root_turn(self, messages):
+    def root_turn(self, messages, index=None):
+        if index is None:
+            index = self.root_index + 1
+        if index <= self.root_index:
+            return
+        self.root_index = index
+        self.raw_answer = ""
         # Kept in memory only, for checking the final model request against the saved transcript.
         self.previous_notices.update(digest(m["content"]) for m in self.wire
                                      if m.get("role") == "user" and isinstance(m.get("content"), str)
@@ -309,9 +319,14 @@ class Probe:
             self.fault_turns += 1
             self.after.update(cid for cid, _, _ in calls(messages) if cid not in self.previous)
 
-    def capture_receipt(self, parts):
-        # Never export provider text. Confirmations must be present in the real SSE stream.
+    def capture_receipt(self, parts, index):
+        # A canceled request can finish after its replacement. Only the
+        # current request can provide its own ACK or carry a new fault.
+        if index != self.root_index:
+            self.late_root_streams += 1
+            return False
         self.raw_answer = stream_text(parts)
+        return True
 
     def prevented_dispatch(self, base, delta, guard_errors):
         """Require a rejection on the exact mutated call, not an unrelated tool error."""
@@ -405,7 +420,7 @@ class Probe:
                        if k in expected and streams},
             raw_attempts={k: [s == digest(expected[k]) for s in streams] for k, streams in self.member_streams.items()
                           if k in expected and streams},
-            retained_original=self.retained_original,
+            retained_original=self.retained_original, late_root_streams=self.late_root_streams,
             formats={k: formats[k, actor] for k, actor in required.items() if (k, actor) in formats},
             assignments=assignments,
             validated_notices=sum((m.get("metadata") or {}).get("child_report_validated") is True
