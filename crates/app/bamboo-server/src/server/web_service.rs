@@ -1,49 +1,17 @@
 use std::path::PathBuf;
 
-use actix_files as fs;
-use actix_web::dev::{ServiceFactory, ServiceRequest, ServiceResponse};
 use actix_web::{web, App};
 use tokio::sync::oneshot;
 use tracing::{error, info};
 
+use super::entrypoints::{canonicalize_static_dir, static_files};
 use super::h1::build_h1_server;
 use super::listeners::{build_resolved_listeners, DEFAULT_WORKER_COUNT};
-
-/// Request body size limits, applied on EVERY serve path so the desktop/embedded
-/// server accepts the same payloads (e.g. an inline-image chat request) as the
-/// production server, instead of falling back to actix's ~2MB JSON / 256KB
-/// payload defaults and rejecting them with 413 (#252).
-pub(crate) const MAX_JSON_BODY_BYTES: usize = 25 * 1024 * 1024;
-pub(crate) const MAX_PAYLOAD_BYTES: usize = 30 * 1024 * 1024;
-
-/// Install the shared request body-size limits ([`MAX_JSON_BODY_BYTES`] /
-/// [`MAX_PAYLOAD_BYTES`]) onto an actix `App`.
-///
-/// EVERY serve path — desktop (`run_with_tls`), production
-/// (`run_with_bind_and_static_tls`), and `WebService::start*` — funnels its
-/// `App::new()` through this one helper, so the limits can no longer drift
-/// between paths. That drift was the #252 bug: the desktop/embedded server set
-/// neither limit and rejected an inline-image chat request with 413 while the
-/// production server (which set them) accepted it. Callers layer their own app
-/// data, middleware, routes, and static files on top of the returned `App`.
-pub(crate) fn with_body_limits<T>(app: App<T>) -> App<T>
-where
-    T: ServiceFactory<
-        ServiceRequest,
-        Config = (),
-        Response = ServiceResponse,
-        Error = actix_web::Error,
-        InitError = (),
-    >,
-{
-    app.app_data(web::JsonConfig::default().limit(MAX_JSON_BODY_BYTES))
-        .app_data(web::PayloadConfig::new(MAX_PAYLOAD_BYTES))
-}
 use super::tls::build_rustls_config;
 use crate::app_state::AppState;
 use crate::config::{
-    build_cors, build_rate_limiter, build_security_headers, is_loopback_bind,
-    require_limiter_for_nonloopback, wrap_governor_and_cors,
+    build_cors, build_rate_limiter, build_security_headers, configure_body_limits,
+    is_loopback_bind, require_limiter_for_nonloopback, wrap_governor_and_cors,
 };
 use crate::routes::{configure_routes, configure_routes_with_rate_limiting};
 use bamboo_config::TlsConfig;
@@ -99,68 +67,7 @@ impl WebService {
         bind: &str,
         tls: Option<&TlsConfig>,
     ) -> Result<(), String> {
-        info!("Starting web service...");
-        if self.server_handle.is_some() {
-            return Err("Web service is already running".to_string());
-        }
-
-        // This serve path installs NO rate limiter (API-only WebService). Refuse a
-        // non-loopback bind so it can't silently run unthrottled on a routable
-        // interface — that would re-open the #13 DoS surface. Loopback binds stay
-        // allowed (desktop behavior preserved). #169 part 3.
-        require_limiter_for_nonloopback(bind, false)?;
-
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
-        self.port = port;
-
-        let app_state = AppState::new(self.bamboo_home_dir.clone())
-            .await
-            .map_err(|e| format!("Failed to initialize app state: {e}"))?
-            .into_http_data();
-        // Retain a handle so stop()/Drop can stop AppState-owned background tasks. #119
-        self.app_state = Some(app_state.clone());
-        let bind_addr = bind.to_string();
-        let bind_for_log = bind_addr.clone();
-
-        let app_factory = move || {
-            with_body_limits(App::new())
-                .app_data(app_state.clone())
-                .wrap(build_cors(&bind_addr, port))
-                .configure(configure_routes) // No rate limiting for WebService
-        };
-
-        // Fail-fast: build the rustls config before binding; `None` → unchanged
-        // plaintext HTTP/1.1 path. #181.
-        let rustls_config = tls.map(build_rustls_config).transpose()?;
-        let listeners = build_resolved_listeners(bind, port)?;
-        let server = build_h1_server(app_factory, listeners, DEFAULT_WORKER_COUNT, rustls_config)
-            .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
-
-        if let Some(state) = &self.app_state {
-            crate::handlers::agent::plugin::start_official_plugins(state).await;
-        }
-        let server_handle = tokio::spawn(async move {
-            tokio::select! {
-                result = server => {
-                    if let Err(e) = result {
-                        error!("Server error: {}", e);
-                    }
-                }
-                _ = &mut shutdown_rx => {
-                    info!("Web service shutdown signal received");
-                }
-            }
-        });
-
-        self.shutdown_tx = Some(shutdown_tx);
-        self.server_handle = Some(server_handle);
-
-        let scheme = if tls.is_some() { "https" } else { "http" };
-        info!(
-            "Web service started successfully on {scheme}://{}:{}",
-            bind_for_log, port
-        );
-        Ok(())
+        self.start_server(port, bind, None, tls).await
     }
 
     /// Start the web service on the specified port and bind address, serving static files
@@ -184,89 +91,78 @@ impl WebService {
         static_dir: PathBuf,
         tls: Option<&TlsConfig>,
     ) -> Result<(), String> {
-        info!("Starting web service with static frontend...");
-        if self.server_handle.is_some() {
+        self.start_server(port, bind, Some(static_dir), tls).await
+    }
+
+    async fn start_server(
+        &mut self,
+        port: u16,
+        bind: &str,
+        static_dir: Option<PathBuf>,
+        tls: Option<&TlsConfig>,
+    ) -> Result<(), String> {
+        let mode = if static_dir.is_some() {
+            " with static frontend"
+        } else {
+            ""
+        };
+        info!("Starting web service{mode}...");
+        if self.is_running() {
             return Err("Web service is already running".to_string());
         }
 
-        // Per-IP rate limiter (#13) will be applied below for non-loopback binds.
-        // SKIPPED for loopback/desktop binds: the local frontend legitimately
-        // bursts ~45 hashed `/assets/*` requests on load and would otherwise be
-        // throttled to a 429 (chunk import fails / "Too many requests").
-        let apply_rate_limit = !is_loopback_bind(bind);
-        // Bind-aware guard: a non-loopback bind must have the limiter applied
-        // (it is here for non-loopback binds). Belt-and-suspenders against a
-        // future edit that flips `apply_rate_limit` off for a routable bind.
-        // Checked BEFORE the async app-state setup so a bad bind fails fast,
-        // consistent with `start_with_bind_tls`. #169, #428.
+        let apply_rate_limit = static_dir.is_some() && !is_loopback_bind(bind);
         require_limiter_for_nonloopback(bind, apply_rate_limit)?;
-
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
         self.port = port;
-
         let static_dir = static_dir
-            .canonicalize()
-            .map_err(|e| format!("Static directory not found: {:?}: {}", static_dir, e))?;
-        if !static_dir.is_dir() {
-            return Err(format!(
-                "Static path is not a directory: {}",
-                static_dir.display()
-            ));
-        }
+            .as_deref()
+            .map(canonicalize_static_dir)
+            .transpose()?;
 
         let app_state = AppState::new(self.bamboo_home_dir.clone())
             .await
             .map_err(|e| format!("Failed to initialize app state: {e}"))?
             .into_http_data();
-        // Retain a handle so stop()/Drop can stop AppState-owned background tasks. #119
-        self.app_state = Some(app_state.clone());
-        // Per-IP rate limiter for the network-exposed production server (#13).
-        let rate_limiter = build_rate_limiter();
-        let bind_addr = bind.to_string();
-        let bind_for_log = bind_addr.clone();
-
-        let app_factory = move || {
-            // WRAP ORDER (#169 part 2, #428): Governor + CORS are applied
-            // together, in the fixed order enforced by the shared
-            // `wrap_governor_and_cors` helper (Governor inner, CORS outer) —
-            // see its doc comment in config.rs for why the order is
-            // load-bearing, and the `governor_*_cors_*` regression tests
-            // there, which exercise this SAME helper so a swap can no longer
-            // regress in only one call site.
-            wrap_governor_and_cors(
-                with_body_limits(App::new()).app_data(app_state.clone()),
-                &rate_limiter,
-                apply_rate_limit,
-                &bind_addr,
-                port,
-            )
-            .wrap(build_security_headers())
-            // Immutable long-cache for hashed `/assets/*` so a proxy/CDN
-            // (e.g. Cloudflare tunnel) caches chunks at the edge instead of
-            // round-tripping each one to origin (#preload-error fix).
-            .wrap(actix_web::middleware::from_fn(
-                crate::config::add_asset_cache_headers,
-            ))
-            .configure(configure_routes_with_rate_limiting)
-            .service(
-                fs::Files::new("/", static_dir.clone())
-                    .index_file("index.html")
-                    .prefer_utf8(true)
-                    .disable_content_disposition()
-                    .disable_content_disposition(),
-            )
+        let state = self.app_state.insert(app_state.clone());
+        let base_app = move || {
+            App::new()
+                .configure(configure_body_limits)
+                .app_data(app_state.clone())
         };
 
-        // Fail-fast: build the rustls config before binding; `None` → unchanged
-        // plaintext HTTP/1.1 path. #181.
+        let frontend = static_dir.map(|dir| (dir, build_rate_limiter()));
+        let bind_addr = bind.to_owned();
         let rustls_config = tls.map(build_rustls_config).transpose()?;
         let listeners = build_resolved_listeners(bind, port)?;
-        let server = build_h1_server(app_factory, listeners, DEFAULT_WORKER_COUNT, rustls_config)
-            .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
-
-        if let Some(state) = &self.app_state {
-            crate::handlers::agent::plugin::start_official_plugins(state).await;
+        let server = if let Some((dir, rate_limiter)) = frontend {
+            let factory = move || {
+                wrap_governor_and_cors(
+                    base_app(),
+                    &rate_limiter,
+                    apply_rate_limit,
+                    &bind_addr,
+                    port,
+                )
+                .wrap(build_security_headers())
+                .wrap(actix_web::middleware::from_fn(
+                    crate::config::add_asset_cache_headers,
+                ))
+                .configure(configure_routes_with_rate_limiting)
+                .service(static_files(&dir))
+            };
+            build_h1_server(factory, listeners, DEFAULT_WORKER_COUNT, rustls_config)
+        } else {
+            let factory = move || {
+                base_app()
+                    .wrap(build_cors(&bind_addr, port))
+                    .configure(configure_routes)
+            };
+            build_h1_server(factory, listeners, DEFAULT_WORKER_COUNT, rustls_config)
         }
+        .map_err(|e| format!("Failed to build HTTP/1.1 server: {e}"))?;
+
+        crate::handlers::agent::plugin::start_official_plugins(state).await;
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let server_handle = tokio::spawn(async move {
             tokio::select! {
                 result = server => {
@@ -274,7 +170,7 @@ impl WebService {
                         error!("Server error: {}", e);
                     }
                 }
-                _ = &mut shutdown_rx => {
+                _ = shutdown_rx => {
                     info!("Web service shutdown signal received");
                 }
             }
@@ -284,10 +180,7 @@ impl WebService {
         self.server_handle = Some(server_handle);
 
         let scheme = if tls.is_some() { "https" } else { "http" };
-        info!(
-            "Web service with static frontend started successfully on {scheme}://{}:{}",
-            bind_for_log, port
-        );
+        info!("Web service{mode} started successfully on {scheme}://{bind}:{port}");
         Ok(())
     }
 
@@ -350,13 +243,6 @@ impl Drop for WebService {
 mod tests {
     use super::*;
 
-    /// #252: the shared [`with_body_limits`] factory must raise actix's default
-    /// ~2MB JSON limit to 25MB on every serve path. This is the limit the
-    /// desktop/embedded serve path previously lacked (rejecting inline-image
-    /// chat requests with 413 while production accepted them). The control app
-    /// built without `with_body_limits` rejects the same body, proving the
-    /// factory — not a default — is doing the work, so this test fails without
-    /// the shared-factory change.
     #[actix_web::test]
     async fn shared_factory_raises_json_body_limit() {
         use actix_web::{http::StatusCode, test, HttpResponse};
@@ -370,9 +256,12 @@ mod tests {
         let payload = serde_json::json!({ "data": big });
 
         // Via the shared factory (what every serve path now funnels through).
-        let app =
-            test::init_service(with_body_limits(App::new()).route("/echo", web::post().to(echo)))
-                .await;
+        let app = test::init_service(
+            App::new()
+                .configure(configure_body_limits)
+                .route("/echo", web::post().to(echo)),
+        )
+        .await;
         let resp = test::call_service(
             &app,
             test::TestRequest::post()
@@ -434,6 +323,53 @@ mod tests {
             .await
             .expect("loopback bind must still start without a limiter");
         service.stop().await.expect("web service stops");
+    }
+
+    #[tokio::test]
+    async fn static_start_checks_the_directory_before_starting_and_allows_retry() {
+        let home = tempfile::tempdir().unwrap();
+        let mut service = WebService::new(home.path().into());
+        let root = home.path().join("frontend");
+        let bind = "127.0.0.1";
+
+        let error = service
+            .start_with_bind_and_static(1234, bind, root.clone())
+            .await
+            .unwrap_err();
+        assert!(error.starts_with("Static directory not found:"));
+        assert_eq!(service.port(), 1234);
+        assert!(!service.is_running());
+
+        std::fs::write(&root, b"file").unwrap();
+        let error = service
+            .start_with_bind_and_static(4321, bind, root.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "Static path is not a directory: {}",
+                root.canonicalize().unwrap().display()
+            )
+        );
+        assert!(!service.is_running());
+
+        let assets = tempfile::tempdir().unwrap();
+        service
+            .start_with_bind_and_static(0, bind, assets.path().into())
+            .await
+            .unwrap();
+        assert!(service.is_running());
+        assert_eq!(
+            service
+                .start_with_bind_and_static(1234, bind, root)
+                .await
+                .unwrap_err(),
+            "Web service is already running"
+        );
+        assert_eq!(service.port(), 0);
+        service.stop().await.unwrap();
+        assert!(!service.is_running());
     }
 
     /// #119 e2e: WebService::stop() must cancel the AppState-owned MCP-proxy
