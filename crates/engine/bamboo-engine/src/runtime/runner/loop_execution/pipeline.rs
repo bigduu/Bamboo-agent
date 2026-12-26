@@ -4725,7 +4725,7 @@ async fn run_pipeline_inner(
                 None
             };
         if let Some(check) = team_check.as_ref().filter(|c| c.exhausted(session)) {
-            return Err(AgentError::Tool(check.error().into()));
+            return Err(AgentError::Tool(check.rejection("").into()));
         }
         let acceptance_stage = if pending_review.is_some() || team_check.is_some() {
             AcceptanceStage::Buffer
@@ -5615,7 +5615,7 @@ async fn run_pipeline_inner(
                         } else if room && check.retry(session, config, "", &mut report_retry, false).await.is_some() {
                             turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
                         } else {
-                            terminal_error = Some(AgentError::Tool(check.error().into()));
+                            terminal_error = Some(AgentError::Tool(check.rejection("").into()));
                         }
                         break;
                     }
@@ -5801,8 +5801,8 @@ async fn run_pipeline_inner(
                     });
                     break;
                 }
-                // A failed transport check is provisional. Account for it once,
-                // then replay the exact admitted data without a new dispatch.
+                // Account for a rejected draft once. A complete ACK only
+                // needs a corrected answer, not another copy of the data.
                 let mut team_proof = None;
                 if let Some(check) = &team_check {
                     let draft = &stream_output.content;
@@ -5819,7 +5819,7 @@ async fn run_pipeline_inner(
                         } else if room && check.retry(session, config, draft, &mut report_retry, extend).await.is_some() {
                             turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
                         } else {
-                            terminal_error = Some(AgentError::Tool(check.error().into()));
+                            terminal_error = Some(AgentError::Tool(check.rejection(draft).into()));
                         }
                         break;
                     };

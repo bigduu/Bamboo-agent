@@ -114,6 +114,19 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(probe.alter_notice([replay]))
         self.assertFalse(probe.retained_original)
 
+    def test_integer_layout_needs_matching_receipts_and_does_not_prove_arithmetic(self):
+        notices = [dict(role="user", id=key, content="RECEIPT " + code,
+                        metadata=dict(runtime_kind="child_completion_resume"))
+                   for key, code in [("a", "123050"), ("b", "040506")]]
+        notices.append(dict(role="assistant", content="SUM=2,1,3", metadata=dict(
+            team_delivery=dict(confirmed=2, notice_ids=["a", "b"], integer_layout_checked=True))))
+        ok = "ACK 040506 123050\nSUM=2,1,3"
+        proof = receipt_audit(notices, ok)
+        self.assertTrue(proof["integer_layout_checked"])
+        self.assertFalse(proof["totals_checked"])
+        for changed in (ok.replace("040506", "123050"), ok[:-2], ok.replace(" 123050", "")):
+            self.assertFalse(receipt_audit(notices, changed)["integer_layout_checked"])
+
     def test_wire_receipts_are_content_only_and_preserve_chunk_order(self):
         parts = [{"choices": [{"delta": {"content": piece, "reasoning_content": "untrusted"}},
                               {"index": 1, "delta": {"content": "ignored"}}]} for piece in ("ACK ", "01", "23")]

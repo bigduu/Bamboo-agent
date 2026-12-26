@@ -1,6 +1,6 @@
-//! Cross-check explicitly ordered totals against admitted evidence. All
-//! operands come from the three already validated reports. Unknown output
-//! descriptions stay on the ordinary ACK path.
+//! Check an explicitly ordered integer answer after full delivery.
+//! Two independent file reports establish its layout only. Verified
+//! original, exclusion and update reports can also establish the values.
 use super::{
     local_request, notice_text, pairs, selection, specification, BTreeSet, Frame, LazyLock,
     Message, Regex, Session, Values,
@@ -43,13 +43,85 @@ struct Field {
     inputs: Vec<i64>,
 }
 
-pub(in super::super) struct Totals {
-    label: String,
-    fields: Vec<Field>,
+struct Order<'a> {
+    label: &'a str,
+    columns: Vec<&'a str>,
 }
 
-impl Totals {
+fn declared(task: &str) -> Option<Order<'_>> {
+    let mut orders = ORDER.captures_iter(task);
+    let spec = orders.next()?;
+    let count = match &spec[2] {
+        "二" | "两" | "2" => 2,
+        "三" | "3" => 3,
+        "四" | "4" => 4,
+        _ => return None,
+    };
+    let prefix = &task[..spec.get(0)?.start()];
+    let clause = prefix
+        .rsplit(['。', '；', ';', '\n', '!', '！', '?', '？'])
+        .next()?
+        .trim();
+    if orders.next().is_some() || !matches!(clause, "" | "请" | "请你") {
+        return None;
+    }
+    let columns = spec
+        .get(3)?
+        .as_str()
+        .split(',')
+        .take(count + 1)
+        .map(str::trim)
+        .collect::<Vec<_>>();
+    if columns.len() != count
+        || columns
+            .iter()
+            .any(|s| s.is_empty() || s.len() > 128 || s.contains(['，', '\r', '=', '：', ':']))
+        || columns.iter().collect::<BTreeSet<_>>().len() != count
+    {
+        return None;
+    }
+    Some(Order {
+        label: spec.get(1)?.as_str(),
+        columns,
+    })
+}
+
+enum Fields {
+    Integers(usize),
+    Totals(Vec<Field>),
+}
+
+pub(in super::super) struct Answer {
+    label: String,
+    fields: Fields,
+}
+
+impl Answer {
+    fn layout(task: &str) -> Option<Self> {
+        let order = declared(task)?;
+        Some(Self {
+            label: order.label.to_owned(),
+            fields: Fields::Integers(order.columns.len()),
+        })
+    }
+
     pub(in super::super) fn prepare(parent: &Session, frames: &[Frame]) -> Option<Self> {
+        let task = local_request(parent)?;
+        let contract = super::super::contract(parent)?;
+        let messages = &parent.messages[parent.messages.len().saturating_sub(128)..];
+        let read = |frame, marker| checked(messages, frame, marker, contract.label);
+        if let [a, b] = frames {
+            let file = |f| {
+                ["sum_checked", "copy_checked"]
+                    .into_iter()
+                    .find_map(|marker| read(f, marker))
+                    .map(|(file, _)| file)
+            };
+            if a.actor == b.actor || file(a)? == file(b)? {
+                return None;
+            }
+            return Self::layout(task.strip_suffix(contract.spec)?);
+        }
         let [a, b, next] = frames else { return None };
         let (original, filter) = if a.actor == next.actor {
             (a, b)
@@ -61,10 +133,6 @@ impl Totals {
         if original.actor == filter.actor {
             return None;
         }
-        let task = local_request(parent)?;
-        let contract = super::super::contract(parent)?;
-        let messages = &parent.messages[parent.messages.len().saturating_sub(128)..];
-        let read = |frame, marker| checked(messages, frame, marker, contract.label);
         let (initial, base) = read(original, "copy_checked")?;
         let (audit, excluded) = read(filter, "selection_checked")?;
         let (follow, updated) = read(next, "update_checked")?;
@@ -110,21 +178,11 @@ impl Totals {
                 return None;
             }
         }
-        let mut requests = ORDER.captures_iter(task);
-        let spec = requests.next()?;
-        let count = match &spec[2] {
-            "二" | "两" | "2" => 2,
-            "三" | "3" => 3,
-            "四" | "4" => 4,
-            _ => return None,
-        };
-        if requests.next().is_some() {
-            return None;
-        }
+        let order = declared(task)?;
         let mut fields = Vec::new();
         let mut subject = None;
         let mut seen = BTreeSet::new();
-        for description in spec[3].split(',') {
+        for description in order.columns {
             let m = TOTAL.captures(description.trim())?;
             let filtered = &m[2] == "后";
             if (filtered || !m[1].is_empty()) && &m[1] != flag {
@@ -152,25 +210,46 @@ impl Totals {
             let expected = inputs.iter().copied().try_fold(0_i64, i64::checked_add)?;
             fields.push(Field { expected, inputs });
         }
-        (fields.len() == count).then(|| Self {
-            label: spec[1].to_owned(),
-            fields,
+        Some(Self {
+            label: order.label.to_owned(),
+            fields: Fields::Totals(fields),
         })
     }
 
+    pub(in super::super) fn has_totals(&self) -> bool {
+        matches!(self.fields, Fields::Totals(_))
+    }
+
+    fn count(&self) -> usize {
+        match &self.fields {
+            Fields::Integers(n) => *n,
+            Fields::Totals(values) => values.len(),
+        }
+    }
+
     fn mismatches(&self, answer: &str) -> Option<Vec<usize>> {
+        if answer.contains(['\n', '\r']) {
+            return None;
+        }
         let parts = answer
             .strip_prefix(&self.label)?
             .strip_prefix('=')?
             .split(',')
+            .take(self.count() + 1)
             .collect::<Vec<_>>();
-        if parts.len() != self.fields.len() {
+        if parts.len() != self.count() {
             return None;
         }
+        let Fields::Totals(fields) = &self.fields else {
+            return parts
+                .iter()
+                .all(|x| super::super::integer(x.trim()))
+                .then(Vec::new);
+        };
         Some(
             parts
                 .iter()
-                .zip(&self.fields)
+                .zip(fields)
                 .enumerate()
                 .filter_map(|(i, (n, f))| {
                     (n.trim().parse::<i64>().ok() != Some(f.expected)).then_some(i)
@@ -188,16 +267,19 @@ impl Totals {
             return Some(format!(
                 "After ACK, return {}= and exactly {} comma-separated integers.",
                 self.label,
-                self.fields.len()
+                self.count()
             ));
         };
         if errors.is_empty() {
             return None;
         }
+        let Fields::Totals(fields) = &self.fields else {
+            return None;
+        };
         let mut hint =
             String::from("ACK complete. Recompute the following total(s) from the delivered rows.");
         for i in errors {
-            let inputs = &self.fields[i].inputs;
+            let inputs = &fields[i].inputs;
             hint.push_str(&format!(" Field {} uses {} rows.", i + 1, inputs.len()));
             if (2..=10).contains(&inputs.len()) {
                 hint.push_str(&format!(" Add {inputs:?}."));
@@ -212,9 +294,9 @@ mod tests {
     use super::super::super::Delivery;
     use super::*;
 
-    fn plan(details: &str, omitted: &str) -> Option<Totals> {
+    fn plan(details: &str, omitted: &str) -> Option<Answer> {
         let input = format!("最终只回复一行 CHECK=三个整数，用英文逗号分隔，顺序为{details}。");
-        Totals::from_reports(
+        Answer::from_reports(
             &input,
             "X",
             "列出所有原余额",
@@ -225,6 +307,73 @@ mod tests {
         )
     }
     const METRICS: &str = "去除X后调整后余额合计,排除前初始余额之和,剔除X后原始余额总额";
+
+    #[test]
+    fn a_two_file_answer_requires_its_declared_layout_but_claims_no_numeric_proof() {
+        let task =
+            "处理两个文件。最终只回复一行 NET_1=三个整数，用英文逗号分隔，顺序为增量,损耗,净变化。";
+        let mut delivery = Delivery {
+            frames: ["987001", "446622"]
+                .iter()
+                .enumerate()
+                .map(|(i, s)| Frame {
+                    id: i.to_string(),
+                    actor: i.to_string(),
+                    source: i.to_string(),
+                    token: s.to_string(),
+                })
+                .collect(),
+            replayed: false,
+            answer: Answer::layout(task),
+        };
+        let ok = "ACK 446622 987001\nNET_1=1,-2,3";
+        let proof = delivery.validate(ok).unwrap().1;
+        assert_eq!(proof["integer_layout_checked"], true);
+        assert!(proof.get("totals_checked").is_none());
+        assert!(delivery.recheck(ok).is_none());
+        assert!(delivery.recheck("ACK 446622\nNET_1=1,2").is_none());
+        for answer in [
+            "NET_1=123456,2",
+            "NET_1=1,2,3,4",
+            "NET_1=1,,2",
+            "NET_1=1,2.1,3",
+            "NET_1=1,\n2,3",
+            "OTHER=1,2,3",
+            "NET_1=4,5,6 trailing",
+        ] {
+            let draft = format!("ACK 446622 987001\n{answer}");
+            assert!(delivery.validate(&draft).is_none());
+            let hint = delivery
+                .correction(&delivery.recheck(&draft).unwrap())
+                .unwrap();
+            assert!(
+                hint.contains("NET_1=") && hint.contains("exactly 3") && !hint.contains(answer)
+            );
+        }
+        let correction = delivery.recheck("ACK 446622 987001\nNET_1=1").unwrap();
+        delivery.frames[0].source = "replaced".to_owned();
+        assert!(delivery.correction(&correction).is_none());
+    }
+
+    #[test]
+    fn unknown_ambiguous_and_negated_layouts_are_not_instructions() {
+        let task = "最后仅输出一行 CHECK=两个整数，使用英文逗号分隔，依次为余额,数量。";
+        assert!(Answer::layout(task).unwrap().accepts("CHECK=0,10"));
+        assert!(Answer::layout(&format!("请你{task}")).is_some());
+        for bad in [
+            format!("不要{task}"),
+            format!("示例：{task}"),
+            format!("{task}{task}"),
+            task.replace("数量", "余额"),
+            task.replace("数量", ""),
+            task.replace("余额,数量", "价格"),
+            task.replace("整数", "小数"),
+            task.replace("一行", "多行"),
+            task.replace("两", "三"),
+        ] {
+            assert!(Answer::layout(&bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn checks_declared_order_only_after_matching_receipts() {
@@ -241,7 +390,7 @@ mod tests {
         let mut delivery = Delivery {
             frames,
             replayed: false,
-            totals: Some(plan(METRICS, "D").unwrap()),
+            answer: Some(plan(METRICS, "D").unwrap()),
         };
         let good = "ACK 123456 424242 002211\nCHECK=8,24,19";
         let bad = "ACK 123456 424242 002211\nCHECK=8,24,12345";
@@ -287,7 +436,7 @@ mod tests {
         }
         let input="最后输出一行 X=两个整数，使用英文逗号分隔，依次为去除前初始余额合计,移除X后更新余额总额。";
         let totals = |a: &str, b: &str| {
-            Totals::from_reports(
+            Answer::from_reports(
                 input,
                 "X",
                 "原余额",

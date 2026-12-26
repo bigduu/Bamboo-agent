@@ -26,6 +26,9 @@ VALUES = ("wrong_value", "wrong_value_twice")
 KEYS = ("missing_key", "missing_key_twice")
 BOTH = "mixed_values"
 TOTALS = ("wrong_total", "wrong_total_twice")
+LAYOUT = {"short_budget": ("sum", "budget"), "long_answer": ("join", "clean_join"),
+          "fractional_answer": ("sum", "clean_sum")}
+LAYOUT.update({name + "_twice": spec for name, spec in LAYOUT.items()})
 BATCH = ("repeated_read", "peer_read", "repeated_read_twice")
 # Only alter an existing number in one assigned member response.
 COLUMNS = {
@@ -97,6 +100,18 @@ def perturb(parts, case, root, first_read, after_read, sibling=None):
                                       function=dict(name="Read", arguments=json.dumps(args))))
                     return 1
         return 0
+    if case in LAYOUT:
+        if not root:
+            return 0
+        value = stream_text(parts)
+        # Perturb a complete answer only after both receipt codes. Never
+        # construct an answer or repair an already invalid response.
+        m = re.fullmatch(r"(\s*ACK(?: [0-9]{6}){2}\r?\nRESULT=-?[0-9]+,-?[0-9]+)(,-?[0-9]+)(\s*)", value)
+        if not m:
+            return 0
+        head, last, tail = m.groups()
+        field = {"short_budget": "", "long_answer": last + last, "fractional_answer": last + ".5"}
+        return replace_text(parts, value, head + field[case.removesuffix("_twice")] + tail)
     if case in TOTALS:
         if not root:
             return 0
@@ -200,6 +215,9 @@ def run(args, seed, case):
     meter.sibling = None
     if case in BATCH:
         fault, target = "clean_reuse", "delta.txt"
+    elif case in LAYOUT:
+        kind, fault = LAYOUT[case]
+        target = ("east.txt" if seed % 2 else "west.txt") if kind == "sum" else "items.txt"
     elif case in TOTALS:
         fault, target = "clean_reuse", "audit.txt"
     elif case in COLUMNS:
@@ -237,15 +255,16 @@ def run(args, seed, case):
         applied &= all(activations.get(k, {}).get("role") == role for k in ("base.txt", "audit.txt"))
     checked = (set(evidence.get("formats", {})) == set(FILES[kind])
                and evidence.get("confirmed") is True and evidence.get("receipt_count") == len(FILES[kind]))
-    if case in TOTALS:
+    if case in TOTALS or case in LAYOUT:
         reports = set(evidence.get("formats", {})) == set(FILES[kind])
         if case.endswith("_twice"):
             passed = (applied and reports and not row["correct"] and row["exit_code"] != 0
                       and not evidence.get("confirmed") and not row["timeout"] and not row["cap"]
                       and row.get("root_answers") == 0 and not row.get("evidence_error"))
         else:
+            marker = "integer_layout_checked" if case in LAYOUT else "totals_checked"
             passed = (applied and checked and success({"row": row}) and evidence.get("draft_retried")
-                      and evidence.get("totals_checked") and evidence.get("redeliveries") == 0)
+                      and evidence.get(marker) and evidence.get("redeliveries") == 0)
     elif case.endswith("_twice"):
         followup = case == "wrong_value_twice" or case in BATCH
         passed = (applied and not row["correct"] and row["exit_code"] != 0
@@ -283,7 +302,7 @@ if __name__ == "__main__":
     parser.add_argument("--model", required=True)
     parser.add_argument("--jobs", type=int, choices=(1, 2, 3), default=3)
     parser.add_argument("--seeds", type=int, nargs="+", default=[134])
-    parser.add_argument("--cases", choices=sorted(set(CASES + REFUSALS + STRESS + VALUES + KEYS + (BOTH, FIRST_OWNER, *COLUMNS, *TOTALS, *BATCH))), nargs="+", default=list(CASES))
+    parser.add_argument("--cases", choices=sorted(set(CASES + REFUSALS + STRESS + VALUES + KEYS + (BOTH, FIRST_OWNER, *COLUMNS, *TOTALS, *BATCH, *LAYOUT))), nargs="+", default=list(CASES))
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.binary = args.binary.resolve(strict=True)

@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 /// to the same receipt. No part of the rejected draft enters the session.
 pub(super) enum Retry {
     Requested,
-    Totals(delivery::Recheck),
+    Answer(delivery::Recheck),
     Member { receipt: String, correction: String },
 }
 
@@ -140,7 +140,7 @@ impl TeamCheck {
     }
 
     pub(super) fn hint(&self, session: &Session, retry: Option<&Retry>) -> String {
-        if let (Self::Parent(check) | Self::WithQuery(check), Some(Retry::Totals(recheck))) =
+        if let (Self::Parent(check) | Self::WithQuery(check), Some(Retry::Answer(recheck))) =
             (self, retry)
         {
             if let Some(hint) = check.correction(recheck) {
@@ -188,9 +188,12 @@ impl TeamCheck {
         }
     }
 
-    pub(super) fn error(&self) -> &'static str {
+    pub(super) fn rejection(&self, draft: &str) -> &'static str {
         match self {
             Self::Member { .. } | Self::NeedRead { .. } => INVALID_REPORT,
+            Self::Parent(check) | Self::WithQuery(check) if check.recheck(draft).is_some() => {
+                "team_delivery: receipts confirmed but final answer failed validation"
+            }
             Self::Parent(_) | Self::WithQuery(_) => {
                 "team_delivery: missing or invalid result receipts"
             }
@@ -220,7 +223,7 @@ impl TeamCheck {
             Self::Parent(_) | Self::WithQuery(_) if !parent_can_extend => return None,
             Self::Parent(check) | Self::WithQuery(check) => {
                 if let Some(recheck) = check.recheck(draft) {
-                    *retry = Some(Retry::Totals(recheck));
+                    *retry = Some(Retry::Answer(recheck));
                     return Some(());
                 }
                 // A query already carried the complete frames.

@@ -194,6 +194,22 @@ class TeamContext(unittest.TestCase):
             self.assertEqual(parts[0]["choices"][0]["delta"]["content"], ack+"RESULT=15,12,994")
             self.assertEqual(parts[1]["choices"][0]["delta"]["content"], "")
 
+    def test_integer_layout_injections_require_two_receipts_and_three_existing_fields(self):
+        ack = "ACK 123409 003102\r\n"
+        def frame(s):
+            return [dict(choices=[dict(index=0, delta=dict(content=s))])]
+        draft = ack + "RESULT=-4,7,-3"
+        for name, expected in (("short_budget", "-4,7"), ("long_answer", "-4,7,-3,-3"),
+                               ("fractional_answer", "-4,7,-3.5")):
+            for suffix in ("", "_twice"):
+                case = name + suffix
+                for invalid in (draft.replace(" 003102", ""), draft+",1", draft[:-3], draft+".0"):
+                    self.assertFalse(perturb(frame(invalid), case, True, False, False))
+                parts = frame(draft)
+                self.assertFalse(perturb(parts, case, False, False, False))
+                self.assertTrue(perturb(parts, case, True, False, False))
+                self.assertEqual(parts[0]["choices"][0]["delta"]["content"], ack+"RESULT="+expected)
+
     def test_copy_and_sum_probes_only_touch_the_assigned_member_after_its_read(self):
         def draft(s):
             return [dict(choices=[dict(index=0, delta=dict(content=s))])]

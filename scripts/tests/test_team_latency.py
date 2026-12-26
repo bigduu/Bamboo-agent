@@ -2,9 +2,14 @@ import json
 from pathlib import Path
 import sys
 import unittest
+from threading import Lock
+from types import SimpleNamespace
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from team_latency import check_quality, latency, pair_check_visible, summarize, visible_reports, wait_rounds
+from team_latency import (LatencyHandler, attach, check_quality, enable, latency, pair_check_visible,
+                          summarize, visible_reports, wait_rounds)
+from team_recovery_probe import RecoveryHandler
 sys.path.pop(0)
 
 
@@ -38,6 +43,52 @@ class TeamLatencyTest(unittest.TestCase):
         self.assertEqual(summary["clean"]["join_ms"]["n"], 1)
         self.assertEqual(summary["review"]["duplicate_payloads"]["mean"], .5)
         self.assertEqual(summary["fault"], {})
+
+    def test_pending_requests_keep_only_bounded_metadata_without_a_fictitious_finish(self):
+        for role in ("root", "child", "aux"):
+            with self.subTest(role=role):
+                meter = SimpleNamespace(lock=Lock(), first_request_at=0.)
+                enable(meter, "sum")
+                handler = object.__new__(LatencyHandler)
+                handler.server = SimpleNamespace(meter=meter)
+                handler.is_root = role == "root"
+                msg = {"messages": [{"role": "user", "content": "private-marker"}]}
+                if role == "child":
+                    msg["tools"] = [{"function": {"name": "Read"}}]
+                pending = {"calls": [dict(route=None, counts=None, seconds=None)]}
+                with patch.object(RecoveryHandler, "forward", side_effect=lambda *_: attach(meter, pending)):
+                    handler.forward(0, msg, json.dumps(msg).encode())
+                call = pending["calls"][0]
+                self.assertEqual(call["route"], role)
+                self.assertTrue(call["trace_incomplete"])
+                self.assertIn("begin_ms", call)
+                self.assertNotIn("end_ms", call)
+                self.assertIsNone(call["seconds"])
+                self.assertIsNone(call["counts"])
+                self.assertNotIn("private-marker", json.dumps(call))
+                # Capturing later must not mutate the earlier point-in-time snapshot.
+                done = {"calls": [dict(route=role, counts=None, seconds=.1)]}
+                attach(meter, done)
+                self.assertNotIn("trace_incomplete", done["calls"][0])
+                self.assertIn("end_ms", done["calls"][0])
+                self.assertNotIn("end_ms", call)
+
+    def test_aborted_root_preserves_start_but_cannot_establish_end_to_end_timing(self):
+        meter = SimpleNamespace(lock=Lock(), first_request_at=0.)
+        enable(meter, "sum")
+        handler = object.__new__(LatencyHandler)
+        handler.server = SimpleNamespace(meter=meter)
+        handler.is_root = True
+        with patch.object(RecoveryHandler, "forward", side_effect=BrokenPipeError):
+            with self.assertRaises(BrokenPipeError):
+                handler.forward(0, {"messages": []}, b"{}")
+        row = dict(first_request_s=.4, seconds=10., calls=[dict(route=None, status=200, counts=None)])
+        attach(meter, row)
+        elapsed = latency(dict(kind="sum", row=row))
+        self.assertTrue(row["calls"][0]["trace_incomplete"])
+        self.assertEqual(elapsed["root"], 1)
+        self.assertIsNone(elapsed["tail_ms"])
+        self.assertIsNone(elapsed["join_ms"])
 
     def test_missing_marker_or_request_is_not_zero_latency(self):
         trial = sample()

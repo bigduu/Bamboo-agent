@@ -82,6 +82,10 @@ class LatencyHandler(RecoveryHandler):
         with meter.lock:
             info["same_payload"] = digest in meter.payloads
             meter.payloads.add(digest)
+            # An abandoned or still draining stream may outlive the CLI.
+            # Publish bounded request facts first, without a duration, a
+            # response, or a receipt. Replace the snapshot only on return.
+            meter.trace[index] = dict(info, route=route, trace_incomplete=True)
         super().forward(index, message, body)
         info["end_ms"] = round((time.monotonic()-since)*1000, 2)
         with meter.lock:

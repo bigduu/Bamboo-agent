@@ -11,9 +11,9 @@ use std::{
     sync::LazyLock,
 };
 
+mod answer;
 mod filtered_sum;
-mod totals;
-pub(super) use totals::Totals;
+pub(super) use answer::Answer;
 
 pub(super) const MARKERS: &[&str] = &[
     "update_checked",

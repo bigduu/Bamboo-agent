@@ -464,6 +464,7 @@ def receipt_audit(messages, raw, required_id=None):
     return dict(receipt_active=bool(proof), confirmed=confirmed,
                 draft_retried=proof.get("draft_retried") is True,
                 totals_checked=confirmed and proof.get("totals_checked") is True,
+                integer_layout_checked=confirmed and proof.get("integer_layout_checked") is True,
                 receipt_count=len(codes) if confirmed else 0,
                 redeliveries=sum((m.get("metadata") or {}).get("runtime_kind") == "child_result_redelivery"
                                  for m in messages))

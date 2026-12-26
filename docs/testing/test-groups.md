@@ -1356,6 +1356,26 @@ requires a checked corrected result and no retransmission. Two errors
 must stop without publishing a result. These probes use a real response
 and do not change the member reports or the acknowledgment codes.
 
+Use `--cases short_budget long_answer fractional_answer` to remove a field
+after a member output limit, repeat a field after a two-table join, or
+change an integer into a fraction after a sum. Append `_twice` for the
+repeated fault. These perturbations require a two-code ACK and an existing
+three-field answer. They preserve the original codes. A corrected answer
+must have `integer_layout_checked`, all receipts and zero retransmissions.
+A second failure must not reach the user as an answer.
+
+The layout check uses the user's own unique, affirmative single-line
+declaration of an uppercase label, two to four comma-separated integers
+and the matching number of distinct column descriptions. It applies after
+two distinct admitted local sum or copy reports, or the existing three
+reports used for checked totals. Only the latter can set `totals_checked`.
+Neither marker counts as proof of transport without matching wire receipts.
+
+Latency instrumentation records the route and start timestamp before
+forwarding. A trace captured before completion or on a failed write keeps
+`trace_incomplete`. It supplies no end time or inferred token bill. Keep
+the CLI wall time even if the request interval cannot be reconstructed.
+
 #### Explicit review and return to the original worker
 
 For a single ordinary Root task, put a declaration on the first line

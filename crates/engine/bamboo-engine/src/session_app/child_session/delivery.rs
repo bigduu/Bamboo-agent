@@ -815,7 +815,7 @@ pub(crate) struct Recheck {
 }
 
 pub(crate) struct Delivery {
-    totals: Option<tabular::Totals>,
+    answer: Option<tabular::Answer>,
     frames: Vec<Frame>,
     replayed: bool,
 }
@@ -877,11 +877,11 @@ impl Delivery {
         {
             return None;
         }
-        let totals = tabular::Totals::prepare(parent, &frames);
+        let answer = tabular::Answer::prepare(parent, &frames);
         Some(Self {
             frames,
             replayed,
-            totals,
+            answer,
         })
     }
 
@@ -915,22 +915,22 @@ impl Delivery {
         Some((seen, answer.trim()))
     }
 
-    /// A complete ACK with inconsistent arithmetic needs at most one
+    /// A complete ACK with a rejected final answer needs at most one
     /// correction and no replay. Do not pass draft text to the next turn.
     pub(crate) fn recheck(&self, draft: &str) -> Option<Recheck> {
-        let totals = self.totals.as_ref()?;
+        let check = self.answer.as_ref()?;
         let (seen, answer) = self.confirmed(draft)?;
         if seen.len() != self.frames.len() {
             return None;
         }
         Some(Recheck {
             sources: self.frames.iter().map(|f| f.source.clone()).collect(),
-            hint: totals.correction(answer)?,
+            hint: check.correction(answer)?,
         })
     }
 
     pub(crate) fn correction(&self, recheck: &Recheck) -> Option<String> {
-        (self.totals.is_some() && self.frames.iter().map(|f| &f.source).eq(&recheck.sources))
+        (self.answer.is_some() && self.frames.iter().map(|f| &f.source).eq(&recheck.sources))
             .then(|| format!("{} {}", recheck.hint, self.hint()))
     }
 
@@ -947,11 +947,14 @@ impl Delivery {
         }
         let mut proof = json!({"confirmed":seen.len(),"redelivered":self.replayed,
             "notice_ids":self.frames.iter().map(|f|&f.id).collect::<Vec<_>>()});
-        if let Some(totals) = &self.totals {
-            if !totals.accepts(answer) {
+        if let Some(check) = &self.answer {
+            if !check.accepts(answer) {
                 return None;
             }
-            proof["totals_checked"] = json!(true);
+            proof["integer_layout_checked"] = json!(true);
+            if check.has_totals() {
+                proof["totals_checked"] = json!(true);
+            }
         }
         Some((answer.to_owned(), proof))
     }
@@ -1301,7 +1304,7 @@ mod tests {
             })
             .collect();
         let delivery = Delivery {
-            totals: None,
+            answer: None,
             frames,
             replayed: false,
         };
