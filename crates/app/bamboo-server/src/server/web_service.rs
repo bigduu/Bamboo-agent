@@ -389,6 +389,53 @@ mod tests {
         service.stop().await.expect("web service stops");
     }
 
+    #[tokio::test]
+    async fn static_start_checks_the_directory_before_starting_and_allows_retry() {
+        let home = tempfile::tempdir().unwrap();
+        let mut service = WebService::new(home.path().into());
+        let root = home.path().join("frontend");
+        let bind = "127.0.0.1";
+
+        let error = service
+            .start_with_bind_and_static(1234, bind, root.clone())
+            .await
+            .unwrap_err();
+        assert!(error.starts_with("Static directory not found:"));
+        assert_eq!(service.port(), 1234);
+        assert!(!service.is_running());
+
+        std::fs::write(&root, b"file").unwrap();
+        let error = service
+            .start_with_bind_and_static(4321, bind, root.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error,
+            format!(
+                "Static path is not a directory: {}",
+                root.canonicalize().unwrap().display()
+            )
+        );
+        assert!(!service.is_running());
+
+        let assets = tempfile::tempdir().unwrap();
+        service
+            .start_with_bind_and_static(0, bind, assets.path().into())
+            .await
+            .unwrap();
+        assert!(service.is_running());
+        assert_eq!(
+            service
+                .start_with_bind_and_static(1234, bind, root)
+                .await
+                .unwrap_err(),
+            "Web service is already running"
+        );
+        assert_eq!(service.port(), 0);
+        service.stop().await.unwrap();
+        assert!(!service.is_running());
+    }
+
     /// #119 e2e: WebService::stop() must cancel the AppState-owned MCP-proxy
     /// reconnect supervisor's token, so it terminates on server stop rather than
     /// leaking until process exit.
