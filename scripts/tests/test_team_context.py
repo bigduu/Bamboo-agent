@@ -1,4 +1,5 @@
 """Request breakdown and isolated dispatch variations for Team diagnostics."""
+from io import BytesIO
 import json
 from pathlib import Path
 import sys
@@ -9,7 +10,7 @@ import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from team_context import DREAM_PROMPTS, context_outcomes, dispatch_context, read_context, request_context
-from team_context_probe import perturb, tool_fragments
+from team_context_probe import EventBuffer, perturb, tool_fragments
 from team_stream_check import SilentMember
 sys.path.pop(0)
 
@@ -37,6 +38,26 @@ class TeamContext(unittest.TestCase):
             handler.relay(b"data: " + json.dumps(data).encode())
             self.assertGreaterEqual(handler.progress["first_delta_ms"], handler.progress["first_wire_ms"])
             self.assertNotIn("NEVER-EXPORT", json.dumps(handler.progress))
+
+    def test_editing_events_cannot_hold_headers_back_or_duplicate_them(self):
+        header = b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\n\r\n"
+        for split in (0, 6, len(header)-1, len(header)):
+            out = BytesIO()
+            buf = EventBuffer(out)
+            buf.write(header[:split])
+            buf.write(header[split:] + b"data: draft\n")
+            self.assertTrue(buf.started)
+            self.assertEqual(out.getvalue(), header)
+            buf.write(b"\n")
+            self.assertEqual(buf.getvalue(), b"data: draft\n\n")
+            self.assertTrue(buf.deliver(b"data: altered\n\n"))
+            self.assertEqual(out.getvalue(), header + b"data: altered\n\n")
+        out = BytesIO()
+        partial = EventBuffer(out)
+        partial.write(header[:-1])
+        self.assertFalse(partial.started)
+        self.assertTrue(partial.deliver(b"ignored"))
+        self.assertEqual(out.getvalue(), header[:-1])
 
     def test_request_counts_serialize_without_content(self):
         message = dict(tools=[dict(function=dict(name="Read", description="DO-NOT-EXPORT"))],

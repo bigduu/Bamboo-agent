@@ -178,6 +178,44 @@ def perturb(parts, case, root, first_read, after_read, sibling=None):
     return changed
 
 
+class EventBuffer(BytesIO):
+    """Pass HTTP headers straight through. Only the SSE events need editing.
+
+    Holding headers would turn a stalled body into a different failure, under
+    the connector's headers deadline instead of the stream's semantic timer.
+    """
+
+    def __init__(self, output):
+        super().__init__()
+        self.output = output
+        self.started = False
+
+    def write(self, data):
+        count = super().write(data)
+        if not self.started:
+            head, delim, payload = self.getvalue().partition(b"\r\n\r\n")
+            if delim:
+                self.output.write(head + delim)
+                self.output.flush()
+                self.started = True
+                self.seek(0)
+                self.truncate()
+                super().write(payload)
+        return count
+
+    def deliver(self, wire):
+        # Incomplete headers have no editable body. Preserve their bytes.
+        payload = wire if self.started else self.getvalue()
+        if payload:
+            try:
+                self.output.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                # A stalled response may have been replaced already. Never
+                # attach it to a different request or alter the token ledger.
+                return False
+        return True
+
+
 class ContextWire(LatencyHandler):
     def forward(self, index, message, body):
         meter = self.server.meter
@@ -188,12 +226,12 @@ class ContextWire(LatencyHandler):
             return super().forward(index, message, body)
         original = self.wfile
         try:
-            self.wfile = buf = BytesIO()
+            self.wfile = buf = EventBuffer(original)
             super().forward(index, message, body)
         finally:
             self.wfile = original
-        head, delim, wire = buf.getvalue().partition(b"\r\n\r\n")
-        parts = chunks(wire)
+        wire = buf.getvalue()
+        parts = chunks(wire) if buf.started else []
         with meter.lock:
             # A repeated dispatch cannot substitute for the distinct second
             # perturbation of a reviewer draft.
@@ -206,7 +244,9 @@ class ContextWire(LatencyHandler):
                 if count:
                     wire = pack(parts)
                     meter.applied += count
-        original.write(head + delim + wire)
+        if not buf.deliver(wire):
+            with meter.lock:
+                meter.trace[index]["abandoned"] = True
 
 
 def run(args, seed, case):
