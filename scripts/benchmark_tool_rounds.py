@@ -2,8 +2,8 @@
 """Measure real Bamboo CLI tool turnaround against deterministic local SSE replies.
 
 Run with Python 3.10+ on Unix. Use a trusted local binary. Each run uses a
-private HOME, data directory and workspace. The native CLI may bootstrap its
-signed plugins over the network. Commands only sleep and update a
+private HOME, data directory and workspace. Automatic plugin downloads
+are disabled. Commands only sleep and update a
 fixture file in the private workspace.
 Example: python3 scripts/benchmark_tool_rounds.py target/debug/bamboo --wide
 """
@@ -475,6 +475,7 @@ def run(args):
                 "HOME": str(root),
                 "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
                 "BAMBOO_DATA_DIR": str(root / "data"),
+                "BAMBOO_PLUGIN_OFFLINE": "1",
                 "BAMBOO_OPENAI_MODEL": "gpt-4o",
                 "BAMBOO_OPENAI_API_KEY": "local-mock",
                 "NO_PROXY": "127.0.0.1,localhost",

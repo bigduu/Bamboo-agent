@@ -4,6 +4,7 @@
 import argparse
 import csv
 from collections import Counter
+from contextlib import ExitStack
 from dataclasses import asdict
 from datetime import datetime
 import hashlib
@@ -395,8 +396,24 @@ def score(root, events, kind, files, answer, normal, meter, expected_reports=Non
     return row
 
 
+def plugin_environment(*, background=False, plugins=False, cache_dir=None):
+    if background:
+        return {"BAMBOO_PLUGIN_STARTUP": "background"}
+    if not plugins:
+        return {"BAMBOO_PLUGIN_OFFLINE": "1"}
+    if cache_dir is None:
+        # Startup comparisons use the CLI defaults in an isolated home.
+        return {}
+    env = {"BAMBOO_PLUGIN_CACHE_DIR": cache_dir}
+    mirror = os.getenv("BAMBOO_PLUGIN_NPM_MIRROR")
+    if mirror in ("tencent", "npmmirror"):
+        env["BAMBOO_PLUGIN_NPM_MIRROR"] = mirror
+    return env
+
+
 def trial(
-    exe, kind, seed, model, meter, timeout, require_reports=False, *, mode=None, background=False
+    exe, kind, seed, model, meter, timeout, require_reports=False, *, mode=None,
+    background=False, plugins=False, cache_dir=None
 ):
     docs, prompt, answer = fixture(kind, seed)
     expected = None
@@ -479,8 +496,7 @@ def trial(
             RUST_MIN_STACK="8388608",
             TOKIO_WORKER_THREADS="4",
         )
-        if background:
-            env["BAMBOO_PLUGIN_STARTUP"] = "background"
+        env.update(plugin_environment(background=background, plugins=plugins, cache_dir=cache_dir))
         meter.prepare_trial(exe, work, data, env)
         with (home / "events").open("w+b") as out, (home / "log").open("w+b") as log:
             start = time.monotonic()
@@ -588,6 +604,10 @@ def main():
     cli.add_argument("--timeout", type=int, default=180)
     cli.add_argument("--max-requests", type=int, default=22)
     cli.add_argument(
+        "--with-plugins", action="store_true",
+        help="Allow automatic Jiandu and Nova installation in each fresh home",
+    )
+    cli.add_argument(
         "--require-reports",
         action="store_true",
         help="Request and check exact member reports in addition to the final answer",
@@ -604,7 +624,10 @@ def main():
         cli.error("Both CLIs must be executable")
     cases = list(dict.fromkeys(args.cases))
     results = {k: [] for k in cases}
-    with args.output.open("x", encoding="utf8") as out:
+    with args.output.open("x", encoding="utf8") as out, ExitStack() as stack:
+        cache_dir = os.getenv("BAMBOO_PLUGIN_CACHE_DIR") if args.with_plugins else None
+        if args.with_plugins and cache_dir is None:
+            cache_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="bamboo-packages-"))
 
         def record(**record):
             print(json.dumps(record, sort_keys=True), file=out, flush=True)
@@ -614,6 +637,8 @@ def main():
             model=model,
             reasoning_effort=EFFORT,
             require_reports=args.require_reports,
+            plugins=args.with_plugins,
+            shared_plugin_cache=bool(cache_dir and os.path.isabs(cache_dir)),
             timeout=args.timeout,
             max_requests=args.max_requests,
             cases=cases,
@@ -623,7 +648,10 @@ def main():
             pair = {}
             for arm in order:
                 meter = Meter(url, model, key, args.max_requests)
-                row = trial(binaries[arm], kind, seed, model, meter, args.timeout, args.require_reports)
+                row = trial(
+                    binaries[arm], kind, seed, model, meter, args.timeout,
+                    args.require_reports, plugins=args.with_plugins, cache_dir=cache_dir,
+                )
                 record(kind=kind, seed=seed, arm=arm, **row)
                 print(kind, seed, arm, row["passed"], row["seconds"], row["tokens"], flush=True)
                 pair[arm] = row

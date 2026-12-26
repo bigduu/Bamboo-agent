@@ -89,6 +89,11 @@ pub use background_exec_stop::BackgroundExecStopOutcome;
 
 #[path = "child_completion_recovery.rs"]
 mod child_completion_recovery;
+#[path = "child_notice_projection.rs"]
+mod child_notice_projection;
+pub(crate) use child_notice_projection::compact_read_notice;
+#[cfg(test)]
+pub(crate) use tests::read_adoption::read_notice_parent;
 #[path = "child_progress.rs"]
 mod child_progress;
 use child_progress::{ProgressCheck, WaitNotice};
@@ -995,6 +1000,9 @@ fn typed_child_resume_message(
     typed_child_notice(completion, remaining_children, projection, None)
 }
 
+const READ_RECEIPT_PREFIX: &str =
+    "Host confirms child_status and result_sha256 of the exact answer. Read receipt ";
+
 fn typed_child_notice(
     completion: &ChildCompletion,
     remaining_children: usize,
@@ -1024,7 +1032,7 @@ fn typed_child_notice(
         ),
     };
     let attribution = if let Some(evidence) = read {
-        format!("Host confirms child_status and result_sha256 of the exact answer. Read receipt {evidence}. ")
+        format!("{READ_RECEIPT_PREFIX}{evidence}. ")
     } else {
         let identity = if projection["result_sha256"].is_string() {
             "The host confirms child_status and computes result_sha256 over the complete original UTF-8 answer. "

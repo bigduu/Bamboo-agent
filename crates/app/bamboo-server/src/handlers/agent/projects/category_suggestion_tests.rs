@@ -351,11 +351,15 @@ async fn invalid_outputs_and_provider_failures_abstain_with_bounded_outcomes() {
     ];
     let replies: Vec<_> = cases.iter().map(|(reply, _)| *reply).collect();
     let (state, provider) = fixture_with_scans(home.path(), &replies, ProjectScans::Disabled).await;
+    let before_sessions = session_ids(&state).await;
+    let refresh = state
+        .session_store
+        .hold_session_list_refresh_for_test()
+        .await;
     let target = project(&state, home.path(), "outcomes");
     let request_state = state.clone();
 
     with_parked_maintenance(move || async move {
-        let before_sessions = session_ids(&request_state).await;
         let app = http_test::init_service(
             App::new()
                 .app_data(request_state.clone())
@@ -380,8 +384,9 @@ async fn invalid_outputs_and_provider_failures_abstain_with_bounded_outcomes() {
             );
         }
         assert_eq!(provider.inputs.lock().unwrap().len(), cases.len());
-        assert_eq!(session_ids(&request_state).await, before_sessions);
     });
+    drop(refresh);
+    assert_eq!(session_ids(&state).await, before_sessions);
     state.shutdown().await;
 }
 
@@ -452,9 +457,15 @@ fn with_parked_maintenance<F>(check: impl FnOnce() -> F + Send + 'static)
 where
     F: std::future::Future<Output = ()>,
 {
-    std::thread::spawn(move || actix_web::rt::System::new().block_on(check()))
-        .join()
-        .unwrap();
+    std::thread::spawn(move || {
+        actix_web::rt::System::new().block_on(async move {
+            tokio::time::timeout(Duration::from_secs(60), check())
+                .await
+                .expect("request fixture stalled while Host maintenance was parked");
+        })
+    })
+    .join()
+    .unwrap();
 }
 
 #[actix_web::test]
