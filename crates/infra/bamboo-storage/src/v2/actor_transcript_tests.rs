@@ -101,7 +101,7 @@ impl Drop for Release {
     }
 }
 
-fn items(family: ProviderFamily, tag: &str) -> Vec<ProviderTranscriptItem> {
+pub(super) fn items(family: ProviderFamily, tag: &str) -> Vec<ProviderTranscriptItem> {
     let (protocol, payloads) = if family == ProviderFamily::Anthropic {
         (
             ProviderProtocol::AnthropicMessages2023_06_01,

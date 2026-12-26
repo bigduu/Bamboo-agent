@@ -208,13 +208,13 @@ async fn refresh_round_boundary_inner(
     let hosts = started.elapsed();
     let observed = match observation_target {
         Some((execution_id, true)) => {
-            super::state_bridge::observe_empty_root_turn(session, config, execution_id).await?
+            super::state_bridge::refresh_bound_root_turn(session, config, execution_id).await?
         }
         _ => None,
     };
-    let authority_checked = observed.is_some();
+    let authority_checked = observed.as_ref().is_some_and(|turn| turn.authority_checked);
     let (turn_refresh, observation) = if let Some(observed) = observed {
-        observed
+        (observed.refresh, observed.observation)
     } else if let Some((execution_id, continuing_run)) = observation_target {
         super::state_bridge::refresh_turn_boundary_with_observation(
             session,
