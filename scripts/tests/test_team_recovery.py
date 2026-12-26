@@ -124,8 +124,19 @@ class RecoveryTests(unittest.TestCase):
         proof = receipt_audit(notices, ok)
         self.assertTrue(proof["integer_layout_checked"])
         self.assertFalse(proof["totals_checked"])
+        self.assertFalse(proof["matched_products_checked"])
+        self.assertFalse(proof["late_correction"])
+        evidence = notices[-1]["metadata"]["team_delivery"]
+        evidence.update(matched_products_checked=True, late_correction=True)
+        self.assertFalse(receipt_audit(notices, ok)["late_correction"])
+        evidence["draft_retried"] = True
+        self.assertTrue(receipt_audit(notices, ok)["late_correction"])
+        self.assertTrue(receipt_audit(notices, ok)["matched_products_checked"])
         for changed in (ok.replace("040506", "123050"), ok[:-2], ok.replace(" 123050", "")):
-            self.assertFalse(receipt_audit(notices, changed)["integer_layout_checked"])
+            report = receipt_audit(notices, changed)
+            self.assertFalse(report["integer_layout_checked"])
+            self.assertFalse(report["matched_products_checked"])
+            self.assertFalse(report["late_correction"])
 
     def test_wire_receipts_are_content_only_and_preserve_chunk_order(self):
         parts = [{"choices": [{"delta": {"content": piece, "reasoning_content": "untrusted"}},
