@@ -31,6 +31,11 @@ impl View {
             || (self == View::Index
                 && main
                     .session
+                    .metadata
+                    .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY))
+            || (self == View::Index
+                && main
+                    .session
                     .runtime_metadata
                     .as_ref()
                     .is_some_and(|runtime| runtime.supervised_root_outcomes.is_some()));

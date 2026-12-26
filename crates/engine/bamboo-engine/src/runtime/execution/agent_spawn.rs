@@ -1205,10 +1205,7 @@ async fn reserve_session_execution_inner(
 /// replaced ~13 verbatim copies of the
 /// `cache.get(id).map(|e| e.value().clone()).map(|a| a.read().clone())` idiom.
 pub fn read_cached_session(cache: &SessionCache, id: &str) -> Option<bamboo_agent_core::Session> {
-    cache
-        .get(id)
-        .map(|e| e.value().clone())
-        .map(|a| a.read().clone())
+    cache.read_owned(id)
 }
 
 const SKILL_CONTEXT_START_MARKER: &str = "<!-- BAMBOO_SKILL_CONTEXT_START -->";

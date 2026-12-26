@@ -2,7 +2,7 @@ use std::{collections::HashMap, io};
 
 use bamboo_domain::{
     ChildWaitPolicy, CommittedChildWaitExpiry, Message, Role, Session, SessionInboxError,
-    SessionKind, SessionMessageBody, SessionMessageEnvelope, SessionMessageKind,
+    SessionKind, SessionMessageBody, SessionMessageEnvelope, SessionMessageId, SessionMessageKind,
     SessionMessageSource, WaitingForChildrenState,
 };
 use chrono::{DateTime, Utc};
@@ -363,7 +363,119 @@ fn short_circuit_wait<'a>(
     }
 }
 
+fn sealed_outcome(
+    child: &Session,
+    source: &ChildCompletionSource,
+) -> (ChildCompletion, SessionMessageId) {
+    let completion = ChildCompletion {
+        parent_session_id: source.parent_session_id.clone(),
+        child_session_id: child.id.clone(),
+        status: source.status.clone(),
+        error: child.last_run_error(),
+        completed_at: child.updated_at,
+        source: Some(source.clone()),
+    };
+    let id = child_completion_id(
+        &completion,
+        child.updated_at,
+        source.committed_result_text(child),
+        false,
+    );
+    (completion, id)
+}
+
 impl ChildCompletionCoordinator {
+    /// The targeted wait receipt followed immediately by an admitted sibling
+    /// outcome proves an interruption, not a second wait or a human takeover.
+    /// This is only scheduling evidence. Never consume or rewrite a grant here.
+    pub(super) async fn targeted_wait_interrupt(
+        &self,
+        parent: &Session,
+        target: Option<&Session>,
+        completed_at: DateTime<Utc>,
+    ) -> Option<u64> {
+        use super::parent_work::{admitted_outcome, ordinary_terminal_sibling, PARENT_WAIT_ALL};
+        let runtime = parent.agent_runtime_state.as_ref()?;
+        let wait = runtime.waiting_for_children.as_ref()?;
+        let target = target?;
+        let [.., receipt, notice] = parent.messages.as_slice() else {
+            return None;
+        };
+        let call_id = wait.registered_by_tool_call_id.as_deref()?;
+        let meta = receipt.metadata.as_ref()?;
+        // The first provider turn can still have startup's Initializing
+        // checkpoint. The router must independently verify the live owner.
+        if crate::ticket_runtime::is_managed_work_root(parent)
+            || !matches!(
+                runtime.status,
+                bamboo_domain::AgentStatusState::Idle
+                    | bamboo_domain::AgentStatusState::Initializing
+                    | bamboo_domain::AgentStatusState::Running
+            )
+            || runtime.plan_mode.is_some()
+            || runtime.suspension.is_some()
+            || parent.metadata.contains_key("runtime.suspend_reason")
+            || wait
+                .timeout_at
+                .is_some_and(|deadline| deadline <= Utc::now())
+            || !ordinary_terminal_sibling(parent, target, "completed")
+            || target.is_child_launch_cancelled(target.child_launch_generation())
+            || receipt.role != Role::Tool
+            || receipt.tool_success != Some(true)
+            || call_id.is_empty()
+            || receipt.tool_call_id.as_deref() != Some(call_id)
+            || receipt.created_at < wait.registered_at
+            || meta["tool_name"] != "SubAgent"
+            || meta[PARENT_WAIT_ALL] != false
+        {
+            return None;
+        }
+        let event = admitted_outcome(parent, notice)?;
+        let SessionMessageBody::ChildOutcome(outcome) = &event.body else {
+            return None;
+        };
+        let admission = parent.session_inbox_admission()?;
+        if event.created_at < wait.registered_at
+            || event.created_at > completed_at
+            || outcome.child_session_id == target.id
+            || outcome.status != "completed"
+            || outcome.error.is_some()
+            || event
+                .correlation_id
+                .as_deref()?
+                .strip_prefix("child_completion:")?
+                != outcome.child_session_id
+            || admission.latest_admitted_id() != Some(&event.id)
+        {
+            return None;
+        }
+        // An actor may have been reused with the same answer. Reconstruct
+        // the exact Inbox identity from its committed terminal source.
+        let sibling = self
+            .storage
+            .load_child_wait_session(parent, &outcome.child_session_id, true)
+            .await
+            .ok()??;
+        let source = ChildCompletionSource::from_committed_session(&sibling)?;
+        if !ordinary_terminal_sibling(parent, &sibling, "completed")
+            || sibling.is_child_launch_cancelled(sibling.child_launch_generation())
+            || !ordinary_child_replay_candidate(&sibling)
+            || !source.matches_parent(&sibling, parent)
+            || source.result_message_id.is_none()
+            || sealed_outcome(&sibling, &source).1 != event.id
+        {
+            return None;
+        }
+        let inbox = self.agent.session_inbox()?;
+        let generation = admission.receipt_for(&notice.id)?.generation;
+        let queue = inbox.inspect(&parent.id).await.ok()?;
+        (queue.pending == 0
+            && queue.claimed == 0
+            && queue.generation == generation
+            && inbox.was_admitted(&parent.id, &event.id).await.ok()?)
+        .then_some(generation)
+    }
+
     /// Reconcile an ordinary Child whose publication was interrupted after
     /// a short-circuit wait release. False retains the current terminal
     /// generation for another pass by the Host's existing recovery loop.
@@ -376,20 +488,7 @@ impl ChildCompletionCoordinator {
         else {
             return Ok(true);
         };
-        let completion = ChildCompletion {
-            parent_session_id: source.parent_session_id.clone(),
-            child_session_id: child.id.clone(),
-            status: source.status.clone(),
-            error: child.last_run_error(),
-            completed_at: child.updated_at,
-            source: Some(source.clone()),
-        };
-        let id = child_completion_id(
-            &completion,
-            child.updated_at,
-            source.committed_result_text(child),
-            false,
-        );
+        let (completion, id) = sealed_outcome(child, &source);
         let inbox = self
             .agent
             .session_inbox()

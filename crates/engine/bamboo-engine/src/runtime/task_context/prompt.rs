@@ -76,11 +76,12 @@ impl TaskLoopContext {
                 output.push_str(&format!(" [{}]", tags.join(" | ")));
             }
 
+            let description = item.description.trim();
             if item.status != TaskItemStatus::Completed {
                 if let Some(active_form) = item
                     .active_form
                     .as_deref()
-                    .filter(|value| !value.is_empty())
+                    .filter(|value| !value.is_empty() && value.trim() != description)
                 {
                     output.push_str(&format!(
                         "\n    {}: {}",
@@ -124,7 +125,7 @@ impl TaskLoopContext {
 
             let notes = item.notes.trim();
             let active_form = item.active_form.as_deref().map(str::trim);
-            if !notes.is_empty() && Some(notes) != active_form {
+            if !notes.is_empty() && notes != description && Some(notes) != active_form {
                 output.push_str(&format!(
                     "\n    Notes: {}",
                     Self::truncate_prompt_value(notes, 160)

@@ -178,28 +178,21 @@ pub(super) async fn complete(
             .streaming(stream(observation, id));
     }
 
-    let mut updates = Box::pin(observation.updates(false));
-    let result = updates
-        .next()
-        .await
-        .unwrap_or(Err(UNAVAILABLE))
-        .and_then(|snapshot| {
-            check_finish(&snapshot)?;
+    match observation.finished().await {
+        Ok(snapshot) => {
             let text = visible_text(&snapshot);
             let content = if text.is_empty() {
                 json!([])
             } else {
                 json!([{"type": "text", "text": text}])
             };
-            Ok(message(
+            response(&run, StatusCode::OK).json(message(
                 &id,
                 content,
                 Some("end_turn"),
                 snapshot.provider_usage,
             ))
-        });
-    match result {
-        Ok(body) => response(&run, StatusCode::OK).json(body),
+        }
         Err(error) => response(&run, error.status).json(output_error(error)),
     }
 }

@@ -134,6 +134,38 @@ impl NotificationService {
         self.dedup_and_mint(session_id, classified)
     }
 
+    /// Timed decisions never include the command, resource or approval text.
+    pub fn approval_notice(
+        &self,
+        session_id: &str,
+        occurrence: &bamboo_domain::ResponseOccurrence,
+        expired: bool,
+    ) -> Option<AgentEvent> {
+        let prefs = self.preferences();
+        if !prefs.enabled || !prefs.on_tool_approval {
+            return None;
+        }
+        let (title, body) = if expired {
+            ("Tool approval expired", "Bamboo denied this invocation after 30 minutes without an answer. Future permissions are unchanged.")
+        } else {
+            ("Tool approval pending", "Review this request in the session. After 30 minutes without an answer, Bamboo will deny this invocation.")
+        };
+        let key = bamboo_domain::SessionMessageId::stable(
+            "approval-notice:v1",
+            &serde_json::json!([session_id, occurrence, expired]),
+        );
+        self.dedup_and_mint(
+            session_id,
+            ClassifiedNotification {
+                category: policy::NotificationCategory::NeedsApproval,
+                priority: NotificationPriority::High,
+                title: title.into(),
+                body: body.into(),
+                dedup_key: key.as_str().into(),
+            },
+        )
+    }
+
     /// Shared dedup-check + [`AgentEvent::Notification`] minting used by both
     /// [`Self::notify`] and [`Self::mint_custom`], once a
     /// [`ClassifiedNotification`] has already cleared policy gating.
