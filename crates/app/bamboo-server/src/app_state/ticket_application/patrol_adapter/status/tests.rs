@@ -322,7 +322,13 @@ fn saved_incident_distinguishes_pending_diagnostic_usage_until_cleared() {
 fn earlier_escalation_keeps_its_source_after_later_checks() {
     use bamboo_orchestration::patrol::{Escalation, SupervisorReason};
 
-    for (facts, state, queued) in [(8, "available", false), (9, "stale", true)] {
+    let limit = Policy::default().max_escalation_deliveries;
+    for (facts, state, deliveries, queued) in [
+        (8, "available", limit - 1, false),
+        (8, "available", limit, false),
+        (9, "stale", limit, false),
+        (9, "stale", limit, true),
+    ] {
         let mut sample = stored();
         let cp = &mut sample.checkpoint;
         cp.last_check_ms = 150;
@@ -337,7 +343,7 @@ fn earlier_escalation_keeps_its_source_after_later_checks() {
             reason: SupervisorReason::PersistentAnomaly,
             source_revision: 5,
             cursor: 7,
-            deliveries: 1,
+            deliveries,
             queued,
             next_delivery_ms: 170,
         });
@@ -347,6 +353,9 @@ fn earlier_escalation_keeps_its_source_after_later_checks() {
         let saved = &value["incident"];
         assert_eq!(saved["escalation"]["cursor"], 7);
         assert_eq!(saved["escalation"]["source_revision"], 5);
+        assert_eq!(saved["escalation"]["delivery_limit"], limit);
+        assert_eq!(saved["escalation"]["deliveries"], deliveries);
+        assert_eq!(saved["escalation"]["next_delivery_ms"], 170);
         assert_eq!(saved["escalation"]["queued"], queued);
         assert!(saved.get("resolution").is_none());
     }
