@@ -6950,6 +6950,10 @@ mod native_chat_scope {
 
     impl Fixture {
         async fn new(id: &str) -> Self {
+            Self::with_history(id, |_| {}).await
+        }
+
+        async fn with_history(id: &str, seed: impl FnOnce(&mut Session)) -> Self {
             let home = tempfile::tempdir().unwrap();
             let a = home.path().join("workspace-a");
             let b = home.path().join("workspace-b");
@@ -7003,6 +7007,7 @@ mod native_chat_scope {
                 "completed-synthetic-command",
                 "COMPLETED_SYNTHETIC_RESULT exit_code=0",
             ));
+            seed(&mut session);
             state.storage.save_session(&session).await.unwrap();
             state.sessions.insert(
                 id.into(),
@@ -7072,6 +7077,140 @@ mod native_chat_scope {
             .await;
             (response.status(), test::read_body_json(response).await)
         }
+    }
+
+    async fn check_activated_root_delegation(initial: bool, request: Option<bool>) {
+        use bamboo_domain::{
+            provider_transcript_boundary_sha256, ModelContextResetReason, ModelContextState,
+            ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor, ProviderTranscriptItem,
+            ProviderTranscriptOrigin,
+        };
+        let family = ProviderFamily::OpenAi;
+        let protocol = ProviderProtocol::OpenAiResponsesV1;
+        let boundary = provider_transcript_boundary_sha256(None, Some("openai")).unwrap();
+        let fixture = Fixture::with_history("activated-delegation", |session| {
+            session.set_root_orchestration_prompt_enabled(initial);
+            session.model_context_state = Some(ModelContextState {
+                state_revision: 1,
+                prefix_epoch: 1,
+                cache_scope_sha256: Some("a".repeat(64)),
+                ..Default::default()
+            });
+            session
+                .activate_provider_transcript_route(family, protocol, &boundary)
+                .unwrap();
+            let prior = Message::assistant("prior", None);
+            let anchor = prior.id.clone();
+            session.add_message(prior);
+            let item = ProviderTranscriptItem::try_from_payload(
+                family,
+                protocol,
+                ProviderTranscriptOrigin::Provider,
+                ProviderTranscriptAuthor::Model,
+                json!({"type":"tool_search_call","id":"tsc_prior","execution":"client",
+                    "call_id":"prior","status":"completed","arguments":{"query":"prior"}}),
+            )
+            .unwrap();
+            session
+                .append_provider_transcript_group(anchor, None, vec![item])
+                .unwrap();
+        })
+        .await;
+        let owner = fixture.owner().await;
+        let load = || async {
+            fixture
+                .state
+                .storage
+                .load_session(&fixture.id)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let before = load().await;
+        assert_eq!(before.root_orchestration_prompt_enabled(), initial);
+        assert_eq!(
+            before
+                .provider_transcript
+                .replayable_groups(family, protocol, &boundary)
+                .len(),
+            1
+        );
+        let mut body = json!({"message": "activated root continuation"});
+        if let Some(enabled) = request {
+            body["root_orchestration_prompt"] = enabled.into();
+        }
+        let (status, response) = fixture.post(body).await;
+        assert_eq!(status, StatusCode::CREATED, "{response}");
+        let mut queued = load().await;
+        assert_eq!(queued.root_orchestration_prompt_enabled(), initial);
+        assert_eq!(queued.model_context_state, before.model_context_state);
+        assert_eq!(queued.provider_transcript, before.provider_transcript);
+        let admission = owner
+            .execution_persistence()
+            .unwrap()
+            .admit_root_inbox(
+                &mut queued,
+                fixture.state.session_inbox.clone(),
+                Some(owner.run_id()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            admission.admission_error.is_none(),
+            "{:?}",
+            admission.admission_error
+        );
+        assert_eq!(admission.committed_messages.len(), 1);
+        let stored = load().await;
+        let selected = request.unwrap_or(initial);
+        assert_eq!(stored.root_orchestration_prompt_enabled(), selected);
+        if selected != initial {
+            let ledger = stored.model_context_state.as_ref().unwrap();
+            assert_eq!(ledger.prefix_epoch, 2);
+            assert_eq!(
+                ledger.last_reset_reason,
+                Some(ModelContextResetReason::CacheScopeChanged)
+            );
+            assert!(stored
+                .provider_transcript
+                .replayable_groups(family, protocol, &boundary)
+                .is_empty());
+        } else {
+            assert_eq!(stored.model_context_state, before.model_context_state);
+            assert_eq!(stored.provider_transcript, before.provider_transcript);
+        }
+        for message in &before.messages {
+            assert!(stored.messages.iter().any(|saved| {
+                serde_json::to_value(saved).unwrap() == serde_json::to_value(message).unwrap()
+            }));
+        }
+        assert_eq!(
+            stored
+                .messages
+                .iter()
+                .filter(|m| m.content == "activated root continuation")
+                .count(),
+            1
+        );
+        assert_eq!(fixture.provider.0.load(Ordering::Relaxed), 0);
+        owner.abandon().await;
+    }
+
+    #[actix_web::test]
+    async fn activated_root_delegation_enable_commits_with_turn() {
+        Box::pin(check_activated_root_delegation(false, Some(true))).await;
+    }
+
+    #[actix_web::test]
+    async fn activated_root_delegation_disable_commits_with_turn() {
+        Box::pin(check_activated_root_delegation(true, Some(false))).await;
+    }
+
+    #[actix_web::test]
+    async fn activated_root_delegation_same_or_omitted_preserves_context() {
+        Box::pin(check_activated_root_delegation(true, Some(true))).await;
+        Box::pin(check_activated_root_delegation(true, None)).await;
     }
 
     #[actix_web::test]
