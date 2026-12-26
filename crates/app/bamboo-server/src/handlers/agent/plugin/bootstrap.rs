@@ -1,7 +1,7 @@
 //! Reconcile the two official connectors once per Host. A passive
 //! AppState (including migration, inspection and SDK use) never installs them.
 
-use std::time::Duration;
+use std::{path::Path, time::Duration};
 
 use actix_web::web;
 use bamboo_config::{
@@ -12,7 +12,7 @@ use bamboo_domain::mcp_config::McpServerConfig;
 use bamboo_plugin::{
     InstallDisposition, InstalledPlugins, PluginError, PluginInstallStatus, PluginResult,
 };
-use tokio_util::task::{task_tracker::TaskTrackerToken, TaskTracker};
+use tokio_util::task::{task_tracker::TaskTrackerToken, AbortOnDropHandle, TaskTracker};
 
 use super::{official_jiandu, official_nova};
 #[cfg(test)]
@@ -294,37 +294,139 @@ async fn reconcile(
     }
 }
 
+/// Read-only work owned by the CLI until it admits a session. No staging,
+/// service registration or installation happens in these tasks.
+#[derive(Default)]
+pub struct HeadlessDiscovery {
+    jiandu: Option<EarlyLookup>,
+    nova: Option<EarlyLookup>,
+}
+
+struct EarlyLookup {
+    policy: PluginTrustConfig,
+    task: AbortOnDropHandle<Option<PluginResult<Release>>>,
+}
+
+impl EarlyLookup {
+    fn spawn<F>(
+        home: &Path,
+        policy: &PluginTrustConfig,
+        release: official_npm::Discovery,
+        lookup: impl FnOnce(official_npm::Discovery, PluginTrustConfig) -> F + Send + 'static,
+    ) -> Self
+    where
+        F: std::future::Future<Output = PluginResult<Release>> + Send + 'static,
+    {
+        let registry = home.join("plugins/installed.json");
+        let trust = policy.clone();
+        let task = tokio::spawn(async move {
+            let registry = InstalledPlugins::load(&registry).await.ok()?;
+            if registry.removed_official.contains_key(release.id())
+                || registry.get(release.id()).is_some()
+            {
+                return None;
+            }
+            tracing::debug!(plugin = release.id(), "Starting early CLI plugin discovery");
+            Some(lookup(release, trust).await)
+        });
+        Self {
+            policy: policy.clone(),
+            task: AbortOnDropHandle::new(task),
+        }
+    }
+}
+
+// Reconcile still checks the live registry after the local boot pass. The
+// early result is useful only under exactly the same transport and trust policy.
+async fn discover(
+    pending: Option<EarlyLookup>,
+    release: official_npm::Discovery,
+    policy: &PluginTrustConfig,
+) -> PluginResult<Release> {
+    if let Some(early) = pending.filter(|work| work.policy == *policy) {
+        if let Ok(Some(result)) = early.task.await {
+            tracing::debug!(plugin = release.id(), "Consumed early CLI plugin discovery");
+            return result;
+        }
+    }
+    official_npm::latest(release, policy).await
+}
+
+impl HeadlessDiscovery {
+    pub(crate) fn begin(
+        home: &Path,
+        policy: &PluginTrustConfig,
+        facade: &bamboo_config::ConfigFacade,
+    ) -> Self {
+        let tools = facade.registry().tools_skills.snapshot();
+        if offline()
+            || background(std::env::var("BAMBOO_PLUGIN_STARTUP").ok().as_deref())
+            || tools.status != SectionStatus::Healthy
+            || tools.data.plugin_trust != *policy
+        {
+            return Self::default();
+        }
+        let start = |id| {
+            let release = official_npm::Discovery::for_id(id)?;
+            Some(EarlyLookup::spawn(
+                home,
+                policy,
+                release,
+                |release, trust| async move { official_npm::latest(release, &trust).await },
+            ))
+        };
+        Self {
+            jiandu: start("jiandu"),
+            nova: start("nova"),
+        }
+    }
+
+    /// Transfer discovery to the normal host-owned reconciliation task.
+    /// The same deadline covers local services and missing installations.
+    pub async fn start_plugins(self, state: &web::Data<AppState>, budget: Duration) {
+        let deadline = tokio::time::Instant::now() + budget;
+        let _ = tokio::time::timeout_at(deadline, state.wait_for_boot_reconcile_services()).await;
+        let ready = headless_readiness(std::env::var("BAMBOO_PLUGIN_STARTUP").ok().as_deref());
+        schedule_official_plugins(state, ready.as_ref(), self).await;
+        if let Some(ready) = ready {
+            ready.close();
+            let _ = tokio::time::timeout_at(deadline, ready.wait()).await;
+        }
+    }
+}
+
 /// Extend the existing boot task so managed updates and graceful shutdown
 /// observe the same boundary. Nothing waits on downloads to start serving.
 pub async fn start_official_plugins(state: &web::Data<AppState>) {
-    schedule_official_plugins(state, None).await;
+    schedule_official_plugins(state, None, HeadlessDiscovery::default()).await;
 }
 
-/// One-shot CLI hosts wait for local services and first installs under a
-/// single deadline. A timed-out wait leaves the Host in charge of shutdown.
+/// Start without early discovery when the caller already has a host.
 pub async fn start_headless_plugins(state: &web::Data<AppState>, budget: Duration) {
-    let deadline = tokio::time::Instant::now() + budget;
-    let _ = tokio::time::timeout_at(deadline, state.wait_for_boot_reconcile_services()).await;
+    HeadlessDiscovery::default()
+        .start_plugins(state, budget)
+        .await;
+}
 
-    let ready = headless_readiness(std::env::var("BAMBOO_PLUGIN_STARTUP").ok().as_deref());
-    schedule_official_plugins(state, ready.as_ref()).await;
-    if let Some(ready) = ready {
-        ready.close();
-        let _ = tokio::time::timeout_at(deadline, ready.wait()).await;
-    }
+fn background(mode: Option<&str>) -> bool {
+    mode.is_some_and(|mode| mode.eq_ignore_ascii_case("background"))
 }
 
 fn headless_readiness(mode: Option<&str>) -> Option<TaskTracker> {
-    if mode.is_some_and(|mode| mode.eq_ignore_ascii_case("background")) {
-        return None;
-    }
-    Some(TaskTracker::new())
+    (!background(mode)).then(TaskTracker::new)
 }
 
-async fn schedule_official_plugins(state: &web::Data<AppState>, ready: Option<&TaskTracker>) {
-    if std::env::var("BAMBOO_PLUGIN_OFFLINE")
+fn offline() -> bool {
+    std::env::var("BAMBOO_PLUGIN_OFFLINE")
         .is_ok_and(|v| matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
-    {
+}
+
+async fn schedule_official_plugins(
+    state: &web::Data<AppState>,
+    ready: Option<&TaskTracker>,
+    discovery: HeadlessDiscovery,
+) {
+    if offline() {
         return;
     }
     let mut slot = state.boot_reconcile_services_handle.lock().await;
@@ -341,13 +443,13 @@ async fn schedule_official_plugins(state: &web::Data<AppState>, ready: Option<&T
                 &state,
                 official_npm::Discovery::for_id("jiandu"),
                 jiandu,
-                official_npm::latest
+                async move |release, policy| discover(discovery.jiandu, release, policy).await
             ),
             reconcile(
                 &state,
                 official_npm::Discovery::for_id("nova"),
                 nova,
-                official_npm::latest
+                async move |release, policy| discover(discovery.nova, release, policy).await
             ),
         );
     }));
