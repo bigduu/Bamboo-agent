@@ -114,11 +114,12 @@ mod read_adoption {
                 pending.content.contains("Keep this unverified reply"),
                 "{kind}"
             );
-            assert!(!pending.content.contains("answer from them now"));
+            assert!(!pending.content.contains("Combine when ready"));
             assert!(last
                 .content
-                .contains("If the unverified replies cover this request"));
-            assert!(last.content.contains("answer from them now"));
+                .contains("Use this unverified reply for the part it covers"));
+            assert!(last.content.contains("Do only the remaining work"));
+            assert!(last.content.contains("Combine when ready"));
             assert!(last.content.contains("Skip duplicate Reads"));
         }
     }
@@ -351,7 +352,7 @@ mod read_adoption {
             );
             assert!(message.content.contains("dispatch order"));
             assert!(message.content.contains("Keep this unverified reply"));
-            assert!(!message.content.contains("answer from them now"));
+            assert!(!message.content.contains("Combine when ready"));
             assert!(message.content.contains("unverified"));
             assert!(message
                 .content
@@ -448,13 +449,30 @@ mod read_adoption {
             );
             assert!(message.content.contains(r#""path_in_assignment":true"#));
             assert!(message.content.contains("dispatch order"));
-            assert!(message.content.contains("answer from them now"));
             assert!(message.content.contains("unverified"));
             assert!(message
                 .content
                 .contains("gaps, conflicts or required checks"));
             assert!(!message.content.contains("private-"));
             assert!(fits_child_result_budget(&message));
+            // A local read and one delegated input are independent parts of the
+            // request. The member need not cover both to contribute its part.
+            let mut mixed = parent.clone();
+            mixed.messages[1].tool_calls.as_mut().unwrap()[0].function = FunctionCall {
+                name: "Read".into(),
+                arguments: json!({"file_path": "private-local-input"}).to_string(),
+            };
+            let mut local = Message::tool_result("first", "private-local-result");
+            local.metadata = Some(json!({"tool_name":"Read","success":true}));
+            mixed.messages.insert(2, local);
+            let partial = present(&mixed, &child);
+            assert!(partial.content.contains(r#""call_in_batch":2"#));
+            assert!(partial
+                .content
+                .contains("Use this unverified reply for the part it covers"));
+            assert_eq!(partial.content, message.content);
+            assert!(!partial.content.contains("private-"));
+            assert!(fits_child_result_budget(&partial));
             for omitted in [json!(""), json!(null)] {
                 let mut copy = parent.clone();
                 let args =

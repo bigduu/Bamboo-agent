@@ -824,7 +824,7 @@ fn completed_child_notice(
     }
 }
 
-const READ_GUIDANCE: &str = "If the unverified replies cover this request, answer from them now. Skip duplicate Reads except for gaps, conflicts or required checks.";
+const READ_GUIDANCE: &str = "Use this unverified reply for the part it covers. Do only the remaining work. Combine when ready. Skip duplicate Reads except for gaps, conflicts or required checks.";
 
 fn read_guidance(host: &serde_json::Value, remaining: usize) -> String {
     // Dispatch order comes from the Host, never the reply or its arrival time.
@@ -834,8 +834,8 @@ fn read_guidance(host: &serde_json::Value, remaining: usize) -> String {
         ""
     };
     // A pending sibling makes a final-answer suggestion premature. Zero also
-    // covers background delivery without a tracked wait, so keep sufficiency
-    // conditional even then. A successful Read never verifies the reply.
+    // covers background delivery without a tracked wait. A reply may cover
+    // just one part of a split with the parent and remains unverified.
     let next = if remaining > 0 {
         "Keep this unverified reply for synthesis. Skip duplicate Reads except for gaps, conflicts or required checks."
     } else {
