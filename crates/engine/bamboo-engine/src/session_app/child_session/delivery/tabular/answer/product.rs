@@ -4,6 +4,13 @@
 use super::super::{mentions_file, SELECT};
 use super::{declared, pairs, specification, Answer, BTreeSet, Fields, LazyLock, Regex};
 
+pub(super) struct Plan {
+    pub(super) fields: Vec<Field>,
+    // Values come only from the two verified reports. Never save a draft,
+    // file text or computed result in the correction.
+    factors: Vec<(u8, i64, i64)>,
+}
+
 pub(super) struct Field {
     pub(super) expected: i64,
     operation: &'static str,
@@ -183,12 +190,18 @@ pub(super) fn prepare(task: &str, spec: &str, reports: [(&str, &str); 2]) -> Opt
     let all = pairs(all)?;
     let mut amounts = Vec::new();
     let mut products = Vec::new();
+    let mut factors = Vec::new();
+    let small = (2..=10).contains(&selected.len());
     for (key, value) in selected {
         if formula.ignored.is_some_and(|s| s.as_bytes() == [key]) {
             return None;
         }
         amounts.push(value);
-        products.push(value.checked_mul(*all.get(&key)?)?);
+        let unit = *all.get(&key)?;
+        products.push(value.checked_mul(unit)?);
+        if small {
+            factors.push((key, value, unit));
+        }
     }
     let mut fields = Vec::new();
     let mut seen = BTreeSet::new();
@@ -201,16 +214,34 @@ pub(super) fn prepare(task: &str, spec: &str, reports: [(&str, &str); 2]) -> Opt
     }
     Some(Answer {
         label: order.label.to_owned(),
-        fields: Fields::Products(fields),
+        fields: Fields::Products(Plan { fields, factors }),
     })
 }
 
-pub(super) fn hint(fields: &[Field], errors: Vec<usize>) -> String {
-    let mut hint = String::from("ACK complete. Use the matching key for every selected row. Recompute from the delivered rows.");
-    for i in errors {
-        hint.push_str(&format!(" Field {} is the {}.", i + 1, fields[i].operation));
+impl Plan {
+    pub(super) fn hint(&self, errors: Vec<usize>) -> String {
+        let mut hint = String::from("ACK complete. Recompute from the selected rows.");
+        for i in errors {
+            hint.push_str(&format!(
+                " Field {} is the {}.",
+                i + 1,
+                self.fields[i].operation
+            ));
+        }
+        if !self.factors.is_empty() {
+            let pairs = self
+                .factors
+                .iter()
+                .map(|&(key, a, b)| format!("{}=({a},{b})", char::from(key)))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if pairs.len() <= 256 {
+                hint.push_str(" Matched keys (first factor, second factor): ");
+                hint.push_str(&pairs);
+            }
+        }
+        hint
     }
-    hint
 }
 
 #[cfg(test)]
@@ -315,6 +346,30 @@ mod tests {
             "",
         ] {
             assert!(prepare(TASK, SPEC, [X, (Y.0, bad)]).is_none());
+        }
+    }
+
+    #[test]
+    fn only_small_verified_factor_lists_appear_on_rejection() {
+        for reports in [[X, Y], [Y, X]] {
+            let answer = prepare(TASK, SPEC, reports).unwrap();
+            let hint = answer.correction("USE=16,7,-6,9999").unwrap();
+            assert!(hint.contains("B=(-2,3) Q=(4,4) Z=(5,2)"));
+            assert!(!hint.contains("X=") && !hint.contains("9999") && !hint.contains("20"));
+            assert!(!answer.correction("wrong shape").unwrap().contains("B="));
+            assert!(answer.correction("USE=16,7,-6,20").is_none());
+        }
+        for (n, a, b) in [(1, 2, 1), (11, 1, 1), (10, -100_000_000_000i64, -1_000_000)] {
+            let rows = |amount: i64| {
+                ('A'..='K')
+                    .take(n)
+                    .map(|k| format!("{k}={amount}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            };
+            let answer = prepare(TASK, SPEC, [(X.0, &rows(a)), (Y.0, &rows(b))]).unwrap();
+            let hint = answer.correction("USE=0,0,0,0").unwrap();
+            assert!(!hint.contains("A="));
         }
     }
 

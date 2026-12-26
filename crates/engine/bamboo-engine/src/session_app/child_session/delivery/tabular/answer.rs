@@ -90,7 +90,7 @@ fn declared(task: &str) -> Option<Order<'_>> {
 enum Fields {
     Integers(usize),
     Totals(Vec<Field>),
-    Products(Vec<product::Field>),
+    Products(product::Plan),
 }
 
 pub(in super::super) struct Answer {
@@ -239,7 +239,7 @@ impl Answer {
         match &self.fields {
             Fields::Integers(n) => *n,
             Fields::Totals(values) => values.len(),
-            Fields::Products(values) => values.len(),
+            Fields::Products(plan) => plan.fields.len(),
         }
     }
 
@@ -262,7 +262,7 @@ impl Answer {
                 Fields::Integers(_) if super::super::integer(text) => continue,
                 Fields::Integers(_) => return None,
                 Fields::Totals(values) => values[i].expected,
-                Fields::Products(values) => values[i].expected,
+                Fields::Products(plan) => plan.fields[i].expected,
             };
             if text.parse::<i64>().ok() != Some(expected) {
                 errors.push(i);
@@ -286,8 +286,8 @@ impl Answer {
         if errors.is_empty() {
             return None;
         }
-        if let Fields::Products(fields) = &self.fields {
-            return Some(product::hint(fields, errors));
+        if let Fields::Products(plan) = &self.fields {
+            return Some(plan.hint(errors));
         }
         let Fields::Totals(fields) = &self.fields else {
             return None;
