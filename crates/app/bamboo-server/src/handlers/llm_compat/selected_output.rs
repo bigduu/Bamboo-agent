@@ -8,7 +8,7 @@ use bamboo_engine::runtime::execution::visible_messages::{
     VisibleMessageStream,
 };
 use chrono::{DateTime, Utc};
-use futures::Stream;
+use futures::{Stream, StreamExt};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::app_state::AppState;
@@ -188,6 +188,15 @@ impl Observation {
                     .map(|message| message.created_at)
             })
             .unwrap_or(self.target.birth)
+    }
+
+    pub(crate) async fn finished(self) -> Result<SelectedRunOutputSnapshot, OutputError> {
+        let snapshot = Box::pin(self.updates(false))
+            .next()
+            .await
+            .unwrap_or(Err(UNAVAILABLE))?;
+        check_finish(&snapshot)?;
+        Ok(snapshot)
     }
 
     pub(crate) fn updates(

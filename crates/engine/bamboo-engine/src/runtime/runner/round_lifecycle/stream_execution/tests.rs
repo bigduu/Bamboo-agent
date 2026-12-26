@@ -30,6 +30,7 @@ use chrono::Utc;
 
 use super::super::PromptMemoryExposureFrame;
 
+mod child_notice;
 mod lesson_exposure;
 
 #[tokio::test]

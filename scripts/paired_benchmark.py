@@ -250,6 +250,7 @@ def main():
 
         record(
             scenario=args.scenario,
+            plugins=args.scenario == "startup",
             with_installed=args.with_installed,
             defaults_only=args.defaults_only,
             pairs=args.pairs,
@@ -284,6 +285,7 @@ def main():
                         180,
                         mode="team" if arm == "team" else "solo",
                         background=arm == "background",
+                        plugins=args.scenario == "startup",
                     )
                 except (
                     OSError,
