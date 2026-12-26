@@ -558,6 +558,126 @@ impl Frame {
     }
 }
 
+/// Correlate a failed follow-up and a later Host-authorized activation
+/// without storing error text or exposing another token to the model.
+pub(crate) fn bind_followup(
+    parent: &Session,
+    child: &Session,
+    completion: &crate::runtime::execution::ChildCompletion,
+    message: &mut Message,
+) {
+    use crate::runtime::execution::ChildCompletionSource;
+    let Some(input) = child
+        .session_inbox_admission()
+        .and_then(|s| s.latest_admitted_id())
+    else {
+        return;
+    };
+    let (Some(meta), Some(source)) = (message.metadata.as_mut(), completion.source.as_ref()) else {
+        return;
+    };
+    let failure = completion.status == "error"
+        && source.result_message_id.is_none()
+        && meta["child_final_response_included"] == false
+        && meta["child_report_rejected"] != true
+        && completion
+            .error
+            .as_deref()
+            .is_some_and(|e| !e.ends_with(INVALID_REPORT));
+    let validated = completion.status == "completed"
+        && meta["child_report_validated"] == true
+        && parent.messages.iter().rev().take(128).any(|m| {
+            m.metadata.as_ref().is_some_and(|v| {
+                v["child_session_id"] == child.id && v["child_failed_source_sha256"].is_string()
+            })
+        });
+    if !(failure || validated)
+        || source.reconciled_failure_at().is_some()
+        || !source.matches_completion(completion)
+        || !requires_full_read(parent)
+        || !super::result_projection::observable_member(parent, child)
+        || !source.matches_parent(child, parent)
+        || ChildCompletionSource::from_committed_session(child).as_ref() != Some(source)
+    {
+        return;
+    }
+    // Input history and the admitted inbox ID stay fixed across a retry.
+    // A fresh chat to the same actor changes both. The activation ID changes
+    // on every run and is intentionally part of the separate source digest.
+    let key = json!([
+        parent.id,
+        child.id,
+        child.created_at,
+        input.as_str(),
+        source.assignment_sha256,
+        source.input_sha256
+    ]);
+    meta["child_followup_sha256"] = json!(hex::encode(Sha256::digest(key.to_string().as_bytes())));
+    if failure {
+        meta["child_failed_source_sha256"] = json!(team_review::source_digest(source));
+    }
+}
+
+/// Keep the original assignment pending across exactly one failed activation.
+/// Only a new validated frame can discharge it. This never initiates work.
+fn replaced_followup(
+    parent: &Session,
+    messages: &[Message],
+    frames: &[Frame],
+    actor: &str,
+) -> bool {
+    let Some(failure) = messages.first() else {
+        return false;
+    };
+    let Some(meta) = failure.metadata.as_ref() else {
+        return false;
+    };
+    let (Some(input), Some(source)) = (
+        meta["child_followup_sha256"].as_str(),
+        meta["child_failed_source_sha256"].as_str(),
+    ) else {
+        return false;
+    };
+    if frames.len() != 2
+        || !frames.iter().any(|f| f.actor == actor)
+        || frames.iter().any(|f| f.source == source)
+        || failure.compressed
+        || failure.compression_level != 0
+        || failure.compressed_by_event_id.is_some()
+        || meta["child_session_id"] != actor
+        || meta["child_final_response_included"] != false
+        || meta["child_output_truncated"] == true
+        || meta["child_report_rejected"] == true
+        || meta["child_report_validated"] == true
+        || ![input, source]
+            .into_iter()
+            .all(super::result_projection::lowercase_sha256)
+        || !requires_full_read(parent)
+    {
+        return false;
+    }
+    if !matches!(admitted_outcome(parent, failure).map(|e| e.body),
+        Some(SessionMessageBody::ChildOutcome(o)) if o.child_session_id == actor && o.status == "error"
+           && !o.error.as_deref().is_some_and(|e| e.ends_with(INVALID_REPORT)))
+    {
+        return false;
+    }
+    let Some((end, next)) = messages
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, m)| m.role == Role::User)
+    else {
+        return false;
+    };
+    super::terminal_wait::queued_retry(&messages[..=end], actor)
+        && next
+            .metadata
+            .as_ref()
+            .is_some_and(|m| m["child_followup_sha256"] == input)
+        && Frame::admitted(parent, next).is_some_and(|f| f.actor == actor && f.source != source)
+}
+
 pub(crate) struct Delivery {
     frames: Vec<Frame>,
     replayed: bool,
@@ -587,7 +707,17 @@ impl Delivery {
                     awaiting.push(actor);
                 }
             } else if m.role == Role::User {
-                let kind = m.metadata.as_ref()?.get("runtime_kind")?.as_str()?;
+                let meta = m.metadata.as_ref()?;
+                let kind = meta.get("runtime_kind")?.as_str()?;
+                if kind == "child_completion_resume" && meta["child_status"] == "error" {
+                    let [actor] = awaiting.as_slice() else {
+                        return None;
+                    };
+                    if replayed || !replaced_followup(parent, &messages[i..], &frames, actor) {
+                        return None;
+                    }
+                    continue;
+                }
                 if kind == REPLAY {
                     replayed = true;
                     continue;

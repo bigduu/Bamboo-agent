@@ -1202,6 +1202,17 @@ The reviewer can return just the selected identifiers when a file-specific
 clause requests them. An explicit list of letter=integer pairs requires a
 value for each reported key.
 
+A direct member restricted to Read can use one private inference replacement
+before the first Read under the shared connector policy. It cannot repeat a
+tool, override a run budget, bypass the caller scope or retry a rejected report.
+A later successful follow-up may also supersede one unsuccessful activation
+when the Host already authorized and queued an in-place retry. The failed
+notice, the successful retry receipt and the replacement must be in order.
+Both outcomes must be admitted for the same member and the same inbox input.
+The successful report must have a new sealed source and pass full validation.
+The first failure stays in history and never earns a receipt. No extra work is
+scheduled by this comparison.
+
 A narrow additional check covers explicit complete updates. For example,
 a request can ask a member to read `changes.csv` and `add adjustment by key`,
 and specify `changes.csv: all keys` as a list of letter=integer pairs.

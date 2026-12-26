@@ -310,6 +310,38 @@ fn paired_call(messages: &[Message], index: usize) -> Option<(Value, usize, &Mes
     ))
 }
 
+/// The caller bounds this slice by two consecutive admitted outcomes.
+/// The command has already been authorized and run. It is neither a new
+/// assignment nor proof that its replacement finished successfully.
+pub(super) fn queued_retry(messages: &[Message], actor: &str) -> bool {
+    let [failure, between @ .., replacement] = messages else {
+        return false;
+    };
+    let mut controls = between.iter().enumerate().filter_map(|(i, reply)| {
+        if reply.role != Role::Tool {
+            return None;
+        }
+        let (args, _, call) = paired_call(between, i)?;
+        (args["intent"] == "control").then_some((args, call, reply))
+    });
+    let Some((args, call, reply)) = controls.next() else {
+        return false;
+    };
+    controls.next().is_none()
+        && matches!(call.tool_calls.as_deref(), Some([_]))
+        && args["message"].as_str().map(str::trim) == Some("retry")
+        && args["target"] == actor
+        && args.get("action").is_none()
+        && failure.created_at <= call.created_at
+        && call.created_at <= reply.created_at
+        && reply.created_at <= replacement.created_at
+        && receipt(reply).is_some_and(|ack| {
+            ack["actor_id"] == actor
+                && ack["observed_status"] == "queued"
+                && ack.get("delivery_message_id").is_none()
+        })
+}
+
 /// A successful, single result query after the notices may be a request
 /// to retrieve a missed frame. No new work or delegated authority here.
 pub(super) fn result_queried(messages: &[Message], member: impl Fn(&str) -> bool) -> Option<()> {

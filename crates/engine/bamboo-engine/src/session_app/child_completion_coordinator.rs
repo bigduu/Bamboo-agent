@@ -799,6 +799,21 @@ fn completed_child_notice(
     answer: Option<&str>,
     projection: Option<&serde_json::Value>,
 ) -> Message {
+    let mut notice = child_notice_body(parent, child, completion, remaining, answer, projection);
+    if let Some(child) = child {
+        super::child_session::delivery::bind_followup(parent, child, completion, &mut notice);
+    }
+    notice
+}
+
+fn child_notice_body(
+    parent: &Session,
+    child: Option<&Session>,
+    completion: &ChildCompletion,
+    remaining: usize,
+    answer: Option<&str>,
+    projection: Option<&serde_json::Value>,
+) -> Message {
     let committed = child
         .zip(completion.source.as_ref())
         .filter(|(child, source)| {
