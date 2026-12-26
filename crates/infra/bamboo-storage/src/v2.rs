@@ -9315,10 +9315,8 @@ impl SessionStoreV2 {
             runtime_task,
             session_write,
             owner.map(|owner| {
-                root_actor_runtime::RootActorWriteProof::new(
-                    self.sessions_dir.join(&session.id),
-                    owner.clone(),
-                )
+                self.root_executions
+                    .proof(self.sessions_dir.join(&session.id), owner)
             }),
         );
         self.save_runtime_state_after_lock(
@@ -9607,6 +9605,9 @@ impl SessionStoreV2 {
             total_ms = total.as_millis() as u64,
             "session runtime-state commit completed"
         );
+        // Publication revalidates and reads the committed Root independently.
+        // The normalized input can release its transcript before that read.
+        drop(normalized);
         if let Some(publish) = publish {
             self.publish_root_actor_runtime(guards, publish).await?;
         }
@@ -10124,8 +10125,23 @@ impl SessionStoreV2 {
     ) -> io::Result<Option<Session>> {
         let publication_started = Instant::now();
         let persisted = &mut save.candidate;
-        let previous_main = &save.previous_main;
         let previous_sidecar = &save.previous_sidecar;
+        let previous_version = save
+            .previous_main
+            .as_ref()
+            .map(|main| main.metadata_version);
+        let previous_projection = save
+            .previous_main
+            .as_ref()
+            .zip(previous_sidecar.as_ref())
+            .and_then(|(main, side)| actor_tree_runtime_projection(side, main));
+        // Reconciliation has checked the complete previous transcript and
+        // adopted its retention floor. Release it before encoding the next
+        // generation. Only a resident handoff can still need Main as a
+        // fallback for a missing runtime sidecar.
+        if guards.resident_idle_assignment.is_none() || previous_sidecar.is_some() {
+            save.previous_main = None;
+        }
         let profile = matches!(edit, Some(MetadataEdit::ExecutionProfile));
         let mutation = match edit {
             Some(MetadataEdit::Presentation(mutation)) => Some(mutation),
@@ -10171,7 +10187,7 @@ impl SessionStoreV2 {
             let tree = self.acquire_actor_tree_write_guard(root_id).await?;
             guards.hold_tree(tree);
         }
-        if session.kind == SessionKind::Child && previous_main.is_none() {
+        if session.kind == SessionKind::Child && previous_version.is_none() {
             self.check_child_birth(session, guards).await?;
         }
         let directory_started = Instant::now();
@@ -10180,10 +10196,6 @@ impl SessionStoreV2 {
         let path = abs_dir.join("session.json");
         stages.directory_preparation = directory_started.elapsed();
 
-        let previous_projection = previous_main
-            .as_ref()
-            .zip(previous_sidecar.as_ref())
-            .and_then(|(main, side)| actor_tree_runtime_projection(side, main));
         let presentation_observations = if let (Some(candidate), Some(mutation)) =
             (presentation_candidate.as_mut(), mutation)
         {
@@ -10209,22 +10221,18 @@ impl SessionStoreV2 {
         if previous_projection.as_ref() != Some(&actor_tree_session_projection(session))
             || runtime_availability_changed
         {
-            let root = if session.kind == SessionKind::Root {
-                Some(session.clone())
-            } else {
-                self.actor_tree_root_for_child_write(root_id).await?
-            };
-            if let Some(root) = root.as_ref() {
-                self.bump_actor_tree_revision_with_default_writer(root, guards)
+            if session.kind == SessionKind::Root {
+                self.bump_actor_tree_revision_with_default_writer(session, guards)
+                    .await?;
+            } else if let Some(root) = self.actor_tree_root_for_child_write(root_id).await? {
+                self.bump_actor_tree_revision_with_default_writer(&root, guards)
                     .await?;
             }
         }
 
         if let Some(observations) = presentation_observations {
-            let base_version = previous_main
-                .as_ref()
-                .ok_or_else(|| other_io_error("presentation commit requires canonical Main"))?
-                .metadata_version;
+            let base_version = previous_version
+                .ok_or_else(|| other_io_error("presentation commit requires canonical Main"))?;
             self.write_default_bytes(
                 &abs_dir.join(session_metadata::FILE_NAME),
                 session_metadata::encode(session, Some(base_version))?,
@@ -10291,7 +10299,7 @@ impl SessionStoreV2 {
             && !guards.root_outcome_finalized
             && !root_proof_prepared
             && !supervisor_proof_prepared
-            && previous_main.is_some()
+            && previous_version.is_some()
             && session.pending_question.is_none()
             && mutation.is_none()
             && session
@@ -10307,7 +10315,7 @@ impl SessionStoreV2 {
             }
             let previous = previous_sidecar
                 .as_ref()
-                .or(previous_main.as_ref())
+                .or(save.previous_main.as_ref())
                 .ok_or_else(|| {
                     other_io_error("idle resident assignment requires an existing Child")
                 })?;
@@ -10472,7 +10480,7 @@ impl SessionStoreV2 {
         if let Some((path, bytes)) = profile_observation {
             self.write_default_bytes(&path, bytes, guards).await?;
         }
-        if mutation.is_some() || previous_main.is_none() {
+        if mutation.is_some() || previous_version.is_none() {
             self.write_default_bytes(
                 &abs_dir.join(session_metadata::FILE_NAME),
                 session_metadata::encode(session, None)?,

@@ -72,6 +72,16 @@ pub fn agents_skills_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".agents").join("skills"))
 }
 
+/// Only public archives are shared. Installation state stays in the data
+/// directory. An explicit empty or relative override disables the cache.
+pub fn official_npm_cache_dir() -> Option<PathBuf> {
+    let base = match std::env::var_os("BAMBOO_PLUGIN_CACHE_DIR") {
+        Some(path) => PathBuf::from(path),
+        None => dirs::cache_dir()?.join("bamboo"),
+    };
+    base.is_absolute().then(|| base.join("official-npm-v1"))
+}
+
 /// Get config.json path (in data directory)
 pub fn config_json_path() -> PathBuf {
     bamboo_dir().join("config.json")
