@@ -738,8 +738,19 @@ async fn running_coordination_guidance_precedes_the_user_without_disclosing_the_
         .to_string()
         .contains("Call `discover_capabilities` by itself"));
     let text = messages[guide_index]["content"].as_str().unwrap();
-    assert!(text.len() < 750);
+    assert!(
+        text.len() <= 650,
+        "directory guide was {} bytes",
+        text.len()
+    );
+    let lookup = text.find("action=list_running").unwrap();
+    let discovery = text.find("Call `discover_capabilities`").unwrap();
+    assert!(lookup < discovery, "state the use case before discovery");
     for required in [
+        "polling",
+        "Keyed handoffs",
+        "query=session_coordination",
+        "can_send=true",
         "action=list_running",
         "action=send",
         "same operation ID and arguments",
@@ -758,6 +769,55 @@ async fn running_coordination_guidance_precedes_the_user_without_disclosing_the_
         .messages
         .iter()
         .any(|message| message.content.contains(COORDINATION_GUIDANCE_TITLE)));
+}
+
+#[test]
+fn directory_guide_does_not_promote_peer_sends_in_plan_mode() {
+    use crate::runtime::runner::session_setup::prompt_envelope::build_session_coordination_context_block;
+    use bamboo_domain::{CapabilityLoadingMode, PermissionMode};
+
+    let session = Session::new("parent", "model");
+    let catalog = [coordination_schema()];
+    let discovery = [schema("discover_capabilities")];
+    let deferred = build_session_coordination_context_block(
+        &session,
+        &catalog,
+        &discovery,
+        CapabilityLoadingMode::StickyFallback,
+        PermissionMode::Plan,
+    )
+    .expect("read-only directory discovery");
+    assert!(deferred.content.contains("query=session_coordination"));
+    assert!(!deferred.content.contains("action=send"));
+    assert!(build_session_coordination_context_block(
+        &session,
+        &catalog,
+        &[],
+        CapabilityLoadingMode::StickyFallback,
+        PermissionMode::Plan,
+    )
+    .is_none());
+    for mode in [
+        CapabilityLoadingMode::Progressive,
+        CapabilityLoadingMode::StickyFallback,
+    ] {
+        let block = build_session_coordination_context_block(
+            &session,
+            &catalog,
+            &catalog,
+            mode,
+            PermissionMode::Plan,
+        )
+        .expect("read-only directory access");
+        let body = block.content;
+        assert!(body.contains("action=list_running") && body.contains("Keyed handoffs"));
+        assert!(!body.contains("action=send"));
+        assert!(body.contains("your own instructions and permissions"));
+        assert_eq!(
+            body.contains("native discovery"),
+            mode == CapabilityLoadingMode::Progressive
+        );
+    }
 }
 
 #[tokio::test]

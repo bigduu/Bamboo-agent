@@ -333,6 +333,12 @@ async fn selected_chat_completion_surfaces_cancellation_and_provider_error() {
     let error = data(&frame(&mut body).await.unwrap());
     assert_eq!(error["error"]["code"], "selected_run_cancelled");
     assert!(frame(&mut body).await.is_none());
+    let (status, replay, replay_headers) =
+        request_headers(&state, PATH, activation_body(), &headers).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(replay, error);
+    assert_eq!(replay_headers.get("bamboo-run-id").unwrap(), run);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
 
     let home = tempfile::tempdir().unwrap();
     let provider = CompletionProvider::new(None, true);

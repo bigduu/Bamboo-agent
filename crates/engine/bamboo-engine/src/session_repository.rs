@@ -19,7 +19,9 @@ use bamboo_agent_core::Session;
 use bamboo_domain::RetrievalWindowCheckpointOutcome;
 use bamboo_storage::LockedSessionStore;
 
-use crate::{read_cached_session, SessionCache};
+#[cfg(test)]
+use crate::read_cached_session;
+use crate::SessionCache;
 
 #[path = "session_repository_root_inbox.rs"]
 mod root_inbox;
@@ -523,12 +525,12 @@ impl SessionRepository {
     /// Load a session from the memory cache, falling back to durable storage
     /// (and back-filling the cache on a storage hit). `None` if absent in both.
     pub async fn load(&self, session_id: &str) -> Option<Session> {
-        if let Some(session) = read_cached_session(&self.cache, session_id) {
+        if let Some(session) = self.cache.read_owned(session_id) {
             return Some(session);
         }
 
         let _guard = self.persistence.acquire_lock(session_id).await;
-        if let Some(session) = read_cached_session(&self.cache, session_id) {
+        if let Some(session) = self.cache.read_owned(session_id) {
             return Some(session);
         }
 
@@ -537,10 +539,7 @@ impl SessionRepository {
         self.run_post_durable_hook("load", session_id);
         match loaded {
             Ok(Some(session)) => {
-                self.cache.insert(
-                    session_id.to_string(),
-                    Arc::new(crate::SessionSnapshot::new(session.clone())),
-                );
+                self.cache.backfill(session_id, &session);
                 Some(session)
             }
             _ => None,
@@ -558,8 +557,8 @@ impl SessionRepository {
                 .unwrap_or(0);
             (session.task_list.clone(), version)
         };
-        if let Some(cached) = self.cache.get(session_id) {
-            return Some(task_list(&cached.read()));
+        if let Some(cached) = self.cache.read(session_id) {
+            return Some(task_list(&cached));
         }
         self.storage
             .load_task_control_plane(session_id)
@@ -574,12 +573,12 @@ impl SessionRepository {
     /// swallowing them to `None`. Cache hit short-circuits; a storage hit
     /// back-fills the cache.
     pub async fn try_load(&self, session_id: &str) -> std::io::Result<Option<Session>> {
-        if let Some(session) = read_cached_session(&self.cache, session_id) {
+        if let Some(session) = self.cache.read_owned(session_id) {
             return Ok(Some(session));
         }
 
         let _guard = self.persistence.acquire_lock(session_id).await;
-        if let Some(session) = read_cached_session(&self.cache, session_id) {
+        if let Some(session) = self.cache.read_owned(session_id) {
             return Ok(Some(session));
         }
 
@@ -587,10 +586,7 @@ impl SessionRepository {
         #[cfg(test)]
         self.run_post_durable_hook("try_load", session_id);
         if let Some(ref session) = loaded {
-            self.cache.insert(
-                session_id.to_string(),
-                Arc::new(crate::SessionSnapshot::new(session.clone())),
-            );
+            self.cache.backfill(session_id, session);
         }
         Ok(loaded)
     }
@@ -678,7 +674,9 @@ impl SessionRepository {
     /// Root birth or mode epoch outrank verified durable authority.
     pub async fn load_merged_checked(&self, session_id: &str) -> std::io::Result<Option<Session>> {
         let _guard = self.persistence.acquire_lock(session_id).await;
-        let memory_session = read_cached_session(&self.cache, session_id);
+        // Hold the immutable version through the comparison. A durable winner
+        // never needs a private copy of the old transcript.
+        let memory_session = self.cache.read(session_id);
         let storage_session = self.storage.load_session(session_id).await?;
         #[cfg(test)]
         self.run_post_durable_hook("load_merged", session_id);
@@ -714,7 +712,12 @@ impl SessionRepository {
                     merged_log!(trace);
                 }
                 let memory_updated_at = memory.updated_at;
-                let chosen = if prefer_storage { storage } else { memory };
+                let chosen = if prefer_storage {
+                    storage
+                } else {
+                    drop(storage);
+                    memory.clone()
+                };
                 // Cache-aside refresh with a hard no-regression invariant: only
                 // write back when we actually reconciled *to storage* (a memory
                 // win is already the cached copy; re-inserting it would needlessly
@@ -733,12 +736,9 @@ impl SessionRepository {
                 }
                 Some(chosen)
             }
-            (Some(memory), None) => Some(memory),
+            (Some(memory), None) => Some(memory.clone()),
             (None, Some(storage)) => {
-                self.cache.insert(
-                    session_id.to_string(),
-                    Arc::new(crate::SessionSnapshot::new(storage.clone())),
-                );
+                self.cache.backfill(session_id, &storage);
                 Some(storage)
             }
             (None, None) => None,
@@ -757,7 +757,7 @@ impl SessionRepository {
                     session_id,
                     error
                 );
-                read_cached_session(&self.cache, session_id)
+                self.cache.read_owned(session_id)
             }
         }
     }
@@ -1654,28 +1654,30 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
 /// existing cache projection only within the same Session lifetime and reset
 /// generation; consumers requiring durable outcome truth must read Main.
 fn merge_runtime_control_plane_cache(cached: &mut Session, saved: &Session) {
-    let messages = cached.messages.clone();
-    let provider_transcript = cached.provider_transcript.clone();
+    // A sidecar cannot replace a complete Session of another birth or reset
+    // generation. It may even be a delayed callback from the previous one.
+    // Check inside the RCU retry, without invalidating the live slot.
+    if cached.id != saved.id
+        || cached.created_at != saved.created_at
+        || cached.kind != saved.kind
+        || cached.authority_identity != saved.authority_identity
+        || cached.check_conversation_generation(saved).is_err()
+    {
+        return;
+    }
+    // SessionSnapshot::update already detached this version. Move the two
+    // Main streams and their receipts rather than copying either transcript.
+    let mut refreshed = saved.clone_without_transcript();
+    refreshed.messages = std::mem::take(&mut cached.messages);
+    refreshed.provider_transcript = std::mem::take(&mut cached.provider_transcript);
     let admission = cached
         .runtime_metadata
-        .as_ref()
-        .and_then(|metadata| metadata.session_inbox_admission.clone());
-    let same_lifetime = cached.id == saved.id
-        && cached.created_at == saved.created_at
-        && cached.kind == saved.kind
-        && cached.authority_identity == saved.authority_identity
-        && cached.check_conversation_generation(saved).is_ok();
-    let outcomes = if same_lifetime {
-        cached
-            .runtime_metadata
-            .as_ref()
-            .and_then(|metadata| metadata.supervised_root_outcomes.clone())
-    } else {
-        None
-    };
-    let mut refreshed = saved.clone();
-    refreshed.messages = messages;
-    refreshed.provider_transcript = provider_transcript;
+        .as_mut()
+        .and_then(|metadata| metadata.session_inbox_admission.take());
+    let outcomes = cached
+        .runtime_metadata
+        .as_mut()
+        .and_then(|metadata| metadata.supervised_root_outcomes.take());
     if let Some(admission) = admission {
         refreshed
             .runtime_metadata
@@ -1898,15 +1900,11 @@ mod tests {
             Some(outcomes)
         );
 
-        // A reused ID is not the old Session's birth and cannot inherit facts.
+        // Only a full publication may replace the old birth and its facts.
         saved.created_at += chrono::Duration::seconds(1);
+        let original = serde_json::to_value(&cached).unwrap();
         merge_runtime_control_plane_cache(&mut cached, &saved);
-        assert!(cached
-            .runtime_metadata
-            .as_ref()
-            .unwrap()
-            .supervised_root_outcomes
-            .is_none());
+        assert_eq!(serde_json::to_value(&cached).unwrap(), original);
     }
 
     #[derive(Default)]
@@ -2040,6 +2038,54 @@ mod tests {
             session.id.clone(),
             Arc::new(crate::SessionSnapshot::new(session.clone())),
         );
+    }
+
+    #[tokio::test]
+    async fn cold_read_paths_reuse_then_release_replayable_sessions() {
+        let storage: Arc<dyn Storage> = Arc::new(MapStorage::default());
+        let repo = test_repo(storage.clone());
+        let mut original = Session::new("cold", "persisted");
+        original.add_message(bamboo_agent_core::Message::user("retained on disk"));
+        storage.save_session(&original).await.unwrap();
+        let expected = serde_json::to_value(&original).unwrap();
+        for path in ["load", "try_load", "merged"] {
+            let loaded = match path {
+                "load" => repo.load("cold").await,
+                "try_load" => repo.try_load("cold").await.unwrap(),
+                _ => repo.load_merged_checked("cold").await.unwrap(),
+            };
+            assert_eq!(serde_json::to_value(loaded.unwrap()).unwrap(), expected);
+            assert!(repo.cache().contains_key("cold"));
+            assert!(repo.load_task_list("cold").await.is_some());
+            assert!(repo.try_load("cold").await.unwrap().is_some());
+            // History handlers use the public accessor after the first disk
+            // load. A detached copy must not pin the cache's mutable slot.
+            let detached = crate::read_cached_session(repo.cache(), "cold").unwrap();
+            assert_eq!(
+                repo.cache().evict_read_backfills(Duration::ZERO, |_| false),
+                1
+            );
+            assert!(repo.cache().is_empty());
+            assert_eq!(serde_json::to_value(&detached).unwrap(), expected);
+        }
+        assert_eq!(
+            serde_json::to_value(storage.load_session("cold").await.unwrap().unwrap()).unwrap(),
+            expected
+        );
+    }
+
+    #[test]
+    fn refreshing_runtime_metadata_moves_the_detached_message_buffer() {
+        let mut cached = Session::new("cold", "original");
+        cached.add_message(bamboo_agent_core::Message::user("durable transcript"));
+        let messages = cached.messages.as_ptr();
+        let mut saved = cached.clone();
+        saved.model = "changed".into();
+        saved.messages.clear();
+        merge_runtime_control_plane_cache(&mut cached, &saved);
+        assert_eq!(cached.model, "changed");
+        assert_eq!(cached.messages.as_ptr(), messages);
+        assert_eq!(cached.messages[0].content, "durable transcript");
     }
 
     #[tokio::test]
@@ -2985,16 +3031,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn stale_control_plane_save_keeps_checkpointed_ledger_in_durable_and_cache() {
-        let temp = tempfile::tempdir().unwrap();
-        let storage: Arc<dyn Storage> = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .expect("SessionStoreV2"),
-        );
-        let repo = test_repo(storage.clone());
-        let id = "control-plane-ledger-cache";
+    fn session_with_native_transcript(id: &str) -> Session {
         let mut initial = Session::new(id, "model");
         initial.add_message(bamboo_agent_core::Message::user("durable transcript"));
         let assistant = bamboo_agent_core::Message::assistant("normalized", None);
@@ -3014,6 +3051,47 @@ mod tests {
         initial
             .append_provider_transcript_group(&anchor, None, vec![native_item])
             .unwrap();
+        initial
+    }
+
+    #[test]
+    fn runtime_publication_cannot_splice_transcripts_or_inbox_cursors_across_generations() {
+        let repo = test_repo(Arc::new(MapStorage::default()));
+        let mut original = session_with_native_transcript("runtime-cache");
+        original
+            .session_inbox_admission_mut()
+            .last_observed_sequence = 42;
+        let mut reborn = original.clone();
+        reborn.created_at += chrono::Duration::seconds(1);
+        let reset = admission_tests::changed_generation(original.clone());
+        reset.validate_conversation_state().unwrap();
+        for newer in [reborn, reset] {
+            for (live, other) in [(&original, &newer), (&newer, &original)] {
+                cache_put(&repo, live);
+                let mut sidecar = other.clone_without_transcript();
+                sidecar.model = "different".into();
+                sidecar.session_inbox_admission_mut().last_observed_sequence = 7;
+                repo.publish_runtime_control_plane(&sidecar);
+                let actual = read_cached_session(repo.cache(), &live.id).unwrap();
+                assert_eq!(
+                    serde_json::to_value(actual).unwrap(),
+                    serde_json::to_value(live).unwrap()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_control_plane_save_keeps_checkpointed_ledger_in_durable_and_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(
+            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
+                .await
+                .expect("SessionStoreV2"),
+        );
+        let repo = test_repo(storage.clone());
+        let id = "control-plane-ledger-cache";
+        let initial = session_with_native_transcript(id);
         storage.save_session(&initial).await.unwrap();
         cache_put(&repo, &initial);
         let mut stale = initial.clone();
@@ -3423,11 +3501,15 @@ mod tests {
             persisted: Mutex::new(Some(previous.clone())),
         });
         let repo = test_repo(storage);
-        cache_put(&repo, &previous);
+        repo.load(id).await.expect("cold read");
 
         let mut current = previous;
         current.model = "current".to_string();
         repo.save_and_cache(&mut current).await;
+        assert_eq!(
+            repo.cache().evict_read_backfills(Duration::ZERO, |_| false),
+            0
+        );
         assert_eq!(
             read_cached_session(repo.cache(), id)
                 .expect("refreshed cache")
