@@ -203,7 +203,7 @@ If the relevant cache is missing, dispatch CI once from this repository.
 
 ```bash
 gh api 'repos/{owner}/{repo}/actions/caches?ref=refs/heads/dev&per_page=100' \
-  --jq '.actions_caches[] | [.key, .size_in_bytes, .last_accessed_at] | @tsv'
+  --jq '.actions_caches[] | [.id, .key, .size_in_bytes, .last_accessed_at] | @tsv'
 sha=$(gh api 'repos/{owner}/{repo}/branches/dev' --jq .commit.sha)
 gh workflow run ci.yml --ref dev -f snapshot_sha="$sha" -F warm_feature_caches=true
 ```
@@ -214,13 +214,38 @@ Linux Shell probes. Windows x64 and macOS diagnostics still require
 A cold PR still runs all selected checks, but its retry cannot use a new
 PR-local cache.
 
-One job saves each key. Ticket and Server settings seed the Agent and Server
-shards. The Shell probe uses its own Ubuntu 22.04 key. The packages-3 pilot
-reads packages-0 dependencies. The remaining package shards, both ARM64
-targets and MSRV each use separate keys. Lint seeds the all-features
-dependencies for Lint and Documentation. Documentation never saves its
-target directory. Every run builds its own Rustdoc site and packages a fresh
-`target/pages` with the current source receipt. Observer tests seed their
-API-only test dependencies. Planner lint seeds the shared Planner and
-Observer API-only lint key. Measure restore and compilation times on matching
-cold and warm runs before sharing more keys.
+Eight jobs can save CI dependency caches. Ticket and Server settings seed
+Agent and Server. Observer tests read the Server cache. The Shell probe
+keeps a separate Ubuntu 22.04 cache. All five package shards read the
+dependencies saved by packages-4. Each ARM64 target and MSRV has its own
+cache. Lint supplies Documentation and the targeted checks. The Cargo
+isolation test never restores a cache. Documentation builds a fresh Rustdoc
+site and packages `target/pages` with the current source receipt.
+
+### Leave space for native release builds
+
+Before a warm run writes anything, `scripts/ci-cache-budget.cjs` reads the
+repository cache inventory and reserves 4 GiB of the 10 GiB budget for the
+five native targets. It counts every other cache, including other branches
+and older generations. It estimates each missing CI archive from compressed
+sizes observed on hosted runners. The estimate does not enforce a GitHub
+storage partition. Review it after a dependency or compiler change.
+
+The warm run lists eligible writers in Validation Source. If the inventory
+is incomplete, or a graph already has a cache, the affected jobs only
+restore dependencies. Tests still run. After a toolchain change, check the
+exact missed key in the job log. If a stale CI generation occupies that
+slot, retire only its confirmed cache ID before warming again.
+
+To restore missing release dependencies without publishing, run this
+workflow on protected `dev`.
+
+```bash
+sha=$(gh api 'repos/{owner}/{repo}/branches/dev' --jq .commit.sha)
+gh workflow run warm-executable-cache.yml --ref dev -f snapshot_sha="$sha"
+```
+
+Each native runner checks the release key and compiles only on a miss.
+The warm run uses the committed frontend. The publisher still stamps the
+version, rebuilds workspace crates with the sealed frontend, and verifies
+each executable.
