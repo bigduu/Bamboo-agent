@@ -94,6 +94,7 @@ pub(super) async fn construct_native_envelope(
             text: user.content,
             parts: user.content_parts.unwrap_or_default(),
             skill_request: data,
+            root_orchestration_prompt: None,
         });
     envelope.validate().map_err(|e| {
         crate::error::json_error(actix_web::http::StatusCode::BAD_REQUEST, e.to_string())
