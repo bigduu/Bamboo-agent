@@ -82,7 +82,16 @@ test('the packer retains all executable and browser archives and their exact npm
     'sha256 = packager["sha256"]',
     'host = {"sizeBytes": len(raw), "sha256": sha256(raw),',
     '        "files": [{"path": name, "sha256": sha256(data), "sizeBytes": len(data)} for name, data in files.items()]}',
-    'version, source = "9999.1.2", "1" * 40',
+    'import subprocess',
+    'repo = Path(sys.argv[1])',
+    'def git(*args): return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", "-c", "commit.gpgsign=false", *args], cwd=repo, encoding="utf8").strip()',
+    'git("init", "-q")',
+    'git("commit", "--allow-empty", "-qm", "Previous release")',
+    'git("tag", "v9999.1.1")',
+    'git("commit", "--allow-empty", "-qm", "修复启动", "-m", "Do not include body")',
+    'version, source = "9999.1.2", git("rev-parse", "HEAD")',
+    'git("tag", "v" + version)',
+    'git("commit", "--allow-empty", "-qm", "Unreleased controller")',
     'targets = packager["TARGETS"]',
     'blobs, assets, entries = {}, {}, {}',
     'for index, target in enumerate(sorted(targets.values()), 1):',
@@ -115,7 +124,7 @@ test('the packer retains all executable and browser archives and their exact npm
     '    "artifacts": [dict(record, target=t) for t, (record, _) in browsers.items()]}, indent=4).encode()',
     'scratch = Path(sys.argv[1])',
     'def copy_asset(asset_id, file): file.write_bytes(blobs[asset_id])',
-    'packager["assemble"](scratch / "packages", manifest, raw, assets, (runtime_manifest, browsers), copy_asset)',
+    'packager["assemble"](scratch / "packages", manifest, raw, assets, (runtime_manifest, browsers), copy_asset, repository=repo)',
     'launcher = scratch / "packages/launcher"',
     'metadata = json.loads((launcher / "package.json").read_bytes())',
     'assert metadata["version"] == version and "private" not in metadata',
@@ -130,6 +139,8 @@ test('the packer retains all executable and browser archives and their exact npm
     'assert receipt["packages"][-1]["name"] == metadata["name"] and len(receipt["packages"]) == 11',
     'with tarfile.open(archives / receipt["packages"][-1]["filename"], mode="r:gz") as archive:',
     '    assert archive.extractfile("package/bamboo-desktop-browser-runtimes-v1.json").read() == runtime_manifest',
+    '    assert json.load(archive.extractfile("package/release-notes-v1.json")) == {"schemaVersion":1,',
+    '        "packageName":"@bigduu/bamboo-agent", "packageVersion":version, "sourceRevision":source, "changes":["修复启动"]}',
     'index = json.loads((launcher / "bamboo-npm-assets-v1.json").read_bytes())',
     'assert index["bambooManifestSha256"] == sha256(manifest) and index["sourceRevision"] == source',
     'for i, (platform, target) in enumerate(sorted(targets.items())):',
@@ -158,7 +169,7 @@ test('the packer retains all executable and browser archives and their exact npm
     '     "Unexpected Bamboo executable SHA-256"),',
     ']:',
     '    try:',
-    '        packager["assemble"](scratch / output, manifest, browser, assets, (runtime_manifest, browsers), reader)',
+    '        packager["assemble"](scratch / output, manifest, browser, assets, (runtime_manifest, browsers), reader, repository=repo)',
     '    except AssertionError as failure:',
     '        assert error in str(failure)',
     '    else:',
@@ -172,6 +183,7 @@ test('npm workflow separates archive preparation, staging and OIDC publication',
   const workflow = fs.readFileSync(path.join(root, '.github/workflows/publish-npm.yml'), 'utf8')
   const [prepare, registry] = workflow.split('\n  stage:\n')
   const [stage, publish] = registry.split('\n  publish:\n')
+  assert.ok(prepare.includes("fetch-depth: ${{ github.job == 'prepare' && '0' || '1' }}"))
   assert.match(prepare, /on:\n  workflow_dispatch:/)
   assert.match(prepare, /refs\/heads\/dev' && github\.ref_protected/)
   assert.match(prepare, /scripts\/npm-release\.py assemble/)
