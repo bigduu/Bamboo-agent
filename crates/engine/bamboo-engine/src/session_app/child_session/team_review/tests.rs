@@ -535,3 +535,33 @@ fn combined_read_check_needs_two_admitted_framed_results_and_no_later_tools() {
     dispatch(&mut s, "later", "alice", true);
     assert!(report_hint(&s).is_none());
 }
+
+#[test]
+fn synthesis_check_follows_the_verified_owner_reply_only() {
+    let mut s = root();
+    s.messages[0]
+        .content
+        .push_str("请用 SubAgent 并行派出两名成员，再等待。每人只用 Read 查工作区文件。");
+    let plan = Review::current(&s).unwrap().unwrap();
+    assert!(plan.hint().contains(REPLY_FORMAT));
+    dispatch(&mut s, "build", "author", false);
+    assert!(Review::current(&s)
+        .unwrap()
+        .unwrap()
+        .hint()
+        .contains(REPLY_FORMAT));
+    dispatch(&mut s, "lint", "reviewer", false);
+    admit(&mut s, "author", 'a');
+    admit(&mut s, "reviewer", 'b');
+    assert!(Review::current(&s)
+        .unwrap()
+        .unwrap()
+        .hint()
+        .contains(REPLY_FORMAT));
+    dispatch(&mut s, "fix", "author", true);
+    assert!(report_hint(&s).is_none());
+    admit(&mut s, "author", 'c');
+    assert!(report_hint(&s).unwrap().contains("original and updated"));
+    s.add_message(Message::user("New task"));
+    assert!(report_hint(&s).is_none());
+}
