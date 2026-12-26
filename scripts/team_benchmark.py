@@ -94,6 +94,7 @@ def evidence(folder, messages=None, workspace=None):
     """Only credit successful reads and board operations. Never export their bodies."""
     calls = {}
     reads = {}
+    successful_read = False
     board = Counter()
     if messages is None:
         messages = transcript(folder)
@@ -112,7 +113,11 @@ def evidence(folder, messages=None, workspace=None):
         if m["role"] == "tool" and m.get("tool_success") and m["tool_call_id"] in calls:
             name, args = calls.pop(m["tool_call_id"])
             if name == "Read":
-                path = Path(args.get("file_path") or args.get("path") or "")
+                successful_read = True
+                value = args.get("file_path") or args.get("path")
+                if not isinstance(value, str) or not value:
+                    raise ValueError("Missing Read path")
+                path = Path(value)
                 if workspace is not None:
                     resolved = (workspace / path).resolve()
                     # Listing the root is valid but proves no individual file read.
@@ -135,7 +140,7 @@ def evidence(folder, messages=None, workspace=None):
                         else "reads"
                     )
                 ] += 1
-    return reads, board
+    return reads, board, successful_read
 
 
 def activation_reports(child, messages, reads):
@@ -347,14 +352,14 @@ def score(root, events, kind, files, answer, normal, meter, expected_reports=Non
     }
     messages = transcript(root)
     row.update(reply_diagnostics(messages, result, expected))
-    root_reads, board = evidence(root, messages, workspace=workspace)
+    root_reads, board, root_read = evidence(root, messages, workspace=workspace)
     row["root_inputs"] = sorted(set(root_reads).intersection(files))
     reads = {}
     reports = {}
     for child in (root / "children").glob("*"):
         if child.name in members & done:
             child_messages = transcript(child)
-            reads[child.name], ops = evidence(child, child_messages, workspace=workspace)
+            reads[child.name], ops, _ = evidence(child, child_messages, workspace=workspace)
             if expected_reports is not None:
                 reports.update(activation_reports(child, child_messages, reads[child.name]))
             board.update(ops)
@@ -375,14 +380,14 @@ def score(root, events, kind, files, answer, normal, meter, expected_reports=Non
     row.update(
         delivered=delivered,
         overlap=overlap,
-        root_read=bool(root_reads),
+        root_read=root_read,
         passed=correct
         and model_match
         and effort_match
         and delivered
         and (kind == "limit" or overlap)
         and row["reports_verified"] is not False
-        and not root_reads
+        and not root_read
         and all(e["tool_name"] not in ("Grep", "Glob", "exec_command", "Bash") for e in tools),
         board_reads=board["reads"],
         board_writes=board["writes"],
