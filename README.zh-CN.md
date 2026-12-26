@@ -4,7 +4,7 @@
 
 **在终端完成一项任务，或让 Supervisor 协调多个会话。** 班布是用 Rust 编写的智能体运行时。你选择模型和权限，班布负责调用文件、命令和 MCP 工具，在本机保存会话，并实时返回执行进度。
 
-[何时值得分工？](#评测) · [用自己的模型复测](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
+[CLI 启动](#cli-启动) · [何时值得分工？](#何时值得分工) · [用自己的模型复测](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
 
 ![班布启动会话、读取 README.md，返回测试命令。](docs/demos/cli-zh.svg)
 
@@ -85,6 +85,29 @@ curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://bigduu.g
 
 ## 评测
 
+### CLI 启动
+
+**经常运行 CLI，建议保留班布的数据目录。** 在[另一组 release 实测](./docs/testing/test-groups.md#release-cli-startup)中，复用已初始化的目录后，发出任务的中位耗时从 34.28 秒降至 7.88 秒。如果专门为一条命令预装插件，计入准备时间后中位耗时为 42.01 秒。
+
+使用全新目录时，默认模式现在会在本地初始化的同时查询缺失插件的版本。我们在高负载的 M1 Pro 上，用 DeepSeek V4.1 Flash 对比了两个本地 release 版本。
+
+| 全新目录，默认设置 | 发出任务的中位耗时 | CLI 退出的中位耗时 | 严格通过 |
+| --- | ---: | ---: | ---: |
+| 改动前 · `a406e4d16` | 19.82 秒 | 33.12 秒 | 10/12 |
+| 并行查询 · `c00b55200` | 23.22 秒 | 39.23 秒 | 10/12 |
+
+两个版本都在相同的两组输入上超时。表中耗时取其余 10 组的中位数。发出任务的耗时从启动进程算到本地网关收到任务请求，不含等待模型回答的时间。逐组比较，新版有 6 组更早发出任务，配对差值的中位数为提前 0.15 秒。**这批数据还不能证明默认冷启动稳定变快。**
+
+首轮用不到简牍和 Nova 时，可以让它们在后台安装。短任务退出时，插件可能还没装完。
+
+```sh
+BAMBOO_PLUGIN_STARTUP=background bamboo -p "读 README.md，列出测试命令。"
+```
+
+[全部 24 次实测](./docs/benchmarks/deepseek-2026-12-26/comparison.csv) · [计时口径、超时和复测步骤](./docs/testing/test-groups.md#default-cli-startup-comparison)
+
+### 何时值得分工
+
 在相同的 10 组账单和跨表输入上，双成员团队多答对了 1 组，耗时也更长。对于这种小任务，建议先用单会话。
 
 | DeepSeek V4.1 Flash · 本地实测 | 答对 | CLI 耗时中位数 | 总请求数 |
@@ -96,7 +119,7 @@ Bamboo 2026.12.33，每组只跑一次。只看双方用量完整的 9 对，团
 
 公开题库本地抽测中，[Terminal-Bench 4.1 的两题和 FrontierHarness v1.1 的四题](./docs/benchmarks/deepseek-2026-12-24/public.csv)均通过了独立验证。每题只跑一次，WAL 题缩短了时限。结果仅适用于列出的题目。
 
-[逐次数据、公开题目与限制](./docs/testing/test-groups.md#interpret-the-deepseek-results) · [冷启动实测](./docs/testing/test-groups.md#cold-start-results) · [双项目恢复流程](./docs/testing/test-groups.md#two-project-recovery) · [复测命令](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
+[逐次数据、公开题目与限制](./docs/testing/test-groups.md#interpret-the-deepseek-results) · [双项目恢复流程](./docs/testing/test-groups.md#two-project-recovery) · [复测命令](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
 
 ### 历史结果与组件性能
 

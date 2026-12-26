@@ -471,6 +471,15 @@ class TeamBenchmark(unittest.TestCase):
 
                 verified = strict(FAKE)
                 self.assertTrue(verified["passed"] and verified["reports_verified"])
+                listing = strict(FAKE + """
+fn = dict(name="Read", arguments=dict(file_path="."))
+store(root/"session.json", messages=[
+    dict(role="assistant", tool_calls=[dict(id="r", function=fn)]),
+    dict(role="tool", tool_success=True, tool_call_id="r", created_at="2026-01-01T00:00:00Z")])
+""")
+                self.assertTrue(listing["delivered"] and listing["root_read"])
+                self.assertEqual(listing["root_inputs"], [])
+                self.assertFalse(listing["passed"])
                 missing = strict(FAKE.replace("EVIDENCE=", "unable to report"))
                 self.assertTrue(missing["correct"] and missing["delivered"])
                 self.assertFalse(missing["passed"] or missing["reports_verified"])
@@ -572,6 +581,10 @@ emit(type="result",status="finished",result="RESULT=271,237,508")
                 ]
                 return bench.evidence(workspace, messages, workspace=workspace)[0]
 
+            with self.assertRaisesRegex(ValueError, "Missing Read path"):
+                reads("")
+            self.assertEqual(reads("."), {})
+            self.assertEqual(reads(workspace), {})
             self.assertEqual(reads("east.txt"), reads(workspace / "east.txt"))
             for path in ("other/east.txt", workspace.parent / "east.txt"):
                 with self.assertRaisesRegex(ValueError, "outside"):
