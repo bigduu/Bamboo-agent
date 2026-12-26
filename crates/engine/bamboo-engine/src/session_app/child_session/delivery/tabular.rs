@@ -21,7 +21,13 @@ enum Op {
 
 struct Update {
     op: Op,
-    expected: Values,
+    rows: BTreeMap<u8, Adjustment>,
+}
+
+struct Adjustment {
+    base: i64,
+    change: i64,
+    expected: i64,
 }
 
 static OP: LazyLock<Regex> = LazyLock::new(|| {
@@ -242,22 +248,33 @@ impl Update {
         {
             return None;
         }
-        let mut expected = Values::new();
-        for (id, value) in values {
-            let n = changes.get(&id)?;
-            expected.insert(
+        let mut rows = BTreeMap::new();
+        for (id, base) in values {
+            let change = *changes.get(&id)?;
+            let expected = match op {
+                Op::Add => base.checked_add(change)?,
+                Op::Subtract => base.checked_sub(change)?,
+            };
+            rows.insert(
                 id,
-                match op {
-                    Op::Add => value.checked_add(*n)?,
-                    Op::Subtract => value.checked_sub(*n)?,
+                Adjustment {
+                    base,
+                    change,
+                    expected,
                 },
             );
         }
-        Some(Self { op, expected })
+        Some(Self { op, rows })
     }
 
     fn accepts(&self, values: &str) -> bool {
-        pairs(values).as_ref() == Some(&self.expected)
+        pairs(values).is_some_and(|actual| {
+            actual.len() == self.rows.len()
+                && self
+                    .rows
+                    .iter()
+                    .all(|(k, row)| actual.get(k) == Some(&row.expected))
+        })
     }
 
     fn hint(&self) -> &'static str {
@@ -395,35 +412,43 @@ impl Check {
         }
     }
 
-    /// Identify arithmetic errors by submitted key only. Never name a
-    /// missing key, quote draft text or supply any expected values.
+    /// One retry can reference the member's own, already verified operands.
+    /// Never name a missing key, quote draft text or supply computed results.
     pub(super) fn feedback(&self, values: &str) -> String {
         match &self.0 {
             Rule::Update(update) => {
                 let Some(actual) = pairs(values) else {
                     return "Recheck the integer range for every key.".into();
                 };
-                if !actual.keys().eq(update.expected.keys()) {
+                if !actual.keys().eq(update.rows.keys()) {
                     return "Return every original key exactly once, including keys excluded from the parent's final calculation.".into();
                 }
-                let errors = actual
+                let op = match update.op {
+                    Op::Add => '+',
+                    Op::Subtract => '-',
+                };
+                let inputs = update
+                    .rows
                     .iter()
-                    .filter_map(|(id, n)| {
-                        (Some(n) != update.expected.get(id)).then_some(char::from(*id))
+                    .filter(|(id, row)| actual.get(*id) != Some(&row.expected))
+                    .take(6)
+                    .map(|(&id, row)| {
+                        format!("{}: {} {op} ({})", char::from(id), row.base, row.change)
                     })
-                    .collect::<String>();
-                format!("Recompute keys [{errors}] from their ORIGINAL values in your earlier report and the signed changes in the latest Read. Return the entire list.")
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("Recompute from the two Reads. Recheck these inputs in particular ({inputs}). Return the whole list with integers only, no expressions.")
             }
             Rule::Selection { keys, .. } => {
-                if values
+                let issue = if values
                     .split(',')
                     .all(|s| matches!(s.as_bytes(), [id] if keys.contains(id)))
                 {
-                    "Some matching keys are missing. Scan all rows again.".into()
+                    "Some matching keys are missing."
                 } else {
-                    "The selection contains a nonmatching key. Check the condition on every row."
-                        .into()
-                }
+                    "The selection contains a nonmatching key."
+                };
+                format!("{issue} Start fresh from the Read. Cross-check the number of matching rows ({}).", keys.len())
             }
         }
     }
@@ -574,7 +599,8 @@ mod tests {
         };
         assert!(!report.hint().contains("-5"));
         let hint = report.correction("SUMMARY=shipments.csv:P=10,R=9,Z=123");
-        assert!(hint.contains("[Z]") && !hint.contains("-5") && !hint.contains("123"));
+        assert!(hint.contains("Z: -2 + (-3)") && !hint.contains("-5") && !hint.contains("123"));
+        assert!(!hint.contains("P:") && !hint.contains("R:"));
         assert!(report
             .correction("SUMMARY=shipments.csv:R=9,Z=1")
             .contains("every original key"));
@@ -590,6 +616,34 @@ mod tests {
         assert_eq!(proof["update_checked"], true);
         assert_eq!(proof["retried"], true);
         assert!(proof.get("expected").is_none());
+    }
+
+    #[test]
+    fn corrective_operands_are_bounded_and_come_only_from_the_two_validated_sources() {
+        let checked =
+            Update::from_tables(Op::Subtract, "increment", ORIGINAL, PRIOR, CURRENT).unwrap();
+        let check = Check(Rule::Update(checked));
+        let hint = check.feedback("Z=4444,R=7,P=10");
+        assert!(hint.contains("Z: -2 - (-3)") && !hint.contains("4444") && !hint.contains("R:"));
+        let rows = (b'A'..=b'Z')
+            .map(|id| {
+                (
+                    id,
+                    Adjustment {
+                        base: 8,
+                        change: 1,
+                        expected: 9,
+                    },
+                )
+            })
+            .collect();
+        let check = Check(Rule::Update(Update { op: Op::Add, rows }));
+        let values = (b'A'..=b'Z')
+            .map(|id| format!("{}=0", char::from(id)))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert_eq!(check.feedback(&values).matches("8 + (1)").count(), 6);
+        assert!(!check.feedback("A=11").contains("8 + (1)"));
     }
 
     #[test]
