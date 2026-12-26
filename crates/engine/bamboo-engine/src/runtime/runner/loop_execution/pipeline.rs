@@ -4372,6 +4372,7 @@ async fn run_pipeline_inner(
     let mut acceptance = super::acceptance::AcceptanceReview::new(session);
     let mut review_retried = false;
     let mut report_retry = None;
+    let mut repeated_read_receipt = None;
     let mut disconnect_retried = false;
     let mut discovery_correction_used = false;
     let mut discovery_correction_pending = None;
@@ -4623,6 +4624,7 @@ async fn run_pipeline_inner(
             acceptance = super::acceptance::AcceptanceReview::new(session);
             review_retried = false;
             report_retry = None;
+            repeated_read_receipt = None;
             tool_policy_guard.reset_observation_progress();
         }
         // Any intervening round breaks the streak, even one without tool calls.
@@ -4754,9 +4756,13 @@ async fn run_pipeline_inner(
         } else {
             None
         };
-        let protocol_hint = team_check
-            .as_ref()
-            .map(|c| c.hint(session, report_retry.as_ref()));
+        let protocol_hint = team_check.as_ref().map(|c| {
+            c.next_hint(
+                session,
+                report_retry.as_ref(),
+                repeated_read_receipt.as_deref(),
+            )
+        });
         let observation_progress_hint =
             if pending_review.is_some() || report_hint.is_some() || protocol_hint.is_some() {
                 let parts = [
@@ -5618,7 +5624,8 @@ async fn run_pipeline_inner(
                             .is_none_or(|max| turn_counter.saturating_add(1) < max);
                         if cancel_token.is_cancelled() {
                             terminal_error = Some(AgentError::Cancelled);
-                        } else if room && check.retry(session, config, "", &mut report_retry, false).await.is_some() {
+                        } else if room && (check.reconsider_path(session, config, &stream_output.tool_calls, &mut repeated_read_receipt)
+                            || check.retry(session, config, "", &mut report_retry, false).await.is_some()) {
                             turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
                         } else {
                             terminal_error = Some(AgentError::Tool(check.rejection("").into()));

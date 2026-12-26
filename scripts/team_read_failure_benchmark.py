@@ -15,7 +15,7 @@ from team_latency import LatencyHandler
 from team_recovery_benchmark import run
 from team_recovery_probe import calls, chunks, pack
 
-# A repeat fault is a negative control, scored separately from recoverable errors.
+# Keep the original plan intact, including the two failures that motivated a bounded proposal retry.
 CASES = (
     (441, "clean_reuse", ("base.txt", "audit.txt"), 1),
     (461, "clean_reuse", ("audit.txt",), 1),
@@ -27,6 +27,13 @@ CASES = (
     (467, "clean_reuse", ("base.txt", "audit.txt"), 1),
     (468, "clean_sum", ("east.txt",), 2),
     (469, "clean_reuse", ("audit.txt",), 2),
+)
+# In the last two cases, change every eligible Read up to the request cap.
+PRESSURE = CASES + (
+    (477, "clean_join", ("items.txt",), 2),
+    (478, "clean_reuse", ("delta.txt",), 2),
+    (479, "clean_sum", ("east.txt",), 22),
+    (480, "clean_reuse", ("audit.txt",), 22),
 )
 ARMS = ("before", "after")
 MISSING = "__synthetic_missing_directory__"
@@ -131,6 +138,7 @@ def capture(args):
         raise ValueError("Use the offline benchmark launcher")
     if not os.environ.get("BAMBOO_BENCH_PLUGINS"):
         raise ValueError("Select verified shared plugin fixtures")
+    plan = PRESSURE if args.pressure else CASES
     args.output.mkdir()
     with ExitStack() as stack:
         sides, files = {}, {}
@@ -139,11 +147,12 @@ def capture(args):
             sides[arm] = SimpleNamespace(binary=binary, url=args.url, model=args.model,
                                          timeout=120, limit=22, latency=True, auto_review=True)
             files[arm] = stack.enter_context((args.output / (arm + ".jsonl")).open("x"))
-            head = dict(schema="team-read-failure-v1", model=args.model, cases=CASES,
+            head = dict(schema="team-read-failure-v2" if args.pressure else "team-read-failure-v1",
+                        model=args.model, cases=plan,
                         timeout=120, jobs=2, limit=22, binary_sha256=fingerprint(binary))
             print(json.dumps(head), file=files[arm], flush=True)
         pool = stack.enter_context(ThreadPoolExecutor(2))
-        for i, scenario in enumerate(CASES):
+        for i, scenario in enumerate(plan):
             pending = {a: pool.submit(execute, sides[a], *scenario) for a in (ARMS if i % 2 == 0 else ARMS[::-1])}
             for arm, job in pending.items():
                 item = job.result()
@@ -160,4 +169,6 @@ if __name__ == "__main__":
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--url", required=True)
     parser.add_argument("--model", required=True)
+    parser.add_argument("--pressure", action="store_true",
+                        help="Repeat the original plan, adding two transient and two sustained faults.")
     capture(parser.parse_args())

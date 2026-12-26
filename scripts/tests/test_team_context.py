@@ -51,6 +51,17 @@ class TeamContext(unittest.TestCase):
             self.assertIsNone(miss(sample, workspace, {"a.txt": 1}))
             self.assertEqual(json.dumps(sample), copy)
 
+    def test_repeated_read_errors_do_not_create_a_new_tool_request(self):
+        workspace = Path.cwd()
+        remaining = {"a.txt": 2}
+        for expected in ["a.txt", "a.txt", None]:
+            parts = stream("Read", {"file_path": str(workspace / "a.txt")})
+            parts[0]["choices"][0]["delta"]["tool_calls"][0]["id"] = "read"
+            self.assertEqual(miss(parts, workspace, remaining), expected)
+            self.assertEqual(len(list(tool_fragments(parts))), 1)
+            self.assertIsNone(miss(parts, workspace, remaining))
+        self.assertEqual(remaining["a.txt"], 0)
+
     def test_path_failure_rejects_unidentified_and_batched_calls(self):
         workspace = Path.cwd()
         parts = stream("Read", {"file_path": str(workspace / "a.txt")})

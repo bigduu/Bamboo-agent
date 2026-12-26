@@ -147,7 +147,45 @@ impl TeamCheck {
     ) -> bool {
         matches!(self, Self::NeedRead { repeat: true })
             && failed_read(session, &session.messages)
-            && !delivery::corrects_read_path(session, calls)
+            && delivery::read_path_change(session, calls) != Some(delivery::PathChange::Corrected)
+    }
+
+    /// A repeated path is discarded before tool execution. At most once
+    /// per assignment, ask the model for different arguments. This is
+    /// separate from the retry for an invalid final report.
+    pub(super) fn reconsider_path(
+        &self,
+        session: &Session,
+        config: &AgentLoopConfig,
+        calls: &[bamboo_domain::ToolCall],
+        receipt: &mut Option<String>,
+    ) -> bool {
+        if receipt.is_some()
+            || !config.compact_read_context
+            || config.run_budget.max_total_tokens.is_some()
+            || !matches!(self, Self::NeedRead { repeat: true })
+            || !failed_read(session, &session.messages)
+            || delivery::read_path_change(session, calls) != Some(delivery::PathChange::Repeated)
+        {
+            return false;
+        }
+        *receipt = session.messages.last().map(|m| m.id.clone());
+        receipt.is_some()
+    }
+
+    pub(super) fn next_hint(
+        &self,
+        session: &Session,
+        retry: Option<&Retry>,
+        repeated: Option<&str>,
+    ) -> String {
+        if matches!(self, Self::NeedRead { repeat: true })
+            && repeated.is_some_and(|id| session.messages.last().is_some_and(|m| m.id == id))
+            && failed_read(session, &session.messages)
+        {
+            return "The repeated path was rejected before execution. Check the workspace directory and assigned filename again. Use only one Read with the corrected absolute file_path. Do not add a directory, bypass a denial or guess values.".into();
+        }
+        self.hint(session, retry)
     }
 
     /// A provider may ignore parallel_tool_calls=false. Recheck the
@@ -477,6 +515,31 @@ mod tests {
             .await
             .is_none());
         assert!(!scope.invalid_correction(&child, &[call("a.log")]));
+        let mut repeat = None;
+        for wrong in ["a.log", "../a.log", "typo/other.log"] {
+            assert!(!scope.reconsider_path(&child, &config, &[call(wrong)], &mut repeat));
+        }
+        let repeated = [call("typo/a.log")];
+        config.run_budget.max_total_tokens = Some(1000);
+        assert!(!scope.reconsider_path(&child, &config, &repeated, &mut repeat));
+        config.run_budget.max_total_tokens = None;
+        assert!(!scope.reconsider_path(
+            &child,
+            &config,
+            &[call("typo/a.log"), call("a.log")],
+            &mut repeat
+        ));
+        assert!(scope.reconsider_path(&child, &config, &repeated, &mut repeat));
+        assert!(scope
+            .next_hint(&child, None, repeat.as_deref())
+            .contains("rejected before execution"));
+        assert!(!scope
+            .next_hint(&child, None, Some("stale"))
+            .contains("rejected before execution"));
+        assert!(!scope.reconsider_path(&child, &config, &repeated, &mut repeat));
+        let mut top_level = child.clone();
+        top_level.messages[1].tool_calls = Some(vec![call("a.log")]);
+        assert!(!scope.reconsider_path(&top_level, &config, &[call("a.log")], &mut None));
         for invalid in ["typo/a.log", "../a.log", "other.log"] {
             assert!(scope.invalid_correction(&child, &[call(invalid)]));
         }

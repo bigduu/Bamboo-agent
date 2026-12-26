@@ -277,16 +277,25 @@ where
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PathChange {
+    Corrected,
+    Repeated,
+}
+
 /// Check the model's path correction before dispatch. Do not construct a
 /// tool call, inspect the file, or grant access. The normal executor still
 /// applies its permission, symlink and workspace checks.
-pub(crate) fn corrects_read_path(child: &Session, calls: &[bamboo_domain::ToolCall]) -> bool {
+pub(crate) fn read_path_change(
+    child: &Session,
+    calls: &[bamboo_domain::ToolCall],
+) -> Option<PathChange> {
     use std::path::{Component, Path};
     let ([.., input, request, _], [call]) = (child.messages.as_slice(), calls) else {
-        return false;
+        return None;
     };
     let Some([previous]) = request.tool_calls.as_deref() else {
-        return false;
+        return None;
     };
     if input.role != Role::User
         || call.function.name != "Read"
@@ -294,30 +303,36 @@ pub(crate) fn corrects_read_path(child: &Session, calls: &[bamboo_domain::ToolCa
         || previous.function.arguments.len() > 16 * 1024
         || call.function.arguments.len() > 16 * 1024
     {
-        return false;
+        return None;
     }
     let (Ok(old), Ok(new), Some(workspace)) = (
         super::result_projection::unique_json(&previous.function.arguments),
         super::result_projection::unique_json(&call.function.arguments),
         child.workspace_path_meta(),
     ) else {
-        return false;
+        return None;
     };
     let (Some(path), Some(old_path)) = (new["file_path"].as_str(), old["file_path"].as_str())
     else {
-        return false;
+        return None;
     };
     let target = Path::new(path);
     let Some(name) = target.file_name().and_then(|s| s.to_str()) else {
-        return false;
+        return None;
     };
-    target.is_absolute()
+    (target.is_absolute()
         && !workspace.trim().is_empty()
         && target.starts_with(workspace.trim())
         && !target.components().any(|c| c == Component::ParentDir)
-        && target != Path::new(old_path.trim())
         && new.as_object().is_some_and(|args| args.len() == 1)
-        && mentions_file(&input.content, name)
+        && mentions_file(&input.content, name))
+    .then_some(())?;
+    if target != Path::new(old_path.trim()) {
+        return Some(PathChange::Corrected);
+    }
+    // Never ask for another proposal on the same top-level file. An
+    // authentication, permission or missing-file error there is terminal.
+    (target.parent() != Some(Path::new(workspace.trim()))).then_some(PathChange::Repeated)
 }
 
 /// Only an explicit, complete, one-table update can reject a proposed
