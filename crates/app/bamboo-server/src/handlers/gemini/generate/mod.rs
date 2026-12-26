@@ -5,12 +5,12 @@ use crate::services::gemini_model_mapping_service::resolve_model;
 use crate::{app_state::AppState, error::AppError};
 use bamboo_metrics::types::ForwardStatus;
 
-use super::conversion::convert_gemini_tools;
+use super::conversion::prepare_forward;
 use super::{request::GeminiHttpRequest, selected};
 use crate::handlers::llm_compat::{
     activation,
     selected_output::MODEL,
-    usage::{build_estimated_usage, estimate_completion_tokens, estimate_prompt_tokens},
+    usage::{build_estimated_usage, estimate_completion_tokens},
 };
 
 mod collect;
@@ -63,45 +63,19 @@ pub async fn generate_content(
         }
     );
 
-    let internal_tools = convert_gemini_tools(&request.tools)?;
-    let mut internal_messages = request
-        .into_messages()
-        .map_err(|error| AppError::BadRequest(error.to_string()))?;
-
-    let model_to_use = resolution.mapped_model.trim().to_string();
-    if model_to_use.is_empty() {
-        return Err(AppError::BadRequest(
-            "No Gemini model mapping configured for requested model. Please configure gemini_model_mapping.".to_string(),
-        ));
-    }
-
-    let config_snapshot = state.config.read().await.clone();
-    bamboo_engine::message_hooks::apply_message_preflight_hooks(
-        Some(state.session_store.as_ref() as &dyn bamboo_agent_core::storage::AttachmentReader),
-        &config_snapshot,
-        model_to_use.as_str(),
-        &mut internal_messages,
-    )
-    .await
-    .map_err(|error| AppError::BadRequest(error.to_string()))?;
-    let estimated_prompt_tokens = estimate_prompt_tokens(&internal_messages);
+    let prepared = prepare_forward(&state, &resolution.mapped_model, request).await?;
 
     state.metrics_service.collector().forward_started(
         forward_id.clone(),
         "gemini.generate_content",
-        model_to_use.clone(),
+        prepared.model.clone(),
         false,
         chrono::Utc::now(),
     );
 
     let provider = state.get_provider_for_endpoint("gemini").await?;
     let mut stream = match provider
-        .chat_stream(
-            &internal_messages,
-            &internal_tools,
-            None,
-            model_to_use.as_str(),
-        )
+        .chat_stream(&prepared.messages, &prepared.tools, None, &prepared.model)
         .await
     {
         Ok(stream) => stream,
@@ -141,7 +115,7 @@ pub async fn generate_content(
         Some(200),
         ForwardStatus::Success,
         Some(build_estimated_usage(
-            estimated_prompt_tokens,
+            prepared.estimated_prompt_tokens,
             completion_tokens,
         )),
         None,
