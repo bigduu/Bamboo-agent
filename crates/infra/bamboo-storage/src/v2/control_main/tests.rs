@@ -658,3 +658,84 @@ fn framed_proof_rechecks_main_and_jsonl_before_reusing_small_projections() -> io
     assert_eq!(BUDGET.available_permits(), 1024 * 1024);
     Ok(())
 }
+
+#[test]
+fn concurrent_large_proofs_read_each_committed_prefix_once_per_view() -> io::Result<()> {
+    use crate::v2::{durable_atomic_write_blocking, history_log::PREFIX_READS};
+    use std::io::Write;
+
+    // Independent writers share a budget for just over two transcripts.
+    const LIMIT: usize = 5 * 1024 * 1024;
+    static BUDGET: Semaphore = Semaphore::const_new(LIMIT);
+    let home = tempfile::tempdir()?;
+    let mut writers = Vec::new();
+    for id in 0..4 {
+        let directory = home.path().join(id.to_string());
+        fs::create_dir(&directory)?;
+        let path = directory.join("session.json");
+        let mut session = Session::new(format!("writer-{id}"), "model");
+        session.add_message(Message::user("long".repeat(512 * 1024)));
+        session.add_message(Message::assistant("preserve", None));
+        let bytes = compact_main::serialize_main(&session)?;
+        durable_atomic_write_blocking(&path, &bytes, |_| Ok(()))?;
+        let log = fs::read_dir(&directory)?
+            .filter_map(Result::ok)
+            .find(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("session.messages-")
+            })
+            .unwrap()
+            .path();
+        let cache = ProofCache::default();
+        let raw = fs::read(&path)?;
+        assert!(!raw.contains(&0));
+        let initial = cache.read(&path, raw, &BUDGET, ProofView::Fields)?;
+        assert_eq!(initial.messages.len(), 2);
+        File::options()
+            .append(true)
+            .open(&log)?
+            .write_all(b"torn")?;
+        writers.push((cache, path, log));
+    }
+    PREFIX_READS.set((0, 0));
+    let mut projected = 0;
+    for (cache, path, _) in &writers {
+        let snapshot = cache.read(path, fs::read(path)?, &BUDGET, ProofView::Snapshot)?;
+        assert_eq!(snapshot.messages.len(), 2);
+        assert_eq!(snapshot.messages[1].content, "preserve");
+        let fields = cache.read(path, fs::read(path)?, &BUDGET, ProofView::Fields)?;
+        projected += usize::from(fields.messages.is_empty());
+    }
+    let (cold, hot) = PREFIX_READS.get();
+    eprintln!("four writers, two views each: cold={cold} hot={hot} projected={projected}");
+    assert_eq!(cold + hot, 8);
+    assert_eq!(projected, 4);
+    assert_eq!(cold, 2);
+    for (cache, path, log) in &writers {
+        let raw = fs::read(log)?;
+        let mut broken = raw.clone();
+        let separator = memchr::memchr(b'\n', &raw).unwrap();
+        broken[separator] = b',';
+        let modified = fs::metadata(log)?.modified()?;
+        fs::write(log, &broken)?;
+        File::options()
+            .write(true)
+            .open(log)?
+            .set_modified(modified)?;
+        assert!(cache
+            .read(path, fs::read(path)?, &BUDGET, ProofView::Fields)
+            .is_err());
+        fs::write(log, &raw)?;
+        cache.read(path, fs::read(path)?, &BUDGET, ProofView::Fields)?;
+        broken[separator] = b'\n';
+        broken[128 * 1024] ^= 1;
+        fs::write(log, &broken)?;
+        assert!(cache
+            .read(path, fs::read(path)?, &BUDGET, ProofView::Snapshot)
+            .is_err());
+    }
+    drop(writers);
+    assert_eq!(BUDGET.available_permits(), LIMIT);
+    Ok(())
+}

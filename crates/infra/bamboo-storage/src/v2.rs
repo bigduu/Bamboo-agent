@@ -9315,10 +9315,8 @@ impl SessionStoreV2 {
             runtime_task,
             session_write,
             owner.map(|owner| {
-                root_actor_runtime::RootActorWriteProof::new(
-                    self.sessions_dir.join(&session.id),
-                    owner.clone(),
-                )
+                self.root_executions
+                    .proof(self.sessions_dir.join(&session.id), owner)
             }),
         );
         self.save_runtime_state_after_lock(

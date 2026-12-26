@@ -237,7 +237,7 @@ fn lines(array: &str) -> io::Result<Vec<u8>> {
 // A fresh byte comparison is mandatory even on a hot hit. Cache the
 // unfinished SHA state so an exact append only hashes its new rows.
 struct Verified {
-    bytes: Arc<Vec<u8>>,
+    bytes: Vec<u8>,
     hash: Context,
 }
 #[derive(Clone)]
@@ -247,6 +247,8 @@ impl quick_cache::Weighter<Uuid, Arc<Verified>> for Weight {
         entry.bytes.capacity() as u64
     }
 }
+// The first argument estimates the item count for sharding. The actual
+// admission and eviction budget is the combined capacity of the row buffers.
 static RECENT: LazyLock<quick_cache::sync::Cache<Uuid, Arc<Verified>, Weight>> =
     LazyLock::new(|| quick_cache::sync::Cache::with_weighter(4, 48 * 1024 * 1024, Weight));
 
@@ -265,16 +267,20 @@ fn remember(generation: Uuid, bytes: Vec<u8>, hash: Context) -> Prefix {
         sha256: checksum(&hash),
         tail: None,
     };
-    if (64 * 1024..=48 * 1024 * 1024).contains(&bytes.capacity()) {
-        RECENT.insert(
-            generation,
-            Arc::new(Verified {
-                bytes: Arc::new(bytes),
-                hash,
-            }),
-        );
-    }
+    cache_rows(generation, bytes, hash);
     prefix
+}
+
+fn cache_rows(generation: Uuid, bytes: Vec<u8>, hash: Context) {
+    if (64 * 1024..=48 * 1024 * 1024).contains(&bytes.capacity()) {
+        RECENT.insert(generation, Arc::new(Verified { bytes, hash }));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    // Count successful hydrated reads separately from fresh fence reads.
+    pub(super) static PREFIX_READS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 fn read_array(
@@ -283,8 +289,8 @@ fn read_array(
     out: &mut Vec<u8>,
     limit: usize,
     trailing: usize,
-    capture: impl FnOnce(&[u8], Option<&Arc<Vec<u8>>>),
-) -> io::Result<()> {
+    capture: bool,
+) -> io::Result<Option<PhysicalRows>> {
     let len = usize::try_from(prefix.bytes).map_err(|_| invalid())?;
     if file.metadata()?.len() < prefix.bytes {
         return Err(invalid());
@@ -305,6 +311,11 @@ fn read_array(
     out.push(b'[');
     let start = out.len();
     file.take(prefix.bytes).read_to_end(out)?;
+    #[cfg(test)]
+    {
+        let (cold, hot) = PREFIX_READS.get();
+        PREFIX_READS.set((cold + 1, hot));
+    }
     if out.len() - start != len || out.last() != Some(&b'\n') {
         return Err(invalid());
     }
@@ -314,7 +325,10 @@ fn read_array(
     {
         return Err(invalid());
     }
-    capture(&out[start..], hit.as_ref().map(|e| &e.bytes));
+    let mut rows = (capture && u32::try_from(len).is_ok()).then(|| PhysicalRows {
+        start,
+        ends: Vec::new(),
+    });
     let physical_end = out.len();
     if let Some(tail) = &prefix.tail {
         out.extend_from_slice(tail.rows.as_bytes());
@@ -324,6 +338,18 @@ fn read_array(
     while cursor < out.len() {
         let end = cursor + memchr::memchr(b'\n', &out[cursor..]).ok_or_else(invalid)?;
         let row = &out[cursor..end];
+        if cursor < physical_end {
+            if let Some(layout) = &mut rows {
+                // A quoted fragment is not a one-byte delimiter substitution.
+                // Cap temporary layout memory at 1 MiB per stream even on
+                // malformed inputs. These prefixes use the digest path.
+                if row.first() == Some(&b'"') || layout.ends.len() == 256 * 1024 {
+                    rows = None;
+                } else {
+                    layout.ends.push((end - start) as u32);
+                }
+            }
+        }
         if row.first() == Some(&b'"') {
             let fragment: String = serde_json::from_slice(row)?;
             if !serde_json::from_str::<&RawValue>(&fragment)?
@@ -352,7 +378,7 @@ fn read_array(
         dest += 1;
     }
     out.truncate(dest);
-    Ok(())
+    Ok(rows)
 }
 
 // A current read can straddle a durable replacement: Main was read before
@@ -372,7 +398,7 @@ pub(super) fn hydrate_current(
             bytes,
             limit,
             |_, _, _, _| {},
-            |_, _, _| {},
+            None,
             |path| failed_open = Some(path.to_owned()),
         );
         let (Err(error), Some(log)) = (&result, failed_open) else {
@@ -407,60 +433,102 @@ pub(super) fn hydrate_observed(
     limit: usize,
     observe: impl FnMut(Stream, &Path, &File, u64),
 ) -> io::Result<Vec<u8>> {
-    hydrate_inner(main, bytes, limit, observe, |_, _, _| {}, |_| {})
+    hydrate_inner(main, bytes, limit, observe, None, |_| {})
 }
 
-// A durable writer must see in-place changes even on dirty shared mappings.
-// Retain the exact physical prefixes under the writer's existing byte budget.
-// Rechecking the bytes avoids repeating SHA and JSON decoding for each fence.
+// JSONL objects occupy the same bytes in the hydrated snapshot, except
+// their line feeds have become ',' or ']'. Keep the positions of those
+// substitutions instead of retaining a second copy of the transcript.
+struct PhysicalRows {
+    start: usize,
+    ends: Vec<u32>,
+}
+
 pub(super) struct CheckedLog {
     path: PathBuf,
-    bytes: Arc<Vec<u8>>,
+    len: usize,
+    sha256: String,
+    rows: Option<PhysicalRows>,
 }
 impl CheckedLog {
-    pub(super) fn current(&self) -> io::Result<bool> {
+    pub(super) fn current(&self, snapshot: Option<&[u8]>) -> io::Result<bool> {
+        #[cfg(test)]
+        {
+            let (cold, hot) = PREFIX_READS.get();
+            PREFIX_READS.set((cold, hot + 1));
+        }
         let mut file = open(&self.path, false)?;
-        matches_prefix(&mut file, &self.bytes)
+        if let Some(bytes) = snapshot {
+            let rows = self.rows.as_ref().ok_or_else(invalid)?;
+            let head = bytes
+                .get(rows.start..rows.start + self.len)
+                .ok_or_else(invalid)?;
+            return matches_prefix(&mut file, head, &rows.ends);
+        }
+        // A small fields-only proof still verifies every committed byte
+        // against the same digest as read_array. Never consume a staged tail.
+        let mut hash = Context::new(&SHA256);
+        let mut remaining = self.len;
+        let mut buf = vec![0; self.len.min(128 * 1024)];
+        while remaining != 0 {
+            let count = remaining.min(buf.len());
+            file.read_exact(&mut buf[..count])?;
+            hash.update(&buf[..count]);
+            remaining -= count;
+        }
+        Ok(checksum(&hash) == self.sha256)
+    }
+    pub(super) fn committed_len(&self) -> usize {
+        self.len
     }
     pub(super) fn weight(&self) -> usize {
-        self.bytes.capacity()
+        self.path.capacity() + self.sha256.capacity()
+    }
+    pub(super) fn layout_weight(&self) -> Option<usize> {
+        Some(self.rows.as_ref()?.ends.capacity() * std::mem::size_of::<u32>())
+    }
+    pub(super) fn discard_layout(&mut self) {
+        self.rows = None;
     }
 }
-fn matches_prefix(file: &mut File, head: &[u8]) -> io::Result<bool> {
+fn matches_prefix(file: &mut File, head: &[u8], mut ends: &[u32]) -> io::Result<bool> {
     let mut buf = vec![0; head.len().clamp(1, 128 * 1024)];
+    let mut start = 0;
     for part in head.chunks(buf.len()) {
         file.read_exact(&mut buf[..part.len()])?;
+        while let Some((&end, rest)) = ends.split_first() {
+            let offset = end as usize - start;
+            if offset >= part.len() {
+                break;
+            }
+            // Reject a changed newline even if the replacement happens to
+            // equal the punctuation in the hydrated representation.
+            if buf[offset] != b'\n' {
+                return Ok(false);
+            }
+            buf[offset] = part[offset];
+            ends = rest;
+        }
         if part != &buf[..part.len()] {
             return Ok(false);
         }
+        start += part.len();
     }
-    Ok(true)
+    Ok(ends.is_empty())
 }
 pub(super) fn checked(
     main: &Path,
     bytes: Vec<u8>,
     logs: &mut Vec<CheckedLog>,
 ) -> io::Result<Vec<u8>> {
-    hydrate_inner(
-        main,
-        bytes,
-        usize::MAX,
-        |_, _, _, _| {},
-        |path, bytes, cached| {
-            logs.push(CheckedLog {
-                path: path.into(),
-                bytes: cached.cloned().unwrap_or_else(|| Arc::new(bytes.to_vec())),
-            });
-        },
-        |_| {},
-    )
+    hydrate_inner(main, bytes, usize::MAX, |_, _, _, _| {}, Some(logs), |_| {})
 }
 fn hydrate_inner(
     main: &Path,
     bytes: Vec<u8>,
     limit: usize,
     mut observe: impl FnMut(Stream, &Path, &File, u64),
-    mut capture: impl FnMut(&Path, &[u8], Option<&Arc<Vec<u8>>>),
+    mut checked: Option<&mut Vec<CheckedLog>>,
     mut on_open_error: impl FnMut(&Path),
 ) -> io::Result<Vec<u8>> {
     let bytes = if !cold_main::is_archived(&bytes) && bytes.contains(&0) {
@@ -482,14 +550,22 @@ fn hydrate_inner(
         let path = kind.path(main, prefix.generation);
         let mut file = open(&path, false).inspect_err(|_| on_open_error(&path))?;
         observe(kind, &path, &file, prefix.bytes);
-        read_array(
+        let rows = read_array(
             &mut file,
             &prefix,
             &mut result,
             limit,
             bytes.len() - offset,
-            |bytes, cached| capture(&path, bytes, cached),
+            checked.is_some(),
         )?;
+        if let Some(logs) = &mut checked {
+            logs.push(CheckedLog {
+                path,
+                len: prefix.bytes as usize,
+                sha256: prefix.sha256,
+                rows,
+            });
+        }
         start = offset + value.get().len();
     }
     if start == 0 {
@@ -573,13 +649,14 @@ impl Pending {
         main: &Path,
         kind: Stream,
         old: Option<&Prefix>,
-        data: Vec<u8>,
+        mut data: Vec<u8>,
         inline_tail: bool,
     ) -> io::Result<Prefix> {
         if let Some(previous) = old {
             let len = usize::try_from(previous.bytes).map_err(|_| invalid())?;
             if let Some(head) = data.get(..len) {
-                let mut hash = if let Some(hit) = verified(previous, head) {
+                let cached = verified(previous, head);
+                let mut hash = if let Some(hit) = &cached {
                     hit.hash.clone()
                 } else {
                     let mut hash = Context::new(&SHA256);
@@ -589,26 +666,37 @@ impl Pending {
                 if checksum(&hash) == previous.sha256 {
                     let path = kind.path(main, previous.generation);
                     let mut file = open(&path, true)?;
-                    if !matches_prefix(&mut file, head)? {
+                    if !matches_prefix(&mut file, head, &[])? {
                         return Err(invalid());
                     }
                     if file.metadata()?.len() != previous.bytes {
                         file.set_len(previous.bytes)?;
                     }
-                    let mut current = previous.clone();
-                    current.tail = None;
-                    if len == data.len() {
-                        return Ok(current);
-                    }
-                    if inline_tail && data.len() - len <= MAX_TAIL {
+                    if len == data.len() || (inline_tail && data.len() - len <= MAX_TAIL) {
                         let suffix = &data[len..];
-                        current.tail = Some(Tail {
-                            rows: std::str::from_utf8(suffix)
-                                .map_err(|_| invalid())?
-                                .to_owned(),
-                            sha256: Tail::digest(previous, suffix),
+                        let tail = if suffix.is_empty() {
+                            None
+                        } else {
+                            Some(Tail {
+                                rows: std::str::from_utf8(suffix)
+                                    .map_err(|_| invalid())?
+                                    .to_owned(),
+                                sha256: Tail::digest(previous, suffix),
+                            })
+                        };
+                        // A cold writer may run many inline checkpoints before
+                        // the first physical append. Seed the bounded cache
+                        // from the verified rows already owned by this save.
+                        if cached.is_none() {
+                            data.truncate(len);
+                            cache_rows(previous.generation, data, hash);
+                        }
+                        return Ok(Prefix {
+                            generation: previous.generation,
+                            bytes: previous.bytes,
+                            sha256: previous.sha256.clone(),
+                            tail,
                         });
-                        return Ok(current);
                     }
                     self.appended.push((file.try_clone()?, previous.bytes));
                     file.write_all(&data[len..])?;
