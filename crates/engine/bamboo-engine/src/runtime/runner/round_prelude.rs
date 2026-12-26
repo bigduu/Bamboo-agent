@@ -206,6 +206,9 @@ async fn refresh_round_boundary_inner(
     }
 
     let hosts = started.elapsed();
+    if matches!(observation_target, Some((_, false))) && !cancel_token.is_cancelled() {
+        observe_publishing_sibling(session, config, cancel_token).await;
+    }
     let observed = match observation_target {
         Some((execution_id, true)) => {
             super::state_bridge::refresh_bound_root_turn(session, config, execution_id).await?
@@ -325,6 +328,57 @@ async fn refresh_round_boundary_inner(
         observation,
         turn_refresh.committed_messages,
     ))
+}
+
+/// Observe a publication already underway before the one bounded Inbox read.
+/// Do not poll, wait on the parent resume lock, or make a second admission.
+async fn observe_publishing_sibling(
+    session: &Session,
+    config: &AgentLoopConfig,
+    cancel: &CancellationToken,
+) {
+    use crate::session_app::child_completion_coordinator::explicit_pair_wait;
+    let (Some(wait), Some(router), Some(run), Some(inbox), Some(notifications)) = (
+        explicit_pair_wait(session),
+        config.session_update_router.as_ref(),
+        config.guidance_active_run_id.as_deref(),
+        config.session_inbox.as_ref(),
+        config.session_activation_notifications.as_ref(),
+    ) else {
+        return;
+    };
+    // This optimization never queues for locks. One deadline covers the
+    // entire observation, including the Inbox probe. Timeout drops only
+    // local watch receivers and continues into ordinary admission.
+    const BUDGET: std::time::Duration = std::time::Duration::from_millis(20);
+    let deadline = tokio::time::Instant::now() + BUDGET;
+    let Some(mut publishing) = router.pending_sibling_publication(session, run, wait) else {
+        return;
+    };
+    let Some(mut wakes) = notifications.try_lock().map(|receiver| receiver.clone()) else {
+        return;
+    };
+    let generation = *publishing.borrow();
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => (),
+        _ = wakes.changed() => (),
+        _ = tokio::time::sleep_until(deadline) => (),
+        _ = async {
+            // A mixed queue may carry a user turn or steering. Let it
+            // proceed immediately, as well as any unknown queue state.
+            if inbox.inspect(&session.id).await.is_ok_and(|backlog|
+                backlog.pending == 1 && backlog.claimed == 0
+                    && backlog.oldest_generation == Some(generation)
+                    && backlog.interrupt_pending())
+            {
+                #[cfg(test)]
+                let _ = crate::session_app::child_completion_coordinator::OBSERVING_CHILD_PUBLICATION
+                    .try_with(|observer| observer.notify_one());
+                let _ = publishing.changed().await;
+            }
+        } => (),
+    }
 }
 
 // ---- round_state functions ----
