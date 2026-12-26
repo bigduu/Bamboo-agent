@@ -74,6 +74,19 @@ impl TeamCheck {
         delivery::assigned_local_read(&parent, session).then_some(Self::NeedRead { repeat: read })
     }
 
+    /// Only the first private inference of a verified local assignment can
+    /// borrow the stream replacement path. Never retry a tool, a correction,
+    /// a nested worker or a member running under another command owner.
+    pub(super) fn may_resume_read(&self, session: &Session, config: &AgentLoopConfig) -> bool {
+        matches!(self, Self::NeedRead { repeat: false })
+            && config.compact_read_context
+            && config.run_budget.max_total_tokens.is_none()
+            && session.kind == bamboo_domain::SessionKind::Child
+            && session.parent_session_id.as_deref() == Some(session.root_session_id.as_str())
+            && bamboo_tools::tools::exec_command::ExecCommandScope::current()
+                .is_none_or(|scope| scope.owns_live_root(&session.root_session_id))
+    }
+
     /// One corrective full Read per assignment. A second successful tool
     /// result without proof (e.g. another range or a clipped file) cannot
     /// be repaired by polling, nor by accepting a plausible-looking draft.
@@ -266,6 +279,39 @@ mod tests {
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].function.name, "Task");
         assert!(check.validate("unverified", false, false).is_none());
+    }
+
+    #[tokio::test]
+    async fn private_replacement_is_scoped_to_a_direct_members_first_read() {
+        use bamboo_tools::tools::exec_command::ExecCommandScope;
+        use std::sync::Arc;
+        let child = Session::new_child("member", "parent", "model", "Member");
+        let nested = Session::new_child_of("other", &child, "model", "Nested");
+        let initial = TeamCheck::NeedRead { repeat: false };
+        let corrective = TeamCheck::NeedRead { repeat: true };
+        let mut config = AgentLoopConfig::default();
+        assert!(!initial.may_resume_read(&child, &config));
+        narrow_catalog(
+            &child,
+            &mut config,
+            Some(&initial),
+            false,
+            &mut vec![schema("Read")],
+        );
+        assert!(initial.may_resume_read(&child, &config));
+        assert!(!initial.may_resume_read(&nested, &config));
+        assert!(!corrective.may_resume_read(&child, &config));
+        for (owner, allowed) in [("parent", true), ("member", false), ("another", false)] {
+            let scope = Arc::new(ExecCommandScope::headless(owner));
+            assert_eq!(
+                scope
+                    .scope(async { initial.may_resume_read(&child, &config) })
+                    .await,
+                allowed
+            );
+        }
+        config.run_budget.max_total_tokens = Some(50_000);
+        assert!(!initial.may_resume_read(&child, &config));
     }
 
     #[tokio::test]

@@ -711,7 +711,12 @@ never rotates identities to work around authentication.
 On a recognized disconnect, ordinary interactive and headless Chat Completions
 runs may retry once before answer text starts. Bamboo discards unpublished
 reasoning and indexed client function fragments. Only a successfully
-completed stream can dispatch those tools. See [upstream retries](guides/upstream-retries.md).
+completed stream can dispatch those tools. A direct member of a verified local
+Read team is also eligible during its first private inference before Read,
+provided Read is the only exposed tool, the command scope belongs to its
+parent if present, and no total token budget was set. The same connector
+permit, cancellation and deadline checks apply. This does not replay a Read,
+a corrective report or a completed assignment. See [upstream retries](guides/upstream-retries.md).
 
 ### OpenAI-compatible proxy heartbeats
 

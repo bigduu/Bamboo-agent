@@ -4908,14 +4908,19 @@ async fn run_pipeline_inner(
         } else {
             MAX_LLM_TURN_ATTEMPTS + extra_attempts
         };
-        // Ordinary chat has no command scope. A headless invocation must
-        // still own the session.
+        // A verified direct member may use the same private-stream permit
+        // before its first Read. The provider and consumer still have vetoes.
         let disconnect = std::sync::OnceLock::new();
-        let may_resume = ordinary_root && !disconnect_retried && attempt_limit > 1
+        let may_resume = !disconnect_retried && attempt_limit > 1
             && !budget_summary_used && !config.goal_loop_active()
             && config.loop_control.is_none() && config.effective_counted_loop().is_none()
-            && bamboo_tools::tools::exec_command::ExecCommandScope::current()
-                .is_none_or(|scope| scope.owns_live_root(&session.id));
+            && if ordinary_root {
+                bamboo_tools::tools::exec_command::ExecCommandScope::current()
+                    .is_none_or(|scope| scope.owns_live_root(&session.id))
+            } else {
+                turn_counter == 0 && report_retry.is_none()
+                    && team_check.as_ref().is_some_and(|c| c.may_resume_read(session, config))
+            };
         for attempt in 1..=attempt_limit {
             if attempt > 1 {
                 if let Err(error) = receipt.settle().await {
