@@ -18,6 +18,7 @@ enum PermissionPass {
 }
 
 use crate::guide::{context::GuideBuildContext, EnhancedPromptBuilder, ToolGuide};
+use crate::permission::tool_permissions::BROWSER_PAGE_TRAFFIC_NOTICE;
 use crate::permission::{check_permissions, PermissionChecker, PermissionError};
 use crate::tools::{
     EditTool, ExecCommandTool, ExitPlanModeTool, GetFileInfoTool, GlobTool, GrepTool,
@@ -1081,8 +1082,9 @@ impl BuiltinToolExecutor {
                         display_request.matched_rule = None;
                         display_request.suggested_matchers.clear();
                         if browser_eval {
-                            display_request.operation_summary =
-                                "Execute browser page JavaScript".to_string();
+                            display_request.operation_summary = format!(
+                                "Execute browser page JavaScript. {BROWSER_PAGE_TRAFFIC_NOTICE}"
+                            );
                         }
                     }
                     let approved = proxy
@@ -1119,12 +1121,19 @@ impl BuiltinToolExecutor {
                         })
                         .await;
 
-                    let question = format!(
+                    let mut question = format!(
                         "**Permission required**\n\nThe `{}` tool needs approval to {} on:\n\n`{}`",
                         approval_tool_name_for_display(&tool_name),
                         approval_permission_description(&tool_name, &args, permission_type),
                         approval_display_resource
                     );
+                    if browser_eval
+                        || (permission_type == crate::permission::PermissionType::HttpRequest
+                            && canonical_tool_name(&tool_name).eq_ignore_ascii_case("browser"))
+                    {
+                        question.push_str("\n\n");
+                        question.push_str(BROWSER_PAGE_TRAFFIC_NOTICE);
+                    }
                     if let Some(config) = config {
                         config.register_pending_request(request.clone());
                     }
@@ -3297,6 +3306,10 @@ mod tests {
         let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
         assert_eq!(payload["status"], "awaiting_permission_approval");
         assert_eq!(payload["resource"], "Execute browser page JavaScript");
+        assert!(payload["question"]
+            .as_str()
+            .unwrap()
+            .contains("Pages can send data to other sites"));
         assert_eq!(payload["permission_request"]["resource"], private_resource);
         for secret in ["private-source", "private-query", &private_resource] {
             assert!(!payload["question"].as_str().unwrap().contains(secret));
@@ -3330,7 +3343,7 @@ mod tests {
         assert_eq!(display_request.resource, "[redacted]");
         assert_eq!(
             display_request.operation_summary,
-            "Execute browser page JavaScript"
+            format!("Execute browser page JavaScript. {BROWSER_PAGE_TRAFFIC_NOTICE}")
         );
         assert!(display_request.suggested_matchers.is_empty());
         for secret in ["private-source", "private-query", &private_resource] {

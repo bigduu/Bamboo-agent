@@ -37,6 +37,9 @@ pub(crate) fn extension_mutation(name: &str, args: &Value) -> bool {
 /// schema-valid request can eventually complete.
 pub const MAX_PROACTIVE_PERMISSION_BATCH: usize = 64;
 
+/// Safe to show even when the exact page URL, script and grant are redacted.
+pub const BROWSER_PAGE_TRAFFIC_NOTICE: &str = "Domain rules cover direct tool targets only. Pages can send data to other sites even after this action.";
+
 /// Keep selector-bound `fill` grants tied to exact bytes without putting
 /// potentially sensitive browser input into permission resources or logs.
 /// Those remembered grants are process-local, so this salt can be too.
@@ -971,7 +974,7 @@ pub fn check_permissions(
             Ok(Some(vec![PermissionContext::new(
                 PermissionType::BrowserInteraction,
                 format!("browser_eval:{epoch}:{fingerprint}"),
-                format!("Execute browser page JavaScript on {display_origin}; can send page data and requests to other websites"),
+                format!("Execute browser page JavaScript on {display_origin}. {BROWSER_PAGE_TRAFFIC_NOTICE}"),
             )]))
         }
         "browser" => {
@@ -1014,7 +1017,10 @@ pub fn check_permissions(
                     Ok(Some(vec![PermissionContext::new(
                         PermissionType::HttpRequest,
                         url.as_str(),
-                        format!("Navigate browser to {}", url.origin().ascii_serialization()),
+                        format!(
+                            "Navigate browser to {}. {BROWSER_PAGE_TRAFFIC_NOTICE}",
+                            url.origin().ascii_serialization()
+                        ),
                     )]))
                 }
                 "hover" | "drag" => {
@@ -2020,7 +2026,7 @@ mod tests {
         assert_eq!(base, restarted);
         assert_eq!(
             base["description"],
-            "Execute browser page JavaScript on https://example.com; can send page data and requests to other websites"
+            "Execute browser page JavaScript on https://example.com. Domain rules cover direct tool targets only. Pages can send data to other sites even after this action."
         );
         for secret in ["#password", "secret-value", "private-query"] {
             assert!(!base.to_string().contains(secret));
@@ -2158,6 +2164,9 @@ mod tests {
         .unwrap();
         assert_eq!(navigation[0].permission_type, PermissionType::HttpRequest);
         assert_eq!(navigation[0].resource, "http://127.0.0.1:53495/");
+        assert!(navigation[0]
+            .operation_description
+            .contains("direct tool targets only"));
 
         let click = check_permissions(
             "browser",
