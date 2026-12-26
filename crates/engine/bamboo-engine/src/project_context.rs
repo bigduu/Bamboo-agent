@@ -21,6 +21,7 @@ pub const PROJECT_CONTEXT_RENDERED_KEY: &str = "project_context_rendered";
 pub const PROJECT_RESOURCES_RENDERED_KEY: &str = "project_resources_rendered";
 pub const WORKSPACE_BINDING_STATUS_METADATA_KEY: &str = "workspace_binding_status";
 pub const WORKSPACE_SOURCE_METADATA_KEY: &str = "workspace_source";
+const WORKSPACE_CHECKOUT_PATH_METADATA_KEY: &str = "workspace_checkout_path";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -677,6 +678,18 @@ impl ProjectContextResolver {
         let preferred = workspace
             .map(Path::to_path_buf)
             .or_else(|| session.workspace_path_meta().map(PathBuf::from));
+        if let Some(path) = preferred.as_deref().filter(|path| {
+            session
+                .metadata
+                .get(WORKSPACE_CHECKOUT_PATH_METADATA_KEY)
+                .is_some_and(|recorded| Path::new(recorded) == *path)
+                && !path.join(".git").exists()
+        }) {
+            return Err(ProjectContextError::WorkspaceInvalid {
+                workspace: path.to_string_lossy().into_owned(),
+                message: "the saved Git checkout is no longer available".into(),
+            });
+        }
         if preferred.is_none()
             && matches!(
                 Self::session_project_identity(session),
@@ -802,9 +815,19 @@ impl ProjectContextResolver {
             } else {
                 workspace.to_path_buf()
             };
-            session.set_workspace_path_meta(bamboo_config::paths::path_to_display_string(
-                &final_workspace,
-            ));
+            let display_path = bamboo_config::paths::path_to_display_string(&final_workspace);
+            session.set_workspace_path_meta(&display_path);
+            // Remember observed checkouts so a later resume can distinguish a
+            // missing checkout from a session directory that was never created.
+            if final_workspace.join(".git").exists() {
+                session
+                    .metadata
+                    .insert(WORKSPACE_CHECKOUT_PATH_METADATA_KEY.into(), display_path);
+            } else {
+                session
+                    .metadata
+                    .remove(WORKSPACE_CHECKOUT_PATH_METADATA_KEY);
+            }
         }
         if let Some(context) = resolved.as_ref() {
             session.metadata.insert(
@@ -1214,6 +1237,63 @@ mod tests {
         assert_eq!(first.project.id, second.project.id);
         assert_eq!(first.project.home, second.project.home);
         assert_eq!(second.binding_status, WorkspaceBindingStatus::Registered);
+    }
+
+    #[tokio::test]
+    async fn chat_resume_does_not_recreate_a_missing_checkout() {
+        let directory = tempfile::tempdir().expect("tempdir");
+        let root = directory.path().canonicalize().expect("workspace root");
+        let checkout = root.join("checkout");
+        assert!(std::process::Command::new("git")
+            .args(["init", "--quiet"])
+            .arg(&checkout)
+            .status()
+            .expect("git init")
+            .success());
+        let project_id = ProjectId::parse("unused-project").expect("Project id");
+        let resolver = ProjectContextResolver::new_with_workspace_resolver(
+            Arc::new(StaticSource(ProjectDescriptor {
+                id: project_id.clone(),
+                name: "Unused".into(),
+                project_path: None,
+                home: root.join("project-home"),
+                workspace_bindings: Vec::new(),
+                resources: bamboo_domain::ProjectResourceSummary {
+                    project_id,
+                    resource_revision: 1,
+                    resources: Vec::new(),
+                },
+            })),
+            bamboo_agent_core::workspace_state::WorkspaceResolver::new(|| None, {
+                let root = root.clone();
+                move || bamboo_agent_core::workspace_state::WorkspaceRootConfig {
+                    root: root.clone(),
+                    confine: false,
+                }
+            }),
+        );
+        let mut session = Session::new("missing-checkout-regression", "test");
+        session.set_workspace_path_meta(checkout.to_string_lossy().into_owned());
+        resolver
+            .refresh_session_prompt(&mut session)
+            .await
+            .expect("existing checkout");
+        assert!(checkout.join(".git").is_dir());
+
+        std::fs::remove_dir_all(&checkout).expect("remove disposable checkout");
+        let resumed = resolver.refresh_session_prompt(&mut session).await;
+        assert!(!checkout.exists(), "refresh recreated the missing checkout");
+        assert!(matches!(
+            resumed,
+            Err(ProjectContextError::WorkspaceInvalid { .. })
+        ));
+
+        let mut fresh = Session::new("fresh-workspace-regression", "test");
+        resolver
+            .refresh_session_prompt(&mut fresh)
+            .await
+            .expect("fresh session");
+        assert!(Path::new(&fresh.workspace_path_meta().expect("fallback workspace")).is_dir());
     }
 
     #[tokio::test]
