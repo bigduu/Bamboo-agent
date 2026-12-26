@@ -14,10 +14,8 @@
 //!
 //! # CORS Configuration
 //!
-//! CORS policies are automatically adjusted based on bind address:
-//! - **localhost**: Development mode with permissive CORS
-//! - **0.0.0.0**: Docker production mode (localhost only via reverse proxy)
-//! - **Custom**: Restrictive CORS for specific addresses
+//! Desktop and wildcard IPv4 binds accept local development and Tauri origins.
+//! Other binds match the origin host. All modes honor the configured allowlist.
 
 use actix_cors::Cors;
 use actix_web::body::MessageBody;
@@ -615,163 +613,55 @@ pub async fn add_asset_cache_headers<B: MessageBody + 'static>(
     Ok(res)
 }
 
-/// Build CORS middleware based on bind address and port
-///
-/// Automatically configures CORS policy based on deployment environment:
-///
-/// # Development Mode (localhost)
-///
-/// When binding to `127.0.0.1`, `localhost`, or `::1`:
-/// - Allows all origins, methods, and headers
-/// - Suitable for local development
-/// - Safe because server is only accessible locally
-///
-/// # Docker Production Mode (0.0.0.0)
-///
-/// When binding to `0.0.0.0`:
-/// - Only allows `http://localhost:{port}`
-/// - Requires reverse proxy for external access
-/// - Restrictive CORS for security
-///
-/// # Custom Address
-///
-/// For any other bind address:
-/// - Only allows that specific address
-/// - Most restrictive configuration
-///
-/// # Arguments
-///
-/// * `bind_addr` - The address the server binds to
-/// * `port` - The port number the server listens on
-///
-/// # Example
-///
-/// ```rust,ignore
-/// use actix_web::HttpServer;
-/// use bambooagent::server::config::build_cors;
-///
-/// let cors = build_cors("127.0.0.1", 9562);
-/// // Use cors middleware in HttpServer
-/// ```
-pub fn build_cors(bind_addr: &str, port: u16) -> Cors {
+/// Build credentialed CORS middleware. The bind address selects the default
+/// origins. `BAMBOO_CORS_ALLOW_ORIGINS` extends that set on every bind.
+/// The server port does not restrict the origin port.
+pub fn build_cors(bind_addr: &str, _port: u16) -> Cors {
     let allowlist = parse_cors_allowlist_env();
-
-    let cors = if bind_addr == "127.0.0.1" || bind_addr == "localhost" || bind_addr == "::1" {
-        // Development/Desktop mode. Keep origins permissive for local/Tauri callers, but do not
-        // combine wildcard `Access-Control-Allow-Origin: *` with credentialed requests. The Lotus
-        // client sends `credentials: "include"` so browsers require a concrete echoed Origin.
-        info!("CORS configured for development mode: allowing local/Tauri origins (+ optional allowlist)");
-        Cors::default()
-            .allowed_origin_fn(move |origin, _req_head| {
-                let o = match origin.to_str() {
-                    Ok(v) => v,
-                    Err(_) => return false,
-                };
-
-                if is_allowed_by_allowlist(o, &allowlist) {
-                    return true;
-                }
-
-                if is_local_dev_origin(o) {
-                    return true;
-                }
-
-                o == "tauri://localhost"
-                    || o == "https://tauri.localhost"
-                    || o == "http://tauri.localhost"
-            })
-            .allow_any_method()
-            .allow_any_header()
-            .supports_credentials()
-            .max_age(3600)
-    } else if bind_addr == "0.0.0.0" {
-        // Docker/sidecar mode.
-        //
-        // We still want to restrict origins to "local" callers, but ports and schemes
-        // can differ between:
-        // - Vite dev server (http://127.0.0.1:5173, http://localhost:5173)
-        // - Tauri webview (tauri://localhost, https://tauri.localhost)
-        // - Reverse proxy setups (http://localhost:{port})
-        //
-        // Accept any localhost/loopback origin (any port) and common Tauri origins.
-        info!("CORS configured for 0.0.0.0 bind: allowing localhost/loopback origins (+ optional allowlist)");
-        Cors::default()
-            .allowed_origin_fn(move |origin, _req_head| {
-                let o = match origin.to_str() {
-                    Ok(v) => v,
-                    Err(_) => return false,
-                };
-
-                // Explicit allowlist (for remote UI domains, etc).
-                if is_allowed_by_allowlist(o, &allowlist) {
-                    return true;
-                }
-
-                // Common local HTTP(S) dev origins (any port).
-                if is_local_dev_origin(o) {
-                    return true;
-                }
-
-                // Tauri webview origins (vary by version/config).
-                if o == "tauri://localhost"
-                    || o == "https://tauri.localhost"
-                    || o == "http://tauri.localhost"
-                {
-                    return true;
-                }
-
-                // Some setups might load the UI from the same port as the backend.
-                if o == format!("http://localhost:{port}")
-                    || o == format!("http://127.0.0.1:{port}")
-                {
-                    return true;
-                }
-
-                false
-            })
-            // This server is commonly used as a local relay for multiple upstream clients
-            // (OpenAI/Anthropic/Gemini). Avoid CORS preflight failures by not restricting methods.
-            .allow_any_method()
-            // OpenAI's official JS client sends additional `x-stainless-*` headers which would
-            // otherwise fail preflight; keep headers permissive while origin stays locked down.
-            .allow_any_header()
-            .supports_credentials()
-            .max_age(3600)
-    } else {
-        // Custom bind address - restrictive by default, but allow explicit env allowlist.
-        info!(
-            "CORS configured for custom bind address: {} (+ optional allowlist)",
-            bind_addr
-        );
-        let bind_host = bind_addr.to_ascii_lowercase();
-        let allowlist = allowlist.clone();
-        Cors::default()
-            .allowed_origin_fn(move |origin, _req_head| {
-                let o = match origin.to_str() {
-                    Ok(v) => v,
-                    Err(_) => return false,
-                };
-
-                if is_allowed_by_allowlist(o, &allowlist) {
-                    return true;
-                }
-
-                // Allow same-host origins (any scheme/port) for the bind address itself.
-                // This keeps the default "tight" without requiring users to enumerate ports.
-                let url = match url::Url::parse(o) {
-                    Ok(u) => u,
-                    Err(_) => return false,
-                };
-                let Some(host) = url.host_str() else {
-                    return false;
-                };
-                host.eq_ignore_ascii_case(&bind_host)
-            })
-            .allow_any_method()
-            .allow_any_header()
-            .supports_credentials()
-            .max_age(3600)
+    let custom_host = match bind_addr {
+        "127.0.0.1" | "localhost" | "::1" => {
+            info!("CORS configured for development mode: allowing local/Tauri origins (+ optional allowlist)");
+            None
+        }
+        "0.0.0.0" => {
+            info!("CORS configured for 0.0.0.0 bind: allowing localhost/loopback origins (+ optional allowlist)");
+            None
+        }
+        host => {
+            info!(
+                "CORS configured for custom bind address: {} (+ optional allowlist)",
+                host
+            );
+            Some(host.to_owned())
+        }
     };
+
+    let cors = Cors::default()
+        .allowed_origin_fn(move |origin, _| {
+            let Ok(origin) = origin.to_str() else {
+                return false;
+            };
+            if is_allowed_by_allowlist(origin, &allowlist) {
+                return true;
+            }
+            match &custom_host {
+                Some(host) => url::Url::parse(origin)
+                    .is_ok_and(|url| url.host_str().is_some_and(|h| h.eq_ignore_ascii_case(host))),
+                None => {
+                    is_local_dev_origin(origin)
+                        || matches!(
+                            origin,
+                            "tauri://localhost"
+                                | "https://tauri.localhost"
+                                | "http://tauri.localhost"
+                        )
+                }
+            }
+        })
+        .allow_any_method()
+        .allow_any_header()
+        .supports_credentials()
+        .max_age(3600);
 
     // Session metadata mutations use ETag as their If-Match CAS token. The
     // browser workbench also needs active tab, frame sequence, epoch, and geometry headers
@@ -1196,6 +1086,8 @@ mod tests {
         for (bind_addr, origin) in [
             ("127.0.0.1", "http://127.0.0.1:1420"),
             ("0.0.0.0", "http://127.0.0.1:1420"),
+            ("localhost", "tauri://localhost"),
+            ("0.0.0.0", "https://tauri.localhost"),
             ("192.0.2.10", "http://192.0.2.10:1420"),
         ] {
             let app = test::init_service(
