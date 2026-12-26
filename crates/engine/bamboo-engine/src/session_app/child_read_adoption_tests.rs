@@ -81,25 +81,86 @@ mod read_adoption {
     }
 
     #[test]
+    fn read_guidance_keeps_partial_data_distinct_from_a_possible_final_answer() {
+        let mut parent = Session::new("parent", "model");
+        parent.add_message(Message::user("combine independent replies"));
+        for kind in ["worker", "explorer"] {
+            let child = read_child(&parent, kind);
+            let completion = typed_test_completion(&child);
+            let projection = sealed_child_report(&completion, &child, &parent);
+            let answer = completion.source.as_ref().unwrap().result(&child, &parent);
+            let present = |remaining| {
+                completed_child_notice(
+                    &parent,
+                    Some(&child),
+                    &completion,
+                    remaining,
+                    answer.as_deref(),
+                    projection.as_ref(),
+                )
+            };
+            let pending = present(1);
+            let last = present(0);
+            for message in [&pending, &last] {
+                assert_eq!(message.content.matches("Total is 451").count(), 1);
+                assert!(message.content.contains("unverified"));
+                assert!(message
+                    .content
+                    .contains("gaps, conflicts or required checks"));
+                assert!(!message.content.contains("private-"));
+                assert!(fits_child_result_budget(message));
+            }
+            assert!(
+                pending.content.contains("Keep this unverified reply"),
+                "{kind}"
+            );
+            assert!(!pending.content.contains("Combine when ready"));
+            assert!(last
+                .content
+                .contains("Use this unverified reply for the part it covers"));
+            assert!(last.content.contains("Do only the remaining work"));
+            assert!(last.content.contains("Combine when ready"));
+            assert!(last.content.contains("Skip duplicate Reads"));
+        }
+    }
+
+    #[test]
     fn read_guidance_needs_an_intact_current_pair_and_a_complete_plain_answer() {
         let mut parent = Session::new("parent", "model");
         parent.add_message(Message::user("compare totals"));
         let child = read_child(&parent, "explorer");
         let completion = typed_test_completion(&child);
         let projection = sealed_child_report(&completion, &child, &parent).unwrap();
-        let present = |child: &Session, value: &serde_json::Value| {
+        let present = |child: &Session, value: Option<&serde_json::Value>, remaining| {
             let answer = completion.source.as_ref().unwrap().result(child, &parent);
             completed_child_notice(
                 &parent,
                 Some(child),
                 &completion,
-                0,
+                remaining,
                 answer.as_deref(),
-                Some(value),
+                value,
             )
             .content
         };
-        assert!(present(&child, &projection).contains(READ_GUIDANCE));
+        for value in [Some(&projection), None] {
+            assert!(present(&child, value, 0).contains(READ_GUIDANCE));
+            assert!(present(&child, value, 2).contains("Keep this unverified reply"));
+        }
+        // Testing only READ_GUIDANCE would miss the pending-sibling variant.
+        let no_adoption = |child: &Session, value: Option<&serde_json::Value>, case: &str| {
+            for remaining in [0, 2] {
+                let notice = present(child, value, remaining);
+                assert!(
+                    !notice.contains("A Child Read succeeded."),
+                    "{case} ({remaining})"
+                );
+                assert!(
+                    !notice.contains("Skip duplicate Reads"),
+                    "{case} ({remaining})"
+                );
+            }
+        };
         for case in [
             "old run",
             "lost receipt",
@@ -137,10 +198,8 @@ mod read_adoption {
                 "new input" => changed.add_message(Message::user("new assignment")),
                 _ => changed.parent_created_at = None,
             }
-            assert!(
-                !present(&changed, &projection).contains(READ_GUIDANCE),
-                "{case}"
-            );
+            no_adoption(&changed, Some(&projection), case);
+            no_adoption(&changed, None, case);
         }
         for key in ["available", "truncated", "child_text"] {
             let mut fallback = projection.clone();
@@ -149,7 +208,7 @@ mod read_adoption {
                 "truncated" => json!(true),
                 _ => json!("different"),
             };
-            assert!(!present(&child, &fallback).contains(READ_GUIDANCE), "{key}");
+            no_adoption(&child, Some(&fallback), key);
         }
     }
 
@@ -307,6 +366,8 @@ mod read_adoption {
                 kind == "worker"
             );
             assert!(message.content.contains("dispatch order"));
+            assert!(message.content.contains("Keep this unverified reply"));
+            assert!(!message.content.contains("Combine when ready"));
             assert!(message.content.contains("unverified"));
             assert!(message
                 .content
@@ -402,12 +463,31 @@ mod read_adoption {
                 message.content
             );
             assert!(message.content.contains(r#""path_in_assignment":true"#));
+            assert!(message.content.contains("dispatch order"));
             assert!(message.content.contains("unverified"));
             assert!(message
                 .content
                 .contains("gaps, conflicts or required checks"));
             assert!(!message.content.contains("private-"));
             assert!(fits_child_result_budget(&message));
+            // A local read and one delegated input are independent parts of the
+            // request. The member need not cover both to contribute its part.
+            let mut mixed = parent.clone();
+            mixed.messages[1].tool_calls.as_mut().unwrap()[0].function = FunctionCall {
+                name: "Read".into(),
+                arguments: json!({"file_path": "private-local-input"}).to_string(),
+            };
+            let mut local = Message::tool_result("first", "private-local-result");
+            local.metadata = Some(json!({"tool_name":"Read","success":true}));
+            mixed.messages.insert(2, local);
+            let partial = present(&mixed, &child);
+            assert!(partial.content.contains(r#""call_in_batch":2"#));
+            assert!(partial
+                .content
+                .contains("Use this unverified reply for the part it covers"));
+            assert_eq!(partial.content, message.content);
+            assert!(!partial.content.contains("private-"));
+            assert!(fits_child_result_budget(&partial));
             for omitted in [json!(""), json!(null)] {
                 let mut copy = parent.clone();
                 let args =
