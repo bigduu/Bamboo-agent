@@ -238,11 +238,29 @@ struct ActiveOwner {
     /// Scheduling boundary for this owner, not durable queue/authority state.
     /// Keep wait/Guardian outcomes together until this exact Run leaves.
     child_completions_need_successor: bool,
+    /// The first sibling's pending generation, live only until the other
+    /// publication ends. A scheduling hint, never permission to claim.
+    sibling_publication: Option<Box<SiblingPublication>>,
     /// Present only while an external actor driver is alive. The payload is a
     /// wake generation; that driver remains the single consumer of the
     /// canonical FileSessionInbox and forwards the claimed typed envelope.
     delivery_sink: Option<mpsc::UnboundedSender<u64>>,
     scoped_loop: Option<SupervisorLoopGrant>,
+}
+
+#[derive(Debug, Clone)]
+struct SiblingPublication {
+    wait: bamboo_domain::WaitingForChildrenState,
+    pending_generation: watch::Receiver<u64>,
+}
+
+impl ActiveOwner {
+    fn accepts_sibling(&self, birth: DateTime<Utc>) -> bool {
+        self.registrations > 0
+            && self.session_created_at == Some(birth)
+            && !self.finalizing
+            && !self.child_completions_need_successor
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1434,6 +1452,44 @@ impl SessionActivationRouter {
         (owner.finalizing || owner.child_completions_need_successor).then(|| owner.run_id.clone())
     }
 
+    /// A live Root can share its *next* Inbox observation with a sibling that
+    /// is already writing a joinable result. Sender drop covers every exit,
+    /// including failed admission and cancellation. Never wait on an owner.
+    pub(crate) fn publishing_sibling(
+        &self,
+        parent: &bamboo_domain::Session,
+        wait: &bamboo_domain::WaitingForChildrenState,
+        generation: u64,
+    ) -> Option<watch::Sender<u64>> {
+        let mut states = self.states.try_lock().ok()?;
+        let owner = states.get_mut(&parent.id)?.owner.as_mut()?;
+        if !owner.accepts_sibling(parent.created_at) {
+            return None;
+        }
+        let (published, pending_generation) = watch::channel(generation);
+        owner.sibling_publication = Some(Box::new(SiblingPublication {
+            wait: wait.clone(),
+            pending_generation,
+        }));
+        Some(published)
+    }
+
+    pub(crate) fn pending_sibling_publication(
+        &self,
+        parent: &bamboo_domain::Session,
+        run_id: &str,
+        wait: &bamboo_domain::WaitingForChildrenState,
+    ) -> Option<watch::Receiver<u64>> {
+        let states = self.states.try_lock().ok()?;
+        let owner = states.get(&parent.id)?.owner.as_ref()?;
+        let publication = owner.sibling_publication.as_ref()?;
+        (owner.run_id == run_id
+            && owner.accepts_sibling(parent.created_at)
+            && &publication.wait == wait
+            && publication.pending_generation.has_changed().is_ok())
+        .then(|| publication.pending_generation.clone())
+    }
+
     /// Bind the durable inbox used by abandoned-run reconciliation.
     pub fn set_inbox(&self, inbox: Arc<dyn SessionInboxPort>) {
         *self
@@ -1646,6 +1702,7 @@ impl SessionActivationRouter {
             registrations: 0,
             parked_update: None,
             child_completions_need_successor: false,
+            sibling_publication: None,
             delivery_sink: None,
             scoped_loop: None,
         });
@@ -1894,6 +1951,7 @@ impl SessionActivationRouter {
                             registrations: 1,
                             parked_update: None,
                             child_completions_need_successor: false,
+                            sibling_publication: None,
                             delivery_sink: None,
                             scoped_loop: None,
                         });
@@ -2007,6 +2065,7 @@ impl SessionActivationRouter {
                     registrations: 0,
                     parked_update: None,
                     child_completions_need_successor: false,
+                    sibling_publication: None,
                     delivery_sink: None,
                     scoped_loop: None,
                 });
@@ -2483,6 +2542,7 @@ impl SessionActivationRouter {
                         registrations: 0,
                         parked_update: None,
                         child_completions_need_successor: false,
+                        sibling_publication: None,
                         delivery_sink: None,
                         scoped_loop: None,
                     });
@@ -2517,6 +2577,7 @@ impl SessionActivationRouter {
                     registrations: 0,
                     parked_update: None,
                     child_completions_need_successor: false,
+                    sibling_publication: None,
                     delivery_sink: None,
                     scoped_loop: None,
                 });

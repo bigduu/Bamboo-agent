@@ -664,12 +664,36 @@ mod background_outcomes {
 
     #[tokio::test]
     async fn resumed_provider_snapshot_includes_the_sibling_already_being_published() {
-        tokio::time::timeout(Duration::from_secs(15), publishing_sibling_at_startup())
-            .await
-            .expect("publication, provider observation and owner finalization must finish");
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            publishing_sibling_at_startup("pair"),
+        )
+        .await
+        .expect("publication, provider observation and owner finalization must finish");
     }
 
-    async fn publishing_sibling_at_startup() {
+    #[tokio::test]
+    async fn publishing_sibling_timeout_admits_the_first_result_before_producer_release() {
+        tokio::time::timeout(
+            Duration::from_secs(15),
+            publishing_sibling_at_startup("timeout"),
+        )
+        .await
+        .expect("parked producer blocked the first outcome");
+    }
+
+    #[tokio::test]
+    async fn publishing_sibling_never_delays_steering_cancellation_or_other_waits() {
+        for case in [
+            "queued", "steering", "cancel", "abort", "targeted", "changed", "failure", "running",
+        ] {
+            tokio::time::timeout(Duration::from_secs(15), publishing_sibling_at_startup(case))
+                .await
+                .unwrap_or_else(|_| panic!("{case}: provider observation stalled"));
+        }
+    }
+
+    async fn publishing_sibling_at_startup(case: &str) {
         use crate::runtime::config::AgentLoopConfig;
         use crate::runtime::runner::round_prelude::refresh_round_boundary_with_observation;
         let (_home, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
@@ -692,7 +716,7 @@ mod background_outcomes {
         parent.set_root_orchestration_prompt_enabled(true);
         let mut receipt = Message::tool_result("wait", "waiting");
         receipt.metadata = Some(serde_json::json!({
-            (PARENT_WAIT_ALL): true,
+            (PARENT_WAIT_ALL): case != "targeted",
             (PARENT_WORK_CONSIDERED): true,
         }));
         parent.add_message(receipt);
@@ -702,9 +726,14 @@ mod background_outcomes {
         let run = "resumed";
         let mut owner = router.register_session_run(&parent, run).await.unwrap();
         save_completion_test_child(&store, id, "second", "running").await;
-        let first = save_completion_test_child(&store, id, "first", "completed").await;
+        let status = if case == "failure" {
+            "error"
+        } else {
+            "completed"
+        };
+        let first = save_completion_test_child(&store, id, "first", status).await;
         coordinator.on_child_completed(first).await;
-        let second = save_completion_test_child(&store, id, "second", "completed").await;
+        let messenger = coordinator.agent.session_messenger().unwrap().clone();
         let config = AgentLoopConfig {
             storage: Some(coordinator.agent.storage().clone()),
             persistence: Some(coordinator.agent.persistence().clone()),
@@ -716,17 +745,58 @@ mod background_outcomes {
             ))),
             ..Default::default()
         };
-        // Both child runs have finished. Pause only the second callback, after
-        // the coordinator has chosen the live owner and before Inbox delivery.
+        // The running control parks before the second child finishes.
+        // Other cases park only its callback, after the coordinator has
+        // chosen the live owner and before Inbox delivery.
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let publisher = tokio::spawn(
-            BEFORE_CHILD_PUBLICATION.scope((entered.clone(), release.clone()), async move {
+        let publisher = if case == "running" {
+            let (entered, release) = (entered.clone(), release.clone());
+            tokio::spawn(async move {
+                entered.notify_one();
+                release.notified().await;
+                let second = save_completion_test_child(&store, id, "second", "completed").await;
                 coordinator.on_child_completed(second).await
-            }),
-        );
+            })
+        } else {
+            let second = save_completion_test_child(&store, id, "second", "completed").await;
+            tokio::spawn(
+                BEFORE_CHILD_PUBLICATION.scope((entered.clone(), release.clone()), async move {
+                    coordinator.on_child_completed(second).await
+                }),
+            )
+        };
         entered.notified().await;
+        let steering = SessionMessageEnvelope::user_input(id, "Human steering");
+        if case == "queued" {
+            messenger.send(steering.clone()).await.unwrap();
+        } else if case == "changed" {
+            runtime
+                .waiting_for_children
+                .as_mut()
+                .unwrap()
+                .registered_by_tool_call_id = Some("new-launch".into());
+            write_runtime_state(&mut parent, &runtime);
+        }
         let cancel = tokio_util::sync::CancellationToken::new();
+        // Do not charge test-machine scheduling or blocking file I/O against
+        // the publication budget. The ordinary Tokio timer drives the timeout.
+        tokio::time::pause();
+        if case == "timeout" {
+            let before = inbox.inspect(id).await.unwrap();
+            let observing = Arc::new(tokio::sync::Notify::new());
+            // Drop an in-flight observation. It owns neither the delivery nor
+            // the wake, and retrying the provider boundary must still work.
+            tokio::select! {
+                _ = observing.notified() => (),
+                _ = OBSERVING_CHILD_PUBLICATION.scope(observing.clone(),
+                    refresh_round_boundary_with_observation(
+                        &mut parent, &mut runtime, &config, None, &cancel, None, "abandoned", false,
+                    )) => panic!("producer should still be parked"),
+            }
+            assert_eq!(inbox.inspect(id).await.unwrap(), before);
+            assert_eq!(parent.messages.last().unwrap().role, Role::Tool);
+        }
         {
             let refresh = refresh_round_boundary_with_observation(
                 &mut parent,
@@ -747,24 +817,77 @@ mod background_outcomes {
                 result = &mut refresh => Some(result),
                 _ = observing.notified() => None,
             };
+            assert_eq!(
+                premature.is_none(),
+                matches!(case, "pair" | "steering" | "cancel" | "abort" | "timeout"),
+                "{case}"
+            );
+            // Steering or cancellation must progress while the producer is
+            // still parked. An aborted producer must release the observer too.
+            let observed = tokio::time::Instant::now();
+            let before_release = match case {
+                "timeout" => {
+                    let first = tokio::time::timeout(Duration::from_millis(30), refresh.as_mut())
+                        .await
+                        .expect("first result missed the publication budget");
+                    assert!(!publisher.is_finished());
+                    assert_eq!(first.as_ref().unwrap().2.len(), 1);
+                    assert_eq!(inbox.inspect(id).await.unwrap().pending, 0);
+                    Some(first)
+                }
+                "steering" => {
+                    messenger.send(steering.clone()).await.unwrap();
+                    Some(refresh.as_mut().await)
+                }
+                "cancel" => {
+                    cancel.cancel();
+                    Some(refresh.as_mut().await)
+                }
+                "abort" => {
+                    publisher.abort();
+                    Some(refresh.as_mut().await)
+                }
+                _ => premature,
+            };
+            let budget = Duration::from_millis(20);
+            match case {
+                "timeout" => assert!(observed.elapsed() >= budget),
+                "cancel" | "steering" | "abort" => assert!(observed.elapsed() < budget, "{case}"),
+                _ => {}
+            }
+            tokio::time::resume();
             release.notify_one();
-            publisher.await.unwrap();
-            let (_, _, admitted) = match premature {
+            if case == "abort" {
+                assert!(publisher.await.unwrap_err().is_cancelled());
+            } else {
+                publisher.await.unwrap();
+            }
+            let result = match before_release {
                 Some(result) => result,
                 None => refresh.await,
-            }
-            .unwrap();
-            assert_eq!(
-                admitted.len(),
-                2,
-                "first provider request missed a sealed sibling"
-            );
-            for (message, expected) in admitted.iter().zip(["first", "second"]) {
-                let envelope = child_completion_recovery::inbox_envelope(message).unwrap();
-                let SessionMessageBody::ChildOutcome(outcome) = envelope.body else {
-                    panic!("expected a ChildOutcome");
-                };
-                assert_eq!(outcome.child_session_id, expected);
+            };
+            if case == "cancel" {
+                assert!(matches!(
+                    result,
+                    Err(bamboo_agent_core::AgentError::Cancelled)
+                ));
+            } else {
+                let (_, _, mut admitted) = result.unwrap();
+                if matches!(case, "queued" | "steering") {
+                    assert!(bamboo_domain::is_matching_session_message(
+                        admitted.last().unwrap(),
+                        &steering
+                    ));
+                    admitted.pop();
+                }
+                assert_eq!(admitted.len(), if case == "pair" { 2 } else { 1 }, "{case}");
+                for (message, expected) in admitted.iter().zip(["first", "second"]) {
+                    let envelope = child_completion_recovery::inbox_envelope(message).unwrap();
+                    let SessionMessageBody::ChildOutcome(outcome) = envelope.body else {
+                        panic!("expected a ChildOutcome");
+                    };
+                    assert_eq!(outcome.child_session_id, expected);
+                }
             }
         }
         owner.begin_finalization().await;
@@ -777,8 +900,13 @@ mod background_outcomes {
             )
             .await
             .unwrap();
-        assert_eq!(inbox.inspect(id).await.unwrap().pending, 0);
-        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        let successor = usize::from(!matches!(case, "pair" | "abort"));
+        assert_eq!(
+            inbox.inspect(id).await.unwrap().pending,
+            successor,
+            "{case}"
+        );
+        assert_eq!(launches.load(Ordering::SeqCst), successor, "{case}");
     }
 
     #[tokio::test]
