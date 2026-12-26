@@ -321,7 +321,7 @@ fn typed_projection(session: &bamboo_domain::Session) -> Option<Vec<u8>> {
 // holding physical locks. The budget spans all simultaneous writers.
 static PROOF_BYTES: Semaphore = Semaphore::const_new(64 * 1024 * 1024);
 
-struct CheckedMain {
+pub(super) struct CheckedMain {
     path: PathBuf,
     manifest_len: usize,
     logs: Vec<super::history_log::CheckedLog>,
@@ -354,6 +354,13 @@ pub(super) enum ProofView {
 }
 
 impl CheckedMain {
+    pub(super) fn matches_rows(&self, stream: usize, physical: &[u8]) -> bool {
+        self.logs
+            .get(stream)
+            .zip(self.snapshot())
+            .is_some_and(|(log, bytes)| log.matches_rows(bytes, physical))
+    }
+
     fn snapshot(&self) -> Option<&[u8]> {
         match &self.snapshot {
             Snapshot::Inline => Some(&self.bytes),
@@ -445,7 +452,8 @@ impl ProofCache {
     ) -> io::Result<bamboo_domain::Session> {
         // Only compare stream prefixes if this generation holds the requested
         // view. Otherwise the cold decoder verifies them in its single pass.
-        if let Some(entry) = self.0.load_full().filter(|e| e.path == path) {
+        let prior = self.0.load_full().filter(|e| e.path == path);
+        if let Some(entry) = prior.as_ref() {
             let bytes = match view {
                 ProofView::Fields => Some(entry.fields.as_slice()),
                 ProofView::Snapshot => entry.snapshot(),
@@ -457,8 +465,7 @@ impl ProofCache {
                     "Verified Main and every committed history prefix");
                 return super::actor_transcript::decode(bytes).map_err(io::Error::other);
             }
-            // Release obsolete capacity without evicting a concurrent successor.
-            self.0.compare_and_swap(&Some(entry), None);
+            self.0.compare_and_swap(&prior, None);
         }
         let archived = cold_main::is_archived(&raw);
         let framed = !archived && raw.contains(&0);
@@ -484,6 +491,9 @@ impl ProofCache {
         } else {
             manifest
         };
+        // Keep the old generation available to compare unchanged physical
+        // rows during hydration, then release its permit before reserving.
+        drop(prior);
         let full = hydrated.as_deref().unwrap_or(&raw);
         let session = full_session(full)?;
         if (!framed && full.len() < 64 * 1024) || compact_main::section_length(full).is_err() {
@@ -522,7 +532,7 @@ impl ProofCache {
         } else {
             return Ok(session);
         };
-        self.0.store(Some(Arc::new(CheckedMain {
+        let proof = Arc::new(CheckedMain {
             path: path.to_owned(),
             manifest_len,
             logs,
@@ -531,7 +541,11 @@ impl ProofCache {
             framed,
             snapshot,
             _budget: permit,
-        })));
+        });
+        for (stream, log) in proof.logs.iter().enumerate() {
+            log.share_rows(&proof, stream);
+        }
+        self.0.store(Some(proof));
         Ok(session)
     }
 }

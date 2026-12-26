@@ -739,3 +739,45 @@ fn concurrent_large_proofs_read_each_committed_prefix_once_per_view() -> io::Res
     assert_eq!(BUDGET.available_permits(), LIMIT);
     Ok(())
 }
+
+#[test]
+fn shared_snapshot_checks_physical_rows_and_releases_its_permit() -> io::Result<()> {
+    const LIMIT: usize = 1024 * 1024;
+    static BUDGET: Semaphore = Semaphore::const_new(LIMIT);
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("session.json");
+    let mut session = Session::new("shared", "model");
+    session.add_message(Message::user("x".repeat(128 * 1024)));
+    session.add_message(Message::assistant("second", None));
+    let bytes = compact_main::serialize_main(&session)?;
+    crate::v2::durable_atomic_write_blocking(&path, &bytes, |_| Ok(()))?;
+    let log = fs::read_dir(home.path())?
+        .filter_map(Result::ok)
+        .find(|f| {
+            f.file_name()
+                .to_string_lossy()
+                .starts_with("session.messages-")
+        })
+        .unwrap();
+    let mut rows = fs::read(log.path())?;
+    let cache = ProofCache::default();
+    cache.read(&path, fs::read(&path)?, &BUDGET, ProofView::Snapshot)?;
+    let proof = cache.0.load_full().unwrap();
+    let weak = Arc::downgrade(&proof);
+    drop(cache);
+    assert!(BUDGET.available_permits() < LIMIT);
+    assert!(proof.matches_rows(0, &rows));
+    assert!(!proof.matches_rows(1, &rows));
+    assert!(!proof.matches_rows(0, &rows[1..]));
+    let separator = memchr::memchr(b'\n', &rows).unwrap();
+    let end = rows.len() - 1;
+    for (index, replacement) in [(0, b'!'), (separator, b','), (end, b']')] {
+        let saved = std::mem::replace(&mut rows[index], replacement);
+        assert!(!proof.matches_rows(0, &rows));
+        rows[index] = saved;
+    }
+    drop(proof);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(BUDGET.available_permits(), LIMIT);
+    Ok(())
+}

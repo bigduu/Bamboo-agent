@@ -4,7 +4,7 @@
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 
 use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
@@ -237,18 +237,47 @@ fn lines(array: &str) -> io::Result<Vec<u8>> {
 // A fresh byte comparison is mandatory even on a hot hit. Cache the
 // unfinished SHA state so an exact append only hashes its new rows.
 struct Verified {
-    bytes: Vec<u8>,
+    rows: CachedRows,
     hash: Context,
 }
+
+// A hot writer can lend its already budgeted snapshot to the append
+// cache. Only borrow through the generation that owns the byte permit.
+enum CachedRows {
+    Owned(Vec<u8>),
+    Writer {
+        proof: Weak<super::control_main::CheckedMain>,
+        stream: usize,
+        len: usize,
+    },
+}
+
+impl CachedRows {
+    fn matches(&self, bytes: &[u8]) -> bool {
+        match self {
+            Self::Owned(rows) => rows == bytes,
+            Self::Writer { proof, stream, len } => {
+                bytes.len() == *len
+                    && proof
+                        .upgrade()
+                        .is_some_and(|main| main.matches_rows(*stream, bytes))
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Weight;
 impl quick_cache::Weighter<Uuid, Arc<Verified>> for Weight {
     fn weight(&self, _: &Uuid, entry: &Arc<Verified>) -> u64 {
-        entry.bytes.capacity() as u64
+        match &entry.rows {
+            CachedRows::Owned(bytes) => bytes.capacity() as u64,
+            CachedRows::Writer { len, .. } => *len as u64,
+        }
     }
 }
 // The first argument estimates the item count for sharding. The actual
-// admission and eviction budget is the combined capacity of the row buffers.
+// admission and eviction budget charges owned capacity or borrowed row bytes.
 static RECENT: LazyLock<quick_cache::sync::Cache<Uuid, Arc<Verified>, Weight>> =
     LazyLock::new(|| quick_cache::sync::Cache::with_weighter(4, 48 * 1024 * 1024, Weight));
 
@@ -258,7 +287,7 @@ fn checksum(hash: &Context) -> String {
 fn verified(prefix: &Prefix, bytes: &[u8]) -> Option<Arc<Verified>> {
     RECENT
         .get(&prefix.generation)
-        .filter(|e| e.bytes.as_slice() == bytes && checksum(&e.hash) == prefix.sha256)
+        .filter(|e| e.rows.matches(bytes) && checksum(&e.hash) == prefix.sha256)
 }
 fn remember(generation: Uuid, bytes: Vec<u8>, hash: Context) -> Prefix {
     let prefix = Prefix {
@@ -273,7 +302,13 @@ fn remember(generation: Uuid, bytes: Vec<u8>, hash: Context) -> Prefix {
 
 fn cache_rows(generation: Uuid, bytes: Vec<u8>, hash: Context) {
     if (64 * 1024..=48 * 1024 * 1024).contains(&bytes.capacity()) {
-        RECENT.insert(generation, Arc::new(Verified { bytes, hash }));
+        RECENT.insert(
+            generation,
+            Arc::new(Verified {
+                rows: CachedRows::Owned(bytes),
+                hash,
+            }),
+        );
     }
 }
 
@@ -445,12 +480,61 @@ struct PhysicalRows {
 }
 
 pub(super) struct CheckedLog {
+    generation: Uuid,
     path: PathBuf,
     len: usize,
     sha256: String,
     rows: Option<PhysicalRows>,
 }
 impl CheckedLog {
+    pub(super) fn share_rows(&self, proof: &Arc<super::control_main::CheckedMain>, stream: usize) {
+        if self.len < 64 * 1024 || self.rows.is_none() {
+            return;
+        }
+        let Some(current) = RECENT.get(&self.generation) else {
+            return;
+        };
+        if checksum(&current.hash) != self.sha256 {
+            return;
+        }
+        let shared = Arc::new(Verified {
+            rows: CachedRows::Writer {
+                proof: Arc::downgrade(proof),
+                stream,
+                len: self.len,
+            },
+            hash: current.hash.clone(),
+        });
+        // A concurrent append may have advanced the generation. Never
+        // replace its state. No I/O or byte comparisons under the cache lock.
+        let _ = RECENT.entry(
+            &self.generation,
+            Some(std::time::Duration::ZERO),
+            |_, entry| {
+                if Arc::ptr_eq(entry, &current) {
+                    *entry = shared;
+                }
+                quick_cache::sync::EntryAction::Retain(())
+            },
+        );
+    }
+
+    pub(super) fn matches_rows(&self, snapshot: &[u8], physical: &[u8]) -> bool {
+        let Some(rows) = &self.rows else { return false };
+        let Some(head) = snapshot.get(rows.start..rows.start + self.len) else {
+            return false;
+        };
+        let mut from = 0;
+        for &offset in &rows.ends {
+            let end = offset as usize;
+            if physical.get(end) != Some(&b'\n') || physical[from..end] != head[from..end] {
+                return false;
+            }
+            from = end + 1;
+        }
+        from == physical.len()
+    }
+
     pub(super) fn current(&self, snapshot: Option<&[u8]>) -> io::Result<bool> {
         #[cfg(test)]
         {
@@ -560,6 +644,7 @@ fn hydrate_inner(
         )?;
         if let Some(logs) = &mut checked {
             logs.push(CheckedLog {
+                generation: prefix.generation,
                 path,
                 len: prefix.bytes as usize,
                 sha256: prefix.sha256,

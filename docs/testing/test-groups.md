@@ -262,7 +262,12 @@ empty Inbox inspection and the next checkpoint. Child writers keep a
 separate proof for the child and each ancestor within the host scope bound.
 Every fence compares fresh Main bytes and verifies each committed physical
 history prefix. Plain and framed JSONL share a single hydrated copy with
-line-feed offsets under the existing 64 MiB writer budget. Each snapshot
+line-feed offsets under the existing 64 MiB writer budget. The append
+cache can borrow that generation through a weak reference. A comparison
+keeps its permit alive and checks the physical delimiters. An expired
+reference requires fresh validation. Writers release the old transcript
+after reconciliation, before encoding the next one. A resident handoff
+without a sidecar keeps its previous Main for recovery. Each snapshot
 reader decodes its own complete history. When a transcript cannot fit or
 has quoted multiline rows, a smaller fields-only proof can still verify
 the complete physical prefixes using the committed SHA-256 digests. A
@@ -344,7 +349,7 @@ the committed version even if a same-ID message edit or changed provider
 route invalidates the private response. A control change requires refitting.
 
 Run `cargo test --locked -p bamboo-engine --lib -- request_draft:: observation_handoff`
-and `cargo test --locked -p bamboo-storage --lib -- registered_root_ root_runtime_guard framed_proof_rechecks concurrent_large_proofs warm_child_proofs writer_proofs_verify empty_root_turn_checks`.
+and `cargo test --locked -p bamboo-storage --lib -- registered_root_ root_runtime_guard framed_proof_rechecks concurrent_large_proofs shared_snapshot_checks warm_child_proofs writer_proofs_verify empty_root_turn_checks`.
 Inspect `main_generation_reused` with `snapshot=true` for full reads and
 `snapshot=false` for field checks. `fields_only=true` identifies a digest
 check under a compact proof. Corrupt an existing history prefix

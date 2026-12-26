@@ -675,10 +675,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // (packages-4). Existing test-utils gates and additive cases are unchanged.
 // #4894 tightens the existing default Server Tools schema budget.
 // The test-utils gates and additive cases are unchanged.
-// #4966 reuses the Root execution proof in v2.rs. The Storage test-utils
+// #4966 reuses Root proofs and shortens old transcript lifetimes. The Storage test-utils
 // gates, four feature contexts and 22 additive cases are unchanged. The new
 // writer regressions stay with the default Storage owner (packages-0).
-const FEATURE_SOURCE_SHA256 = "4d91a6460d2b4d15ec7316943568d6272cbefd2e31de40bac8861b6f2ade483f";
+const FEATURE_SOURCE_SHA256 = "1ecaf74210ac6f8a29ac65c692bcb9c6085f842ffbb2719abc0baa69fd28d611";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
