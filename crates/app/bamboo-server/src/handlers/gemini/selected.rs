@@ -174,23 +174,13 @@ pub(super) async fn complete(
             .streaming(stream(observation, run.run_id.clone()));
     }
 
-    let mut updates = Box::pin(observation.updates(false));
-    let result = updates
-        .next()
-        .await
-        .unwrap_or(Err(UNAVAILABLE))
-        .and_then(|snapshot| {
-            check_finish(&snapshot)?;
-            let text = visible_text(&snapshot);
-            Ok(response_body(
-                &run.run_id,
-                &text,
-                true,
-                snapshot.provider_usage,
-            ))
-        });
-    match result {
-        Ok(body) => response(&run, StatusCode::OK).json(body),
+    match observation.finished().await {
+        Ok(snapshot) => response(&run, StatusCode::OK).json(response_body(
+            &run.run_id,
+            &visible_text(&snapshot),
+            true,
+            snapshot.provider_usage,
+        )),
         Err(error) => response(&run, error.status).json(output_error(error)),
     }
 }
