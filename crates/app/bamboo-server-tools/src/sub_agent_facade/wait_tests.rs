@@ -72,6 +72,28 @@ fn compact_wait_rejects_non_child_targets_with_bounded_command_guidance() {
 }
 
 #[test]
+fn compact_wait_invalid_shape_shows_valid_syntax_without_retrying() {
+    for args in [
+        json!({"intent":"wait","target":["private","also-private"]}),
+        json!({"intent":"wait","message":"private"}),
+        json!({"intent":"wait","wait_for":"any"}),
+        json!({"intent":"wait","role":"private"}),
+    ] {
+        assert!(matches!(normalize(args),
+            Err(ToolError::InvalidArguments(reason))
+            if reason.contains(r#"{"intent":"wait","target":"#) && !reason.contains("private")));
+    }
+    for args in [
+        json!({"intent":"wait","target":"a","until":{}}),
+        json!({"intent":"wait","action":"wait"}),
+        json!({"intent":"chat","target":["a","b"]}),
+    ] {
+        assert!(matches!(normalize(args),
+            Err(ToolError::InvalidArguments(reason)) if !reason.contains(r#"{"intent":"wait""#)));
+    }
+}
+
+#[test]
 fn compact_wait_rejects_launch_reply_and_policy_arguments() {
     for extra in [
         json!({"message":"retry"}),

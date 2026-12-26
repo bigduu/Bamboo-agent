@@ -289,8 +289,15 @@ pub async fn submit_permission_decision(
             let guard =
                 bamboo_engine::session_app::respond::acquire_pending_response_guard(&session_id)
                     .await;
-            let response =
-                apply_permission_decision(state, session_id, decision, None, None, guard).await?;
+            let response = apply_permission_decision(
+                state,
+                session_id,
+                decision,
+                None,
+                DecisionSource::Owner,
+                guard,
+            )
+            .await?;
             let status = response.status();
             let body = response.into_body().try_into_bytes().map_err(|_| {
                 AppError::InternalError(anyhow::anyhow!("Expected a JSON decision response"))
@@ -305,7 +312,15 @@ pub async fn submit_permission_decision(
     }
     let guard =
         bamboo_engine::session_app::respond::acquire_pending_response_guard(&session_id).await;
-    apply_permission_decision(state, session_id, decision, None, None, guard).await
+    apply_permission_decision(
+        state,
+        session_id,
+        decision,
+        None,
+        DecisionSource::Owner,
+        guard,
+    )
+    .await
 }
 
 /// Apply a single overdue decision after proving the Supervisor's delivered handoff.
@@ -389,7 +404,7 @@ async fn decide_delegated_approval_inner(
         target,
         permission,
         Some((&expected_target, &pending.occurrence)),
-        Some((caller, inbox)),
+        DecisionSource::Supervisor(caller, inbox),
         guard,
     )
     .await
@@ -572,7 +587,16 @@ fn committed_delegation(
     })
 }
 
-async fn apply_permission_decision(
+pub(super) enum DecisionSource<'a> {
+    Owner,
+    Supervisor(
+        &'a bamboo_domain::SessionCallerReference,
+        &'a bamboo_storage::FileSessionInbox,
+    ),
+    Deadline(chrono::DateTime<chrono::Utc>),
+}
+
+pub(super) async fn apply_permission_decision(
     state: web::Data<AppState>,
     session_id: String,
     mut decision: PermissionDecision,
@@ -580,10 +604,7 @@ async fn apply_permission_decision(
         &bamboo_domain::SessionCallerReference,
         &bamboo_domain::ResponseOccurrence,
     )>,
-    delegated_by: Option<(
-        &bamboo_domain::SessionCallerReference,
-        &bamboo_storage::FileSessionInbox,
-    )>,
+    source: DecisionSource<'_>,
     response_guard: bamboo_engine::session_app::respond::PendingResponseGuard,
 ) -> Result<HttpResponse, AppError> {
     if decision.request_generation.trim().is_empty() {
@@ -633,7 +654,26 @@ async fn apply_permission_decision(
     {
         return Ok(response);
     }
-    let approval = if let Some((caller, inbox)) = delegated_by {
+    // Only the internal deadline worker can submit an automatic DenyOnce.
+    // Check time under both guards, before granting or remembering anything.
+    let timeout = match source {
+        DecisionSource::Deadline(now) => {
+            if expected_approval.is_none()
+                || decision.decision != PermissionDecisionKind::DenyOnce
+                || !bamboo_orchestration::managed_session::approval_handoff::expired(&session, now)
+            {
+                return Err(AppError::Forbidden("Approval is not due".into()));
+            }
+            true
+        }
+        _ => false,
+    };
+    let overdue = !timeout
+        && bamboo_orchestration::managed_session::approval_handoff::expired(
+            &session,
+            chrono::Utc::now(),
+        );
+    let approval = if let DecisionSource::Supervisor(caller, inbox) = source {
         let supervisor = supervisor_reference(caller)?;
         let (handoff, request) =
             super::pending::capture_approval_handoff(&state, &supervisor, &session)
@@ -828,7 +868,11 @@ async fn apply_permission_decision(
                 "actual_tool_call_id": pending.tool_call_id,
             })));
         }
-        let in_memory = config.pending_request(&session_id, &decision.request_id);
+        let in_memory = if timeout {
+            None
+        } else {
+            config.pending_request(&session_id, &decision.request_id)
+        };
         let interaction = super::pending::resolve_pending_interaction(&session, pending, in_memory);
         let request = interaction
             .permission_request
@@ -843,12 +887,19 @@ async fn apply_permission_decision(
         }
         reject_remembered_focused_browser_decision(&session, &request, &decision)?;
         canonicalize_remembered_matcher(&request, &mut decision)?;
-        config.register_pending_request(request.clone());
-
         let policy_snapshot = state.permission_section.snapshot();
-        if let Some(recovered) =
-            recovered_durable_decision(&request, &policy_snapshot.data.durable_rules)?
-        {
+        let recovered = recovered_durable_decision(&request, &policy_snapshot.data.durable_rules)?;
+        // A committed choice remains replayable after a crash. A new late
+        // choice cannot change any permission scope.
+        if overdue && recovered.is_none() {
+            return Ok(HttpResponse::Conflict().json(serde_json::json!({
+                "error": crate::error::error_value("Tool approval expired")
+            })));
+        }
+        if !timeout {
+            config.register_pending_request(request.clone());
+        }
+        if let Some(recovered) = recovered {
             if !request.allowed_decisions.contains(&recovered.decision) {
                 return Err(AppError::BadRequest(
                     "durable receipt records a decision that was not allowed".to_string(),
@@ -865,7 +916,9 @@ async fn apply_permission_decision(
             true
         } else {
             let actual_revision = policy_snapshot.revision;
-            if request.policy_revision != actual_revision {
+            // A one-shot timeout grants nothing and cannot write a rule.
+            // It must still finish when the owner edited policy while waiting.
+            if !timeout && request.policy_revision != actual_revision {
                 if let Some(refreshed) = super::pending::refresh_request_for_current_policy(
                     &config, &session, pending, &request,
                 ) {
@@ -898,7 +951,10 @@ async fn apply_permission_decision(
                     prepared_once = Some(PermissionDecisionReceipt {
                         session_id: session_id.clone(),
                         decision: decision.clone(),
-                        decided_at: chrono::Utc::now(),
+                        decided_at: match source {
+                            DecisionSource::Deadline(now) => now,
+                            _ => chrono::Utc::now(),
+                        },
                     });
                 }
                 PermissionDecisionKind::AllowSession => {
@@ -1005,6 +1061,7 @@ async fn apply_permission_decision(
         | PermissionDecisionKind::AllowSession
         | PermissionDecisionKind::AllowWorkspace
         | PermissionDecisionKind::AllowGlobal => "Approve",
+        PermissionDecisionKind::DenyOnce if timeout => "Deny (approval timed out after 30 minutes)",
         PermissionDecisionKind::DenyOnce | PermissionDecisionKind::DenySession => "Deny",
     };
     let (status, response_body) = {
@@ -1020,7 +1077,14 @@ async fn apply_permission_decision(
                 model_ref: None,
                 reasoning_effort: None,
             }),
-            receipt.clone(),
+            (
+                receipt.clone(),
+                if timeout {
+                    bamboo_engine::session_app::respond::ResponseSource::ApprovalTimeout
+                } else {
+                    bamboo_engine::session_app::respond::ResponseSource::Human
+                },
+            ),
             &response_guard,
             approval,
             permission_guard.take(),
@@ -1201,6 +1265,259 @@ mod tests {
             .unwrap();
         state.provider_registry.insert("openai".into(), provider);
         web::Data::new(state)
+    }
+
+    use super::super::ApprovalDeadlines;
+    use chrono::{Duration, Utc};
+
+    fn timed_session(request: &PermissionRequest, age: Duration) -> Session {
+        let mut session = parked_permission_session(request);
+        session.messages.insert(
+            0,
+            Message::assistant(
+                "",
+                Some(vec![ToolCall {
+                    id: request.request_id.clone(),
+                    tool_type: "function".into(),
+                    function: FunctionCall {
+                        name: request.tool_name.clone(),
+                        arguments: r#"{"command":"cargo test"}"#.into(),
+                    },
+                }]),
+            ),
+        );
+        let result = session.messages.last_mut().unwrap();
+        result.created_at -= age;
+        let mut payload: serde_json::Value = serde_json::from_str(&result.content).unwrap();
+        payload["approval_started_at"] = serde_json::json!(result.created_at);
+        result.content = payload.to_string();
+        session
+    }
+
+    fn owner_choice(
+        request: &PermissionRequest,
+        decision: PermissionDecisionKind,
+    ) -> web::Json<PermissionDecision> {
+        web::Json(PermissionDecision {
+            request_id: request.request_id.clone(),
+            request_generation: request.request_generation.clone(),
+            decision,
+            matcher_id: None,
+            expected_policy_revision: None,
+            confirm_global: false,
+        })
+    }
+
+    fn notices(
+        rx: &mut tokio::sync::broadcast::Receiver<bamboo_agent_core::AgentEvent>,
+    ) -> Vec<String> {
+        let mut titles = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let bamboo_agent_core::AgentEvent::Notification { title, body, .. } = event {
+                assert!(!body.contains("cargo test"));
+                titles.push(title);
+            }
+        }
+        titles
+    }
+
+    #[actix_web::test]
+    async fn approval_deadline_reminds_once_across_restart_then_denies_only_this_invocation() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = decision_test_host(dir.path()).await;
+        let id = "approval-clock";
+        let request =
+            test_permission_request(id, "no-answer", 0, PermissionRequest::forced_decisions());
+        let mut session = timed_session(&request, Duration::zero());
+        let start = bamboo_domain::pending_permission_since(&session).unwrap();
+        let mut rx = state.get_session_event_sender(id).await.subscribe();
+        state.save_and_cache_session(&mut session).await;
+        let mut clock = ApprovalDeadlines::default();
+        let host = state.into_inner();
+        clock.sweep(&host, start + Duration::seconds(899)).await;
+        assert!(notices(&mut rx).is_empty());
+        clock.sweep(&host, start + Duration::minutes(15)).await;
+        assert_eq!(notices(&mut rx), ["Tool approval pending"]);
+        host.shutdown().await;
+        drop(host);
+        let host = decision_test_host(dir.path()).await.into_inner();
+        let mut rx = host.get_session_event_sender(id).await.subscribe();
+        let mut clock = ApprovalDeadlines::default();
+        host.session_store
+            .refresh_session_list_snapshot()
+            .await
+            .unwrap();
+        clock.sweep(&host, start + Duration::seconds(1799)).await;
+        assert!(notices(&mut rx).is_empty());
+        let saved = host.storage.load_session(id).await.unwrap().unwrap();
+        assert_eq!(bamboo_domain::pending_permission_since(&saved), Some(start));
+        let snapshot = host.permission_section.snapshot();
+        let mut candidate = snapshot.data.as_ref().clone();
+        candidate.durable_rules.push(unrelated_rule());
+        host.permission_section
+            .commit(snapshot.revision, candidate)
+            .unwrap();
+        let revision = host.permission_section.snapshot().revision;
+        clock.sweep(&host, start + Duration::minutes(30)).await;
+        assert_eq!(notices(&mut rx), ["Tool approval expired"]);
+        let saved = host.storage.load_session(id).await.unwrap().unwrap();
+        assert!(saved.pending_question.is_none());
+        let receipt = super::super::pending::persisted_permission_decision_receipt(
+            &saved,
+            &request.request_id,
+        )
+        .unwrap();
+        assert_eq!(receipt.decision.decision, PermissionDecisionKind::DenyOnce);
+        assert_eq!(
+            receipt.decision.request_generation,
+            request.request_generation
+        );
+        assert!(!saved
+            .metadata
+            .contains_key(PERMISSION_REEXECUTE_METADATA_KEY));
+        assert!(saved
+            .messages
+            .iter()
+            .any(|m| m.content.contains("approval timed out")));
+        assert_eq!(host.permission_section.snapshot().revision, revision);
+        assert!(host
+            .permission_checker
+            .permission_config()
+            .unwrap()
+            .temporary_grants()
+            .is_empty());
+        clock.sweep(&host, start + Duration::minutes(60)).await;
+        assert!(notices(&mut rx).is_empty());
+        host.shutdown().await;
+    }
+
+    #[actix_web::test]
+    async fn approval_deadline_blocks_late_owner_before_first_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = decision_test_host(dir.path()).await;
+        let id = "late-owner";
+        let request =
+            test_permission_request(id, "late", 0, PermissionRequest::ordinary_decisions(true));
+        let mut session = timed_session(&request, Duration::minutes(31));
+        state.save_and_cache_session(&mut session).await;
+        let config = state.permission_checker.permission_config().unwrap();
+        let revision = state.permission_section.snapshot().revision;
+        let allow = || {
+            submit_permission_decision(
+                state.clone(),
+                web::Path::from(id.to_string()),
+                owner_choice(&request, PermissionDecisionKind::AllowOnce),
+            )
+        };
+        let response = allow().await.unwrap();
+        assert_eq!(response.status(), actix_web::http::StatusCode::CONFLICT);
+        let host = state.clone().into_inner();
+        let mut clock = ApprovalDeadlines::default();
+        let mut rx = host.get_session_event_sender(id).await.subscribe();
+        let (late, ()) = tokio::join!(allow(), clock.sweep(&host, Utc::now()));
+        assert_eq!(
+            late.unwrap().status(),
+            actix_web::http::StatusCode::CONFLICT
+        );
+        assert_eq!(notices(&mut rx), ["Tool approval expired"]);
+        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        assert!(saved.pending_question.is_none());
+        assert_eq!(
+            config
+                .decision_receipt(id, "late", &request.request_generation)
+                .unwrap()
+                .decision
+                .decision,
+            PermissionDecisionKind::DenyOnce
+        );
+        assert!(config.temporary_grants().is_empty());
+        assert_eq!(state.permission_section.snapshot().revision, revision);
+        state.shutdown().await;
+    }
+
+    #[actix_web::test]
+    async fn approval_deadline_leaves_legacy_and_answered_requests_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = decision_test_host(dir.path()).await;
+        let legacy = test_permission_request(
+            "legacy",
+            "original",
+            0,
+            PermissionRequest::forced_decisions(),
+        );
+        let mut old = parked_permission_session(&legacy);
+        old.messages[0].created_at -= Duration::days(10);
+        state.save_and_cache_session(&mut old).await;
+        let host = state.clone().into_inner();
+        let mut clock = ApprovalDeadlines::default();
+        for (id, age) in [("before-reminder", 5), ("after-reminder", 20)] {
+            let request =
+                test_permission_request(id, "answered", 0, PermissionRequest::forced_decisions());
+            let mut session = timed_session(&request, Duration::minutes(age));
+            state.save_and_cache_session(&mut session).await;
+            let mut rx = host.get_session_event_sender(id).await.subscribe();
+            clock.sweep(&host, Utc::now()).await;
+            assert_eq!(notices(&mut rx).len(), usize::from(age >= 15));
+            let response = submit_permission_decision(
+                state.clone(),
+                web::Path::from(id.to_string()),
+                owner_choice(&request, PermissionDecisionKind::DenyOnce),
+            )
+            .await
+            .unwrap();
+            assert!(response.status().is_success());
+            clock.sweep(&host, Utc::now() + Duration::hours(2)).await;
+            assert!(notices(&mut rx).is_empty());
+        }
+        let current = host.storage.load_session("legacy").await.unwrap().unwrap();
+        assert_eq!(current.pending_question, old.pending_question);
+        assert!(bamboo_domain::pending_permission_since(&current).is_none());
+        host.shutdown().await;
+    }
+
+    #[actix_web::test]
+    async fn approval_deadline_recovers_only_its_own_denial_after_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let host = decision_test_host(home.path()).await.into_inner();
+        host.provider_registry.remove("openai").unwrap();
+        let id = "resume-timeout";
+        let request =
+            test_permission_request(id, "unanswered", 0, PermissionRequest::forced_decisions());
+        let mut session = timed_session(&request, Duration::minutes(31));
+        host.save_and_cache_session(&mut session).await;
+        let mut rx = host.get_session_event_sender(id).await.subscribe();
+        ApprovalDeadlines::default().sweep(&host, Utc::now()).await;
+        let saved = host.storage.load_session(id).await.unwrap().unwrap();
+        assert!(saved.pending_question.is_none());
+        let occurrence = bamboo_domain::pending_timeout_handoff(&saved).unwrap();
+        assert_eq!(notices(&mut rx), ["Tool approval expired"]);
+        host.shutdown().await;
+        drop(host);
+
+        // A damaged notification record cannot veto a committed handoff.
+        let record = home
+            .path()
+            .join("sessions")
+            .join(id)
+            .join("permission-reminder");
+        assert!(record.is_file());
+        std::fs::write(record, [0u8; 129]).unwrap();
+        let host = decision_test_host(home.path()).await.into_inner();
+        host.session_store
+            .refresh_session_list_snapshot()
+            .await
+            .unwrap();
+        let mut rx = host.get_session_event_sender(id).await.subscribe();
+        let mut clock = ApprovalDeadlines::default();
+        clock.sweep(&host, Utc::now()).await;
+        let saved = host.storage.load_session(id).await.unwrap().unwrap();
+        assert!(!saved
+            .metadata
+            .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY));
+        assert!(occurrence.has_continuation_claim(&saved));
+        clock.sweep(&host, Utc::now()).await;
+        assert!(notices(&mut rx).is_empty());
+        host.shutdown().await;
     }
 
     async fn assert_future_cached_response(decision_kind: Option<PermissionDecisionKind>) {
@@ -2034,6 +2351,16 @@ mod tests {
             .metadata
             .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY));
         state.provider_registry.insert("openai".into(), provider);
+        let host = state.clone().into_inner();
+        ApprovalDeadlines::default().sweep(&host, Utc::now()).await;
+        assert!(host
+            .storage
+            .load_session(&session.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .metadata
+            .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY));
         let retry = submit_permission_decision(
             state.clone(),
             web::Path::from(session.id.clone()),

@@ -116,6 +116,9 @@ fn saved_incident(incident: &Incident) -> Value {
             "cursor": entry.cursor,
             "source_revision": entry.source_revision,
             "deliveries": entry.deliveries,
+            // The last reservation still advances next_delivery_ms. Report the
+            // Host limit used by delivery::prepare alongside the saved count.
+            "delivery_limit": Policy::default().max_escalation_deliveries,
             "queued": entry.queued,
             "next_delivery_ms": entry.next_delivery_ms,
         })),

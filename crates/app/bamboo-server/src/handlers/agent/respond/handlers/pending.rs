@@ -1,5 +1,6 @@
 use actix_web::{http::header, web, HttpRequest, HttpResponse, Result};
 use bamboo_agent_core::{PendingQuestion, Role, Session};
+use bamboo_tools::permission::tool_permissions::BROWSER_PAGE_TRAFFIC_NOTICE;
 use bamboo_tools::permission::{
     PermissionConfig, PermissionDecisionKind, PermissionDecisionReceipt, PermissionEvaluation,
     PermissionOutcome, PermissionRequest, PermissionType,
@@ -402,6 +403,8 @@ fn pending_tool_arguments_for_display(
 ///
 /// This endpoint retrieves the current pending question that the agent
 /// is waiting for the user to answer.
+/// New timed approvals include `approval_expires_at` in RFC 3339 form.
+/// An absent or null timestamp leaves the question under manual control.
 ///
 /// # HTTP Method
 ///
@@ -549,6 +552,10 @@ pub(crate) fn capture_approval_handoff(
 
     let snapshot = state.permission_section.snapshot();
     let enabled_since = snapshot.data.supervisor_approval_handoff_since?;
+    if bamboo_orchestration::managed_session::approval_handoff::expired(target, chrono::Utc::now())
+    {
+        return None;
+    }
     let config = state.permission_checker.permission_config()?;
     let pending = target.pending_question.as_ref()?;
     let request = persisted_permission_request(target, &pending.tool_call_id)?;
@@ -720,6 +727,12 @@ fn pending_question_display(
                             "Focused browser input"
                         }
                         .to_string();
+                        if browser_eval {
+                            request.operation_summary.push_str(". ");
+                            request
+                                .operation_summary
+                                .push_str(BROWSER_PAGE_TRAFFIC_NOTICE);
+                        }
                         request.matched_rule = None;
                         request.suggested_matchers.clear();
                         if private_browser_file_input || browser_download {
@@ -739,25 +752,28 @@ fn pending_question_display(
                     request
                 });
 
+            let question = if browser_arguments_unavailable {
+                "Approve browser action?"
+            } else if dialog_response {
+                "Approve browser dialog response?"
+            } else if focused_browser_input {
+                "Approve focused browser input?"
+            } else if native_browser_select {
+                "Approve native browser selection?"
+            } else if private_browser_file_input {
+                "Approve in-memory browser file input?"
+            } else if browser_eval {
+                "Approve browser page JavaScript on the active page?"
+            } else if browser_download {
+                "Approve browser download?"
+            } else {
+                pending.question.as_str()
+            };
+            let disclosed =
+                browser_eval.then(|| format!("{question} {BROWSER_PAGE_TRAFFIC_NOTICE}"));
             serde_json::json!({
                 "has_pending_question": true,
-                "question": if browser_arguments_unavailable {
-                    "Approve browser action?"
-                } else if dialog_response {
-                    "Approve browser dialog response?"
-                } else if focused_browser_input {
-                    "Approve focused browser input?"
-                } else if native_browser_select {
-                    "Approve native browser selection?"
-                } else if private_browser_file_input {
-                    "Approve in-memory browser file input?"
-                } else if browser_eval {
-                    "Approve browser page JavaScript on the active page?"
-                } else if browser_download {
-                    "Approve browser download?"
-                } else {
-                    pending.question.as_str()
-                },
+                "question": disclosed.as_deref().unwrap_or(question),
                 "options": pending.options,
                 "allow_custom": pending.allow_custom,
                 "tool_call_id": pending.tool_call_id,
@@ -765,6 +781,8 @@ fn pending_question_display(
                 "source": pending.source,
                 "interaction_kind": interaction.kind.as_str(),
                 "permission_request": permission_request_for_display,
+                "approval_expires_at": bamboo_domain::pending_permission_since(session)
+                    .and_then(|at| at.checked_add_signed(bamboo_orchestration::managed_session::approval_handoff::EXPIRY)),
                 "tool_arguments": tool_arguments,
                 "tool_arguments_truncated": tool_arguments_truncated,
             })
@@ -1830,7 +1848,11 @@ mod http_tests {
             let body: Value = serde_json::from_slice(&body).expect("response JSON");
             assert_eq!(
                 body["question"],
-                "Approve browser page JavaScript on the active page?"
+                format!("Approve browser page JavaScript on the active page? {BROWSER_PAGE_TRAFFIC_NOTICE}")
+            );
+            assert_eq!(
+                body["permission_request"]["operation_summary"],
+                format!("Execute browser page JavaScript. {BROWSER_PAGE_TRAFFIC_NOTICE}")
             );
             assert_eq!(
                 body["tool_arguments"],

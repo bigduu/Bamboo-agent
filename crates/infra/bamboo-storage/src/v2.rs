@@ -1203,6 +1203,11 @@ pub struct SessionIndexEntry {
     /// can display the question dialog badge without loading session.json.
     #[serde(default)]
     pub has_pending_question: bool,
+    /// Discovery only. The timed generation and its decision live in Main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_permission_since: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_timeout_handoff: bool,
     /// The latest run has a material subscriber while this Session has a
     /// pending question. Its delivery hint can retire before the question clears.
     /// Absent on older index rows or Sessions with no pending question.
@@ -4596,6 +4601,57 @@ impl SessionStoreV2 {
         self.load_execution_admission_unchecked(id).await
     }
 
+    /// Claim a reminder or an undelivered timeout notice. A single bounded
+    /// receipt follows Session deletion and never rewrites Main or Actor state.
+    pub async fn claim_permission_notice(
+        &self,
+        id: &str,
+        occurrence: &bamboo_domain::ResponseOccurrence,
+        reminder_since: Option<DateTime<Utc>>,
+    ) -> io::Result<bool> {
+        validate_session_id(id)?;
+        let _lifecycle = self.lock_session_lifecycle_shared().await?;
+        let _task = self.lock_runtime_task_sidecar_shared().await?;
+        let _session = self.try_acquire_session_maintenance_lock(id).await?;
+        let Some(current) = self.load_execution_admission_unchecked(id).await? else {
+            return Ok(false);
+        };
+        let live = if let Some(since) = reminder_since {
+            bamboo_domain::pending_permission_since(&current) == Some(since)
+                && bamboo_domain::pending_permission_occurrence(&current).as_ref()
+                    == Some(occurrence)
+        } else {
+            bamboo_domain::pending_timeout_handoff(&current).as_ref() == Some(occurrence)
+        };
+        if !live {
+            return Ok(false);
+        }
+        let directory = match current.kind {
+            SessionKind::Root => self.sessions_dir.join(id),
+            SessionKind::Child => {
+                validate_session_id(&current.root_session_id)?;
+                self.abs_path_from_rel(&Self::child_rel_path(&current.root_session_id, id))
+            }
+        };
+        let path = directory.join("permission-reminder");
+        let key = bamboo_domain::SessionMessageId::stable(
+            "permission-reminder:v1",
+            &serde_json::json!([current.created_at, occurrence, reminder_since]),
+        );
+        match fs::symlink_metadata(&path).await {
+            Ok(meta) if meta.is_file() && meta.len() <= 128 => {
+                if fs::read(&path).await? == key.as_str().as_bytes() {
+                    return Ok(false);
+                }
+            }
+            Ok(_) => return Err(io::Error::other("Invalid permission reminder record")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        durable_atomic_write(&path, key.as_str().as_bytes()).await?;
+        Ok(true)
+    }
+
     /// Recover a root session by its deterministic authoritative directory,
     /// without trusting the rebuildable global index.
     ///
@@ -7406,6 +7462,8 @@ impl SessionStoreV2 {
             message_count,
             has_attachments,
             has_pending_question,
+            pending_permission_since: bamboo_domain::pending_permission_since(session),
+            pending_timeout_handoff: bamboo_domain::pending_timeout_handoff(session).is_some(),
             pending_material_run,
             waiting_for_children,
             waiting_for_bash,
@@ -9315,10 +9373,8 @@ impl SessionStoreV2 {
             runtime_task,
             session_write,
             owner.map(|owner| {
-                root_actor_runtime::RootActorWriteProof::new(
-                    self.sessions_dir.join(&session.id),
-                    owner.clone(),
-                )
+                self.root_executions
+                    .proof(self.sessions_dir.join(&session.id), owner)
             }),
         );
         self.save_runtime_state_after_lock(
@@ -9607,6 +9663,9 @@ impl SessionStoreV2 {
             total_ms = total.as_millis() as u64,
             "session runtime-state commit completed"
         );
+        // Publication revalidates and reads the committed Root independently.
+        // The normalized input can release its transcript before that read.
+        drop(normalized);
         if let Some(publish) = publish {
             self.publish_root_actor_runtime(guards, publish).await?;
         }
@@ -10124,8 +10183,23 @@ impl SessionStoreV2 {
     ) -> io::Result<Option<Session>> {
         let publication_started = Instant::now();
         let persisted = &mut save.candidate;
-        let previous_main = &save.previous_main;
         let previous_sidecar = &save.previous_sidecar;
+        let previous_version = save
+            .previous_main
+            .as_ref()
+            .map(|main| main.metadata_version);
+        let previous_projection = save
+            .previous_main
+            .as_ref()
+            .zip(previous_sidecar.as_ref())
+            .and_then(|(main, side)| actor_tree_runtime_projection(side, main));
+        // Reconciliation has checked the complete previous transcript and
+        // adopted its retention floor. Release it before encoding the next
+        // generation. Only a resident handoff can still need Main as a
+        // fallback for a missing runtime sidecar.
+        if guards.resident_idle_assignment.is_none() || previous_sidecar.is_some() {
+            save.previous_main = None;
+        }
         let profile = matches!(edit, Some(MetadataEdit::ExecutionProfile));
         let mutation = match edit {
             Some(MetadataEdit::Presentation(mutation)) => Some(mutation),
@@ -10171,7 +10245,7 @@ impl SessionStoreV2 {
             let tree = self.acquire_actor_tree_write_guard(root_id).await?;
             guards.hold_tree(tree);
         }
-        if session.kind == SessionKind::Child && previous_main.is_none() {
+        if session.kind == SessionKind::Child && previous_version.is_none() {
             self.check_child_birth(session, guards).await?;
         }
         let directory_started = Instant::now();
@@ -10180,10 +10254,6 @@ impl SessionStoreV2 {
         let path = abs_dir.join("session.json");
         stages.directory_preparation = directory_started.elapsed();
 
-        let previous_projection = previous_main
-            .as_ref()
-            .zip(previous_sidecar.as_ref())
-            .and_then(|(main, side)| actor_tree_runtime_projection(side, main));
         let presentation_observations = if let (Some(candidate), Some(mutation)) =
             (presentation_candidate.as_mut(), mutation)
         {
@@ -10209,22 +10279,18 @@ impl SessionStoreV2 {
         if previous_projection.as_ref() != Some(&actor_tree_session_projection(session))
             || runtime_availability_changed
         {
-            let root = if session.kind == SessionKind::Root {
-                Some(session.clone())
-            } else {
-                self.actor_tree_root_for_child_write(root_id).await?
-            };
-            if let Some(root) = root.as_ref() {
-                self.bump_actor_tree_revision_with_default_writer(root, guards)
+            if session.kind == SessionKind::Root {
+                self.bump_actor_tree_revision_with_default_writer(session, guards)
+                    .await?;
+            } else if let Some(root) = self.actor_tree_root_for_child_write(root_id).await? {
+                self.bump_actor_tree_revision_with_default_writer(&root, guards)
                     .await?;
             }
         }
 
         if let Some(observations) = presentation_observations {
-            let base_version = previous_main
-                .as_ref()
-                .ok_or_else(|| other_io_error("presentation commit requires canonical Main"))?
-                .metadata_version;
+            let base_version = previous_version
+                .ok_or_else(|| other_io_error("presentation commit requires canonical Main"))?;
             self.write_default_bytes(
                 &abs_dir.join(session_metadata::FILE_NAME),
                 session_metadata::encode(session, Some(base_version))?,
@@ -10291,7 +10357,7 @@ impl SessionStoreV2 {
             && !guards.root_outcome_finalized
             && !root_proof_prepared
             && !supervisor_proof_prepared
-            && previous_main.is_some()
+            && previous_version.is_some()
             && session.pending_question.is_none()
             && mutation.is_none()
             && session
@@ -10307,7 +10373,7 @@ impl SessionStoreV2 {
             }
             let previous = previous_sidecar
                 .as_ref()
-                .or(previous_main.as_ref())
+                .or(save.previous_main.as_ref())
                 .ok_or_else(|| {
                     other_io_error("idle resident assignment requires an existing Child")
                 })?;
@@ -10472,7 +10538,7 @@ impl SessionStoreV2 {
         if let Some((path, bytes)) = profile_observation {
             self.write_default_bytes(&path, bytes, guards).await?;
         }
-        if mutation.is_some() || previous_main.is_none() {
+        if mutation.is_some() || previous_version.is_none() {
             self.write_default_bytes(
                 &abs_dir.join(session_metadata::FILE_NAME),
                 session_metadata::encode(session, None)?,

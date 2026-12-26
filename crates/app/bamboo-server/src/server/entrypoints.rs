@@ -17,8 +17,8 @@ use super::tailscale::{restrict_ingress, TailscaleAccess};
 use super::tls::build_rustls_config;
 use crate::app_state::AppState;
 use crate::config::{
-    build_cors, build_security_headers, is_loopback_bind, production_rate_limiter,
-    require_limiter_for_nonloopback, wrap_governor_and_cors,
+    build_cors, build_security_headers, configure_body_limits, is_loopback_bind,
+    production_rate_limiter, require_limiter_for_nonloopback, wrap_governor_and_cors,
 };
 use crate::handlers::settings::{prepare_startup_access_password, RequireAccessPassword};
 use crate::routes::{configure_routes, configure_routes_with_rate_limiting};
@@ -66,39 +66,42 @@ fn is_api_path(path: &str) -> bool {
         || path.starts_with("/gemini/")
 }
 
-/// Static assets and SPA fallback shared by desktop and production servers.
-fn frontend_files(static_path: &Path) -> fs::Files {
-    let index_file = static_path.join("index.html");
+pub(super) fn static_files(static_path: &Path) -> fs::Files {
     fs::Files::new("/", static_path)
         .index_file("index.html")
         .prefer_utf8(true)
         .disable_content_disposition()
-        .default_handler(fn_service(move |req: ServiceRequest| {
-            let index_file = index_file.clone();
-            async move {
-                if is_api_path(req.path()) {
-                    return Ok(ServiceResponse::new(
-                        req.into_parts().0,
-                        HttpResponse::NotFound().finish(),
-                    ));
-                }
-
-                let (http_req, _) = req.into_parts();
-                match fs::NamedFile::open(index_file) {
-                    Ok(file) => Ok(ServiceResponse::new(
-                        http_req.clone(),
-                        file.into_response(&http_req),
-                    )),
-                    Err(_) => Ok(ServiceResponse::new(
-                        http_req,
-                        HttpResponse::NotFound().finish(),
-                    )),
-                }
-            }
-        }))
 }
 
-fn canonicalize_static_dir(path: &Path) -> Result<PathBuf, String> {
+/// Desktop and standalone frontends also serve the SPA for deep links.
+fn frontend_files(static_path: &Path) -> fs::Files {
+    let index_file = static_path.join("index.html");
+    static_files(static_path).default_handler(fn_service(move |req: ServiceRequest| {
+        let index_file = index_file.clone();
+        async move {
+            if is_api_path(req.path()) {
+                return Ok(ServiceResponse::new(
+                    req.into_parts().0,
+                    HttpResponse::NotFound().finish(),
+                ));
+            }
+
+            let (http_req, _) = req.into_parts();
+            match fs::NamedFile::open(index_file) {
+                Ok(file) => Ok(ServiceResponse::new(
+                    http_req.clone(),
+                    file.into_response(&http_req),
+                )),
+                Err(_) => Ok(ServiceResponse::new(
+                    http_req,
+                    HttpResponse::NotFound().finish(),
+                )),
+            }
+        }
+    }))
+}
+
+pub(super) fn canonicalize_static_dir(path: &Path) -> Result<PathBuf, String> {
     let canonicalized = path
         .canonicalize()
         .map_err(|e| format!("Static directory not found: {:?}: {}", path, e))?;
@@ -192,11 +195,8 @@ pub async fn run_with_tls(
     let workers = resolve_worker_count();
 
     let app_factory = move || {
-        // Body limits (and any future shared app config) come from the one shared
-        // factory used by every serve path, so a desktop chat request with an
-        // inline image isn't rejected with 413 while production accepts it — the
-        // paths can no longer drift apart (#252).
-        let mut app = super::web_service::with_body_limits(App::new())
+        let mut app = App::new()
+            .configure(configure_body_limits)
             .app_data(app_state.clone())
             .wrap(build_cors("127.0.0.1", port))
             // Immutable long-cache for hashed `/assets/*` (parity with the web
@@ -537,9 +537,6 @@ async fn run_with_static_options(
     let rate_limiter = production_rate_limiter(require_password && static_dir.is_some());
     let bind_for_cors = bind.to_string();
     let app_factory = move || {
-        // Request size limits (base64-image chats) come from the one shared
-        // factory used by every serve path — same limits everywhere, no drift
-        // (#252).
         // WRAP ORDER (#169 part 2, #428): Governor + CORS are applied together,
         // in the fixed order enforced by the shared `wrap_governor_and_cors`
         // helper (Governor inner, CORS outer) — see its doc comment in
@@ -547,7 +544,9 @@ async fn run_with_static_options(
         // `governor_*_cors_*` regression tests there, which exercise this SAME
         // helper so a swap can no longer regress in only one call site.
         let mut app = wrap_governor_and_cors(
-            super::web_service::with_body_limits(App::new()).app_data(app_state.clone()),
+            App::new()
+                .configure(configure_body_limits)
+                .app_data(app_state.clone()),
             &rate_limiter,
             apply_rate_limit,
             &bind_for_cors,
