@@ -66,6 +66,61 @@ fn native(session: &mut Session, text: &str) {
         .unwrap();
 }
 
+#[test]
+fn writer_proofs_verify_both_streams_and_preserve_quoted_rows() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let path = home.path().join("session.json");
+    let mut session = Session::new("two-streams", "model");
+    session.add_message(Message::user("a".repeat(128 * 1024)));
+    native(&mut session, "native-sentinel");
+    for quoted in [false, true] {
+        let mut bytes = compact_main::serialize_main(&session)?;
+        if quoted {
+            let start = memchr::memmem::find(&bytes, br#""messages":["#).unwrap();
+            bytes.insert(start + br#""messages":["#.len(), b'\n');
+        }
+        durable_atomic_write_blocking(&path, &bytes, |_| Ok(()))?;
+        let proof = control_main::ProofCache::default();
+        let first = proof.snapshot(&path)?;
+        assert_eq!(first.messages[0].content, session.messages[0].content);
+        assert!(proof.fields(&path)?.messages.is_empty());
+        assert_eq!(
+            proof.snapshot(&path)?.provider_transcript,
+            session.provider_transcript
+        );
+        for stream in ["messages", "provider"] {
+            let log = std::fs::read_dir(home.path())?
+                .filter_map(Result::ok)
+                .find(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!("session.{stream}-"))
+                })
+                .unwrap()
+                .path();
+            let original = std::fs::read(&log)?;
+            if stream == "messages" {
+                assert_eq!(original.first() == Some(&b'"'), quoted);
+            }
+            let mut edited = original.clone();
+            let offset = if stream == "messages" {
+                16 * 1024
+            } else {
+                memchr::memmem::find(&original, b"native-sentinel").unwrap()
+            };
+            edited[offset] ^= 1;
+            std::fs::write(&log, &edited)?;
+            assert!(proof.fields(&path).is_err());
+            std::fs::write(&log, original)?;
+            assert_eq!(
+                proof.snapshot(&path)?.messages[0].content,
+                session.messages[0].content
+            );
+        }
+    }
+    Ok(())
+}
+
 fn context() -> Session {
     let mut session = Session::new(ID, "model");
     session.add_message(Message::user("original"));
