@@ -587,6 +587,10 @@ emit(type="result",status="finished",result="RESULT=271,237,508")
                 return bench.evidence(workspace, messages, workspace=workspace)[0]
 
             self.assertEqual(reads("east.txt"), reads(workspace / "east.txt"))
+            for directory in (workspace, "."):
+                with self.assertRaises(bench.FixtureDirectory) as reported:
+                    reads(directory)
+                self.assertEqual(reported.exception.reason, "workspace_directory")
             for path in ("other/east.txt", workspace.parent / "east.txt"):
                 with self.assertRaisesRegex(ValueError, "outside"):
                     reads(path)

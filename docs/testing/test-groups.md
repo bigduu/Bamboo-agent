@@ -1130,8 +1130,8 @@ sorting. A clause naming a file or its stem can restrict that member to
 letters only. A member must have a matching assignment and a complete Read
 receipt for the current activation. Only unambiguous presentation changes
 are allowed. A wrong label, wrong filename, duplicate key, mixed list or
-partial output cannot be silently repaired. The check does not validate
-calculations. Follow-up tasks can depend on the original member's earlier
+partial output cannot be silently repaired. A format check alone cannot
+establish numerical accuracy. Follow-up tasks can depend on the original member's earlier
 answer. When a required reviewer exhausts the format retry and the Host
 admits its terminal format error, pending review stops. Ordinary prose
 and general structured reports keep their own paths.
@@ -1170,6 +1170,108 @@ own matching redelivery and receipt. On a retry with an exact reissue,
 `retained_original` records
 whether the original was also present at the proxy before fault injection.
 No raw prompts, drafts, receipt IDs or codes are saved in the exports.
+
+##### Per-turn tools and independent review coverage
+
+For an explicit local Read team with the compact grammar above, the
+Host can narrow the tools advertised for a particular request. A member
+sees the existing Read schema. A Root that delegates all file access
+can see just SubAgent. The selection runs after tool policy and preserves
+the original schema. It grants no new tools. A subsequent task resolves
+its own tools. Explicit ranges, plugin-dependent work and noncompact
+requests keep normal selection.
+
+On this exact tool surface the first Session identity and workspace
+snapshots keep their complete typed contents with a shorter wrapper.
+Event IDs, revisions and digests stay in the persisted ledger. The
+encoding participates in the prompt cache scope. A later revision,
+workspace change or ordinary request uses the normal event format.
+Project instructions, workflow policy, history and tool results are
+unchanged. The trace's `prompt_sizes` field groups serialized bytes
+by a fixed set of message roles and context types. It is diagnostic
+only. Never use byte counts in place of provider usage.
+
+A reviewer needs a matching frozen reviewer profile with Read access.
+An independent dispatch alone cannot satisfy review. The Host checks the
+sealed report against the current file, assignment and activation before
+issuing its receipt. A partial Read can be followed by one full Read for
+the same assignment. An intervening instruction, unrelated tool or
+unmatched inbox receipt breaks the link. A second incomplete Read, an
+unvalidated completion or a wait result alone cannot finish the review.
+The reviewer can return just the selected identifiers when a file-specific
+clause requests them. An explicit list of letter=integer pairs requires a
+value for each reported key.
+
+A narrow additional check covers explicit complete updates. For example,
+a request can ask a member to read `changes.csv` and `add adjustment by key`,
+and specify `changes.csv: all keys` as a list of letter=integer pairs.
+The Host uses the same member's previous admitted report and two numbered,
+two-column CSV or TSV Read results. It requires the same identifier column,
+identical unique keys, a named integer adjustment column and agreement
+between the previous report and original table. Checked integer addition
+or subtraction detects a wrong value or a missing key. The Host never
+writes a corrected number or includes the expected values in a retry.
+Only a successful check earns `team_report.update_checked`. One
+corrective request can identify submitted keys with incorrect arithmetic
+and show up to six pairs of input operands, taken from that member's
+existing Read evidence. Its hint is local to the current Read. A second rejected report stops
+the run. Existing cancellation and token or round limits still apply.
+
+For an identifiers-only report the Host can also verify an explicit
+positive equality filter. For example, `Read checks.tsv select keys
+where valid=Yes` must describe the same file and the second column must
+match. Only a complete, duplicate-free set of matching keys can earn
+`team_report.selection_checked`. This is a case-sensitive comparison.
+On rejection the retry can state the count of matching rows without
+revealing the identifiers. It does not interpret expressions in file
+contents. Ambiguous
+instructions and incompatible sources keep ordinary report validation.
+Other calculations, including the Root's final answer, still require
+independent verification.
+
+Run the previous two paired captures for end-to-end metrics. The
+`context` block reports observed provider usage for Root, child and
+auxiliary requests. Compare tool bytes separately from provider tokens.
+The `review` group counts independent reviews, including faults. Check
+`review_marked`, `review_exact` and `review_confirmed` against
+`review_expected`. The quality check also compares complete receipts,
+validated reports and strict confirmed trials for each fault. Missing
+usage remains unknown. A directory listing and a path outside the
+fixture both fail the file evidence check.
+
+Exercise the edge cases separately on each binary with the same seed and
+a trusted provider. The first command starts 11 additional live tasks.
+The second starts two expected failures. They pass only if repeated bad
+reads or bad filenames stop before the Root publishes an answer, without
+a timeout or request cap.
+
+```sh
+python3 -B scripts/team_context_probe.py --binary ./after \
+  --url "$TEAM_BASE_URL" --model "$TEAM_MODEL" --jobs 3 \
+  --seeds 134 --output context-check.jsonl
+
+python3 -B scripts/team_context_probe.py --binary ./after \
+  --url "$TEAM_BASE_URL" --model "$TEAM_MODEL" --jobs 2 \
+  --cases range_twice bad_label_twice --seeds 161 --output refusal-check.jsonl
+```
+
+The probe can change arguments, limit a Read, corrupt a report or
+discard a dispatch or notice. It never supplies the result itself.
+The `raw_attempts` flags compare the upstream drafts to the test oracle
+before simulated corruption. They do not prove receipt. Check `applied` as well as `passed`. Optional
+`sibling_clean`, `sibling_budget`, `sibling_truncate` and `sibling_drop`
+cases limit the other member's first Read to one line. `direct_reviewer`,
+`reviewer` and `reviewer_new_worker` exercise named review on the normal,
+missing review and wrong follow-up target tasks. Report these additional
+conditions separately from natural dispatch.
+
+Use `--cases wrong_value wrong_value_twice` to change one number in a
+real follow-up response while retaining valid syntax and transport. The
+first case requires a corrected, numerically checked report and confirmed
+delivery. The second requires a stopped run with no published Root answer.
+Use `--cases missing_key missing_key_twice mixed_values` for a missing
+identifier, repeated omission and a combined omission and wrong integer.
+Both members must correct their own reports in the combined check.
 
 #### Explicit review and return to the original worker
 

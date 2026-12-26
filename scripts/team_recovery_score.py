@@ -7,6 +7,7 @@ from pathlib import Path
 from statistics import mean, median
 
 import team_latency
+from team_context import context_outcomes
 from team_recovery_benchmark import CASES, auto_schedule, schedule
 
 
@@ -250,10 +251,13 @@ def compare(before, after):
             output[arm]["review"] = review_outcomes(rows)
         if automatic:
             output[arm]["automatic"] = auto_outcomes(rows)
-            if any("raw_first" in t["row"].get("recovery", {}) for t in rows.values()):
+            traced = meta.get("latency") and any(c.get("context") for t in rows.values() for c in t["row"]["calls"])
+            if traced or any("raw_first" in t["row"].get("recovery", {}) for t in rows.values()):
                 output[arm]["delivery"] = delivery_outcomes(rows)
             if meta.get("latency"):
                 output[arm]["latency"] = team_latency.summarize(list(rows.values()))
+                if traced:
+                    output[arm]["context"] = context_outcomes(rows, team_latency.FILES)
     common = {(r["seed"], r["case"]) for r in output["before"]["samples"] if r["exposed"]}
     common &= {(r["seed"], r["case"]) for r in output["after"]["samples"] if r["exposed"]}
     healthy = common.copy()

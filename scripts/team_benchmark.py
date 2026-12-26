@@ -90,7 +90,15 @@ def member_reports(kind, docs, answer):
 
 
 class OutsideWorkspace(ValueError):
-    """A successful read resolved outside the fixture directory."""
+    """A successful read did not resolve to a directly assigned fixture file."""
+
+    reason = "outside_workspace"
+
+
+class FixtureDirectory(OutsideWorkspace):
+    """A directory listing must not count as the required file proof."""
+
+    reason = "workspace_directory"
 
 
 def evidence(folder, messages=None, workspace=None):
@@ -119,6 +127,8 @@ def evidence(folder, messages=None, workspace=None):
                 if workspace is not None:
                     resolved = (workspace / path).resolve()
                     # A file with the same basename elsewhere is not fixture evidence.
+                    if resolved == workspace and (args.get("file_path") or args.get("path")):
+                        raise FixtureDirectory("Read the fixture directory instead of an assigned file")
                     if resolved.parent != workspace:
                         raise OutsideWorkspace("Read outside the assigned fixture directory")
                     path = resolved
@@ -592,7 +602,7 @@ def trial(
             terminal = [e for e in events if e["type"] == "result"]
             row = score(None, terminal, kind, list(docs), answer, code == 0, snapshot)
             row["evidence_failure"] = (
-                "outside_workspace" if isinstance(error, OutsideWorkspace) else "incomplete_store"
+                error.reason if isinstance(error, OutsideWorkspace) else "incomplete_store"
             )
             row["evidence_error"] = True
         row.update(

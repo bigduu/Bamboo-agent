@@ -1,0 +1,166 @@
+"""Request breakdown and isolated dispatch variations for Team diagnostics."""
+import json
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from team_context import context_outcomes, dispatch_context, read_context, request_context
+from team_context_probe import perturb, tool_fragments
+sys.path.pop(0)
+
+
+def stream(name, args):
+    content = json.dumps(args)
+    parts = []
+    for i, s in enumerate([content[:7], content[7:]]):
+        tool = dict(index=0, function=dict(name=name if not i else "", arguments=s))
+        parts.append(dict(choices=[dict(delta=dict(tool_calls=[tool]))]))
+    return parts
+
+
+class TeamContext(unittest.TestCase):
+    def test_request_counts_serialize_without_content(self):
+        message = dict(tools=[dict(function=dict(name="Read", description="DO-NOT-EXPORT"))],
+                       messages=[dict(role="system", content="DO-NOT-EXPORT"),
+                                 dict(role="user", content="sensitive file; Host transport protocol")])
+        measured = request_context(message)
+        self.assertGreater(measured["message_bytes"], measured["system_bytes"])
+        self.assertEqual(measured["tool_count"], 1)
+        self.assertTrue(measured["read_only"])
+        self.assertFalse(measured["receipt_hint"])
+        self.assertFalse(measured["dispatch_only"])
+        self.assertNotIn("DO-NOT-EXPORT", json.dumps(measured))
+        self.assertNotIn("sensitive", json.dumps(measured))
+        data = dispatch_context(dict(role="hidden", message="[tag] private file"))
+        self.assertTrue(data["tagged"])
+        self.assertEqual(data["role"], "other")
+        self.assertNotIn("private", json.dumps(data))
+
+    def test_request_size_keys_are_fixed_even_for_malformed_metadata(self):
+        m = dict(messages=[dict(role="user", content="context_type: sensitive_header"),
+                           dict(role="private_role", content="x"),
+                           dict(role="user", content="Host\ncontext_type: workspace\nprivate")])
+        stats = request_context(m)
+        self.assertEqual(set(stats["prompt_sizes"]), {"user", "other", "workspace"})
+        self.assertNotIn("private", json.dumps(stats))
+        self.assertNotIn("sensitive", json.dumps(stats))
+
+    def test_report_marker_is_independent_of_accuracy_and_reuse(self):
+        def read(name, reply):
+            request = dict(id="read", function=dict(name="Read", arguments=json.dumps(dict(file_path=name))))
+            return [dict(role="assistant", tool_calls=[request]),
+                    dict(role="tool", tool_call_id="read", tool_success=True),
+                    dict(role="assistant", content=reply, metadata={"team_report": {"retried": True}})]
+        history = read("base.txt", "other") + read("delta.txt", "EVIDENCE=delta.txt:A=12")
+        base = read_context(history, "base.txt", "EVIDENCE=base.txt:A=11")
+        self.assertTrue(base["marked"])
+        self.assertEqual(base["status"], "format")
+        self.assertEqual(read_context(history, "delta.txt", "EVIDENCE=delta.txt:A=12")["status"], "exact")
+        history[1]["tool_success"] = False
+        self.assertIsNone(read_context(history, "base.txt", "x"))
+
+    def test_incomplete_review_is_not_hidden_by_the_other_worker(self):
+        context = request_context({"tools": [dict(function=dict(name="Read"))]})
+        trial = dict(case="skip_review", kind="reuse", row=dict(
+            calls=[dict(route="child", counts=(101, 2, 103), context=context),
+                   dict(route="child", counts=None, context=context)],
+            recovery=dict(confirmed=True, receipt_count=2,
+                          formats={"base.txt": {}, "delta.txt": {}},
+                          activation={"audit.txt": {"read": {"marked": True, "ranged": 1}}})))
+        rows = context_outcomes({(1, "skip_review"): trial},
+                                {"reuse": ["base.txt", "audit.txt", "delta.txt"]})
+        review = rows["review"]
+        self.assertEqual((review["expected"], review["exact_validated"], review["confirmed"]), (3, 2, 0))
+        self.assertEqual((review["review_marked"], review["review_exact"], review["review_confirmed"]), (1, 0, 0))
+        self.assertEqual((review["child"]["measured"], review["child"]["requests"]), (1, 2))
+        self.assertEqual(review["child"]["known_input"], 101)
+        self.assertEqual(review["complete_notices"], 0)
+        trial["row"]["recovery"].update(validated_notices=3, receipt_count=3)
+        complete = context_outcomes({(1, "skip_review"): trial},
+                                    {"reuse": ["base.txt", "audit.txt", "delta.txt"]})["review"]
+        self.assertEqual((complete["validated_notices"], complete["complete_notices"]), (3, 1))
+        self.assertEqual(complete["review_confirmed"], 0)
+
+    def test_role_change_preserves_the_task_and_never_replaces_a_target(self):
+        task = "[review] Check audit.txt"
+        parts = stream("SubAgent", dict(message=task, role="explorer"))
+        self.assertEqual(perturb(parts, "default", True, False, False), 1)
+        _, args, _ = next(tool_fragments(parts))
+        self.assertEqual(args, {"message": task})
+        parts = stream("SubAgent", dict(message=task, target="person"))
+        self.assertEqual(perturb(parts, "explorer", True, False, False), 0)
+        self.assertEqual(perturb(parts, "period", True, False, False), 0)
+
+    def test_only_selected_initial_review_read_gets_bounded(self):
+        parts = stream("Read", {"file_path": "audit.txt"})
+        self.assertEqual(perturb(parts, "partial", False, False, False), 0)
+        self.assertEqual(perturb(parts, "partial", False, True, False), 1)
+        self.assertEqual(next(tool_fragments(parts))[1], dict(file_path="audit.txt", limit=1))
+        self.assertEqual(perturb(stream("Read", {"file_path": "other.txt"}), "limit", False, True, False), 0)
+
+    def test_reviewer_role_only_applies_to_independent_launch(self):
+        for case in ("direct_reviewer", "reviewer", "reviewer_bad"):
+            task = "[review] Inspect audit.txt"
+            parts = stream("SubAgent", dict(message=task, role="explorer"))
+            self.assertEqual(perturb(parts, case, True, False, False), 1)
+            self.assertEqual(next(tool_fragments(parts))[1], dict(message=task, role="reviewer"))
+            for args in [dict(message=task, target="person"), dict(message="[owner] Inspect audit.txt"),
+                         dict(message="[review] Inspect base.txt"), dict(message=task, intent="inspect")]:
+                self.assertFalse(perturb(stream("SubAgent", args), case, True, False, False))
+
+    def test_followup_range_separates_first_read_and_full_retry(self):
+        parts = stream("Read", {"file_path": "delta.txt"})
+        self.assertEqual(perturb(parts, "followup_range", True, True, False), 0)
+        self.assertEqual(perturb(parts, "followup_range", False, True, False), 1)
+        self.assertEqual(next(tool_fragments(parts))[1], dict(file_path="delta.txt", limit=1))
+        retry = stream("Read", {"file_path": "delta.txt"})
+        self.assertEqual(perturb(retry, "followup_range", False, False, False), 0)
+        self.assertEqual(next(tool_fragments(retry))[1], dict(file_path="delta.txt"))
+
+    def test_bad_label_edits_one_selected_child_draft(self):
+        parts = [dict(choices=[dict(index=0, delta=dict(content=s))])
+                 for s in ("EVIDENCE=audit", ".txt:A,B")]
+        self.assertEqual(perturb(parts, "reviewer_bad", True, False, True), 0)
+        self.assertEqual(perturb(parts, "reviewer_bad", False, False, False), 0)
+        self.assertEqual(perturb(parts, "reviewer_bad", False, False, True), 1)
+        self.assertEqual("".join(x["choices"][0]["delta"]["content"] for x in parts),
+                         "EVIDENCE=wrong.txt:A,B")
+
+    def test_combined_fault_slices_only_the_non_target_sibling(self):
+        for case in ("sibling_clean", "sibling_budget", "sibling_truncate", "sibling_drop"):
+            other = stream("Read", dict(file_path="/test/west.txt"))
+            target = stream("Read", dict(file_path="/test/east.txt"))
+            self.assertEqual(perturb(target, case, False, True, False, "west.txt"), 0)
+            self.assertEqual(perturb(other, case, False, True, False, "west.txt"), 1)
+            self.assertEqual(next(tool_fragments(other))[1], dict(file_path="/test/west.txt", limit=1))
+            self.assertEqual(perturb(other, case, False, False, False, "west.txt"), 0)
+
+    def test_separate_repeated_range_refusal_is_scoped_to_audit_only(self):
+        for name in ("base.txt", "delta.txt", "unknown.txt"):
+            self.assertEqual(perturb(stream("Read", dict(file_path=name)), "range_twice", False, False, True), 0)
+        again = stream("Read", dict(file_path="audit.txt"))
+        self.assertEqual(perturb(again, "range_twice", False, False, True), 1)
+
+    def test_numeric_probes_keep_the_shape_and_do_not_synthesize_a_value(self):
+        def draft(s):
+            return [dict(choices=[dict(index=0, delta=dict(content=s))])]
+        for case in ("wrong_value", "wrong_value_twice"):
+            parts = draft("EVIDENCE=delta.txt:R=-2,V=17")
+            self.assertEqual(perturb(parts, case, True, False, True), 0)
+            self.assertEqual(perturb(parts, case, False, False, False), 0)
+            self.assertEqual(perturb(parts, case, False, False, True), 1)
+            self.assertEqual(parts[0]["choices"][0]["delta"]["content"], "EVIDENCE=delta.txt:R=998,V=17")
+            for s in ("EVIDENCE=delta.txt:", "EVIDENCE=base.txt:R=10", "R=1", ""):
+                self.assertEqual(perturb(draft(s), case, False, False, True), 0)
+
+    def test_missing_key_drops_one_existing_label_without_changing_the_format(self):
+        def draft(s):
+            return [dict(choices=[dict(index=0, delta=dict(content=s))])]
+        for case in ("missing_key", "missing_key_twice"):
+            for original in ("EVIDENCE=audit.txt:A,D,Y", "EVIDENCE=audit.txt:A,D"):
+                parts = draft(original)
+                self.assertEqual(perturb(parts, case, False, False, True), 1)
+                self.assertEqual(parts[0]["choices"][0]["delta"]["content"], original[:-2])
+            for s in ("EVIDENCE=delta.txt:A,D", "EVIDENCE=audit.txt:B", "EVIDENCE=audit.txt:R=3,Z=2"):
+                self.assertEqual(perturb(draft(s), case, False, False, True), 0)

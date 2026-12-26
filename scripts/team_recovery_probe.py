@@ -8,6 +8,7 @@ import re
 import time
 
 from team_benchmark import evidence, load, transcript
+from team_context import dispatch_context, read_context, role_class
 from team_evidence import digest, root_notices
 from team_gateway import Handler
 
@@ -323,7 +324,7 @@ class Probe:
         messages = transcript(root)
         sub = {cid: arg for cid, name, arg in calls(messages) if name == "SubAgent"}
         receipts = {m["tool_call_id"]: m for m in messages if m["role"] == "tool" and m.get("tool_success")}
-        launches = {}
+        launches, assignments = {}, []
         for cid, arg in sub.items():
             if arg.get("intent", "chat") != "chat" or arg.get("target") or cid not in receipts:
                 continue
@@ -335,11 +336,12 @@ class Probe:
             if task and isinstance(ack, dict) and ack.get("actor_id"):
                 name = "delta.txt" if "delta.txt" in arg["message"] and "base.txt" in launches else task[0]
                 launches.setdefault(name, ack["actor_id"])
+                assignments.append(dict(file=name, **dispatch_context(arg)))
 
         done = {e["child_session_id"] for e in events
                 if e["type"] == "sub_agent_completed" and e.get("status") == "completed"}
         owners, correct, delivered = defaultdict(set), defaultdict(set), defaultdict(dict)
-        formats = {}
+        formats, activation = {}, {}
         for child in (root / "children").glob("*"):
             actor = child.name
             if actor not in done:
@@ -351,6 +353,9 @@ class Probe:
             reads, _ = evidence(child, history, workspace=workspace)
             for name in reads.keys() & expected.keys():
                 owners[name].add(actor)
+                meta = session.get("metadata", {})
+                activation[name, actor] = dict(role=role_class(meta.get("subagent_type")),
+                                               read=read_context(history, name, expected[name]))
                 for reply in history:
                     if (reply["role"] != "assistant" or reply.get("tool_calls") or reply.get("phase") == "commentary"
                             or (reply.get("metadata") or {}).get("output_truncated") is True
@@ -398,8 +403,15 @@ class Probe:
             exposed=exposed, leaked=self.leaked, redirected=redirected, masked_waits=len(self.masked),
             raw_first={k: streams[0] == digest(expected[k]) for k, streams in self.member_streams.items()
                        if k in expected and streams},
+            raw_attempts={k: [s == digest(expected[k]) for s in streams] for k, streams in self.member_streams.items()
+                          if k in expected and streams},
             retained_original=self.retained_original,
             formats={k: formats[k, actor] for k, actor in required.items() if (k, actor) in formats},
+            assignments=assignments,
+            validated_notices=sum((m.get("metadata") or {}).get("child_report_validated") is True
+                                  for m in messages if m.get("role") == "user"
+                                  and (m.get("metadata") or {}).get("runtime_kind") == "child_completion_resume"),
+            activation={k: activation[k, actor] for k, actor in required.items() if (k, actor) in activation},
             **receipt_audit(messages, self.raw_answer),
             **(inline_summary(messages) if self.review else {}),
             prevented=prevented, review_read=audit_done, guard_errors=len(guard_errors),

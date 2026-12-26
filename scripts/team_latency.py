@@ -7,6 +7,7 @@ import re
 from statistics import mean, median
 import time
 
+from team_context import request_context
 from team_recovery_probe import NOTICE, RecoveryHandler, arguments, last_read
 
 FILES = {"sum": ("east.txt", "west.txt"), "join": ("items.txt", "rates.txt"),
@@ -66,7 +67,7 @@ class LatencyHandler(RecoveryHandler):
         route = "root" if self.is_root else "child" if message.get("tools") else "aux"
         messages = message.get("messages") or []
         digest = hashlib.sha256(body).digest()
-        info = dict(begin_ms=round((begin-since)*1000, 2))
+        info = dict(begin_ms=round((begin-since)*1000, 2), context=request_context(message))
         if route == "child":
             name = last_read(messages)
             if name in meter.expected_files:
@@ -185,6 +186,24 @@ def check_quality(report):
         compare(fault, a["recovered"], b["recovered"], scheduled, b["exposed"])
         checks[fault].update(both_exposed=a["exposed"])
         checks[fault]["passed"] &= a["exposed"] == scheduled
+    # A correct public answer can hide an unvalidated reviewer or an
+    # incomplete transport. Compare these separately when captured.
+    if "context" in before and "context" in after:
+        for group in ("normal", "review", "faults"):
+            a, b = (arm["context"].get(group) for arm in (before, after))
+            if a is None and b is None:
+                continue
+            if not a or not b:
+                raise ValueError("Unmatched context diagnostics")
+            for key, total in (("exact_validated", "expected"), ("confirmed", "trials"),
+                               ("review_marked", "review_expected"), ("review_exact", "review_expected"),
+                               ("review_confirmed", "review_expected")):
+                if a[total] or b[total]:
+                    compare(group+"."+key, a[key], b[key], a[total], b[total])
+        for case in ("clean", *before["by_fault"]):
+            a, b = (arm["delivery"][case] for arm in (before, after))
+            compare(case+".strict_confirmed", a["strict_confirmed"], b["strict_confirmed"],
+                    a["trials"], b["trials"])
     quality = all(v["passed"] for v in checks.values())
     return dict(observed_quality_preserved=quality, checks=checks)
 

@@ -70,6 +70,21 @@ class TeamLatencyTest(unittest.TestCase):
                    by_fault={k: dict(scheduled=6) for k in ("skip_review", "new_worker")})
         report = dict(before=arm, after=copy.deepcopy(arm))
         self.assertTrue(check_quality(report)["observed_quality_preserved"])
+        for side in report.values():
+            side["context"] = dict(review=dict(expected=18, exact_validated=18, confirmed=6, trials=6,
+                                               review_confirmed=6, review_expected=6, review_marked=6, review_exact=6))
+            side["delivery"] = {case: dict(strict_confirmed=6, trials=6)
+                                for case in ("clean", "skip_review", "new_worker")}
+        self.assertTrue(check_quality(report)["observed_quality_preserved"])
+        report["after"]["context"]["review"]["review_exact"] -= 1
+        self.assertFalse(check_quality(report)["checks"]["review.review_exact"]["passed"])
+        report["after"] = copy.deepcopy(arm)
+        report["after"]["context"]["review"]["review_confirmed"] -= 1
+        self.assertFalse(check_quality(report)["checks"]["review.review_confirmed"]["passed"])
+        report["after"] = copy.deepcopy(arm)
+        report["after"]["delivery"]["skip_review"]["strict_confirmed"] -= 1
+        self.assertFalse(check_quality(report)["checks"]["skip_review.strict_confirmed"]["passed"])
+        report["after"] = copy.deepcopy(arm)
         report["after"]["automatic"]["ordinary"]["first_reports"]["exact"] -= 1
         self.assertFalse(check_quality(report)["observed_quality_preserved"])
         report["after"] = copy.deepcopy(arm)
