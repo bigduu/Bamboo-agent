@@ -371,7 +371,7 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn bulk_accepts_legacy_whitespace_and_clears_only_on_empty_value() {
+    async fn bulk_rejects_whitespace_without_consuming_the_revision_and_clears_on_empty() {
         let _serial = encryption_test_lock().lock().await;
         let dir = tempfile::tempdir().unwrap();
         let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
@@ -382,30 +382,44 @@ mod tests {
                 .route("/env-vars/{name}", web::delete().to(delete_env_var)),
         )
         .await;
-        for (revision, value, configured) in [(0, " ", true), (1, "", false)] {
-            let body: serde_json::Value = test::call_and_read_body_json(
-                &app,
-                test::TestRequest::put()
-                    .uri("/env-vars")
-                    .set_json(serde_json::json!({
-                        "expected_revision": revision,
-                        "entries": [{"name": "TOKEN", "secret": true, "value": value}]
-                    }))
-                    .to_request(),
-            )
-            .await;
-            assert_eq!(body["revision"], revision + 1);
-            assert_eq!(body["section"]["revision"], revision + 1);
-            assert_eq!(body["entries"][0]["configured"], configured);
-            assert!(body["entries"][0].get("value").is_none());
-        }
-        let deleted: serde_json::Value = test::call_and_read_body_json(
+        let replace = |revision: u64, value: &str| {
+            test::TestRequest::put()
+                .uri("/env-vars")
+                .set_json(serde_json::json!({
+                    "expected_revision": revision,
+                    "entries": [{"name": "TOKEN", "secret": true, "value": value}]
+                }))
+                .to_request()
+        };
+
+        let created = test::call_service(&app, replace(0, "sample-value")).await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let created: serde_json::Value = test::read_body_json(created).await;
+        assert_eq!(created["revision"], 1);
+        assert_eq!(created["section"]["revision"], 1);
+        assert_eq!(created["entries"][0]["configured"], true);
+        assert!(created["entries"][0].get("value").is_none());
+
+        let rejected = test::call_service(&app, replace(1, " ")).await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+
+        let cleared = test::call_service(&app, replace(1, "")).await;
+        assert_eq!(cleared.status(), StatusCode::OK);
+        let cleared: serde_json::Value = test::read_body_json(cleared).await;
+        assert_eq!(cleared["revision"], 2);
+        assert_eq!(cleared["section"]["revision"], 2);
+        assert_eq!(cleared["entries"][0]["configured"], false);
+        assert!(cleared["entries"][0].get("value").is_none());
+
+        let deleted = test::call_service(
             &app,
             test::TestRequest::delete()
                 .uri("/env-vars/TOKEN?expected_revision=2")
                 .to_request(),
         )
         .await;
+        assert_eq!(deleted.status(), StatusCode::OK);
+        let deleted: serde_json::Value = test::read_body_json(deleted).await;
         assert_eq!(deleted["revision"], 3);
         assert_eq!(deleted["section"]["revision"], 3);
         assert_eq!(deleted["entries"], serde_json::json!([]));
