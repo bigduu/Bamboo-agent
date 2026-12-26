@@ -1793,14 +1793,20 @@ async fn apply_tool_execution_outcome_inner(
     }
 }
 
-/// Attribute only complete, direct Read output. Compare against dispatch
-/// before any compression, hook replacement or feedback was applied.
+struct ChildReadDispatch {
+    first: usize,
+    run: String,
+    success: bool,
+}
+
+/// Keep actual execution errors separate from receipts. Neither a denial
+/// before dispatch nor a hook replacement can supply either marker.
 fn current_child_read(
     session: &Session,
     call: &ToolCall,
     outcome: &ToolExecutionOutcome,
     raw_fingerprint: Option<[u8; 32]>,
-) -> Option<(usize, String)> {
+) -> Option<ChildReadDispatch> {
     use crate::session_app::child_session::result_projection::MAX_READ_RECEIPT_BYTES;
     if session.kind != bamboo_domain::SessionKind::Child
         || !outcome.post_tool_hook_eligible
@@ -1809,18 +1815,29 @@ fn current_child_read(
         return None;
     }
     let tool = outcome.portable_tool.as_ref()?;
-    let result = outcome.result.as_ref().ok()?;
     if tool.execution_name() != "Read"
         || !tool.input()["limit"].is_null()
         || !(tool.input()["offset"].is_null() || tool.input()["offset"] == 0)
-        || !result.success
-        || !result.images.is_empty()
-        || result.result.len() > MAX_READ_RECEIPT_BYTES
         || raw_fingerprint? != policy::dispatched_tool_fingerprint(call, outcome)?
     {
         return None;
     }
-    Some((session.messages.len(), session.host_run_id()?.to_owned()))
+    let success = match &outcome.result {
+        Ok(result)
+            if result.success
+                && result.images.is_empty()
+                && result.result.len() <= MAX_READ_RECEIPT_BYTES =>
+        {
+            true
+        }
+        Err(_) => false,
+        _ => return None,
+    };
+    Some(ChildReadDispatch {
+        first: session.messages.len(),
+        run: session.host_run_id()?.to_owned(),
+        success,
+    })
 }
 
 async fn apply_completed_tool_execution_outcome(
@@ -2267,13 +2284,18 @@ async fn apply_completed_tool_execution_outcome(
             });
             let metadata = msg.metadata.get_or_insert_with(|| serde_json::json!({}));
             if let Some(object) = metadata.as_object_mut() {
-                if let Some((_, run)) = read_activation
-                    .filter(|(first, _)| index >= *first && msg.tool_success == Some(true))
+                if let Some(read) = read_activation
+                    .filter(|read| index >= read.first && msg.tool_success == Some(read.success))
                 {
-                    object.insert(
-                        crate::session_app::child_completion_coordinator::READ_ACTIVATION.into(),
-                        run.into(),
-                    );
+                    use crate::session_app::child_completion_coordinator::{
+                        READ_ACTIVATION, READ_FAILURE,
+                    };
+                    let marker = if read.success {
+                        READ_ACTIVATION
+                    } else {
+                        READ_FAILURE
+                    };
+                    object.insert(marker.into(), read.run.into());
                 }
                 if let Some(broad) = child_wait_scope {
                     object.insert(
@@ -6312,6 +6334,50 @@ mod hook_tests {
             "browser"
         );
         assert_eq!(tool_start_name_for_display("other"), "other");
+    }
+
+    #[tokio::test]
+    async fn child_read_failure_is_distinct_from_success_and_pre_dispatch_rejection() {
+        let tools: Arc<dyn ToolExecutor> = Arc::new(RecordingExecutor(AtomicBool::new(false)));
+        let (event_tx, _event_rx) = mpsc::channel(32);
+        for (dispatched, hook_eligible) in [(true, true), (false, true), (true, false)] {
+            let mut session = Session::new_child("reader", "parent", "model", "Reader");
+            session.set_host_run_id("run");
+            let call = probe_call("Read");
+            let mut result = ToolExecutionOutcome {
+                output_cap: Some(None),
+                permission_replay_origin: None,
+                result: Err("missing".into()),
+                needs_human: None,
+                portable_tool: Some(PortableToolExecution::selected_identity_fixture("Read")),
+                post_tool_hook_eligible: hook_eligible,
+                managed_running_violation: false,
+                rejected_before_dispatch: !dispatched,
+                tool_duration: std::time::Duration::from_millis(1),
+            };
+            let raw = policy::dispatched_tool_fingerprint(&call, &result);
+            result.result = Err("replaced".into());
+            assert!(current_child_read(&session, &call, &result, raw).is_none());
+            result.result = Err("missing".into());
+            apply_test_outcome(
+                &AgentLoopConfig::default(),
+                &tools,
+                &call,
+                &mut session,
+                &event_tx,
+                result,
+            )
+            .await
+            .unwrap();
+            let m = session.messages.last().unwrap();
+            let proof = m.metadata.as_ref().unwrap();
+            assert_eq!(m.tool_success, Some(false));
+            assert!(proof.get("direct_read_activation").is_none());
+            assert_eq!(
+                proof["direct_read_failure"].as_str(),
+                (dispatched && hook_eligible).then_some("run")
+            );
+        }
     }
 
     #[tokio::test]

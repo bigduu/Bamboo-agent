@@ -277,6 +277,49 @@ where
     }
 }
 
+/// Check the model's path correction before dispatch. Do not construct a
+/// tool call, inspect the file, or grant access. The normal executor still
+/// applies its permission, symlink and workspace checks.
+pub(crate) fn corrects_read_path(child: &Session, calls: &[bamboo_domain::ToolCall]) -> bool {
+    use std::path::{Component, Path};
+    let ([.., input, request, _], [call]) = (child.messages.as_slice(), calls) else {
+        return false;
+    };
+    let Some([previous]) = request.tool_calls.as_deref() else {
+        return false;
+    };
+    if input.role != Role::User
+        || call.function.name != "Read"
+        || call.id.is_empty()
+        || previous.function.arguments.len() > 16 * 1024
+        || call.function.arguments.len() > 16 * 1024
+    {
+        return false;
+    }
+    let (Ok(old), Ok(new), Some(workspace)) = (
+        super::result_projection::unique_json(&previous.function.arguments),
+        super::result_projection::unique_json(&call.function.arguments),
+        child.workspace_path_meta(),
+    ) else {
+        return false;
+    };
+    let (Some(path), Some(old_path)) = (new["file_path"].as_str(), old["file_path"].as_str())
+    else {
+        return false;
+    };
+    let target = Path::new(path);
+    let Some(name) = target.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    target.is_absolute()
+        && !workspace.trim().is_empty()
+        && target.starts_with(workspace.trim())
+        && !target.components().any(|c| c == Component::ParentDir)
+        && target != Path::new(old_path.trim())
+        && new.as_object().is_some_and(|args| args.len() == 1)
+        && mentions_file(&input.content, name)
+}
+
 /// Only an explicit, complete, one-table update can reject a proposed
 /// batch before execution. A prior assignment, unbound peer message or
 /// multiple files requested together must not activate this correction.

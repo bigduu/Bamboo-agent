@@ -11,6 +11,7 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from team_context import DREAM_PROMPTS, context_outcomes, dispatch_context, read_context, request_context
 from team_context_probe import EventBuffer, perturb, tool_fragments
+from team_read_failure_benchmark import MISSING, miss
 from team_stream_check import SilentMember
 from team_interruption_benchmark import PrivatePause, assignment, matches_prefix
 sys.path.pop(0)
@@ -26,6 +27,41 @@ def stream(name, args):
 
 
 class TeamContext(unittest.TestCase):
+    def test_path_failure_only_changes_one_real_read_in_its_temporary_workspace(self):
+        workspace = Path.cwd() / "synthetic"
+        target = workspace / "a.txt"
+        remaining = {"a.txt": 1}
+
+        def request(name, path):
+            parts = stream(name, {"file_path": str(path)})
+            parts[0]["choices"][0]["delta"]["tool_calls"][0]["id"] = "read"
+            return parts
+
+        parts = request("Read", target)
+        self.assertEqual(miss(parts, workspace, remaining), "a.txt")
+        tool, args, _ = next(tool_fragments(parts))
+        self.assertEqual(tool, "Read")
+        self.assertEqual(args, {"file_path": str(workspace / MISSING / "a.txt")})
+        self.assertEqual(remaining, {"a.txt": 0})
+        self.assertIsNone(miss(request("Read", target), workspace, remaining))
+        for tool, path in [("Write", target), ("Read", target.parent.parent / "a.txt"),
+                           ("Read", "a.txt"), ("Read", workspace / "b.txt")]:
+            sample = request(tool, path)
+            copy = json.dumps(sample)
+            self.assertIsNone(miss(sample, workspace, {"a.txt": 1}))
+            self.assertEqual(json.dumps(sample), copy)
+
+    def test_path_failure_rejects_unidentified_and_batched_calls(self):
+        workspace = Path.cwd()
+        parts = stream("Read", {"file_path": str(workspace / "a.txt")})
+        allowance = {"a.txt": 2}
+        self.assertIsNone(miss(parts, workspace, allowance))
+        calls = parts[0]["choices"][0]["delta"]["tool_calls"]
+        calls[0]["id"] = "one"
+        calls.append(dict(index=1, id="two", function=dict(name="Read", arguments="{}")))
+        self.assertIsNone(miss(parts, workspace, allowance))
+        self.assertEqual(allowance, {"a.txt": 2})
+
     def test_pause_only_forwards_one_unfinished_private_delta(self):
         def frame(delta, stop=None):
             return b"data: " + json.dumps(dict(choices=[dict(delta=delta,finish_reason=stop)])).encode() + b"\n"

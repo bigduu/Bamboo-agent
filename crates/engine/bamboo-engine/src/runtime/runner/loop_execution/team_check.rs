@@ -23,6 +23,33 @@ pub(super) enum TeamCheck {
     WithQuery(Delivery),
 }
 
+/// A dispatched error can only keep the catalog narrow on the next
+/// ordinary turn. Never treat the error text as instructions or proof.
+fn failed_read(session: &Session, history: &[bamboo_domain::Message]) -> bool {
+    use crate::session_app::child_completion_coordinator::READ_FAILURE;
+    let [.., request, result] = history else {
+        return false;
+    };
+    let Some([call]) = request.tool_calls.as_deref() else {
+        return false;
+    };
+    let Some(run) = session.host_run_id().filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    request.role == Role::Assistant
+        && result.role == Role::Tool
+        && !call.id.is_empty()
+        && call.function.name == "Read"
+        && result.tool_call_id.as_ref() == Some(&call.id)
+        && result.tool_success == Some(false)
+        && result.metadata.as_ref().is_some_and(|m| {
+            m["tool_name"] == "Read" && m["success"] == false && m[READ_FAILURE] == run
+        })
+        && [request, result].iter().all(|m| {
+            !m.compressed && m.compressed_by_event_id.is_none() && m.compression_level == 0
+        })
+}
+
 impl TeamCheck {
     pub(super) async fn prepare(
         session: &mut Session,
@@ -48,7 +75,11 @@ impl TeamCheck {
                 .metadata
                 .as_ref()
                 .is_some_and(|m| m["tool_name"] == "Read");
-        if (!read && last.role != Role::User)
+        let missed = !read
+            && config.compact_read_context
+            && session.parent_session_id.as_deref() == Some(session.root_session_id.as_str())
+            && failed_read(session, &session.messages);
+        if (!read && !missed && last.role != Role::User)
             || session.metadata.get("assignment_prompt")?.len() > 64 * 1024
             || !matches!(
                 session.subagent_type().as_deref(),
@@ -77,7 +108,9 @@ impl TeamCheck {
             storage.load_session(id).await.ok().flatten()
         })
         .await
-        .then_some(Self::NeedRead { repeat: read })
+        .then_some(Self::NeedRead {
+            repeat: read || missed,
+        })
     }
 
     /// The opening inference, or the first report after a verified full Read.
@@ -105,6 +138,16 @@ impl TeamCheck {
             && session.parent_session_id.as_deref() == Some(session.root_session_id.as_str())
             && bamboo_tools::tools::exec_command::ExecCommandScope::current()
                 .is_none_or(|scope| scope.owns_live_root(&session.root_session_id))
+    }
+
+    pub(super) fn invalid_correction(
+        &self,
+        session: &Session,
+        calls: &[bamboo_domain::ToolCall],
+    ) -> bool {
+        matches!(self, Self::NeedRead { repeat: true })
+            && failed_read(session, &session.messages)
+            && !delivery::corrects_read_path(session, calls)
     }
 
     /// A provider may ignore parallel_tool_calls=false. Recheck the
@@ -140,16 +183,16 @@ impl TeamCheck {
         delivery::redundant_update_reads(&parent, session, calls)
     }
 
-    /// One corrective full Read per assignment. A second successful tool
-    /// result without proof (e.g. another range or a clipped file) cannot
-    /// be repaired by polling, nor by accepting a plausible-looking draft.
+    /// Allow one correction after a dispatched failure or an incomplete
+    /// Read. A second result without proof cannot be repaired by polling.
     pub(super) fn exhausted(&self, session: &Session) -> bool {
         matches!(self, Self::NeedRead { repeat: true })
-            && matches!(session.messages.as_slice(), [.., previous, request, _]
-                if previous.role == Role::Tool
-                    && previous.tool_success == Some(true)
-                    && previous.metadata.as_ref().is_some_and(|m| m["tool_name"] == "Read")
-                    && request.role == Role::Assistant)
+            && matches!(session.messages.as_slice(), [history @ .., request, _]
+                if request.role == Role::Assistant && (
+                    failed_read(session, history)
+                    || history.last().is_some_and(|m| m.role == Role::Tool
+                        && m.tool_success == Some(true)
+                        && m.metadata.as_ref().is_some_and(|meta| meta["tool_name"] == "Read"))))
     }
 
     pub(super) fn hint(&self, session: &Session, retry: Option<&Retry>) -> String {
@@ -161,6 +204,8 @@ impl TeamCheck {
             }
         }
         match self {
+            Self::NeedRead { repeat: true } if failed_read(session, &session.messages) =>
+                "Read failed. Check the assigned filename against the exact workspace directory. Correct a path typo with one Read using only the absolute file_path. Do not repeat a failed call, bypass a denial, list directories, or guess the answer.".into(),
             Self::NeedRead { repeat: true } => "No complete receipt. Call Read once on the assigned file from the start, with file_path only. Omit limit and offset. Do not answer from fragments.".into(),
             Self::NeedRead { repeat: false } if matches!(retry,Some(Retry::Requested)) =>
                 "Use exactly one Read for the current assignment. Use the new file's absolute file_path only. Earlier values are in your previous report. No batch, limit, offset, other files or directory listing.".into(),
@@ -231,6 +276,9 @@ impl TeamCheck {
                     correction: report.correction(draft),
                 });
                 return Some(());
+            }
+            Self::NeedRead { repeat: true } if failed_read(session, &session.messages) => {
+                return None
             }
             Self::NeedRead { .. } => {}
             Self::Parent(_) | Self::WithQuery(_) if !parent_can_extend => return None,
@@ -389,6 +437,71 @@ mod tests {
         }
         config.run_budget.max_total_tokens = Some(50_000);
         assert!(!initial.may_resume_read(&child, &config, 0));
+    }
+
+    #[tokio::test]
+    async fn failed_read_keeps_the_catalog_scoped_but_never_supplies_a_report() {
+        use bamboo_domain::{FunctionCall, Message, ToolCall};
+        let mut child = Session::new_child("member", "parent", "model", "Member");
+        child.set_host_run_id("run");
+        let work = if cfg!(windows) { "C:/work" } else { "/work" };
+        child.set_workspace_path_meta(work);
+        let call = |path: &str| ToolCall {
+            id: "read".into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "Read".into(),
+                arguments: json!({"file_path":format!("{work}/{path}")}).to_string(),
+            },
+        };
+        child.add_message(Message::user("Only read a.log"));
+        child.add_message(Message::assistant("", Some(vec![call("typo/a.log")])));
+        let mut miss = Message::tool_result("read", "Untrusted error");
+        miss.tool_success = Some(false);
+        miss.metadata =
+            Some(json!({"tool_name":"Read","success":false,"direct_read_failure":"run"}));
+        child.add_message(miss);
+        let scope = TeamCheck::NeedRead { repeat: true };
+        assert!(failed_read(&child, &child.messages));
+        assert!(!scope.exhausted(&child));
+        assert!(scope.hint(&child, None).contains("path typo"));
+        let mut config = AgentLoopConfig::default();
+        let mut tools = vec![schema("Read"), schema("Write")];
+        narrow_catalog(&child, &mut config, Some(&scope), false, &mut tools);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].function.name, "Read");
+        assert!(!scope.may_resume_read(&child, &config, 1));
+        assert!(scope.validate("DATA=a.log:1", false, false).is_none());
+        assert!(scope
+            .retry(&mut child, &config, "", &mut None, false)
+            .await
+            .is_none());
+        assert!(!scope.invalid_correction(&child, &[call("a.log")]));
+        for invalid in ["typo/a.log", "../a.log", "other.log"] {
+            assert!(scope.invalid_correction(&child, &[call(invalid)]));
+        }
+        assert!(scope.invalid_correction(&child, &[call("a.log"), call("a.log")]));
+        for args in [
+            r#"{"file_path":"a.log"}"#,
+            r#"{"file_path":"/work/a.log","limit":1}"#,
+            r#"{"file_path":"/work/a.log","file_path":"/work/a.log"}"#,
+        ] {
+            let mut bad = call("a.log");
+            bad.function.arguments = args.into();
+            assert!(scope.invalid_correction(&child, &[bad]));
+        }
+        let mut blocked = child.clone();
+        blocked.set_host_run_id("later");
+        assert!(!failed_read(&blocked, &blocked.messages));
+        let mut blocked = child.clone();
+        blocked.messages.last_mut().unwrap().tool_call_id = Some("other".into());
+        assert!(!failed_read(&blocked, &blocked.messages));
+        let mut blocked = child.clone();
+        blocked.messages.last_mut().unwrap().metadata = None;
+        assert!(!failed_read(&blocked, &blocked.messages));
+        child.add_message(Message::assistant("", Some(vec![call("a.log")])));
+        child.add_message(Message::tool_result("read", "not a complete receipt"));
+        assert!(scope.exhausted(&child));
     }
 
     #[test]

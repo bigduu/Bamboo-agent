@@ -5600,7 +5600,8 @@ async fn run_pipeline_inner(
                     // An interrupted report already has a committed receipt.
                     // Do not let a replacement replay even a single Read.
                     let replay = disconnect.get().is_some() && matches!(check, TeamCheck::Member { local: true, .. });
-                    if replay || (stream_output.tool_calls.len() > 1
+                    if replay || check.invalid_correction(session, &stream_output.tool_calls)
+                        || (stream_output.tool_calls.len() > 1
                         && check.redundant_reads(session, config, &stream_output.tool_calls).await) {
                         // Discard the whole private proposal before dispatch.
                         // Never execute a selected subset of a tool batch.

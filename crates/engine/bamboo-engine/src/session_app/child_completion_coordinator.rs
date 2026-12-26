@@ -790,6 +790,9 @@ fn child_final_assistant_text(child: &Session) -> Option<String> {
 
 // Legacy read_activation receipts predate the dispatch fingerprint check.
 pub(crate) const READ_ACTIVATION: &str = "direct_read_activation";
+// A dispatched error can keep a member in its scoped catalog. It is
+// never a successful Read, a source of values, or a delivery receipt.
+pub(crate) const READ_FAILURE: &str = "direct_read_failure";
 
 fn completed_child_notice(
     parent: &Session,
