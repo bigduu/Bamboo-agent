@@ -6,23 +6,27 @@ use bamboo_config::EnvVarEntry;
 
 use super::{
     types::{
-        DeleteEnvVarQuery, EnvVarResponse, EnvVarsListResponse, ReplaceEnvVarsRequest,
+        DeleteEnvVarQuery, EnvVarInput, EnvVarResponse, EnvVarsListResponse, ReplaceEnvVarsRequest,
         UpsertEnvVarRequest,
     },
     validation::{check_duplicate_names, validate_env_var_name, validate_env_var_value},
 };
 use crate::handlers::settings::credential_action::CredentialAction;
 
-#[derive(Clone)]
-enum EnvSecretChange {
-    Keep,
-    Replace(String),
-    Clear,
+fn validate_env_input(entry: &EnvVarInput) -> Result<(), AppError> {
+    validate_env_var_name(&entry.name)?;
+    if let Some(value) = entry.value.as_deref() {
+        validate_env_var_value(value)?;
+        if bamboo_config::patch::is_masked_api_key(value) {
+            return Err(AppError::BadRequest(
+                "environment variable value must not be a mask".to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
-fn resolve_env_secret_change(
-    entry: &super::types::EnvVarInput,
-) -> Result<Option<EnvSecretChange>, AppError> {
+fn resolve_env_secret_change(entry: &EnvVarInput) -> Result<Option<CredentialAction>, AppError> {
     if !entry.secret {
         if entry.credential_change.is_some() {
             return Err(AppError::BadRequest(
@@ -40,16 +44,14 @@ fn resolve_env_secret_change(
     let change = match entry.credential_change.as_ref() {
         Some(action) => {
             action.validate("environment credential")?;
-            match action {
-                CredentialAction::Keep => EnvSecretChange::Keep,
-                CredentialAction::Replace { value } => EnvSecretChange::Replace(value.clone()),
-                CredentialAction::Clear => EnvSecretChange::Clear,
-            }
+            action.clone()
         }
         None => match entry.value.as_ref() {
-            Some(value) if value.is_empty() => EnvSecretChange::Clear,
-            Some(value) => EnvSecretChange::Replace(value.clone()),
-            None => EnvSecretChange::Keep,
+            Some(value) if value.is_empty() => CredentialAction::Clear,
+            Some(value) => CredentialAction::Replace {
+                value: value.clone(),
+            },
+            None => CredentialAction::Keep,
         },
     };
     Ok(Some(change))
@@ -88,6 +90,26 @@ fn env_response(
     }
 }
 
+fn env_mutation_response(
+    updated: &bamboo_config::Config,
+    revision: u64,
+    metadata: bamboo_config::CredentialSectionRuntimeMetadata,
+    section: Option<bamboo_config::SectionEnvelope<serde_json::Value>>,
+) -> Result<HttpResponse, AppError> {
+    let section = section.ok_or_else(|| {
+        AppError::InternalError(anyhow::anyhow!(
+            "env mutation completed without a typed section envelope"
+        ))
+    })?;
+    Ok(HttpResponse::Ok().json(env_response(
+        updated,
+        revision,
+        &metadata.credential_statuses,
+        section,
+        metadata.credential_health,
+    )))
+}
+
 /// `GET /bamboo/env-vars` – list all env vars without secret values or masks.
 pub async fn list_env_vars(app_state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
     let exact = app_state
@@ -112,15 +134,7 @@ pub async fn upsert_env_var(
     let req = payload.into_inner();
     let expected_revision = req.expected_revision;
     let req = req.entry;
-    validate_env_var_name(&req.name)?;
-    if let Some(value) = req.value.as_deref() {
-        validate_env_var_value(value)?;
-        if bamboo_config::patch::is_masked_api_key(value) {
-            return Err(AppError::BadRequest(
-                "environment variable value must not be a mask".to_string(),
-            ));
-        }
-    }
+    validate_env_input(&req)?;
     let secret_change = resolve_env_secret_change(&req)?;
     let name = req.name.clone();
 
@@ -130,74 +144,58 @@ pub async fn upsert_env_var(
             std::collections::BTreeSet::from([name]),
             false,
             move |cfg| {
-                // Replace existing or push new.
                 if let Some(existing) = cfg.env_vars.iter_mut().find(|e| e.name == req.name) {
-                    let was_secret = existing.secret;
-                    if req.secret {
-                        match secret_change
-                            .as_ref()
-                            .expect("secret input has a resolved credential action")
-                        {
-                            EnvSecretChange::Keep => {
-                                if !was_secret {
-                                    return Err(AppError::BadRequest(
-                                        "converting a plain environment variable to secret requires replace"
-                                            .to_string(),
-                                    ));
-                                }
-                                // Preserve is represented to the transaction by
-                                // configured metadata without re-supplying plaintext.
-                                existing.value.clear();
-                            }
-                            EnvSecretChange::Replace(value) => {
-                                existing.value = value.clone();
-                                existing.configured = true;
-                            }
-                            EnvSecretChange::Clear => {
-                                existing.value.clear();
-                                existing.configured = false;
-                            }
-                        }
-                    } else {
-                        if was_secret && req.value.is_none() {
-                            return Err(AppError::BadRequest(
-                                "converting a secret environment variable to plain requires an explicit value"
-                                    .to_string(),
-                            ));
-                        }
-                        if let Some(value) = req.value.as_ref() {
-                            existing.value = value.clone();
-                            existing.configured = !value.is_empty();
-                        }
-                    }
-                    existing.secret = req.secret;
-                    existing.value_encrypted = None;
-                    existing.description = req.description.clone();
-                } else {
-                    let value = if req.secret {
-                        match secret_change
-                            .as_ref()
-                            .expect("secret input has a resolved credential action")
-                        {
-                            EnvSecretChange::Replace(value) => value.clone(),
-                            EnvSecretChange::Keep | EnvSecretChange::Clear => {
+                    match secret_change {
+                        Some(CredentialAction::Keep) => {
+                            if !existing.secret {
                                 return Err(AppError::BadRequest(
-                                    "a new secret environment variable requires replace"
+                                    "converting a plain environment variable to secret requires replace"
+                                        .to_string(),
+                                ));
+                            }
+                            existing.value.clear();
+                        }
+                        Some(CredentialAction::Replace { value }) => {
+                            existing.value = value;
+                            existing.configured = true;
+                        }
+                        Some(CredentialAction::Clear) => {
+                            existing.value.clear();
+                            existing.configured = false;
+                        }
+                        None => {
+                            if let Some(value) = req.value {
+                                existing.configured = !value.is_empty();
+                                existing.value = value;
+                            } else if existing.secret {
+                                return Err(AppError::BadRequest(
+                                    "converting a secret environment variable to plain requires an explicit value"
                                         .to_string(),
                                 ));
                             }
                         }
-                    } else {
-                        req.value.clone().unwrap_or_default()
+                    }
+                    existing.secret = req.secret;
+                    existing.value_encrypted = None;
+                    existing.description = req.description;
+                } else {
+                    let value = match secret_change {
+                        Some(CredentialAction::Replace { value }) => value,
+                        Some(CredentialAction::Keep | CredentialAction::Clear) => {
+                            return Err(AppError::BadRequest(
+                                "a new secret environment variable requires replace".to_string(),
+                            ));
+                        }
+                        None => req.value.unwrap_or_default(),
                     };
                     cfg.env_vars.push(EnvVarEntry {
-                        name: req.name.clone(),
-                        value: value.clone(),
+                        name: req.name,
+                        configured: !value.is_empty(),
+                        value,
                         secret: req.secret,
                         value_encrypted: None,
                         credential_ref: None,
-                        configured: !value.is_empty(),
-                        description: req.description.clone(),
+                        description: req.description,
                     });
                 }
                 Ok(())
@@ -205,18 +203,7 @@ pub async fn upsert_env_var(
         )
         .await?;
 
-    let section = section.ok_or_else(|| {
-        AppError::InternalError(anyhow::anyhow!(
-            "env mutation completed without a typed section envelope"
-        ))
-    })?;
-    Ok(HttpResponse::Ok().json(env_response(
-        &updated,
-        revision,
-        &metadata.credential_statuses,
-        section,
-        metadata.credential_health,
-    )))
+    env_mutation_response(&updated, revision, metadata, section)
 }
 
 /// `PUT /bamboo/env-vars` – replace the entire env vars list.
@@ -231,15 +218,7 @@ pub async fn replace_env_vars(
     let names: Vec<&str> = req.entries.iter().map(|e| e.name.as_str()).collect();
     check_duplicate_names(&names)?;
     for entry in &req.entries {
-        validate_env_var_name(&entry.name)?;
-        if let Some(value) = entry.value.as_deref() {
-            validate_env_var_value(value)?;
-            if bamboo_config::patch::is_masked_api_key(value) {
-                return Err(AppError::BadRequest(
-                    "environment variable value must not be a mask".to_string(),
-                ));
-            }
-        }
+        validate_env_input(entry)?;
     }
     let requested_entries = req
         .entries
@@ -257,71 +236,52 @@ pub async fn replace_env_vars(
     let (updated, revision, metadata, section) = app_state
         .update_env_var_credentials(expected_revision, intents, true, move |cfg| {
             let mut new_entries = Vec::with_capacity(requested_entries.len());
-            for (entry, secret_change) in &requested_entries {
+            for (entry, secret_change) in requested_entries {
                 let existing = cfg
                     .env_vars
                     .iter()
                     .find(|current| current.name == entry.name);
-                let value = if entry.secret {
-                    match secret_change
-                        .as_ref()
-                        .expect("secret input has a resolved credential action")
-                    {
-                        EnvSecretChange::Keep => {
-                            let Some(existing) = existing.filter(|current| current.secret) else {
-                                return Err(AppError::BadRequest(
-                                    "a new or newly-secret environment variable requires replace"
-                                        .to_string(),
-                                ));
-                            };
-                            let _ = existing;
-                            String::new()
-                        }
-                        EnvSecretChange::Replace(value) => value.clone(),
-                        EnvSecretChange::Clear => {
-                            if existing.is_none() {
-                                return Err(AppError::BadRequest(
-                                    "a new secret environment variable requires replace"
-                                        .to_string(),
-                                ));
-                            }
-                            String::new()
-                        }
+                let (value, configured) = match secret_change {
+                    Some(CredentialAction::Keep) => {
+                        let Some(current) = existing.filter(|current| current.secret) else {
+                            return Err(AppError::BadRequest(
+                                "a new or newly-secret environment variable requires replace"
+                                    .to_string(),
+                            ));
+                        };
+                        (String::new(), current.configured)
                     }
-                } else {
-                    if existing.is_some_and(|current| current.secret) && entry.value.is_none() {
-                        return Err(AppError::BadRequest(
-                            "converting a secret environment variable to plain requires an explicit value"
-                                .to_string(),
-                        ));
+                    Some(CredentialAction::Replace { value }) => (value, true),
+                    Some(CredentialAction::Clear) => {
+                        if existing.is_none() {
+                            return Err(AppError::BadRequest(
+                                "a new secret environment variable requires replace".to_string(),
+                            ));
+                        }
+                        (String::new(), false)
                     }
-                    entry
-                        .value
-                        .clone()
-                        .or_else(|| existing.map(|current| current.value.clone()))
-                        .unwrap_or_default()
+                    None => {
+                        if existing.is_some_and(|current| current.secret) && entry.value.is_none() {
+                            return Err(AppError::BadRequest(
+                                "converting a secret environment variable to plain requires an explicit value"
+                                    .to_string(),
+                            ));
+                        }
+                        let value = entry.value
+                            .or_else(|| existing.map(|current| current.value.clone()))
+                            .unwrap_or_default();
+                        let configured = !value.is_empty();
+                        (value, configured)
+                    }
                 };
                 new_entries.push(EnvVarEntry {
-                    name: entry.name.clone(),
-                    value: value.clone(),
+                    name: entry.name,
+                    value,
                     secret: entry.secret,
                     value_encrypted: None,
                     credential_ref: existing.and_then(|current| current.credential_ref.clone()),
-                    configured: if entry.secret {
-                        match secret_change
-                            .as_ref()
-                            .expect("secret input has a resolved credential action")
-                        {
-                            EnvSecretChange::Keep => {
-                                existing.is_some_and(|current| current.configured)
-                            }
-                            EnvSecretChange::Replace(_) => true,
-                            EnvSecretChange::Clear => false,
-                        }
-                    } else {
-                        !value.is_empty()
-                    },
-                    description: entry.description.clone(),
+                    configured,
+                    description: entry.description,
                 });
             }
             cfg.env_vars = new_entries;
@@ -329,18 +289,7 @@ pub async fn replace_env_vars(
         })
         .await?;
 
-    let section = section.ok_or_else(|| {
-        AppError::InternalError(anyhow::anyhow!(
-            "env mutation completed without a typed section envelope"
-        ))
-    })?;
-    Ok(HttpResponse::Ok().json(env_response(
-        &updated,
-        revision,
-        &metadata.credential_statuses,
-        section,
-        metadata.credential_health,
-    )))
+    env_mutation_response(&updated, revision, metadata, section)
 }
 
 /// `DELETE /bamboo/env-vars/{name}` – delete a single env var.
@@ -372,18 +321,7 @@ pub async fn delete_env_var(
         )
         .await?;
 
-    let section = section.ok_or_else(|| {
-        AppError::InternalError(anyhow::anyhow!(
-            "env mutation completed without a typed section envelope"
-        ))
-    })?;
-    Ok(HttpResponse::Ok().json(env_response(
-        &updated,
-        revision,
-        &metadata.credential_statuses,
-        section,
-        metadata.credential_health,
-    )))
+    env_mutation_response(&updated, revision, metadata, section)
 }
 
 #[cfg(test)]
@@ -394,6 +332,102 @@ mod tests {
     fn encryption_test_lock() -> &'static tokio::sync::Mutex<()> {
         static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
         LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    #[actix_web::test]
+    async fn bulk_checks_duplicates_then_all_values_before_secret_actions() {
+        let _serial = encryption_test_lock().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let invalid = serde_json::json!({
+            "name": "TOKEN", "secret": true,
+            "credential_change": {"action": "replace", "value": " "}
+        });
+        for (name, value, expected) in [
+            (
+                "TOKEN",
+                "****",
+                "Duplicate environment variable name: 'TOKEN'",
+            ),
+            (
+                "OTHER",
+                "****",
+                "environment variable value must not be a mask",
+            ),
+            (
+                "OTHER",
+                "ok",
+                "environment credential replace requires a nonempty value",
+            ),
+        ] {
+            let req = serde_json::from_value(serde_json::json!({
+                "expected_revision": 0,
+                "entries": [invalid, {"name": name, "value": value}]
+            }))
+            .unwrap();
+            let result = replace_env_vars(state.clone(), web::Json(req)).await;
+            assert!(matches!(result, Err(AppError::BadRequest(msg)) if msg == expected));
+        }
+    }
+
+    #[actix_web::test]
+    async fn bulk_rejects_whitespace_without_consuming_the_revision_and_clears_on_empty() {
+        let _serial = encryption_test_lock().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = web::Data::new(AppState::new(dir.path().to_path_buf()).await.unwrap());
+        let app = test::init_service(
+            App::new()
+                .app_data(state)
+                .route("/env-vars", web::put().to(replace_env_vars))
+                .route("/env-vars/{name}", web::delete().to(delete_env_var)),
+        )
+        .await;
+        let replace = |revision: u64, value: &str| {
+            test::TestRequest::put()
+                .uri("/env-vars")
+                .set_json(serde_json::json!({
+                    "expected_revision": revision,
+                    "entries": [{"name": "TOKEN", "secret": true, "value": value}]
+                }))
+                .to_request()
+        };
+
+        let created = test::call_service(&app, replace(0, "sample-value")).await;
+        assert_eq!(created.status(), StatusCode::OK);
+        let created: serde_json::Value = test::read_body_json(created).await;
+        assert_eq!(created["revision"], 1);
+        assert_eq!(created["section"]["revision"], 1);
+        assert_eq!(created["entries"][0]["configured"], true);
+        assert!(created["entries"][0].get("value").is_none());
+
+        let rejected = test::call_service(&app, replace(1, " ")).await;
+        assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let rejected: serde_json::Value = test::read_body_json(rejected).await;
+        assert_eq!(
+            rejected["error"]["message"],
+            "Bad request: active credential 'env.TOKEN.value' is invalid; explicitly replace or clear it"
+        );
+
+        let cleared = test::call_service(&app, replace(1, "")).await;
+        assert_eq!(cleared.status(), StatusCode::OK);
+        let cleared: serde_json::Value = test::read_body_json(cleared).await;
+        assert_eq!(cleared["revision"], 2);
+        assert_eq!(cleared["section"]["revision"], 2);
+        assert_eq!(cleared["entries"][0]["configured"], false);
+        assert!(cleared["entries"][0].get("value").is_none());
+
+        let deleted = test::call_service(
+            &app,
+            test::TestRequest::delete()
+                .uri("/env-vars/TOKEN?expected_revision=2")
+                .to_request(),
+        )
+        .await;
+        assert_eq!(deleted.status(), StatusCode::OK);
+        let deleted: serde_json::Value = test::read_body_json(deleted).await;
+        assert_eq!(deleted["revision"], 3);
+        assert_eq!(deleted["section"]["revision"], 3);
+        assert_eq!(deleted["entries"], serde_json::json!([]));
     }
 
     #[actix_web::test]

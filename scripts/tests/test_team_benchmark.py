@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -99,6 +100,17 @@ emit(type="result",status="finished",result="RESULT=271,237,508",usage={"total_t
 
 
 class TeamBenchmark(unittest.TestCase):
+    def test_plugin_downloads_are_opt_in_and_first_launch_stays_cold(self):
+        with patch.dict(os.environ, BAMBOO_PLUGIN_NPM_MIRROR="tencent",
+                        BAMBOO_PLUGIN_CACHE_DIR="/ignored", BAMBOO_PLUGIN_OFFLINE="0"):
+            self.assertEqual(bench.plugin_environment(), {"BAMBOO_PLUGIN_OFFLINE": "1"})
+            self.assertEqual(bench.plugin_environment(plugins=True), {})
+            self.assertEqual(bench.plugin_environment(plugins=True, background=True),
+                             {"BAMBOO_PLUGIN_STARTUP": "background"})
+            self.assertEqual(bench.plugin_environment(plugins=True, cache_dir="/shared"),
+                             {"BAMBOO_PLUGIN_CACHE_DIR": "/shared",
+                              "BAMBOO_PLUGIN_NPM_MIRROR": "tencent"})
+
     def test_launch_order_and_overlap_are_distinct(self):
         a, b = [dict(type="sub_agent_started", child_session_id=c) for c in "ab"]
         x, y = [dict(type="sub_agent_completed", child_session_id=c, status="completed") for c in "ab"]
@@ -415,6 +427,7 @@ class TeamBenchmark(unittest.TestCase):
                         if cli == old
                         else FAKE.replace("tool_success=True", "tool_success=False")
                     )
+                    src += '\nassert os.getenv("BAMBOO_PLUGIN_OFFLINE") == "1"\n'
                     cli.write_text("#!" + sys.executable + "\n" + src)
                     cli.chmod(0o700)
                 output = path / "metrics"
@@ -449,6 +462,7 @@ class TeamBenchmark(unittest.TestCase):
                 raw = output.read_text()
                 self.assertNotIn("upstream-only", raw + run.stderr + run.stdout)
                 header, left, right, summary = map(json.loads, raw.splitlines())
+                self.assertFalse(header["plugins"])
                 self.assertNotEqual(header["binaries"]["old"], header["binaries"]["new"])
                 self.assertEqual((left["tokens"], left["matched"], left["members"]), (12, 2, 2))
                 self.assertEqual(left["routes"], ["test"])
@@ -471,6 +485,15 @@ class TeamBenchmark(unittest.TestCase):
 
                 verified = strict(FAKE)
                 self.assertTrue(verified["passed"] and verified["reports_verified"])
+                listing = strict(FAKE + """
+fn = dict(name="Read", arguments=dict(file_path="."))
+store(root/"session.json", messages=[
+    dict(role="assistant", tool_calls=[dict(id="r", function=fn)]),
+    dict(role="tool", tool_success=True, tool_call_id="r", created_at="2026-01-01T00:00:00Z")])
+""")
+                self.assertTrue(listing["delivered"] and listing["root_read"])
+                self.assertEqual(listing["root_inputs"], [])
+                self.assertFalse(listing["passed"])
                 missing = strict(FAKE.replace("EVIDENCE=", "unable to report"))
                 self.assertTrue(missing["correct"] and missing["delivered"])
                 self.assertFalse(missing["passed"] or missing["reports_verified"])
@@ -508,6 +531,7 @@ class TeamBenchmark(unittest.TestCase):
     def test_solo_requires_both_reads_and_scopes_background_to_the_child(self):
         source = FAKE.split("if not serial:")[0] + r'''
 assert os.getenv("BAMBOO_PLUGIN_STARTUP") == "background"
+assert "BAMBOO_PLUGIN_OFFLINE" not in os.environ
 assert "禁止派出成员" in sys.argv[sys.argv.index("-p")+1]
 messages = []
 for name in ("east", "west"):
@@ -572,6 +596,10 @@ emit(type="result",status="finished",result="RESULT=271,237,508")
                 ]
                 return bench.evidence(workspace, messages, workspace=workspace)[0]
 
+            with self.assertRaisesRegex(ValueError, "Missing Read path"):
+                reads("")
+            self.assertEqual(reads("."), {})
+            self.assertEqual(reads(workspace), {})
             self.assertEqual(reads("east.txt"), reads(workspace / "east.txt"))
             for path in ("other/east.txt", workspace.parent / "east.txt"):
                 with self.assertRaisesRegex(ValueError, "outside"):

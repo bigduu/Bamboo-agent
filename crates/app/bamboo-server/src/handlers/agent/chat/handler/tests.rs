@@ -451,6 +451,115 @@ async fn ticket_review_queued_ingress_does_not_requeue_activated_root_history() 
     );
 }
 
+#[actix_web::test]
+async fn activated_root_referenced_prompt_conflict_leaves_no_delayed_input() {
+    use actix_web::{http::StatusCode, test, web, App};
+    use bamboo_engine::execution::{reserve_session_execution, SessionExecutionReserveOutcome};
+    use serde_json::{json, Value};
+
+    let home = tempfile::tempdir().unwrap();
+    let state = web::Data::new(crate::AppState::new(home.path().into()).await.unwrap());
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(configure_admission_only),
+    )
+    .await;
+    let id = "owned-referenced-prompt";
+    let post = |body: &Value| {
+        test::TestRequest::post()
+            .uri("/__test/chat/admit")
+            .peer_addr("127.0.0.1:5700".parse().unwrap())
+            .set_json(body)
+            .to_request()
+    };
+    let first = json!({"session_id": id, "model":"test-model", "message":"prior", "system_prompt":"ORIGINAL"});
+    let initial = test::call_service(&app, post(&first)).await;
+    assert_eq!(initial.status(), StatusCode::CREATED);
+    consume_native_bootstrap(&state, id).await;
+    let root = state.storage.load_session(id).await.unwrap().unwrap();
+    let sender = state.get_session_event_sender(id).await;
+    let SessionExecutionReserveOutcome::Reserved(mut owner) = reserve_session_execution(
+        &state.agent,
+        &state.agent_runners,
+        &state.session_event_senders,
+        id,
+        &sender,
+    )
+    .await
+    else {
+        panic!("idle Root reservation");
+    };
+    owner.bind_root_actor(&state.agent, &root).await.unwrap();
+    assert!(state
+        .session_store
+        .root_actor_input_required(&root)
+        .await
+        .unwrap());
+    let original = state.storage.load_session(id).await.unwrap().unwrap();
+    let generation = state.session_inbox.inspect(id).await.unwrap().generation;
+    for (reference, prompt) in [
+        ("message_id", "system_prompt"),
+        ("thread_id", "system_prompt"),
+        ("correlation_id", "system_prompt"),
+        ("in_reply_to", "system_prompt"),
+        ("message_id", "enhance_prompt"),
+    ] {
+        let mut body = json!({"session_id":id,"model":"test-model","message":"must not run later"});
+        body[reference] = json!("stable-input");
+        body[prompt] = json!("REPLACEMENT");
+        let response = test::call_service(&app, post(&body)).await;
+        let status = response.status();
+        let result: Value = test::read_body_json(response).await;
+        let inbox = state.session_inbox.inspect(id).await.unwrap();
+        assert_eq!(
+            (status, inbox.generation, inbox.pending + inbox.claimed),
+            (StatusCode::CONFLICT, generation, 0),
+            "{reference}: {result}"
+        );
+        assert_eq!(result["error"]["code"], "root_chat_prompt_conflict");
+        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        assert_eq!(saved.metadata, original.metadata);
+        assert_eq!(json!(saved.messages), json!(original.messages));
+    }
+
+    // The rejected ID is still available for a new input with the same
+    // effective System. Replaying it after the owner's ACK cannot requeue it.
+    let mut next = first;
+    next["message_id"] = json!("stable-input");
+    next["message"] = json!("only accepted turn");
+    for pending in [1, 0] {
+        let response = test::call_service(&app, post(&next)).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let receipt: Value = test::read_body_json(response).await;
+        assert_eq!(receipt["message_id"], "stable-input");
+        assert_eq!(receipt["ingress_seq"], generation + 1);
+        let inbox = state.session_inbox.inspect(id).await.unwrap();
+        assert_eq!(inbox.pending + inbox.claimed, pending);
+        if pending == 1 {
+            let mut saved = state.storage.load_session(id).await.unwrap().unwrap();
+            let admitted = owner
+                .execution_persistence()
+                .unwrap()
+                .admit_root_inbox(
+                    &mut saved,
+                    state.session_inbox.clone(),
+                    Some(owner.run_id()),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(admitted.admission_error.is_none());
+            assert_eq!(admitted.merged, 1);
+            assert_eq!(admitted.committed_messages[0].content, "only accepted turn");
+        }
+    }
+    let saved = state.storage.load_session(id).await.unwrap().unwrap();
+    assert_eq!(saved.messages.len(), original.messages.len() + 1);
+    assert_eq!(saved.messages[0].content, original.messages[0].content);
+    assert_eq!(saved.messages.last().unwrap().id, "stable-input");
+}
+
 #[test]
 fn activated_root_chat_preserves_handoff_and_commits_multimodal_input_once() {
     // Box before Actix's by-value wrappers consume the default test stack.

@@ -23,6 +23,24 @@ fn task_lists_match(current: &TaskList, expected: &TaskList) -> bool {
     }
 }
 
+fn context_matches_plan(ctx: &TaskLoopContext, plan: &TaskList) -> bool {
+    task_lists_match(&ctx.to_task_list_with_title(&plan.title), plan)
+}
+
+fn snapshot_matches(
+    ctx: &TaskLoopContext,
+    session: &Session,
+    version: u64,
+    plan: &TaskList,
+) -> bool {
+    ctx.version == version
+        && session
+            .task_list
+            .as_ref()
+            .is_some_and(|current| task_lists_match(current, plan))
+        && context_matches_plan(ctx, plan)
+}
+
 fn normalize_criterion(value: &str) -> Option<String> {
     let normalized = value
         .split_whitespace()
@@ -145,6 +163,23 @@ pub(in crate::runtime::runner) struct AsyncTaskEvaluationResult {
     pub(in crate::runtime::runner) metrics_terminal: Arc<AtomicBool>,
 }
 
+impl AsyncTaskEvaluationRequest {
+    pub(in crate::runtime::runner) fn still_current(
+        &self,
+        ctx: Option<&TaskLoopContext>,
+        session: &Session,
+    ) -> bool {
+        ctx.is_some_and(|ctx| {
+            snapshot_matches(
+                ctx,
+                session,
+                self.based_on_task_context_version,
+                &self.based_on_task_list,
+            )
+        })
+    }
+}
+
 pub(in crate::runtime::runner) fn build_async_task_evaluation_request(
     task_context: &Option<TaskLoopContext>,
     session: &Session,
@@ -154,12 +189,15 @@ pub(in crate::runtime::runner) fn build_async_task_evaluation_request(
     reasoning_effort: Option<ReasoningEffort>,
     timeout_context: crate::runtime::stream::handler::StreamTimeoutContext,
 ) -> Result<Option<AsyncTaskEvaluationRequest>, AgentError> {
-    let Some(task_context_snapshot) = task_context.clone() else {
+    let (Some(ctx), Some(plan)) = (task_context.as_ref(), session.task_list.as_ref()) else {
         return Ok(None);
     };
-    let Some(based_on_task_list) = session.task_list.clone() else {
+    // A later tool in the same batch can advance the tracker after Task saved
+    // the plan. Its evaluation already fails the apply guard at capture time.
+    if !context_matches_plan(ctx, plan) {
+        tracing::debug!(%session_id, round_number, "Skipping stale task evaluation at capture");
         return Ok(None);
-    };
+    }
 
     let model_name = model_name
         .ok_or_else(|| AgentError::LLM("model_name is required in AgentLoopConfig".to_string()))?;
@@ -172,16 +210,13 @@ pub(in crate::runtime::runner) fn build_async_task_evaluation_request(
         metrics_round_id,
         session_id: session_id.to_string(),
         round_number,
-        based_on_task_context_version: task_context_snapshot.version,
-        based_on_task_list,
-        task_list_title: session
-            .task_list
-            .as_ref()
-            .map(|task_list| task_list.title.clone()),
+        based_on_task_context_version: ctx.version,
+        based_on_task_list: plan.clone(),
+        task_list_title: Some(plan.title.clone()),
         model_name: model_name.to_string(),
         timeout_context,
         reasoning_effort,
-        task_context_snapshot,
+        task_context_snapshot: ctx.clone(),
         session_snapshot: session.clone(),
     }))
 }
@@ -336,26 +371,18 @@ pub(in crate::runtime::runner) fn apply_task_evaluation_result(
         return TaskEvaluationApplyOutcome::stale(usage);
     };
 
-    let session_matches_snapshot = session
-        .task_list
-        .as_ref()
-        .is_some_and(|task_list| task_lists_match(task_list, &evaluation.based_on_task_list));
-    let context_matches_snapshot = task_lists_match(
-        &ctx.to_task_list_with_title(evaluation.based_on_task_list.title.clone()),
+    if !snapshot_matches(
+        ctx,
+        session,
+        evaluation.based_on_task_context_version,
         &evaluation.based_on_task_list,
-    );
-    if ctx.version != evaluation.based_on_task_context_version
-        || !session_matches_snapshot
-        || !context_matches_snapshot
-    {
+    ) {
         tracing::debug!(
-            "[{}] Dropping stale async task evaluation for round {} (snapshot version={}, current version={}, session_snapshot_match={}, context_snapshot_match={})",
+            "[{}] Dropping stale async task evaluation for round {} (snapshot version={}, current version={})",
             session_id,
             evaluation.round_number,
             evaluation.based_on_task_context_version,
             ctx.version,
-            session_matches_snapshot,
-            context_matches_snapshot,
         );
         return TaskEvaluationApplyOutcome::stale(usage);
     }

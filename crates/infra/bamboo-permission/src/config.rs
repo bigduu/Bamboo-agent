@@ -765,6 +765,9 @@ pub struct PermissionConfig {
     session_grant_duration: Duration,
     /// Whether permission checks are enabled
     enabled: AtomicBool,
+    /// In-process capability set only by the serving Host. Never persisted
+    /// as user policy or inferred from an SDK's permission settings.
+    approval_deadlines: AtomicBool,
     /// Active permission mode controlling auto-approval behavior
     mode: RwLock<PermissionMode>,
     /// Minimum risk level that requires confirmation when no explicit rule or
@@ -823,6 +826,7 @@ impl PermissionConfig {
             typed_one_shot_grants: DashMap::new(),
             session_grant_duration: Duration::from_secs(30 * 60), // 30 minutes
             enabled: AtomicBool::new(true),
+            approval_deadlines: AtomicBool::new(false),
             mode: RwLock::new(PermissionMode::Default),
             confirm_threshold: RwLock::new(RiskLevel::Low),
             ask_rules: RwLock::new(Vec::new()),
@@ -851,6 +855,7 @@ impl PermissionConfig {
             typed_one_shot_grants: DashMap::new(),
             session_grant_duration: session_duration,
             enabled: AtomicBool::new(enabled),
+            approval_deadlines: AtomicBool::new(false),
             mode: RwLock::new(PermissionMode::Default),
             confirm_threshold: RwLock::new(RiskLevel::Low),
             ask_rules: RwLock::new(Vec::new()),
@@ -916,6 +921,15 @@ impl PermissionConfig {
     /// high-risk operations (execute command, delete, git write, terminal) ask.
     pub fn set_confirm_threshold(&self, threshold: RiskLevel) {
         *self.confirm_threshold.write().recover_poison() = threshold;
+    }
+
+    /// Advertise that a running Host can resolve timed approvals.
+    pub fn enable_approval_deadlines(&self) {
+        self.approval_deadlines.store(true, Ordering::Release);
+    }
+
+    pub fn approval_deadlines_enabled(&self) -> bool {
+        self.approval_deadlines.load(Ordering::Acquire)
     }
 
     pub fn policy_revision(&self) -> u64 {
@@ -2324,6 +2338,7 @@ impl PermissionConfig {
             typed_one_shot_grants: DashMap::new(),
             session_grant_duration: Duration::from_secs(config.session_grant_duration_secs),
             enabled: AtomicBool::new(config.enabled),
+            approval_deadlines: AtomicBool::new(false),
             mode: RwLock::new(mode),
             confirm_threshold: RwLock::new(confirm_threshold),
             ask_rules: RwLock::new(ask_rules),

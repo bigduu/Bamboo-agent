@@ -4,6 +4,10 @@ use wiremock::{
     Mock, MockServer, ResponseTemplate,
 };
 
+// Do not initialize a warning callsite on another runtime while the
+// thread-local subscriber below is capturing the same transfer failure.
+static LOGGED_TRANSFERS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[test]
 fn only_two_decisive_consistent_wins_switch_sources() {
     let ms = |n| Some(Duration::from_millis(n));
@@ -38,6 +42,7 @@ fn route(server: &MockServer, source: &'static str) -> Route {
 
 #[tokio::test]
 async fn faster_mirror_is_probed_twice_and_bad_hash_falls_back_to_npm() {
+    let _capture = LOGGED_TRANSFERS.lock().await;
     let server = MockServer::start().await;
     let body = vec![31u8, 139, 8, 0];
     let hash = sha256_hex(&body);
@@ -78,6 +83,7 @@ async fn faster_mirror_is_probed_twice_and_bad_hash_falls_back_to_npm() {
 
 #[tokio::test]
 async fn fixed_source_never_probes_or_follows_unrelated_redirects() {
+    let _capture = LOGGED_TRANSFERS.lock().await;
     let server = MockServer::start().await;
     let mut fixed = route(&server, "npmmirror");
     fixed.cdn = Some(format!("{}/correct", server.uri()));
@@ -134,6 +140,7 @@ async fn future_archives_require_matching_npm_integrity_without_a_compiled_lengt
 async fn transfer_reports_the_rejection_for_each_source_without_logging_untrusted_text() {
     use std::io::{Read, Seek};
 
+    let _capture = LOGGED_TRANSFERS.lock().await;
     let server = MockServer::start().await;
     let data = b"private-response";
     let expected = format!("sha512-{}", STANDARD.encode(Sha512::digest(b"expected")));
@@ -221,4 +228,186 @@ async fn legacy_archive_rejects_wrong_length_before_comparing_sha256() {
             expected
         );
     }
+}
+
+#[tokio::test]
+async fn cold_peers_make_one_full_download_then_revalidate_each_hit_without_probing() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = b"archive";
+    let hash = format!("sha512-{}", STANDARD.encode(Sha512::digest(data)));
+    let pin = Archive {
+        total: 0,
+        integrity: &hash,
+    };
+    Mock::given(path("/tencent"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(120))
+                .set_body_bytes(data.to_vec()),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let download = || {
+        cache::download(
+            vec![
+                route(&server, "npm"),
+                route(&server, "tencent"),
+                route(&server, "npmmirror"),
+            ],
+            &pin,
+            "nova",
+            Some(dir.path().into()),
+            Some("tencent"),
+        )
+    };
+    let (first, peer) = tokio::join!(download(), download());
+    for result in [first, peer, download().await] {
+        assert_eq!(result.unwrap(), (data.to_vec(), "tencent"));
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].headers.contains_key(RANGE));
+    let file = dir.path().join("nova/tencent.tgz");
+    std::fs::write(&file, b"damaged").unwrap();
+    assert_eq!(download().await.unwrap().0, data);
+    assert_eq!(std::fs::read(file).unwrap(), data);
+}
+
+#[tokio::test]
+async fn preferred_mirror_falls_back_without_probes_or_caching_rejected_bytes() {
+    let _capture = LOGGED_TRANSFERS.lock().await;
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let hash = sha256_hex(b"good");
+    let pin = Archive {
+        total: 4,
+        integrity: &hash,
+    };
+    for (source, body) in [("npm", "good"), ("tencent", "bad!"), ("npmmirror", "bad!")] {
+        Mock::given(path(format!("/{source}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(body.as_bytes()))
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    let got = cache::download(
+        vec![
+            route(&server, "npm"),
+            route(&server, "tencent"),
+            route(&server, "npmmirror"),
+        ],
+        &pin,
+        "jiandu",
+        Some(dir.path().into()),
+        Some("npmmirror"),
+    )
+    .await
+    .unwrap();
+    assert_eq!(got, (b"good".to_vec(), "npm"));
+    let requests = server.received_requests().await.unwrap();
+    assert!(requests.iter().all(|r| !r.headers.contains_key(RANGE)));
+    assert_eq!(
+        requests.iter().map(|r| r.url.path()).collect::<Vec<_>>(),
+        ["/npmmirror", "/tencent", "/npm"]
+    );
+    assert!(!dir.path().join("jiandu/tencent.tgz").exists());
+    assert!(!dir.path().join("jiandu/npmmirror.tgz").exists());
+}
+
+#[tokio::test]
+async fn fixed_custom_and_denied_routes_never_borrow_an_unapproved_archive() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let hash = sha256_hex(b"good");
+    let pin = Archive {
+        total: 4,
+        integrity: &hash,
+    };
+    let get = |routes| {
+        cache::download(
+            routes,
+            &pin,
+            "jiandu",
+            Some(dir.path().into()),
+            Some("tencent"),
+        )
+    };
+    for (source, count) in [("npm", 1), ("tencent", 1), ("custom", 2)] {
+        Mock::given(path(format!("/{source}")))
+            .respond_with(ResponseTemplate::new(200).set_body_bytes(b"good"))
+            .expect(count)
+            .mount(&server)
+            .await;
+        for _ in 0..2 {
+            let result = get(vec![route(&server, source)]).await.unwrap();
+            assert_eq!(result.1, source);
+        }
+    }
+    assert!(get(vec![]).await.is_err());
+    assert!(!dir.path().join("jiandu/custom.tgz").exists());
+    assert!(server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .all(|r| !r.headers.contains_key(RANGE)));
+}
+
+#[tokio::test]
+async fn changed_pin_replaces_the_slot_and_unavailable_storage_is_optional() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let slot = dir.path().join("jiandu/npm.tgz");
+    std::fs::create_dir(slot.parent().unwrap()).unwrap();
+    std::fs::write(&slot, b"old!").unwrap();
+    let hash = sha256_hex(b"new!");
+    let pin = Archive {
+        total: 4,
+        integrity: &hash,
+    };
+    Mock::given(path("/npm"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"new!"))
+        .expect(3)
+        .mount(&server)
+        .await;
+    for root in [Some(dir.path().into()), Some(slot.clone()), None] {
+        let result = cache::download(vec![route(&server, "npm")], &pin, "jiandu", root, None)
+            .await
+            .unwrap();
+        assert_eq!(result.0, b"new!");
+    }
+    assert_eq!(std::fs::read(slot).unwrap(), b"new!");
+}
+
+#[tokio::test]
+async fn warm_readers_do_not_queue_behind_a_writer_or_probe_through_auto() {
+    let server = MockServer::start().await;
+    let dir = tempfile::tempdir().unwrap();
+    let slot = dir.path().join("nova");
+    std::fs::create_dir(&slot).unwrap();
+    let held = std::fs::File::create(slot.join("download.lock")).unwrap();
+    held.try_lock().unwrap();
+    std::fs::write(slot.join("tencent.tgz"), b"warm").unwrap();
+    let hash = sha256_hex(b"warm");
+    let pin = Archive {
+        total: 4,
+        integrity: &hash,
+    };
+    let result = timeout(
+        Duration::from_secs(3),
+        cache::download(
+            vec![route(&server, "npm"), route(&server, "tencent")],
+            &pin,
+            "nova",
+            Some(dir.path().into()),
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(result, (b"warm".to_vec(), "tencent"));
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
