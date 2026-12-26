@@ -812,7 +812,7 @@ fn completed_child_notice(
     if let Some(host) = read {
         // Preserve the original result in the envelope. Quote the reply on
         // the wire so even a multiline answer cannot add Host fields.
-        let hint = read_guidance(&host);
+        let hint = read_guidance(&host, remaining);
         let result = serde_json::json!({"host_observation":host,"untrusted_text":answer});
         let body = format!(
             "{}\n\n{result}\n\n{hint}",
@@ -824,17 +824,24 @@ fn completed_child_notice(
     }
 }
 
-const READ_GUIDANCE: &str = "A Child Read succeeded. If these unverified replies cover the request, combine them now. Reread only for gaps, conflicts or required checks.";
+const READ_GUIDANCE: &str = "Use this unverified reply for the part it covers. Do only the remaining work. Combine when ready. Skip duplicate Reads except for gaps, conflicts or required checks.";
 
-fn read_guidance(host: &serde_json::Value) -> &'static str {
-    // The Host alone binds the original tool-call position. Never infer
-    // assignment order from reply arrival or from the untrusted text.
-    match (host.get("call_in_batch").is_some(), host["path_in_assignment"] == true) {
-        (true, true) => "A Child Read succeeded. Use dispatch order (1-based). Combine sufficient unverified replies. Reread only for gaps, conflicts or required checks.",
-        (true, false) => "A Child Read succeeded. Match call_in_batch to dispatch order (1-based). Combine sufficient unverified replies directly. Reread only for gaps, conflicts or required checks.",
-        (false, true) => "A Child Read succeeded. Combine sufficient unverified replies. Reread only for gaps, conflicts or required checks.",
-        (false, false) => READ_GUIDANCE,
-    }
+fn read_guidance(host: &serde_json::Value, remaining: usize) -> String {
+    // Dispatch order comes from the Host, never the reply or its arrival time.
+    let order = if host.get("call_in_batch").is_some() {
+        "Use dispatch order (1-based). "
+    } else {
+        ""
+    };
+    // A pending sibling makes a final-answer suggestion premature. Zero also
+    // covers background delivery without a tracked wait. A reply may cover
+    // just one part of a split with the parent and remains unverified.
+    let next = if remaining > 0 {
+        "Keep this unverified reply for synthesis. Skip duplicate Reads except for gaps, conflicts or required checks."
+    } else {
+        READ_GUIDANCE
+    };
+    format!("A Child Read succeeded. {order}{next}")
 }
 
 fn child_resume_body(
@@ -997,7 +1004,7 @@ fn typed_child_notice(
         "intent":"inspect", "target":completion.child_session_id, "message":"result",
     });
     let hint = match (projection["view"].as_str(), projection["available"].as_bool(), read.as_ref()) {
-        (Some("typed_result"), Some(true), Some(host)) => read_guidance(host).into(),
+        (Some("typed_result"), Some(true), Some(host)) => read_guidance(host, remaining_children),
         (Some("typed_result"), Some(true), _) if projection["truncated"] == true =>
             "The head and tail are excerpts. To read the exact Child text, call SubAgent once with the inspect object above. If the tool output limit is too small, page view=result instead.".into(),
         (Some("planner_artifact"), Some(true), _) => format!(

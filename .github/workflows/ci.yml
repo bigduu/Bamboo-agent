@@ -47,8 +47,8 @@ permissions:
 # Feature PRs and exact dev diagnostics share the existing validation owners.
 # Main PRs perform only read-only promotion checks; newer inputs supersede older runs.
 concurrency:
-  group: ci-${{ github.event_name }}-${{ (github.event_name == 'workflow_dispatch' && inputs.snapshot_sha) || github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name }}-${{ (github.ref == 'refs/heads/dev' && inputs.warm_feature_caches && 'warm') || (github.event_name == 'workflow_dispatch' && inputs.snapshot_sha) || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'workflow_dispatch' || !inputs.warm_feature_caches }}
 
 env:
   CARGO_TERM_COLOR: always
@@ -76,9 +76,13 @@ env:
 jobs:
   validation-source:
     name: Validation Source
+    permissions:
+      actions: read
+      contents: read
     if: github.event_name != 'pull_request' || github.base_ref == 'dev'
     runs-on: ubuntu-latest
     outputs:
+      cache_writers: ${{ steps.cache_budget.outputs.writers }}
       full: ${{ steps.source.outputs.full }}
       feature: ${{ steps.source.outputs.feature }}
       docs_only: ${{ steps.scope.outputs.docs_only }}
@@ -119,6 +123,13 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
+      - name: Reserve space for native releases before warming CI
+        id: cache_budget
+        if: env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: node scripts/ci-cache-budget.cjs >> "$GITHUB_OUTPUT"
+
       - name: Check source documentation admission
         if: github.event_name == 'pull_request'
         env:
@@ -482,12 +493,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: swatinem/rust-cache@v2
         with:
-          # packages-3 reads the existing packages-0 dependency cache. Only packages-0 writes.
-          shared-key: bamboo-feature-configurations-${{ runner.os }}-${{ startsWith(matrix.shard, 'agent-') && 'agent' || startsWith(matrix.shard, 'server-') && 'server' || matrix.shard == 'packages-3' && 'packages-0' || matrix.shard }}${{ matrix.shard == 'agent-tests-3' && needs.validation-source.outputs.shell_sandbox == 'true' && '-jammy' || '' }}
+          shared-key: bamboo-feature-configurations-${{ runner.os }}-${{ startsWith(matrix.shard, 'agent-') && 'agent' || startsWith(matrix.shard, 'server-') && 'server' || 'packages-4' }}${{ matrix.shard == 'agent-tests-3' && needs.validation-source.outputs.shell_sandbox == 'true' && '-jammy' || '' }}
           workspaces: . -> target/feature-tests
           cache-workspace-crates: false
           # One writer per shared graph. The Shell probe has its own runner image and key.
-          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' && (contains(fromJSON('["agent-tests-0","server-settings","packages-0","packages-1","packages-2","packages-4"]'), matrix.shard) || (matrix.shard == 'agent-tests-3' && needs.validation-source.outputs.shell_sandbox == 'true')) }}
+          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' && contains(fromJSON(needs.validation-source.outputs.cache_writers || '[]'), matrix.shard) && (matrix.shard != 'agent-tests-3' || needs.validation-source.outputs.shell_sandbox == 'true') }}
       - name: Require exact feature source and committed frontend
         shell: bash
         run: |
@@ -615,7 +625,7 @@ jobs:
           shared-key: bamboo-arm64-frontend-${{ matrix.target }}
           workspaces: . -> target/arm64-feature
           cache-workspace-crates: false
-          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' && (matrix.target == 'aarch64-pc-windows-msvc' || matrix.target == 'aarch64-unknown-linux-gnu') }}
+          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' && contains(fromJSON(needs.validation-source.outputs.cache_writers || '[]'), matrix.target) }}
       - name: Verify native ARM64 host and exact feature source
         shell: bash
         run: |
@@ -795,12 +805,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 180
     env:
-      CARGO_BUILD_JOBS: '2'
       CARGO_INCREMENTAL: '0'
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target/grouped-default
-      CARGO_TERM_COLOR: never
+      CARGO_TARGET_DIR: ${{ github.workspace }}/target/feature-tests
       RUST_MIN_STACK: '8388608'
       # These native Host tests exercise API/runtime contracts, not frontend
       # packaging or publication. No frontend bytes are staged or substituted.
@@ -828,21 +836,25 @@ jobs:
         with:
           components: clippy
 
+      - name: Restore Server test dependencies
+        uses: swatinem/rust-cache@v2
+        with:
+          shared-key: bamboo-feature-configurations-${{ runner.os }}-server
+          workspaces: . -> target/feature-tests
+          cache-workspace-crates: false
+          save-if: false
+
       - name: Record actual compiler and build mode
+        env:
+          CARGO_BUILD_JOBS: '2'
+          CARGO_TERM_COLOR: never
         run: |
           set -euo pipefail
+          printf 'CARGO_BUILD_JOBS=%s\nCARGO_TERM_COLOR=%s\n' "$CARGO_BUILD_JOBS" "$CARGO_TERM_COLOR" >> "$GITHUB_ENV"
           rustc -vV | tee -a "$RUNNER_TEMP/observer-source.log"
           cargo -V | tee -a "$RUNNER_TEMP/observer-source.log"
           printf 'frontend=%s jobs=%s incremental=%s target=%s\n' "$BAMBOO_FRONTEND_BUILD_MODE" "$CARGO_BUILD_JOBS" "$CARGO_INCREMENTAL" "$CARGO_TARGET_DIR" | tee -a "$RUNNER_TEMP/observer-source.log"
           df -h .
-
-      - name: Reuse Observer test dependencies
-        uses: swatinem/rust-cache@v2
-        with:
-          shared-key: bamboo-ci-observer-api-tests-${{ runner.os }}
-          workspaces: . -> target/grouped-default
-          cache-workspace-crates: false
-          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' }}
 
       - name: Prepare verified Jiandu test plugin
         run: python3 scripts/install-jiandu-test-plugin.py
@@ -1259,7 +1271,7 @@ jobs:
         with:
           shared-key: bamboo-ci-msrv-1.97-${{ runner.os }}
           cache-workspace-crates: false
-          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' }}
+          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' && contains(fromJSON(needs.validation-source.outputs.cache_writers || '[]'), 'msrv') }}
 
       - name: Test MSRV graph audit
         run: python3 -m unittest discover -s scripts/tests -p 'test_*.py'
@@ -1331,8 +1343,6 @@ jobs:
       matrix:
         check: ${{ fromJSON(needs.validation-source.outputs.targeted_tests) }}
     env:
-      CARGO_BUILD_JOBS: ${{ (matrix.check == 'planner-lint' || matrix.check == 'observer-lint') && '2' || '1' }}
-      CARGO_TARGET_DIR: ${{ github.workspace }}/${{ matrix.check == 'release-cargo-isolation' && 'target' || 'target/grouped-default' }}
       BAMBOO_FRONTEND_BUILD_MODE: ${{ (matrix.check == 'observer-lint' || matrix.check == 'planner-lint') && 'api-only' || 'embedded' }}
     steps:
       - uses: actions/checkout@v7
@@ -1361,10 +1371,14 @@ jobs:
       - uses: swatinem/rust-cache@v2
         if: matrix.check != 'release-cargo-isolation'
         with:
-          shared-key: ${{ (matrix.check == 'planner-lint' || matrix.check == 'observer-lint') && 'bamboo-ci-api-only-check' || 'bamboo-ci-test' }}-${{ runner.os }}
-          workspaces: . -> target/grouped-default
+          shared-key: bamboo-ci-lint-${{ runner.os }}
           cache-workspace-crates: false
-          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' && matrix.check == 'planner-lint' }}
+          save-if: false
+
+      - name: Set Cargo parallelism after restoring Lint dependencies
+        env:
+          CARGO_BUILD_JOBS: ${{ (matrix.check == 'planner-lint' || matrix.check == 'observer-lint') && '2' || '1' }}
+        run: echo "CARGO_BUILD_JOBS=$CARGO_BUILD_JOBS" >> "$GITHUB_ENV"
 
       - name: Require plugin-only Jiandu memory in the production graph
         if: matrix.check == 'jiandu-registry'
@@ -1467,7 +1481,7 @@ jobs:
         with:
           shared-key: bamboo-ci-lint-${{ runner.os }}
           cache-workspace-crates: false
-          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' }}
+          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' && contains(fromJSON(needs.validation-source.outputs.cache_writers || '[]'), 'lint') }}
 
       - name: Run clippy
         run: |
