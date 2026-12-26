@@ -126,10 +126,15 @@ impl Review {
                 if outcome.status == "error"
                     && meta["child_status"] == "error"
                     && meta["child_session_id"] == outcome.child_session_id
-                    && outcome
+                    && (outcome
                         .error
                         .as_deref()
-                        .is_some_and(|e| e.contains(super::delivery::INVALID_REPORT))
+                        .is_some_and(|e| e.ends_with(super::delivery::INVALID_REPORT))
+                        || (meta["child_typed_result_included"] == true
+                            && meta["child_report_rejected"] == true
+                            && meta["child_completion_source_sha256"]
+                                .as_str()
+                                .is_some_and(super::result_projection::lowercase_sha256)))
                     && state.steps.iter().any(|step| {
                         step.source.is_none()
                             && step.actor.as_ref() == Some(&outcome.child_session_id)

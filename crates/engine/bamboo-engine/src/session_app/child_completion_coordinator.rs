@@ -1093,6 +1093,23 @@ fn typed_child_notice(
         "child_typed_result_included":true,
         "child_completion_source_sha256":child_completion_source_sha256(completion),
     }));
+    // The typed envelope intentionally omits raw errors. Carry a bounded
+    // reason only when it matches a sealed terminal failure so an assigned
+    // reviewer cannot leave its parent waiting for a result that cannot arrive.
+    if completion.status == "error"
+        && completion
+            .error
+            .as_deref()
+            .is_some_and(|e| e.ends_with(super::child_session::delivery::INVALID_REPORT))
+        && completion
+            .source
+            .as_ref()
+            .is_some_and(|s| s.matches_completion(completion))
+    {
+        if let Some(meta) = &mut message.metadata {
+            meta["child_report_rejected"] = serde_json::Value::Bool(true);
+        }
+    }
     message.never_compress = false;
     message
 }
@@ -7985,6 +8002,38 @@ mod tests {
             completed_at: child.updated_at,
             source: ChildCompletionSource::from_committed_session(child),
         }
+    }
+
+    #[test]
+    fn sealed_format_rejection_reaches_typed_reviews_without_raw_errors() {
+        let mut parent = Session::new("parent", "model");
+        parent.add_message(Message::user("Inspect the assigned input"));
+        let mut child = typed_test_child(&parent, "child", "prior");
+        child.set_last_run_status("error");
+        child.set_last_run_error(format!(
+            "Tool error: {}",
+            crate::session_app::child_session::delivery::INVALID_REPORT
+        ));
+        ChildCompletionSource::prepare(&mut child, "error-run", &Default::default());
+        let mut completion = typed_test_completion(&child);
+        let projection = unavailable_child_result("typed_result", "report_not_current_final");
+        let present = |c: &ChildCompletion| typed_child_resume_message(c, 0, &projection);
+        let message = present(&completion);
+        assert_eq!(message.metadata.unwrap()["child_report_rejected"], true);
+        assert!(!message.content.contains("team_report:"));
+        completion.error = Some("different".into());
+        assert!(present(&completion)
+            .metadata
+            .unwrap()
+            .get("child_report_rejected")
+            .is_none());
+        completion.source = None;
+        completion.error = child.last_run_error();
+        assert!(present(&completion)
+            .metadata
+            .unwrap()
+            .get("child_report_rejected")
+            .is_none());
     }
 
     #[test]
