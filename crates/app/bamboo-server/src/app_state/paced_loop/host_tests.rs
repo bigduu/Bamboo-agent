@@ -10,7 +10,9 @@ use bamboo_agent_core::tools::{FunctionCall, ToolCall, ToolSchema};
 use bamboo_agent_core::{Message, Role, Session};
 use bamboo_domain::session::inbox::{PACED_LOOP_INSTRUCTION, PACED_LOOP_SUBSYSTEM};
 use bamboo_domain::session::PACED_LOOP_OUTCOME_METADATA_KEY;
-use bamboo_domain::{ActorDirectoryEntry, AgentStatusState, PACED_LOOP_WAKEUP_TOOL_NAME};
+use bamboo_domain::{
+    ActorDirectoryEntry, AgentStatusState, CapabilityLoadingMode, PACED_LOOP_WAKEUP_TOOL_NAME,
+};
 use bamboo_llm::{Config, LLMChunk, LLMError, LLMProvider, LLMStream, ProviderRegistry};
 use chrono::TimeDelta;
 use serde_json::{json, Value};
@@ -38,6 +40,7 @@ fn saved_outcome(session: &Session) -> Value {
 #[derive(Default)]
 struct Probe {
     requests: Mutex<Vec<Vec<Message>>>,
+    mode: CapabilityLoadingMode,
     scripted_loop: bool,
     scripted_adaptive: bool,
     pause_loop: bool,
@@ -47,6 +50,10 @@ struct Probe {
 
 #[async_trait::async_trait]
 impl LLMProvider for Probe {
+    async fn capability_loading_mode(&self, _: &str, _: Option<&str>) -> CapabilityLoadingMode {
+        self.mode
+    }
+
     async fn chat_stream(
         &self,
         messages: &[Message],
@@ -164,6 +171,9 @@ impl LLMProvider for Probe {
             } else if let Some(latest) = latest {
                 let schema = schema.expect("native human turn should advertise session_loop");
                 assert!(schema.function.description.contains("current chat"));
+                if self.mode == CapabilityLoadingMode::StickyFallback {
+                    assert_eq!(tools.last().unwrap().function.name, "session_loop");
+                }
                 let (id, args) = match latest.content.as_str() {
                     ASK_START => (
                         "natural-start",
@@ -535,14 +545,22 @@ impl Fixture {
 
 #[actix_web::test]
 async fn host_paced_loop_accepts_only_the_current_natural_language_turn() {
-    for ultra in [false, true] {
-        assert_loop_accepts_only_the_current_natural_language_turn(ultra).await;
+    for (ultra, mode) in [
+        (false, CapabilityLoadingMode::LegacyFullCatalog),
+        (true, CapabilityLoadingMode::LegacyFullCatalog),
+        (false, CapabilityLoadingMode::StickyFallback),
+    ] {
+        assert_loop_accepts_only_the_current_natural_language_turn(ultra, mode).await;
     }
 }
 
-async fn assert_loop_accepts_only_the_current_natural_language_turn(ultra: bool) {
+async fn assert_loop_accepts_only_the_current_natural_language_turn(
+    ultra: bool,
+    mode: CapabilityLoadingMode,
+) {
     let fixture = Fixture::with_probe(
         Probe {
+            mode,
             scripted_loop: true,
             ..Probe::default()
         },
