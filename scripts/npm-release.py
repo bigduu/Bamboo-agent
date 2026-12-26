@@ -28,7 +28,8 @@ download_release_asset = release_proof.download_release_asset
 browser_spec = importlib.util.spec_from_file_location('bamboo_browser_release', ROOT / 'scripts/desktop-runtime-release.py')
 browser_release = importlib.util.module_from_spec(browser_spec)
 browser_spec.loader.exec_module(browser_release)
-LAUNCHER_FILES = {'LICENSE', 'README.md', MANIFEST, NPM_MANIFEST, browser_release.MANIFEST, 'bin/bamboo.cjs', 'targets.json', 'package.json', *HOST_FILES}
+NOTES = 'release-notes-v1.json'
+LAUNCHER_FILES = {NOTES, 'LICENSE', 'README.md', MANIFEST, NPM_MANIFEST, browser_release.MANIFEST, 'bin/bamboo.cjs', 'targets.json', 'package.json', *HOST_FILES}
 
 
 def sha256(data):
@@ -135,7 +136,27 @@ def package_browser(directory, platform, launcher, record, selection, download):
     write_metadata(directory, platform_metadata(platform, launcher, BROWSER_PACKAGE, [name, 'receipt.json']))
 
 
-def assemble(output, manifest_bytes, raw_host, executables, published_runtimes, download=download_release_asset):
+def release_notes(version, source, repository=ROOT):
+    # The workflow controller may be newer than the release. Never use HEAD.
+    def git(*args):
+        return subprocess.check_output(['git', '--no-replace-objects', *args],
+                                       cwd=repository, encoding='utf-8', errors='replace').strip()
+
+    assert re.fullmatch(release_proof.SHA, source)
+    assert git('rev-parse', '--is-shallow-repository') == 'false', 'Release notes require complete history'
+    tags = git('tag', '--merged', source, '--sort=-version:refname', '--list', 'v*').splitlines()
+    current = tuple(map(int, version.split('.')))
+    previous = next((tag for tag in tags if re.fullmatch(release_proof.VERSION, tag[1:])
+                     and tuple(map(int, tag[1:].split('.'))) < current), None)
+    span = f'refs/tags/{previous}..{source}' if previous else source
+    subjects = git('log', '--no-merges', '--max-count=64', '--format=%s', span, '--')
+    return {'schemaVersion': 1, 'packageName': PACKAGE, 'packageVersion': version,
+            'sourceRevision': source,
+            'changes': [line.strip()[:400] for line in subjects.splitlines() if line.strip()][:64]}
+
+
+def assemble(output, manifest_bytes, raw_host, executables, published_runtimes, download=download_release_asset,
+             *, repository=ROOT):
     runtime_bytes, browsers = published_runtimes
     manifest = json.loads(manifest_bytes)
     assert manifest['schemaVersion'] == 3 and re.fullmatch(release_proof.VERSION, manifest['version'])
@@ -159,6 +180,8 @@ def assemble(output, manifest_bytes, raw_host, executables, published_runtimes, 
     shutil.copyfile(ROOT / 'npm/README.md', launcher / 'README.md')
     shutil.copyfile(ROOT / 'npm/targets.json', launcher / 'targets.json')
     write_metadata(launcher, metadata)
+    notes = release_notes(manifest['version'], manifest['sourceRevision'], repository)
+    (launcher / NOTES).write_text(json.dumps(notes, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     (launcher / MANIFEST).write_bytes(manifest_bytes)
     (launcher / browser_release.MANIFEST).write_bytes(runtime_bytes)
     for path, data in files.items():

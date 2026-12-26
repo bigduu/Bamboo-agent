@@ -1927,6 +1927,13 @@ async fn warm_child_proofs_recheck_parent_payload_and_live_witnesses() {
     child.add_message(Message::user("c".repeat(128 * 1024)));
     f.save(&mut child, false).await.unwrap();
     f.save(&mut child, true).await.unwrap();
+    let proof =
+        child_actor_runtime::ChildActorWriteProof::new(f.a.sessions_dir.clone(), f.owner.clone())
+            .unwrap();
+    proof.check_owner().unwrap();
+    history_log::PREFIX_READS.set((0, 0));
+    proof.check_owner().unwrap();
+    assert_eq!(history_log::PREFIX_READS.get(), (0, 2));
     assert_eq!(
         f.seen.lock().unwrap().last().unwrap().messages[1].content,
         child.messages[1].content
@@ -1979,6 +1986,13 @@ async fn warm_child_proofs_recheck_parent_payload_and_live_witnesses() {
 
 #[tokio::test]
 async fn root_runtime_guard_publishes_complete_history_even_from_a_control_only_caller() {
+    struct Heartbeat;
+    #[async_trait::async_trait]
+    impl bamboo_domain::RootActorHeartbeat for Heartbeat {
+        async fn renew_if_due(&self) -> Result<(), bamboo_domain::ActorDirectoryError> {
+            Ok(())
+        }
+    }
     let f = Fixture::new().await;
     let mut root = f.a.load_session(ROOT).await.unwrap().unwrap();
     root.add_message(Message::user("r".repeat(1024 * 1024)));
@@ -1986,6 +2000,9 @@ async fn root_runtime_guard_publishes_complete_history_even_from_a_control_only_
     let owner = f.claim_root(&root).await;
     let path = f.a.sessions_dir.join(ROOT).join("session.json");
     let initial = std::fs::read(&path).unwrap();
+    let heartbeat: Arc<dyn bamboo_domain::RootActorHeartbeat> = Arc::new(Heartbeat);
+    let _registration =
+        f.a.register_root_heartbeat(&owner, Arc::downgrade(&heartbeat));
 
     // A runtime-only caller can omit Main history. Publication cannot.
     let runtime = root.clone_without_transcript();
@@ -1993,6 +2010,12 @@ async fn root_runtime_guard_publishes_complete_history_even_from_a_control_only_
         .await
         .unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), initial);
+    let proof = f.a.root_executions.main_for(&owner).unwrap();
+    assert!(proof.fields(&path).unwrap().messages.is_empty());
+    assert_eq!(
+        proof.snapshot(&path).unwrap().messages.len(),
+        root.messages.len()
+    );
     root.add_message(Message::assistant("new reply", None));
     f.a.save_root_actor_runtime(&owner, &root, false, f.publisher())
         .await
