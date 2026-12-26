@@ -185,6 +185,144 @@ async fn routing_contract_task_and_gold_reject_invalid_fast_without_dispatch() {
 }
 
 #[tokio::test]
+async fn stale_task_evaluation_after_same_batch_read_skips_dispatch() {
+    use crate::runtime::runner::{round_frame::RoundFrame, tool_execution};
+    use bamboo_agent_core::tools::{FunctionCall, ToolCall};
+    use serde_json::json;
+
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().canonicalize().unwrap();
+    let input = path.join("input");
+    std::fs::write(&input, "source evidence").unwrap();
+    let call = |name: &str, args: serde_json::Value| ToolCall {
+        id: name.to_owned(),
+        tool_type: "function".into(),
+        function: FunctionCall {
+            name: name.to_owned(),
+            arguments: args.to_string(),
+        },
+    };
+    let tools: Arc<dyn ToolExecutor> = Arc::new(bamboo_tools::BuiltinToolExecutor::new());
+    let schemas = tools.list_tools();
+    let effective = tool_execution::legacy_effective_callable_set(&schemas);
+    for read_first in [true, false] {
+        let context = RoutingContext::new(Some(false));
+        *context.providers["chat-a"].failure.lock().unwrap() = Some(Failure::Network);
+        let llm: Arc<dyn LLMProvider> = context.providers["chat-a"].clone();
+        let config = AgentLoopConfig {
+            permission_mode: Some(bamboo_domain::PermissionMode::BypassPermissions),
+            ..Default::default()
+        };
+        let mut session = Session::new("same-batch", "main-a");
+        session.set_workspace_path_meta(path.to_string_lossy().into_owned());
+        let mut state = super::tests::e2e_loop_state(&session.id);
+        let (tx, mut rx) = mpsc::channel(64);
+        let mut calls = [
+            call(
+                "Task",
+                json!({"tasks":[{"content":"Check the source", "status":"in_progress"}]}),
+            ),
+            call("Read", json!({"file_path":input})),
+        ];
+        if read_first {
+            calls.reverse();
+        }
+        let frame = RoundFrame {
+            model_name: "main-a",
+            session_id: "same-batch",
+            round_id: "r1",
+            turn: 0,
+            debug_enabled: false,
+            event_tx: &tx,
+            metrics_collector: None,
+            config: &config,
+            llm: &llm,
+            tools: &tools,
+        };
+        tool_execution::execute_round_tool_calls(tool_execution::RoundToolExecution {
+            tool_calls: &calls,
+            frame: &frame,
+            session: &mut session,
+            runtime_state: &mut state.runtime_state,
+            policy_guard: &mut tool_execution::ToolPolicyGuard::default(),
+            task_context: &mut state.task_context,
+            compression_model_name: None,
+            tool_schemas: &schemas,
+            effective_callable_set: &effective,
+        })
+        .await
+        .unwrap();
+        let ctx = state.task_context.as_ref().unwrap();
+        assert!(ctx.task_list_dirty);
+        assert!(session.task_list.as_ref().unwrap().items[0]
+            .evidence
+            .is_empty());
+        assert_eq!(ctx.items[0].evidence.is_empty(), read_first);
+        assert!(session
+            .messages
+            .iter()
+            .any(|m| m.role == Role::Tool && m.content.contains("source evidence")));
+        spawn_task_evaluation_if_needed(
+            0,
+            &session,
+            &tx,
+            &config,
+            &mut state,
+            llm,
+            CancellationToken::new(),
+        )
+        .unwrap();
+        finish_evaluations(&mut state).await;
+        assert_eq!(context.requests("chat-a").len(), usize::from(read_first));
+        let mut starts = 0;
+        while let Ok(event) = rx.try_recv() {
+            if matches!(event, AgentEvent::TaskEvaluationStarted { .. }) {
+                starts += 1;
+            }
+        }
+        assert_eq!(starts, usize::from(read_first));
+        assert!(!state.task_context.as_ref().unwrap().task_list_dirty);
+    }
+}
+
+#[tokio::test]
+async fn stale_task_evaluation_queued_before_same_version_replacement_skips_dispatch() {
+    let context = RoutingContext::new(Some(false));
+    *context.providers["chat-a"].failure.lock().unwrap() = Some(Failure::Network);
+    let llm: Arc<dyn LLMProvider> = context.providers["chat-a"].clone();
+    let mut session = RoutingContext::session();
+    let mut state = fixture(&mut session);
+    let (tx, _rx) = mpsc::channel(64);
+    for turn in 0..2 {
+        state.task_context.as_mut().unwrap().task_list_dirty = true;
+        spawn_task_evaluation_if_needed(
+            turn,
+            &session,
+            &tx,
+            &AgentLoopConfig::default(),
+            &mut state,
+            llm.clone(),
+            CancellationToken::new(),
+        )
+        .unwrap();
+    }
+    finish_evaluations(&mut state).await;
+    assert!(state.task_evaluation.queued_request.is_some());
+    session.task_list.as_mut().unwrap().items[0].description = "same-version replacement".into();
+    start_queued_task_evaluation_if_idle(
+        &mut state,
+        &session,
+        &tx,
+        llm,
+        CancellationToken::new(),
+        1,
+    );
+    finish_evaluations(&mut state).await;
+    assert!(state.task_evaluation.queued_request.is_none());
+    assert_eq!(context.requests("chat-a").len(), 1);
+}
+
+#[tokio::test]
 async fn routing_contract_queued_unmanaged_task_and_gold_keep_their_provider_model_pair() {
     for failure in [Failure::Auth, Failure::Quota, Failure::Network] {
         // RoutingContext uses an unmanaged registry and opaque SDK providers.
@@ -250,6 +388,7 @@ async fn routing_contract_queued_unmanaged_task_and_gold_keep_their_provider_mod
         finish_evaluations(&mut state).await;
         start_queued_task_evaluation_if_idle(
             &mut state,
+            &session,
             &tx,
             main.clone(),
             CancellationToken::new(),

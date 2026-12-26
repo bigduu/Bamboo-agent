@@ -2636,6 +2636,7 @@ async fn abort_in_flight_evaluations(
 
 fn start_queued_task_evaluation_if_idle(
     state: &mut LoopRunState,
+    session: &Session,
     event_tx: &mpsc::Sender<AgentEvent>,
     main_provider: Arc<dyn LLMProvider>,
     cancel_token: CancellationToken,
@@ -2647,6 +2648,13 @@ fn start_queued_task_evaluation_if_idle(
     let Some(queued) = state.task_evaluation.queued_request.take() else {
         return;
     };
+    if !queued
+        .request
+        .still_current(state.task_context.as_ref(), session)
+    {
+        tracing::debug!(session_id = %state.session_id, "Skipping stale queued task evaluation");
+        return;
+    }
     let eval_provider = state
         .auxiliary_models
         .fast_model_provider
@@ -4462,6 +4470,7 @@ async fn run_pipeline_inner(
             apply_completed_task_evaluation(session, event_tx, config, state).await;
             start_queued_task_evaluation_if_idle(
                 state,
+                session,
                 event_tx,
                 llm.clone(),
                 cancel_token.clone(),
@@ -4593,6 +4602,9 @@ async fn run_pipeline_inner(
         // Any intervening round breaks the streak, even one without tool calls.
         let previous_unloaded = last_unloaded.take();
         let standalone_discovery = correction.is_some();
+        // A completion or other new input may have resolved the dependency.
+        let child_batch_wait =
+            tool_policy_guard.take_child_batch_advice() && admitted_messages.is_empty();
         for message in admitted_messages {
             let Some(handle) =
                 tool_policy_guard.observe_background_exec_completion(&session.id, &message)
@@ -4761,6 +4773,11 @@ async fn run_pipeline_inner(
             super::super::session_setup::refresh_prompt_snapshot(session);
         }
         config.team_recheck = None;
+        // Observe eligible routes before deciding whether a planning receipt
+        // has renewed a target, even when the ready rows kept their IDs.
+        let tool_schemas = super::super::session_setup::capabilities::round_schemas(
+            session, config, tools.as_ref(),
+        ).await;
         if delivery_eligible && !standalone_discovery && !buffer_acceptance && !reporting_only
             && !delivery.private_reply && !delivery.pending() && session.pending_question.is_none()
         {
@@ -4768,12 +4785,9 @@ async fn run_pipeline_inner(
                 team_schedule = Default::default();
             }
             config.team_recheck = super::super::session_setup::capabilities::reconsider_team(
-                session, &mut team_schedule,
+                session, &mut team_schedule, &config.prior_team,
             );
         }
-        let tool_schemas = super::super::session_setup::capabilities::round_schemas(
-            session, config, tools.as_ref(),
-        ).await;
 
         if config.goal_loop_active() {
             let goal = crate::runtime::goal_state::ensure_goal_state(
@@ -4862,6 +4876,8 @@ async fn run_pipeline_inner(
             };
             let recovery_policy = RoundRecoveryPolicy {
                 desktop: None,
+                child_batch_wait: child_batch_wait && ordinary && delivery_eligible
+                    && !delivery.pending() && session.pending_question.is_none(),
                 observation_tools,
                 pending_observation,
                 acceptance: acceptance_stage,
