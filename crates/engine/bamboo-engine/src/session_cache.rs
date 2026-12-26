@@ -3,9 +3,10 @@
 
 use std::ops::Deref;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::watch;
 
-use arc_swap::ArcSwap;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use bamboo_agent_core::Session;
 use crossbeam_skiplist::SkipMap;
 
@@ -79,7 +80,73 @@ impl Deref for SessionRead {
 /// guard, a returned entry does not hold a shard lock while cloning a transcript.
 #[derive(Default)]
 pub struct SessionCacheMap {
-    entries: SkipMap<String, Arc<SessionSnapshot>>,
+    entries: SkipMap<String, Slot>,
+}
+
+enum Slot {
+    Published(Arc<SessionSnapshot>),
+    Backfill {
+        loaded: Instant,
+        state: ArcSwapOption<ReadBackfill>,
+    },
+}
+
+/// Only a cold Storage read can create a disposable slot. Once a writer,
+/// model watcher or other handle that can mutate the slot has acquired it,
+/// the normal runner lifecycle owns it. A sweep may only win this race once.
+struct ReadBackfill {
+    snapshot: Arc<SessionSnapshot>,
+    claimed: bool,
+}
+
+impl Slot {
+    fn read(&self) -> Option<SessionRead> {
+        match self {
+            Self::Published(snapshot) => Some(snapshot.read()),
+            Self::Backfill { state, .. } => Some(state.load().as_ref()?.snapshot.read()),
+        }
+    }
+
+    fn claim(&self) -> Option<Arc<SessionSnapshot>> {
+        match self {
+            Self::Published(snapshot) => Some(snapshot.clone()),
+            Self::Backfill { state, .. } => {
+                let observed = state.load();
+                let read = observed.as_ref()?;
+                if !read.claimed {
+                    // The only competing transitions are retirement (None)
+                    // or another claim of exactly this same snapshot.
+                    let claimed = ReadBackfill {
+                        snapshot: read.snapshot.clone(),
+                        claimed: true,
+                    };
+                    state
+                        .compare_and_swap(&observed, Some(Arc::new(claimed)))
+                        .as_ref()?;
+                }
+                Some(read.snapshot.clone())
+            }
+        }
+    }
+
+    fn retire(&self, min_age: Duration, protected: impl FnOnce() -> bool) -> bool {
+        let Self::Backfill { loaded, state } = self else {
+            return false;
+        };
+        if loaded.elapsed() < min_age {
+            return false;
+        }
+        let observed = state.load();
+        if observed.as_ref().is_none_or(|read| read.claimed) || protected() {
+            return false;
+        }
+        // Detach the heavy snapshot now. SkipMap may defer reclaiming an
+        // unlinked node until a much later epoch.
+        state
+            .compare_and_swap(&observed, None)
+            .as_ref()
+            .is_some_and(|prior| !prior.claimed)
+    }
 }
 
 pub struct SessionCacheEntry {
@@ -111,11 +178,22 @@ impl SessionCacheMap {
     pub fn insert(&self, id: String, snapshot: Arc<SessionSnapshot>) {
         // Keep the slot stable until eviction. A concurrent narrow update must
         // retry against this publication, not succeed on an orphaned old Arc.
-        let entry = self.entries.get_or_insert(id, snapshot.clone());
-        if !Arc::ptr_eq(entry.value(), &snapshot) {
+        let mut key = id;
+        let active = loop {
+            let entry = self
+                .entries
+                .get_or_insert(key, Slot::Published(snapshot.clone()));
+            if let Some(active) = entry.value().claim() {
+                break active;
+            }
+            // A sweep won. Help unlink that exact node, never a successor.
+            key = entry.key().clone();
+            entry.remove();
+        };
+        if !Arc::ptr_eq(&active, &snapshot) {
             let next = snapshot.session.load_full();
             let birth = next.created_at;
-            let previous = entry.value().session.rcu(|latest| {
+            let previous = active.session.rcu(|latest| {
                 if latest.created_at == birth
                     && latest.model_selection_revision() > next.model_selection_revision()
                 {
@@ -126,29 +204,67 @@ impl SessionCacheMap {
                     next.clone()
                 }
             });
-            entry
-                .value()
-                .publish_model_revision(previous.created_at != birth);
+            active.publish_model_revision(previous.created_at != birth);
         }
     }
 
+    pub(crate) fn backfill(&self, id: &str, session: &Session) {
+        // Never replace a live publication that arrived during the disk read.
+        self.entries
+            .get_or_insert_with(id.to_owned(), || Slot::Backfill {
+                loaded: Instant::now(),
+                state: ArcSwapOption::from(Some(Arc::new(ReadBackfill {
+                    snapshot: Arc::new(SessionSnapshot::new(session.clone())),
+                    claimed: false,
+                }))),
+            });
+    }
+
+    /// An immutable reader can finish on its version after eviction. No
+    /// mutable slot handle or watch escapes through this path.
+    pub(crate) fn read(&self, id: &str) -> Option<SessionRead> {
+        self.entries.get(id)?.value().read()
+    }
+
+    /// A detached value does not grant mutation rights to the underlying slot.
+    pub(crate) fn read_owned(&self, id: &str) -> Option<Session> {
+        self.read(id).map(|session| session.clone())
+    }
+
+    /// The host holds the runner and sender reservation guards while checking
+    /// ownership. Only unclaimed snapshots populated by cold reads can retire.
+    pub fn evict_read_backfills(
+        &self,
+        min_age: Duration,
+        protected: impl Fn(&str) -> bool,
+    ) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                entry.value().retire(min_age, || protected(entry.key())) && entry.remove()
+            })
+            .count()
+    }
+
     pub fn get(&self, id: &str) -> Option<SessionCacheEntry> {
-        self.entries.get(id).map(|entry| SessionCacheEntry {
+        let entry = self.entries.get(id)?;
+        Some(SessionCacheEntry {
             key: entry.key().clone(),
-            value: entry.value().clone(),
+            value: entry.value().claim()?,
         })
     }
 
     pub fn remove(&self, id: &str) -> Option<(String, Arc<SessionSnapshot>)> {
-        self.entries
-            .remove(id)
-            .map(|entry| (entry.key().clone(), entry.value().clone()))
+        let entry = self.entries.remove(id)?;
+        Some((entry.key().clone(), entry.value().claim()?))
     }
 
     pub fn iter(&self) -> impl Iterator<Item = SessionCacheEntry> + '_ {
-        self.entries.iter().map(|entry| SessionCacheEntry {
-            key: entry.key().clone(),
-            value: entry.value().clone(),
+        self.entries.iter().filter_map(|entry| {
+            Some(SessionCacheEntry {
+                key: entry.key().clone(),
+                value: entry.value().claim()?,
+            })
         })
     }
 
@@ -172,6 +288,90 @@ impl SessionCacheMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retiring_only_unowned_cold_reads_releases_the_payload_after_the_last_reader() {
+        let cache = SessionCacheMap::new();
+        for id in ["cold", "subscribed"] {
+            cache.backfill(id, &Session::new(id, "persisted"));
+        }
+        cache.insert(
+            "unsaved".into(),
+            Arc::new(SessionSnapshot::new(Session::new("unsaved", "live"))),
+        );
+        let reader = cache.read("cold").unwrap();
+        let version = Arc::downgrade(&reader.0);
+        assert_eq!(
+            cache.evict_read_backfills(Duration::from_secs(300), |_| false),
+            0
+        );
+        assert_eq!(
+            cache.evict_read_backfills(Duration::ZERO, |id| id == "subscribed"),
+            1
+        );
+        assert!(cache.read("cold").is_none());
+        assert_eq!(reader.model, "persisted");
+        drop(reader);
+        assert!(
+            version.upgrade().is_none(),
+            "SkipMap reclamation must not pin the transcript"
+        );
+        assert_eq!(cache.evict_read_backfills(Duration::ZERO, |_| false), 1);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.read("unsaved").unwrap().model, "live");
+    }
+
+    #[test]
+    fn cold_snapshots_keep_their_watchers_and_mutable_handles() {
+        let cache = SessionCacheMap::new();
+        let mut session = Session::new("watched", "first");
+        cache.backfill(&session.id, &session);
+        let changes = cache.get("watched").unwrap().model_selection_changes();
+        cache.backfill("held", &Session::new("held", "first"));
+        let held = cache.get("held").unwrap();
+        assert_eq!(cache.evict_read_backfills(Duration::ZERO, |_| false), 0);
+        held.update(|session| session.model = "second".into());
+        assert_eq!(cache.read("held").unwrap().model, "second");
+        session.model = "second".into();
+        session.advance_model_selection_revision();
+        let revision = session.model_selection_revision().unwrap();
+        cache.insert(session.id.clone(), Arc::new(SessionSnapshot::new(session)));
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(*changes.borrow(), revision);
+    }
+
+    #[test]
+    fn a_publication_during_the_sweep_wins_against_retirement_and_late_backfills() {
+        let cache = SessionCacheMap::new();
+        let cold = Session::new("race", "disk");
+        cache.backfill(&cold.id, &cold);
+        let released = cache.evict_read_backfills(Duration::ZERO, |id| {
+            // Publish between the sweep's first observation and its CAS.
+            cache.insert(
+                id.to_owned(),
+                Arc::new(SessionSnapshot::new(Session::new(id, "live"))),
+            );
+            false
+        });
+        assert_eq!(released, 0);
+        cache.backfill(&cold.id, &cold);
+        assert_eq!(cache.evict_read_backfills(Duration::ZERO, |_| false), 0);
+        assert_eq!(cache.read("race").unwrap().model, "live");
+    }
+
+    #[test]
+    fn a_publication_can_finish_unlinking_a_retired_node_without_losing_its_successor() {
+        let cache = SessionCacheMap::new();
+        cache.backfill("race", &Session::new("race", "disk"));
+        let old = cache.entries.get("race").unwrap();
+        assert!(old.value().retire(Duration::ZERO, || false));
+        cache.insert(
+            "race".into(),
+            Arc::new(SessionSnapshot::new(Session::new("race", "live"))),
+        );
+        assert!(!old.remove());
+        assert_eq!(cache.read("race").unwrap().model, "live");
+    }
 
     #[test]
     fn a_stale_publication_keeps_the_profile_observed_by_retrying_requests() {

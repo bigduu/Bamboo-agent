@@ -255,7 +255,7 @@ struct FaultyRootAdmissionStorage {
     fault: &'static str,
 }
 
-fn changed_generation(mut session: Session) -> Session {
+pub(super) fn changed_generation(mut session: Session) -> Session {
     session.conversation_reset = Some(bamboo_domain::ConversationResetState {
         schema_version: 1,
         conversation_revision: 1,
