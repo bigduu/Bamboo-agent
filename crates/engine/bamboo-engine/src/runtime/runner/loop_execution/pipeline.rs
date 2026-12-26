@@ -2636,6 +2636,7 @@ async fn abort_in_flight_evaluations(
 
 fn start_queued_task_evaluation_if_idle(
     state: &mut LoopRunState,
+    session: &Session,
     event_tx: &mpsc::Sender<AgentEvent>,
     main_provider: Arc<dyn LLMProvider>,
     cancel_token: CancellationToken,
@@ -2647,6 +2648,13 @@ fn start_queued_task_evaluation_if_idle(
     let Some(queued) = state.task_evaluation.queued_request.take() else {
         return;
     };
+    if !queued
+        .request
+        .still_current(state.task_context.as_ref(), session)
+    {
+        tracing::debug!(session_id = %state.session_id, "Skipping stale queued task evaluation");
+        return;
+    }
     let eval_provider = state
         .auxiliary_models
         .fast_model_provider
@@ -4462,6 +4470,7 @@ async fn run_pipeline_inner(
             apply_completed_task_evaluation(session, event_tx, config, state).await;
             start_queued_task_evaluation_if_idle(
                 state,
+                session,
                 event_tx,
                 llm.clone(),
                 cancel_token.clone(),
