@@ -1390,6 +1390,7 @@ async fn team_reassessment_is_optional_and_never_persisted() {
         config.team_recheck = crate::runtime::runner::session_setup::capabilities::reconsider_team(
             &session,
             &mut Default::default(),
+            &[],
         );
         let prepared_context = PreparedContext {
             messages: vec![Message::system("system"), session.messages[0].clone()],
