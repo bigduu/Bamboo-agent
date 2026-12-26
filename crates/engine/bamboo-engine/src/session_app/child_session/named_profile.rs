@@ -363,6 +363,18 @@ pub fn has_named_profile(session: &Session) -> bool {
     session.metadata.contains_key(NAMED_PROFILE_BINDING_KEY)
 }
 
+/// A reviewer tag in a chat message does not confer this role. Require the
+/// matching frozen inspection profile and its actual, inherited Read grant.
+pub(super) fn bound_read_reviewer(session: &Session) -> bool {
+    let Some(role) = session.subagent_type() else {
+        return false;
+    };
+    matches!(role.as_str(), "reviewer" | "independent-reviewer")
+        && read_binding(session).is_ok_and(|binding| {
+            binding.is_some_and(|b| b.name == role && b.tools.iter().any(|t| t == "Read"))
+        })
+}
+
 pub(crate) fn is_ticket_creator(session: &Session) -> bool {
     read_binding(session).is_ok_and(|binding| {
         binding.is_some_and(|binding| {
@@ -520,7 +532,22 @@ mod tests {
                 ),
             )
             .unwrap();
-            let child = bound(selected(&home, name, &parent), &parent);
+            let mut child = bound(selected(&home, name, &parent), &parent);
+            child.set_subagent_type(name.to_owned());
+            assert_eq!(bound_read_reviewer(&child), name != "explorer");
+            let mut wrong_role = child.clone();
+            wrong_role.set_subagent_type(
+                if name == "reviewer" {
+                    "independent-reviewer"
+                } else {
+                    "reviewer"
+                }
+                .to_owned(),
+            );
+            assert!(!bound_read_reviewer(&wrong_role));
+            let mut unbound = child.clone();
+            unbound.metadata.remove(NAMED_PROFILE_BINDING_KEY);
+            assert!(!bound_read_reviewer(&unbound));
             assert!(!read_binding(&child).unwrap().unwrap().read_only);
             assert_eq!(
                 named_profile_tool_names(&child).unwrap().unwrap(),
@@ -540,8 +567,26 @@ mod tests {
                     _ => changed.messages[0].content = "role removed".into(),
                 }
                 assert!(validate_named_profile(&changed).is_err());
+                assert!(!bound_read_reviewer(&changed));
             }
         }
+    }
+
+    #[test]
+    fn reviewer_without_a_frozen_read_grant_cannot_report_a_read() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        std::fs::create_dir(home.join("agents")).unwrap();
+        std::fs::write(
+            home.join("agents/reviewer.md"),
+            definition("reviewer", "tools:\n  allow: [Glob]\n  deny: [Read]"),
+        )
+        .unwrap();
+        let parent = Session::new("profile-parent", "parent-model");
+        let mut child = bound(selected(&home, "reviewer", &parent), &parent);
+        child.set_subagent_type("reviewer".to_owned());
+        assert!(validate_named_profile(&child).is_ok());
+        assert!(!bound_read_reviewer(&child));
     }
 
     #[test]

@@ -80,6 +80,7 @@ impl Review {
             intent::infer(input)?
         };
         let messages = &session.messages[start + 1..];
+        let require_validation = super::delivery::requires_full_read(session);
         let mut state = Self {
             plan,
             steps: Default::default(),
@@ -96,7 +97,7 @@ impl Review {
                     Some(ReviewReceipt::Dispatch(message, actor, follow)) => {
                         state.dispatch(&message, actor, follow)
                     }
-                    Some(ReviewReceipt::Wait(replies)) => {
+                    Some(ReviewReceipt::Wait(replies)) if !require_validation => {
                         // Inline wait results attest to the initial launches only.
                         for (actor, key) in replies {
                             if !state.reviewed() {
@@ -104,7 +105,9 @@ impl Review {
                             }
                         }
                     }
-                    None => {}
+                    // A wait result does not prove that the report was
+                    // validated. The admitted completion carries this fact.
+                    Some(ReviewReceipt::Wait(_)) | None => {}
                 }
                 continue;
             }
@@ -142,6 +145,19 @@ impl Review {
                 {
                     return Some(Err("team_review: required member failed report validation"));
                 }
+                if require_validation
+                    && outcome.status == "completed"
+                    && meta["child_session_id"] == outcome.child_session_id
+                    && meta["child_report_validated"] != true
+                    && state.steps.iter().any(|step| {
+                        step.source.is_none()
+                            && step.actor.as_ref() == Some(&outcome.child_session_id)
+                    })
+                {
+                    return Some(Err(
+                        "team_review: required report has no complete validated Read",
+                    ));
+                }
                 if outcome.status == "completed"
                     && meta["child_final_response_included"] == true
                     && meta["child_output_truncated"] != true
@@ -159,6 +175,14 @@ impl Review {
         }
         if state.inconsistent {
             return Some(Err("team_review: conflicting dispatch receipts"));
+        }
+        if require_validation
+            && state.finished()
+            && super::delivery::Delivery::current(session).is_none()
+        {
+            return Some(Err(
+                "team_review: incomplete or conflicting delivery receipts",
+            ));
         }
         Some(Ok(state))
     }

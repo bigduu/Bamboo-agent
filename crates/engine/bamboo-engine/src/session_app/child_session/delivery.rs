@@ -34,6 +34,82 @@ fn contract(parent: &Session) -> Option<Contract<'_>> {
     parse_contract(&parent.messages[request].content)
 }
 
+/// A compact template alone is not an instruction to change tools or
+/// require a complete local file. Keep explicit range and mixed work on the
+/// ordinary path, including later tasks on a reused worker.
+fn local_request(parent: &Session) -> Option<&str> {
+    let input = &parent.messages[team_review::intent::request(parent)?].content;
+    if !team_review::builtin_read_team(input) || parse_contract(input).is_none() {
+        return None;
+    }
+    let text = input.to_ascii_lowercase();
+    (![
+        "指定行",
+        "部分",
+        "前几",
+        "分页",
+        "分段",
+        "分块",
+        "行号",
+        "截取",
+        "抽样",
+        "team_board",
+        "session_message",
+        "ask_parent",
+        "workflow",
+        "工作流",
+        "看板",
+    ]
+    .iter()
+    .any(|v| text.contains(v))
+        && !PARTIAL_READ.is_match(input))
+    .then_some(input)
+}
+
+static PARTIAL_READ: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:第|前|后|末)\s*[0-9一二三四五六七八九十百千]+(?:\s*[-到至]\s*[0-9]+)?\s*[行页段]|\b(?:first|last|top|next)\s+\d+|\b(?:limit|offset|range|partial|sample|pages?)\b|\b(?:lines?|rows?)\s+\d+\b").unwrap()
+});
+
+pub(crate) fn requires_full_read(parent: &Session) -> bool {
+    local_request(parent).is_some()
+}
+
+/// Only a parent explicitly delegating all reads can use the dispatch-only
+/// projection. Expose the normal catalog again at a new request.
+pub(crate) fn dispatch_only(parent: &Session) -> bool {
+    let Some(text) = local_request(parent) else {
+        return false;
+    };
+    let lower = text.to_ascii_lowercase();
+    [
+        "你自己不要读",
+        "你不要读",
+        "父会话不要读",
+        "你只负责汇总",
+        "do not read the files yourself",
+        "do not read files yourself",
+        "only aggregate",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+        && ![
+            "task list",
+            "use task",
+            "任务列表",
+            "写入",
+            "保存到",
+            "save to",
+            "write to",
+            "run a command",
+            "use bash",
+            "ticket",
+            "计划模式",
+            "plan mode",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
+}
+
 fn parse_contract(input: &str) -> Option<Contract<'_>> {
     let mut templates = TEMPLATE.captures_iter(input);
     let found = templates.next()?;
@@ -96,6 +172,32 @@ fn letters_only(spec: &str, name: &str) -> bool {
         })
 }
 
+/// Match the basename as a complete token. A period at the end of a
+/// sentence is punctuation; a further extension is part of the filename.
+fn mentions_file(message: &str, name: &str) -> bool {
+    let token = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    message.match_indices(name).any(|(i, _)| {
+        let rest = &message[i + name.len()..];
+        !message[..i].ends_with(token)
+            && (!rest.starts_with(token)
+                || rest
+                    .strip_prefix('.')
+                    .is_some_and(|tail| tail.is_empty() || tail.starts_with(char::is_whitespace)))
+    })
+}
+
+pub(crate) fn assigned_local_read(parent: &Session, child: &Session) -> bool {
+    if !requires_full_read(parent)
+        || !super::result_projection::observable_member(parent, child)
+        || !child.host_run_matches_launch()
+        || child.has_runtime_wait()
+        || child.is_child_launch_cancelled(child.child_launch_generation())
+    {
+        return false;
+    }
+    assignment(parent, child, true).is_some()
+}
+
 pub(crate) const INVALID_REPORT: &str = "team_report: invalid or incomplete compact Read report";
 
 pub(crate) struct Report {
@@ -108,22 +210,27 @@ pub(crate) struct Report {
 
 impl Report {
     pub(crate) fn prepare(parent: &Session, child: &Session) -> Option<Self> {
-        let contract = contract(parent)?;
         let [.., request, receipt] = child.messages.as_slice() else {
             return None;
         };
         let path = read_path(parent, child, request, receipt, child.host_run_id()?)?;
-        let name = std::path::Path::new(&path).file_name()?.to_str()?;
-        let task = assignment(parent, child, true)?;
+        Self::for_file(
+            parent,
+            child,
+            &assignment(parent, child, true)?.message,
+            &path,
+        )
+    }
+
+    fn for_file(parent: &Session, child: &Session, task: &str, path: &str) -> Option<Self> {
+        let contract = contract(parent)?;
+        let name = std::path::Path::new(path).file_name()?.to_str()?;
         if name.len() > 128
             || !name.ends_with(contract.extension)
             || !name
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-            || !task
-                .message
-                .split(|c: char| !(c.is_ascii_alphanumeric() || "._-".contains(c)))
-                .any(|s| s == name)
+            || !mentions_file(task, name)
         {
             return None;
         }
@@ -137,6 +244,29 @@ impl Report {
                 .and_then(|s| s.latest_admitted_id())
                 .is_some(),
         })
+    }
+
+    // Recheck the sealed reply against the actual read and assignment.
+    // A plausible string or an untrusted receipt in a message is insufficient.
+    pub(super) fn validated_reply(
+        parent: &Session,
+        child: &Session,
+        task: &str,
+        path: &str,
+    ) -> bool {
+        let Some(reply) = child.messages.last() else {
+            return false;
+        };
+        let Some(meta) = reply.metadata.as_ref().and_then(|m| m.get("team_report")) else {
+            return false;
+        };
+        meta["raw_sha256"]
+            .as_str()
+            .is_some_and(super::result_projection::lowercase_sha256)
+            && Self::for_file(parent, child, task, path)
+                .and_then(|check| check.canonical(&reply.content))
+                .as_ref()
+                == Some(&reply.content)
     }
 
     pub(crate) fn hint(&self) -> String {
@@ -252,8 +382,8 @@ fn code(source: &str, body: &str) -> String {
 
 /// Append only at the original, sealed Read projection. A cut through the
 /// JSON (even at a plausible digit) removes the corresponding challenge.
-pub(crate) fn frame(parent: &Session, message: &mut Message) {
-    if contract(parent).is_none() {
+pub(crate) fn frame(parent: &Session, message: &mut Message, validated: bool) {
+    if contract(parent).is_none() || (!validated && requires_full_read(parent)) {
         return;
     }
     let Some(meta) = message.metadata.as_ref() else {
@@ -267,6 +397,11 @@ pub(crate) fn frame(parent: &Session, message: &mut Message) {
     };
     let token = code(&key, &message.content);
     message.content.push_str(&format!("{RECEIPT}{token}"));
+    if validated {
+        if let Some(metadata) = message.metadata.as_mut() {
+            metadata["child_report_validated"] = json!(true);
+        }
+    }
 }
 
 #[derive(PartialEq)]
@@ -285,6 +420,7 @@ impl Frame {
             || meta["child_status"] != "completed"
             || meta["child_final_response_included"] != true
             || meta["child_output_truncated"] == true
+            || (meta["child_report_validated"] != true && requires_full_read(parent))
             || message.compressed
             || message.compression_level != 0
             || message.compressed_by_event_id.is_some()
@@ -532,6 +668,50 @@ mod tests {
             followup: false,
             letters_only: false,
         }
+    }
+
+    #[test]
+    fn basename_matches_sentence_punctuation_not_other_files() {
+        for s in [
+            "check out/a.csv. Then stop",
+            "a.csv.",
+            "只读a.csv。",
+            "`a.csv`",
+        ] {
+            assert!(mentions_file(s, "a.csv"), "{s}");
+        }
+        for s in [
+            "ba.csv",
+            "a.csv.old",
+            "a.csv2",
+            ".a.csv",
+            "a.csv..",
+            "z-a.csv",
+        ] {
+            assert!(!mentions_file(s, "a.csv"), "{s}");
+        }
+    }
+
+    #[test]
+    fn verify_committed_report_needs_marker_assignment_and_canonical_text() {
+        let mut parent = Session::new("parent", "model");
+        parent.add_message(Message::user("Use two agents in parallel via SubAgent, use only Read on local files, then wait. Reply in one line NOTE=<filename>.log:<result> with one integer."));
+        let mut child = Session::new_child_of("child", &parent, "model", "Child");
+        let reply = "NOTE=data.log:23";
+        child.add_message(Message::assistant(reply, None));
+        let valid = |who: &Session, task: &str| {
+            Report::validated_reply(&parent, who, task, "/workspace/data.log")
+        };
+        assert!(!valid(&child, "read data.log"));
+        let (_, proof) = Report::for_file(&parent, &child, "read data.log", "data.log")
+            .unwrap()
+            .validate(reply, false)
+            .unwrap();
+        child.messages.last_mut().unwrap().metadata = Some(json!({"team_report":proof}));
+        assert!(valid(&child, "read data.log"));
+        assert!(!valid(&child, "read other.log"));
+        child.messages.last_mut().unwrap().content = "NOTE=wrong.log:23".into();
+        assert!(!valid(&child, "read data.log"));
     }
 
     #[test]

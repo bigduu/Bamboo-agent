@@ -53,11 +53,15 @@ pub(crate) fn observable_member(parent: &Session, child: &Session) -> bool {
             .supervisor_management
             .as_ref()
             .is_some_and(|s| s.classifies_observer(parent, child))
-        && matches!(
-            child.subagent_type().as_deref(),
-            Some("worker" | "explorer")
-        )
-        && super::named_profile::validate_named_profile(child).is_ok()
+        && match child.subagent_type().as_deref() {
+            Some("worker" | "explorer") => {
+                super::named_profile::validate_named_profile(child).is_ok()
+            }
+            _ => {
+                super::named_profile::bound_read_reviewer(child)
+                    && super::delivery::requires_full_read(parent)
+            }
+        }
         && ordinary_result_contract(child)
         && !child
             .metadata
@@ -168,6 +172,9 @@ pub(crate) fn read_observation(
     let path = read_before_answer(parent, child, source)?;
     let mut evidence = json!({"read_succeeded":true});
     if let Some(assignment) = super::terminal_wait::read_assignment(parent, child) {
+        if super::delivery::Report::validated_reply(parent, child, &assignment.message, &path) {
+            evidence["report_validated"] = json!(true);
+        }
         if let Some((index, total)) = assignment.position {
             evidence["call_in_batch"] = json!(index);
             evidence["batch_size"] = json!(total);

@@ -1,12 +1,14 @@
 //! Provisional replies use the existing acceptance buffer. Check only public
 //! compact team turns, leaving the normal output-limit recovery path first.
 use crate::runtime::config::AgentLoopConfig;
-use crate::session_app::child_session::delivery::{Delivery, Report, INVALID_REPORT};
+use crate::session_app::child_session::delivery::{self, Delivery, Report, INVALID_REPORT};
+use bamboo_agent_core::tools::ToolSchema;
 use bamboo_domain::{Role, Session};
 use serde_json::{json, Value};
 
 pub(super) enum TeamCheck {
-    Member(Report),
+    NeedRead { repeat: bool },
+    Member { report: Report, local: bool },
     Parent(Delivery),
     // Only the immediate response to a successful result query. The frames
     // rode on an existing tool round. No draft has been rejected yet.
@@ -29,16 +31,20 @@ impl TeamCheck {
             }
             return Some(Self::Parent(check));
         }
-        // Avoid a parent snapshot on unrelated tool turns, managed workers,
-        // failed Reads and calls without a directly assigned file.
-        let receipt = session.messages.last()?;
-        if receipt.role != Role::Tool
-            || receipt.tool_success != Some(true)
-            || receipt.metadata.as_ref()?["tool_name"] != "Read"
+        // A compact member has just received a task or completed a Read.
+        // A range result must never be promoted to a complete activation.
+        let last = session.messages.last()?;
+        let read = last.role == Role::Tool
+            && last.tool_success == Some(true)
+            && last
+                .metadata
+                .as_ref()
+                .is_some_and(|m| m["tool_name"] == "Read");
+        if (!read && last.role != Role::User)
             || session.metadata.get("assignment_prompt")?.len() > 64 * 1024
             || !matches!(
                 session.subagent_type().as_deref(),
-                Some("worker" | "explorer")
+                Some("worker" | "explorer" | "reviewer" | "independent-reviewer")
             )
             || config.loop_control.is_some()
             || config.effective_counted_loop().is_some()
@@ -50,15 +56,37 @@ impl TeamCheck {
         }
         let id = session.parent_session_id.as_deref()?;
         let parent = config.storage.as_ref()?.load_session(id).await.ok()??;
-        Report::prepare(&parent, session).map(Self::Member)
+        if read {
+            if let Some(report) = Report::prepare(&parent, session) {
+                return Some(Self::Member {
+                    report,
+                    local: delivery::requires_full_read(&parent),
+                });
+            }
+        }
+        delivery::assigned_local_read(&parent, session).then_some(Self::NeedRead { repeat: read })
+    }
+
+    /// One corrective full Read per assignment. A second successful tool
+    /// result without proof (e.g. another range or a clipped file) cannot
+    /// be repaired by polling, nor by accepting a plausible-looking draft.
+    pub(super) fn exhausted(&self, session: &Session) -> bool {
+        matches!(self, Self::NeedRead { repeat: true })
+            && matches!(session.messages.as_slice(), [.., previous, request, _]
+                if previous.role == Role::Tool
+                    && previous.tool_success == Some(true)
+                    && previous.metadata.as_ref().is_some_and(|m| m["tool_name"] == "Read")
+                    && request.role == Role::Assistant)
     }
 
     pub(super) fn hint(&self, retried: bool) -> String {
         match self {
-            Self::Member(report) if retried => {
+            Self::NeedRead { repeat: true } => "No complete receipt. Call Read once on the assigned file from the start, with file_path only. Omit limit and offset. Do not answer from fragments.".into(),
+            Self::NeedRead { repeat: false } => "Read the assigned file now with file_path only. Omit limit and offset. Then use the requested one-line format.".into(),
+            Self::Member { report, .. } if retried => {
                 format!("Invalid format. Start with the exact prefix below. Use the successful Read and omit task tags, prose and markup. {}", report.hint())
             }
-            Self::Member(report) => report.hint(),
+            Self::Member { report, .. } => report.hint(),
             Self::Parent(check) => check.hint(),
             Self::WithQuery(check) => format!(
                 "Your tool query is complete. Copy each distinct code from the Host redeliveries into the private ACK line before the answer. {}", check.hint()
@@ -76,7 +104,8 @@ impl TeamCheck {
             return None;
         }
         match self {
-            Self::Member(report) => {
+            Self::NeedRead { .. } => None,
+            Self::Member { report, .. } => {
                 let (text, proof) = report.validate(draft, retried)?;
                 Some((text, json!({"team_report":proof})))
             }
@@ -90,7 +119,7 @@ impl TeamCheck {
 
     pub(super) fn error(&self) -> &'static str {
         match self {
-            Self::Member(_) => INVALID_REPORT,
+            Self::Member { .. } | Self::NeedRead { .. } => INVALID_REPORT,
             Self::Parent(_) | Self::WithQuery(_) => {
                 "team_delivery: missing or invalid result receipts"
             }
@@ -109,7 +138,7 @@ impl TeamCheck {
             return None;
         }
         match self {
-            Self::Member(_) => {}
+            Self::Member { .. } | Self::NeedRead { .. } => {}
             Self::Parent(_) | Self::WithQuery(_) if !parent_can_extend => return None,
             Self::Parent(check) => reissue(check, session, config, draft).await?,
             // The query already carried the complete frames. Only ask for
@@ -119,6 +148,40 @@ impl TeamCheck {
         *retried = true;
         Some(())
     }
+}
+
+/// Shrink only the provider-facing catalog for this turn. Honor disabled
+/// tools, explicit skill selections, and the executor's original schemas.
+/// Neither the session's grants nor the parent assignment are rewritten.
+pub(super) fn narrow_catalog(
+    session: &Session,
+    config: &AgentLoopConfig,
+    check: Option<&TeamCheck>,
+    dispatch: bool,
+    schemas: &mut Vec<ToolSchema>,
+) {
+    let name = match check {
+        Some(TeamCheck::NeedRead { .. } | TeamCheck::Member { local: true, .. }) => "Read",
+        _ if dispatch && delivery::dispatch_only(session) => "SubAgent",
+        _ => return,
+    };
+    if config.capability_observations.project_worker
+        || config.ticket_worker_plan.is_some()
+        || config
+            .selected_skill_ids
+            .as_ref()
+            .is_some_and(|ids| !ids.is_empty())
+        || session.metadata.contains_key("selected_skill_ids")
+        || session
+            .metadata
+            .contains_key(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
+        || super::super::round_lifecycle::required_tool_for_session(session).is_some()
+        || !session.allows_model_tool_execution(name)
+        || !schemas.iter().any(|s| s.function.name == name)
+    {
+        return;
+    }
+    schemas.retain(|s| s.function.name == name);
 }
 
 async fn reissue(
@@ -141,4 +204,85 @@ async fn reissue(
         session.add_message(m);
     }
     Some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bamboo_agent_core::tools::FunctionSchema;
+
+    fn schema(name: &str) -> ToolSchema {
+        ToolSchema {
+            schema_type: "function".into(),
+            function: FunctionSchema {
+                name: name.into(),
+                description: "custom, preserved".into(),
+                parameters: json!({"type":"object","required":["file_path"]}),
+            },
+        }
+    }
+
+    #[test]
+    fn scoped_catalog_never_adds_a_tool_or_edits_its_rules() {
+        let child = Session::new_child("member", "parent", "model", "Member");
+        let check = TeamCheck::NeedRead { repeat: false };
+        let config = AgentLoopConfig::default();
+        let mut available = vec![schema("Task"), schema("Read"), schema("Write")];
+        let original = serde_json::to_value(&available[1]).unwrap();
+        narrow_catalog(&child, &config, Some(&check), false, &mut available);
+        assert_eq!(available.len(), 1);
+        assert_eq!(serde_json::to_value(&available[0]).unwrap(), original);
+
+        let mut missing = vec![schema("Task")];
+        narrow_catalog(&child, &config, Some(&check), false, &mut missing);
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].function.name, "Task");
+        assert!(check.validate("unverified", false, false).is_none());
+    }
+
+    #[test]
+    fn only_one_repair_read_belongs_to_this_assignment() {
+        use bamboo_domain::Message;
+        let mut child = Session::new_child("member", "parent", "model", "Member");
+        let mut receipt = Message::tool_result("call", "fragment");
+        receipt.metadata = Some(json!({"tool_name":"Read", "success":true}));
+        let check = TeamCheck::NeedRead { repeat: true };
+        child.add_message(Message::user("first task"));
+        child.add_message(Message::assistant("", None));
+        child.add_message(receipt.clone());
+        assert!(!check.exhausted(&child));
+        let mut repeated = child.clone();
+        repeated.add_message(Message::assistant("", None));
+        repeated.add_message(receipt.clone());
+        assert!(check.exhausted(&repeated));
+        child.add_message(Message::user("new task"));
+        child.add_message(Message::assistant("", None));
+        child.add_message(receipt);
+        assert!(!check.exhausted(&child));
+    }
+
+    #[test]
+    fn separate_task_or_active_skill_recovers_ordinary_catalog() {
+        let mut parent = Session::new("parent", "model");
+        parent.add_message(bamboo_domain::Message::user(
+            "Use two agents in parallel via SubAgent, use only Read on local files, then wait. Do not read files yourself. Reply in one line DATA=<filename>.log:<result> with one integer.",
+        ));
+        let config = AgentLoopConfig::default();
+        let surface = |s: &Session| {
+            let mut available = vec![schema("Read"), schema("SubAgent")];
+            narrow_catalog(s, &config, None, true, &mut available);
+            available
+                .into_iter()
+                .map(|s| s.function.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(surface(&parent), ["SubAgent"]);
+        let mut selected = parent.clone();
+        selected
+            .metadata
+            .insert("selected_skill_ids".into(), "explicit".into());
+        assert_eq!(surface(&selected), ["Read", "SubAgent"]);
+        parent.add_message(bamboo_domain::Message::user("Read another file yourself"));
+        assert_eq!(surface(&parent), ["Read", "SubAgent"]);
+    }
 }

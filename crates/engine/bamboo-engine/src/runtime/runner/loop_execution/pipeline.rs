@@ -4724,6 +4724,9 @@ async fn run_pipeline_inner(
             } else {
                 None
             };
+        if let Some(check) = team_check.as_ref().filter(|c| c.exhausted(session)) {
+            return Err(AgentError::Tool(check.error().into()));
+        }
         let acceptance_stage = if pending_review.is_some() || team_check.is_some() {
             AcceptanceStage::Buffer
         } else {
@@ -4873,9 +4876,12 @@ async fn run_pipeline_inner(
                 session, &mut team_schedule,
             );
         }
-        let tool_schemas = super::super::session_setup::capabilities::round_schemas(
+        let mut tool_schemas = super::super::session_setup::capabilities::round_schemas(
             session, config, tools.as_ref(),
         ).await;
+        super::team_check::narrow_catalog(
+            session, config, team_check.as_ref(), delivery_eligible && check_team, &mut tool_schemas,
+        );
 
         if config.goal_loop_active() {
             let goal = crate::runtime::goal_state::ensure_goal_state(

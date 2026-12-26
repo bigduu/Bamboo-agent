@@ -845,10 +845,10 @@ fn completed_child_notice(
                 && value["truncated"] != true
                 && value["child_text"].as_str() == answer
         });
-        let framed = evidence.is_some();
+        let checked = evidence.as_ref().map(|v| v["report_validated"] == true);
         let mut message = typed_child_notice(completion, remaining, value, evidence);
-        if framed {
-            super::child_session::delivery::frame(parent, &mut message);
+        if let Some(validated) = checked {
+            super::child_session::delivery::frame(parent, &mut message, validated);
         }
         return message;
     }
@@ -862,7 +862,11 @@ fn completed_child_notice(
             child_resume_body(completion, remaining, None)
         );
         let mut message = plain_child_notice(completion, body, true);
-        super::child_session::delivery::frame(parent, &mut message);
+        super::child_session::delivery::frame(
+            parent,
+            &mut message,
+            host["report_validated"] == true,
+        );
         message
     } else {
         runtime_resume_message(completion, remaining, answer)

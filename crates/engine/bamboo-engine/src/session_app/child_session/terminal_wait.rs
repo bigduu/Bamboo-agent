@@ -93,10 +93,36 @@ fn admitted_assignment(
     } else {
         child.messages.split_last()?.1
     };
-    let [.., input, request, _] = history else {
-        return None;
-    };
-    if input.id != id.as_str() || !complete(input) {
+    // A range Read can be followed by a complete Read during the same
+    // assignment. Walk back only across adjacent, matched Read exchanges.
+    // Never use an older inbox item across steering or a different tool.
+    let mut tail = history;
+    let mut count = 0;
+    while let [rest @ .., request, receipt] = tail {
+        if receipt.id == id.as_str() {
+            break;
+        }
+        let Some([call]) = request.tool_calls.as_deref() else {
+            return None;
+        };
+        if count >= 2
+            || (count > 0 && !super::delivery::requires_full_read(parent))
+            || request.role != Role::Assistant
+            || call.function.name != "Read"
+            || call.id.is_empty()
+            || receipt.role != Role::Tool
+            || receipt.tool_call_id.as_ref() != Some(&call.id)
+            || !complete(request)
+            || !complete(receipt)
+            || request.created_at > receipt.created_at
+        {
+            return None;
+        }
+        count += 1;
+        tail = rest;
+    }
+    let input = tail.last()?;
+    if (!before_answer && count == 0) || input.id != id.as_str() || !complete(input) {
         return None;
     }
     let peer: SessionMessageEnvelope =
@@ -105,7 +131,9 @@ fn admitted_assignment(
         || !matches!(&peer.source, SessionMessageSource::Session { session_id } if session_id == &parent.id)
         || peer.target_session_id != child.id
         || peer.thread_id.is_some()
-        || peer.created_at > request.created_at
+        || history[tail.len()..]
+            .iter()
+            .any(|m| m.created_at < peer.created_at)
         || !bamboo_domain::is_matching_session_message(input, &peer)
         || !matches!(&peer.body, SessionMessageBody::Content(body) if body.text == input.content && body.parts.is_empty() && body.skill_request.is_none())
     {

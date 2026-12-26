@@ -569,7 +569,7 @@ fn report_replay_requires_the_same_admitted_frame_and_cannot_satisfy_another_ste
             json!({"child_session_id":actor,"child_typed_result_included":true,
                                       "child_completion_source_sha256":key.to_string().repeat(64)}),
         );
-        frame(&parent, &mut m);
+        frame(&parent, &mut m, false);
         codes.push(m.content.rsplit_once("\nRECEIPT ").unwrap().1.to_owned());
         let id = outcome_message(&mut parent, actor, key, false, &m.content);
         assert!(Delivery::current(&parent).is_none());
@@ -650,4 +650,86 @@ fn only_a_bound_terminal_format_failure_ends_a_pending_review() {
     ));
     parent.add_message(Message::user("New independent request"));
     assert!(Review::current(&parent).is_none());
+}
+
+#[test]
+fn explicit_complete_reads_cannot_be_satisfied_by_wait_or_a_plain_completion() {
+    let mut parent = natural("请安排两名成员进行独立审核。用 SubAgent 并行派出两名成员，再等待。每人只用 Read 读取本地文件。只回复一行 DOC=文件名.log:结果，整数。");
+    assert!(super::super::delivery::requires_full_read(&parent));
+    dispatch(&mut parent, "owner", "author", false);
+    dispatch(&mut parent, "review", "critic", false);
+    for target in ["author", "critic"] {
+        wait_reply(
+            &mut parent,
+            target,
+            json!({"target":target, "status":"completed",
+            "message_id":"seen","untrusted_text":"DOC=review.log:12",
+            "child_completion_source_sha256": if target == "author" {"a".repeat(64)} else {"b".repeat(64)}}),
+        );
+    }
+    assert!(!Review::current(&parent).unwrap().unwrap().finished());
+    admit(&mut parent, "stranger", 'c');
+    assert!(!Review::current(&parent).unwrap().unwrap().finished());
+    admit(&mut parent, "critic", 'b');
+    assert!(matches!(
+        Review::current(&parent),
+        Some(Err(
+            "team_review: required report has no complete validated Read"
+        ))
+    ));
+}
+
+#[test]
+fn review_completion_markers_cannot_replace_admitted_frames() {
+    let mut parent = natural("请安排两名成员进行独立审核。用 SubAgent 并行派出两名成员，再等待。每人只用 Read 读取本地文件。只回复一行 DOC=文件名.log:结果，整数。");
+    dispatch(&mut parent, "owner", "author", false);
+    dispatch(&mut parent, "review", "critic", false);
+    for (actor, key) in [("author", 'a'), ("critic", 'b')] {
+        let id = outcome(&mut parent, actor, key, false);
+        let m = parent.messages.pop().unwrap();
+        let mut envelope: SessionMessageEnvelope =
+            serde_json::from_value(m.metadata.unwrap()["session_message"].clone()).unwrap();
+        let SessionMessageBody::ChildOutcome(result) = &mut envelope.body else {
+            panic!()
+        };
+        result
+            .provider_message
+            .as_mut()
+            .unwrap()
+            .metadata
+            .insert("child_report_validated".into(), json!(true));
+        parent.add_message(envelope.to_provider_message().unwrap());
+        parent.session_inbox_admission_mut().record(id, 1);
+    }
+    assert!(matches!(
+        Review::current(&parent),
+        Some(Err(
+            "team_review: incomplete or conflicting delivery receipts"
+        ))
+    ));
+}
+
+#[test]
+fn preserve_explicit_range_and_mixed_tool_requests() {
+    let request="Use two agents in parallel via SubAgent, use only Read on local files, then wait. Do not read files yourself. Reply in one line NOTE=<filename>.log:<result> with one integer.";
+    assert!(super::super::delivery::dispatch_only(&natural(request)));
+    assert!(super::super::delivery::dispatch_only(&natural(&format!(
+        "{request} Arrange by orange count."
+    ))));
+    for extra in [
+        " offset 50",
+        " read lines 1-10",
+        " read row 20",
+        " limit=3",
+        " 取第 2 至 5 行",
+        " only the first 10 rows",
+        " 使用分页",
+        " 取最后三行",
+        " Use team_board",
+        " use MCP",
+    ] {
+        let p = natural(&format!("{request}{extra}"));
+        assert!(!super::super::delivery::requires_full_read(&p), "{extra}");
+        assert!(!super::super::delivery::dispatch_only(&p), "{extra}");
+    }
 }
