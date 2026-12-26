@@ -78,13 +78,7 @@ impl ApprovalDeadlines {
             }) else {
                 return Ok(());
             };
-            if state
-                .session_store
-                .claim_permission_notice(id, &occurrence, None)
-                .await?
-            {
-                publish(state, id, &occurrence, true).await;
-            }
+            notify_committed_timeout(state, id, &occurrence).await;
             super::submit::recover_committed_once_response(
                 &web::Data::from(Arc::clone(state)),
                 &session,
@@ -139,13 +133,7 @@ impl ApprovalDeadlines {
             if !status.is_success() {
                 // The denial may have committed before resume failed. The next
                 // tick can retry its exact handoff without another decision.
-                if state
-                    .session_store
-                    .claim_permission_notice(id, &occurrence, None)
-                    .await?
-                {
-                    publish(state, id, &occurrence, true).await;
-                }
+                notify_committed_timeout(state, id, &occurrence).await;
                 anyhow::bail!("Unconfirmed timeout response ({status})");
             }
         } else {
@@ -163,6 +151,26 @@ impl ApprovalDeadlines {
         }
         publish(state, id, &occurrence, expired).await;
         Ok(())
+    }
+}
+
+// A failed reminder record can suppress a duplicate notification, but it
+// must never prevent the independently fenced response handoff.
+async fn notify_committed_timeout(
+    state: &AppState,
+    id: &str,
+    occurrence: &bamboo_domain::ResponseOccurrence,
+) {
+    match state
+        .session_store
+        .claim_permission_notice(id, occurrence, None)
+        .await
+    {
+        Ok(true) => publish(state, id, occurrence, true).await,
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(session_id = %id, %error, "Could not confirm approval notification")
+        }
     }
 }
 

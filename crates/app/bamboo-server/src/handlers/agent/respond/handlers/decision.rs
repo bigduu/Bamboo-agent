@@ -1494,6 +1494,14 @@ mod tests {
         host.shutdown().await;
         drop(host);
 
+        // A damaged notification record cannot veto a committed handoff.
+        let record = home
+            .path()
+            .join("sessions")
+            .join(id)
+            .join("permission-reminder");
+        assert!(record.is_file());
+        std::fs::write(record, [0u8; 129]).unwrap();
         let host = decision_test_host(home.path()).await.into_inner();
         host.session_store
             .refresh_session_list_snapshot()
