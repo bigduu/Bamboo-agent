@@ -464,6 +464,15 @@ fn apply_pending_response(
     session
         .check_execution_compatibility()
         .map_err(|error| RespondError::InvalidResponse(error.to_string()))?;
+    // Connect and automatic answers can reach this common path without
+    // the HTTP permission endpoint. A timed-out approval needs a typed denial.
+    if permission_receipt.is_none()
+        && bamboo_orchestration::managed_session::approval_handoff::expired(session, Utc::now())
+    {
+        return Err(RespondError::InvalidResponse(
+            "Tool approval expired".into(),
+        ));
+    }
     let pending = session
         .pending_question
         .take()

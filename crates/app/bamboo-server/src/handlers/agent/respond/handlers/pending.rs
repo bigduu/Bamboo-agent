@@ -550,6 +550,10 @@ pub(crate) fn capture_approval_handoff(
 
     let snapshot = state.permission_section.snapshot();
     let enabled_since = snapshot.data.supervisor_approval_handoff_since?;
+    if bamboo_orchestration::managed_session::approval_handoff::expired(target, chrono::Utc::now())
+    {
+        return None;
+    }
     let config = state.permission_checker.permission_config()?;
     let pending = target.pending_question.as_ref()?;
     let request = persisted_permission_request(target, &pending.tool_call_id)?;
@@ -775,6 +779,8 @@ fn pending_question_display(
                 "source": pending.source,
                 "interaction_kind": interaction.kind.as_str(),
                 "permission_request": permission_request_for_display,
+                "approval_expires_at": bamboo_domain::pending_permission_since(session)
+                    .and_then(|at| at.checked_add_signed(bamboo_orchestration::managed_session::approval_handoff::EXPIRY)),
                 "tool_arguments": tool_arguments,
                 "tool_arguments_truncated": tool_arguments_truncated,
             })

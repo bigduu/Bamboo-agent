@@ -1203,6 +1203,9 @@ pub struct SessionIndexEntry {
     /// can display the question dialog badge without loading session.json.
     #[serde(default)]
     pub has_pending_question: bool,
+    /// Discovery only. The timed generation and its decision live in Main.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_permission_since: Option<DateTime<Utc>>,
     /// The latest run has a material subscriber while this Session has a
     /// pending question. Its delivery hint can retire before the question clears.
     /// Absent on older index rows or Sessions with no pending question.
@@ -4596,6 +4599,52 @@ impl SessionStoreV2 {
         self.load_execution_admission_unchecked(id).await
     }
 
+    /// Claim one reminder per actual permission generation. A single bounded
+    /// receipt follows Session deletion and never rewrites Main or Actor state.
+    pub async fn claim_permission_reminder(
+        &self,
+        id: &str,
+        occurrence: &bamboo_domain::ResponseOccurrence,
+        since: DateTime<Utc>,
+    ) -> io::Result<bool> {
+        validate_session_id(id)?;
+        let _lifecycle = self.lock_session_lifecycle_shared().await?;
+        let _task = self.lock_runtime_task_sidecar_shared().await?;
+        let _session = self.try_acquire_session_maintenance_lock(id).await?;
+        let Some(current) = self.load_execution_admission_unchecked(id).await? else {
+            return Ok(false);
+        };
+        if bamboo_domain::pending_permission_since(&current) != Some(since)
+            || bamboo_domain::pending_permission_occurrence(&current).as_ref() != Some(occurrence)
+        {
+            return Ok(false);
+        }
+        let directory = match current.kind {
+            SessionKind::Root => self.sessions_dir.join(id),
+            SessionKind::Child => {
+                validate_session_id(&current.root_session_id)?;
+                self.abs_path_from_rel(&Self::child_rel_path(&current.root_session_id, id))
+            }
+        };
+        let path = directory.join("permission-reminder");
+        let key = bamboo_domain::SessionMessageId::stable(
+            "permission-reminder:v1",
+            &serde_json::json!([current.created_at, occurrence, since]),
+        );
+        match fs::symlink_metadata(&path).await {
+            Ok(meta) if meta.is_file() && meta.len() <= 128 => {
+                if fs::read(&path).await? == key.as_str().as_bytes() {
+                    return Ok(false);
+                }
+            }
+            Ok(_) => return Err(io::Error::other("Invalid permission reminder record")),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+        durable_atomic_write(&path, key.as_str().as_bytes()).await?;
+        Ok(true)
+    }
+
     /// Recover a root session by its deterministic authoritative directory,
     /// without trusting the rebuildable global index.
     ///
@@ -7406,6 +7455,7 @@ impl SessionStoreV2 {
             message_count,
             has_attachments,
             has_pending_question,
+            pending_permission_since: bamboo_domain::pending_permission_since(session),
             pending_material_run,
             waiting_for_children,
             waiting_for_bash,

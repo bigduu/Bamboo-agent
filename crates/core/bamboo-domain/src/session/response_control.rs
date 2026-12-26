@@ -151,6 +151,60 @@ pub fn pending_permission_occurrence(session: &Session) -> Option<ResponseOccurr
         .then_some(occurrence)
 }
 
+/// Opt in only at a fresh permission pause. Neither loading old Main nor
+/// updating the Session changes the clock. A replay may reuse the same result.
+pub fn mark_permission_timer(message: &mut Message) {
+    let Ok(payload) = serde_json::from_str::<serde_json::Value>(&message.content) else {
+        return;
+    };
+    if payload["status"] != "awaiting_permission_approval" {
+        return;
+    }
+    let Some(generation) = payload["permission_request"]["request_generation"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return;
+    };
+    let metadata = message
+        .metadata
+        .get_or_insert_with(|| serde_json::json!({}));
+    if let Some(fields) = metadata.as_object_mut() {
+        fields.insert("permission_timer_v1".into(), generation.into());
+    }
+}
+
+/// Discovery hint only. Decision writers still check the canonical occurrence.
+pub fn pending_permission_since(session: &Session) -> Option<chrono::DateTime<chrono::Utc>> {
+    let pending = session.pending_question.as_ref()?;
+    if pending.source != super::PendingQuestionSource::PauseTool {
+        return None;
+    }
+    let result = session
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.tool_call_id.as_deref() == Some(&pending.tool_call_id))?;
+    let metadata = result.metadata.as_ref()?;
+    let generation = metadata.get("permission_timer_v1")?.as_str()?;
+    let payload = serde_json::from_str::<serde_json::Value>(&result.content).ok()?;
+    let request = &payload["permission_request"];
+    if result.role != Role::Tool
+        || payload["status"] != "awaiting_permission_approval"
+        || request["session_id"] != session.id
+        || request["request_id"] != pending.tool_call_id
+        || request["request_generation"] != generation
+        || permission_request_generation(result)?.as_str() != generation
+        || metadata.get("permission_decision_receipt").is_some()
+    {
+        return None;
+    }
+    match metadata.get(PERMISSION_REPARKED_AT_KEY) {
+        Some(at) => at.as_str()?.parse().ok(),
+        None => Some(result.created_at),
+    }
+}
+
 /// The newest consumed typed response owns the current pending resume.
 pub fn pending_permission_continuation(session: &Session) -> Option<ResponseOccurrence> {
     let pending = session

@@ -28,12 +28,14 @@ impl AppState {
                 );
                 ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 let mut after = None;
+                let mut deadlines = crate::handlers::agent::respond::ApprovalDeadlines::default();
                 loop {
                     tokio::select! {
                         _ = shutdown.cancelled() => break,
                         _ = ticks.tick() => {}
                     }
                     let Some(state) = weak.upgrade() else { break };
+                    deadlines.sweep(&state, Utc::now()).await;
                     if let Err(error) = sweep(&state, &mut after, Utc::now()).await {
                         tracing::debug!(%error, "Managed approval handoff will retry");
                     }

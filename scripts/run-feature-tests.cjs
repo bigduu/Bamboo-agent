@@ -682,7 +682,7 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // writer regressions stay with the default Storage owner (packages-0).
 // #4968 keeps detached reads under the default Engine owner (packages-3).
 // The four feature contexts and 22 additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "db5da3a59852e75f98289da3591f83efafbdd29f364aa3e401f621496caa74e6";
+const FEATURE_SOURCE_SHA256 = "834b9296f8e0b035bec70a4be63ce3f45c4bd238291f1b068caabc71356969a0";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
