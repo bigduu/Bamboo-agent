@@ -721,6 +721,87 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn active_plan_targets_require_a_fresh_independent_plan_at_dispatch() {
+        use bamboo_domain::TaskItemStatus::InProgress;
+        let (mut parent, child) = fixture();
+        let mut port = Port {
+            parent: None,
+            child,
+            busy: false,
+            unavailable: false,
+            deliveries: Default::default(),
+        };
+        parent.set_root_orchestration_prompt_enabled(true);
+        let initial = reusable_team(&port, &parent).await.pop().unwrap().target;
+        plan(&mut parent);
+        let index = parent.messages.len() - 2;
+        let task = &mut parent.messages[index].tool_calls.as_mut().unwrap()[0];
+        task.function.arguments = task.function.arguments.replace("pending", "in_progress");
+        for item in &mut parent.task_list.as_mut().unwrap().items {
+            item.status = InProgress;
+        }
+        let renewed = reusable_team(&port, &parent)
+            .await
+            .pop()
+            .expect("matches only");
+        assert_ne!(initial, renewed.target);
+        for case in [
+            "current",
+            "old",
+            "disabled",
+            "changed",
+            "dependent",
+            "group",
+            "held",
+            "invalid",
+            "updates",
+            "replan",
+            "mixed",
+            "later",
+            "busy",
+        ] {
+            let mut p = parent.clone();
+            let items = &mut p.task_list.as_mut().unwrap().items;
+            let calls = p.messages[index].tool_calls.as_mut().unwrap();
+            match case {
+                "disabled" => p.set_root_orchestration_prompt_enabled(false),
+                "changed" => items[0].status = bamboo_domain::TaskItemStatus::Pending,
+                "dependent" => items[1].depends_on.push("a".into()),
+                "group" => items[1].parent_id = Some("a".into()),
+                "held" => items[0].blockers.push(Default::default()),
+                "invalid" => items.push(bamboo_domain::TaskItem {
+                    id: "cycle".into(),
+                    depends_on: vec!["cycle".into()],
+                    ..Default::default()
+                }),
+                "updates" => {
+                    calls[0].function.arguments =
+                        json!({"updates":[{"id":"b","status":"in_progress"}]}).to_string()
+                }
+                "replan" => calls[0].function.arguments = json!({"replan":{}}).to_string(),
+                "mixed" => calls.push(call("other", "worker")),
+                "later" => p.add_message(Message::user("another request")),
+                _ => {}
+            }
+            let target = if case == "old" {
+                &initial
+            } else {
+                &renewed.target
+            };
+            p.add_message(Message::assistant("", Some(vec![call("chat", target)])));
+            port.busy = case == "busy";
+            port.parent = Some(p);
+            assert_eq!(
+                resolve_prior_chat(&port, &parent, target, "next", "chat")
+                    .await
+                    .is_some(),
+                case == "current",
+                "{case}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn planning_does_not_cross_reads_errors_or_unbound_receipts() {
         let (mut parent, child) = fixture();
         let port = Port {
