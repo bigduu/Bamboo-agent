@@ -15,6 +15,12 @@ impl ToolExecutor for ChildTools {
     async fn execute(&self, call: &ToolCall) -> Result<ToolResult, bamboo_agent_core::ToolError> {
         match call.function.name.as_str() {
             "Read" => Ok(ToolResult::text(true, "1\tfixture")),
+            "legacy_question" => {
+                let mut result =
+                    ToolResult::text(true, r#"{"question":"Which items?","options":["A","B"]}"#);
+                result.display_preference = Some("request_permissions".into());
+                Ok(result)
+            }
             "SubAgent" => {
                 let args: serde_json::Value =
                     serde_json::from_str(&call.function.arguments).unwrap();
@@ -30,7 +36,7 @@ impl ToolExecutor for ChildTools {
     }
 
     fn list_tools(&self) -> Vec<ToolSchema> {
-        ["Read", "SubAgent"]
+        ["Read", "SubAgent", "legacy_question"]
             .into_iter()
             .map(|name| ToolSchema {
                 schema_type: "function".into(),
@@ -44,7 +50,14 @@ impl ToolExecutor for ChildTools {
     }
 }
 
-async fn check_child_question(with_read: bool) {
+enum Batch {
+    Standalone,
+    ReadThenAsk,
+    AskThenRead,
+    HumanPause,
+}
+
+async fn check_child_question(batch: Batch) {
     let home = tempfile::tempdir().unwrap();
     let store = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
     let parent = Session::new("handoff-root", "model");
@@ -77,18 +90,19 @@ async fn check_child_question(with_read: bool) {
             .bind_child_actor_writer(owner, store.clone(), Arc::new(|_| {}))
             .unwrap(),
     );
-    let mut calls = Vec::new();
-    if with_read {
-        let mut read = tool_call_with_args("Read", json!({"file_path":"stock.txt"}));
-        read.id = "read".into();
-        calls.push(read);
-    }
+    let mut read = tool_call_with_args("Read", json!({"file_path":"stock.txt"}));
+    read.id = "read".into();
     let mut ask = tool_call_with_args(
         "SubAgent",
         json!({"intent":"ask_parent","message":"Which items?"}),
     );
     ask.id = "ask".into();
-    calls.push(ask);
+    let calls = match batch {
+        Batch::Standalone => vec![ask],
+        Batch::ReadThenAsk => vec![read, ask],
+        Batch::AskThenRead => vec![ask, read],
+        Batch::HumanPause => vec![read, named_call("ask", "legacy_question")],
+    };
     child.add_message(Message::assistant("", Some(calls.clone())));
     writer.save_runtime_session(&mut child).await.unwrap();
 
@@ -141,6 +155,23 @@ async fn check_child_question(with_read: bool) {
         "{published:?}"
     );
     let saved = store.load_session(&id).await.unwrap().unwrap();
+    if matches!(batch, Batch::HumanPause) {
+        assert_eq!(
+            saved.pending_question.as_ref().unwrap().source,
+            PendingQuestionSource::PauseTool
+        );
+        assert!(!saved.metadata.contains_key(PARENT_QUESTION_REQUEST_KEY));
+        let pause = saved
+            .messages
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("ask"))
+            .unwrap();
+        assert_eq!(
+            pause.metadata.as_ref().unwrap()["tool_name"],
+            "legacy_question"
+        );
+        return;
+    }
     let question = ParentQuestion::for_pending(&parent, &saved).expect("canonical Child question");
     assert_eq!(question.tool_call_id, "ask");
     assert_eq!(question.tool_name, "SubAgent");
@@ -149,14 +180,22 @@ async fn check_child_question(with_read: bool) {
         saved.pending_question.as_ref().unwrap().source,
         PendingQuestionSource::DirectParent
     );
-    if with_read {
+    if !matches!(batch, Batch::Standalone) {
         let read = saved
             .messages
             .iter()
             .find(|m| m.tool_call_id.as_deref() == Some("read"))
             .unwrap();
-        assert_eq!(read.tool_success, Some(true));
-        assert_eq!(read.metadata.as_ref().unwrap()["tool_name"], "Read");
+        if matches!(batch, Batch::ReadThenAsk) {
+            assert_eq!(read.tool_success, Some(true));
+            assert_eq!(read.metadata.as_ref().unwrap()["tool_name"], "Read");
+        } else {
+            // Suspension must still stop the undispatched tail.
+            assert_eq!(read.tool_success, Some(false));
+            assert!(published.iter().any(|e| matches!(
+                e, AgentEvent::ToolError { tool_call_id, .. } if tool_call_id == "read"
+            )));
+        }
     }
 
     // A single-tool question was saved before lifecycle accounting. The
@@ -183,12 +222,22 @@ async fn check_child_question(with_read: bool) {
 
 #[tokio::test]
 async fn read_and_ask_parent_publish_one_canonical_question() {
-    check_child_question(true).await;
+    check_child_question(Batch::ReadThenAsk).await;
+}
+
+#[tokio::test]
+async fn ask_parent_then_read_publishes_question_with_unstarted_tail() {
+    check_child_question(Batch::AskThenRead).await;
 }
 
 #[tokio::test]
 async fn standalone_ask_parent_survives_next_checkpoint() {
-    check_child_question(false).await;
+    check_child_question(Batch::Standalone).await;
+}
+
+#[tokio::test]
+async fn child_permission_pause_keeps_lifecycle_metadata_without_parent_authority() {
+    check_child_question(Batch::HumanPause).await;
 }
 
 #[tokio::test]
