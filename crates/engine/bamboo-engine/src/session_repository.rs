@@ -1606,11 +1606,17 @@ impl bamboo_domain::RuntimeSessionPersistence for SessionRepository {
 /// existing cache projection only within the same Session lifetime and reset
 /// generation; consumers requiring durable outcome truth must read Main.
 fn merge_runtime_control_plane_cache(cached: &mut Session, saved: &Session) {
-    let same_lifetime = cached.id == saved.id
-        && cached.created_at == saved.created_at
-        && cached.kind == saved.kind
-        && cached.authority_identity == saved.authority_identity
-        && cached.check_conversation_generation(saved).is_ok();
+    // A sidecar cannot replace a complete Session of another birth or reset
+    // generation. It may even be a delayed callback from the previous one.
+    // Check inside the RCU retry, without invalidating the live slot.
+    if cached.id != saved.id
+        || cached.created_at != saved.created_at
+        || cached.kind != saved.kind
+        || cached.authority_identity != saved.authority_identity
+        || cached.check_conversation_generation(saved).is_err()
+    {
+        return;
+    }
     // SessionSnapshot::update already detached this version. Move the two
     // Main streams and their receipts rather than copying either transcript.
     let mut refreshed = saved.clone_without_transcript();
@@ -1623,7 +1629,6 @@ fn merge_runtime_control_plane_cache(cached: &mut Session, saved: &Session) {
     let outcomes = cached
         .runtime_metadata
         .as_mut()
-        .filter(|_| same_lifetime)
         .and_then(|metadata| metadata.supervised_root_outcomes.take());
     if let Some(admission) = admission {
         refreshed
@@ -1847,15 +1852,11 @@ mod tests {
             Some(outcomes)
         );
 
-        // A reused ID is not the old Session's birth and cannot inherit facts.
+        // Only a full publication may replace the old birth and its facts.
         saved.created_at += chrono::Duration::seconds(1);
+        let original = serde_json::to_value(&cached).unwrap();
         merge_runtime_control_plane_cache(&mut cached, &saved);
-        assert!(cached
-            .runtime_metadata
-            .as_ref()
-            .unwrap()
-            .supervised_root_outcomes
-            .is_none());
+        assert_eq!(serde_json::to_value(&cached).unwrap(), original);
     }
 
     #[derive(Default)]
@@ -2978,16 +2979,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn stale_control_plane_save_keeps_checkpointed_ledger_in_durable_and_cache() {
-        let temp = tempfile::tempdir().unwrap();
-        let storage: Arc<dyn Storage> = Arc::new(
-            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
-                .await
-                .expect("SessionStoreV2"),
-        );
-        let repo = test_repo(storage.clone());
-        let id = "control-plane-ledger-cache";
+    fn session_with_native_transcript(id: &str) -> Session {
         let mut initial = Session::new(id, "model");
         initial.add_message(bamboo_agent_core::Message::user("durable transcript"));
         let assistant = bamboo_agent_core::Message::assistant("normalized", None);
@@ -3007,6 +2999,47 @@ mod tests {
         initial
             .append_provider_transcript_group(&anchor, None, vec![native_item])
             .unwrap();
+        initial
+    }
+
+    #[test]
+    fn runtime_publication_cannot_splice_transcripts_or_inbox_cursors_across_generations() {
+        let repo = test_repo(Arc::new(MapStorage::default()));
+        let mut original = session_with_native_transcript("runtime-cache");
+        original
+            .session_inbox_admission_mut()
+            .last_observed_sequence = 42;
+        let mut reborn = original.clone();
+        reborn.created_at += chrono::Duration::seconds(1);
+        let reset = admission_tests::changed_generation(original.clone());
+        reset.validate_conversation_state().unwrap();
+        for newer in [reborn, reset] {
+            for (live, other) in [(&original, &newer), (&newer, &original)] {
+                cache_put(&repo, live);
+                let mut sidecar = other.clone_without_transcript();
+                sidecar.model = "different".into();
+                sidecar.session_inbox_admission_mut().last_observed_sequence = 7;
+                repo.publish_runtime_control_plane(&sidecar);
+                let actual = read_cached_session(repo.cache(), &live.id).unwrap();
+                assert_eq!(
+                    serde_json::to_value(actual).unwrap(),
+                    serde_json::to_value(live).unwrap()
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_control_plane_save_keeps_checkpointed_ledger_in_durable_and_cache() {
+        let temp = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn Storage> = Arc::new(
+            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
+                .await
+                .expect("SessionStoreV2"),
+        );
+        let repo = test_repo(storage.clone());
+        let id = "control-plane-ledger-cache";
+        let initial = session_with_native_transcript(id);
         storage.save_session(&initial).await.unwrap();
         cache_put(&repo, &initial);
         let mut stale = initial.clone();
