@@ -544,6 +544,8 @@ pub(crate) struct RoundRecoveryPolicy<'a> {
     pub standalone_discovery: bool,
     pub round_cap_summary: bool,
     pub private_delivery_reply: bool,
+    /// One round's inspection evidence. Recheck the caller and actual wire at dispatch.
+    pub child_batch_wait: bool,
     pub immediate_update: Option<&'a std::sync::atomic::AtomicBool>,
 }
 
