@@ -89,7 +89,8 @@ class PairedTests(unittest.TestCase):
     def test_defaults_only_alternates_binaries_and_requires_task_evidence(self):
         seen = []
 
-        def simulate(exe, kind, seed, model, meter, timeout, *, mode, background):
+        def simulate(exe, kind, seed, model, meter, timeout, *, mode, background, plugins):
+            self.assertTrue(plugins)
             self.assertIsInstance(meter, StartupMeter)
             self.assertFalse(meter.prime or background)
             self.assertEqual((kind, mode), ("sum", "solo"))
