@@ -223,6 +223,29 @@ def inline_summary(messages):
     return dict(inline_first=len(inline), pending_notices_at_followup=len(early))
 
 
+def align_review_dispatches(launches, assignments, owners):
+    """Disambiguate a reviewer mentioning the later update using actual Read owners.
+
+    The initial classification also sees future filenames in a chat message.
+    A real replacement worker must never be relabelled as a reviewer. Require
+    exactly the original pair of successful launches and exclusive file access,
+    including the update by the original worker. Preserve the textual label.
+    """
+    if len(assignments) != 2 or set(launches) != {"base.txt", "delta.txt"}:
+        return
+    primary, other = launches["base.txt"], launches["delta.txt"]
+    if (not primary or not other or primary == other
+            or owners.get("base.txt") != {primary} or owners.get("delta.txt") != {primary}
+            or owners.get("audit.txt") != {other}):
+        return
+    for row in assignments:
+        if row["file"] == "delta.txt":
+            row["mentioned_file"] = row["file"]
+            row["file"] = "audit.txt"
+            launches["audit.txt"] = launches.pop("delta.txt")
+            return
+
+
 class Probe:
     def __init__(self, fault, target, frame_check=None, *, review=False):
         self.review, self.mutated_call = review, None
@@ -389,6 +412,8 @@ class Probe:
                     if channel:
                         delivered[name][actor] = channel
 
+        if "audit.txt" in expected:
+            align_review_dispatches(launches, assignments, owners)
         required = {}
         for name in expected:
             key = "base.txt" if name == "delta.txt" else name

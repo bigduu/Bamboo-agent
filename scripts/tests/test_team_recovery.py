@@ -9,8 +9,8 @@ import unittest
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from team_recovery_benchmark import schedule
 from team_recovery_probe import (
-    REISSUE, Probe, chunks, delivery, inline_summary, last_read, mutate_dispatch, pack, receipt_audit,
-    stream_text, tool_delivered,
+    REISSUE, Probe, align_review_dispatches, chunks, delivery, inline_summary, last_read,
+    mutate_dispatch, pack, receipt_audit, stream_text, tool_delivered,
 )
 from team_evidence import digest
 from team_recovery_score import aggregate, compare, delivery_outcomes, frame_summary, observations, read, usage
@@ -40,6 +40,37 @@ def record(case, **kwargs):
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_review_mention_requires_two_receipts_and_exclusive_reads(self):
+        launches = {"base.txt": "a", "delta.txt": "b"}
+        assignments = [{"file": "base.txt"}, {"file": "delta.txt", "tagged": True}]
+        owners = {"base.txt": {"a"}, "audit.txt": {"b"}, "delta.txt": {"a"}}
+        align_review_dispatches(launches, assignments, owners)
+        self.assertEqual(launches, {"base.txt": "a", "audit.txt": "b"})
+        self.assertEqual(assignments[1], dict(file="audit.txt", mentioned_file="delta.txt", tagged=True))
+        probe = Probe("new_worker", "delta.txt", review=True)
+        probe.rerouted = "a"
+        self.assertFalse(probe.prevented_dispatch("a", launches.get("delta.txt"), []))
+
+    def test_never_infer_a_review_from_an_unproven_or_redirected_update(self):
+        good = {"base.txt": {"a"}, "audit.txt": {"b"}, "delta.txt": {"a"}}
+        pair = {"base.txt": "a", "delta.txt": "b"}
+        for workers, owners, count in (
+            (pair, {**good, "delta.txt": {"b"}}, 2),
+            (pair, {**good, "delta.txt": {"a", "b"}}, 2),
+            (pair, {**good, "audit.txt": set()}, 2),
+            (pair, {**good, "audit.txt": {"a", "b"}}, 2),
+            (pair, {**good, "base.txt": {"c"}}, 2),
+            (pair, good, 3),
+            ({**pair, "audit.txt": "c"}, good, 3),
+            ({"base.txt": "a", "delta.txt": "a"}, good, 2),
+        ):
+            with self.subTest(workers=workers, owners=owners, count=count):
+                launches = workers.copy()
+                reports = [{"file": "delta.txt"} for _ in range(count)]
+                align_review_dispatches(launches, reports, owners)
+                self.assertEqual(launches, workers)
+                self.assertTrue(all(item == {"file": "delta.txt"} for item in reports))
+
     def test_late_stream_cannot_replace_the_final_ack_or_supply_a_missing_one(self):
         probe = Probe("drop", "east.txt")
         frame = lambda text: [dict(choices=[dict(index=0, delta=dict(content=text))])]
