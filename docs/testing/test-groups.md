@@ -467,7 +467,7 @@ Blocking queue time is included in read time.
 Use a trusted local CLI on Unix with Python 3.10 or newer. Each run has
 its own temporary workspace, HOME and data directory. The local SSE server
 sends 2,000 text deltas at a target of 1,000 per second in the standard
-workload. The CLI may download signed plugins during startup.
+workload. The runner sets `BAMBOO_PLUGIN_OFFLINE=1` to skip plugin downloads.
 
 ```sh
 cargo build --locked --bin bamboo
@@ -663,6 +663,9 @@ Each trial uses a fresh home, synthetic workspace and data directory, allows
 Solo reads both files directly. Team requires two workers and assigned reads.
 The [strict team runner](#paired-agent-team-runs) can also check worker answers.
 
+Delegation disables automatic plugin installation. Startup uses fresh plugin
+state and keeps the CLI's normal registry behavior. It deliberately ignores
+the parent process's plugin cache and mirror overrides.
 Startup uses ledger seeds starting at 11. Use identical build profiles.
 Without `--baseline` or `--with-installed`, the runner alternates between
 the default and [background installation](../guides/PLUGINS.md). Adding a previous
@@ -960,6 +963,15 @@ python3 -B scripts/team_benchmark.py --live --old /path/to/base/bamboo \
   --new /path/to/candidate/bamboo --cases sum join reuse limit --pairs 4 \
   --timeout 180 --max-requests 22 --output /tmp/team-comparison.jsonl
 ```
+
+The runner skips automatic plugin installation by default. To include it,
+add `--with-plugins`. Both arms then share a temporary archive cache for
+this run. To reuse verified packages across runs, set
+`BAMBOO_PLUGIN_CACHE_DIR` to a private absolute path. Set
+`BAMBOO_PLUGIN_NPM_MIRROR=tencent` or `npmmirror` to prefer an allowed
+mirror in automatic mode. Older CLIs can ignore these overrides.
+Use the [startup scenario](#delegation-and-cold-startup) for cold launch
+comparisons. Keep plugin settings identical when comparing results.
 
 The default is one pair per case. Four pairs across four cases run 32 sessions,
 up to 704 upstream completions. Each pair shares a generated Chinese prompt,
