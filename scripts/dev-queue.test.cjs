@@ -56,7 +56,7 @@ test("five agents cannot refresh past a pending review even when GitHub returns 
     update: number => updates.push(number),
   };
   run(sync(members[0]), api);
-  members[0] = { ...members[0], ...validating, syncedToDev: true, labels: [], head: "e".repeat(40) };
+  members[0] = { ...members[0], ...validating, syncedAt: Date.now(), labels: [], head: "e".repeat(40) };
   for (const member of members.slice(1)) assert.throws(() => run(sync(member), api), /not next to sync/);
   assert.deepEqual(updates, [1]);
   members[0].draft = true;
@@ -139,7 +139,7 @@ function refreshedQueue() {
     if (args[0] === "graphql") return JSON.stringify(response);
     writes.push(args);
   });
-  return { node, commit, api, writes };
+  return { node, commit, api, writes, nodes: pullRequests.nodes };
 }
 
 test("a fresh dev sync keeps its turn while the new head awaits review", () => {
@@ -166,7 +166,7 @@ test("a held turn never authorizes a grant or a merge on green CI", () => {
 });
 
 test("a newly green PR cannot take a freshly synchronized turn before review or CI finishes", () => {
-  const waiting = pr(1, { mergeState: "BLOCKED", syncedToDev: true, grant: undefined });
+  const waiting = pr(1, { mergeState: "BLOCKED", syncedAt: Date.now(), grant: undefined });
   const green = pr(2, { mergeState: "BLOCKED", missingGate: true, grant: undefined });
   for (const fields of [{ labels: [] }, { checks: "PENDING" }, { missingGate: true }]) {
     const state = { dev, prs: [green, { ...waiting, ...fields }] };
@@ -176,6 +176,39 @@ test("a newly green PR cannot take a freshly synchronized turn before review or 
   }
   const granted = pr(2, { mergeState: "CLEAN" });
   assert.equal(selectQueue({ dev, prs: [granted, waiting] }).front.number, 2);
+});
+
+test("retrying a failed sync cannot reclaim the turn after another PR synced to the same dev", () => {
+  const { node, commit, api, writes, nodes } = refreshedQueue();
+  const retry = admissionFixture().node;
+  retry.number = 3;
+  retry.headRefName = pr(3).branch;
+  retry.headRefOid = retry.headRef.target.oid = retry.commits.nodes[0].commit.oid = pr(3).head;
+  retry.createdAt = "2026-12-24T09:00:00Z";
+  const earlier = retry.commits.nodes[0].commit;
+  earlier.parents = commit.parents;
+  earlier.committedDate = new Date(Date.now() - 35 * 60_000).toISOString();
+  const rollup = earlier.statusCheckRollup;
+  rollup.state = "FAILURE";
+  const front = () => selectQueue(api.read()).front.number;
+  nodes.unshift(retry);
+  assert.equal(front(), 1);
+  for (const state of ["PENDING", "SUCCESS"]) {
+    rollup.state = state;
+    rollup.contexts.nodes[0].status = state === "PENDING" ? "IN_PROGRESS" : "COMPLETED";
+    assert.equal(front(), 1);
+    node.labels.nodes = [{ name: "review:agent" }];
+    assert.equal(front(), 1);
+    nodes.reverse();
+    assert.equal(front(), 1);
+    assert.throws(() => run(["--admit", "3", pr(3).head, dev], api, dispatch), /Not the next dev admission/);
+  }
+  assert.deepEqual(writes, []);
+  commit.statusCheckRollup.state = "FAILURE";
+  assert.equal(front(), 3);
+  commit.statusCheckRollup.state = "PENDING";
+  earlier.committedDate = commit.committedDate;
+  assert.equal(front(), 3);
 });
 
 test("the next PR can sync after a parked, failed, stale or superseded refresh", () => {
@@ -800,7 +833,7 @@ test("the sixth candidate cannot evict a frozen member on expiry, but an existin
   const snapshot = api.read();
   const member = snapshot.prs.find(row => row.number === 1);
   assert.equal(selectQueue(snapshot).front.number, 6);
-  member.syncedToDev = false;
+  member.syncedAt = undefined;
   assert.equal(selectQueue(snapshot).front.number, 6);
   refreshed.committedDate = new Date(Date.now() - 31 * 60_000).toISOString();
   assert.match(run(batch, api), /Existing batch #6/);

@@ -151,10 +151,20 @@ fn message_text_matches(
     Ok(Some(row.get::<_, String>(column)?.as_str()) == expected)
 }
 
+pub(super) fn role_name(role: &Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    }
+}
+
 pub(super) fn sync_session(
     conn: &Connection,
     session: &Session,
     source_revision: Option<&str>,
+    prefixes: Option<&mut super::append::Prefixes>,
 ) -> rusqlite::Result<Changes> {
     let mut contents = HashMap::with_capacity(session.messages.len());
     if session.messages.iter().any(|message| {
@@ -167,6 +177,11 @@ pub(super) fn sync_session(
             Some("duplicate message ID in search snapshot".to_string()),
         ));
     }
+    let history_search_artifacts = session_history_search_artifact_ids(session);
+    let skip = match prefixes {
+        Some(cache) => cache.unchanged_rows(conn, session, &history_search_artifacts)?,
+        None => 0,
+    };
     let mut changes = sync_session_row(conn, session, source_revision)?;
     if let Some(revision) = source_revision {
         // This projection is stamped by the same transaction as the searchable
@@ -190,9 +205,10 @@ pub(super) fn sync_session(
             params![session.id, revision, hidden_ids],
         )?;
     }
-    let history_search_artifacts = session_history_search_artifact_ids(session);
-    let mut stored = conn
-        .prepare(
+    // A verified prefix covers *all* rows of the previous snapshot. Its
+    // suffix is insert-only. Otherwise keep the full comparison/repair path.
+    let mut stored = if skip == 0 {
+        conn.prepare(
             "SELECT message_id, search_rowid, message_index, role, content, compressed, created_at,
                     history_search_artifact
             FROM session_messages_search WHERE session_id = ?1",
@@ -213,7 +229,10 @@ pub(super) fn sync_session(
             };
             Ok((id, (metadata, same_text)))
         })?
-        .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?
+    } else {
+        HashMap::new()
+    };
 
     let mut insert = conn.prepare(
         "INSERT INTO session_messages_search
@@ -247,18 +266,12 @@ pub(super) fn sync_session(
         (rowid, session_id, message_id, message_index, role, content)
         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
     )?;
-    for (index, message) in session.messages.iter().enumerate() {
+    for (index, message) in session.messages.iter().enumerate().skip(skip) {
         let old = stored.remove(&message.id);
         let mut next = MessageMetadata {
             rowid: old.as_ref().map_or(0, |(row, _)| row.rowid),
             index: index as i64,
-            role: match message.role {
-                Role::System => "system",
-                Role::User => "user",
-                Role::Assistant => "assistant",
-                Role::Tool => "tool",
-            }
-            .to_string(),
+            role: role_name(&message.role).to_string(),
             compressed: message.compressed,
             created_at: message.created_at.to_rfc3339(),
             history_search_artifact: history_search_artifacts.contains(&message.id),
