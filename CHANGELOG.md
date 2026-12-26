@@ -15,6 +15,7 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Remind the owner once at 15 minutes and deny only the unanswered invocation at 30 minutes for new server tool approvals (#4874).
 - Let the browser tool run a separate temporary Chromium process with its own tabs and login state (#4498).
 
 - Validate up to five reviewed, non-overlapping dev PRs in one integration PR and show the member commits in the release source.

@@ -155,6 +155,7 @@ pub const PERMISSION_REEXECUTE_GENERATION_METADATA_KEY: &str =
 pub enum ResponseSource {
     Human,
     Gold,
+    ApprovalTimeout,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -288,11 +289,40 @@ pub async fn submit_resumable_permission_response_checked_guarded(
     ),
     RespondError,
 > {
+    submit_resumable_decision(
+        repo,
+        input,
+        expected_tool_call_id,
+        permission_receipt,
+        ResponseSource::Human,
+        guard,
+    )
+    .await
+}
+
+/// Store an explicit origin for Host-initiated denials so the Host can
+/// retry only its own undispatched continuation after a restart.
+pub async fn submit_resumable_decision(
+    repo: &dyn SessionAccess,
+    input: RespondInput,
+    expected_tool_call_id: Option<String>,
+    permission_receipt: PermissionDecisionReceipt,
+    source: ResponseSource,
+    guard: &PendingResponseGuard,
+) -> Result<
+    (
+        Session,
+        String,
+        Option<PlanModeTransition>,
+        Vec<(PermissionType, String)>,
+    ),
+    RespondError,
+> {
     submit_pending_response_with_source_checked_guarded_inner(
         repo,
         input,
         expected_tool_call_id,
-        ResponseSource::Human,
+        source,
         Some(permission_receipt),
         true,
         guard,
@@ -464,6 +494,19 @@ fn apply_pending_response(
     session
         .check_execution_compatibility()
         .map_err(|error| RespondError::InvalidResponse(error.to_string()))?;
+    if response_source == ResponseSource::ApprovalTimeout
+        && !permission_receipt.is_some_and(|receipt| {
+            receipt.decision.decision == PermissionDecisionKind::DenyOnce
+                && bamboo_orchestration::managed_session::approval_handoff::expired(
+                    session,
+                    receipt.decided_at,
+                )
+        })
+    {
+        return Err(RespondError::InvalidResponse(
+            "Expected an expired typed approval".into(),
+        ));
+    }
     // Connect and automatic answers can reach this common path without
     // the HTTP permission endpoint. A timed-out approval needs a typed denial.
     if permission_receipt.is_none()
@@ -630,6 +673,19 @@ fn apply_pending_response(
         )
     };
     if let Some(receipt) = permission_receipt {
+        if response_source == ResponseSource::ApprovalTimeout {
+            let result = session
+                .messages
+                .iter_mut()
+                .rev()
+                .find(|message| message.tool_call_id.as_deref() == Some(tool_call_id.as_str()))
+                .ok_or(RespondError::NoPendingQuestion)?;
+            insert_message_metadata(
+                result,
+                "permission_timeout_generation",
+                receipt.decision.request_generation.clone().into(),
+            );
+        }
         if !persist_permission_decision_receipt(session, &tool_call_id, receipt) {
             return Err(RespondError::InvalidResponse(
                 "permission receipt could not be persisted for the pending operation".to_string(),
@@ -951,6 +1007,7 @@ fn persist_permission_decision_receipt(
 fn selected_message_content(user_response: &str, response_source: ResponseSource) -> String {
     match response_source {
         ResponseSource::Human => format!("Selected response: {}", user_response),
+        ResponseSource::ApprovalTimeout => "Deny (approval timed out after 30 minutes)".into(),
         ResponseSource::Gold => format!("Auto-selected response (gold): {}", user_response),
     }
 }

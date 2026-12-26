@@ -1206,6 +1206,8 @@ pub struct SessionIndexEntry {
     /// Discovery only. The timed generation and its decision live in Main.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_permission_since: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pending_timeout_handoff: bool,
     /// The latest run has a material subscriber while this Session has a
     /// pending question. Its delivery hint can retire before the question clears.
     /// Absent on older index rows or Sessions with no pending question.
@@ -4599,13 +4601,13 @@ impl SessionStoreV2 {
         self.load_execution_admission_unchecked(id).await
     }
 
-    /// Claim one reminder per actual permission generation. A single bounded
+    /// Claim a reminder or an undelivered timeout notice. A single bounded
     /// receipt follows Session deletion and never rewrites Main or Actor state.
-    pub async fn claim_permission_reminder(
+    pub async fn claim_permission_notice(
         &self,
         id: &str,
         occurrence: &bamboo_domain::ResponseOccurrence,
-        since: DateTime<Utc>,
+        reminder_since: Option<DateTime<Utc>>,
     ) -> io::Result<bool> {
         validate_session_id(id)?;
         let _lifecycle = self.lock_session_lifecycle_shared().await?;
@@ -4614,9 +4616,14 @@ impl SessionStoreV2 {
         let Some(current) = self.load_execution_admission_unchecked(id).await? else {
             return Ok(false);
         };
-        if bamboo_domain::pending_permission_since(&current) != Some(since)
-            || bamboo_domain::pending_permission_occurrence(&current).as_ref() != Some(occurrence)
-        {
+        let live = if let Some(since) = reminder_since {
+            bamboo_domain::pending_permission_since(&current) == Some(since)
+                && bamboo_domain::pending_permission_occurrence(&current).as_ref()
+                    == Some(occurrence)
+        } else {
+            bamboo_domain::pending_timeout_handoff(&current).as_ref() == Some(occurrence)
+        };
+        if !live {
             return Ok(false);
         }
         let directory = match current.kind {
@@ -4629,7 +4636,7 @@ impl SessionStoreV2 {
         let path = directory.join("permission-reminder");
         let key = bamboo_domain::SessionMessageId::stable(
             "permission-reminder:v1",
-            &serde_json::json!([current.created_at, occurrence, since]),
+            &serde_json::json!([current.created_at, occurrence, reminder_since]),
         );
         match fs::symlink_metadata(&path).await {
             Ok(meta) if meta.is_file() && meta.len() <= 128 => {
@@ -7456,6 +7463,7 @@ impl SessionStoreV2 {
             has_attachments,
             has_pending_question,
             pending_permission_since: bamboo_domain::pending_permission_since(session),
+            pending_timeout_handoff: bamboo_domain::pending_timeout_handoff(session).is_some(),
             pending_material_run,
             waiting_for_children,
             waiting_for_bash,

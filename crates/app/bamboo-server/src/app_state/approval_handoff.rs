@@ -20,7 +20,12 @@ impl AppState {
         state
             .child_completion_coordinator
             .bind_root_title_context(weak.clone());
-        if state.spawn_scheduler.supports_native_ticket_budget() {
+        // Local Root approvals remain answerable even on a Host with an
+        // external Child runner. Only Supervisor handoff needs native Tasks.
+        if let Some(config) = state.permission_checker.permission_config() {
+            config.enable_approval_deadlines();
+        }
+        {
             let shutdown = state.mcp_proxy_shutdown.clone();
             tokio::spawn(async move {
                 let mut ticks = tokio::time::interval(
@@ -36,6 +41,9 @@ impl AppState {
                     }
                     let Some(state) = weak.upgrade() else { break };
                     deadlines.sweep(&state, Utc::now()).await;
+                    if !state.spawn_scheduler.supports_native_ticket_budget() {
+                        continue;
+                    }
                     if let Err(error) = sweep(&state, &mut after, Utc::now()).await {
                         tracing::debug!(%error, "Managed approval handoff will retry");
                     }

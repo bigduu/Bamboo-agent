@@ -403,6 +403,8 @@ fn pending_tool_arguments_for_display(
 ///
 /// This endpoint retrieves the current pending question that the agent
 /// is waiting for the user to answer.
+/// New timed approvals include `approval_expires_at` in RFC 3339 form.
+/// An absent or null timestamp leaves the question under manual control.
 ///
 /// # HTTP Method
 ///

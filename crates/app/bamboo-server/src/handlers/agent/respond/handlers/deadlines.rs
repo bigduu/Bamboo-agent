@@ -33,6 +33,9 @@ impl ApprovalDeadlines {
             .with_published_session_entries(|entries| {
                 select_candidates(
                     entries.filter_map(|entry| {
+                        if entry.pending_timeout_handoff {
+                            return Some(entry.id.clone());
+                        }
                         let since = entry.pending_permission_since?;
                         (now - since >= REMINDER && self.reminded.get(&entry.id) != Some(&since))
                             .then(|| entry.id.clone())
@@ -62,6 +65,36 @@ impl ApprovalDeadlines {
         else {
             return Ok(());
         };
+        if let Some(occurrence) = bamboo_domain::pending_timeout_handoff(&session) {
+            let Some(receipt) = super::pending::persisted_permission_decision_receipt(
+                &session,
+                &occurrence.tool_call_id,
+            )
+            .filter(|r| {
+                r.session_id == id
+                    && r.decision.decision == PermissionDecisionKind::DenyOnce
+                    && Some(&r.decision.request_generation)
+                        == occurrence.permission_generation.as_ref()
+            }) else {
+                return Ok(());
+            };
+            if state
+                .session_store
+                .claim_permission_notice(id, &occurrence, None)
+                .await?
+            {
+                publish(state, id, &occurrence, true).await;
+            }
+            super::submit::recover_committed_once_response(
+                &web::Data::from(Arc::clone(state)),
+                &session,
+                &receipt,
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+        let now = now.max(Utc::now());
         let Some(since) = pending_permission_since(&session) else {
             return Ok(());
         };
@@ -103,33 +136,50 @@ impl ApprovalDeadlines {
             .await
             .map_err(|_| anyhow::anyhow!("Unable to confirm one-shot denial"))?
             .status();
-            anyhow::ensure!(
-                status.is_success(),
-                "Unconfirmed timeout response ({status})"
-            );
+            if !status.is_success() {
+                // The denial may have committed before resume failed. The next
+                // tick can retry its exact handoff without another decision.
+                if state
+                    .session_store
+                    .claim_permission_notice(id, &occurrence, None)
+                    .await?
+                {
+                    publish(state, id, &occurrence, true).await;
+                }
+                anyhow::bail!("Unconfirmed timeout response ({status})");
+            }
         } else {
             if now - since < REMINDER {
                 return Ok(());
             }
             let first = state
                 .session_store
-                .claim_permission_reminder(id, &occurrence, since)
+                .claim_permission_notice(id, &occurrence, Some(since))
                 .await?;
             self.reminded.insert(id.to_owned(), since);
             if !first {
                 return Ok(());
             }
         }
-        if let Some(event) = state
-            .notification_service
-            .approval_notice(id, &occurrence, expired)
-        {
-            state
-                .notification_relay_deps()
-                .publish_notification(event)
-                .await;
-        }
-        tracing::info!(session_id = %id, expired, "Processed tool approval deadline");
+        publish(state, id, &occurrence, expired).await;
         Ok(())
     }
+}
+
+async fn publish(
+    state: &AppState,
+    id: &str,
+    occurrence: &bamboo_domain::ResponseOccurrence,
+    expired: bool,
+) {
+    if let Some(event) = state
+        .notification_service
+        .approval_notice(id, occurrence, expired)
+    {
+        state
+            .notification_relay_deps()
+            .publish_notification(event)
+            .await;
+    }
+    tracing::info!(session_id = %id, expired, "Processed tool approval deadline");
 }

@@ -951,7 +951,10 @@ pub(super) async fn apply_permission_decision(
                     prepared_once = Some(PermissionDecisionReceipt {
                         session_id: session_id.clone(),
                         decision: decision.clone(),
-                        decided_at: chrono::Utc::now(),
+                        decided_at: match source {
+                            DecisionSource::Deadline(now) => now,
+                            _ => chrono::Utc::now(),
+                        },
                     });
                 }
                 PermissionDecisionKind::AllowSession => {
@@ -1074,7 +1077,14 @@ pub(super) async fn apply_permission_decision(
                 model_ref: None,
                 reasoning_effort: None,
             }),
-            receipt.clone(),
+            (
+                receipt.clone(),
+                if timeout {
+                    bamboo_engine::session_app::respond::ResponseSource::ApprovalTimeout
+                } else {
+                    bamboo_engine::session_app::respond::ResponseSource::Human
+                },
+            ),
             &response_guard,
             approval,
             permission_guard.take(),
@@ -1278,7 +1288,9 @@ mod tests {
         );
         let result = session.messages.last_mut().unwrap();
         result.created_at -= age;
-        bamboo_domain::mark_permission_timer(result);
+        let mut payload: serde_json::Value = serde_json::from_str(&result.content).unwrap();
+        payload["approval_started_at"] = serde_json::json!(result.created_at);
+        result.content = payload.to_string();
         session
     }
 
@@ -1460,6 +1472,43 @@ mod tests {
         let current = host.storage.load_session("legacy").await.unwrap().unwrap();
         assert_eq!(current.pending_question, old.pending_question);
         assert!(bamboo_domain::pending_permission_since(&current).is_none());
+        host.shutdown().await;
+    }
+
+    #[actix_web::test]
+    async fn approval_deadline_recovers_only_its_own_denial_after_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let host = decision_test_host(home.path()).await.into_inner();
+        host.provider_registry.remove("openai").unwrap();
+        let id = "resume-timeout";
+        let request =
+            test_permission_request(id, "unanswered", 0, PermissionRequest::forced_decisions());
+        let mut session = timed_session(&request, Duration::minutes(31));
+        host.save_and_cache_session(&mut session).await;
+        let mut rx = host.get_session_event_sender(id).await.subscribe();
+        ApprovalDeadlines::default().sweep(&host, Utc::now()).await;
+        let saved = host.storage.load_session(id).await.unwrap().unwrap();
+        assert!(saved.pending_question.is_none());
+        let occurrence = bamboo_domain::pending_timeout_handoff(&saved).unwrap();
+        assert_eq!(notices(&mut rx), ["Tool approval expired"]);
+        host.shutdown().await;
+        drop(host);
+
+        let host = decision_test_host(home.path()).await.into_inner();
+        host.session_store
+            .refresh_session_list_snapshot()
+            .await
+            .unwrap();
+        let mut rx = host.get_session_event_sender(id).await.subscribe();
+        let mut clock = ApprovalDeadlines::default();
+        clock.sweep(&host, Utc::now()).await;
+        let saved = host.storage.load_session(id).await.unwrap().unwrap();
+        assert!(!saved
+            .metadata
+            .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY));
+        assert!(occurrence.has_continuation_claim(&saved));
+        clock.sweep(&host, Utc::now()).await;
+        assert!(notices(&mut rx).is_empty());
         host.shutdown().await;
     }
 
@@ -2294,6 +2343,16 @@ mod tests {
             .metadata
             .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY));
         state.provider_registry.insert("openai".into(), provider);
+        let host = state.clone().into_inner();
+        ApprovalDeadlines::default().sweep(&host, Utc::now()).await;
+        assert!(host
+            .storage
+            .load_session(&session.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .metadata
+            .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY));
         let retry = submit_permission_decision(
             state.clone(),
             web::Path::from(session.id.clone()),

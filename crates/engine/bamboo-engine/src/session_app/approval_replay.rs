@@ -1021,7 +1021,6 @@ pub fn repark_permission_replay(
     );
     message.content.clone_from(&result.result);
     message.tool_success = Some(result.success);
-    bamboo_domain::mark_permission_timer(message);
 
     session.set_pending_question_with_source(
         target.tool_call.id.clone(),
@@ -2498,9 +2497,10 @@ mod tests {
             .metadata
             .as_mut()
             .unwrap()[PENDING_TOOL_OPERATION_METADATA_KEY] = original.metadata_value();
+        let started = chrono::Utc::now();
         let next = ToolResult {
             success: true,
-            result: serde_json::json!({"status":"awaiting_permission_approval", "question":"second context", "options":["Approve","Deny"],
+            result: serde_json::json!({"status":"awaiting_permission_approval", "approval_started_at":started, "question":"second context", "options":["Approve","Deny"],
                 "permission_request":permission_request(&session.id, "generation-2", "context-two", vec![PermissionDecisionKind::AllowOnce])}).to_string(),
             display_preference: Some("request_permissions".into()), images: Vec::new(),
         };
@@ -2509,11 +2509,9 @@ mod tests {
                 .unwrap()
                 .is_some()
         );
-        let since = bamboo_domain::pending_permission_since(&session).unwrap();
         assert_eq!(
-            serde_json::json!(since),
-            session.messages.last().unwrap().metadata.as_ref().unwrap()
-                [bamboo_domain::PERMISSION_REPARKED_AT_KEY]
+            bamboo_domain::pending_permission_since(&session),
+            Some(started)
         );
         let next_target =
             find_permission_replay_target(&session, "call-1", Some("generation-2")).unwrap();

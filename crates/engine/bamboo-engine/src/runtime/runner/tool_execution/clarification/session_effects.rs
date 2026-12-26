@@ -18,7 +18,6 @@ pub(super) fn append_waiting_tool_result_message(
     if let Some(origin) = permission_replay_origin {
         origin.bind_waiting_message(&mut tool_result_msg);
     }
-    bamboo_domain::mark_permission_timer(&mut tool_result_msg);
     tracing::debug!(
         "[{}] Adding tool result message for {}, tool_call_id: {}, message_id: {}",
         session_id,

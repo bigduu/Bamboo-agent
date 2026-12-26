@@ -151,58 +151,59 @@ pub fn pending_permission_occurrence(session: &Session) -> Option<ResponseOccurr
         .then_some(occurrence)
 }
 
-/// Opt in only at a fresh permission pause. Neither loading old Main nor
-/// updating the Session changes the clock. A replay may reuse the same result.
-pub fn mark_permission_timer(message: &mut Message) {
-    let Ok(payload) = serde_json::from_str::<serde_json::Value>(&message.content) else {
-        return;
-    };
-    if payload["status"] != "awaiting_permission_approval" {
-        return;
-    }
-    let Some(generation) = payload["permission_request"]["request_generation"]
-        .as_str()
-        .filter(|id| !id.trim().is_empty())
-    else {
-        return;
-    };
-    let metadata = message
-        .metadata
-        .get_or_insert_with(|| serde_json::json!({}));
-    if let Some(fields) = metadata.as_object_mut() {
-        fields.insert("permission_timer_v1".into(), generation.into());
-    }
-}
-
-/// Discovery hint only. Decision writers still check the canonical occurrence.
+/// Read the issuing Host's clock for this specific parked operation.
+/// Missing on older approvals and standalone SDK requests. The next
+/// permission gate replaces the payload even when it reuses the result ID.
 pub fn pending_permission_since(session: &Session) -> Option<chrono::DateTime<chrono::Utc>> {
     let pending = session.pending_question.as_ref()?;
     if pending.source != super::PendingQuestionSource::PauseTool {
         return None;
     }
-    let result = session
-        .messages
-        .iter()
-        .rev()
-        .find(|message| message.tool_call_id.as_deref() == Some(&pending.tool_call_id))?;
-    let metadata = result.metadata.as_ref()?;
-    let generation = metadata.get("permission_timer_v1")?.as_str()?;
+    let result =
+        session.messages.iter().rev().find(|message| {
+            message.tool_call_id.as_deref() == Some(pending.tool_call_id.as_str())
+        })?;
     let payload = serde_json::from_str::<serde_json::Value>(&result.content).ok()?;
+    let since = payload.get("approval_started_at")?.as_str()?.parse().ok()?;
     let request = &payload["permission_request"];
+    let generation = request["request_generation"].as_str()?;
     if result.role != Role::Tool
         || payload["status"] != "awaiting_permission_approval"
         || request["session_id"] != session.id
         || request["request_id"] != pending.tool_call_id
-        || request["request_generation"] != generation
-        || permission_request_generation(result)?.as_str() != generation
-        || metadata.get("permission_decision_receipt").is_some()
+        || generation.trim().is_empty()
+        || result.metadata.as_ref().is_some_and(|meta| {
+            meta.get("permission_decision_receipt").is_some()
+                || meta
+                    .get("permission_request")
+                    .is_some_and(|stored| stored["request_generation"] != generation)
+        })
     {
         return None;
     }
-    match metadata.get(PERMISSION_REPARKED_AT_KEY) {
-        Some(at) => at.as_str()?.parse().ok(),
-        None => Some(result.created_at),
-    }
+    Some(since)
+}
+
+/// Only an undispatched automatic denial belongs to the deadline worker.
+/// Owner and Supervisor decisions keep their own retry authority.
+pub fn pending_timeout_handoff(session: &Session) -> Option<ResponseOccurrence> {
+    let marker = session.metadata.get(ONCE_RESPONSE_HANDOFF_KEY)?;
+    let occurrence: ResponseOccurrence = serde_json::from_str(marker).ok()?;
+    let generation = occurrence.permission_generation.as_deref()?;
+    let message = session
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.id == occurrence.tool_result_message_id)?;
+    (session.pending_question.is_none()
+        && message
+            .metadata
+            .as_ref()?
+            .get("permission_timeout_generation")?
+            .as_str()?
+            == generation
+        && pending_permission_continuation(session).as_ref() == Some(&occurrence))
+    .then_some(occurrence)
 }
 
 /// The newest consumed typed response owns the current pending resume.
