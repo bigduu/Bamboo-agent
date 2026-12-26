@@ -4593,6 +4593,9 @@ async fn run_pipeline_inner(
         // Any intervening round breaks the streak, even one without tool calls.
         let previous_unloaded = last_unloaded.take();
         let standalone_discovery = correction.is_some();
+        // A completion or other new input may have resolved the dependency.
+        let child_batch_wait =
+            tool_policy_guard.take_child_batch_advice() && admitted_messages.is_empty();
         for message in admitted_messages {
             let Some(handle) =
                 tool_policy_guard.observe_background_exec_completion(&session.id, &message)
@@ -4864,6 +4867,8 @@ async fn run_pipeline_inner(
             };
             let recovery_policy = RoundRecoveryPolicy {
                 desktop: None,
+                child_batch_wait: child_batch_wait && ordinary && delivery_eligible
+                    && !delivery.pending() && session.pending_question.is_none(),
                 observation_tools,
                 pending_observation,
                 acceptance: acceptance_stage,

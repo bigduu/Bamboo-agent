@@ -140,6 +140,57 @@ async fn project_assignment_survives_internal_notifications_until_human_takeover
     }
 }
 
+#[tokio::test]
+async fn child_wait_advisory_requires_a_callable_plain_wait_on_the_final_ordinary_root() {
+    let root = Session::new("root", "model");
+    let tools = [schema("SubAgent", &["inspect", "wait"])];
+    let mut cfg = config(0);
+    let hint = |session: &Session, cfg: &AgentLoopConfig, wire: &[ToolSchema]| {
+        child_wait_advisory(
+            session,
+            cfg,
+            &tools,
+            wire,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        )
+    };
+    let advice = hint(&root, &cfg, &tools).unwrap();
+    assert!(advice.contains(r#"{"intent":"wait"}"#) && advice.contains("all unfinished"));
+    assert!(hint(&root, &cfg, &[]).is_none());
+    assert!(hint(&root, &cfg, &[schema("SubAgent", &["inspect"])]).is_none());
+    let mut targeted = tools.clone();
+    targeted[0].function.parameters["required"] = json!(["intent", "target"]);
+    assert!(hint(&root, &cfg, &targeted).is_none());
+    assert!(child_wait_advisory(
+        &root,
+        &cfg,
+        &tools,
+        &tools,
+        CapabilityLoadingMode::Progressive
+    )
+    .is_none());
+    assert!(bamboo_agent_core::tools::with_suspension_disabled(async {
+        hint(&root, &cfg, &tools)
+    })
+    .await
+    .is_none());
+
+    let mut manager = Session::new("manager", "model");
+    manager.set_project_id_meta("project");
+    manager
+        .metadata
+        .insert(PROJECT_MANAGER_SESSION_HINT.into(), manager.id.clone());
+    assert!(hint(&manager, &cfg, &tools).is_none());
+    cfg.capability_observations.manager_scope = Some(ManagerScope::Workspace);
+    assert!(hint(&manager, &cfg, &tools).is_none());
+    cfg.capability_observations.manager_scope = None;
+    cfg.capability_observations.project_worker = true;
+    assert!(hint(&root, &cfg, &tools).is_none());
+    cfg.capability_observations.project_worker = false;
+    cfg.permission_mode = Some(PermissionMode::Plan);
+    assert!(hint(&root, &cfg, &tools).is_none());
+}
+
 #[test]
 fn fallback_and_native_use_exact_eligible_tools_and_current_loading_state() {
     let mut session = Session::new("PRIVATE_ROOT", "model");

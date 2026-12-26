@@ -101,6 +101,24 @@ async fn partial_run(home: &Path) -> PartialRun {
     assert_eq!(facts["permission"], "auto");
     assert_eq!(facts["depth"], 0);
     assert_eq!(facts["SubAgent.create"], "callable");
+    // Compare the actual model catalogs, not the root's base executor. Only
+    // writable Roots can request condition waits, even with nested chat.
+    let subagent = |turn: &native_work::ModelRequest| {
+        let tool = turn
+            .tools
+            .iter()
+            .find(|s| s.function.name == "SubAgent")
+            .unwrap();
+        serde_json::to_value(tool).unwrap()
+    };
+    let root_tool = subagent(&parent);
+    let mut child_tool = root_tool.clone();
+    let until = child_tool["function"]["parameters"]["properties"]
+        .as_object_mut()
+        .unwrap()
+        .remove("until")
+        .expect("Root advertises condition waits");
+    assert!(until["properties"]["conditions"].is_object());
     assert!(!parent
         .tools
         .iter()
@@ -115,11 +133,17 @@ async fn partial_run(home: &Path) -> PartialRun {
             json!({"message":format!("Review lane {lane}.")}),
         );
         let (receipt, child) = parent_and_child_turns(&mut requests, &launch).await;
+        assert_eq!(subagent(&child), child_tool);
+        assert_eq!(subagent(&receipt), root_tool);
         let child_facts = capabilities(&child);
         assert_eq!(child_facts["role"], "child");
         assert_eq!(child_facts["scope"], "parent_assignment");
         assert_eq!(child_facts["depth"], 1);
         assert_eq!(child_facts["max_depth"], facts["max_depth"]);
+        assert_eq!(child_facts["SubAgent.wait"], "callable");
+        assert_eq!(child_facts["wait_targets"], json!(["direct_child"]));
+        assert_eq!(child_facts["SubAgent.inspect"], "callable");
+        assert_eq!(child_facts["SubAgent.ask_parent"], "callable");
         let response = model_tool_result(&receipt, &launch);
         let id = response["actor_id"].as_str().unwrap().to_owned();
         children.push((id, child));

@@ -89,6 +89,47 @@ pub(crate) async fn round_schemas(
     schemas
 }
 
+/// A plain wait is useful only on the actual outgoing route. Unlike a
+/// discovery suggestion this example must be callable without another round.
+pub(crate) fn child_wait_advisory(
+    session: &Session,
+    config: &AgentLoopConfig,
+    eligible: &[ToolSchema],
+    wire: &[ToolSchema],
+    mode: CapabilityLoadingMode,
+) -> Option<String> {
+    if session.is_project_manager_session()
+        || !SessionCallerReference::from(session).is_ordinary_root()
+    {
+        return None;
+    }
+    let routes = RequestRoutes::new(session, config, eligible, wire, mode);
+    if routes.policy.role != SessionRole::Root || routes.route("SubAgent", Some("wait")) != Callable
+    {
+        return None;
+    }
+    // The projected intent enum can be narrower than the eligible catalog.
+    let parameters = &wire
+        .iter()
+        .find(|tool| tool.function.name == "SubAgent")?
+        .function
+        .parameters;
+    if !parameters
+        .pointer("/properties/intent/enum")?
+        .as_array()?
+        .iter()
+        .any(|intent| intent == "wait")
+        || parameters.get("required").is_some_and(|fields| {
+            fields
+                .as_array()
+                .is_none_or(|fields| fields.iter().any(|field| field != "intent"))
+        })
+    {
+        return None;
+    }
+    Some(r#"[Runtime tool advisory] If still blocked on all unfinished children, call SubAgent once with {"intent":"wait"}. For one, add only its target."#.into())
+}
+
 struct RequestRoutes<'a> {
     session: &'a Session,
     eligible: &'a [ToolSchema],

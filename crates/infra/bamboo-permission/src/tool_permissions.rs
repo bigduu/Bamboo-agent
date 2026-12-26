@@ -1693,6 +1693,16 @@ pub fn check_permissions(
     }
 }
 
+/// Both the permission precheck and the compact facade can reject malformed
+/// input. Neither can infer that the caller intended to wait for every Child.
+pub fn subagent_wait_example(args: &Value) -> &'static str {
+    if args["intent"] == "wait" && args["until"].is_null() && args.get("action").is_none() {
+        r#". For one Child use {"intent":"wait","target":"<direct Child ActorId>"}."#
+    } else {
+        ""
+    }
+}
+
 fn subagent_permission_action(args: &Value) -> Result<Option<String>, PermissionError> {
     // Every branch names the field that has to change. A single opaque
     // "Invalid SubAgent routing arguments" left the caller with nothing to
@@ -1703,7 +1713,9 @@ fn subagent_permission_action(args: &Value) -> Result<Option<String>, Permission
             "Invalid SubAgent arguments: correct the named field and resend once".into(),
         )
     };
-    let reject = |reason: &str| PermissionError::InvalidArguments(reason.to_string());
+    let reject = |reason: &str| {
+        PermissionError::InvalidArguments(format!("{reason}{}", subagent_wait_example(args)))
+    };
     if !args.is_object() {
         return Err(invalid());
     }
@@ -1798,8 +1810,8 @@ fn subagent_permission_action(args: &Value) -> Result<Option<String>, Permission
                 }
             }
             "wait" => return Err(reject(
-                "Invalid SubAgent arguments: intent=wait does not accept message, role, model or \
-                 reply_to; keep only target",
+                "Invalid SubAgent arguments: intent=wait does not accept message, role, model, \
+                 reasoning_effort or reply_to",
             )),
             _ => return Err(invalid()),
         };
@@ -3653,6 +3665,23 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn subagent_compact_wait_invalid_shape_gives_a_named_wait_example() {
+        for args in [
+            json!({"intent":"wait","message":"private"}),
+            json!({"intent":"wait","target":["private","also-private"]}),
+            json!({"intent":"wait","role":"private"}),
+        ] {
+            assert!(matches!(check_permissions("SubAgent",&args),
+                Err(PermissionError::InvalidArguments(reason))
+                if reason.contains(r#"{"intent":"wait","target":"#) && !reason.contains("private")));
+        }
+        assert!(
+            matches!(check_permissions("SubAgent", &json!({"intent":"wait","until":{},"message":"bad"})),
+            Err(PermissionError::InvalidArguments(reason)) if !reason.contains(r#"{"intent":"wait""#))
+        );
     }
 
     #[test]

@@ -230,6 +230,11 @@ release-selection and Docker packaging contracts.
 
 ## npm CLI package
 
+The launcher includes `release-notes-v1.json` with its package name, version,
+source revision and up to 64 recent non-merge subjects since the preceding
+reachable version tag. Assembly reads local Git history at the authenticated
+source. Clients can display the notes directly from the verified tarball.
+
 [Publish Bamboo CLI to npm](../../.github/workflows/publish-npm.yml) runs on
 protected Dev. After publishing the verified desktop manifest, the consumer
 requests npm publication for the current stable release with the frozen source
