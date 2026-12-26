@@ -1082,9 +1082,8 @@ async fn headless_guidance_requires_native_proof_and_a_live_owning_root() {
         .await;
 }
 
-#[test]
-fn prior_team_after_planning_fits_the_existing_advisory_budget() {
-    use bamboo_domain::{FunctionCall, Message, SessionMessageId, ToolCall};
+fn prior_team_parent_with_plan() -> Session {
+    use bamboo_domain::{Message, SessionMessageId};
     let mut parent = Session::new("p", "m");
     parent
         .session_inbox_admission_mut()
@@ -1103,6 +1102,13 @@ fn prior_team_after_planning_fits_the_existing_advisory_budget() {
         created_at: now,
         updated_at: now,
     });
+    parent
+}
+
+#[test]
+fn prior_team_after_planning_fits_the_existing_advisory_budget() {
+    use bamboo_domain::{FunctionCall, Message, ToolCall};
+    let mut parent = prior_team_parent_with_plan();
     let mut cfg = config(2);
     let mut schedule = Default::default();
     cfg.team_recheck = reconsider_team(&parent, &mut schedule, &[]);
@@ -1116,6 +1122,21 @@ fn prior_team_after_planning_fits_the_existing_advisory_budget() {
             role: "implementer",
         });
     }
+    // The longest allowed role must leave two complete, independently
+    // copyable targets in both guides. The first guide can fit a third.
+    let first = guidance(
+        &parent,
+        &cfg,
+        &tools,
+        &tools,
+        CapabilityLoadingMode::StickyFallback,
+    );
+    facts(&first);
+    let initial = first.routes.unwrap().content;
+    let copy = "Match? Copy target as-is + message only";
+    let pair = "\nimplementer \"prior/0000000000000001\"\nimplementer \"prior/0000000000000002\"";
+    assert!(initial.contains(&format!("Prior reusable_targets by launch. {copy}{pair}")));
+    assert_eq!(initial.matches(copy).count(), 1);
     assert!(!hint(&parent, &cfg, &tools).unwrap().contains("prior/"));
     parent.add_message(Message::assistant(
         "",
@@ -1139,14 +1160,12 @@ fn prior_team_after_planning_fits_the_existing_advisory_budget() {
     let note = hint(&parent, &cfg, &tools).unwrap();
     assert!(reconsider_team(&parent, &mut schedule, &cfg.prior_team).is_none());
     assert!(note.len() <= 256 && !note.contains("private"), "{note}");
-    assert!(
-        note.contains("target + message only") && note.contains("SubAgent chat"),
-        "{note}"
-    );
-    let offered: Vec<_> = note
-        .split_ascii_whitespace()
-        .filter_map(|part| part.strip_prefix("target="))
-        .collect();
+    assert!(note.ends_with(&format!("By launch. {copy}{pair}")));
+    assert_eq!(note.matches(copy).count(), 1);
+    assert!(note.contains("unassigned #2") && note.contains("Keep #1 with its owner."));
+    assert!(note.contains("scope and capacity") && note.contains("Avoid rereads."));
+    assert!(note.contains("SubAgent chat"), "{note}");
+    let offered = quoted_targets(&note, "implementer");
     assert_eq!(
         offered,
         ["prior/0000000000000001", "prior/0000000000000002"]
@@ -1154,6 +1173,18 @@ fn prior_team_after_planning_fits_the_existing_advisory_budget() {
     assert!(hint(&parent, &cfg, &tools[..1]).is_none());
     parent.messages.last_mut().unwrap().tool_success = Some(false);
     assert!(!hint(&parent, &cfg, &tools).unwrap().contains("prior/"));
+}
+
+fn quoted_targets<'a>(guide: &'a str, role: &str) -> Vec<&'a str> {
+    guide
+        .lines()
+        .skip(1)
+        .map(|line| {
+            let (label, value) = line.split_once(' ').unwrap();
+            assert_eq!(label, role);
+            value.strip_prefix('"').unwrap().strip_suffix('"').unwrap()
+        })
+        .collect()
 }
 
 #[test]
@@ -1175,13 +1206,66 @@ fn prior_team_is_request_local_and_needs_a_callable_chat_route() {
         let _ = facts(&view);
         view.routes.unwrap().content
     };
-    assert!(hint(&session, &config, &tools).contains("worker target=west"));
-    assert!(!hint(&session, &config, &[]).contains("worker target=west"));
+    assert!(hint(&session, &config, &tools).contains("worker \"west\""));
+    assert!(!hint(&session, &config, &[]).contains("west"));
     config.permission_mode = Some(PermissionMode::Plan);
-    assert!(!hint(&session, &config, &tools).contains("worker target=west"));
+    assert!(!hint(&session, &config, &tools).contains("west"));
     config.permission_mode = None;
     session.add_message(Message::assistant("working", None));
-    assert!(!hint(&session, &config, &tools).contains("worker target=west"));
+    assert!(!hint(&session, &config, &tools).contains("west"));
+}
+
+// ACP's first and subsequent wire tool sets for an ordinary team.
+fn prior_team_catalog() -> [ToolSchema; 8] {
+    [
+        schema("Read", &[]),
+        schema(
+            "SubAgent",
+            &["chat", "inspect", "control", "ask_parent", "wait"],
+        ),
+        schema("Task", &[]),
+        schema("session_history_current", &[]),
+        bamboo_domain::discovery_control_fallback_schema(),
+        schema("team_board", &["post", "receive", "search"]),
+        schema("session_message", &["send"]),
+        schema("spawn_session", &[]),
+    ]
+}
+
+#[test]
+fn prior_team_keeps_a_single_target_with_task_and_discovery_guidance() {
+    let mut parent = prior_team_parent_with_plan();
+    parent.set_task_list_version_meta("1");
+    let mut config = config(1);
+    config.permission_mode = Some(PermissionMode::Auto);
+    let catalog = prior_team_catalog();
+    // Task and discovery facts leave only 111 bytes for the first offer.
+    for role in ["explorer", "implementer"] {
+        config.prior_team = vec![team_continuity::TeamMember {
+            target: "prior/0000000000000001".into(),
+            role,
+        }];
+        let view = guidance(
+            &parent,
+            &config,
+            &catalog,
+            &catalog[..5],
+            CapabilityLoadingMode::StickyFallback,
+        );
+        let routes = facts(&view);
+        assert_eq!(routes["Task"]["ready_count"], 2);
+        assert_eq!(routes["Task"]["expected_version"], 1);
+        assert_eq!(routes["team_board"], "discoverable");
+        let text = view.routes.unwrap().content;
+        assert!(text.contains("discover_capabilities"), "{text}");
+        assert!(text.contains("The Host checks"), "{text}");
+        let start = text.find(" Prior reusable_targets by launch.").unwrap();
+        assert!(text.len() - start <= 111, "{text}");
+        assert!(
+            text.ends_with(&format!("\n{role} \"prior/0000000000000001\"")),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -1204,20 +1288,7 @@ fn prior_team_preserves_two_targets_with_board_and_discovery_guidance() {
             role: "explorer",
         });
     }
-    // ACP's first and subsequent wire tool sets for an ordinary team.
-    let catalog = [
-        schema("Read", &[]),
-        schema(
-            "SubAgent",
-            &["chat", "inspect", "control", "ask_parent", "wait"],
-        ),
-        schema("Task", &[]),
-        schema("session_history_current", &[]),
-        bamboo_domain::discovery_control_fallback_schema(),
-        schema("team_board", &["post", "receive", "search"]),
-        schema("session_message", &["send"]),
-        schema("spawn_session", &[]),
-    ];
+    let catalog = prior_team_catalog();
     let mode = CapabilityLoadingMode::StickyFallback;
     for (len, board) in [(5, "discoverable"), (6, "callable")] {
         let view = guidance(&parent, &config, &catalog, &catalog[..len], mode);
@@ -1230,11 +1301,12 @@ fn prior_team_preserves_two_targets_with_board_and_discovery_guidance() {
         // distinct copyable targets in launch order and the follow-up shape.
         let (guide, roster) = text.split_once("Prior reusable_targets").unwrap();
         assert!(!guide.contains("target="), "{text}");
-        assert!(roster.contains("target + message only"), "{text}");
-        let offered: Vec<_> = roster
-            .split_ascii_whitespace()
-            .filter_map(|item| item.strip_prefix("target="))
-            .collect();
+        assert!(targets.iter().all(|id| !guide.contains(*id)), "{text}");
+        assert!(
+            roster.contains("Copy target as-is + message only"),
+            "{text}"
+        );
+        let offered = quoted_targets(roster, "explorer");
         assert_eq!(offered, targets);
     }
 }
