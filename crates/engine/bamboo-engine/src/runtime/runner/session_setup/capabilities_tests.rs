@@ -737,7 +737,11 @@ fn team_advice_is_for_the_current_ready_plan_and_exact_callable_surface() {
     assert!(note.contains("SubAgent") && !note.contains("PRIVATE") && note.len() <= 256);
     assert!(note.contains("row #1") && note.contains("row #2"));
     assert!(note.contains("unassigned") && note.contains("reads"));
-    assert!(note.contains("requested or worthwhile"));
+    assert!(note.contains("authorized") && note.contains("within capacity"));
+    assert!(
+        note.contains("delegate independent") && note.contains("SubAgent chat before local reads")
+    );
+    assert!(note.contains("Reuse a suitable member") && note.contains("overlapping writes"));
     // The second leaf can move even when the first and both IDs stay put.
     let mut reordered = session.clone();
     reordered.task_list.as_mut().unwrap().items.insert(

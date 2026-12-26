@@ -612,7 +612,7 @@ pub(crate) fn team_advisory(
             } else {
                 String::new()
             };
-            format!("[Team scheduling] If authorized and within capacity, use SubAgent chat for independent work left on unassigned row #{step} if requested or worthwhile. {split}Reuse a suitable member. Avoid duplicate reads and overlapping writes.")
+            format!("[Team scheduling] If authorized and within capacity, delegate independent work left on unassigned row #{step} via SubAgent chat before local reads. {split}Reuse a suitable member. Avoid duplicate reads and overlapping writes.")
         })
 }
 
