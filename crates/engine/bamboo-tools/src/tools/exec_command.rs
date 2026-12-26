@@ -1299,7 +1299,7 @@ impl Tool for ExecCommandTool {
          Send independent checks as separate tool calls in the same response. \
          Inspect a result before choosing any command that depends on it. \
          Keep builds and tests you need to verify attached to this call. \
-         A running command returns session_id and stdin_writable. Use write_stdin to check progress, wait for exit, or stop it. Send input only when stdin_writable=true. Inspect the output and decide whether to keep waiting or investigate. \
+         For running commands use write_stdin with session_id to poll, wait or stop. Send input only when stdin_writable=true. Unread results expire 300s after completion. Host restarts invalidate handles. \
          Preserve the command's own exit status when piping test output. \
          interactive=true keeps a stdin pipe open for input. Output is bounded and reports omitted bytes. Set retain_output=true when you need to inspect a long log after the run."
     }
