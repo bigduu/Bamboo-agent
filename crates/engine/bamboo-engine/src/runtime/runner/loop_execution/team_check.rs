@@ -176,6 +176,7 @@ pub(super) fn narrow_catalog(
     dispatch: bool,
     schemas: &mut Vec<ToolSchema>,
 ) {
+    config.compact_read_context = false;
     let name = match check {
         Some(TeamCheck::NeedRead { .. } | TeamCheck::Member { local: true, .. }) => "Read",
         _ if dispatch && delivery::dispatch_only(session) => "SubAgent",
@@ -200,6 +201,7 @@ pub(super) fn narrow_catalog(
     schemas.retain(|s| s.function.name == name);
     // round_schemas recomputes this flag from scratch on the next round.
     config.native_exec_guidance = false;
+    config.compact_read_context = schemas.len() == 1;
 }
 
 async fn reissue(
@@ -252,6 +254,7 @@ mod tests {
         let original = serde_json::to_value(&available[1]).unwrap();
         narrow_catalog(&child, &mut config, Some(&check), false, &mut available);
         assert!(!config.native_exec_guidance);
+        assert!(config.compact_read_context);
         assert_eq!(available.len(), 1);
         assert_eq!(serde_json::to_value(&available[0]).unwrap(), original);
 
@@ -259,6 +262,7 @@ mod tests {
         config.native_exec_guidance = true;
         narrow_catalog(&child, &mut config, Some(&check), false, &mut missing);
         assert!(config.native_exec_guidance);
+        assert!(!config.compact_read_context);
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].function.name, "Task");
         assert!(check.validate("unverified", false, false).is_none());

@@ -1686,6 +1686,18 @@ fn build_request_envelope_with_context_hashes<'a>(
         // route facts stay outside the scope and the durable transcript.
         cache_scope["supervisor_policy_sha256"] = digest.into();
     }
+    // Keep the encoding in the cache boundary. A later task with the very
+    // same tools can still require the ordinary event format.
+    let compact_read = config.compact_read_context
+        && !standalone_discovery
+        && matches!((session.kind, tool_schemas, wire_tool_schemas),
+            (kind, [tool], [wire]) if tool.function.name == wire.function.name
+                && matches!((kind, tool.function.name.as_str()),
+                    (bamboo_domain::SessionKind::Child, "Read")
+                        | (bamboo_domain::SessionKind::Root, "SubAgent")));
+    if compact_read {
+        cache_scope["read_orientation_version"] = 1.into();
+    }
     let scope_digest = |scope: &serde_json::Value| {
         hex::encode(Sha256::digest(
             serde_json::to_vec(scope).expect("cache scope is serializable"),
@@ -1749,8 +1761,11 @@ fn build_request_envelope_with_context_hashes<'a>(
         session,
         context_blocks,
         &real_transcript,
-        cache_scope_sha256,
-        legacy_scope.as_deref(),
+        super::context_ledger::ProjectionScope {
+            key: cache_scope_sha256,
+            legacy: legacy_scope.as_deref(),
+            compact_read,
+        },
         prepared_context.truncation_occurred,
     );
     let mut model_transcript = ledger.transcript;

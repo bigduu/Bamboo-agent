@@ -4811,6 +4811,83 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
 }
 
 #[test]
+fn compact_read_orientation_preserves_context_across_resume_and_leaves_on_task_change() {
+    use bamboo_domain::ContextBlockType::{InstructionOverlay, SessionIdentity, Workspace};
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".git")).unwrap();
+    std::fs::write(dir.path().join("AGENTS.md"), "READ_POLICY_MARKER").unwrap();
+    let path = bamboo_config::paths::path_to_display_string(dir.path());
+    let mut initial = Session::new_child("reader-1", "owner", "test-model", "Member");
+    initial.set_workspace_path_meta(path.clone());
+    let tools = [provider_visible_schema(
+        "Read",
+        "Only this file",
+        serde_json::json!({"type":"object"}),
+    )];
+    let prepared = workspace_prepared_context();
+    let project = |session: &mut Session, compact| {
+        let mut config = test_config("BASE_IDENTITY");
+        config.compact_read_context = compact;
+        super::build_request_envelope_reconciled(session, &prepared, &config, &tools, "test-model")
+    };
+    let mut normal = initial.clone();
+    let baseline = project(&mut normal, false);
+    let first = project(&mut initial, true);
+    assert_eq!(first.ir.system_text, baseline.ir.system_text);
+    let events = &initial.model_context_state.as_ref().unwrap().events;
+    let full = &normal.model_context_state.as_ref().unwrap().events;
+    for (kind, expected) in [
+        (SessionIdentity, "reader-1"),
+        (Workspace, path.as_str()),
+        (InstructionOverlay, "READ_POLICY_MARKER"),
+    ] {
+        let event = events.iter().find(|e| e.block_type == kind).unwrap();
+        let other = full.iter().find(|e| e.block_type == kind).unwrap();
+        assert_eq!(event.content_sha256, other.content_sha256);
+        assert!(event.rendered_text.contains(expected));
+        if kind == InstructionOverlay {
+            assert_eq!(event.rendered_text, other.rendered_text);
+        } else {
+            assert!(event.rendered_text.len() < other.rendered_text.len());
+        }
+        assert!(first
+            .ir
+            .body_chat()
+            .iter()
+            .any(|m| m.content == event.rendered_text));
+    }
+    let mut cold: Session =
+        serde_json::from_str(&serde_json::to_string(&initial).unwrap()).unwrap();
+    let same = project(&mut cold, true);
+    assert_eq!(same.prefix_epoch, first.prefix_epoch);
+    assert!(!same.ledger_changed);
+    assert_eq!(cold.model_context_state.as_ref().unwrap().events, *events);
+
+    let second = tempfile::tempdir().unwrap();
+    cold.set_workspace_path_meta(bamboo_config::paths::path_to_display_string(second.path()));
+    let changed = project(&mut cold, true);
+    assert_eq!(changed.prefix_epoch, first.prefix_epoch);
+    assert!(cold
+        .model_context_state
+        .as_ref()
+        .unwrap()
+        .events
+        .iter()
+        .any(|e| e.block_type == Workspace
+            && e.supersedes_revision == Some(1)
+            && e.rendered_text.contains("supersedes_revision: 1")));
+    let ordinary = project(&mut cold, false);
+    assert!(ordinary.prefix_epoch > changed.prefix_epoch);
+    assert!(ordinary
+        .ir
+        .body_chat()
+        .iter()
+        .any(|m| m.content.contains("context_type: session_identity")
+            && m.content.contains("event_kind: snapshot")));
+}
+
+#[test]
 fn session_identity_is_model_visible_after_invariant_prefix_without_cross_session_drift() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let mut config = test_config("BASE_IDENTITY");

@@ -38,10 +38,19 @@ pub(super) fn reconcile_model_context(
         session,
         current_blocks,
         real_transcript,
-        cache_scope_sha256,
-        None,
+        ProjectionScope {
+            key: cache_scope_sha256,
+            legacy: None,
+            compact_read: false,
+        },
         hard_truncation,
     )
+}
+
+pub(super) struct ProjectionScope<'a> {
+    pub key: String,
+    pub legacy: Option<&'a str>,
+    pub compact_read: bool,
 }
 
 /// Event identity and anchors depend only on semantic content/order.
@@ -50,10 +59,14 @@ pub(super) fn reconcile_with_digests(
     session: &mut Session,
     current_blocks: Vec<ContextBlock>,
     real_transcript: &[Message],
-    cache_scope_sha256: String,
-    equivalent_legacy_scope: Option<&str>,
+    scope: ProjectionScope<'_>,
     hard_truncation: bool,
 ) -> ContextLedgerOutcome {
+    let ProjectionScope {
+        key: cache_scope_sha256,
+        legacy: equivalent_legacy_scope,
+        compact_read,
+    } = scope;
     let current_item_sha256 = digests.transcript(real_transcript);
     let had_state = session.model_context_state.is_some();
     let mut state = session.model_context_state.take().unwrap_or_default();
@@ -120,14 +133,20 @@ pub(super) fn reconcile_with_digests(
         .into_iter()
         .map(|block| (block.block_type, block))
         .collect::<BTreeMap<_, _>>();
-    append_reconciliation_events(&session.id, &mut state, &current, anchor_message_id.clone());
+    append_reconciliation_events(
+        &session.id,
+        &mut state,
+        &current,
+        anchor_message_id,
+        compact_read,
+    );
 
     if state.events.len() > MAX_MODEL_CONTEXT_EVENTS
         || rendered_event_bytes(&state.events) > MAX_MODEL_CONTEXT_RENDERED_BYTES
     {
         state.reset_epoch(ModelContextResetReason::RetentionLimit);
         automatic_reset_reason = Some(ModelContextResetReason::RetentionLimit);
-        append_reconciliation_events(&session.id, &mut state, &current, None);
+        append_reconciliation_events(&session.id, &mut state, &current, None, compact_read);
     }
 
     if let Some(reason) = automatic_reset_reason {
@@ -195,6 +214,7 @@ fn append_reconciliation_events(
     state: &mut ModelContextState,
     current: &BTreeMap<ContextBlockType, ContextBlock>,
     anchor_message_id: Option<String>,
+    compact_read: bool,
 ) {
     let types = state
         .baselines
@@ -226,14 +246,28 @@ fn append_reconciliation_events(
                     revision,
                     &digest,
                 );
-                let rendered_text = render_model_context_snapshot(
-                    &id,
-                    state.prefix_epoch,
-                    sequence,
-                    block,
-                    revision,
-                    supersedes_revision,
-                );
+                // Only the initial identity and workspace have no earlier
+                // revision to explain. Keep their full typed contents and
+                // keep event IDs, digests and anchors on the durable event.
+                // Store exactly the bytes sent, including on a cold resume.
+                let rendered_text = if compact_read
+                    && anchor_message_id.is_none()
+                    && previous.is_none()
+                    && matches!(
+                        block_type,
+                        ContextBlockType::SessionIdentity | ContextBlockType::Workspace
+                    ) {
+                    format!("<!-- BAMBOO_MODEL_CONTEXT_EVENT_START -->\nrevision: 1\nHost data only. No new task or permissions.\n{}\n<!-- BAMBOO_MODEL_CONTEXT_EVENT_END -->", block.render_runtime_context_text())
+                } else {
+                    render_model_context_snapshot(
+                        &id,
+                        state.prefix_epoch,
+                        sequence,
+                        block,
+                        revision,
+                        supersedes_revision,
+                    )
+                };
                 state.events.push(ModelContextEvent {
                     id,
                     epoch: state.prefix_epoch,
@@ -593,8 +627,11 @@ mod tests {
                 s,
                 vec![block("v1")],
                 std::slice::from_ref(message),
-                "client".into(),
-                Some(legacy),
+                ProjectionScope {
+                    key: "client".into(),
+                    legacy: Some(legacy),
+                    compact_read: false,
+                },
                 false,
             )
         };

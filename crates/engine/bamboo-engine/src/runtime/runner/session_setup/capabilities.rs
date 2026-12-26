@@ -41,6 +41,7 @@ pub(crate) async fn round_schemas(
     config: &mut AgentLoopConfig,
     tools: &dyn ToolExecutor,
 ) -> Vec<ToolSchema> {
+    config.compact_read_context = false;
     let host = &mut config.capability_observations;
     if let Some(settings) = &config.capability_settings {
         let live = settings.read().await;
