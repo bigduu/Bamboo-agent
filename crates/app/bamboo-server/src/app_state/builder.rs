@@ -7,6 +7,7 @@ use super::init::{
 };
 use super::tools::{build_base_tools, build_root_tools};
 use super::*;
+use crate::handlers::agent::plugin::HeadlessDiscovery;
 use crate::tool_event_router::{CombinedToolEventPublisher, ToolEventRouter};
 use crate::tools::OptionalSubagentModelResolver;
 use bamboo_agent_core::storage::Storage;
@@ -195,12 +196,30 @@ impl AppState {
         Self::new_with_memory_store(bamboo_home_dir, memory_store).await
     }
 
+    /// Only the owner of a one-shot CLI may overlap read-only npm discovery
+    /// with local startup. Dropping the returned work cancels pending lookups.
+    pub async fn new_for_headless(
+        bamboo_home_dir: PathBuf,
+    ) -> Result<(Self, HeadlessDiscovery), AppError> {
+        let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
+        let mut discovery = HeadlessDiscovery::default();
+        let state = Self::new_with_memory_store_and_startup(
+            bamboo_home_dir,
+            memory_store,
+            HostStartup::Normal,
+            Some(&mut discovery),
+        )
+        .await?;
+        Ok((state, discovery))
+    }
+
     pub(crate) async fn new_for_managed_update(bamboo_home_dir: PathBuf) -> Result<Self, AppError> {
         let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
         Self::new_with_memory_store_and_startup(
             bamboo_home_dir,
             memory_store,
             HostStartup::ManagedUpdate,
+            None,
         )
         .await
     }
@@ -211,8 +230,13 @@ impl AppState {
         bamboo_home_dir: PathBuf,
         memory_store: bamboo_memory::memory_store::MemoryStore,
     ) -> Result<Self, AppError> {
-        Self::new_with_memory_store_and_startup(bamboo_home_dir, memory_store, HostStartup::Normal)
-            .await
+        Self::new_with_memory_store_and_startup(
+            bamboo_home_dir,
+            memory_store,
+            HostStartup::Normal,
+            None,
+        )
+        .await
     }
 
     /// Exercise real Chromium across HTTP and Root tools using disposable
@@ -224,6 +248,7 @@ impl AppState {
             bamboo_home_dir,
             memory_store,
             HostStartup::BrowserPages,
+            None,
         )
         .await
     }
@@ -239,6 +264,7 @@ impl AppState {
             bamboo_home_dir,
             memory_store,
             HostStartup::LegacyIngress,
+            None,
         )
         .await
     }
@@ -247,6 +273,7 @@ impl AppState {
         bamboo_home_dir: PathBuf,
         memory_store: bamboo_memory::memory_store::MemoryStore,
         startup: HostStartup,
+        discovery: Option<&mut HeadlessDiscovery>,
     ) -> Result<Self, AppError> {
         // Plugin receipts and managed commands must have stable absolute paths
         // even when --data-dir is relative to the launch directory.
@@ -290,6 +317,9 @@ impl AppState {
             }
         };
         config.publish_env_vars();
+        if let (Some(discovery), Some(facade)) = (discovery, &config_facade) {
+            *discovery = HeadlessDiscovery::begin(&bamboo_home_dir, &config.plugin_trust, facade);
+        }
 
         // Loud, unmissable startup signal: `plugin_trust.enforcement: off`
         // silently affects EVERY future `bamboo plugin install`/`update`
