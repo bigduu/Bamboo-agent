@@ -615,3 +615,31 @@ fn report_replay_requires_the_same_admitted_frame_and_cannot_satisfy_another_ste
     assert!(!next.queried(&queried));
     assert_eq!(next.validate(&full).unwrap().1["redelivered"], true);
 }
+
+#[test]
+fn only_a_bound_terminal_format_failure_ends_a_pending_review() {
+    let mut parent = root();
+    dispatch(&mut parent, "build", "author", false);
+    dispatch(&mut parent, "lint", "critic", false);
+    let id = outcome(&mut parent, "critic", 'c', false);
+    let message = parent.messages.pop().unwrap();
+    let mut envelope: SessionMessageEnvelope =
+        serde_json::from_value(message.metadata.unwrap()["session_message"].clone()).unwrap();
+    let SessionMessageBody::ChildOutcome(ref mut outcome) = envelope.body else {
+        unreachable!()
+    };
+    outcome.status = "error".to_owned();
+    outcome.error = Some(crate::session_app::child_session::delivery::INVALID_REPORT.to_owned());
+    let attrs = &mut outcome.provider_message.as_mut().unwrap().metadata;
+    attrs.insert("child_status".into(), json!("error"));
+    attrs.insert("child_final_response_included".into(), json!(false));
+    parent.add_message(envelope.to_provider_message().unwrap());
+    assert!(!Review::current(&parent).unwrap().unwrap().finished());
+    parent.session_inbox_admission_mut().record(id, 1);
+    assert!(matches!(
+        Review::current(&parent),
+        Some(Err("team_review: required member failed report validation"))
+    ));
+    parent.add_message(Message::user("New independent request"));
+    assert!(Review::current(&parent).is_none());
+}

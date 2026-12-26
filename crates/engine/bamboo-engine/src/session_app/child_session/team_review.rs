@@ -114,17 +114,32 @@ impl Review {
             let Some(meta) = msg.metadata.as_ref() else {
                 continue;
             };
-            if meta["runtime_kind"] != "child_completion_resume"
-                || meta["child_final_response_included"] != true
-                || meta["child_output_truncated"] == true
-            {
+            if meta["runtime_kind"] != "child_completion_resume" {
                 continue;
             }
             let Some(event) = admitted_outcome(session, msg) else {
                 continue;
             };
             if let SessionMessageBody::ChildOutcome(outcome) = event.body {
+                // A terminal format failure has already used the member's
+                // correction budget. Polling cannot turn it into a receipt.
+                if outcome.status == "error"
+                    && meta["child_status"] == "error"
+                    && meta["child_session_id"] == outcome.child_session_id
+                    && outcome
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.contains(super::delivery::INVALID_REPORT))
+                    && state.steps.iter().any(|step| {
+                        step.source.is_none()
+                            && step.actor.as_ref() == Some(&outcome.child_session_id)
+                    })
+                {
+                    return Some(Err("team_review: required member failed report validation"));
+                }
                 if outcome.status == "completed"
+                    && meta["child_final_response_included"] == true
+                    && meta["child_output_truncated"] != true
                     && outcome.error.is_none()
                     && meta["child_session_id"] == outcome.child_session_id
                     && meta["child_status"] == "completed"

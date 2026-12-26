@@ -21,6 +21,7 @@ static TEMPLATE: LazyLock<Regex> = LazyLock::new(|| {
 struct Contract<'a> {
     label: &'a str,
     extension: &'a str,
+    spec: &'a str,
     list: bool,
     sort: bool,
 }
@@ -65,6 +66,7 @@ fn parse_contract(input: &str) -> Option<Contract<'_>> {
         return None;
     }
     Some(Contract {
+        spec,
         list,
         label: found.get(1)?.as_str(),
         extension: found.get(2).map_or("", |m| m.as_str()),
@@ -72,11 +74,36 @@ fn parse_contract(input: &str) -> Option<Contract<'_>> {
     })
 }
 
+/// Limit a per-file override to a clause explicitly naming this Read.
+fn letters_only(spec: &str, name: &str) -> bool {
+    let stem = std::path::Path::new(name)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or(name);
+    spec.split(['，', '。', ',', '\n', ';', '；'])
+        .any(|clause| {
+            let Some(rest) = clause
+                .trim()
+                .strip_prefix(name)
+                .or_else(|| clause.trim().strip_prefix(stem))
+            else {
+                return false;
+            };
+            (rest.starts_with(char::is_whitespace) || rest.starts_with(['只', ':', '：']))
+                && ((rest.contains("只") && rest.contains("字母") && !rest.contains("整数"))
+                    || rest.contains("letters only")
+                    || rest.contains("only letters"))
+        })
+}
+
+pub(crate) const INVALID_REPORT: &str = "team_report: invalid or incomplete compact Read report";
+
 pub(crate) struct Report {
     prefix: String,
     sort: bool,
     list: bool,
     followup: bool,
+    letters_only: bool,
 }
 
 impl Report {
@@ -104,6 +131,7 @@ impl Report {
             prefix: format!("{}={name}:", contract.label),
             sort: contract.sort,
             list: contract.list,
+            letters_only: contract.list && letters_only(contract.spec, name),
             followup: child
                 .session_inbox_admission()
                 .and_then(|s| s.latest_admitted_id())
@@ -112,7 +140,9 @@ impl Report {
     }
 
     pub(crate) fn hint(&self) -> String {
-        let shape = if self.list {
+        let shape = if self.letters_only {
+            "only the selected single letters separated by ASCII commas. Omit values, flags, brackets and dispatch tags"
+        } else if self.list {
             "requested letters alone or letter=integer pairs, ASCII commas"
         } else {
             "one integer"
@@ -140,14 +170,21 @@ impl Report {
         if format!("{}={}:", label.trim(), file.trim()) != self.prefix {
             return None;
         }
-        let data = unwrap_pair(data.trim(), '<', '>');
+        let data = data.trim();
+        let data = if data.matches('<').count() == 1 && data.matches('>').count() == 1 {
+            unwrap_pair(data, '<', '>')
+        } else {
+            data
+        };
         if !self.list {
             return integer(data).then(|| format!("{}{data}", self.prefix));
         }
         let mut fields = Vec::new();
         let mut pairs = None;
-        for field in data.split([',', '，']) {
-            let (key, value) = match field.trim().split_once('=') {
+        for field in data.split([',', '，', '、']) {
+            let field = unwrap_pair(field.trim(), '<', '>');
+            let (key, value) = match field.split_once('=') {
+                Some(_) if self.letters_only => return None,
                 Some((k, v)) if integer(v.trim()) => (k.trim(), Some(v.trim())),
                 Some(_) => return None,
                 None => (field.trim(), None),
@@ -437,6 +474,7 @@ mod tests {
             sort: true,
             list: true,
             followup: false,
+            letters_only: false,
         }
     }
 
@@ -487,6 +525,23 @@ mod tests {
             unsorted.canonical("PROOF=data.csv:C, A").unwrap(),
             "PROOF=data.csv:C,A"
         );
+    }
+
+    #[test]
+    fn a_letters_only_clause_stays_with_the_named_member() {
+        let input = "inventory 列出数值，errors 只列出出现错误的字母。按字母升序。";
+        assert!(letters_only(input, "errors.csv"));
+        assert!(!letters_only(input, "inventory.csv"));
+        assert!(!letters_only(input, "err.csv"));
+        let report = Report {
+            letters_only: true,
+            ..compact()
+        };
+        assert_eq!(
+            report.canonical("PROOF=data.csv:<D>、<C>").unwrap(),
+            "PROOF=data.csv:C,D"
+        );
+        assert!(report.canonical("PROOF=data.csv:C=1,D=2").is_none());
     }
 
     #[test]

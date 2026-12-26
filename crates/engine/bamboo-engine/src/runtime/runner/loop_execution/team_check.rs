@@ -1,7 +1,7 @@
 //! Provisional replies use the existing acceptance buffer. Check only public
 //! compact team turns, leaving the normal output-limit recovery path first.
 use crate::runtime::config::AgentLoopConfig;
-use crate::session_app::child_session::delivery::{Delivery, Report};
+use crate::session_app::child_session::delivery::{Delivery, Report, INVALID_REPORT};
 use bamboo_domain::{Role, Session};
 use serde_json::{json, Value};
 
@@ -53,7 +53,7 @@ impl TeamCheck {
     pub(super) fn hint(&self, retried: bool) -> String {
         match self {
             Self::Member(report) if retried => {
-                format!("Previous draft failed the format check. {}", report.hint())
+                format!("Invalid format. Start with the exact prefix below. Use the successful Read and omit task tags, prose and markup. {}", report.hint())
             }
             Self::Member(report) => report.hint(),
             Self::Parent(check) => check.hint(),
@@ -83,7 +83,7 @@ impl TeamCheck {
 
     pub(super) fn error(&self) -> &'static str {
         match self {
-            Self::Member(_) => "team_report: invalid or incomplete compact Read report",
+            Self::Member(_) => INVALID_REPORT,
             Self::Parent(_) => "team_delivery: missing or invalid result receipts",
         }
     }

@@ -1126,12 +1126,15 @@ parallel, then wait, and declares a one-line report template. For example,
 `Reply in one line PROOF=<filename>.csv:<result> with one integer`.
 The compact grammar supports an integer, a comma list of letters or
 letter/integer pairs. An explicit request for alphabetical order permits
-sorting. A member must have a matching assignment and a complete Read
+sorting. A clause naming a file or its stem can restrict that member to
+letters only. A member must have a matching assignment and a complete Read
 receipt for the current activation. Only unambiguous presentation changes
 are allowed. A wrong label, wrong filename, duplicate key, mixed list or
 partial output cannot be silently repaired. The check does not validate
 calculations. Follow-up tasks can depend on the original member's earlier
-answer. Ordinary prose and general structured reports keep their own paths.
+answer. When a required reviewer exhausts the format retry and the Host
+admits its terminal format error, pending review stops. Ordinary prose
+and general structured reports keep their own paths.
 
 The parent binds each complete Read frame to its admitted source and
 dispatch. A short code after each frame must be echoed on a private first
@@ -1139,13 +1142,16 @@ line in the final turn. The Host removes this line before publication.
 A missing or repeated code holds the draft back. Within the run budget
 the Host reloads the original admitted notices from the parent store and
 reissues unconfirmed ones once. When the header cannot identify a subset,
-all outstanding frames are reissued. This creates no new completion,
+all outstanding frames are reissued. A completed result inspection or
+wait can carry the reissue on the existing next model turn after the
+original frames were admitted. This creates no new completion,
 Read, dispatch, or review credit. The codes detect lost or clipped frames.
 They do not authenticate a transport or rule out an interior edit that
 preserves a footer.
 
 Use the `delivery` block in the offline comparison alongside the usual
-accuracy and timing checks. Compare `raw_first` before Host formatting,
+accuracy and timing checks. Compare `raw_exact` from each trial's
+`raw_first` before Host formatting,
 `exact_validated` for exact saved reports with Host validation,
 `normalized` and `retried` for repairs, and `strict_confirmed` for tasks
 with both process success and verified wire receipts for every member.
