@@ -1383,6 +1383,71 @@ fn project_initial_root_policy<'a>(
     Some(&message.content)
 }
 
+fn visible_user(message: &&Message) -> bool {
+    message.role == Role::User
+        && !crate::session_app::execute::is_hidden_from_ui(message)
+        && message
+            .metadata
+            .as_ref()
+            .is_none_or(|metadata| metadata.get("runtime_kind").is_none())
+}
+
+// Only the last leading ledger event can follow the old turns. Check the whole
+// span against the actual prepared history, including the input at the far end:
+// an interleaved anchor (even one on the preceding reply) forbids this move.
+// Later events after this input stay in place, including every Task revision.
+fn initial_task_span(
+    session: &Session,
+    history: &[Message],
+    transcript: &[Message],
+) -> Option<std::ops::Range<usize>> {
+    let state = session.model_context_state.as_ref()?;
+    let (start, event) = state
+        .events
+        .iter()
+        .enumerate()
+        .find(|(_, event)| event.block_type == ContextBlockType::TaskSnapshot)?;
+    if state.events[..=start]
+        .iter()
+        .any(|e| e.anchor_message_id.is_some())
+        || event.kind != ModelContextEventKind::Snapshot
+        || event.epoch != state.prefix_epoch
+        || event.sequence != start as u64
+        || event.revision != 1
+        || event.supersedes_revision.is_some()
+        || event.id
+            != bamboo_domain::deterministic_model_context_event_id(
+                &session.id,
+                event.epoch,
+                event.block_type,
+                1,
+                &event.content_sha256,
+            )
+        || transcript.get(start)?.id != event.id
+    {
+        return None;
+    }
+
+    let current = history.iter().rposition(|m| visible_user(&m))?;
+    let input = &history[current];
+    let previous = history.get(current.checked_sub(1)?)?;
+    if !bamboo_domain::is_new_user_request(input)
+        || session.messages.iter().rfind(visible_user)?.id != input.id
+        || previous.role != Role::Assistant
+        || previous.phase == Some(MessagePhase::Commentary)
+        || crate::session_app::execute::is_hidden_from_ui(previous)
+        || previous
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| !calls.is_empty())
+        || !history[..current].iter().any(|m| visible_user(&m))
+    {
+        return None;
+    }
+    let end = start + 1 + current;
+    (transcript.get(start + 1..=end)? == &history[..=current]).then_some(start..end)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_request_envelope_with_context_hashes<'a>(
     session: &mut Session,
@@ -1790,10 +1855,29 @@ fn build_request_envelope_with_context_hashes<'a>(
         prepared_context.truncation_occurred,
     );
     let mut model_transcript = ledger.transcript;
-    if let Some(policy) = sticky_root_policy {
-        let projected = project_initial_root_policy(session, &policy, &mut model_transcript);
-        if let (Some(text), Some(hashes)) = (projected, context_hashes.as_deref_mut()) {
+    if let Some(text) = sticky_root_policy
+        .as_ref()
+        .and_then(|policy| project_initial_root_policy(session, policy, &mut model_transcript))
+    {
+        if let Some(hashes) = context_hashes.as_deref_mut() {
             hash_projection_part(&mut hashes.live, text.as_bytes());
+        }
+        if !standalone_discovery
+            && !prepared_context.truncation_occurred
+            && prepared_context.compressed_message_ids.is_empty()
+            && protected_history_notice.is_none()
+            && session.provider_transcript.groups().is_empty()
+        {
+            if let Some(span) = initial_task_span(session, &real_transcript, &model_transcript) {
+                if let Some(hashes) = context_hashes.as_deref_mut() {
+                    let task = &model_transcript[span.start];
+                    let input = &model_transcript[span.end];
+                    hash_projection_part(&mut hashes.live, b"task-before-input");
+                    hash_projection_part(&mut hashes.live, task.content.as_bytes());
+                    hash_projection_part(&mut hashes.live, input.id.as_bytes());
+                }
+                model_transcript[span].rotate_left(1);
+            }
         }
     }
     let ledger_context = build_external_memory_context_block(session);
@@ -1903,14 +1987,6 @@ fn build_request_envelope_with_context_hashes<'a>(
             current_context.iter().chain(&tool_guidance),
         );
     }
-    let visible_user = |message: &&Message| {
-        message.role == Role::User
-            && !crate::session_app::execute::is_hidden_from_ui(message)
-            && message
-                .metadata
-                .as_ref()
-                .is_none_or(|metadata| metadata.get("runtime_kind").is_none())
-    };
     if matches!(
         requested_family,
         Some(ProviderFamily::OpenAi | ProviderFamily::Copilot)

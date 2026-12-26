@@ -30,6 +30,7 @@ use chrono::Utc;
 
 use super::super::PromptMemoryExposureFrame;
 
+mod initial_task_position;
 mod lesson_exposure;
 mod selected_root_prefix;
 
