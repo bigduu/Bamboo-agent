@@ -196,13 +196,16 @@ fn local_member(parent: &Session, child: &Session) -> bool {
 }
 
 /// A new member can run while its parent is persisting the dispatch.
-/// Re-read once on a missing initial receipt. The ordinary fast path
-/// neither loads a second snapshot nor waits for the other member.
-pub(crate) async fn assigned_local_read(
+/// Only a missing initial receipt permits a reload. An already visible
+/// dispatch never pays a timer or waits for the other member.
+pub(crate) async fn assigned_local_read<F>(
     parent: &Session,
     child: &Session,
-    reload: impl std::future::Future<Output = Option<Session>>,
-) -> bool {
+    mut reload: impl FnMut() -> F,
+) -> bool
+where
+    F: std::future::Future<Output = Option<Session>>,
+{
     if !local_member(parent, child) {
         return false;
     }
@@ -233,16 +236,45 @@ pub(crate) async fn assigned_local_read(
     if request.created_at > child.created_at {
         return false;
     }
-    let Some(saved) = reload.await else {
+    // A yield alone can land before the storage commit. Bound the extra
+    // retries (including their reads), never the original storage read.
+    use tokio::time::{sleep, timeout_at, Duration, Instant};
+    tokio::task::yield_now().await;
+    let Some(mut saved) = reload().await else {
         return false;
     };
-    saved.id == parent.id
-        && saved.created_at == parent.created_at
-        && team_review::intent::request(&saved).is_some_and(|i| {
-            saved.messages[i].id == request.id && saved.messages[i].content == request.content
+    let deadline = Instant::now() + Duration::from_millis(32);
+    let mut delays = [2, 6, 12].into_iter();
+    loop {
+        let Some(i) = team_review::intent::request(&saved) else {
+            return false;
+        };
+        if saved.id != parent.id
+            || saved.created_at != parent.created_at
+            || saved.messages[i] != *request
+            || !local_member(&saved, child)
+        {
+            return false;
+        }
+        if assignment(&saved, child, true).is_some() {
+            return true;
+        }
+        let Some(delay) = delays.next() else {
+            return false;
+        };
+        if !super::terminal_wait::pending_launch(&saved.messages[i + 1..], child) {
+            return false;
+        }
+        let Ok(Some(next)) = timeout_at(deadline, async {
+            sleep(Duration::from_millis(delay)).await;
+            reload().await
         })
-        && local_member(&saved, child)
-        && assignment(&saved, child, true).is_some()
+        .await
+        else {
+            return false;
+        };
+        saved = next;
+    }
 }
 
 /// Only an explicit, complete, one-table update can reject a proposed

@@ -73,8 +73,7 @@ impl TeamCheck {
                 });
             }
         }
-        delivery::assigned_local_read(&parent, session, async {
-            tokio::task::yield_now().await;
+        delivery::assigned_local_read(&parent, session, || async {
             storage.load_session(id).await.ok().flatten()
         })
         .await

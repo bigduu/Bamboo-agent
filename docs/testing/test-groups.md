@@ -1313,9 +1313,12 @@ Use `--cases default_owner` to omit the review dispatch and run the
 remaining primary with the default profile. Check the member catalog on
 every model call, including the very first one. A newly launched member
 can start before its dispatch result reaches storage. Only on an initially
-missing receipt can it re-read the parent once, without a timer. It must
-still prove the same task, actor and successful dispatch. Otherwise the
-ordinary catalog stays in force and no unverified report is admitted.
+missing receipt can it yield and re-read the parent. If the original
+request is unchanged and the dispatch is still pending, up to three more
+reads share a 32 ms timeout, including delays of 2, 6 and 12 ms. An
+already visible receipt has no extra wait. Only a successful, matching
+dispatch for that member can enable the smaller tool catalog. No
+unverified report is admitted.
 
 For scoped Read members the Host asks the provider to disable parallel
 tool calls inside a member request. The parent can still dispatch both

@@ -338,7 +338,7 @@ fn an_inline_completion_shares_the_notices_source_key_only_for_a_declared_review
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn only_a_fresh_matching_launch_receipt_can_close_a_first_read_race() {
     use super::super::delivery::assigned_local_read;
     let (mut saved, mut child) = fixture("OLD");
@@ -351,11 +351,19 @@ async fn only_a_fresh_matching_launch_receipt_can_close_a_first_read_race() {
     child.set_last_run_status("running");
     let mut earlier = saved.clone();
     earlier.messages.pop();
-    assert!(assigned_local_read(&saved, &child, async { panic!("unnecessary reload") }).await);
-    assert!(assigned_local_read(&earlier, &child, async { Some(saved.clone()) }).await);
-    assert!(!assigned_local_read(&earlier, &child, async { Some(earlier.clone()) }).await);
-    assert!(!assigned_local_read(&earlier, &child, async { None }).await);
-    for mode in ["actor", "request", "edit", "failure", "generation"] {
+    assert!(assigned_local_read(&saved, &child, || async { panic!("unnecessary reload") }).await);
+    assert!(
+        assigned_local_read(&earlier, &child, || std::future::ready(Some(saved.clone()))).await
+    );
+    assert!(!assigned_local_read(&earlier, &child, || async { None }).await);
+    for mode in [
+        "actor",
+        "request",
+        "edit",
+        "request_time",
+        "failure",
+        "generation",
+    ] {
         let mut changed = saved.clone();
         match mode {
             "actor" => {
@@ -365,16 +373,61 @@ async fn only_a_fresh_matching_launch_receipt_can_close_a_first_read_race() {
             }
             "request" => changed.messages[0].id = "other".into(),
             "edit" => changed.messages[0].content.push(' '),
+            "request_time" => changed.messages[0].created_at -= chrono::Duration::seconds(1),
             "failure" => changed.messages.last_mut().unwrap().tool_success = Some(false),
             "generation" => changed.created_at += chrono::Duration::seconds(1),
             _ => unreachable!(),
         }
+        let mut sequence = [changed, saved.clone()].into_iter();
         assert!(
-            !assigned_local_read(&earlier, &child, async { Some(changed) }).await,
+            !assigned_local_read(&earlier, &child, || std::future::ready(sequence.next())).await,
             "{mode}"
         );
+        assert_eq!(sequence.len(), 1, "{mode}");
     }
+    let mut empty = earlier.clone();
+    empty.messages.pop();
+    let mut views = [
+        empty.clone(),
+        earlier.clone(),
+        earlier.clone(),
+        saved.clone(),
+    ]
+    .into_iter();
+    assert!(assigned_local_read(&empty, &child, || std::future::ready(views.next())).await);
+    assert_eq!(views.len(), 0);
+    let mut reads = 0;
+    assert!(
+        !assigned_local_read(&earlier, &child, || {
+            reads += 1;
+            std::future::ready(Some(earlier.clone()))
+        })
+        .await
+    );
+    assert_eq!(reads, 4);
+    let start = tokio::time::Instant::now();
+    let mut first = true;
+    assert!(
+        !assigned_local_read(&earlier, &child, || {
+            let immediate = std::mem::take(&mut first);
+            let snapshot = if immediate {
+                earlier.clone()
+            } else {
+                saved.clone()
+            };
+            async move {
+                if !immediate {
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                Some(snapshot)
+            }
+        })
+        .await
+    );
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(32));
     child.add_message(Message::assistant("", None));
     child.add_message(Message::user("different task"));
-    assert!(!assigned_local_read(&earlier, &child, async { panic!("not a fresh launch") }).await);
+    assert!(
+        !assigned_local_read(&earlier, &child, || async { panic!("not a fresh launch") }).await
+    );
 }

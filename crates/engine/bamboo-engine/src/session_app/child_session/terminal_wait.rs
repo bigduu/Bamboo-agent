@@ -427,6 +427,45 @@ fn compact_chat(mut args: Value, index: usize, assistant: &Message) -> Option<Ch
     })
 }
 
+/// A scheduling hint only. An unpersisted batch, or one still missing
+/// this exact call's result, can justify another storage read. Neither
+/// can substitute for a successful launch receipt in `assignment`.
+pub(super) fn pending_launch(messages: &[Message], child: &Session) -> bool {
+    if messages.is_empty() {
+        return true;
+    }
+    let Some(i) = messages.iter().rposition(|m| m.role == Role::Assistant) else {
+        return false;
+    };
+    let dispatch = &messages[i];
+    let replies = &messages[i + 1..];
+    let Some(batch) = dispatch.tool_calls.as_deref() else {
+        return false;
+    };
+    complete(dispatch)
+        && dispatch.created_at <= child.created_at
+        && batch.len() <= MAX_TARGETS
+        && replies.iter().all(|m| m.role == Role::Tool)
+        && batch.iter().enumerate().any(|(index, call)| {
+            !call.id.is_empty()
+                && call.function.name == "SubAgent"
+                && call.function.arguments.len() <= 64 * 1024
+                && !replies
+                    .iter()
+                    .any(|r| r.tool_call_id.as_ref() == Some(&call.id))
+                && result_projection::unique_json(&call.function.arguments)
+                    .ok()
+                    .and_then(|args| compact_chat(args, index, dispatch))
+                    .is_some_and(|chat| {
+                        chat.args.get("target").is_none()
+                            && Some(chat.args["role"].as_str().unwrap_or("worker"))
+                                == child.subagent_type().as_deref()
+                            && child.metadata.get("assignment_prompt")
+                                == Some(&chat.assignment.message)
+                    })
+        })
+}
+
 fn current_request(parent: &Session) -> &[Message] {
     let messages = &parent.messages[parent.messages.len().saturating_sub(HISTORY)..];
     let start = messages
