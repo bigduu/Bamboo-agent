@@ -733,3 +733,19 @@ fn preserve_explicit_range_and_mixed_tool_requests() {
         assert!(!super::super::delivery::dispatch_only(&p), "{extra}");
     }
 }
+
+#[test]
+fn compact_review_only_asks_for_the_missing_assignment_before_waiting() {
+    let mut parent = natural("请安排两名成员进行独立审核。用 SubAgent 并行派出两名成员，再等待。每人只用 Read 读取本地文件。只回复一行 DOC=文件名.log:结果，整数。");
+    let initial = Review::current(&parent).unwrap().unwrap();
+    assert!(initial.supplies_report_hint());
+    assert!(initial.hint().contains("[owner]") && initial.hint().contains("[review]"));
+    dispatch(&mut parent, "owner", "author", false);
+    let missing = Review::current(&parent).unwrap().unwrap().hint();
+    assert!(missing.contains("[review]"));
+    assert!(!missing.contains("[owner]") && !missing.contains("Wait for target"));
+    assert!(!Review::current(&root())
+        .unwrap()
+        .unwrap()
+        .supplies_report_hint());
+}

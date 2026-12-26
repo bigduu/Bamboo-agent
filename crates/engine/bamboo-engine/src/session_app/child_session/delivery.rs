@@ -200,12 +200,62 @@ pub(crate) fn assigned_local_read(parent: &Session, child: &Session) -> bool {
 
 pub(crate) const INVALID_REPORT: &str = "team_report: invalid or incomplete compact Read report";
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Shape {
+    Integer,
+    Letters,
+    Pairs,
+    // The user asked for a list but did not specify one representation.
+    List,
+}
+
+impl Contract<'_> {
+    fn shape(&self, name: &str) -> Shape {
+        if !self.list {
+            return Shape::Integer;
+        }
+        let leading = self
+            .spec
+            .trim_start_matches(|c: char| c.is_whitespace() || ",.:，。：".contains(c));
+        if letters_only(self.spec, name)
+            || [
+                "letters only",
+                "with letters only",
+                "只写字母",
+                "只列出字母",
+            ]
+            .iter()
+            .any(|s| leading.starts_with(s))
+        {
+            return Shape::Letters;
+        }
+        // Prefer explicit, file-specific exceptions over a general format.
+        // A mere mention of both letters and integers is not a pair grammar.
+        let spec = self.spec.to_ascii_lowercase();
+        if [
+            "写作字母=整数",
+            "格式为字母=整数",
+            "as letter=integer",
+            "list of letter=integer pairs",
+        ]
+        .iter()
+        .any(|syntax| spec.contains(syntax))
+            && !["或", "可选", " or ", "optional"]
+                .iter()
+                .any(|s| spec.contains(s))
+        {
+            Shape::Pairs
+        } else {
+            Shape::List
+        }
+    }
+}
+
 pub(crate) struct Report {
     prefix: String,
     sort: bool,
-    list: bool,
+    shape: Shape,
     followup: bool,
-    letters_only: bool,
 }
 
 impl Report {
@@ -237,8 +287,7 @@ impl Report {
         Some(Self {
             prefix: format!("{}={name}:", contract.label),
             sort: contract.sort,
-            list: contract.list,
-            letters_only: contract.list && letters_only(contract.spec, name),
+            shape: contract.shape(name),
             followup: child
                 .session_inbox_admission()
                 .and_then(|s| s.latest_admitted_id())
@@ -270,12 +319,16 @@ impl Report {
     }
 
     pub(crate) fn hint(&self) -> String {
-        let shape = if self.letters_only {
-            "only the selected single letters separated by ASCII commas. Omit values, flags, brackets and dispatch tags"
-        } else if self.list {
-            "requested letters alone or letter=integer pairs, ASCII commas"
+        let shape = match self.shape {
+            Shape::Letters => "only the selected single letters separated by ASCII commas. Omit values, flags, brackets and dispatch tags",
+            Shape::Pairs => "letter=integer pairs separated by ASCII commas. Include a value for each requested key",
+            Shape::List => "requested letters alone or letter=integer pairs, ASCII commas",
+            Shape::Integer => "one integer",
+        };
+        let order = if self.sort && self.shape != Shape::Integer {
+            " Sort keys alphabetically."
         } else {
-            "one integer"
+            ""
         };
         let follow = if self.followup {
             " Use the prior reply when required. If asked for updated values, apply each change to its original key and verify the result."
@@ -283,7 +336,7 @@ impl Report {
             ""
         };
         format!(
-            "Reply only {} then {shape}. No spaces or placeholders.{follow}",
+            "Reply only {} then {shape}. No spaces or placeholders.{order}{follow}",
             self.prefix
         )
     }
@@ -306,7 +359,7 @@ impl Report {
         } else {
             data
         };
-        if !self.list {
+        if self.shape == Shape::Integer {
             return integer(data).then(|| format!("{}{data}", self.prefix));
         }
         let mut fields = Vec::new();
@@ -314,7 +367,8 @@ impl Report {
         for field in data.split([',', '，', '、']) {
             let field = unwrap_pair(field.trim(), '<', '>');
             let (key, value) = match field.split_once('=') {
-                Some(_) if self.letters_only => return None,
+                Some(_) if self.shape == Shape::Letters => return None,
+                None if self.shape == Shape::Pairs => return None,
                 Some((k, v)) if integer(v.trim()) => (k.trim(), Some(v.trim())),
                 Some(_) => return None,
                 None => (field.trim(), None),
@@ -524,7 +578,7 @@ impl Delivery {
         let recovery = if self.replayed {
             "Use the full redeliveries. Count repeated codes once. Ignore fragments."
         } else {
-            "If ANY notice or code is missing, just output ACK with the available codes. Host retrieves missing results."
+            "All dispatched tasks are complete. If any notice or code is missing, output only ACK with the available codes. Host retrieves missing results. Never dispatch again to recover a missing result."
         };
         format!("Host transport protocol (first line removed before display): write ACK followed by all {} six-digit RECEIPT codes separated by spaces on line 1. On line 2 give the user's exact final answer. {recovery} No wait, inspect or other tools. Match records by key and verify arithmetic.", self.frames.len())
     }
@@ -664,9 +718,8 @@ mod tests {
         Report {
             prefix: "PROOF=data.csv:".into(),
             sort: true,
-            list: true,
+            shape: Shape::List,
             followup: false,
-            letters_only: false,
         }
     }
 
@@ -747,7 +800,7 @@ mod tests {
         }
         assert!(r.canonical("PROOF=data.csv:7").is_none());
         let number = Report {
-            list: false,
+            shape: Shape::Integer,
             ..compact()
         };
         assert_eq!(
@@ -770,7 +823,7 @@ mod tests {
         assert!(!letters_only(input, "inventory.csv"));
         assert!(!letters_only(input, "err.csv"));
         let report = Report {
-            letters_only: true,
+            shape: Shape::Letters,
             ..compact()
         };
         assert_eq!(
@@ -778,6 +831,32 @@ mod tests {
             "PROOF=data.csv:C,D"
         );
         assert!(report.canonical("PROOF=data.csv:C=1,D=2").is_none());
+    }
+
+    #[test]
+    fn required_numeric_pairs_cannot_silently_become_letters() {
+        let instruction = "只回复一行 NOTE=文件名.csv:结果。inventory 列出全部商品，errors 只列出出现错误的字母。商品和数值写作字母=整数，按字母升序。";
+        let contract = parse_contract(instruction).unwrap();
+        assert_eq!(contract.shape("errors.csv"), Shape::Letters);
+        let shape = contract.shape("inventory.csv");
+        assert_eq!(shape, Shape::Pairs);
+        let report = Report { shape, ..compact() };
+        assert!(report.canonical("PROOF=data.csv:A,C").is_none());
+        assert_eq!(
+            report.canonical("PROOF=data.csv:C=-1,A=4").unwrap(),
+            "PROOF=data.csv:A=4,C=-1"
+        );
+        for (spec, shape) in [
+            ("list of letter=integer pairs", Shape::Pairs),
+            (
+                "single letters or list of letter=integer pairs",
+                Shape::List,
+            ),
+            ("letters only", Shape::Letters),
+        ] {
+            let input = format!("one line NOTE=<filename>.csv:<result> {spec}");
+            assert_eq!(parse_contract(&input).unwrap().shape("data.csv"), shape);
+        }
     }
 
     #[test]

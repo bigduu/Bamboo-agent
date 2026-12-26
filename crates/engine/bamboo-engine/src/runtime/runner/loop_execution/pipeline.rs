@@ -4743,6 +4743,9 @@ async fn run_pipeline_inner(
         };
 
         let report_hint = if team_check.is_none()
+            && !pending_review
+                .as_ref()
+                .is_some_and(|r| r.supplies_report_hint())
             && delivery_eligible
             && turn_counter == 0
             && !standalone_discovery

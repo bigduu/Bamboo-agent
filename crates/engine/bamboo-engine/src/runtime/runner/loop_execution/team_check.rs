@@ -82,7 +82,7 @@ impl TeamCheck {
     pub(super) fn hint(&self, retried: bool) -> String {
         match self {
             Self::NeedRead { repeat: true } => "No complete receipt. Call Read once on the assigned file from the start, with file_path only. Omit limit and offset. Do not answer from fragments.".into(),
-            Self::NeedRead { repeat: false } => "Read the assigned file now with file_path only. Omit limit and offset. Then use the requested one-line format.".into(),
+            Self::NeedRead { repeat: false } => "Read the assigned file now with file_path only. Use its absolute path directly. Omit limit and offset. No directory listing.".into(),
             Self::Member { report, .. } if retried => {
                 format!("Invalid format. Start with the exact prefix below. Use the successful Read and omit task tags, prose and markup. {}", report.hint())
             }
@@ -155,7 +155,7 @@ impl TeamCheck {
 /// Neither the session's grants nor the parent assignment are rewritten.
 pub(super) fn narrow_catalog(
     session: &Session,
-    config: &AgentLoopConfig,
+    config: &mut AgentLoopConfig,
     check: Option<&TeamCheck>,
     dispatch: bool,
     schemas: &mut Vec<ToolSchema>,
@@ -182,6 +182,8 @@ pub(super) fn narrow_catalog(
         return;
     }
     schemas.retain(|s| s.function.name == name);
+    // round_schemas recomputes this flag from scratch on the next round.
+    config.native_exec_guidance = false;
 }
 
 async fn reissue(
@@ -226,15 +228,21 @@ mod tests {
     fn scoped_catalog_never_adds_a_tool_or_edits_its_rules() {
         let child = Session::new_child("member", "parent", "model", "Member");
         let check = TeamCheck::NeedRead { repeat: false };
-        let config = AgentLoopConfig::default();
+        let mut config = AgentLoopConfig {
+            native_exec_guidance: true,
+            ..AgentLoopConfig::default()
+        };
         let mut available = vec![schema("Task"), schema("Read"), schema("Write")];
         let original = serde_json::to_value(&available[1]).unwrap();
-        narrow_catalog(&child, &config, Some(&check), false, &mut available);
+        narrow_catalog(&child, &mut config, Some(&check), false, &mut available);
+        assert!(!config.native_exec_guidance);
         assert_eq!(available.len(), 1);
         assert_eq!(serde_json::to_value(&available[0]).unwrap(), original);
 
         let mut missing = vec![schema("Task")];
-        narrow_catalog(&child, &config, Some(&check), false, &mut missing);
+        config.native_exec_guidance = true;
+        narrow_catalog(&child, &mut config, Some(&check), false, &mut missing);
+        assert!(config.native_exec_guidance);
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].function.name, "Task");
         assert!(check.validate("unverified", false, false).is_none());
@@ -267,10 +275,10 @@ mod tests {
         parent.add_message(bamboo_domain::Message::user(
             "Use two agents in parallel via SubAgent, use only Read on local files, then wait. Do not read files yourself. Reply in one line DATA=<filename>.log:<result> with one integer.",
         ));
-        let config = AgentLoopConfig::default();
-        let surface = |s: &Session| {
+        let mut config = AgentLoopConfig::default();
+        let mut surface = |s: &Session| {
             let mut available = vec![schema("Read"), schema("SubAgent")];
-            narrow_catalog(s, &config, None, true, &mut available);
+            narrow_catalog(s, &mut config, None, true, &mut available);
             available
                 .into_iter()
                 .map(|s| s.function.name)
