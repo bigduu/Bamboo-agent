@@ -1,49 +1,17 @@
 use std::path::PathBuf;
 
 use actix_files as fs;
-use actix_web::dev::{ServiceFactory, ServiceRequest, ServiceResponse};
 use actix_web::{web, App};
 use tokio::sync::oneshot;
 use tracing::{error, info};
 
 use super::h1::build_h1_server;
 use super::listeners::{build_resolved_listeners, DEFAULT_WORKER_COUNT};
-
-/// Request body size limits, applied on EVERY serve path so the desktop/embedded
-/// server accepts the same payloads (e.g. an inline-image chat request) as the
-/// production server, instead of falling back to actix's ~2MB JSON / 256KB
-/// payload defaults and rejecting them with 413 (#252).
-pub(crate) const MAX_JSON_BODY_BYTES: usize = 25 * 1024 * 1024;
-pub(crate) const MAX_PAYLOAD_BYTES: usize = 30 * 1024 * 1024;
-
-/// Install the shared request body-size limits ([`MAX_JSON_BODY_BYTES`] /
-/// [`MAX_PAYLOAD_BYTES`]) onto an actix `App`.
-///
-/// EVERY serve path — desktop (`run_with_tls`), production
-/// (`run_with_bind_and_static_tls`), and `WebService::start*` — funnels its
-/// `App::new()` through this one helper, so the limits can no longer drift
-/// between paths. That drift was the #252 bug: the desktop/embedded server set
-/// neither limit and rejected an inline-image chat request with 413 while the
-/// production server (which set them) accepted it. Callers layer their own app
-/// data, middleware, routes, and static files on top of the returned `App`.
-pub(crate) fn with_body_limits<T>(app: App<T>) -> App<T>
-where
-    T: ServiceFactory<
-        ServiceRequest,
-        Config = (),
-        Response = ServiceResponse,
-        Error = actix_web::Error,
-        InitError = (),
-    >,
-{
-    app.app_data(web::JsonConfig::default().limit(MAX_JSON_BODY_BYTES))
-        .app_data(web::PayloadConfig::new(MAX_PAYLOAD_BYTES))
-}
 use super::tls::build_rustls_config;
 use crate::app_state::AppState;
 use crate::config::{
-    build_cors, build_rate_limiter, build_security_headers, is_loopback_bind,
-    require_limiter_for_nonloopback, wrap_governor_and_cors,
+    build_cors, build_rate_limiter, build_security_headers, configure_body_limits,
+    is_loopback_bind, require_limiter_for_nonloopback, wrap_governor_and_cors,
 };
 use crate::routes::{configure_routes, configure_routes_with_rate_limiting};
 use bamboo_config::TlsConfig;
@@ -123,7 +91,8 @@ impl WebService {
         let bind_for_log = bind_addr.clone();
 
         let app_factory = move || {
-            with_body_limits(App::new())
+            App::new()
+                .configure(configure_body_limits)
                 .app_data(app_state.clone())
                 .wrap(build_cors(&bind_addr, port))
                 .configure(configure_routes) // No rate limiting for WebService
@@ -234,7 +203,9 @@ impl WebService {
             // there, which exercise this SAME helper so a swap can no longer
             // regress in only one call site.
             wrap_governor_and_cors(
-                with_body_limits(App::new()).app_data(app_state.clone()),
+                App::new()
+                    .configure(configure_body_limits)
+                    .app_data(app_state.clone()),
                 &rate_limiter,
                 apply_rate_limit,
                 &bind_addr,
@@ -350,13 +321,6 @@ impl Drop for WebService {
 mod tests {
     use super::*;
 
-    /// #252: the shared [`with_body_limits`] factory must raise actix's default
-    /// ~2MB JSON limit to 25MB on every serve path. This is the limit the
-    /// desktop/embedded serve path previously lacked (rejecting inline-image
-    /// chat requests with 413 while production accepted them). The control app
-    /// built without `with_body_limits` rejects the same body, proving the
-    /// factory — not a default — is doing the work, so this test fails without
-    /// the shared-factory change.
     #[actix_web::test]
     async fn shared_factory_raises_json_body_limit() {
         use actix_web::{http::StatusCode, test, HttpResponse};
@@ -370,9 +334,12 @@ mod tests {
         let payload = serde_json::json!({ "data": big });
 
         // Via the shared factory (what every serve path now funnels through).
-        let app =
-            test::init_service(with_body_limits(App::new()).route("/echo", web::post().to(echo)))
-                .await;
+        let app = test::init_service(
+            App::new()
+                .configure(configure_body_limits)
+                .route("/echo", web::post().to(echo)),
+        )
+        .await;
         let resp = test::call_service(
             &app,
             test::TestRequest::post()

@@ -22,7 +22,7 @@ use actix_web::body::MessageBody;
 use actix_web::dev::{ServiceFactory, ServiceRequest, ServiceResponse};
 use actix_web::http::header;
 use actix_web::middleware::{Condition, DefaultHeaders, Next};
-use actix_web::App;
+use actix_web::{web, App};
 use std::collections::HashSet;
 use std::net::IpAddr;
 use tracing::info;
@@ -552,6 +552,14 @@ fn is_local_dev_origin(o: &str) -> bool {
         || o.starts_with("https://bodhi.bigduu.com:")
         || o.starts_with("http://[::1]:")
         || o.starts_with("https://[::1]:")
+}
+
+pub(crate) fn configure_body_limits(cfg: &mut web::ServiceConfig) {
+    const MAX_JSON_BODY_BYTES: usize = 25 * 1024 * 1024;
+    const MAX_PAYLOAD_BYTES: usize = 30 * 1024 * 1024;
+
+    cfg.app_data(web::JsonConfig::default().limit(MAX_JSON_BODY_BYTES))
+        .app_data(web::PayloadConfig::new(MAX_PAYLOAD_BYTES));
 }
 
 /// Build security headers middleware for production deployments
