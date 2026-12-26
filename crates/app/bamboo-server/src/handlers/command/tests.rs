@@ -6,7 +6,7 @@ use bamboo_skills::{
 
 use std::collections::HashSet;
 
-use super::handlers::{append_unique, expand_arguments};
+use super::handlers::append_unique;
 use super::sources::{
     legacy_workflow_catalog_entry_to_command, list_markdown_commands,
     skill_catalog_entry_to_command,
@@ -93,7 +93,7 @@ fn source_backed_legacy_catalog_entry_maps_to_workflow_command() {
 }
 
 #[tokio::test]
-async fn markdown_commands_support_namespace_frontmatter_and_arguments() {
+async fn markdown_commands_preserve_namespace_frontmatter_and_template() {
     let project = tempfile::tempdir().expect("project");
     let commands_dir = bamboo_config::paths::project_commands_dir(project.path());
     tokio::fs::create_dir_all(commands_dir.join("db"))
@@ -108,16 +108,13 @@ async fn markdown_commands_support_namespace_frontmatter_and_arguments() {
 
     let commands = list_markdown_commands(&commands_dir, "project").await;
     assert_eq!(commands.len(), 1);
-    assert_eq!(commands[0].item.name, "db/migrate");
-    assert_eq!(commands[0].item.description, "Run a database migration");
+    assert_eq!(commands[0].name, "db/migrate");
+    assert_eq!(commands[0].description, "Run a database migration");
     assert_eq!(
-        commands[0].item.metadata["argumentHint"],
+        commands[0].metadata["argumentHint"],
         serde_json::json!("<target>")
     );
-    assert_eq!(
-        expand_arguments(&commands[0].content, "production"),
-        "Migrate production now."
-    );
+    assert_eq!(commands[0].metadata["prompt"], "Migrate $ARGUMENTS now.");
 }
 
 #[actix_web::test]
@@ -143,7 +140,16 @@ async fn prompt_preset_list_item_can_be_resolved_and_expanded() {
         .uri("/commands/prompt/review?arguments=code")
         .to_request();
     let body: serde_json::Value = actix_web::test::call_and_read_body_json(&app, request).await;
-    assert_eq!(body["content"], "Review code");
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "id": "preset-review",
+            "name": "review",
+            "content": "Review code",
+            "type": "prompt",
+            "metadata": {"source": "preset", "prompt": "Review $ARGUMENTS"},
+        })
+    );
 }
 
 #[actix_web::test]
@@ -579,7 +585,11 @@ async fn production_command_routes_apply_workspace_over_project_over_global_prec
     )
     .await;
     assert_eq!(workspace_get["content"], "Workspace review now");
-    assert_eq!(workspace_get["metadata"]["source"], "workspace");
+    assert_eq!(workspace_get["metadata"], review["metadata"]);
+    assert_eq!(
+        workspace_get["metadata"]["prompt"],
+        "Workspace review $ARGUMENTS"
+    );
 
     std::fs::remove_file(workspace_commands.join("review.md")).expect("remove overlay");
     let project_get: serde_json::Value = actix_web::test::call_and_read_body_json(

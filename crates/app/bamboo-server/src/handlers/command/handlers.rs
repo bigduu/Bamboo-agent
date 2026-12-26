@@ -55,8 +55,15 @@ pub(super) fn append_unique(
     }
 }
 
-pub(super) fn expand_arguments(template: &str, arguments: &str) -> String {
-    template.replace("$ARGUMENTS", arguments)
+fn prompt_response(command: CommandItem, arguments: &str) -> HttpResponse {
+    let template = command.metadata["prompt"].as_str().unwrap_or_default();
+    HttpResponse::Ok().json(serde_json::json!({
+        "id": command.id,
+        "name": command.name,
+        "content": template.replace("$ARGUMENTS", arguments),
+        "type": command.command_type,
+        "metadata": command.metadata,
+    }))
 }
 
 async fn session_resource_context(
@@ -170,12 +177,11 @@ pub async fn list_commands(
     .await?;
 
     for (dir, source) in context.markdown_sources(&app_state) {
-        let items = list_markdown_commands(&dir, source)
-            .await
-            .into_iter()
-            .map(|command| command.item)
-            .collect();
-        append_unique(&mut commands, &mut seen, items);
+        append_unique(
+            &mut commands,
+            &mut seen,
+            list_markdown_commands(&dir, source).await,
+        );
     }
     append_unique(
         &mut commands,
@@ -231,39 +237,22 @@ pub async fn get_command(
 
     match command_type.as_str() {
         "prompt" => {
+            let arguments = query.arguments.as_deref().unwrap_or_default();
             for (dir, source) in context.markdown_sources(&app_state) {
                 if let Some(command) = list_markdown_commands(&dir, source)
                     .await
                     .into_iter()
-                    .find(|command| command.item.name == id)
+                    .find(|command| command.name == id)
                 {
-                    let arguments = query.arguments.as_deref().unwrap_or_default();
-                    let content = expand_arguments(&command.content, arguments);
-                    return Ok(HttpResponse::Ok().json(serde_json::json!({
-                        "id": command.item.id,
-                        "name": command.item.name,
-                        "content": content,
-                        "type": "prompt",
-                        "metadata": command.item.metadata,
-                    })));
+                    return Ok(prompt_response(command, arguments));
                 }
             }
-            if let Some(preset) = list_prompt_presets_as_commands(&app_state.app_data_dir)
+            list_prompt_presets_as_commands(&app_state.app_data_dir)
                 .await
                 .into_iter()
                 .find(|command| command.name == id)
-            {
-                let arguments = query.arguments.as_deref().unwrap_or_default();
-                let content = preset.metadata["prompt"].as_str().unwrap_or_default();
-                return Ok(HttpResponse::Ok().json(serde_json::json!({
-                    "id": preset.id,
-                    "name": preset.name,
-                    "content": expand_arguments(content, arguments),
-                    "type": "prompt",
-                    "metadata": preset.metadata,
-                })));
-            }
-            Err(AppError::NotFound(format!("Prompt command {id} not found")))
+                .map(|command| prompt_response(command, arguments))
+                .ok_or_else(|| AppError::NotFound(format!("Prompt command {id} not found")))
         }
         "workflow" => {
             if !is_safe_workflow_name(&id) {

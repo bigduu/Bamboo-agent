@@ -15,12 +15,6 @@ struct CommandFrontmatter {
     argument_hint: Option<String>,
 }
 
-#[derive(Debug, Clone)]
-pub(super) struct MarkdownCommand {
-    pub item: CommandItem,
-    pub content: String,
-}
-
 fn command_name(root: &Path, path: &Path) -> Option<String> {
     let relative = path.strip_prefix(root).ok()?.with_extension("");
     let mut parts = Vec::new();
@@ -149,7 +143,7 @@ async fn find_markdown_files(root: &Path) -> Vec<PathBuf> {
     files
 }
 
-pub(super) async fn list_markdown_commands(root: &Path, source: &str) -> Vec<MarkdownCommand> {
+pub(super) async fn list_markdown_commands(root: &Path, source: &str) -> Vec<CommandItem> {
     let mut commands = Vec::new();
     for path in find_markdown_files(root).await {
         let Some(name) = command_name(root, &path) else {
@@ -175,7 +169,7 @@ pub(super) async fn list_markdown_commands(root: &Path, source: &str) -> Vec<Mar
             .argument_hint
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty());
-        let item = CommandItem {
+        commands.push(CommandItem {
             id: format!("command-{source}-{}", name.replace('/', "-")),
             name: name.clone(),
             display_name: name,
@@ -188,8 +182,7 @@ pub(super) async fn list_markdown_commands(root: &Path, source: &str) -> Vec<Mar
                 "argumentHint": argument_hint,
                 "prompt": content,
             }),
-        };
-        commands.push(MarkdownCommand { item, content });
+        });
     }
     commands
 }
