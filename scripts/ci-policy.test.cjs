@@ -1096,45 +1096,57 @@ test("packages-3 reads the packages-0 dependency cache without sharing workspace
   assert.match(block, /cache-workspace-crates: false/u)
 })
 
-test("feature cache writes use trusted dev sources and one writer per critical graph", () => {
+test("feature cache writes require an explicit warm dispatch on protected dev", () => {
   const rule = workflow.match(/^  BAMBOO_FEATURE_CACHE_WRITE_ALLOWED: >-\n    \$\{\{ ([\s\S]+?) \}\}$/mu)[1]
   const repository = "owner/bamboo"
   const pullRequest = {
     event_name: "pull_request", base_ref: "dev", repository,
     event: { pull_request: { head: { repo: { full_name: repository } } } },
   }
-  const dispatch = { event_name: "workflow_dispatch", ref: "refs/heads/dev" }
+  const dispatch = { event_name: "workflow_dispatch", ref: "refs/heads/dev", ref_protected: true }
   const mayWrite = (github, warm_feature_caches = false) =>
     runInNewContext(rule, { github, inputs: { warm_feature_caches } })
-  assert.equal(mayWrite(pullRequest), true)
+  assert.equal(mayWrite(pullRequest), false)
+  assert.equal(mayWrite(pullRequest, true), false)
   assert.equal(mayWrite({ ...pullRequest, base_ref: "main" }), false)
   assert.equal(mayWrite({ ...pullRequest, repository: "owner/upstream" }), false)
   assert.equal(mayWrite(dispatch), false)
   assert.equal(mayWrite(dispatch, true), true)
+  assert.equal(mayWrite({ ...dispatch, ref_protected: false }, true), false)
+  assert.equal(mayWrite({ ...dispatch, ref_protected: undefined }, true), false)
   assert.equal(mayWrite({ ...dispatch, ref: "refs/heads/other" }, true), false)
-  assert.equal(mayWrite({ event_name: "push", ref: "refs/heads/dev" }, true), false)
+  assert.equal(mayWrite({ ...dispatch, event_name: "push" }, true), false)
+})
 
+test("a warm dev run seeds each feature dependency graph once and both write gates apply", () => {
   const env = { BAMBOO_RELEASE_CACHE_WRITE_ALLOWED: "true", BAMBOO_FEATURE_CACHE_WRITE_ALLOWED: "true" }
-  const maySave = (id, context = {}) => runInNewContext(cacheSaveExpression(job(id)), { env, ...context })
+  const maySave = (id, context = {}) => {
+    const rule = cacheSaveExpression(job(id)).replaceAll("needs.validation-source", 'needs["validation-source"]')
+    const evaluate = env => runInNewContext(rule, { env, ...context, fromJSON: JSON.parse, contains: (list, value) => list.includes(value) })
+    for (const gate of Object.keys(env)) assert.equal(evaluate({ ...env, [gate]: "false" }), false, `${id} bypasses ${gate}`)
+    return evaluate(env)
+  }
   const { FEATURE_SHARDS } = require("./run-feature-tests.cjs")
   for (const shell of [false, true]) {
     const needs = { "validation-source": { outputs: { shell_sandbox: String(shell) } } }
-    const rule = cacheSaveExpression(job("feature-shards")).replaceAll("needs.validation-source", 'needs["validation-source"]')
-    const writers = FEATURE_SHARDS.filter(shard => runInNewContext(rule, { env, needs, matrix: { shard } }))
-    assert.deepEqual(writers, ["agent-tests-0", ...(shell ? ["agent-tests-3"] : []), "server-settings", "packages-0"])
+    const writers = FEATURE_SHARDS.filter(shard => maySave("feature-shards", { needs, matrix: { shard } }))
+    assert.deepEqual(writers, [
+      "agent-tests-0", ...(shell ? ["agent-tests-3"] : []), "server-settings",
+      "packages-0", "packages-1", "packages-2", "packages-4",
+    ])
+    assert.equal(maySave("feature-shards", { needs, matrix: { shard: "packages-5" } }), false)
   }
   assert.equal(maySave("arm64-feature", { matrix: { target: "aarch64-pc-windows-msvc" } }), true)
-  assert.equal(maySave("arm64-feature", { matrix: { target: "aarch64-unknown-linux-gnu" } }), false)
-  assert.equal(maySave("msrv"), true)
-  assert.equal(maySave("msrv", { env: { ...env, BAMBOO_FEATURE_CACHE_WRITE_ALLOWED: "false" } }), false)
-  assert.equal(maySave("observer-e2e"), true)
+  assert.equal(maySave("arm64-feature", { matrix: { target: "aarch64-unknown-linux-gnu" } }), true)
+  assert.equal(maySave("arm64-feature", { matrix: { target: "unknown" } }), false)
+  for (const id of ["msrv", "observer-e2e", "lint", "docs"]) assert.equal(maySave(id), true, id)
   for (const check of ["planner-lint", "observer-lint", "root-birth-lint", "jiandu-registry", "release-cargo-isolation"]) {
     assert.equal(maySave("targeted-tests", { matrix: { check } }), check === "planner-lint", check)
   }
-  for (const id of ["feature-shards", "arm64-feature", "msrv", "observer-e2e", "targeted-tests"]) {
+  for (const id of ["feature-shards", "arm64-feature", "msrv", "observer-e2e", "targeted-tests", "lint", "docs"]) {
     assert.match(job(id), /cache-workspace-crates: false/u)
   }
-  for (const id of ["native-feature-tests", "native-budget", "lint", "docs"]) assert.equal(maySave(id), false, id)
+  for (const id of ["native-feature-tests", "native-budget"]) assert.equal(maySave(id), false, id)
 })
 
 const actorWindowsController = readFileSync("scripts/actor-windows-native.ps1", "utf8")

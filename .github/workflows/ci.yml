@@ -58,10 +58,8 @@ env:
   RUST_MIN_STACK: "8388608"
   CARGO_INCREMENTAL: "0"
   BAMBOO_FEATURE_CACHE_WRITE_ALLOWED: >-
-    ${{ (github.event_name == 'pull_request' && github.base_ref == 'dev' &&
-         github.event.pull_request.head.repo.full_name == github.repository) ||
-        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' &&
-         inputs.warm_feature_caches) }}
+    ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/dev' &&
+        github.ref_protected == true && inputs.warm_feature_caches == true }}
   # This frozen batch restores existing caches without adding paid storage.
   # The main anchor also covers its first normal promotion push.
   BAMBOO_RELEASE_CACHE_WRITE_ALLOWED: >-
@@ -489,7 +487,7 @@ jobs:
           workspaces: . -> target/feature-tests
           cache-workspace-crates: false
           # One writer per shared graph. The Shell probe has its own runner image and key.
-          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' && (matrix.shard == 'agent-tests-0' || matrix.shard == 'server-settings' || matrix.shard == 'packages-0' || (matrix.shard == 'agent-tests-3' && needs.validation-source.outputs.shell_sandbox == 'true')) }}
+          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' && (contains(fromJSON('["agent-tests-0","server-settings","packages-0","packages-1","packages-2","packages-4"]'), matrix.shard) || (matrix.shard == 'agent-tests-3' && needs.validation-source.outputs.shell_sandbox == 'true')) }}
       - name: Require exact feature source and committed frontend
         shell: bash
         run: |
@@ -617,7 +615,7 @@ jobs:
           shared-key: bamboo-arm64-frontend-${{ matrix.target }}
           workspaces: . -> target/arm64-feature
           cache-workspace-crates: false
-          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' && matrix.target == 'aarch64-pc-windows-msvc' }}
+          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' && (matrix.target == 'aarch64-pc-windows-msvc' || matrix.target == 'aarch64-unknown-linux-gnu') }}
       - name: Verify native ARM64 host and exact feature source
         shell: bash
         run: |
@@ -1468,7 +1466,8 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           shared-key: bamboo-ci-lint-${{ runner.os }}
-          save-if: false
+          cache-workspace-crates: false
+          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' }}
 
       - name: Run clippy
         run: |
@@ -1500,7 +1499,8 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           shared-key: bamboo-ci-docs-${{ runner.os }}
-          save-if: false
+          cache-workspace-crates: false
+          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' }}
 
       - name: Build documentation
         run: cargo doc --no-deps --all-features --document-private-items
