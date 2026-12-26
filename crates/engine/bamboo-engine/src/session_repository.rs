@@ -2012,11 +2012,15 @@ mod tests {
             assert!(repo.cache().contains_key("cold"));
             assert!(repo.load_task_list("cold").await.is_some());
             assert!(repo.try_load("cold").await.unwrap().is_some());
+            // History handlers use the public accessor after the first disk
+            // load. A detached copy must not pin the cache's mutable slot.
+            let detached = crate::read_cached_session(repo.cache(), "cold").unwrap();
             assert_eq!(
                 repo.cache().evict_read_backfills(Duration::ZERO, |_| false),
                 1
             );
             assert!(repo.cache().is_empty());
+            assert_eq!(serde_json::to_value(&detached).unwrap(), expected);
         }
         assert_eq!(
             serde_json::to_value(storage.load_session("cold").await.unwrap().unwrap()).unwrap(),
