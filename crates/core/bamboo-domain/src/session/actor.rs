@@ -527,6 +527,27 @@ pub trait RootActorHeartbeat: Send + Sync {
     async fn renew_if_due(&self) -> Result<(), ActorDirectoryError>;
 }
 
+/// A single continuing Root turn's canonical control fields. Never persist this
+/// projection or use it as transcript evidence. Only a proven empty Inbox can
+/// skip admission, and then only if no legacy injected messages are pending.
+pub struct RootTurnControls {
+    pub session: Box<crate::Session>,
+    pub inbox_empty: bool,
+}
+
+impl RootTurnControls {
+    /// A cold proof or an older adapter can return a complete snapshot. Release
+    /// both transcripts before handing controls to an asynchronous consumer.
+    pub fn new(mut session: Box<crate::Session>, inbox_empty: bool) -> Self {
+        session.messages = Vec::new();
+        session.provider_transcript = Default::default();
+        Self {
+            session,
+            inbox_empty,
+        }
+    }
+}
+
 /// Narrow storage/runtime port. Implementations must serialize each mutation
 /// across processes and verify the persisted Session before any activation.
 #[async_trait]
@@ -559,6 +580,18 @@ pub trait ActorDirectoryPort: Send + Sync {
         _inbox: &dyn crate::SessionInboxPort,
     ) -> Result<Option<(ActorDirectoryEntry, Box<crate::Session>)>, ActorDirectoryError> {
         Ok(None)
+    }
+    /// Validate the same owner, canonical pair and tool authority as the full
+    /// snapshot. An unproven empty queue always requires normal claim handling.
+    async fn observe_root_turn_controls(
+        &self,
+        owner: &crate::RootActorRuntimeWrite,
+        inbox: &dyn crate::SessionInboxPort,
+    ) -> Result<Option<(ActorDirectoryEntry, RootTurnControls)>, ActorDirectoryError> {
+        Ok(self
+            .observe_empty_root_turn(owner, inbox)
+            .await?
+            .map(|(entry, session)| (entry, RootTurnControls::new(session, true))))
     }
     /// Bind the effective revision and logical placement selected by trusted
     /// Host configuration before activation. Physical worker claims and
