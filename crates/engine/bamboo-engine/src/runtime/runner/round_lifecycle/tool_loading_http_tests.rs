@@ -608,6 +608,176 @@ fn coordination_schema() -> ToolSchema {
     coordination
 }
 
+fn assert_sticky_root_wire(
+    rows: &[Value],
+    event: &bamboo_domain::ModelContextEvent,
+    expected_policy: &mut Option<String>,
+    resumed: bool,
+    native: Option<&Value>,
+) {
+    let stamp = format!("event_id: {}\nprefix_epoch: {}\n", event.id, event.epoch);
+    assert!(event.rendered_text.contains(&stamp));
+    let policy = event.rendered_text.replacen(&stamp, "", 1);
+    let expected = expected_policy.get_or_insert_with(|| policy.clone());
+    assert_eq!(expected.as_str(), policy.as_str());
+
+    let users: Vec<_> = rows
+        .iter()
+        .filter(|row| row["role"] == "user")
+        .filter_map(|row| row["content"].as_str())
+        .collect();
+    let matches = users.iter().filter(|&&text| text == policy.as_str());
+    assert_eq!(matches.count(), 1);
+    assert!(users.contains(&"Start"));
+    assert!(!users.contains(&event.rendered_text.as_str()));
+    assert!(rows.iter().all(|row| !matches!(
+        row["type"].as_str(),
+        Some("tool_search_call" | "tool_search_output")
+    )));
+    if resumed {
+        assert!(users.contains(&"Continue"));
+        let assistants: Vec<_> = rows
+            .iter()
+            .filter(|row| row["role"] == "assistant")
+            .collect();
+        assert_eq!(assistants.len(), 1);
+        let reasoning: Vec<_> = rows
+            .iter()
+            .filter(|row| row["type"] == "reasoning")
+            .collect();
+        if let Some(output) = native {
+            assert_eq!(reasoning, [&output[0]]);
+            assert_eq!(assistants[0], &output[3]);
+        } else {
+            assert!(reasoning.is_empty());
+            assert_eq!(assistants[0]["content"], "Done");
+        }
+    }
+}
+
+#[tokio::test]
+async fn selected_root_prefix_on_sticky_openai_wires_preserves_native_replay_boundaries() {
+    use bamboo_domain::{CapabilityLoadingMode, ContextBlockType};
+    use wiremock::matchers::path;
+
+    let _env_lock = crate::runtime::tests::isolate_prompt_safe_env_cache().await;
+    // A completed server search gives the Responses parser an atomic native group.
+    // Sticky fallback must replay its answer without reintroducing search tools.
+    let output = json!([
+        {"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"fixture"},
+        {"type":"tool_search_call","id":"tsc_1","execution":"server","call_id":"search_1",
+            "status":"completed","arguments":{"query":"files"}},
+        {"type":"tool_search_output","id":"tso_1","execution":"server","call_id":"search_1",
+            "status":"completed","tools":[]},
+        {"type":"message","id":"msg_1","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":"Done","annotations":[]}]}
+    ]);
+    let completed = json!({"type":"response.completed","response":{"output":output}});
+    let chat = json!({
+        "id":"mock","object":"chat.completion.chunk","created":0,"model":MODEL,
+        "choices":[{"index":0,"delta":{"content":"Done"},"finish_reason":"stop"}]
+    });
+    let mut expected_policy = None;
+    for (endpoint, field, stream) in [
+        (
+            "/chat/completions",
+            "messages",
+            format!("data: {chat}\n\ndata: [DONE]\n\n"),
+        ),
+        (
+            "/responses",
+            "input",
+            format!("event: response.completed\ndata: {completed}\n\n"),
+        ),
+    ] {
+        let responses = field == "input";
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path(endpoint))
+            .respond_with(ResponseTemplate::new(200).set_body_raw(stream, "text/event-stream"))
+            .expect(4)
+            .mount(&server)
+            .await;
+        let provider: Arc<dyn LLMProvider> = Arc::new(
+            OpenAIProvider::new("fixture")
+                .with_base_url(server.uri())
+                .with_client(reqwest::Client::builder().no_proxy().build().unwrap())
+                .with_responses_only_models(if responses {
+                    vec![MODEL.into()]
+                } else {
+                    vec![]
+                }),
+        );
+        assert_eq!(
+            provider.capability_loading_mode(MODEL, None).await,
+            CapabilityLoadingMode::StickyFallback
+        );
+        assert_eq!(provider.native_transcript_protocol(MODEL), None);
+        let mut root = Session::new("selected", MODEL);
+        root.set_root_orchestration_prompt_enabled(true);
+        root.add_message(Message::user("Start"));
+        let tools = [schema("Read"), schema("session_loop")];
+        let mut events = Vec::new();
+        for (step, count) in [2, 2, 1, 2].into_iter().enumerate() {
+            let round = run_round_for_model(
+                &mut root,
+                &provider,
+                &tools[..count],
+                None,
+                MODEL,
+                Some("openai"),
+            )
+            .await
+            .unwrap();
+            assert!(round.terminal_validation_error.is_none());
+            let event = root
+                .model_context_state
+                .as_ref()
+                .unwrap()
+                .events
+                .iter()
+                .find(|event| event.block_type == ContextBlockType::RootOrchestration)
+                .unwrap()
+                .clone();
+            events.push(event);
+            if step == 0 {
+                let reply = round.stream_output;
+                assert_eq!(reply.content, "Done");
+                let assistant = Message::assistant(reply.content, None);
+                let anchor = assistant.id.clone();
+                root.add_message(assistant);
+                if responses {
+                    assert_eq!(reply.provider_transcript_items.len(), 4);
+                    root.append_provider_transcript_group(
+                        anchor,
+                        None,
+                        reply.provider_transcript_items,
+                    )
+                    .unwrap();
+                }
+                root.add_message(Message::user("Continue"));
+            }
+        }
+        assert_eq!(events[0], events[1]);
+        assert!(events[1].epoch < events[2].epoch && events[2].epoch < events[3].epoch);
+        let bodies = capture(&server).await;
+        assert_eq!(bodies.len(), 4);
+        assert_eq!(bodies[0]["tools"], bodies[3]["tools"]);
+        assert_ne!(bodies[1]["tools"], bodies[2]["tools"]);
+        for (step, (body, event)) in bodies.iter().zip(&events).enumerate() {
+            // The first tool change invalidates native replay. Returning to the
+            // original surface must not bring back the former epoch's items.
+            assert_sticky_root_wire(
+                body[field].as_array().unwrap(),
+                event,
+                &mut expected_policy,
+                step > 0,
+                (responses && step == 1).then_some(&output),
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn chat_siblings_share_catalog_guidance_before_their_first_distinct_event() {
     use bamboo_agent_core::tools::Tool;

@@ -106,9 +106,12 @@ pub struct TeamOpportunity {
 }
 
 impl TeamOpportunity {
-    fn select(tasks: &[TaskItem], observe: impl FnMut(&str)) -> Option<Self> {
-        let graph = TaskGraph::new(tasks);
-        let work = select_and_observe(tasks, &graph, observe)?;
+    fn select(
+        tasks: &[TaskItem],
+        graph: &TaskGraph<'_>,
+        observe: impl FnMut(&str),
+    ) -> Option<Self> {
+        let work = select_and_observe(tasks, graph, observe)?;
         let ready_step = |rank: usize| {
             let id = work.ready_task_ids.get(rank)?;
             Some(tasks.iter().position(|item| &item.id == id)? + 1)
@@ -140,7 +143,7 @@ impl TeamOpportunity {
     }
 
     pub fn still_matches(&self, tasks: &[TaskItem]) -> bool {
-        Self::select(tasks, |_| {}).as_ref() == Some(self)
+        Self::select(tasks, &TaskGraph::new(tasks), |_| {}).as_ref() == Some(self)
     }
 
     /// The plan can show independent work. A tool receipt alone cannot
@@ -148,6 +151,14 @@ impl TeamOpportunity {
     pub fn warrants_advice(&self, orchestration_selected: bool) -> bool {
         orchestration_selected || self.work.ready_count > 1 || self.running_step.is_some()
     }
+}
+
+/// A fresh plan can renew ways to contact existing members without
+/// identifying any unassigned work. Never turn a match into a Task offer.
+#[derive(Clone, Debug)]
+pub enum TeamReview {
+    Work(TeamOpportunity),
+    PriorTargets { receipt_id: String },
 }
 
 /// Compare selectable leaf IDs for this run, including those beyond the
@@ -160,6 +171,38 @@ pub struct TeamSchedule {
 }
 
 impl TeamSchedule {
+    /// Only the Host's first planning receipt can renew targets alone.
+    /// Share the ordinary opportunity's event cursor, even for a replay.
+    pub fn review_plan(
+        &mut self,
+        tasks: &[TaskItem],
+        orchestration_selected: bool,
+        receipt_id: &str,
+    ) -> Option<TeamReview> {
+        let fresh = self.observe_route(Some(receipt_id));
+        let graph = TaskGraph::new(tasks);
+        if let Some(work) = self.select(tasks, &graph, orchestration_selected, fresh) {
+            return Some(TeamReview::Work(work));
+        }
+        if !fresh || !orchestration_selected || receipt_id.is_empty() {
+            return None;
+        }
+        graph.validate().ok()?;
+        let mut active = 0;
+        for item in tasks {
+            let state = graph.state(&item.id)?;
+            if state.ready {
+                return None;
+            }
+            if item.status == TaskItemStatus::InProgress && state.executable() {
+                active += 1;
+            }
+        }
+        (active >= 2).then(|| TeamReview::PriorTargets {
+            receipt_id: receipt_id.to_owned(),
+        })
+    }
+
     pub fn reconsider(
         &mut self,
         tasks: &[TaskItem],
@@ -179,13 +222,28 @@ impl TeamSchedule {
         orchestration_selected: bool,
         route_event: Option<&str>,
     ) -> Option<TeamOpportunity> {
+        let fresh = self.observe_route(route_event);
+        self.select(tasks, &TaskGraph::new(tasks), orchestration_selected, fresh)
+    }
+
+    fn observe_route(&mut self, route_event: Option<&str>) -> bool {
         let routes_changed =
             route_event.is_some_and(|id| self.last_route_event.as_deref() != Some(id));
         if routes_changed {
             self.last_route_event = route_event.map(str::to_owned);
         }
+        routes_changed
+    }
+
+    fn select(
+        &mut self,
+        tasks: &[TaskItem],
+        graph: &TaskGraph<'_>,
+        orchestration_selected: bool,
+        routes_changed: bool,
+    ) -> Option<TeamOpportunity> {
         let mut ready = std::collections::HashSet::new();
-        let proposal = TeamOpportunity::select(tasks, |id| {
+        let proposal = TeamOpportunity::select(tasks, graph, |id| {
             ready.insert(id.to_owned());
         })
         // A routing change can refresh an existing split, but cannot create work.
@@ -245,6 +303,32 @@ mod tests {
             decide_parent_wait(Some(&[task("x"), task("x")]), true),
             Wait
         );
+    }
+
+    #[test]
+    fn active_plan_targets_never_supply_work_or_a_wait_release() {
+        let mut schedule = TeamSchedule::default();
+        let mut tasks = ["a", "b", "combine"].map(task);
+        tasks[0].status = TaskItemStatus::InProgress;
+        tasks[1].status = TaskItemStatus::InProgress;
+        tasks[2].depends_on.push("a".into());
+        assert_eq!(
+            decide_parent_wait(Some(&tasks), true),
+            ParentWaitDecision::Wait
+        );
+        assert!(schedule
+            .opportunity(&tasks, true, Some("release"))
+            .is_none());
+        assert!(matches!(schedule.review_plan(&tasks, true, "first"),
+            Some(TeamReview::PriorTargets { receipt_id }) if receipt_id == "first"));
+        assert!(schedule.review_plan(&tasks, true, "first").is_none());
+        // Even a defect outside the two active leaves invalidates this offer.
+        tasks[2].depends_on = vec!["combine".into()];
+        assert!(schedule.review_plan(&tasks, true, "cycle").is_none());
+        tasks[2].depends_on.clear();
+        assert!(matches!(schedule.review_plan(&tasks, true, "ready"),
+            Some(TeamReview::Work(work)) if work.pending_step == 3));
+        assert!(schedule.review_plan(&tasks, true, "ready").is_none());
     }
 
     #[test]

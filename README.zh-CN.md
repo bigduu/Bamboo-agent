@@ -56,6 +56,8 @@ bamboo -p "读 README.md，只返回测试命令。"
 
 *流程示例。每个执行会话有各自的权限，提交的结果仍需复核。*
 
+使用 `bamboo serve` 时，打开等待审批的会话即可答复。新工具审批等待 15 分钟后，班布会按通知设置提醒一次。满 30 分钟仍未答复，班布只拒绝本次调用并恢复会话。重启不会重置计时。升级前已经在等待的审批仍由你处理。
+
 [动手试试](https://bigduu.github.io/Pavilion/tour/?lang=zh) · 分派两个子代理，补上缺失的封面，再决定是否允许执行 `npm test`。交互示例在浏览器本地运行。
 
 [Supervisor 的职责](./docs/supervisor-identity.md#model-role-and-thinking-mode) · [Work 操作](./docs/guides/TICKET_CONTROLS.md) · [子代理配置](./docs/config-reference.md#sub-agents--external-cli-executors)

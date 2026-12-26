@@ -1,3 +1,5 @@
+mod deadlines;
+pub(crate) use deadlines::ApprovalDeadlines;
 mod decision;
 mod pending;
 mod submit;

@@ -1397,6 +1397,59 @@ fn has_team_history(session: &Session) -> bool {
         })
 }
 
+fn selected_root_policy(session: &Session, config: &AgentLoopConfig) -> bool {
+    use bamboo_orchestration::session_capabilities::{SessionCapabilities, SessionRole};
+    if !session.root_orchestration_prompt_enabled()
+        || session.root_orchestration_only_enabled()
+        || session.is_project_manager_session()
+        || crate::ticket_runtime::is_managed_work_root(session)
+        || !bamboo_domain::SessionCallerReference::from(session).is_ordinary_root()
+    {
+        return false;
+    }
+    let policy = SessionCapabilities::observe(
+        session,
+        config.capability_observations,
+        config.permission_mode.unwrap_or_default(),
+        config.guidance_active_run_id.as_deref(),
+        config.ticket_worker_plan.is_some(),
+        false,
+    );
+    policy.role == SessionRole::Root
+}
+
+// Unanchored events lead the reconciled transcript in ledger order. Never
+// search real messages for matching text, or project a superseded snapshot.
+fn project_initial_root_policy<'a>(
+    session: &Session,
+    block: &ContextBlock,
+    transcript: &'a mut [Message],
+) -> Option<&'a str> {
+    let state = session.model_context_state.as_ref()?;
+    let (index, event) = state
+        .events
+        .iter()
+        .take(bamboo_domain::MAX_MODEL_CONTEXT_EVENTS)
+        .take_while(|event| event.anchor_message_id.is_none())
+        .enumerate()
+        .find(|(_, event)| event.block_type == ContextBlockType::RootOrchestration)?;
+    let baseline = state.baselines.get(&event.block_type)?;
+    if event.epoch != state.prefix_epoch
+        || event.sequence != index as u64
+        || baseline.revision != event.revision
+        || baseline.content_sha256 != event.content_sha256
+    {
+        return None;
+    }
+    let message = transcript.get_mut(index).filter(|message| {
+        message.role == Role::User
+            && message.id == event.id
+            && message.content == event.rendered_text
+    })?;
+    message.content = event.initial_root_snapshot_text(&session.id, block)?;
+    Some(&message.content)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_request_envelope_with_context_hashes<'a>(
     session: &mut Session,
@@ -1521,6 +1574,7 @@ fn build_request_envelope_with_context_hashes<'a>(
     // immediately after the invariant tool-guide prefix. It deliberately does
     // not participate in `build_compression_context_blocks`: a fork/copy must
     // never inherit a stale Session ID through generated summary text.
+    let mut sticky_root_policy = None;
     let mut context_blocks = vec![build_session_identity_context_block(session)];
     let mut orchestration = build_root_orchestration_context_block(session);
     let supervisor_policy_digest = orchestration
@@ -1550,6 +1604,15 @@ fn build_request_envelope_with_context_hashes<'a>(
         } else {
             orchestration = Some(handoff);
         }
+    } else if requested_family == Some(ProviderFamily::OpenAi)
+        && native_protocol.is_none()
+        && super::uses_sticky_fallback(loading_mode)
+        && selected_root_policy(session, config)
+    {
+        // OpenAI sticky fallback without an explicit native protocol can use
+        // Chat or Responses. Project only the selected Root policy, never a
+        // Worker handoff. Native replay is still resolved at its own anchors.
+        sticky_root_policy = orchestration.clone();
     }
     context_blocks.extend(orchestration);
     let newly_activated = activated_discoverable_tools(session)
@@ -1806,6 +1869,12 @@ fn build_request_envelope_with_context_hashes<'a>(
         prepared_context.truncation_occurred,
     );
     let mut model_transcript = ledger.transcript;
+    if let Some(policy) = sticky_root_policy {
+        let projected = project_initial_root_policy(session, &policy, &mut model_transcript);
+        if let (Some(text), Some(hashes)) = (projected, context_hashes.as_deref_mut()) {
+            hash_projection_part(&mut hashes.live, text.as_bytes());
+        }
+    }
     let ledger_context = build_external_memory_context_block(session);
     let has_ledger_context = ledger_context.is_some();
     let mut current_context = ledger_context.into_iter().collect::<Vec<_>>();
@@ -1856,7 +1925,7 @@ fn build_request_envelope_with_context_hashes<'a>(
         }
         trimmed_history_reference =
             build_trimmed_history_reference(session, prepared_context, wire_tool_schemas);
-        // Chat requests with the same tool surface can share these instructions
+        // Sticky OpenAI requests with the same tool surface can share these instructions
         // across siblings and wakes, before the first Session-specific event ID.
         // Keep them live: a lookup or permission change can alter either guide.
         let share_catalog_guidance = requested_family == Some(ProviderFamily::OpenAi)

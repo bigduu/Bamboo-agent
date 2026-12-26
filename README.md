@@ -56,6 +56,8 @@ Give Supervisor a goal that spans several sessions. For example, ask one session
 
 *Example workflow. Each execution session has its own permissions. A submission still needs review.*
 
+When `bamboo serve` asks for tool approval, open the waiting session to answer. For new requests, Bamboo sends one reminder after 15 minutes if approval notifications are enabled. After 30 minutes it denies only that invocation and resumes the session. Restarting preserves the deadline. Requests already waiting when you upgrade keep their original behavior.
+
 [Interactive tour](https://bigduu.github.io/Pavilion/tour/?lang=en) · Dispatch two subagents, add the missing cover and decide whether to allow `npm test`. The interactive example runs locally in your browser.
 
 [Supervisor](./docs/supervisor-identity.md#model-role-and-thinking-mode) · [Work controls](./docs/guides/TICKET_CONTROLS.md) · [Sub-agent settings](./docs/config-reference.md#sub-agents--external-cli-executors)
