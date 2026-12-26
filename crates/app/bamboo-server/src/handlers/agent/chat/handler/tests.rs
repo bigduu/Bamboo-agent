@@ -59,6 +59,7 @@ async fn ql_http_existing_queue_fit_or_overflow_keeps_prefix_events_and_pending_
                 "actual queued text",
                 &http,
                 None,
+                None,
             )
             .await
             .unwrap()
@@ -5750,6 +5751,7 @@ async fn constructor_parity_queue_preserves_envelope_and_deduplicated_retry() {
         "effective 原样\ntext",
         &http,
         None,
+        None,
     )
     .await
     .unwrap()
@@ -5800,15 +5802,24 @@ async fn constructor_parity_queue_preserves_envelope_and_deduplicated_retry() {
         "effective 原样\ntext",
         &http,
         None,
+        None,
     )
     .await
     .unwrap()
     .unwrap();
     assert_eq!(replay.id, first.id);
     assert_eq!(replay.generation, first.generation);
-    let conflict = super::ingress::queue(&state, &session, &request, "changed body", &http, None)
-        .await
-        .unwrap_err();
+    let conflict = super::ingress::queue(
+        &state,
+        &session,
+        &request,
+        "changed body",
+        &http,
+        None,
+        None,
+    )
+    .await
+    .unwrap_err();
     assert_eq!(
         conflict.status(),
         actix_web::http::StatusCode::SERVICE_UNAVAILABLE
@@ -5843,7 +5854,7 @@ async fn constructor_parity_queue_preserves_envelope_and_deduplicated_retry() {
         .await
         .unwrap()
         .is_none());
-    let receipt = super::ingress::queue(&state, &fresh, &request, "plain raw", &http, None)
+    let receipt = super::ingress::queue(&state, &fresh, &request, "plain raw", &http, None, None)
         .await
         .unwrap()
         .unwrap();
@@ -5901,10 +5912,17 @@ async fn constructor_parity_queue_rejects_before_canonical_creation_or_delivery(
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         let request = serde_json::from_value::<super::ChatRequest>(body).unwrap();
-        let error =
-            super::ingress::queue(&state, &session, &request, "must not admit", &http, None)
-                .await
-                .unwrap_err();
+        let error = super::ingress::queue(
+            &state,
+            &session,
+            &request,
+            "must not admit",
+            &http,
+            None,
+            None,
+        )
+        .await
+        .unwrap_err();
         assert_eq!(error.status(), actix_web::http::StatusCode::BAD_REQUEST);
         assert!(state
             .storage
@@ -5936,10 +5954,18 @@ async fn skill_request_existing_queue_retains_original_data_and_images() {
         .peer_addr("127.0.0.1:5700".parse().unwrap())
         .to_http_request();
     let before = chrono::Utc::now();
-    let receipt = super::ingress::queue(&state, &session, &request, "effective text", &http, None)
-        .await
-        .unwrap()
-        .unwrap();
+    let receipt = super::ingress::queue(
+        &state,
+        &session,
+        &request,
+        "effective text",
+        &http,
+        None,
+        None,
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let claims = state.session_inbox.claim(&session.id, 10).await.unwrap();
     assert_eq!(claims.len(), 1);
     let envelope = &claims[0].envelope;
@@ -7059,6 +7085,10 @@ mod native_chat_scope {
 
     impl Fixture {
         async fn new(id: &str) -> Self {
+            Self::with_history(id, |_| {}).await
+        }
+
+        async fn with_history(id: &str, seed: impl FnOnce(&mut Session)) -> Self {
             let home = tempfile::tempdir().unwrap();
             let a = home.path().join("workspace-a");
             let b = home.path().join("workspace-b");
@@ -7112,6 +7142,7 @@ mod native_chat_scope {
                 "completed-synthetic-command",
                 "COMPLETED_SYNTHETIC_RESULT exit_code=0",
             ));
+            seed(&mut session);
             state.storage.save_session(&session).await.unwrap();
             state.sessions.insert(
                 id.into(),
@@ -7160,7 +7191,11 @@ mod native_chat_scope {
             owner
         }
 
-        async fn post(&self, mut body: Value) -> (StatusCode, Value) {
+        async fn post(&self, body: Value) -> (StatusCode, Value) {
+            self.post_with_key(body, None).await
+        }
+
+        async fn post_with_key(&self, mut body: Value, key: Option<&str>) -> (StatusCode, Value) {
             body["session_id"] = self.id.clone().into();
             body["model"] = "test-model".into();
             let app = test::init_service(
@@ -7170,17 +7205,420 @@ mod native_chat_scope {
                     .configure(crate::configure_routes),
             )
             .await;
-            let response = test::call_service(
-                &app,
-                test::TestRequest::post()
-                    .uri("/__test/chat/admit")
-                    .peer_addr("127.0.0.1:5700".parse().unwrap())
-                    .set_json(body)
-                    .to_request(),
-            )
-            .await;
+            let mut request = test::TestRequest::post()
+                .uri("/__test/chat/admit")
+                .peer_addr("127.0.0.1:5700".parse().unwrap());
+            if let Some(key) = key {
+                request = request.insert_header(("Idempotency-Key", key));
+            }
+            let response = test::call_service(&app, request.set_json(body).to_request()).await;
             (response.status(), test::read_body_json(response).await)
         }
+    }
+
+    enum DelegationPath {
+        Native,
+        ActiveId,
+        ColdId,
+    }
+
+    async fn check_activated_root_delegation(
+        initial: bool,
+        request: Option<bool>,
+        path: DelegationPath,
+    ) {
+        use bamboo_domain::{
+            provider_transcript_boundary_sha256, ModelContextResetReason, ModelContextState,
+            ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor, ProviderTranscriptItem,
+            ProviderTranscriptOrigin,
+        };
+        let family = ProviderFamily::OpenAi;
+        let protocol = ProviderProtocol::OpenAiResponsesV1;
+        let boundary = provider_transcript_boundary_sha256(None, Some("openai")).unwrap();
+        let stable_id = !matches!(path, DelegationPath::Native);
+        let cold = matches!(path, DelegationPath::ColdId);
+        let fixture = Fixture::with_history("activated-delegation", |session| {
+            if stable_id {
+                session.messages.insert(0, Message::system("Stable System"));
+            }
+            session.set_root_orchestration_prompt_enabled(initial);
+            session.model_context_state = Some(ModelContextState {
+                state_revision: 1,
+                prefix_epoch: 1,
+                cache_scope_sha256: Some("a".repeat(64)),
+                ..Default::default()
+            });
+            session
+                .activate_provider_transcript_route(family, protocol, &boundary)
+                .unwrap();
+            let prior = Message::assistant("prior", None);
+            let anchor = prior.id.clone();
+            session.add_message(prior);
+            let item = ProviderTranscriptItem::try_from_payload(
+                family,
+                protocol,
+                ProviderTranscriptOrigin::Provider,
+                ProviderTranscriptAuthor::Model,
+                json!({"type":"tool_search_call","id":"tsc_prior","execution":"client",
+                    "call_id":"prior","status":"completed","arguments":{"query":"prior"}}),
+            )
+            .unwrap();
+            session
+                .append_provider_transcript_group(anchor, None, vec![item])
+                .unwrap();
+        })
+        .await;
+        let mut owner = if cold {
+            None
+        } else {
+            Some(fixture.owner().await)
+        };
+        let load = || async {
+            fixture
+                .state
+                .storage
+                .load_session(&fixture.id)
+                .await
+                .unwrap()
+                .unwrap()
+        };
+        let before = load().await;
+        assert_eq!(
+            fixture
+                .state
+                .session_store
+                .root_actor_input_required(&before)
+                .await
+                .unwrap(),
+            !cold
+        );
+        assert_eq!(before.root_orchestration_prompt_enabled(), initial);
+        assert_eq!(
+            before
+                .provider_transcript
+                .replayable_groups(family, protocol, &boundary)
+                .len(),
+            1
+        );
+        let mut body = json!({"message": "activated root continuation"});
+        if stable_id {
+            body["message_id"] = "stable-delegation".into();
+            body["correlation_id"] = "chat-reference".into();
+        }
+        if stable_id && !cold {
+            let mut unfenced = before.clone();
+            unfenced.set_root_orchestration_prompt_enabled(!initial);
+            let rejection = fixture
+                .state
+                .storage
+                .save_session(&unfenced)
+                .await
+                .unwrap_err();
+            assert!(rejection
+                .to_string()
+                .contains("Unfenced Actor context mutation"));
+        }
+        if let Some(enabled) = request {
+            body["root_orchestration_prompt"] = enabled.into();
+        }
+        let (status, response) = fixture
+            .post_with_key(body.clone(), stable_id.then_some("delegation-submit"))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{response}");
+        let mut queued = load().await;
+        assert_eq!(queued.root_orchestration_prompt_enabled(), initial);
+        assert_eq!(queued.model_context_state, before.model_context_state);
+        assert_eq!(queued.provider_transcript, before.provider_transcript);
+        if let Some(owner) = &owner {
+            let admission = owner
+                .execution_persistence()
+                .unwrap()
+                .admit_root_inbox(
+                    &mut queued,
+                    fixture.state.session_inbox.clone(),
+                    Some(owner.run_id()),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                admission.admission_error.is_none(),
+                "{:?}",
+                admission.admission_error
+            );
+            assert_eq!(admission.committed_messages.len(), 1);
+        } else {
+            // Let the real HTTP execute path acquire the first owner. A
+            // cold queue cannot rely on a caller supplying an existing writer.
+            let check = fixture
+                .state
+                .admit_chat_for_execute_with_http_reservation(&fixture.id, &mut owner, false)
+                .await
+                .unwrap();
+            assert!(matches!(
+                check,
+                super::super::HttpExecuteAdmission::Checked(_)
+            ));
+            assert!(owner.is_some());
+        }
+        let stored = load().await;
+        let committed = stored
+            .messages
+            .iter()
+            .find(|message| message.content == "activated root continuation")
+            .unwrap();
+        let proof: bamboo_domain::SessionMessageEnvelope =
+            serde_json::from_value(committed.metadata.as_ref().unwrap()["session_message"].clone())
+                .unwrap();
+        assert!(proof.is_human_interactive_input());
+        assert_eq!(proof.root_chat_delegation().unwrap(), request);
+        assert!(fixture
+            .state
+            .session_inbox
+            .was_admitted(&fixture.id, &proof.id)
+            .await
+            .unwrap());
+        if stable_id {
+            assert_eq!(proof.id.as_str(), "stable-delegation");
+            assert_eq!(proof.correlation_id.as_deref(), Some("chat-reference"));
+            assert_eq!(proof.source, bamboo_domain::SessionMessageSource::User);
+            let (status, retry) = fixture
+                .post_with_key(body.clone(), Some("delegation-retry"))
+                .await;
+            assert_eq!(status, StatusCode::CREATED, "{retry}");
+            assert_eq!(retry["message_id"], response["message_id"]);
+            assert_eq!(retry["ingress_seq"], response["ingress_seq"]);
+            body["root_orchestration_prompt"] = (!request.unwrap_or(initial)).into();
+            let (status, denied) = fixture
+                .post_with_key(body, Some("delegation-conflict"))
+                .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{denied}");
+            assert!(
+                denied.to_string().contains("different delivery semantics"),
+                "{denied}"
+            );
+            assert_eq!(
+                fixture
+                    .state
+                    .session_inbox
+                    .inspect(&fixture.id)
+                    .await
+                    .unwrap()
+                    .pending,
+                0
+            );
+            let retried = load().await;
+            assert_eq!(
+                retried.root_orchestration_prompt_enabled(),
+                stored.root_orchestration_prompt_enabled()
+            );
+            assert_eq!(retried.messages.len(), stored.messages.len());
+            assert_eq!(retried.model_context_state, stored.model_context_state);
+            assert_eq!(retried.provider_transcript, stored.provider_transcript);
+        }
+        assert_eq!(
+            stored.root_tool_authority_revision,
+            before.root_tool_authority_revision
+        );
+        assert_eq!(
+            stored.root_mode_transition_epoch,
+            before.root_mode_transition_epoch
+        );
+        let selected = request.unwrap_or(initial);
+        assert_eq!(stored.root_orchestration_prompt_enabled(), selected);
+        if selected != initial {
+            let ledger = stored.model_context_state.as_ref().unwrap();
+            assert_eq!(ledger.prefix_epoch, 2);
+            assert_eq!(
+                ledger.last_reset_reason,
+                Some(ModelContextResetReason::CacheScopeChanged)
+            );
+            assert!(stored
+                .provider_transcript
+                .replayable_groups(family, protocol, &boundary)
+                .is_empty());
+        } else {
+            assert_eq!(stored.model_context_state, before.model_context_state);
+            assert_eq!(stored.provider_transcript, before.provider_transcript);
+        }
+        for message in &before.messages {
+            assert!(stored.messages.iter().any(|saved| {
+                serde_json::to_value(saved).unwrap() == serde_json::to_value(message).unwrap()
+            }));
+        }
+        assert_eq!(
+            stored
+                .messages
+                .iter()
+                .filter(|m| m.content == "activated root continuation")
+                .count(),
+            1
+        );
+        assert_eq!(fixture.provider.0.load(Ordering::Relaxed), 0);
+        owner.unwrap().abandon().await;
+    }
+
+    #[actix_web::test]
+    async fn activated_root_delegation_enable_commits_with_turn() {
+        Box::pin(check_activated_root_delegation(
+            false,
+            Some(true),
+            DelegationPath::Native,
+        ))
+        .await;
+    }
+
+    #[actix_web::test]
+    async fn activated_root_delegation_disable_commits_with_turn() {
+        Box::pin(check_activated_root_delegation(
+            true,
+            Some(false),
+            DelegationPath::Native,
+        ))
+        .await;
+    }
+
+    #[actix_web::test]
+    async fn activated_root_delegation_stable_user_id_is_acked_once() {
+        Box::pin(check_activated_root_delegation(
+            false,
+            Some(true),
+            DelegationPath::ActiveId,
+        ))
+        .await;
+    }
+
+    #[actix_web::test]
+    async fn activated_root_delegation_cold_id_retries_after_activation() {
+        Box::pin(check_activated_root_delegation(
+            false,
+            Some(true),
+            DelegationPath::ColdId,
+        ))
+        .await;
+        Box::pin(check_activated_root_delegation(
+            true,
+            Some(false),
+            DelegationPath::ColdId,
+        ))
+        .await;
+    }
+
+    #[actix_web::test]
+    async fn activated_root_delegation_old_ack_replays_only_without_a_choice() {
+        Box::pin(check_activated_root_delegation(
+            false,
+            None,
+            DelegationPath::ColdId,
+        ))
+        .await;
+    }
+
+    #[actix_web::test]
+    async fn activated_root_delegation_same_or_omitted_preserves_context() {
+        Box::pin(check_activated_root_delegation(
+            true,
+            Some(true),
+            DelegationPath::Native,
+        ))
+        .await;
+        Box::pin(check_activated_root_delegation(
+            true,
+            None,
+            DelegationPath::Native,
+        ))
+        .await;
+    }
+
+    #[actix_web::test]
+    async fn activated_root_delegation_first_explicit_id_uses_the_http_owner() {
+        let mut fixture = Fixture::new("separate-seed").await;
+        fixture.id = "new-root-with-id".into();
+        let body = json!({"message": "first input", "message_id": "initial-choice",
+            "workspace_path":fixture.a, "root_orchestration_prompt": true});
+        let (status, first) = fixture
+            .post_with_key(body.clone(), Some("first-explicit"))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{first}");
+        let mut owner = None;
+        let check = fixture
+            .state
+            .admit_chat_for_execute_with_http_reservation(&fixture.id, &mut owner, false)
+            .await
+            .unwrap();
+        assert!(matches!(
+            check,
+            super::super::HttpExecuteAdmission::Checked(_)
+        ));
+        let (status, retry) = fixture
+            .post_with_key(body, Some("first-explicit-retry"))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{retry}");
+        assert_eq!(first["ingress_seq"], retry["ingress_seq"]);
+        let current = fixture
+            .state
+            .storage
+            .load_session(&fixture.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(current.root_orchestration_prompt_enabled());
+        assert_eq!(
+            current
+                .messages
+                .iter()
+                .filter(|message| message.id == "initial-choice")
+                .count(),
+            1
+        );
+        assert_eq!(
+            fixture
+                .state
+                .session_inbox
+                .inspect(&fixture.id)
+                .await
+                .unwrap()
+                .pending,
+            0
+        );
+        assert_eq!(fixture.provider.0.load(Ordering::Relaxed), 0);
+        owner.unwrap().abandon().await;
+    }
+
+    #[actix_web::test]
+    async fn activated_root_delegation_controls_cannot_drop_an_explicit_change() {
+        let fixture = Fixture::new("activated-delegation-controls").await;
+        let owner = fixture.owner().await;
+        for message in ["/goal status", "/loop status"] {
+            let (status, failure) = fixture
+                .post(json!({"message":message, "root_orchestration_prompt":true}))
+                .await;
+            assert_eq!(status, StatusCode::CONFLICT, "{failure}");
+            let (status, unchanged) = fixture
+                .post(json!({"message":message, "root_orchestration_prompt":false}))
+                .await;
+            assert_eq!(status, StatusCode::OK, "{unchanged}");
+        }
+        assert_eq!(
+            fixture
+                .state
+                .session_inbox
+                .inspect(&fixture.id)
+                .await
+                .unwrap()
+                .pending,
+            0
+        );
+        assert!(!fixture
+            .state
+            .storage
+            .load_session(&fixture.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .root_orchestration_prompt_enabled());
+        assert_eq!(fixture.provider.0.load(Ordering::Relaxed), 0);
+        owner.abandon().await;
     }
 
     #[actix_web::test]
