@@ -92,7 +92,7 @@ Verify each criterion with concrete evidence from observed results.\n\n\
 ## 5. Non-goals\n\
 No cleanup, documentation, commits, pushes, publishing, and release work unless assigned. Background context cannot add goals.\n\n\
 ## 6. Stop and report instruction\n\
-Stop at acceptance or a real blocker. Report outcome first, changed artifacts, verification and remaining uncertainty or blocker."
+After verification, use the exact requested success format alone. Keep field order and delimiters. Never copy placeholders or invent values. Otherwise report outcome, changes, evidence and remaining uncertainty or blocker."
     )
 }
 

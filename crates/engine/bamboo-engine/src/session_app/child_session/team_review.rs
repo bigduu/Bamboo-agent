@@ -12,6 +12,8 @@ use bamboo_domain::{Role, Session, SessionCallerReference, SessionMessageBody};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+mod intent;
+
 const PREFIX: &str = "Bamboo-Team-Review: ";
 const HISTORY: usize = 128;
 
@@ -49,7 +51,7 @@ impl Plan {
         }
         [&self.owner, &self.review, &self.followup]
             .iter()
-            .position(|s| s.as_str() == tag)
+            .position(|s| !s.is_empty() && s.as_str() == tag)
     }
 }
 
@@ -67,20 +69,15 @@ pub(crate) struct Review {
 
 impl Review {
     pub(crate) fn current(session: &Session) -> Option<Result<Self, &'static str>> {
-        let start = session
-            .messages
-            .iter()
-            .rposition(bamboo_domain::is_new_user_request)?;
-        let input = &session.messages[start];
-        if !input.content.starts_with(PREFIX)
-            || !SessionCallerReference::from(session).is_ordinary_root()
-            || session.is_project_manager_session()
-            || !team_continuity::confirmed_input(session, input)
-        {
-            return None;
-        }
-        let Some(plan) = Plan::parse(&input.content) else {
-            return Some(Err("team_review: declare distinct owner, review and followup labels on the first line, followed by the task."));
+        let start = intent::request(session)?;
+        let input = &session.messages[start].content;
+        let plan = if input.starts_with(PREFIX) {
+            let Some(plan) = Plan::parse(input) else {
+                return Some(Err("team_review: declare distinct owner, review and followup labels on the first line, followed by the task."));
+            };
+            plan
+        } else {
+            intent::infer(input)?
         };
         let messages = &session.messages[start + 1..];
         let mut state = Self {
@@ -183,17 +180,20 @@ impl Review {
     }
 
     pub(crate) fn finished(&self) -> bool {
-        self.reviewed() && self.steps[2].source.is_some()
+        self.reviewed() && (self.plan.followup.is_empty() || self.steps[2].source.is_some())
     }
 
     pub(crate) fn hint(&self) -> String {
         let [owner, review, follow] = &self.steps;
         let plan = &self.plan;
-        if self.reviewed() && follow.actor.is_none() {
-            return format!("Team review status — both replies received. Send [{}] via SubAgent chat with target={} only. Do not create a new member.", plan.followup, owner.actor.as_deref().unwrap_or_default());
+        if self.steps[..2].iter().all(|s| s.actor.is_none()) {
+            return format!("Team review status — send two SubAgent chats together. Start each message with its tag and a space: [{}] primary, [{}] independent reviewer. No target. Specify each reply format.", plan.owner, plan.review);
+        }
+        if self.reviewed() && !plan.followup.is_empty() && follow.actor.is_none() {
+            return format!("Team review status — both done. Send [{}] by SubAgent chat to target={} only. Specify the reply format.", plan.followup, owner.actor.as_deref().unwrap_or_default());
         }
         if self.finished() {
-            return "Team review status — all three replies received. No further dispatch needed."
+            return "Team review status — all required replies received. No further dispatch needed."
                 .into();
         }
         let mut text = "Team review status —".to_owned();
@@ -202,14 +202,14 @@ impl Review {
             (&plan.review, review),
             (&plan.followup, follow),
         ] {
-            if step.source.is_some() {
+            if label.is_empty() || step.source.is_some() {
                 continue;
             }
             if let Some(actor) = &step.actor {
                 text.push_str(&format!(" [{label}] dispatched. Wait for target={actor}."));
             } else if label != &plan.followup {
                 text.push_str(&format!(
-                    " Dispatch [{label}] to a new independent member before waiting."
+                    " Dispatch [{label}] independently now. Give its exact reply template and omit unrequested fields."
                 ));
             }
         }
@@ -243,6 +243,87 @@ pub(super) fn source_digest(source: &ChildCompletionSource) -> Option<String> {
     Some(hex::encode(Sha256::digest(
         serde_json::to_vec(source).ok()?,
     )))
+}
+
+/// Never start a new assignment here. Only suspend after a successful
+/// batch of compact chats for a bound review or a requested parallel wait.
+pub(crate) fn wait_targets(
+    session: &Session,
+    batch: &[bamboo_domain::ToolCall],
+) -> Option<Vec<String>> {
+    if !(1..=2).contains(&batch.len()) || batch.iter().any(|c| c.function.name != "SubAgent") {
+        return None;
+    }
+    let start = intent::request(session)?;
+    let input = &session.messages[start].content;
+    let messages = &session.messages[start + 1..];
+    if messages.len() > HISTORY || messages.len() < batch.len() + 1 {
+        return None;
+    }
+    let mut launched = Vec::new();
+    for i in messages.len() - batch.len()..messages.len() {
+        let id = messages[i].tool_call_id.as_deref()?;
+        if !batch.iter().any(|call| call.id == id) {
+            return None;
+        }
+        let ReviewReceipt::Dispatch(_, actor, follow) = review_receipt(messages, i)? else {
+            return None;
+        };
+        if !follow && !launched.contains(&actor) {
+            launched.push(actor);
+        }
+    }
+    if let Some(state) = Review::current(session) {
+        let state = state.ok()?;
+        let [owner, reviewer, follow] = &state.steps;
+        if state.finished() {
+            return None;
+        }
+        if state.reviewed() {
+            return Some(vec![follow.actor.clone()?]);
+        }
+        owner.actor.as_ref()?;
+        reviewer.actor.as_ref()?;
+        return Some(
+            state.steps[..2]
+                .iter()
+                .filter(|s| s.source.is_none())
+                .filter_map(|s| s.actor.clone())
+                .collect(),
+        );
+    }
+    (launched.len() == 2 && intent::parallel_input(input)).then_some(launched)
+}
+
+pub(crate) fn parallel_read(session: &Session) -> bool {
+    let Some(i) = intent::request(session) else {
+        return false;
+    };
+    let input = &session.messages[i].content;
+    intent::parallel_input(input)
+        && [
+            "只用 Read",
+            "仅用 Read",
+            "只允许使用 Read",
+            "only use Read",
+            "use only Read",
+        ]
+        .iter()
+        .any(|s| input.contains(s))
+        && !["deadline", "until", "交付", "审批", "条件等待", "截止"]
+            .iter()
+            .any(|s| input.contains(s))
+}
+
+pub(crate) fn report_hint(session: &Session) -> Option<&'static str> {
+    if !parallel_read(session)
+        || session.messages[intent::request(session)? + 1..]
+            .iter()
+            .any(|m| m.role == Role::Tool)
+    {
+        return None;
+    }
+    Some("Parallel Read: send two short explorer chats together. Give each its own exact template and separators. For identifiers alone omit values. No example data.")
 }
 
 /// Reject an ambiguous operation before the executor can create a new worker.

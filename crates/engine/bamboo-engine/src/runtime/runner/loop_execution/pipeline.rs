@@ -3868,6 +3868,36 @@ async fn handle_tool_calls_path(
         waiting_for_children = true;
     }
 
+    // A completed two-worker dispatch can register the same durable
+    // targeted wait as the end-of-turn gate without another model turn.
+    if round_status == MetricsRoundStatus::Success
+        && !awaiting_clarification
+        && !waiting_for_children
+        && !tool_execution.yield_supervisor_wait
+        && !cancel_token.is_cancelled()
+        && frame.config.persistence.is_some()
+        && frame.config.ticket_worker_plan.is_none()
+        && frame.config.paced_loop_turn.is_none()
+        && frame.config.effective_counted_loop().is_none()
+        && !frame.config.goal_loop_active()
+        && bamboo_agent_core::tools::suspension_allowed()
+        && !crate::runtime::loop_control::suspension::active(frame.config)
+        && !session.has_runtime_wait()
+        && session.pending_question.is_none()
+        && runtime_state.waiting_for_children.is_none()
+        && runtime_state.waiting_for_bash.is_none()
+    {
+        if let Some(targets) = crate::session_app::child_session::team_review::wait_targets(
+            session,
+            &stream_output.tool_calls,
+        ) {
+            waiting_for_children =
+                maybe_suspend_for_children(session, frame.config, runtime_state, Some(&targets))
+                    .await?
+                    .is_some();
+        }
+    }
+
     let unchanged_targets = policy_guard.unchanged_child_inspection_targets();
     if round_status == MetricsRoundStatus::Success
         && !awaiting_clarification
@@ -4691,13 +4721,18 @@ async fn run_pipeline_inner(
             _ => tool_policy_guard.feedback_for_next_round(quiet_poll_active, delivery_eligible),
         };
 
-        let observation_progress_hint = if let Some(review) = &pending_review {
-            let mut hint = review.hint();
-            if let Some(extra) = observation_progress_hint {
-                hint.push('\n');
-                hint.push_str(&extra);
-            }
-            Some(hint)
+        let report_hint = if delivery_eligible && turn_counter == 0 && !standalone_discovery {
+            crate::session_app::child_session::team_review::report_hint(session)
+        } else {
+            None
+        };
+        let observation_progress_hint = if pending_review.is_some() || report_hint.is_some() {
+            let parts = [
+                pending_review.as_ref().map(|r| r.hint()),
+                report_hint.map(str::to_owned),
+                observation_progress_hint,
+            ];
+            Some(parts.into_iter().flatten().collect::<Vec<_>>().join("\n"))
         } else {
             observation_progress_hint
         };

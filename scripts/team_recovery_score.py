@@ -1,11 +1,12 @@
 """Matched live recovery metrics. Keep failures, non-injections and missing usage visible."""
 
 import argparse
+from collections import Counter
 import json
 from pathlib import Path
 from statistics import mean, median
 
-from team_recovery_benchmark import CASES, schedule
+from team_recovery_benchmark import CASES, auto_schedule, schedule
 
 
 def read(paths):
@@ -13,7 +14,7 @@ def read(paths):
     for path in paths:
         with path.open() as source:
             meta = json.loads(next(source))
-            if meta.get("schema") not in ("team-recovery-v1", "team-review-v1"):
+            if meta.get("schema") not in ("team-recovery-v1", "team-review-v1", "team-auto-review-v1"):
                 raise ValueError("Invalid recovery capture schema")
             seeds = meta.pop("seeds")
             if not seeds or len(set(seeds)) != len(seeds):
@@ -21,7 +22,8 @@ def read(paths):
             if header is not None and meta != header:
                 raise ValueError("Inconsistent run configuration within an arm")
             header = meta
-            expected = set(schedule(seeds, meta["schema"] == "team-review-v1"))
+            expected = set(auto_schedule(seeds) if meta["schema"] == "team-auto-review-v1"
+                           else schedule(seeds, meta["schema"] == "team-review-v1"))
             for line in source:
                 r = json.loads(line)
                 key = (r["seed"], r["case"])
@@ -130,6 +132,47 @@ def review_outcomes(rows):
     return result
 
 
+def auto_outcomes(rows):
+    """Separate user intent, guard activity, formatting, value accuracy and final success."""
+    groups = {
+        "ordinary": [s for s in rows.values() if s["kind"] != "reuse"],
+        "review_control": [s for s in rows.values() if s["case"] == "clean_reuse"],
+        "all_clean": [s for s in rows.values() if s["case"].startswith("clean_")],
+        "review_requested": [s for s in rows.values() if s["kind"] == "reuse"],
+    }
+    scores = {}
+    for name, entries in groups.items():
+        samples = [s["row"] for s in entries]
+        proofs = [s.get("recovery", {}) for s in samples]
+        first, final = Counter(), Counter()
+        for trial in entries:
+            targets = {"reuse": ["base", "audit", "delta"], "sum": ["east", "west"],
+                       "join": ["items", "rates"]}[trial["kind"]]
+            for label in targets:
+                evidence = trial["row"].get("member_evidence", {}).get(label + ".txt") or {}
+                first[evidence.get("first", "missing")] += 1
+                final[evidence.get("final", "missing")] += 1
+        data = dict(trials=len(entries), strict_success=sum(map(success, entries)),
+                    correct_answer=sum(s["correct"] for s in samples),
+                    observed=sum("review_seen" in p for p in proofs),
+                    activated=sum(p.get("review_seen") is True for p in proofs),
+                    rejected=sum(bool(p.get("guard_errors")) for p in proofs),
+                    expected_reports=sum(first.values()), first_reports=dict(first), final_reports=dict(final))
+        for label, values in (
+            ("tokens", [usage(s) for s in samples]),
+            ("requests", [s["requests"] for s in samples]),
+            ("seconds", [s["seconds"] for s in samples]),
+            ("active_seconds", [s["seconds"] - s["first_request_s"] for s in samples
+                                if s["first_request_s"] is not None]),
+            ("root_calls", [sum(c.get("route") == "root" for c in s["calls"]) for s in samples]),
+        ):
+            measured = [v for v in values if v is not None]
+            data[label] = dict(measured=len(measured), mean=round(mean(measured), 3) if measured else None,
+                               median=round(median(measured), 3) if measured else None)
+        scores[name] = data
+    return scores
+
+
 def compare(before, after):
     arms = {"before": read(before), "after": read(after)}
     (old, left), (new, right) = arms.values()
@@ -137,11 +180,22 @@ def compare(before, after):
             != {k: v for k, v in new.items() if k != "binary_sha256"}
             or left.keys() != right.keys() or any(left[k]["target"] != right[k]["target"] for k in left)):
         raise ValueError("Unmatched capture design")
-    review = old["schema"] == "team-review-v1"
+    review = old["schema"] in ("team-review-v1", "team-auto-review-v1")
     faults = ("skip_review", "new_worker") if review else CASES
 
     def summarize(samples):
         return aggregate(samples, faults)
+
+    automatic = old["schema"] == "team-auto-review-v1"
+    if automatic:
+        for key, trial in left.items():
+            signature = trial.get("prompt_sha256")
+            if not signature or signature != right[key].get("prompt_sha256"):
+                raise ValueError("Unmatched auto-review prompt")
+        for entries in (left, right):
+            for (seed, case), trial in entries.items():
+                if trial["kind"] == "reuse" and trial["prompt_sha256"] != entries[seed, "clean_reuse"]["prompt_sha256"]:
+                    raise ValueError("Different fault and clean prompts")
 
     output = {}
     for arm, (meta, rows) in arms.items():
@@ -157,6 +211,8 @@ def compare(before, after):
                            samples=samples)
         if review:
             output[arm]["review"] = review_outcomes(rows)
+        if automatic:
+            output[arm]["automatic"] = auto_outcomes(rows)
     common = {(r["seed"], r["case"]) for r in output["before"]["samples"] if r["exposed"]}
     common &= {(r["seed"], r["case"]) for r in output["after"]["samples"] if r["exposed"]}
     healthy = common.copy()

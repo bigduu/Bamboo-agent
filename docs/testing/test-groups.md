@@ -961,7 +961,78 @@ A missing usage trailer excludes the pair only from token statistics.
 Recovery, elapsed time and unmeasured requests remain visible. Report
 the sample counts and distinguish controlled trials from production rates.
 
-#### Independent review and return to the original worker
+#### Automatic independent review
+
+A direct human request can activate review in an ordinary Root session
+without a header. Start the first sentence with a request to assign two
+members and explicitly request independent review. The following examples
+show the two supported workflows.
+
+```text
+Use two agents for an independent code review. Have one check the change
+and the other independently check the tests.
+```
+
+```text
+请安排两名成员进行独立审核，后续修改交回原成员。请一人检查配置，另一人独立核对规则，双方完成后把修改任务发给第一人。
+```
+
+Bamboo supplies the routing labels to the model. The two initial chats
+use `[owner]` and `[review]`. The second example also requires
+`[followup]` on a chat to the original owner. A two-member review
+alone ends after the two distinct results. Only the current human
+request can start the workflow. The bounded Chinese and English rules
+check the opening sentence and reject ambiguous or negated directions.
+They cannot infer arbitrary review intent from prose. For custom labels
+or wording outside that scope use the explicit declaration below.
+
+When both initial chats have successful Host receipts, or the owner
+accepts the required follow-up, the ordinary runner can suspend for
+those actors directly. The same shortcut applies to two parallel chats
+when asked to dispatch two members and then wait. It rechecks active
+children and uses the existing persisted wait owner. Incomplete
+dispatch, other outstanding waits and managed loops retain their own
+control path. A parallel Read-only brief can omit the project delivery
+condition schema from the presented SubAgent tool. Permission checks
+still apply. A requested exact success format takes precedence over
+generic report headings. A blocked worker must still report the blocker.
+
+##### Matched CLI trials without declarations
+
+Set `TEAM_API_KEY` for a trusted Chat Completions route with usage
+trailers. The following six seeds allow at most 1,056 upstream requests.
+Each arm runs a two-file control, an ordinary review with follow-up and
+two mutations of that same review prompt per seed. Odd seeds use
+independent bill calculations for the control. Even seeds join items
+and prices with an explicit instruction to omit independent review.
+Natural review requests rotate between two Chinese forms and one
+English form. The benchmark supplies no routing labels. Seeded inputs
+do not fix provider sampling or completion timing.
+
+```sh
+python3 -B scripts/team_auto_review.py --before ./bamboo-before \
+  --after ./bamboo-after --url "$TEAM_BASE_URL" --model "$TEAM_MODEL" \
+  --jobs 3 --seeds 41 42 43 44 45 46 --output auto-results
+python3 -B scripts/team_recovery_score.py \
+  --before auto-results/before.jsonl --after auto-results/after.jsonl
+```
+
+The output directory must be new. Adjacent scheduled trials share a
+prompt, with the first arm alternating by seed. Jobs can overlap.
+The scorer checks the two schedules and prompt hashes, including each
+mutation against the corresponding clean review. `automatic.all_clean`
+includes every unmodified task, even failures. `ordinary` is the group
+without a review request. `review_control` measures unmodified requests
+for review and `review_requested` includes the corresponding fault trials.
+Activation is observed from status guidance on a Root model request.
+A rejected dispatch and a triggered review are counted separately.
+Report counts distinguish exact first replies, wrong values, invalid
+format and missing evidence. The recovery verdict still requires
+the actual Reads, independent actors, exact delivery and final answer.
+Keep this series separate from manually declared review triples.
+
+
+#### Explicit review and return to the original worker
 
 For a single ordinary Root task, put a declaration on the first line
 of the human request and explain the assignments in the body. For example,
@@ -975,8 +1046,8 @@ both finish, send [fix] and the changes to the original build worker.
 ```
 
 Use three distinct case-sensitive labels of 1–32 ASCII letters, digits,
-underscores or hyphens. The first line is limited to 256 bytes. Only a
-request starting with the literal `Bamboo-Team-Review: ` opts in. A new
+underscores or hyphens. The first line is limited to 256 bytes. The explicit declaration
+uses the literal prefix `Bamboo-Team-Review: ` and takes priority over automatic detection. A new
 human request ends the declaration. Use compact `SubAgent` chat messages,
 two launches without targets, then one chat addressed to the actual
 owner ActorId. The order of the two launches is free. The Host records
@@ -998,7 +1069,7 @@ ordinary budget permits. Invalid declarations, conflicting receipts or
 more than 128 subsequent messages invalidate the review. The check covers
 delivery and actor identity. Evaluating the contents of each reply still
 requires a task-specific test. It does not confer tool permissions or
-extend to child sessions, project managers or ordinary unmarked prompts.
+extend to child sessions, project managers or requests outside the explicit and automatic workflows.
 
 To compare the same declared workflow on two binaries, use the review
 triple. Every seed runs one clean task, one dropped parallel review and

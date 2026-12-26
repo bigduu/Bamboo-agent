@@ -1113,3 +1113,28 @@ fn prior_team_preserves_two_targets_with_board_and_discovery_guidance() {
         assert_eq!(offered, targets);
     }
 }
+
+#[test]
+fn compact_read_wait_omits_only_the_optional_project_condition_schema() {
+    let params = json!({"properties":{"until":{"properties":{"delivery_v3":{}}},"target":{"type":"string"},"intent":{"enum":["wait","chat"]}}});
+    let mut compact = params.clone();
+    compact_read_wait(&mut compact);
+    assert!(compact["properties"].get("until").is_none());
+    assert_eq!(
+        compact["properties"]["intent"],
+        params["properties"]["intent"]
+    );
+    assert_eq!(
+        compact["properties"]["target"],
+        params["properties"]["target"]
+    );
+    let mut required = params;
+    required["required"] = json!(["until"]);
+    let old = required.clone();
+    compact_read_wait(&mut required);
+    assert_eq!(required, old);
+    let mut other = json!({"properties":{"until":{"type":"integer"}}});
+    let old = other.clone();
+    compact_read_wait(&mut other);
+    assert_eq!(other, old);
+}

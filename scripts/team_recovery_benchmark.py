@@ -2,6 +2,7 @@
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,14 @@ from team_recovery_probe import Probe, RecoveryHandler
 
 CASES = {"budget": "sum", "truncate": "sum", "drop": "sum",
          "skip_review": "reuse", "new_worker": "reuse",
-         "clean_sum": "sum", "clean_reuse": "reuse"}
+         "clean_sum": "sum", "clean_join": "join", "clean_reuse": "reuse"}
+
+
+def auto_schedule(seeds):
+    for i, seed in enumerate(seeds):
+        order = ["clean_sum" if seed % 2 else "clean_join", "clean_reuse", "skip_review", "new_worker"]
+        offset = i % len(order)
+        yield from ((seed, item) for item in order[offset:] + order[:offset])
 
 
 def schedule(seeds, review=False):
@@ -35,14 +43,18 @@ def run(args, seed, case, *, frame_check=None):
         case, "east.txt" if seed % 2 else "west.txt")
     meter = Meter(args.url, args.model, os.environ["TEAM_API_KEY"], args.limit)
     review = getattr(args, "review", False)
-    probe = Probe(case, target, frame_check, review=review)
+    auto = getattr(args, "auto_review", False)
+    probe = Probe(case, target, frame_check, review=review or auto)
     meter.handler, meter.probe = RecoveryHandler, probe
     row = trial(args.binary, kind, seed, args.model, meter, args.timeout, require_handoff=True,
-                check_recovery=probe.check, review_contract=review)
+                check_recovery=probe.check, review_contract=review, auto_review=auto)
     for i, call in enumerate(row["calls"]):
         call["route"], call["seconds"] = probe.timing.get(i, (None, None))
-    return dict(seed=seed, case=case, kind=kind, target=target, injected=probe.injected,
-                cap_requested=probe.attempted, row=row)
+    record = dict(seed=seed, case=case, kind=kind, target=target, injected=probe.injected,
+                  cap_requested=probe.attempted, row=row)
+    if auto:
+        record["prompt_sha256"] = hashlib.sha256(meter.root_prompt.encode()).hexdigest()
+    return record
 
 
 def capture(args):

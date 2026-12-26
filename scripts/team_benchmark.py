@@ -432,9 +432,22 @@ def score(root, events, kind, files, answer, normal, meter, expected_reports=Non
     return row
 
 
+def natural_team_prompt(prompt, kind, seed):
+    """Plain human tasks. No Bamboo header, dispatch labels or answer information."""
+    if kind == "reuse":
+        request = (
+            "请安排两名成员进行独立审核，初始库存和排除清单分别由不同成员负责，追加任务交回原成员。",
+            "请让两位成员分工，一人负责库存，另一人独立复核排除清单，后续调整由原成员完成。",
+            "Use two agents for an independent review. Send the follow-up to the original worker.",
+        )[seed % 3]
+    else:
+        request = "只分工汇总，不要独立审核。" if seed % 2 == 0 else ""
+    return request + prompt
+
+
 def trial(
     exe, kind, seed, model, meter, timeout, require_reports=False, *, mode=None, background=False,
-    require_handoff=False, check_recovery=None, review_contract=False
+    require_handoff=False, check_recovery=None, review_contract=False, auto_review=False
 ):
     docs, prompt, answer = fixture(kind, seed)
     expected = None
@@ -447,6 +460,10 @@ def trial(
     if require_reports or require_handoff:
         instruction, expected = member_reports(kind, docs, answer)
         prompt += instruction
+    if auto_review:
+        if review_contract or not require_handoff:
+            raise ValueError("Use unmarked handoff prompts for automatic review")
+        prompt = natural_team_prompt(prompt, kind, seed)
     if review_contract:
         if kind != "reuse" or not require_handoff:
             raise ValueError("Expected a reuse task with handoff checks")

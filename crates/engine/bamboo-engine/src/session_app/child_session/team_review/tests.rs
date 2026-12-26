@@ -301,3 +301,142 @@ fn a_review_wait_for_the_second_worker_releases_followup_even_if_its_notice_is_d
     );
     assert!(!blocked(&s, update));
 }
+
+fn natural(text: &str) -> Session {
+    let mut s = Session::new("parent", "model");
+    s.add_message(Message::user(text));
+    s
+}
+
+#[test]
+fn direct_review_requests_need_no_header_and_two_steps_do_not_invent_a_third() {
+    for input in [
+        "让两位成员分工，一人实现，另一人独立审查。",
+        "请安排两名成员进行独立审核。",
+        "Have two agents review independently.",
+        "请安排 2 名 Agent 独立审核。",
+        "请用两名独立 Agent 做独立复核。",
+        "Use two separate workers for an independent code review.",
+    ] {
+        let mut s = natural(input);
+        let initial = Review::current(&s).unwrap().unwrap();
+        assert!(initial.hint().contains("[review]"), "{input}");
+        assert!(!initial.finished());
+        dispatch(&mut s, "review", "inspector", false);
+        dispatch(&mut s, "owner", "writer", false);
+        admit(&mut s, "writer", 'a');
+        assert!(!Review::current(&s).unwrap().unwrap().finished());
+        admit(&mut s, "inspector", 'b');
+        assert!(Review::current(&s).unwrap().unwrap().finished());
+        assert!(blocked(
+            &s,
+            json!({"target":"writer","message":"[followup] work"})
+        ));
+        assert!(blocked(&s, json!({"target":"writer","message":"[] work"})));
+        s.add_message(Message::user("Start a separate task."));
+        assert!(Review::current(&s).is_none());
+    }
+}
+
+#[test]
+fn automatic_followup_binds_only_after_two_different_verified_outcomes() {
+    for input in [
+        "请让两位成员分工，一人负责库存，另一人独立复核排除清单，后续调整由原成员完成。每人只用 Read，不再委派。",
+        "请安排两名成员进行独立审核，追加任务交回原成员。",
+        "Use two agents for an independent review. Send the follow-up to the original worker.",
+    ] {
+        let mut s = natural(input);
+        let update = json!({"target":"author","message":"[followup] update"});
+        dispatch(&mut s, "owner", "author", false);
+        assert!(blocked(&s, update.clone()), "{input}");
+        dispatch(&mut s, "review", "critic", false);
+        admit(&mut s, "author", 'a');
+        admit(&mut s, "critic", 'b');
+        assert!(!Review::current(&s).unwrap().unwrap().finished());
+        assert!(blocked(&s, json!({"message":"[followup] work"})));
+        assert!(!blocked(&s, update));
+        dispatch(&mut s, "followup", "author", true);
+        let batch = s.messages[s.messages.len()-2].tool_calls.as_ref().unwrap();
+        assert_eq!(wait_targets(&s, batch), Some(vec!["author".to_owned()]));
+        admit(&mut s, "author", 'c');
+        assert!(Review::current(&s).unwrap().unwrap().finished());
+    }
+}
+
+#[test]
+fn examples_negations_unbound_followups_and_machine_messages_do_not_arm_a_review() {
+    for input in [
+        "请独立审核我的代码。",
+        "请安排十二名成员独立审核。",
+        "请安排 12 名 Agent 独立审核。",
+        "请安排两名成员解释什么是独立审核。",
+        "Use two agents to explain what an independent review means.",
+        "请安排两名成员，不要进行独立复核。",
+        "请安排两名成员并行完成，不用独立审核。",
+        "请派出两名成员进行独立审核，追加任务交给另一名同事。",
+        "如果让两名成员独立审核会发生什么？",
+        "Have two agents do the work without an independent review.",
+        "Do not use two agents for an independent review.",
+        "Use two agents for an independent review? Explain, please.",
+        "Translate: Use two agents for an independent review.",
+        "Use two agents for an independent review. Then give a follow-up to someone else.",
+        "Use two agents to calculate two sums.",
+        "Read this text.\nUse two agents for an independent review.",
+    ] {
+        assert!(Review::current(&natural(input)).is_none(), "{input}");
+    }
+    let mut s = natural("Use two agents for an independent review.");
+    s.messages[0].metadata = Some(json!({"hidden_from_ui":true}));
+    assert!(Review::current(&s).is_none());
+    s.messages[0].metadata = Some(json!({"session_message":{"kind":"user_input"}}));
+    assert!(Review::current(&s).is_none());
+    s.messages[0].metadata = Some(json!({"runtime_kind":"child_completion_resume"}));
+    assert!(Review::current(&s).is_none());
+}
+
+#[test]
+fn parallel_wait_uses_all_and_only_the_two_accepted_calls_in_the_current_batch() {
+    let mut s = natural("请并行派出两名独立成员，先派完再等待结果。每人只用 Read。");
+    assert!(parallel_read(&s));
+    assert!(report_hint(&s).is_some());
+    assert!(Review::current(&s).is_none());
+    dispatch(&mut s, "one", "alice", false);
+    let mut batch = s.messages[1].tool_calls.clone().unwrap();
+    assert!(wait_targets(&s, &batch).is_none());
+    dispatch(&mut s, "two", "bob", false);
+    let mut second = s.messages.remove(3).tool_calls.unwrap().remove(0);
+    second.id = "second".into();
+    batch.push(second);
+    s.messages[1].tool_calls = Some(batch.clone());
+    s.messages[3].tool_call_id = Some("second".into());
+    assert_eq!(
+        wait_targets(&s, &batch),
+        Some(vec!["alice".to_owned(), "bob".to_owned()])
+    );
+    assert!(report_hint(&s).is_none());
+    s.messages[3].tool_success = Some(false);
+    assert!(wait_targets(&s, &batch).is_none());
+    s.messages[3].tool_success = Some(true);
+    s.messages[0].content = "请并行派出两名成员，不要等待。".into();
+    assert!(wait_targets(&s, &batch).is_none());
+    assert!(!parallel_read(&s));
+    s.messages[0].content = "并行派出三名成员，每人只用 Read，然后等待结果。".into();
+    assert!(!parallel_read(&s));
+    assert!(wait_targets(&s, &batch).is_none());
+}
+
+#[test]
+fn descriptive_or_larger_teams_never_take_the_two_member_shortcut() {
+    for text in [
+        "请并行派出十二名成员，然后等待结果。",
+        "请并行派出12名成员，再等待。",
+        "Use two agents in parallel. DO NOT wait for both.",
+        "Translate this example: use two agents in parallel and wait for both.",
+        "示例：并行安排两名成员，再等待。",
+    ] {
+        assert!(!intent::parallel_input(text), "{text}");
+    }
+    assert!(intent::parallel_input(
+        "请并行派出 2 名 Agent，再等待结果。"
+    ));
+}
