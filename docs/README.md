@@ -23,6 +23,7 @@ Task-oriented, kept current with the shipped codebase.
 | [`architecture-crates.md`](architecture-crates.md) | The Cargo workspace's crate layers and dependency direction — useful when extending Bamboo itself, not just using it. |
 | [`claude-code-executor.md`](claude-code-executor.md) | Protocol reference for driving the `claude` CLI as a sub-agent executor (`subagents.executor = "claude_code"` in the [config reference](config-reference.md#sub-agents--external-cli-executors)). |
 | [`codex-executor.md`](codex-executor.md) | Configure the four Codex authentication/billing modes, isolated `CODEX_HOME`, custom providers, and the recommended parent-routed per-run token mode. |
+| [Browser network permissions](../browser-runtime/README.md#browser-network-permissions) | Which browser requests domain rules cover and what page scripts can send. |
 | [`security/KNOWN_VULNERABILITIES.md`](security/KNOWN_VULNERABILITIES.md) | Tracked `cargo audit` advisories and their resolution status. |
 | [`../examples/`](../examples/) | Compiling, runnable code — quickstart, streaming real event types, a custom tool, resuming a session, the `ExecuteRequest` escape hatch, connecting an MCP server, and a standalone public-protocol ToolEvent recorder plugin. Built in CI, so they can't silently drift from the real API. |
 

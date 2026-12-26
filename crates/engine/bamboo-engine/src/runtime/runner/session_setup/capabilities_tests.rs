@@ -140,6 +140,57 @@ async fn project_assignment_survives_internal_notifications_until_human_takeover
     }
 }
 
+#[tokio::test]
+async fn child_wait_advisory_requires_a_callable_plain_wait_on_the_final_ordinary_root() {
+    let root = Session::new("root", "model");
+    let tools = [schema("SubAgent", &["inspect", "wait"])];
+    let mut cfg = config(0);
+    let hint = |session: &Session, cfg: &AgentLoopConfig, wire: &[ToolSchema]| {
+        child_wait_advisory(
+            session,
+            cfg,
+            &tools,
+            wire,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        )
+    };
+    let advice = hint(&root, &cfg, &tools).unwrap();
+    assert!(advice.contains(r#"{"intent":"wait"}"#) && advice.contains("all unfinished"));
+    assert!(hint(&root, &cfg, &[]).is_none());
+    assert!(hint(&root, &cfg, &[schema("SubAgent", &["inspect"])]).is_none());
+    let mut targeted = tools.clone();
+    targeted[0].function.parameters["required"] = json!(["intent", "target"]);
+    assert!(hint(&root, &cfg, &targeted).is_none());
+    assert!(child_wait_advisory(
+        &root,
+        &cfg,
+        &tools,
+        &tools,
+        CapabilityLoadingMode::Progressive
+    )
+    .is_none());
+    assert!(bamboo_agent_core::tools::with_suspension_disabled(async {
+        hint(&root, &cfg, &tools)
+    })
+    .await
+    .is_none());
+
+    let mut manager = Session::new("manager", "model");
+    manager.set_project_id_meta("project");
+    manager
+        .metadata
+        .insert(PROJECT_MANAGER_SESSION_HINT.into(), manager.id.clone());
+    assert!(hint(&manager, &cfg, &tools).is_none());
+    cfg.capability_observations.manager_scope = Some(ManagerScope::Workspace);
+    assert!(hint(&manager, &cfg, &tools).is_none());
+    cfg.capability_observations.manager_scope = None;
+    cfg.capability_observations.project_worker = true;
+    assert!(hint(&root, &cfg, &tools).is_none());
+    cfg.capability_observations.project_worker = false;
+    cfg.permission_mode = Some(PermissionMode::Plan);
+    assert!(hint(&root, &cfg, &tools).is_none());
+}
+
 #[test]
 fn fallback_and_native_use_exact_eligible_tools_and_current_loading_state() {
     let mut session = Session::new("PRIVATE_ROOT", "model");
@@ -719,7 +770,7 @@ fn team_advice_is_for_the_current_ready_plan_and_exact_callable_surface() {
             CapabilityLoadingMode::StickyFallback,
         )
     };
-    assert!(reconsider_team(&session, &mut schedule).is_none());
+    assert!(reconsider_team(&session, &mut schedule, &[]).is_none());
     session.set_task_list(bamboo_domain::TaskList {
         session_id: session.id.clone(),
         created_at: now,
@@ -732,7 +783,7 @@ fn team_advice_is_for_the_current_ready_plan_and_exact_callable_surface() {
             })
             .to_vec(),
     });
-    cfg.team_recheck = reconsider_team(&session, &mut schedule);
+    cfg.team_recheck = reconsider_team(&session, &mut schedule, &[]);
     let note = hint(&session, &cfg, &tools).expect("two ready leaves");
     assert!(note.contains("SubAgent") && !note.contains("PRIVATE") && note.len() <= 256);
     assert!(note.contains("row #1") && note.contains("row #2"));
@@ -749,7 +800,7 @@ fn team_advice_is_for_the_current_ready_plan_and_exact_callable_surface() {
         },
     );
     assert!(hint(&reordered, &cfg, &tools).is_none());
-    assert!(reconsider_team(&session, &mut schedule).is_none());
+    assert!(reconsider_team(&session, &mut schedule, &[]).is_none());
     assert!(hint(&session, &cfg, &tools[..1]).is_none());
     assert!(hint(&session, &cfg, &tools[1..]).is_none());
     cfg.permission_mode = Some(PermissionMode::Plan);
@@ -761,7 +812,7 @@ fn team_advice_is_for_the_current_ready_plan_and_exact_callable_surface() {
     session.task_list.as_mut().unwrap().items[1].status = bamboo_domain::TaskItemStatus::Completed;
     assert!(hint(&session, &cfg, &tools).is_none());
     session.task_list.as_mut().unwrap().session_id = "foreign".into();
-    assert!(reconsider_team(&session, &mut schedule).is_none());
+    assert!(reconsider_team(&session, &mut schedule, &[]).is_none());
 }
 
 #[test]
@@ -825,7 +876,7 @@ fn successful_reads_do_not_prove_a_plan_has_no_remaining_work() {
         session.messages.push(receipt("two", "Read", output));
         let mut cfg = config(2);
         let mut schedule = Default::default();
-        cfg.team_recheck = reconsider_team(&session, &mut schedule);
+        cfg.team_recheck = reconsider_team(&session, &mut schedule, &[]);
         let note = team_advisory(
             &session,
             &cfg,
@@ -836,7 +887,7 @@ fn successful_reads_do_not_prove_a_plan_has_no_remaining_work() {
         .expect("keep the one chance to suggest a real split");
         assert!(note.contains("work left"));
         assert!(output.is_empty() || !note.contains(output));
-        assert!(reconsider_team(&session, &mut schedule).is_none());
+        assert!(reconsider_team(&session, &mut schedule, &[]).is_none());
         session.messages.pop();
     }
 }
@@ -861,10 +912,10 @@ fn past_spawn_does_not_add_parallel_work_to_a_single_step() {
         }],
     });
     let mut schedule = Default::default();
-    assert!(reconsider_team(&session, &mut schedule).is_none());
+    assert!(reconsider_team(&session, &mut schedule, &[]).is_none());
     session.set_root_orchestration_prompt_enabled(true);
     let mut cfg = config(2);
-    cfg.team_recheck = reconsider_team(&session, &mut schedule);
+    cfg.team_recheck = reconsider_team(&session, &mut schedule, &[]);
     let tools = [schema("Task", &[]), schema("SubAgent", &["chat"])];
     let advised = |session: &Session, cfg: &AgentLoopConfig| {
         team_advisory(
@@ -906,7 +957,7 @@ fn active_and_pending_plan_recommends_only_the_independent_step() {
     let mut cfg = config(2);
     let tools = [schema("Task", &[]), schema("SubAgent", &["chat", "wait"])];
     let mut schedule = Default::default();
-    cfg.team_recheck = reconsider_team(&session, &mut schedule);
+    cfg.team_recheck = reconsider_team(&session, &mut schedule, &[]);
     let hint = |s: &Session| {
         team_advisory(
             s,
@@ -920,7 +971,7 @@ fn active_and_pending_plan_recommends_only_the_independent_step() {
     assert!(note.contains("#1") && note.contains("#3") && !note.contains("#2"));
     assert!(note.contains("reads") && note.contains("owner"));
     assert!(!note.contains("private") && !note.contains("secret") && note.len() <= 256);
-    assert!(reconsider_team(&session, &mut schedule).is_none());
+    assert!(reconsider_team(&session, &mut schedule, &[]).is_none());
     // A checkpoint can reorder a plan or retire the current local step
     // without changing the ID of the one ready pending item.
     session.task_list.as_mut().unwrap().items.swap(1, 2);
@@ -1031,6 +1082,111 @@ async fn headless_guidance_requires_native_proof_and_a_live_owning_root() {
         .await;
 }
 
+fn prior_team_parent_with_plan() -> Session {
+    use bamboo_domain::{Message, SessionMessageId};
+    let mut parent = Session::new("p", "m");
+    parent
+        .session_inbox_admission_mut()
+        .record(SessionMessageId::new(), 1);
+    parent.add_message(Message::user("private"));
+    let now = chrono::Utc::now();
+    parent.set_task_list(bamboo_domain::TaskList {
+        session_id: parent.id.clone(),
+        title: "private".into(),
+        items: ["a", "b"]
+            .map(|id| bamboo_domain::TaskItem {
+                id: id.into(),
+                ..Default::default()
+            })
+            .to_vec(),
+        created_at: now,
+        updated_at: now,
+    });
+    parent
+}
+
+#[test]
+fn prior_team_after_planning_fits_the_existing_advisory_budget() {
+    use bamboo_domain::{FunctionCall, Message, ToolCall};
+    let mut parent = prior_team_parent_with_plan();
+    let mut cfg = config(2);
+    let mut schedule = Default::default();
+    cfg.team_recheck = reconsider_team(&parent, &mut schedule, &[]);
+    let tools = [schema("Task", &[]), schema("SubAgent", &["chat", "wait"])];
+    let hint = |s: &Session, cfg: &AgentLoopConfig, wire: &[ToolSchema]| {
+        team_advisory(s, cfg, &tools, wire, CapabilityLoadingMode::StickyFallback)
+    };
+    for id in 1..=3 {
+        cfg.prior_team.push(team_continuity::TeamMember {
+            target: format!("prior/{id:016x}"),
+            role: "implementer",
+        });
+    }
+    // The longest allowed role must leave two complete, independently
+    // copyable targets in both guides. The first guide can fit a third.
+    let first = guidance(
+        &parent,
+        &cfg,
+        &tools,
+        &tools,
+        CapabilityLoadingMode::StickyFallback,
+    );
+    facts(&first);
+    let initial = first.routes.unwrap().content;
+    let copy = "Match? Copy target as-is + message only";
+    let pair = "\nimplementer \"prior/0000000000000001\"\nimplementer \"prior/0000000000000002\"";
+    assert!(initial.contains(&format!("Prior reusable_targets by launch. {copy}{pair}")));
+    assert_eq!(initial.matches(copy).count(), 1);
+    assert!(!hint(&parent, &cfg, &tools).unwrap().contains("prior/"));
+    parent.add_message(Message::assistant(
+        "",
+        Some(vec![ToolCall {
+            id: "plan".into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "Task".into(),
+                arguments: json!({"tasks":[
+                    {"content":"private","status":"pending"},{"content":"more","status":"pending"}
+                ]})
+                .to_string(),
+            },
+        }]),
+    ));
+    parent.add_message(Message::tool_result("plan", "recorded"));
+    // A status update can leave the same ready IDs, or a subset of them.
+    parent.task_list.as_mut().unwrap().items[0].status = bamboo_domain::TaskItemStatus::InProgress;
+    assert!(reconsider_team(&parent, &mut schedule, &[]).is_none());
+    cfg.team_recheck = reconsider_team(&parent, &mut schedule, &cfg.prior_team);
+    let note = hint(&parent, &cfg, &tools).unwrap();
+    assert!(reconsider_team(&parent, &mut schedule, &cfg.prior_team).is_none());
+    assert!(note.len() <= 256 && !note.contains("private"), "{note}");
+    assert!(note.ends_with(&format!("By launch. {copy}{pair}")));
+    assert_eq!(note.matches(copy).count(), 1);
+    assert!(note.contains("unassigned #2") && note.contains("Keep #1 with its owner."));
+    assert!(note.contains("scope and capacity") && note.contains("Avoid rereads."));
+    assert!(note.contains("SubAgent chat"), "{note}");
+    let offered = quoted_targets(&note, "implementer");
+    assert_eq!(
+        offered,
+        ["prior/0000000000000001", "prior/0000000000000002"]
+    );
+    assert!(hint(&parent, &cfg, &tools[..1]).is_none());
+    parent.messages.last_mut().unwrap().tool_success = Some(false);
+    assert!(!hint(&parent, &cfg, &tools).unwrap().contains("prior/"));
+}
+
+fn quoted_targets<'a>(guide: &'a str, role: &str) -> Vec<&'a str> {
+    guide
+        .lines()
+        .skip(1)
+        .map(|line| {
+            let (label, value) = line.split_once(' ').unwrap();
+            assert_eq!(label, role);
+            value.strip_prefix('"').unwrap().strip_suffix('"').unwrap()
+        })
+        .collect()
+}
+
 #[test]
 fn prior_team_is_request_local_and_needs_a_callable_chat_route() {
     use bamboo_domain::{Message, SessionMessageId};
@@ -1050,13 +1206,66 @@ fn prior_team_is_request_local_and_needs_a_callable_chat_route() {
         let _ = facts(&view);
         view.routes.unwrap().content
     };
-    assert!(hint(&session, &config, &tools).contains("worker target=west"));
-    assert!(!hint(&session, &config, &[]).contains("worker target=west"));
+    assert!(hint(&session, &config, &tools).contains("worker \"west\""));
+    assert!(!hint(&session, &config, &[]).contains("west"));
     config.permission_mode = Some(PermissionMode::Plan);
-    assert!(!hint(&session, &config, &tools).contains("worker target=west"));
+    assert!(!hint(&session, &config, &tools).contains("west"));
     config.permission_mode = None;
     session.add_message(Message::assistant("working", None));
-    assert!(!hint(&session, &config, &tools).contains("worker target=west"));
+    assert!(!hint(&session, &config, &tools).contains("west"));
+}
+
+// ACP's first and subsequent wire tool sets for an ordinary team.
+fn prior_team_catalog() -> [ToolSchema; 8] {
+    [
+        schema("Read", &[]),
+        schema(
+            "SubAgent",
+            &["chat", "inspect", "control", "ask_parent", "wait"],
+        ),
+        schema("Task", &[]),
+        schema("session_history_current", &[]),
+        bamboo_domain::discovery_control_fallback_schema(),
+        schema("team_board", &["post", "receive", "search"]),
+        schema("session_message", &["send"]),
+        schema("spawn_session", &[]),
+    ]
+}
+
+#[test]
+fn prior_team_keeps_a_single_target_with_task_and_discovery_guidance() {
+    let mut parent = prior_team_parent_with_plan();
+    parent.set_task_list_version_meta("1");
+    let mut config = config(1);
+    config.permission_mode = Some(PermissionMode::Auto);
+    let catalog = prior_team_catalog();
+    // Task and discovery facts leave only 111 bytes for the first offer.
+    for role in ["explorer", "implementer"] {
+        config.prior_team = vec![team_continuity::TeamMember {
+            target: "prior/0000000000000001".into(),
+            role,
+        }];
+        let view = guidance(
+            &parent,
+            &config,
+            &catalog,
+            &catalog[..5],
+            CapabilityLoadingMode::StickyFallback,
+        );
+        let routes = facts(&view);
+        assert_eq!(routes["Task"]["ready_count"], 2);
+        assert_eq!(routes["Task"]["expected_version"], 1);
+        assert_eq!(routes["team_board"], "discoverable");
+        let text = view.routes.unwrap().content;
+        assert!(text.contains("discover_capabilities"), "{text}");
+        assert!(text.contains("The Host checks"), "{text}");
+        let start = text.find(" Prior reusable_targets by launch.").unwrap();
+        assert!(text.len() - start <= 111, "{text}");
+        assert!(
+            text.ends_with(&format!("\n{role} \"prior/0000000000000001\"")),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -1079,20 +1288,7 @@ fn prior_team_preserves_two_targets_with_board_and_discovery_guidance() {
             role: "explorer",
         });
     }
-    // ACP's first and subsequent wire tool sets for an ordinary team.
-    let catalog = [
-        schema("Read", &[]),
-        schema(
-            "SubAgent",
-            &["chat", "inspect", "control", "ask_parent", "wait"],
-        ),
-        schema("Task", &[]),
-        schema("session_history_current", &[]),
-        bamboo_domain::discovery_control_fallback_schema(),
-        schema("team_board", &["post", "receive", "search"]),
-        schema("session_message", &["send"]),
-        schema("spawn_session", &[]),
-    ];
+    let catalog = prior_team_catalog();
     let mode = CapabilityLoadingMode::StickyFallback;
     for (len, board) in [(5, "discoverable"), (6, "callable")] {
         let view = guidance(&parent, &config, &catalog, &catalog[..len], mode);
@@ -1105,11 +1301,12 @@ fn prior_team_preserves_two_targets_with_board_and_discovery_guidance() {
         // distinct copyable targets in launch order and the follow-up shape.
         let (guide, roster) = text.split_once("Prior reusable_targets").unwrap();
         assert!(!guide.contains("target="), "{text}");
-        assert!(roster.contains("target + message only"), "{text}");
-        let offered: Vec<_> = roster
-            .split_ascii_whitespace()
-            .filter_map(|item| item.strip_prefix("target="))
-            .collect();
+        assert!(targets.iter().all(|id| !guide.contains(*id)), "{text}");
+        assert!(
+            roster.contains("Copy target as-is + message only"),
+            "{text}"
+        );
+        let offered = quoted_targets(roster, "explorer");
         assert_eq!(offered, targets);
     }
 }

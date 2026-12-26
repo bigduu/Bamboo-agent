@@ -4,6 +4,7 @@
 import argparse
 import csv
 from collections import Counter
+from contextlib import ExitStack
 from dataclasses import asdict
 from datetime import datetime
 import hashlib
@@ -94,6 +95,7 @@ def evidence(folder, messages=None, workspace=None):
     """Only credit successful reads and board operations. Never export their bodies."""
     calls = {}
     reads = {}
+    successful_read = False
     board = Counter()
     if messages is None:
         messages = transcript(folder)
@@ -112,9 +114,16 @@ def evidence(folder, messages=None, workspace=None):
         if m["role"] == "tool" and m.get("tool_success") and m["tool_call_id"] in calls:
             name, args = calls.pop(m["tool_call_id"])
             if name == "Read":
-                path = Path(args.get("file_path") or args.get("path") or "")
+                successful_read = True
+                value = args.get("file_path") or args.get("path")
+                if not isinstance(value, str) or not value:
+                    raise ValueError("Missing Read path")
+                path = Path(value)
                 if workspace is not None:
                     resolved = (workspace / path).resolve()
+                    # Listing the root is valid but proves no individual file read.
+                    if resolved == workspace:
+                        continue
                     # A file with the same basename elsewhere is not fixture evidence.
                     if resolved.parent != workspace:
                         raise OutsideWorkspace("Read outside the assigned fixture directory")
@@ -132,7 +141,7 @@ def evidence(folder, messages=None, workspace=None):
                         else "reads"
                     )
                 ] += 1
-    return reads, board
+    return reads, board, successful_read
 
 
 def activation_reports(child, messages, reads):
@@ -344,14 +353,14 @@ def score(root, events, kind, files, answer, normal, meter, expected_reports=Non
     }
     messages = transcript(root)
     row.update(reply_diagnostics(messages, result, expected))
-    root_reads, board = evidence(root, messages, workspace=workspace)
+    root_reads, board, root_read = evidence(root, messages, workspace=workspace)
     row["root_inputs"] = sorted(set(root_reads).intersection(files))
     reads = {}
     reports = {}
     for child in (root / "children").glob("*"):
         if child.name in members & done:
             child_messages = transcript(child)
-            reads[child.name], ops = evidence(child, child_messages, workspace=workspace)
+            reads[child.name], ops, _ = evidence(child, child_messages, workspace=workspace)
             if expected_reports is not None:
                 reports.update(activation_reports(child, child_messages, reads[child.name]))
             board.update(ops)
@@ -372,14 +381,14 @@ def score(root, events, kind, files, answer, normal, meter, expected_reports=Non
     row.update(
         delivered=delivered,
         overlap=overlap,
-        root_read=bool(root_reads),
+        root_read=root_read,
         passed=correct
         and model_match
         and effort_match
         and delivered
         and (kind == "limit" or overlap)
         and row["reports_verified"] is not False
-        and not root_reads
+        and not root_read
         and all(e["tool_name"] not in ("Grep", "Glob", "exec_command", "Bash") for e in tools),
         board_reads=board["reads"],
         board_writes=board["writes"],
@@ -387,8 +396,24 @@ def score(root, events, kind, files, answer, normal, meter, expected_reports=Non
     return row
 
 
+def plugin_environment(*, background=False, plugins=False, cache_dir=None):
+    if background:
+        return {"BAMBOO_PLUGIN_STARTUP": "background"}
+    if not plugins:
+        return {"BAMBOO_PLUGIN_OFFLINE": "1"}
+    if cache_dir is None:
+        # Startup comparisons use the CLI defaults in an isolated home.
+        return {}
+    env = {"BAMBOO_PLUGIN_CACHE_DIR": cache_dir}
+    mirror = os.getenv("BAMBOO_PLUGIN_NPM_MIRROR")
+    if mirror in ("tencent", "npmmirror"):
+        env["BAMBOO_PLUGIN_NPM_MIRROR"] = mirror
+    return env
+
+
 def trial(
-    exe, kind, seed, model, meter, timeout, require_reports=False, *, mode=None, background=False
+    exe, kind, seed, model, meter, timeout, require_reports=False, *, mode=None,
+    background=False, plugins=False, cache_dir=None
 ):
     docs, prompt, answer = fixture(kind, seed)
     expected = None
@@ -471,10 +496,10 @@ def trial(
             RUST_MIN_STACK="8388608",
             TOKIO_WORKER_THREADS="4",
         )
-        if background:
-            env["BAMBOO_PLUGIN_STARTUP"] = "background"
-        start = time.monotonic()
+        env.update(plugin_environment(background=background, plugins=plugins, cache_dir=cache_dir))
+        meter.prepare_trial(exe, work, data, env)
         with (home / "events").open("w+b") as out, (home / "log").open("w+b") as log:
+            start = time.monotonic()
             proc = subprocess.Popen(
                 cmd,
                 cwd=work,
@@ -528,6 +553,7 @@ def trial(
             timeout=code == 124
             or any(e["type"] == "result" and "timed out" in str(e.get("error")) for e in events),
         )
+        row.update(meter.trial_metrics(start))
         if mode == "solo":
             row["passed"] = (
                 row["correct"]
@@ -578,6 +604,10 @@ def main():
     cli.add_argument("--timeout", type=int, default=180)
     cli.add_argument("--max-requests", type=int, default=22)
     cli.add_argument(
+        "--with-plugins", action="store_true",
+        help="Allow automatic Jiandu and Nova installation in each fresh home",
+    )
+    cli.add_argument(
         "--require-reports",
         action="store_true",
         help="Request and check exact member reports in addition to the final answer",
@@ -594,7 +624,10 @@ def main():
         cli.error("Both CLIs must be executable")
     cases = list(dict.fromkeys(args.cases))
     results = {k: [] for k in cases}
-    with args.output.open("x", encoding="utf8") as out:
+    with args.output.open("x", encoding="utf8") as out, ExitStack() as stack:
+        cache_dir = os.getenv("BAMBOO_PLUGIN_CACHE_DIR") if args.with_plugins else None
+        if args.with_plugins and cache_dir is None:
+            cache_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="bamboo-packages-"))
 
         def record(**record):
             print(json.dumps(record, sort_keys=True), file=out, flush=True)
@@ -604,6 +637,8 @@ def main():
             model=model,
             reasoning_effort=EFFORT,
             require_reports=args.require_reports,
+            plugins=args.with_plugins,
+            shared_plugin_cache=bool(cache_dir and os.path.isabs(cache_dir)),
             timeout=args.timeout,
             max_requests=args.max_requests,
             cases=cases,
@@ -613,7 +648,10 @@ def main():
             pair = {}
             for arm in order:
                 meter = Meter(url, model, key, args.max_requests)
-                row = trial(binaries[arm], kind, seed, model, meter, args.timeout, args.require_reports)
+                row = trial(
+                    binaries[arm], kind, seed, model, meter, args.timeout,
+                    args.require_reports, plugins=args.with_plugins, cache_dir=cache_dir,
+                )
                 record(kind=kind, seed=seed, arm=arm, **row)
                 print(kind, seed, arm, row["passed"], row["seconds"], row["tokens"], flush=True)
                 pair[arm] = row
