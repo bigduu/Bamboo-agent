@@ -877,10 +877,12 @@ async fn collect_candidate_sessions(
     ctx: &AutoDreamContext,
     since: DateTime<Utc>,
     selection: DreamSessionSelection<'_>,
+    before: Option<DateTime<Utc>>,
 ) -> Vec<(SessionIndexEntry, Option<String>)> {
     let mut items = ctx.session_store.list_index_entries().await;
     items.retain(|entry| {
         session_is_candidate(entry, since)
+            && before.is_none_or(|cutoff| entry.updated_at < cutoff)
             && (selection != DreamSessionSelection::Unbound || entry.project_id.is_none())
     });
     items.sort_by_key(|e| Reverse(e.updated_at));
@@ -893,6 +895,11 @@ async fn collect_candidate_sessions(
         }
         let summary = match ctx.storage.load_session(&entry.id).await {
             Ok(Some(session)) => {
+                // A stale index must not bring a newly active root back into
+                // either the extraction pass or the notebook source window.
+                if before.is_some_and(|cutoff| session.updated_at >= cutoff) {
+                    continue;
+                }
                 if selection != DreamSessionSelection::Any {
                     use crate::project_context::SessionProjectIdentity;
 
@@ -961,6 +968,7 @@ async fn collect_candidate_session_contexts_from_sessions(
     memory: &MemoryStore,
     sessions: Vec<(SessionIndexEntry, Option<String>)>,
     expected_project_key: Option<&str>,
+    before: Option<DateTime<Utc>>,
 ) -> Vec<CandidateSessionContext> {
     let mut out = Vec::new();
     for (entry, _) in sessions {
@@ -998,6 +1006,7 @@ async fn collect_candidate_session_contexts_from_sessions(
         };
         if session.id != entry.id
             || session.created_at != entry.created_at
+            || before.is_some_and(|cutoff| session.updated_at >= cutoff)
             || expected_project_key.is_some_and(|key| project_key.as_deref() != Some(key))
         {
             continue;
@@ -1135,7 +1144,8 @@ async fn collect_candidate_session_contexts(
     collect_candidate_session_contexts_from_sessions(
         ctx,
         memory,
-        collect_candidate_sessions(ctx, since, DreamSessionSelection::Any).await,
+        collect_candidate_sessions(ctx, since, DreamSessionSelection::Any, None).await,
+        None,
         None,
     )
     .await
@@ -3250,19 +3260,29 @@ fn full_rebuild_marker_line(
     }
 }
 
+/// The first tick catches up on work from earlier host lifetimes. Plugin
+/// activation can take long enough for a new request to have opened a root.
+/// Later ticks and explicit runs have no startup boundary.
+enum DreamTrigger {
+    Startup(DateTime<Utc>),
+    Automatic,
+    Manual,
+}
+
 async fn run_auto_dream_once_for_scope(
     ctx: &AutoDreamContext,
     memory: &MemoryStore,
     ledger: &LedgerStore,
     scope: MemoryScope,
     project_key: Option<&str>,
-    require_auto_dream_enabled: bool,
+    trigger: DreamTrigger,
     project_resolver: Option<&ProjectContextResolver>,
 ) -> Result<Option<AutoDreamRunResult>, String> {
     let scope_label = scope.as_str();
 
     let config_snapshot = ctx.config.read().await.clone();
     let memory_cfg = config_snapshot.memory().clone().unwrap_or_default();
+    let require_auto_dream_enabled = !matches!(trigger, DreamTrigger::Manual);
     if require_auto_dream_enabled && !memory_cfg.auto_dream_enabled {
         tracing::info!(
             target: DREAM_TRACING_TARGET,
@@ -3279,7 +3299,13 @@ async fn run_auto_dream_once_for_scope(
     // below, so an idle default-on instance with no model configured returns
     // quietly (no candidate sessions) instead of warning every tick. Mirrors the
     // gardener, which checks its worklist before resolving a model.
-    let now = Utc::now();
+    let before = match trigger {
+        DreamTrigger::Startup(cutoff) => Some(cutoff),
+        _ => None,
+    };
+    // The next pass selects updated_at >= the published watermark. Use
+    // this same exclusive boundary for every read and the notebook itself.
+    let now = before.unwrap_or_else(Utc::now);
     let existing = read_existing_dream_for_scope(memory, scope, project_key).await?;
     let last_full_rebuild_at = existing.as_deref().and_then(parse_last_full_rebuild_at);
     let force_full_rebuild =
@@ -3295,15 +3321,20 @@ async fn run_auto_dream_once_for_scope(
 
     let sessions = match scope {
         MemoryScope::Global => {
-            collect_candidate_sessions(ctx, since, DreamSessionSelection::Any).await
+            collect_candidate_sessions(ctx, since, DreamSessionSelection::Any, before).await
         }
         MemoryScope::Project => {
             let project_key = project_key
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .ok_or_else(|| "project Dream generation requires a project_key".to_string())?;
-            collect_candidate_sessions(ctx, since, DreamSessionSelection::Project(project_key))
-                .await
+            collect_candidate_sessions(
+                ctx,
+                since,
+                DreamSessionSelection::Project(project_key),
+                before,
+            )
+            .await
         }
         MemoryScope::Session | MemoryScope::Section => {
             return Err(format!(
@@ -3366,6 +3397,7 @@ async fn run_auto_dream_once_for_scope(
         memory,
         sessions.clone(),
         project_key,
+        before,
     )
     .await;
     let extraction_writes = extract_and_persist_durable_candidates_with_project_resolver(
@@ -3393,7 +3425,7 @@ async fn run_auto_dream_once_for_scope(
     // Extraction can route candidates from a Project into their own scope.
     // Global synthesis only receives canonical sources verified as unbound.
     let sessions = if scope == MemoryScope::Global {
-        collect_candidate_sessions(ctx, since, DreamSessionSelection::Unbound).await
+        collect_candidate_sessions(ctx, since, DreamSessionSelection::Unbound, before).await
     } else {
         sessions
     };
@@ -3487,7 +3519,16 @@ async fn run_auto_dream_once_with_store(
     memory: &MemoryStore,
 ) -> Result<Option<AutoDreamRunResult>, String> {
     let ledger = ledger_store_for_context(ctx);
-    run_auto_dream_once_for_scope(ctx, memory, &ledger, MemoryScope::Global, None, true, None).await
+    run_auto_dream_once_for_scope(
+        ctx,
+        memory,
+        &ledger,
+        MemoryScope::Global,
+        None,
+        DreamTrigger::Automatic,
+        None,
+    )
+    .await
 }
 
 pub async fn run_auto_dream_once(
@@ -3509,7 +3550,7 @@ pub async fn run_auto_dream_once_with_project_resolver(
         &ledger,
         MemoryScope::Global,
         None,
-        true,
+        DreamTrigger::Automatic,
         Some(project_resolver),
     )
     .await
@@ -3541,7 +3582,7 @@ pub async fn run_project_auto_dream_once_for_project_with_ledger(
         ledger,
         MemoryScope::Project,
         Some(project_key),
-        false,
+        DreamTrigger::Manual,
         None,
     )
     .await
@@ -3658,6 +3699,8 @@ fn spawn_auto_dream_task_inner(
     admission: MemoryMaintenanceAdmission,
     ledger: LedgerStore,
 ) {
+    // Capture synchronously, before the foreground can race registration.
+    let mut startup = Some(Utc::now());
     tokio::spawn(async move {
         // A Tokio interval fires immediately. Keep its first pass behind
         // plugin activation, without taking a maintenance permit while waiting.
@@ -3679,18 +3722,19 @@ fn spawn_auto_dream_task_inner(
                 .filter(|secs| *secs > 0)
                 .unwrap_or_else(|| bamboo_config::MemoryConfig::default().auto_dream_interval_secs)
         };
-        schedule::run(&admission, Duration::from_secs(interval_secs), || async {
-            let memory = memory_store_for_context(&ctx);
+        schedule::run(&admission, Duration::from_secs(interval_secs), || {
+            let trigger = startup
+                .take()
+                .map_or(DreamTrigger::Automatic, DreamTrigger::Startup);
             run_auto_dream_once_for_scope(
                 &ctx,
-                &memory,
+                &ctx.memory,
                 &ledger,
                 MemoryScope::Global,
                 None,
-                true,
+                trigger,
                 project_resolver.as_ref(),
             )
-            .await
         })
         .await;
     });
@@ -4438,7 +4482,8 @@ mod tests {
             collect_candidate_sessions(
                 &context,
                 since,
-                DreamSessionSelection::Project("project-b")
+                DreamSessionSelection::Project("project-b"),
+                None,
             ),
             reassign,
         );
@@ -4452,6 +4497,7 @@ mod tests {
             &context,
             since,
             DreamSessionSelection::Project("project-b"),
+            None,
         )
         .await;
         assert_eq!(current.len(), 1);
@@ -4467,6 +4513,7 @@ mod tests {
             &context,
             since,
             DreamSessionSelection::Project("project-b"),
+            None,
         )
         .await;
         assert_eq!(scoped.len(), 1);
@@ -9141,6 +9188,103 @@ Model: gpt-5-mini
     }
 
     #[tokio::test]
+    async fn startup_only_catches_up_existing_roots_and_leaves_new_work_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(SessionStoreV2::new(dir.path().into()).await.unwrap());
+        let empty = r#"{"candidates":[],"ledger_candidates":[],"source_exhausted":true}"#;
+        let notebook = "## Current durable context\n- Fixture orientation";
+        let provider = Arc::new(SequenceProvider::new(
+            [empty, notebook, empty, notebook].map(str::to_owned).into(),
+        ));
+        let ctx = AutoDreamContext {
+            session_store: store.clone(),
+            storage: store.clone(),
+            memory: MemoryStore::new(dir.path()),
+            provider: provider.clone(),
+            config: Arc::new(RwLock::new(config_with_memory(
+                bamboo_config::MemoryConfig {
+                    background_model: Some("fast-model".into()),
+                    auto_dream_enabled: true,
+                    ..Default::default()
+                },
+            ))),
+            provider_registry: test_registry(),
+        };
+        let ledger = ledger_store_for_context(&ctx);
+        let run = |trigger| {
+            run_auto_dream_once_for_scope(
+                &ctx,
+                &ctx.memory,
+                &ledger,
+                MemoryScope::Global,
+                None,
+                trigger,
+                None,
+            )
+        };
+        let boundary = Utc::now() - chrono::Duration::seconds(2);
+        let fixture = |id: &str, summary: &str, at| {
+            let mut session = Session::new(id, "model");
+            session.add_message(Message::user(summary));
+            session.conversation_summary =
+                Some(bamboo_agent_core::ConversationSummary::new(summary, 4, 160));
+            session.created_at = at - chrono::Duration::seconds(1);
+            session.updated_at = at;
+            session
+        };
+        let fresh = fixture("new-source", "Current request in progress.", boundary);
+        store.save_session(&fresh).await.unwrap();
+        assert!(run(DreamTrigger::Startup(boundary))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(provider.recorded_prompts().is_empty());
+        let old = fixture(
+            "old-source",
+            "Previous request.",
+            boundary - chrono::Duration::minutes(2),
+        );
+        store.save_session(&old).await.unwrap();
+        let result = run(DreamTrigger::Startup(boundary)).await.unwrap().unwrap();
+        assert_eq!(result.session_count, 1);
+        let prompts = provider.recorded_prompts();
+        assert_eq!(prompts.len(), 2);
+        assert!(prompts
+            .iter()
+            .all(|s| !s.contains("Current request in progress.")));
+        assert!(prompts.last().unwrap().contains("Previous request."));
+        assert!(ctx
+            .memory
+            .read_session_state(&fresh.id)
+            .await
+            .unwrap()
+            .last_extracted_at
+            .is_none());
+        let note = read_existing_dream_for_scope(&ctx.memory, MemoryScope::Global, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(parse_last_consolidated_at(&note), Some(boundary));
+
+        // Both startup scans left the root at the exact boundary available.
+        let next = run(DreamTrigger::Automatic).await.unwrap().unwrap();
+        assert_eq!(next.session_count, 1);
+        let prompts = provider.recorded_prompts();
+        assert_eq!(prompts.len(), 4);
+        assert!(prompts
+            .last()
+            .unwrap()
+            .contains("Current request in progress."));
+        assert!(ctx
+            .memory
+            .read_session_state(&fresh.id)
+            .await
+            .unwrap()
+            .last_extracted_at
+            .is_some());
+    }
+
+    #[tokio::test]
     async fn global_dream_synthesis_uses_only_verified_unbound_sessions() {
         let dir = tempfile::tempdir().expect("tempdir");
         let session_store = Arc::new(SessionStoreV2::new(dir.path().into()).await.unwrap());
@@ -9241,7 +9385,7 @@ Model: gpt-5-mini
             context.storage.save_session(&session).await.unwrap();
             let since = Utc::now() - chrono::Duration::hours(24);
             assert_eq!(
-                collect_candidate_sessions(&context, since, DreamSessionSelection::Any)
+                collect_candidate_sessions(&context, since, DreamSessionSelection::Any, None)
                     .await
                     .len(),
                 1

@@ -5,7 +5,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from team_context import context_outcomes, dispatch_context, read_context, request_context
+from team_context import DREAM_PROMPTS, context_outcomes, dispatch_context, read_context, request_context
 from team_context_probe import perturb, tool_fragments
 sys.path.pop(0)
 
@@ -36,6 +36,48 @@ class TeamContext(unittest.TestCase):
         self.assertTrue(data["tagged"])
         self.assertEqual(data["role"], "other")
         self.assertNotIn("private", json.dumps(data))
+
+    def test_dream_classification_requires_exact_prompt_and_route(self):
+        for prompt, label in DREAM_PROMPTS.items():
+            m = dict(messages=[dict(role="system", content=prompt), dict(role="user", content="PRIVATE")])
+            self.assertEqual(request_context(m)["auxiliary_kind"], label)
+            self.assertNotIn("PRIVATE", json.dumps(request_context(m)))
+            with_tools = dict(m, tools=[dict(function=dict(name="SubAgent"))])
+            self.assertIsNone(request_context(with_tools)["auxiliary_kind"])
+            m["messages"][0]["content"] += "!"
+            self.assertIsNone(request_context(m)["auxiliary_kind"])
+            m["messages"].reverse()
+            self.assertIsNone(request_context(m)["auxiliary_kind"])
+
+    def test_dream_sources_only_report_before_or_after_launch(self):
+        prompt = next(iter(DREAM_PROMPTS))
+        template = "### Session 1\n- id: source-session-0001\n- title: PRIVATE\n- kind: Root\n- updated_at: "
+        text = template + "1970-01-01T00:00:01Z\n" + template + "1970-01-01T00:00:02+00:00\n"
+        packet = dict(messages=[dict(role="system", content=prompt), dict(role="user", content=text)])
+        measured = request_context(packet, 2.0)
+        self.assertEqual(measured["dream_sources"], {"current": 1, "previous": 1})
+        self.assertNotIn("1970", json.dumps(measured))
+        self.assertNotIn("PRIVATE", json.dumps(measured))
+        packet["messages"][1]["content"] = template + "invalid"
+        self.assertIsNone(request_context(packet, 2.0)["dream_sources"])
+
+    def test_notice_and_dispatch_telemetry_does_not_emit_contents_or_mask_rule_changes(self):
+        note = "Runtime notification: child session `PRIVATE` finished."
+        messages = [dict(role="user", content=s) for s in
+                    [note, note + "\n\nChild typed result:\n{}", "Host redelivery from the admitted result. " + note]]
+        field = dict(type="string", description="PRIVATE")
+        fn = dict(name="SubAgent", description="default", parameters=dict(properties=dict(role=field)))
+        packet = dict(messages=messages, tools=[dict(function=fn)])
+        initial = request_context(packet)
+        self.assertNotIn("PRIVATE", json.dumps(initial))
+        self.assertEqual(set(initial["prompt_sizes"]), {"notice", "typed_notice", "redelivery"})
+        fn["description"] = field["description"] = "changed"
+        self.assertEqual(initial["dispatch_rules"], request_context(packet)["dispatch_rules"])
+        self.assertEqual(field["description"], "changed")
+        field["maxLength"] = 1
+        self.assertNotEqual(initial["dispatch_rules"], request_context(packet)["dispatch_rules"])
+        fn["name"] = "custom"
+        self.assertIsNone(request_context(packet)["dispatch_rules"])
 
     def test_request_size_keys_are_fixed_even_for_malformed_metadata(self):
         m = dict(messages=[dict(role="user", content="context_type: sensitive_header"),

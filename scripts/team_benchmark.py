@@ -4,6 +4,7 @@
 import argparse
 import csv
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import asdict
 from datetime import datetime
 import hashlib
@@ -455,9 +456,30 @@ def natural_team_prompt(prompt, kind, seed):
     return request + prompt
 
 
+class TrialHistory:
+    """Own one disposable data directory across successive native CLI processes."""
+
+    def __init__(self):
+        self.home = None
+
+    def __enter__(self):
+        self.directory = tempfile.TemporaryDirectory(prefix="bamboo-team-history-")
+        self.home = self.directory.__enter__()
+        return self
+
+    def __exit__(self, *info):
+        self.home = None
+        return self.directory.__exit__(*info)
+
+    def reopen(self):
+        if not self.home:
+            raise RuntimeError("Trial history is closed")
+        return nullcontext(self.home)
+
+
 def trial(
     exe, kind, seed, model, meter, timeout, require_reports=False, *, mode=None, background=False,
-    require_handoff=False, check_recovery=None, review_contract=False, auto_review=False
+    require_handoff=False, check_recovery=None, review_contract=False, auto_review=False, history=None
 ):
     docs, prompt, answer = fixture(kind, seed)
     expected = None
@@ -487,11 +509,18 @@ def trial(
                     f"base.txt 用 [{owner}]，audit.txt 用 [{review}]，delta.txt 用 [{follow}]。"
                     "标签只写在任务开头，不写入回执。审核员的回执冒号后只写逗号分隔的字母，不带等号或数值。")
     meter.root_prompt = prompt
-    with tempfile.TemporaryDirectory(prefix="bamboo-team-") as temp, meter.listen() as endpoint:
+    directory = history.reopen() if history is not None else tempfile.TemporaryDirectory(prefix="bamboo-team-")
+    with directory as temp, meter.listen() as endpoint:
         home = Path(temp).resolve()
         work, data, tmp = home / "work", home / "data", home / "tmp"
-        for d in [work, data, tmp]:
-            d.mkdir()
+        previous = set()
+        if history is not None:
+            previous = set((data / "sessions").glob("*/actor-authority.json"))
+            # Keep history, never share input files across tasks.
+            work = home / f"work-{len(previous)}"
+        work.mkdir()
+        for d in [data, tmp]:
+            d.mkdir(exist_ok=history is not None)
         for name, body in docs.items():
             (work / name).write_text(body, encoding="utf8")
         config = {
@@ -559,6 +588,7 @@ def trial(
         )
         if background:
             env["BAMBOO_PLUGIN_STARTUP"] = "background"
+        meter.cli_started_at = time.time()
         start = time.monotonic()
         with (home / "events").open("w+b") as out, (home / "log").open("w+b") as log:
             proc = subprocess.Popen(
@@ -590,7 +620,8 @@ def trial(
                     continue
                 if isinstance(event, dict) and "type" in event:
                     events.append(event)
-        root = next((p.parent for p in (data / "sessions").glob("*/actor-authority.json")), None)
+        created = set((data / "sessions").glob("*/actor-authority.json")) - previous
+        root = next(iter(created)).parent if len(created) == 1 else None
         snapshot = meter.snapshot(drain_seconds=20 if code == 0 else 0)
         try:
             row = score(root, events, kind, list(docs), answer, code == 0, snapshot, expected, work)
@@ -616,6 +647,8 @@ def trial(
             timeout=code == 124
             or any(e["type"] == "result" and "timed out" in str(e.get("error")) for e in events),
         )
+        if history is not None:
+            row.update(previous_roots=len(previous), created_roots=len(created))
         if mode != "solo":
             row["diagnoses"] = diagnose(kind, row)
         if require_handoff:

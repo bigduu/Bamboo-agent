@@ -1615,7 +1615,16 @@ fn build_request_envelope_with_context_hashes<'a>(
 
     if let Some(skill) = session.metadata.get("skill.context").filter(|skill| {
         let skill = skill.trim();
+        let suggestions_only = config.compact_read_context
+            && !standalone_discovery
+            && config.sdk_skill_execution_host.is_none()
+            && session.kind == bamboo_domain::SessionKind::Root
+            && crate::session_app::child_session::dispatch_schema::omits_suggestions(
+                session,
+                wire_tool_schemas,
+            );
         !workflow_is_active
+            && !suggestions_only
             && !skill.is_empty()
             && skill != bamboo_skills::context::DISCOVERY_ONLY_CONTEXT.trim()
     }) {

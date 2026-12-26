@@ -18,6 +18,7 @@ import team_benchmark as bench
 from team_evidence import all_observed, digest, handoff, report_status, root_notices
 from team_gateway import Meter, usage
 from team_tasks import fixture, schedule
+from team_history_benchmark import series
 
 sys.path.pop(0)
 
@@ -100,6 +101,24 @@ emit(type="result",status="finished",result="RESULT=271,237,508",usage={"total_t
 
 
 class TeamBenchmark(unittest.TestCase):
+    def test_history_positions_rotate_each_kind_without_reusing_inputs(self):
+        groups = [series(30 + i * 3, i) for i in range(3)]
+        self.assertEqual(len({s for group in groups for s, _ in group}), 9)
+        for step in zip(*groups):
+            self.assertEqual({case for _, case in step}, {"clean_sum", "clean_join", "clean_reuse"})
+
+    def test_history_is_disposable_and_only_reopens_inside_one_series(self):
+        history = bench.TrialHistory()
+        with history:
+            with history.reopen() as first:
+                data = Path(first) / "data"
+                data.mkdir()
+            with history.reopen() as second:
+                self.assertTrue((Path(second) / "data").exists())
+        self.assertFalse(data.exists())
+        with self.assertRaises(RuntimeError):
+            history.reopen()
+
     def test_launch_order_and_overlap_are_distinct(self):
         a, b = [dict(type="sub_agent_started", child_session_id=c) for c in "ab"]
         x, y = [dict(type="sub_agent_completed", child_session_id=c, status="completed") for c in "ab"]
@@ -475,6 +494,20 @@ class TeamBenchmark(unittest.TestCase):
                 self.assertTrue(verified["passed"] and verified["reports_verified"])
                 self.assertIsNone(verified["handoff_verified"])
                 self.assertTrue(verified["ownership"] and verified["dispatched_before_wait"])
+                with bench.TrialHistory() as history:
+                    for number in range(2):
+                        # Keep the invalid first report in the old data directory.
+                        source = FAKE.replace('"root"', f'"root-{number}"')
+                        if not number:
+                            source = source.replace('"271" if', '"270" if')
+                        old.write_text("#!" + sys.executable + "\n" + source)
+                        row = bench.trial(
+                            old, "sum", 1, "test", Meter(env["BAMBOO_OPENAI_BASE_URL"], "test", "upstream-only", 4),
+                            10, require_reports=True, history=history,
+                        )
+                        self.assertEqual((row["previous_roots"], row["created_roots"]), (number, 1))
+                        self.assertEqual(row["reports_verified"], bool(number))
+                old.write_text("#!" + sys.executable + "\n" + FAKE)
                 unproven = bench.trial(
                     old, "sum", 1, "test", Meter(env["BAMBOO_OPENAI_BASE_URL"], "test", "upstream-only", 4),
                     10, require_handoff=True,

@@ -319,10 +319,10 @@ impl Review {
             // chat and avoid a wait before a missing dispatch.
             const TASK: &str = "One short sentence per task with exact path, filter and requested fields. Host supplies the one-line format after Read. No examples or polling.";
             match (&owner.actor, &review.actor) {
-                (None, None) => return format!("Team review status — send two SubAgent chats in one batch now. Start the primary message with [{}] and the independent review with [{}], each followed by a space. Omit target. {TASK}", plan.owner, plan.review),
+                (None, None) => return format!("Team review status — send two SubAgent chats in one batch now. Start the primary message with [{}] and the independent review with [{}], each followed by a space. Use only message unless a profile was requested. Omit target. {TASK}", plan.owner, plan.review),
                 (None, _) | (_, None) => {
                     let missing = if owner.actor.is_none() { &plan.owner } else { &plan.review };
-                    return format!("Team review status — send only the missing SubAgent chat now. Begin message with [{missing}] and a space. Omit target. {TASK}");
+                    return format!("Team review status — send only the missing SubAgent chat now. Begin message with [{missing}] and a space. Use only message unless a profile was requested. Omit target. {TASK}");
                 }
                 _ if self.reviewed() && !plan.followup.is_empty() && follow.actor.is_none() => {
                     return format!("Team review status — both done. Send one SubAgent chat with only target={} and message beginning [{}] then a space. Omit role. {TASK}", owner.actor.as_deref().unwrap_or_default(), plan.followup);
@@ -571,7 +571,7 @@ pub(crate) fn report_hint(session: &Session) -> Option<&'static str> {
         return Some(pair_check(input));
     }
     if super::delivery::dispatch_only(session) {
-        return Some("Parallel Read. Send two SubAgent chats now in one tool batch. One short sentence each with path, filter and requested fields. Host supplies the one-line format after Read and waits for both. No examples or polling.");
+        return Some("Parallel Read. Send two SubAgent chats in one batch. Use only message unless a profile was requested. One short sentence each with path, filter and requested fields. Host supplies the reply format after Read and waits for both. No examples or polling.");
     }
     Some("Parallel Read: send both short explorer chats in one call batch. Give each its exact path, reply template and separators. Omit values for identifiers alone. No example data. The host waits after both launches. Verify the combined result from the replies without polling completed members.")
 }

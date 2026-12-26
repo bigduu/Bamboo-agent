@@ -1,6 +1,8 @@
 """Bounded diagnostics for actual Team requests. Never persist prompts or tool arguments."""
 
 from collections import Counter
+from datetime import datetime
+import hashlib
 import json
 import re
 
@@ -9,6 +11,60 @@ from team_evidence import report_status
 
 def encoded_size(value):
     return len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode())
+
+
+# Match only the two fixed system prompts from AutoDream. Extra messages,
+# alternate model routes and even a one-byte prompt change stay unclassified.
+DREAM_PROMPTS = {
+    "Return one complete JSON object matching the durable-memory and Ledger extraction schema in the request. "
+    "Follow its source and pagination rules.": "dream_extraction",
+    "You are Bamboo's background Dream consolidator. Return only the Dream notebook body sections as plain "
+    "markdown. Do not return an outer '# Bamboo Dream Notebook' title, metadata lines, or markdown fences.":
+        "dream_notebook",
+}
+
+
+def auxiliary_kind(prompts, tools):
+    if tools or [m.get("role") for m in prompts] != ["system", "user"]:
+        return None
+    text = prompts[0].get("content")
+    return DREAM_PROMPTS.get(text) if isinstance(text, str) else None
+
+
+def dream_sources(prompts, started_at):
+    """Only count Host source timestamps in the two synthetic Dream prompt formats."""
+    if started_at is None or not isinstance(body := prompts[-1].get("content"), str):
+        return None
+    headers = re.findall(r"(?m)^### Session \d+\n- id: source-session-\d+\n"
+                         r"- title: [^\n]*\n- (?:project_key|kind): [^\n]*\n- updated_at: ([^\n]+)$", body)
+    counts = Counter()
+    for raw in headers:
+        try:
+            when = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+            if when.tzinfo is None:
+                return None
+            counts["previous" if when.timestamp() < started_at else "current"] += 1
+        except (ValueError, OSError, OverflowError):
+            return None
+    return dict(counts) or None
+
+
+def dispatch_rules(tools):
+    """Digest the static SubAgent schema after removing only human-readable descriptions."""
+    if len(tools) != 1 or tools[0].get("function", {}).get("name") != "SubAgent":
+        return None
+    schema = dict(tools[0])
+    fn = schema["function"] = dict(schema["function"])
+    fn.pop("description", None)
+    if isinstance(fn.get("parameters"), dict):
+        params = fn["parameters"] = dict(fn["parameters"])
+        if isinstance(params.get("properties"), dict):
+            params["properties"] = {
+                name: {k: v for k, v in prop.items() if k != "description"} if isinstance(prop, dict) else prop
+                for name, prop in params["properties"].items()
+            }
+    data = json.dumps(schema, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    return hashlib.sha256(data.encode()).hexdigest()
 
 
 def prompt_sizes(prompts):
@@ -24,11 +80,17 @@ def prompt_sizes(prompts):
                                  "env_snapshot", "instruction_overlay", "task_snapshot", "user_constraints",
                                  "project_resources", "core_directives", "external_memory", "memory_recall"):
                 key = tag[1]
+            elif content.startswith("Runtime notification: child session `"):
+                key = "typed_notice" if "\n\nChild typed result:\n" in content else "notice"
+            elif content.startswith("Host redelivery from the admitted result."):
+                key = "redelivery"
+            elif content.startswith("Host transport protocol (first line removed before display)"):
+                key = "receipts"
         sizes[key] += encoded_size(m)
     return dict(sizes)
 
 
-def request_context(message):
+def request_context(message, started_at=None):
     """UTF-8 sizes help attribute usage. Only provider usage counts as tokens."""
     prompts = message.get("messages") or []
     system = [m for m in prompts if m.get("role") in ("system", "developer")]
@@ -39,9 +101,12 @@ def request_context(message):
     text = "\n".join(str(m.get("content", "")) for m in prompts
                      if m.get("role") in ("system", "developer", "user"))
     parallel=message.get("parallel_tool_calls")
+    purpose = auxiliary_kind(prompts, tools)
     return dict(tool_count=len(tools), tool_bytes=encoded_size(tools), prompt_sizes=prompt_sizes(prompts),
                 parallel=parallel if isinstance(parallel,bool) else None,
                 system_bytes=encoded_size(system), message_bytes=encoded_size(prompts),
+                auxiliary_kind=purpose, dispatch_rules=dispatch_rules(tools),
+                dream_sources=dream_sources(prompts, started_at) if purpose else None,
                 has_read="Read" in names, has_dispatch="SubAgent" in names,
                 read_only=names == ["Read"], dispatch_only=names == ["SubAgent"],
                 report_hint="Reply only " in text and "No spaces or placeholders" in text,

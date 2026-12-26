@@ -15,6 +15,7 @@ use std::collections::HashMap;
 mod actions;
 pub(crate) mod delivery;
 mod depth_policy;
+pub mod dispatch_schema;
 mod helpers;
 mod inspection;
 pub mod named_profile;

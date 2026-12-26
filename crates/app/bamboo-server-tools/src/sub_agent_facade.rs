@@ -207,55 +207,22 @@ pub(super) fn parameters_schema() -> Value {
         "artifact_verified",
         "report_passed",
     ];
-    json!({
-        "type": "object", "additionalProperties": false,
-        "properties": {
-            "until":{"type":"object","additionalProperties":false,"required":["conditions","deadline_ms"],
+    let mut schema = child_session::dispatch_schema::parameters();
+    let properties = schema["properties"]
+        .as_object_mut()
+        .expect("SubAgent parameters");
+    let fields = std::mem::take(properties);
+    properties.insert("until".into(), json!({"type":"object","additionalProperties":false,"required":["conditions","deadline_ms"],
                 "description":"Writable Root wait without target. Host tracks delegated Project Workers. Copy Manager list wait_condition or inspect ticket_changed/worker_changed. Mode any wakes on change or revocation. Check decisions including denial before rewaiting. Ticket/approval needs board authority. Only authorized Supervisors or Project Managers observe ticket_accepted, approval_resolved or question_answered (last two for Ticket requests only). Ticket delivery requires acceptance. Delivery claims need delivery=true and mode=all. PR/MR needs authorized checkout, exact head SHA, base and CI, reviews and approval for current revision.",
                 "properties":{"delivery_v3":delivery_schema(),"mode":{"type":"string","enum":["any","all","quorum"]},"quorum":{"type":"integer","minimum":1,"maximum":8},"delivery":{"type":"boolean"},"delivery_task":{"type":"string","description":"Existing task ID for delivery=true. Keep prior commitments until verified."},"checkout":{"type":"string","description":"Workspace-relative checkout for delivery_task."},"repository":{"type":"string","description":"Target path including GitLab subgroups."},"head":{"type":"string"},"base":{"type":"string"},
                     "deadline_ms":{"type":"integer","minimum":1000,"maximum":21600000},
                     "conditions":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["kind","target"],
-                        "properties":{"target":{"type":"string","maxLength":256},"kind":{"type":"string","enum":condition_kinds}}}}}},
-            "max_total_secs":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Shorten new local chat Worker runtime only. Idle timeout unchanged."},
-            "write_paths":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","maxLength":512},"description":"Omit for read-only tasks. New Worker write paths only, relative to workspace. Overlap defers launch. No permission grant."},
-            "intent": {"type":"string", "enum":["chat","inspect","control","ask_parent","wait"], "description":"Default chat. For ordinary child waits send only intent=wait and optionally target. Child ask_parent pauses for the direct parent to answer a bounded question in message."},
-            "target": {"type":"string", "description":"Child ActorId. For related chat copy prior/... and omit role. Omit to create or wait for all. Control needs ID. Use write_stdin for exec_command session_id."},
-            "role": {
-                "type": "string",
-                "description": concat!(
-                    "New untargeted chat only. Omit for worker (no builtin role is implicitly selected). ",
-                    "Match exact name in Project, Global, builtin in order. Invalid or duplicate names fail closed. ",
-                    "explorer reads without editing or delegating, implementer edits, reviewer reviews independently. ",
-                    "Roles can use shell tools when permitted by the runtime. ",
-                    "Profiles fix model, prompt and tool/read-only limits. Respect what the runtime exposes to the child.",
-                )
-            },
-            "model": {"type":"string", "maxLength":256, "description":"New built-in Worker only. Omit target, role, reply_to. Copy provider:model from inspect message=models. Unavailable or profile-managed routes fail before launch. Keep choice on rejection."},
-            "reasoning_effort": {"type":"string", "enum":["none","low","medium","high","xhigh","max"], "description":"Only with explicit model."},
-            "message": {"type":"string", "description":"Chat task, files and evidence or correction. Control cancel/retry. Inspect target for overview, diagnostics, messages, message, result or error. Without target inspect models, tree (Root or Host-routed Child subtree) or forced_permission_audit (Root only). Verify inference separately from stored model_ref and reasoning_effort. For truncation reuse inspect unchanged once for full_result (32 KiB). Page via {view,cursor} with same view and unchanged next_cursor. Never decode. Tree changes invalidate cursors. Only view=message accepts message_id (required first, optional matching ID on later pages)."},
-            "reply_to": {"type":"string", "description":"Parent chat with exact pending ParentRequest ID. Omit target and role. Use approve_once/deny for forced permission, short text for clarification. Host checks kind, lineage, Project and deadline."}
-        }
-    })
+                        "properties":{"target":{"type":"string","maxLength":256},"kind":{"type":"string","enum":condition_kinds}}}}}}));
+    properties.extend(fields);
+    schema
 }
 
-pub(super) fn description() -> &'static str {
-    concat!(
-        "Delegate bounded parallel or context-heavy work to durable children. ",
-        "Prefer matching reusable_targets for follow-ups. ",
-        "For new children use role=explorer for independent read-only investigation. Handoffs use default workers (omit role) and a fresh team_board key when authorized. Pass assigned paths directly without directory probes or board setup. ",
-        "Ordinary Sessions do simple work directly. Trusted Supervisors delegate even simple execution, retaining orchestration and necessary read-only acquisition. ",
-        "Supervisors lacking authorized workers report blockers without self-execution or unchanged retries. ",
-        "Each child uses only tools and permissions exposed to it by the runtime. Explicitly authorize nested delegation within scope. ",
-        "Shared worktree. Missing or policy-redirected workspaces block creation. ",
-        "Other checkouts/Roots need separate Host authorization. Never pass host, physical worker or mailbox IDs. ",
-        "Check each requested assignment has a receipt. For follow-ups verify actor_id matches the intended Child. ",
-        "Advance other work before intent=wait. Completions resume parent. ",
-        "Finished targets return immediately. Untargeted wait may signal work_available or results_available once per ready Task or new outcome, even without a plan. ",
-        "Inspect failed_targets. Use assignments for distinct matches and another eligible Worker for null targets. ",
-        "Wait only for unfinished work. Use already_delivered without polling. Completion alone never proves delivery. ",
-        "If a finished Child reply is missing or cut off, go directly to intent=inspect with its target and message=result. Never guess missing values.",
-    )
-}
+pub(super) use child_session::dispatch_schema::description;
 
 /// Must run before launch-owner classification. Only legacy calls retain the
 /// previous missing-action → create behavior.

@@ -67,7 +67,8 @@ class LatencyHandler(RecoveryHandler):
         route = "root" if self.is_root else "child" if message.get("tools") else "aux"
         messages = message.get("messages") or []
         digest = hashlib.sha256(body).digest()
-        info = dict(begin_ms=round((begin-since)*1000, 2), context=request_context(message))
+        info = dict(begin_ms=round((begin-since)*1000, 2),
+                    context=request_context(message, getattr(meter, "cli_started_at", None)))
         if route == "child":
             name = last_read(messages)
             if name in meter.expected_files:

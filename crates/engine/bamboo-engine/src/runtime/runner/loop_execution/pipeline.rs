@@ -4841,35 +4841,6 @@ async fn run_pipeline_inner(
         let current_inputs = state.current_inputs.take();
         let (round_result, current_inputs) =
             crate::runtime::managers::lifecycle::scope_input_request_data(current_inputs, boxed_for_debug(|| async {
-        if let Some(host) = config.sdk_skill_execution_host.as_ref() {
-            // A preset-bound direct call already has its tool. Avoid ranking
-            // unrelated automatic suggestions on this one request. Explicit
-            // selections, active workflows and other hosts keep their prompt.
-            let direct = delivery_eligible
-                && !buffer_acceptance
-                && config.selected_skill_ids.as_ref().is_none_or(Vec::is_empty)
-                && !session.metadata.contains_key("selected_skill_ids")
-                && !session.metadata.contains_key(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
-                && super::super::desktop::eligible(session)
-                && super::super::desktop::Launch::immediate(
-                    session,
-                    &super::super::session_setup::tool_schemas::resolve_available_tool_schemas_for_session(
-                        config, tools.as_ref(), session,
-                    ),
-                ).is_some();
-            let context = if direct {
-                tracing::debug!(target:"bamboo_engine::runtime::runner::desktop",session_id=%session.id,"Nova direct tool prompt");
-                host.render_direct_tool_prompt(session, &state.execution_id).await?
-            } else {
-                host.render_skill_prompt(session, &state.execution_id).await?
-            };
-            if context.is_empty() {
-                session.metadata.remove("skill.context");
-            } else {
-                session.metadata.insert("skill.context".into(), context);
-            }
-            super::super::session_setup::refresh_prompt_snapshot(session);
-        }
         config.team_recheck = None;
         if delivery_eligible && !standalone_discovery && !buffer_acceptance && !reporting_only
             && !delivery.private_reply && !delivery.pending() && session.pending_question.is_none()
@@ -4884,9 +4855,39 @@ async fn run_pipeline_inner(
         let mut tool_schemas = super::super::session_setup::capabilities::round_schemas(
             session, config, tools.as_ref(),
         ).await;
-        super::team_check::narrow_catalog(
+        let direct_dispatch = super::team_check::narrow_catalog(
             session, config, team_check.as_ref(), delivery_eligible && check_team, &mut tool_schemas,
         );
+
+        if let Some(host) = config.sdk_skill_execution_host.as_ref() {
+            // Decide after the capability filter. Only an exact built-in
+            // dispatch or preset-bound desktop call can omit suggestions.
+            // The host still checks the live input, owner and execution.
+            let direct = direct_dispatch || (delivery_eligible
+                && !buffer_acceptance
+                && config.selected_skill_ids.as_ref().is_none_or(Vec::is_empty)
+                && !session.metadata.contains_key("selected_skill_ids")
+                && !session.metadata.contains_key(bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY)
+                && super::super::desktop::eligible(session)
+                && super::super::desktop::Launch::immediate(
+                    session,
+                    &super::super::session_setup::tool_schemas::resolve_available_tool_schemas_for_session(
+                        config, tools.as_ref(), session,
+                    ),
+                ).is_some());
+            let context = if direct {
+                tracing::debug!(session_id=%session.id, direct_dispatch,"Direct tool prompt");
+                host.render_direct_tool_prompt(session, &state.execution_id).await?
+            } else {
+                host.render_skill_prompt(session, &state.execution_id).await?
+            };
+            if context.is_empty() {
+                session.metadata.remove("skill.context");
+            } else {
+                session.metadata.insert("skill.context".into(), context);
+            }
+            super::super::session_setup::refresh_prompt_snapshot(session);
+        }
 
         if config.goal_loop_active() {
             let goal = crate::runtime::goal_state::ensure_goal_state(

@@ -238,19 +238,20 @@ impl TeamCheck {
 
 /// Shrink only the provider-facing catalog for this turn. Honor disabled
 /// tools, explicit skill selections, and the executor's original schemas.
-/// Neither the session's grants nor the parent assignment are rewritten.
+/// Return true only for the built-in dispatch definition. This lets the
+/// prompt host omit automatic suggestions after all eligibility checks.
 pub(super) fn narrow_catalog(
     session: &Session,
     config: &mut AgentLoopConfig,
     check: Option<&TeamCheck>,
     dispatch: bool,
     schemas: &mut Vec<ToolSchema>,
-) {
+) -> bool {
     config.compact_read_context = false;
     let name = match check {
         Some(TeamCheck::NeedRead { .. } | TeamCheck::Member { local: true, .. }) => "Read",
         _ if dispatch && delivery::dispatch_only(session) => "SubAgent",
-        _ => return,
+        _ => return false,
     };
     if config.capability_observations.project_worker
         || config.ticket_worker_plan.is_some()
@@ -266,12 +267,15 @@ pub(super) fn narrow_catalog(
         || !session.allows_model_tool_execution(name)
         || !schemas.iter().any(|s| s.function.name == name)
     {
-        return;
+        return false;
     }
     schemas.retain(|s| s.function.name == name);
     // round_schemas recomputes this flag from scratch on the next round.
     config.native_exec_guidance = false;
     config.compact_read_context = schemas.len() == 1;
+    name == "SubAgent"
+        && config.compact_read_context
+        && crate::session_app::child_session::dispatch_schema::compact_read(&mut schemas[0])
 }
 
 async fn reissue(
@@ -413,6 +417,68 @@ mod tests {
         child.add_message(Message::assistant("", None));
         child.add_message(receipt);
         assert!(!check.exhausted(&child));
+    }
+
+    #[test]
+    fn only_the_unmodified_dispatch_can_skip_automatic_suggestions() {
+        use crate::session_app::child_session::dispatch_schema;
+        let mut parent = Session::new("parent", "model");
+        parent.add_message(bamboo_domain::Message::user(
+            "Use two agents in parallel via SubAgent, use only Read on local files, then wait. Do not read files yourself. Reply in one line DATA=<filename>.log:<result> with one integer.",
+        ));
+        let mut config = AgentLoopConfig::default();
+        let mut tool = schema("SubAgent");
+        tool.function.description = dispatch_schema::description().into();
+        tool.function.parameters = dispatch_schema::parameters();
+        let mut custom = vec![schema("SubAgent")];
+        let custom_text = custom[0].function.description.clone();
+        assert!(!narrow_catalog(
+            &parent,
+            &mut config,
+            None,
+            true,
+            &mut custom
+        ));
+        assert_eq!(custom[0].function.description, custom_text);
+        let mut actual = vec![tool.clone()];
+        assert!(!narrow_catalog(
+            &parent,
+            &mut config,
+            None,
+            false,
+            &mut actual
+        ));
+        assert!(narrow_catalog(
+            &parent,
+            &mut config,
+            None,
+            true,
+            &mut actual
+        ));
+        assert!(actual[0].function.description.len() < tool.function.description.len());
+        let mut selected = vec![tool.clone()];
+        config.selected_skill_ids = Some(vec!["required".into()]);
+        assert!(!narrow_catalog(
+            &parent,
+            &mut config,
+            None,
+            true,
+            &mut selected
+        ));
+        assert_eq!(selected[0].function.description, tool.function.description);
+        config.selected_skill_ids = None;
+        parent.metadata.insert(
+            bamboo_skills::ACTIVE_WORKFLOW_METADATA_KEY.into(),
+            "workflow".into(),
+        );
+        assert!(!narrow_catalog(
+            &parent,
+            &mut config,
+            None,
+            true,
+            &mut selected
+        ));
+        assert_eq!(selected[0].function.description, tool.function.description);
     }
 
     #[test]

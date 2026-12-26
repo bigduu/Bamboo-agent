@@ -862,7 +862,12 @@ fn child_notice_body(
                 && value["child_text"].as_str() == answer
         });
         let checked = evidence.as_ref().map(|v| v["report_validated"] == true);
-        let mut message = typed_child_notice(completion, remaining, value, evidence);
+        let mut message =
+            if checked == Some(true) && super::child_session::delivery::dispatch_only(parent) {
+                compact_typed_read(completion, remaining, value, evidence)
+            } else {
+                typed_child_notice(completion, remaining, value, evidence)
+            };
         if let Some(validated) = checked {
             super::child_session::delivery::frame(parent, &mut message, validated);
         }
@@ -1052,6 +1057,27 @@ fn typed_child_resume_message(
     projection: &serde_json::Value,
 ) -> Message {
     typed_child_notice(completion, remaining_children, projection, None)
+}
+
+/// The parent needs the exact child text, status, result digest and Read
+/// receipt. Keep the full Host identity and terminal source on the admitted
+/// envelope instead of serializing them into each model turn and redelivery.
+/// This runs before framing and all final envelope size checks.
+fn compact_typed_read(
+    completion: &ChildCompletion,
+    remaining: usize,
+    projection: &serde_json::Value,
+    read: Option<serde_json::Value>,
+) -> Message {
+    let mut visible = projection.clone();
+    let observation = visible
+        .as_object_mut()
+        .and_then(|v| v.remove("host_observation"));
+    let mut message = typed_child_notice(completion, remaining, &visible, read);
+    if let (Some(meta), Some(observation)) = (message.metadata.as_mut(), observation) {
+        meta["child_result_observation"] = observation;
+    }
+    message
 }
 
 fn typed_child_notice(
@@ -8054,6 +8080,71 @@ mod tests {
             .unwrap()
             .get("child_report_rejected")
             .is_none());
+    }
+
+    #[test]
+    fn compact_read_keeps_the_entire_seal_off_wire_and_frames_the_visible_reply() {
+        use crate::session_app::child_session::delivery;
+        let mut parent = Session::new("parent", "model");
+        parent.add_message(Message::user(
+            "Use two agents in parallel via SubAgent, use only Read on local files, then wait. Do not read files yourself. Reply in one line NOTE=<filename>.log:<result> with one integer.",
+        ));
+        let child = typed_test_child(&parent, "child", "NOTE=sample.log:43");
+        let completion = typed_test_completion(&child);
+        let projection = sealed_child_report(&completion, &child, &parent).unwrap();
+        let read = serde_json::json!({"read_succeeded":true,"report_validated":true,"call_in_batch":1,"batch_size":2});
+        let original = typed_child_notice(&completion, 0, &projection, Some(read.clone()));
+        let mut compact = compact_typed_read(&completion, 0, &projection, Some(read));
+        delivery::frame(&parent, &mut compact, true);
+        let meta = compact.metadata.as_ref().unwrap();
+        assert_eq!(
+            meta["child_result_observation"],
+            projection["host_observation"]
+        );
+        assert_eq!(
+            meta["child_result_observation"]["terminal_source"],
+            serde_json::json!(completion.source)
+        );
+        assert_eq!(
+            meta["child_completion_source_sha256"],
+            original.metadata.as_ref().unwrap()["child_completion_source_sha256"]
+        );
+        assert_eq!(meta["child_report_validated"], true);
+        assert!(compact.content.contains("\nRECEIPT "));
+        assert!(compact.content.contains(RESULT_END));
+        assert!(!compact.content.contains("terminal_source"));
+        assert!(compact.content.contains("\"call_in_batch\":1"));
+        assert!(compact.content.len() < original.content.len());
+        assert!(fits_child_result_budget(&compact));
+        let (_, body) = compact
+            .content
+            .split_once("\n\nChild typed result:\n")
+            .unwrap();
+        let visible: serde_json::Value =
+            serde_json::from_str(body.lines().next().unwrap()).unwrap();
+        for key in [
+            "child_text",
+            "child_status",
+            "result_sha256",
+            "version",
+            "view",
+            "format",
+            "available",
+        ] {
+            assert_eq!(visible.get(key).unwrap(), &projection[key]);
+        }
+        // An unverified reply in the same kind of session stays on the
+        // ordinary typed path, even when it looks exactly like the template.
+        let fallback = child_notice_body(
+            &parent,
+            Some(&child),
+            &completion,
+            0,
+            Some("NOTE=sample.log:43"),
+            Some(&projection),
+        );
+        assert!(fallback.content.contains("terminal_source"));
+        assert!(!fallback.content.contains("\nRECEIPT "));
     }
 
     #[test]
