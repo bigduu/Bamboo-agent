@@ -1156,37 +1156,21 @@ pub(crate) fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
-/// Address reached by workers through either SSH reverse tunnel.
+/// Forward the explicit port through SSH, preserving TLS and the WebSocket
+/// request path. Without an explicit port, system SSH dials the original URL.
 pub fn broker_tunnel(endpoint: &str) -> Option<(u16, String)> {
-    let port = broker_port(endpoint)?;
-    Some((
-        port,
-        format!("{}://127.0.0.1:{port}", broker_scheme(endpoint)),
-    ))
-}
-
-/// Parse the port out of a `ws://host:port[/path]` broker endpoint, for the
-/// reverse tunnel (`ssh -R port:127.0.0.1:port`).
-pub(crate) fn broker_port(endpoint: &str) -> Option<u16> {
-    let after_host = endpoint.rsplit_once(':')?.1;
-    after_host.split(['/', '?']).next()?.parse().ok()
-}
-
-/// The scheme (`"ws"` or `"wss"`) of a broker endpoint, for rewriting it to
-/// the tunnel mouth on `127.0.0.1` (SSH/russh deploy) WITHOUT silently
-/// downgrading a `wss://` broker to `ws://` (#48 — the reverse tunnel forwards
-/// raw bytes end-to-end, so the worker on the far side must still open a TLS
-/// handshake if the real broker terminates TLS; hardcoding `ws://` here would
-/// make the worker attempt a plaintext WS upgrade over what the broker treats
-/// as a TLS stream, and the connection fails). Defaults to `"ws"` for anything
-/// not literally prefixed `wss://` — i.e. unchanged behavior for every
-/// existing plaintext deployment.
-pub(crate) fn broker_scheme(endpoint: &str) -> &'static str {
-    if endpoint.starts_with("wss://") {
-        "wss"
-    } else {
-        "ws"
+    let uri = endpoint
+        .parse::<tokio_tungstenite::tungstenite::http::Uri>()
+        .ok()?;
+    let scheme = uri.scheme_str()?;
+    if !matches!(scheme, "ws" | "wss") {
+        return None;
     }
+    let authority = uri.authority()?;
+    let port = authority.port_u16().filter(|port| *port != 0)?;
+    let (_, rest) = endpoint.split_once("://")?;
+    let suffix = rest.strip_prefix(authority.as_str())?;
+    Some((port, format!("{scheme}://127.0.0.1:{port}{suffix}")))
 }
 
 #[cfg(test)]
@@ -1257,6 +1241,16 @@ mod tests {
             spec_path: Some(format!("{}/spec.json", remote_secrets_dir("w1"))),
             ..secrets()
         }
+    }
+
+    #[test]
+    fn broker_tunnel_rewrites_only_an_explicit_authority() {
+        assert_eq!(broker_tunnel("wss://example.test/ws:123"), None);
+        assert_eq!(broker_tunnel("wss://example.test/ws"), None);
+        assert_eq!(
+            broker_tunnel("wss://[::1]:9600/ws%20path"),
+            Some((9600, "wss://127.0.0.1:9600/ws%20path".into()))
+        );
     }
 
     #[test]

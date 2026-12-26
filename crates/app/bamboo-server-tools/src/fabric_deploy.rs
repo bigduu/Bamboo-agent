@@ -789,6 +789,14 @@ impl FabricDeployer {
             ));
         }
 
+        if matches!(&node.placement, NodePlacement::Ssh(target) if !matches!(target.auth, SshAuth::SystemSshConfig))
+            && bamboo_broker::deploy::broker_tunnel(&broker.endpoint).is_none()
+        {
+            return Err(FabricError::BadRequest(
+                "russh reverse tunnel requires an explicit broker port".into(),
+            ));
+        }
+
         // Zero-config default: if the operator didn't pin an artifact, ship our OWN
         // `bamboo` binary so a fresh remote node needs no manual install — but only
         // when the remote arch matches (a cross-arch binary can't run there). We
@@ -1724,7 +1732,7 @@ fn build_resident_spec(
                 && (!matches!(target.auth, SshAuth::SystemSshConfig)
                     || SshDeployer::uses_reverse_tunnel(&target.host)) =>
         {
-            Some(bamboo_broker::deploy::broker_tunnel(&broker.endpoint)?.1)
+            bamboo_broker::deploy::broker_tunnel(&broker.endpoint).map(|(_, address)| address)
         }
         _ => None,
     };
@@ -4377,6 +4385,23 @@ mod health_check_tests {
             bus.endpoint
         );
         assert_eq!(broker.endpoint, "wss://broker.test:9600");
+
+        for (endpoint, expected) in [
+            ("wss://broker.test/ws", "wss://broker.test/ws"),
+            ("wss://broker.test:9600/ws", "wss://127.0.0.1:9600/ws"),
+        ] {
+            let broker = BrokerClientConfig {
+                endpoint: endpoint.into(),
+                ..broker.clone()
+            };
+            let json = build_resident_spec(&node, &broker, &Config::default(), true, "w")
+                .expect("address selection must preserve the parent spec");
+            let spec: bamboo_subagent::ProvisionSpec = serde_json::from_str(&json).unwrap();
+            let bus = spec.bus.unwrap();
+            assert_eq!(bus.endpoint, expected);
+            assert_eq!(bus.tls_ca_cert.as_deref(), Some("/node/root.pem"));
+            assert_eq!(spec.capabilities.mcp_proxy.unwrap().endpoint, expected);
+        }
     }
 
     fn deployer_with(nodes: Vec<Node>, endpoint: &str) -> Arc<FabricDeployer> {

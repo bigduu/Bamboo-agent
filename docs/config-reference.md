@@ -1126,7 +1126,9 @@ Set `cluster_fabric.nodes[].deploy.tls_ca_cert` to a file already installed
 on that node. Local workers inherit the Host path unless overridden. SSH
 workers use their own path or system trust. Bamboo sends the node path in
 `bus.tls_ca_cert` and `broker-agent serve --tls-ca-cert`. It never copies the
-file. For a reverse tunnel the certificate must cover `127.0.0.1`. An MCP
+file. For a reverse tunnel the certificate must cover `127.0.0.1`. With
+no explicit port, system SSH uses the original WSS address directly.
+Stored-key and password SSH require an explicit port for forwarding. An MCP
 proxy with a different endpoint uses its own system trust. On-demand Docker
 and SSH deployments outside the fabric continue to use their system roots.
 
