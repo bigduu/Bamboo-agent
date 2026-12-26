@@ -12,7 +12,17 @@ use bamboo_projects::{ProjectStore, ProjectStoreError};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use tokio::sync::mpsc;
 
-pub struct ProjectResourceWatcher<W = RecommendedWatcher> {
+#[cfg(any(target_os = "macos", all(test, unix)))]
+mod macos;
+
+#[cfg(target_os = "macos")]
+type PlatformWatcher = macos::Registration;
+#[cfg(not(target_os = "macos"))]
+type PlatformWatcher = RecommendedWatcher;
+
+type Events = mpsc::UnboundedSender<notify::Result<notify::Event>>;
+
+pub struct ProjectResourceWatcher<W = PlatformWatcher> {
     _watcher: W,
     #[cfg(test)]
     delivered: tokio::sync::broadcast::Sender<notify::Event>,
@@ -25,16 +35,39 @@ impl ProjectResourceWatcher {
         account_sink: Arc<AccountEventSink>,
         debounce: Duration,
     ) -> Result<Self, String> {
-        Self::with_config(store, account_sink, debounce, notify::Config::default())
+        #[cfg(target_os = "macos")]
+        return Self::with_source(store, account_sink, debounce, |root, events| {
+            macos::Registration::start(root, events, |dir, tx| {
+                register::<RecommendedWatcher>(dir, tx, notify::Config::default())
+            })
+        });
+        #[cfg(not(target_os = "macos"))]
+        Self::with_source(store, account_sink, debounce, |root, events| {
+            register::<RecommendedWatcher>(root, events, notify::Config::default())
+        })
     }
 }
 
-impl<W: Watcher> ProjectResourceWatcher<W> {
-    fn with_config(
+fn register<W: Watcher>(root: &Path, tx: Events, config: notify::Config) -> Result<W, String> {
+    let mut watcher = W::new(
+        move |event| {
+            let _ = tx.send(event);
+        },
+        config,
+    )
+    .map_err(|error| error.to_string())?;
+    watcher
+        .watch(root, RecursiveMode::Recursive)
+        .map_err(|error| error.to_string())?;
+    Ok(watcher)
+}
+
+impl<W> ProjectResourceWatcher<W> {
+    fn with_source(
         store: Arc<ProjectStore>,
         account_sink: Arc<AccountEventSink>,
         debounce: Duration,
-        config: notify::Config,
+        subscribe: impl FnOnce(&Path, Events) -> Result<W, String>,
     ) -> Result<Self, String> {
         let projects_dir = store.paths().projects_dir();
         std::fs::create_dir_all(&projects_dir).map_err(|error| error.to_string())?;
@@ -43,8 +76,11 @@ impl<W: Watcher> ProjectResourceWatcher<W> {
         let delivered = tokio::sync::broadcast::Sender::new(64);
         #[cfg(test)]
         let observed = delivered.clone();
-        let mut watcher = W::new(
-            move |event: notify::Result<notify::Event>| {
+        let watcher = subscribe(&projects_dir, tx)?;
+
+        let task = tokio::spawn(async move {
+            let collect = |event: notify::Result<notify::Event>,
+                           projects: &mut BTreeSet<ProjectId>| {
                 #[cfg(test)]
                 if let Ok(event) = &event {
                     // Reading the manifest before CAS can emit ACCESS_OPEN on Linux.
@@ -52,26 +88,18 @@ impl<W: Watcher> ProjectResourceWatcher<W> {
                         let _ = observed.send(event.clone());
                     }
                 }
-                let _ = tx.send(event);
-            },
-            config,
-        )
-        .map_err(|error| error.to_string())?;
-        watcher
-            .watch(&projects_dir, RecursiveMode::Recursive)
-            .map_err(|error| error.to_string())?;
-
-        let task = tokio::spawn(async move {
+                collect_projects(&projects_dir, event, projects);
+            };
             while let Some(first) = rx.recv().await {
                 let mut projects = BTreeSet::new();
-                collect_projects(&projects_dir, first, &mut projects);
+                collect(first, &mut projects);
                 let delay = tokio::time::sleep(debounce);
                 tokio::pin!(delay);
                 loop {
                     tokio::select! {
                         _ = &mut delay => break,
                         next = rx.recv() => match next {
-                            Some(event) => collect_projects(&projects_dir, event, &mut projects),
+                            Some(event) => collect(event, &mut projects),
                             None => return,
                         }
                     }
@@ -219,7 +247,10 @@ mod tests {
         let config = notify::Config::default();
         #[cfg(target_os = "macos")]
         let config = config.with_manual_polling().with_compare_contents(true);
-        FixtureWatcher::with_config(store, sink, debounce, config).unwrap()
+        FixtureWatcher::with_source(store, sink, debounce, |dir, events| {
+            register(dir, events, config)
+        })
+        .unwrap()
     }
 
     async fn wait_for_delivery(

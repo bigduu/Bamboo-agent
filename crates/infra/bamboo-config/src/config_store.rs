@@ -19,7 +19,9 @@ use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::Event;
+#[cfg(not(target_os = "macos"))]
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -2112,10 +2114,15 @@ where
     }
 }
 
+#[cfg(target_os = "macos")]
+type DirectoryWatch = Arc<macos::NativeWatch>;
+#[cfg(not(target_os = "macos"))]
+type DirectoryWatch = RecommendedWatcher;
+
 /// Debounced parent-directory watcher. Temp, lock, backup and quarantine files
 /// are filtered; callers map the returned canonical paths to section reloads.
 pub struct ConfigDirectoryWatcher {
-    _watcher: RecommendedWatcher,
+    _watcher: DirectoryWatch,
     changes: mpsc::Receiver<Vec<PathBuf>>,
     self_writes: SelfWriteMarkers,
 }
@@ -2140,12 +2147,30 @@ type SelfWriteMarkers = Arc<Mutex<HashMap<PathBuf, SelfWriteMarker>>>;
 impl ConfigDirectoryWatcher {
     pub fn watch(directory: impl AsRef<Path>, debounce: Duration) -> ConfigStoreResult<Self> {
         #[cfg(target_os = "macos")]
-        let mut reconciliation = macos::Reconciliation::new(directory.as_ref());
-        let (raw_tx, raw_rx) = mpsc::channel::<notify::Result<Event>>();
-        let mut watcher = notify::recommended_watcher(move |event| {
-            let _ = raw_tx.send(event);
-        })?;
-        watcher.watch(directory.as_ref(), RecursiveMode::NonRecursive)?;
+        let register = macos::NativeWatch::start;
+        #[cfg(not(target_os = "macos"))]
+        let register = |directory: &Path, raw_tx: mpsc::Sender<notify::Result<Event>>| {
+            let mut watcher = notify::recommended_watcher(move |event| {
+                let _ = raw_tx.send(event);
+            })?;
+            watcher.watch(directory, RecursiveMode::NonRecursive)?;
+            Ok(watcher)
+        };
+        Self::watch_with(directory.as_ref(), debounce, register)
+    }
+
+    fn watch_with(
+        directory: &Path,
+        debounce: Duration,
+        register: impl FnOnce(
+            &Path,
+            mpsc::Sender<notify::Result<Event>>,
+        ) -> ConfigStoreResult<DirectoryWatch>,
+    ) -> ConfigStoreResult<Self> {
+        #[cfg(target_os = "macos")]
+        let mut reconciliation = macos::Reconciliation::new(directory);
+        let (raw_tx, raw_rx) = mpsc::channel();
+        let watcher = register(directory, raw_tx)?;
 
         let (changes_tx, changes) = mpsc::channel();
         let self_writes: SelfWriteMarkers = Arc::new(Mutex::new(HashMap::new()));
@@ -4923,9 +4948,11 @@ mod tests {
         let root = dir.path().canonicalize().unwrap();
         let path = root.join("providers.json");
         std::fs::write(&path, b"old").unwrap();
-        let mut watcher = ConfigDirectoryWatcher::watch(&root, Duration::from_millis(50)).unwrap();
-        // Keep the receiver alive but prevent FSEvents from delivering any edits.
-        watcher._watcher.unwatch(&root).unwrap();
+        let watcher =
+            ConfigDirectoryWatcher::watch_with(&root, Duration::from_millis(50), |_, events| {
+                Ok(macos::NativeWatch::silent(events))
+            })
+            .unwrap();
         let receive = || watcher.recv_timeout(Duration::from_secs(2)).unwrap();
 
         let temp = root.join(".provider.tmp");
