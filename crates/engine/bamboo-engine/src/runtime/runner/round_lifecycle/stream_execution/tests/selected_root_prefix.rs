@@ -17,6 +17,7 @@ fn project(
     root: &mut Session,
     config: &crate::runtime::config::AgentLoopConfig,
     tools: &[ToolSchema],
+    mode: CapabilityLoadingMode,
     native: Option<ProviderProtocol>,
 ) -> (ModelContextEvent, Message) {
     let mut prepared = workspace_prepared_context();
@@ -28,7 +29,7 @@ fn project(
         tools,
         tools,
         "test-model",
-        CapabilityLoadingMode::StickyFallback,
+        mode,
         native,
         false,
         None,
@@ -56,26 +57,27 @@ fn project(
 }
 
 #[test]
-fn repeated_tool_surface_keeps_selected_guidance_stable_only_in_chat() {
+fn repeated_sticky_tool_surface_keeps_selected_root_guidance_stable() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let (mut root, config) = selected();
     let tools = [
         provider_visible_schema("Read", "read", serde_json::json!({})),
         provider_visible_schema("session_loop", "loop", serde_json::json!({})),
     ];
-    let (first, sent) = project(&mut root, &config, &tools, None);
+    let mode = CapabilityLoadingMode::StickyFallback;
+    let (first, sent) = project(&mut root, &config, &tools, mode, None);
     let stamp = format!("event_id: {}\nprefix_epoch: {}\n", first.id, first.epoch);
     assert!(first.rendered_text.contains(&stamp));
     let stored = serde_json::to_string(&root).unwrap();
     let mut resumed: Session = serde_json::from_str(&stored).unwrap();
     // An identical user-authored string must remain ordinary input.
     resumed.add_message(Message::user(&first.rendered_text));
-    let (same, again) = project(&mut resumed, &config, &tools, None);
+    let (same, again) = project(&mut resumed, &config, &tools, mode, None);
     assert_eq!(first, same);
     assert_eq!(sent.content, again.content);
     let native_epoch = resumed.provider_transcript.epoch();
-    let (wake, _) = project(&mut resumed, &config, &tools[..1], None);
-    let (next, repeated) = project(&mut resumed, &config, &tools, None);
+    let (wake, _) = project(&mut resumed, &config, &tools[..1], mode, None);
+    let (next, repeated) = project(&mut resumed, &config, &tools, mode, None);
     assert!(first.epoch < wake.epoch && wake.epoch < next.epoch);
     assert!(resumed.provider_transcript.epoch() > native_epoch);
     assert_ne!(first.id, next.id);
@@ -107,7 +109,10 @@ fn nonstandard_or_managed_guidance_keeps_its_durable_rendering() {
     }
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     for case in [
-        "native",
+        "explicit_native",
+        "progressive",
+        "legacy",
+        "other_family",
         "ultra",
         "supervisor",
         "worker",
@@ -115,9 +120,13 @@ fn nonstandard_or_managed_guidance_keeps_its_durable_rendering() {
         "handoff",
     ] {
         let (mut root, mut config) = selected();
+        let mut mode = CapabilityLoadingMode::StickyFallback;
         let mut native = None;
         match case {
-            "native" => native = Some(ProviderProtocol::OpenAiResponsesV1),
+            "explicit_native" => native = Some(ProviderProtocol::OpenAiResponsesV1),
+            "progressive" => mode = CapabilityLoadingMode::Progressive,
+            "legacy" => mode = CapabilityLoadingMode::LegacyFullCatalog,
+            "other_family" => config.provider_type = Some("anthropic".into()),
             "ultra" => root.set_root_orchestration_only(true).unwrap(),
             "supervisor" => {
                 root = Session::new(DEFAULT_SUPERVISOR_SESSION_ID, "test-model");
@@ -135,7 +144,7 @@ fn nonstandard_or_managed_guidance_keeps_its_durable_rendering() {
             }
             _ => unreachable!(),
         }
-        let (event, sent) = project(&mut root, &config, &[], native);
+        let (event, sent) = project(&mut root, &config, &[], mode, native);
         assert_eq!(sent.content, event.rendered_text, "{case}");
     }
 }
@@ -144,7 +153,8 @@ fn nonstandard_or_managed_guidance_keeps_its_durable_rendering() {
 fn only_an_exact_initial_unanchored_event_is_eligible() {
     let _env_lock = isolate_prompt_safe_env_cache_blocking();
     let (mut root, config) = selected();
-    let (seed, _) = project(&mut root, &config, &[], None);
+    let mode = CapabilityLoadingMode::StickyFallback;
+    let (seed, _) = project(&mut root, &config, &[], mode, None);
     for case in ["legacy", "anchored", "revision", "digest", "identity"] {
         let mut restored = root.clone();
         let event = restored
@@ -167,7 +177,7 @@ fn only_an_exact_initial_unanchored_event_is_eligible() {
             _ => unreachable!(),
         }
         let expected = event.clone();
-        let (after, sent) = project(&mut restored, &config, &[], None);
+        let (after, sent) = project(&mut restored, &config, &[], mode, None);
         assert_eq!(after, expected, "{case}");
         assert_eq!(sent.content, expected.rendered_text, "{case}");
     }
