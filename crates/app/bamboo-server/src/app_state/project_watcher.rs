@@ -43,19 +43,24 @@ impl ProjectResourceWatcher {
         });
         #[cfg(not(target_os = "macos"))]
         Self::with_source(store, account_sink, debounce, |root, events| {
-            register::<RecommendedWatcher>(root, events, notify::Config::default())
+            register::<RecommendedWatcher>(root, forward(events), notify::Config::default())
         })
     }
 }
 
-fn register<W: Watcher>(root: &Path, tx: Events, config: notify::Config) -> Result<W, String> {
-    let mut watcher = W::new(
-        move |event| {
-            let _ = tx.send(event);
-        },
-        config,
-    )
-    .map_err(|error| error.to_string())?;
+#[cfg(any(test, not(target_os = "macos")))]
+fn forward(tx: Events) -> impl notify::EventHandler {
+    move |event| {
+        let _ = tx.send(event);
+    }
+}
+
+fn register<W: Watcher>(
+    root: &Path,
+    handler: impl notify::EventHandler,
+    config: notify::Config,
+) -> Result<W, String> {
+    let mut watcher = W::new(handler, config).map_err(|error| error.to_string())?;
     watcher
         .watch(root, RecursiveMode::Recursive)
         .map_err(|error| error.to_string())?;
@@ -248,7 +253,7 @@ mod tests {
         #[cfg(target_os = "macos")]
         let config = config.with_manual_polling().with_compare_contents(true);
         FixtureWatcher::with_source(store, sink, debounce, |dir, events| {
-            register(dir, events, config)
+            register(dir, forward(events), config)
         })
         .unwrap()
     }

@@ -24,6 +24,13 @@ updates use revision/ETag compare-and-swap. The opaque ID, not the display name,
 is the directory component, so renaming a Project does not move its resources.
 Archived Projects keep their sessions and resources.
 
+On macOS, Bamboo can serve requests while the system registers the Project
+directory with FSEvents. During registration Bamboo compares metadata in the
+shared resource directories every 500 ms and once more when registration
+succeeds. It retries failed registrations in the background. Both sources
+use the same revision checks and publish changes through `ProjectUpdated`.
+The temporary scan skips Project state, manifests and symlink targets.
+
 ## Project and Workspace
 
 Every new active Project has one canonical `project_path`: the user's source

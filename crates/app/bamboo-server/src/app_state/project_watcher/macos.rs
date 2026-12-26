@@ -3,15 +3,108 @@
 //! touches native handles, and neither worker owns the store or event sink.
 
 use super::{project_for_resource_path, Events};
-use notify::{Event, EventKind};
+use notify::{Event, EventHandler, EventKind};
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use walkdir::WalkDir;
 
 const INTERVAL: Duration = Duration::from_millis(500);
+
+type Stamp = (u64, u64, i64, i64, u64);
+
+fn stamp(meta: &std::fs::Metadata) -> Stamp {
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+        meta.len(),
+    )
+}
+
+// Native callbacks can start before watch() returns, or arrive long after
+// the last scan. Merge both sources until handoff. Suppress a delayed echo
+// only if the observed file identity still matches that exact scan.
+#[derive(Default)]
+struct Handoff {
+    live: bool,
+    pending: BTreeSet<PathBuf>,
+    scanned: BTreeMap<PathBuf, Option<Stamp>>,
+}
+
+#[derive(Clone)]
+pub(super) struct Native {
+    events: Events,
+    handoff: Arc<Mutex<Handoff>>,
+}
+
+impl Native {
+    fn new(events: Events) -> Self {
+        Self {
+            events,
+            handoff: Arc::default(),
+        }
+    }
+
+    fn publish(
+        &self,
+        mut changed: BTreeSet<PathBuf>,
+        current: &BTreeMap<PathBuf, Stamp>,
+        bound: bool,
+    ) {
+        let mut state = self.handoff.lock().unwrap();
+        for path in &changed {
+            state
+                .scanned
+                .insert(path.clone(), current.get(path).copied());
+        }
+        // A callback for a path already reported by an earlier scan may
+        // arrive in this batch. A newer edit always survives this check.
+        for path in std::mem::take(&mut state.pending) {
+            if !state.echo(&path) {
+                changed.insert(path);
+            }
+        }
+        state.live = bound;
+        if !changed.is_empty() {
+            let mut event = Event::new(EventKind::Any);
+            event.paths.extend(changed);
+            let _ = self.events.send(Ok(event));
+        }
+    }
+}
+
+impl Handoff {
+    fn echo(&mut self, path: &Path) -> bool {
+        let Some(previous) = self.scanned.remove(path) else {
+            return false;
+        };
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => previous == Some(stamp(&meta)),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound && previous.is_none(),
+        }
+    }
+}
+
+impl EventHandler for Native {
+    fn handle_event(&mut self, mut event: notify::Result<Event>) {
+        if let Ok(event) = &mut event {
+            let mut state = self.handoff.lock().unwrap();
+            if !state.live {
+                state.pending.extend(event.paths.drain(..));
+                return;
+            }
+            event.paths.retain(|path| !state.echo(path));
+            if event.paths.is_empty() {
+                return;
+            }
+        }
+        let _ = self.events.send(event);
+    }
+}
 
 pub struct Registration {
     _stop: mpsc::Sender<()>,
@@ -21,7 +114,7 @@ impl Registration {
     pub(super) fn start<W: 'static>(
         root: &Path,
         events: Events,
-        register: impl Fn(&Path, Events) -> Result<W, String> + Send + 'static,
+        register: impl Fn(&Path, Native) -> Result<W, String> + Send + 'static,
     ) -> Result<Self, String> {
         // Remember namespace names so removing a whole namespace before
         // the first background scan is observable too. Never traverse the
@@ -33,7 +126,8 @@ impl Registration {
         let (stop, stopped) = mpsc::channel();
         let (ready, pending) = mpsc::channel();
         let dir = root.to_owned();
-        let tx = events.clone();
+        let source = Native::new(events);
+        let tx = source.clone();
         std::thread::Builder::new()
             .name("bamboo-project-watch".into())
             .spawn(move || loop {
@@ -59,7 +153,7 @@ impl Registration {
         let dir = root.to_owned();
         std::thread::Builder::new()
             .name("bamboo-project-catch-up".into())
-            .spawn(move || reconcile(&dir, events, pending, since, namespaces))
+            .spawn(move || reconcile(&dir, source, pending, since, namespaces))
             .map_err(|e| e.to_string())?;
         Ok(Self { _stop: stop })
     }
@@ -85,7 +179,7 @@ fn resources(root: &Path, depth: usize) -> impl Iterator<Item = (PathBuf, std::f
 
 fn reconcile(
     root: &Path,
-    events: Events,
+    source: Native,
     ready: mpsc::Receiver<()>,
     since: Duration,
     mut namespaces: BTreeSet<PathBuf>,
@@ -99,17 +193,17 @@ fn reconcile(
             Err(mpsc::RecvTimeoutError::Timeout) => false,
             Err(mpsc::RecvTimeoutError::Disconnected) => return,
         };
-        if events.is_closed() {
+        if source.events.is_closed() {
             return;
         }
         let mut changed = BTreeSet::new();
         let mut current = BTreeMap::new();
         for (path, meta) in resources(root, usize::MAX) {
-            if events.is_closed() {
+            if source.events.is_closed() {
                 return;
             }
             let ctime = (meta.ctime(), meta.ctime_nsec());
-            let stamp = (meta.dev(), meta.ino(), ctime);
+            let stamp = stamp(&meta);
             // ctime includes atomic replacements, including files whose
             // mtime was preserved. A deletion changes its parent directory.
             let updated = match &previous {
@@ -130,13 +224,7 @@ fn reconcile(
                     .filter(|p| !current.contains_key(p)),
             );
         }
-        if !changed.is_empty() {
-            let mut event = Event::new(EventKind::Any);
-            event.paths.extend(changed);
-            if events.send(Ok(event)).is_err() {
-                return;
-            }
-        }
+        source.publish(changed, &current, bound);
         if bound {
             return;
         }
@@ -216,6 +304,35 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_native_events_and_scans_publish_once_without_hiding_a_later_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, "first").unwrap();
+        let current = BTreeMap::from([(path.clone(), stamp(&path.metadata().unwrap()))]);
+        let event = || Ok(Event::new(EventKind::Any).add_path(path.clone()));
+        for early in [true, false] {
+            let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut source = Native::new(events);
+            if early {
+                source.handle_event(event());
+            }
+            source.publish(BTreeSet::from([path.clone()]), &current, true);
+            if !early {
+                source.handle_event(event());
+            }
+            assert_eq!(rx.try_recv().unwrap().unwrap().paths, vec![path.clone()]);
+            assert!(rx.try_recv().is_err());
+        }
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut source = Native::new(events);
+        source.publish(BTreeSet::from([path.clone()]), &current, true);
+        rx.try_recv().unwrap().unwrap();
+        std::fs::write(&path, "second").unwrap();
+        source.handle_event(event());
+        assert_eq!(rx.try_recv().unwrap().unwrap().paths, vec![path]);
+    }
+
+    #[test]
     fn handoff_compares_the_last_gap_and_ignores_unrelated_paths() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -232,7 +349,7 @@ mod tests {
         std::fs::create_dir_all(home.join("state")).unwrap();
         std::fs::write(home.join("state/cache"), "ignore").unwrap();
         send.send(()).unwrap();
-        reconcile(root, events, ready, since, namespaces);
+        reconcile(root, Native::new(events), ready, since, namespaces);
         assert_eq!(rx.try_recv().unwrap().unwrap().paths, vec![path]);
         assert!(rx.try_recv().is_err());
     }
