@@ -1113,14 +1113,8 @@ fn prior_team_after_planning_fits_the_existing_advisory_budget() {
     assert_eq!(note.matches(copy).count(), 1);
     assert!(note.contains("unassigned #2") && note.contains("Keep #1 with its owner."));
     assert!(note.contains("scope and capacity") && note.contains("Avoid rereads."));
-    assert!(
-        note.contains("target + message only") && note.contains("SubAgent chat"),
-        "{note}"
-    );
-    let offered: Vec<_> = note
-        .split_ascii_whitespace()
-        .filter_map(|part| part.strip_prefix("target="))
-        .collect();
+    assert!(note.contains("SubAgent chat"), "{note}");
+    let offered = quoted_targets(&note, "implementer");
     assert_eq!(
         offered,
         ["prior/0000000000000001", "prior/0000000000000002"]
@@ -1128,6 +1122,18 @@ fn prior_team_after_planning_fits_the_existing_advisory_budget() {
     assert!(hint(&parent, &cfg, &tools[..1]).is_none());
     parent.messages.last_mut().unwrap().tool_success = Some(false);
     assert!(!hint(&parent, &cfg, &tools).unwrap().contains("prior/"));
+}
+
+fn quoted_targets<'a>(guide: &'a str, role: &str) -> Vec<&'a str> {
+    guide
+        .lines()
+        .skip(1)
+        .map(|line| {
+            let (label, value) = line.split_once(' ').unwrap();
+            assert_eq!(label, role);
+            value.strip_prefix('"').unwrap().strip_suffix('"').unwrap()
+        })
+        .collect()
 }
 
 #[test]
@@ -1149,13 +1155,13 @@ fn prior_team_is_request_local_and_needs_a_callable_chat_route() {
         let _ = facts(&view);
         view.routes.unwrap().content
     };
-    assert!(hint(&session, &config, &tools).contains("worker target=west"));
-    assert!(!hint(&session, &config, &[]).contains("worker target=west"));
+    assert!(hint(&session, &config, &tools).contains("worker \"west\""));
+    assert!(!hint(&session, &config, &[]).contains("west"));
     config.permission_mode = Some(PermissionMode::Plan);
-    assert!(!hint(&session, &config, &tools).contains("worker target=west"));
+    assert!(!hint(&session, &config, &tools).contains("west"));
     config.permission_mode = None;
     session.add_message(Message::assistant("working", None));
-    assert!(!hint(&session, &config, &tools).contains("worker target=west"));
+    assert!(!hint(&session, &config, &tools).contains("west"));
 }
 
 // ACP's first and subsequent wire tool sets for an ordinary team.
@@ -1244,11 +1250,12 @@ fn prior_team_preserves_two_targets_with_board_and_discovery_guidance() {
         // distinct copyable targets in launch order and the follow-up shape.
         let (guide, roster) = text.split_once("Prior reusable_targets").unwrap();
         assert!(!guide.contains("target="), "{text}");
-        assert!(roster.contains("target + message only"), "{text}");
-        let offered: Vec<_> = roster
-            .split_ascii_whitespace()
-            .filter_map(|item| item.strip_prefix("target="))
-            .collect();
+        assert!(targets.iter().all(|id| !guide.contains(*id)), "{text}");
+        assert!(
+            roster.contains("Copy target as-is + message only"),
+            "{text}"
+        );
+        let offered = quoted_targets(roster, "explorer");
         assert_eq!(offered, targets);
     }
 }
