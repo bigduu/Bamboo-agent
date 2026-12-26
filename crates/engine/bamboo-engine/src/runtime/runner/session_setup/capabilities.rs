@@ -450,6 +450,7 @@ pub(crate) struct SessionGuidance {
     pub routes: Option<ContextBlock>,
     pub project: Option<ContextBlock>,
     pub team_chat_callable: bool,
+    pub root_task_visible: bool,
 }
 
 /// Current routes stay out of the durable ledger and all persisted grants.
@@ -581,6 +582,7 @@ pub(crate) fn guidance(
     }
     SessionGuidance {
         team_chat_callable,
+        root_task_visible: routes.policy.role == SessionRole::Root && facts.get("Task").is_some(),
         project: routes.project_guidance(),
         routes: Some(ContextBlock::new(
             if supervisor {
