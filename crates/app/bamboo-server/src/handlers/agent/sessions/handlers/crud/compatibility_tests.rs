@@ -78,6 +78,57 @@ async fn pair(home: &Path, id: &str) -> (Vec<u8>, Vec<u8>) {
 }
 
 #[actix_web::test]
+async fn discoverable_tools_changes_update_the_response_storage_and_cache() {
+    use actix_web::http::Method;
+    use bamboo_tools::exposure::activated_discoverable_tools;
+
+    let (_home, state, _) = state().await;
+    let id = "tools";
+    state
+        .storage
+        .save_session(&Session::new(id, "test-model"))
+        .await
+        .unwrap();
+    let app = test::init_service(
+        App::new()
+            .app_data(state.clone())
+            .configure(crate::configure_routes),
+    )
+    .await;
+
+    for (method, tools, expected) in [
+        (
+            Method::POST,
+            json!(["WebFetch", "Sleep", "Sleep"]),
+            json!(["Sleep", "WebFetch"]),
+        ),
+        (Method::DELETE, json!(["Sleep"]), json!(["WebFetch"])),
+    ] {
+        let before = chrono::Utc::now();
+        let response = test::call_service(
+            &app,
+            test::TestRequest::default()
+                .method(method)
+                .uri("/api/v1/sessions/tools/discoverable-tools")
+                .set_json(json!({"tools": tools}))
+                .to_request(),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = test::read_body_json(response).await;
+        assert_eq!(body, json!({"session_id": id, "activated": expected}));
+
+        let saved = state.storage.load_session(id).await.unwrap().unwrap();
+        let cached = state.sessions.get(id).unwrap().read();
+        assert!(saved.updated_at >= before);
+        assert_eq!(cached.updated_at, saved.updated_at);
+        for version in [&saved, &*cached] {
+            assert_eq!(json!(activated_discoverable_tools(version)), expected);
+        }
+    }
+}
+
+#[actix_web::test]
 async fn session_activity_http_projects_persisted_waits_without_runtime_details() {
     use bamboo_domain::{AgentRuntimeState, AgentStatusState, WaitingForBashState};
 
