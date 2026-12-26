@@ -1065,6 +1065,21 @@ fn prior_team_after_planning_fits_the_existing_advisory_budget() {
             role: "implementer",
         });
     }
+    // The longest allowed role must leave two complete, independently
+    // copyable targets in both guides. The first guide can fit a third.
+    let first = guidance(
+        &parent,
+        &cfg,
+        &tools,
+        &tools,
+        CapabilityLoadingMode::StickyFallback,
+    );
+    facts(&first);
+    let initial = first.routes.unwrap().content;
+    let copy = "If related, copy target as-is + message only";
+    let pair = "\nimplementer \"prior/0000000000000001\"\nimplementer \"prior/0000000000000002\"";
+    assert!(initial.contains(&format!("Prior reusable_targets by launch. {copy}{pair}")));
+    assert_eq!(initial.matches(copy).count(), 1);
     assert!(!hint(&parent, &cfg, &tools).unwrap().contains("prior/"));
     parent.add_message(Message::assistant(
         "",
@@ -1088,6 +1103,10 @@ fn prior_team_after_planning_fits_the_existing_advisory_budget() {
     let note = hint(&parent, &cfg, &tools).unwrap();
     assert!(reconsider_team(&parent, &mut schedule, &cfg.prior_team).is_none());
     assert!(note.len() <= 256 && !note.contains("private"), "{note}");
+    assert!(note.ends_with(&format!("By launch. {copy}{pair}")));
+    assert_eq!(note.matches(copy).count(), 1);
+    assert!(note.contains("unassigned #2") && note.contains("Keep #1 with its owner."));
+    assert!(note.contains("scope and capacity") && note.contains("Avoid rereads."));
     assert!(
         note.contains("target + message only") && note.contains("SubAgent chat"),
         "{note}"
