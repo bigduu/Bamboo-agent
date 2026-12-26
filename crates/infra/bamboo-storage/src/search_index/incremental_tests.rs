@@ -1265,3 +1265,176 @@ fn deletion_and_pruning_use_keyed_fts_access_among_unrelated_sessions() {
         126
     );
 }
+
+#[test]
+fn guarded_append_matches_full_sync_across_edits_visibility_and_reset() {
+    use bamboo_domain::{FunctionCall, ToolCall};
+
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("delta.db");
+    let reference = temp.path().join("full.db");
+    init_db(&path).unwrap();
+    init_db(&reference).unwrap();
+    let writer = append::Writer::default();
+    let actual = open_db(&path).unwrap();
+    let full = open_db(&reference).unwrap();
+    let mut sequence = 0;
+    let mut check = |session: &Session, skipped: usize| {
+        sequence += 1;
+        let revision = SearchSourceRevision {
+            path: temp.path().join("revision"),
+            expected: sequence.to_string(),
+        };
+        std::fs::write(&revision.path, &revision.expected).unwrap();
+        let changes = writer.upsert(&path, session, &revision).unwrap();
+        assert_eq!(writer.skipped(), skipped);
+        assert_eq!(
+            changes,
+            upsert_session_db(&reference, session, Some(&revision)).unwrap()
+        );
+        for table in [
+            "sessions_search",
+            "sessions_search_fts",
+            "session_messages_search",
+            "session_messages_search_fts",
+            "session_messages_current_search_fts",
+            "session_search_visibility",
+        ] {
+            let sql = format!("SELECT * FROM {table} ORDER BY 1, 2");
+            assert_eq!(rows(&actual, &sql), rows(&full, &sql), "{table}");
+        }
+        assert_eq!(
+            search_snapshot(&path, "quartz"),
+            search_snapshot(&reference, "quartz")
+        );
+    };
+
+    let mut session = fixture("append");
+    check(&session, 0);
+    session
+        .messages
+        .push(Message::assistant("quartz 搜索", None));
+    check(&session, 3);
+    session.messages[0].metadata = Some(serde_json::json!({"hidden_from_ui": true}));
+    session.title = "new title".into();
+    check(&session, 4);
+    session.messages[0].content.replace_range(0..1, "Q");
+    check(&session, 0);
+    session.messages[0].compressed = true;
+    check(&session, 0);
+    session.messages[0].role = Role::Assistant;
+    check(&session, 0);
+    session.messages[0].created_at += chrono::Duration::seconds(1);
+    check(&session, 0);
+    session.messages.swap(1, 2);
+    check(&session, 0);
+    session.messages.truncate(2);
+    check(&session, 0);
+    session
+        .messages
+        .push(Message::tool_result("late", "quartz result"));
+    check(&session, 2);
+    // The new call changes the artifact flag of an existing result.
+    session.messages.push(Message::assistant(
+        "call",
+        Some(vec![ToolCall {
+            id: "late".into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "session_history".into(),
+                arguments: r#"{"action":"search_current"}"#.into(),
+            },
+        }]),
+    ));
+    check(&session, 0);
+    session.messages.clear();
+    check(&session, 0);
+}
+
+#[test]
+fn guarded_append_invalidates_on_external_repairs_rollback_triggers_and_deletion() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("guard.db");
+    init_db(&path).unwrap();
+    let conn = open_db(&path).unwrap();
+    let writer = append::Writer::default();
+    let revision = SearchSourceRevision {
+        path: temp.path().join("revision"),
+        expected: "one".into(),
+    };
+    std::fs::write(&revision.path, &revision.expected).unwrap();
+    let mut session = fixture("guard");
+    let write = |session: &Session| writer.upsert(&path, session, &revision);
+    write(&session).unwrap();
+    write(&session).unwrap();
+    assert_eq!(writer.skipped(), 3);
+
+    conn.execute_batch(
+        "UPDATE session_messages_search SET content='bad' WHERE message_id='m0';
+         DELETE FROM session_messages_current_search_fts WHERE message_id='m1';
+         UPDATE session_messages_search_fts SET content='bad' WHERE message_id='m2';",
+    )
+    .unwrap();
+    let repaired = write(&session).unwrap();
+    assert_eq!(writer.skipped(), 0);
+    assert_eq!((repaired.messages, repaired.message_fts), (1, 2));
+    assert_identity_alignment(&conn);
+
+    session.messages.push(session.messages[0].clone());
+    assert!(write(&session).is_err());
+    session.messages.pop();
+    assert_eq!(write(&session).unwrap(), delta::Changes::default());
+    assert_eq!(writer.skipped(), 0);
+
+    // Fail *after* the append was classified, while inserting the suffix.
+    conn.execute_batch("CREATE UNIQUE INDEX unique_content ON session_messages_search(content)")
+        .unwrap();
+    write(&session).unwrap();
+    let suffix = Message::user(session.messages[0].content.clone());
+    session.messages.push(suffix);
+    assert!(write(&session).is_err());
+    assert_eq!(identity_rows(&conn).len(), 3);
+    session.messages[3].content = "retry".into();
+    assert_eq!(write(&session).unwrap().messages, 1);
+    assert_eq!(writer.skipped(), 0);
+    session.messages.pop();
+    write(&session).unwrap();
+    install_audit(&conn);
+    for _ in 0..2 {
+        write(&session).unwrap();
+        assert_eq!(writer.skipped(), 0);
+    }
+    delete_session_rows(&conn, &session.id).unwrap();
+    std::fs::write(&revision.path, "superseded").unwrap();
+    assert_eq!(write(&session).unwrap(), delta::Changes::default());
+    assert!(identity_rows(&conn).is_empty());
+    std::fs::remove_file(&revision.path).unwrap();
+    write(&session).unwrap();
+    assert!(identity_rows(&conn).is_empty());
+    std::fs::write(&revision.path, "one").unwrap();
+    assert_eq!(write(&session).unwrap().messages, 3);
+    assert_identity_alignment(&conn);
+}
+
+#[cfg(unix)]
+#[test]
+fn guarded_writer_reopens_after_database_replacement() {
+    let temp = TempDir::new().unwrap();
+    let path = temp.path().join("active");
+    std::fs::create_dir(&path).unwrap();
+    let db = path.join("search.db");
+    init_db(&db).unwrap();
+    let writer = append::Writer::default();
+    let revision = SearchSourceRevision {
+        path: temp.path().join("revision"),
+        expected: "one".into(),
+    };
+    std::fs::write(&revision.path, &revision.expected).unwrap();
+    let session = fixture("replace");
+    writer.upsert(&db, &session, &revision).unwrap();
+    std::fs::rename(&path, temp.path().join("old")).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    init_db(&db).unwrap();
+    assert_eq!(writer.upsert(&db, &session, &revision).unwrap().messages, 3);
+    assert_eq!(identity_rows(&open_db(&db).unwrap()).len(), 3);
+}
