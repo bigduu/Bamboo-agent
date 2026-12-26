@@ -626,6 +626,7 @@ and exercise scoring on synthetic messages without calling a provider.
 ```sh
 python3 -B -m unittest discover -s scripts/tests -p 'test_*benchmark.py'
 python3 -B docs/benchmarks/deepseek-2026-12-24/check.py
+python3 -B docs/benchmarks/deepseek-2026-12-26/check.py
 ```
 
 ### Delegation and cold startup
@@ -651,8 +652,8 @@ Solo reads both files directly. Team requires two workers and assigned reads.
 The [strict team runner](#paired-agent-team-runs) can also check worker answers.
 
 Startup uses ledger seeds starting at 11. Use identical build profiles.
-Without `--baseline`, it alternates the current binary's default and
-[background installation](../guides/PLUGINS.md) settings. Adding a previous
+Without `--baseline` or `--with-installed`, the runner alternates between
+the default and [background installation](../guides/PLUGINS.md). Adding a previous
 binary covers all six orderings of three arms in six inputs, for 18 launches.
 This is cold application state. Disk, DNS and provider caches can remain warm.
 `first_request_s` measures launch to the first local meter reservation,
@@ -660,6 +661,75 @@ including service initialization and request preparation. `seconds` ends at
 CLI exit. A post-exit wait of up to 20 seconds to collect outstanding
 receipts is excluded. Exit 1 indicates a failed check or missing usage.
 An unverified route or effort stops the run with exit 2. Keep every row.
+
+### Release CLI startup
+
+We used one local release executable for all [18 launches](../benchmarks/deepseek-2026-12-26/startup.csv)
+on 2026-12-26. Bamboo [`925ed07f1`](https://github.com/bigduu/Bamboo-agent/commit/925ed07f1ebda24bb878b510affc58a4b74c2443)
+ran on an M1 Pro with 32 GB of memory and macOS 26.6.2. Other builds were
+running. The one-minute system load average was 166 at the start and 155 at
+the end. The binary ran from an external SSD with temporary data on the
+internal drive. Expect different times on an idle machine.
+
+Build the executable at the measured revision in a separate checkout.
+Use the [runner](../../scripts/paired_benchmark.py) from this tree with the
+provider environment above. The build used Rust 1.99.1 and the embedded
+frontend. The local binary reported `0.0.0` and had SHA-256
+`dc23aa6ae670b655855f38b150aacc10f93bc60ee92caa53d5a3cf91a259e5cd`.
+
+```sh
+# Run in the checkout of 925ed07f1
+BAMBOO_FRONTEND_BUILD_MODE=embedded cargo build --locked --release --bin bamboo -j 4
+# Run in the checkout with the new runner, pointing to the build above
+python3 -B scripts/paired_benchmark.py --scenario startup --with-installed \
+  --live --binary /path/to/build/target/release/bamboo --pairs 6 --output release.jsonl
+```
+
+On macOS, `--with-installed --pairs 6` runs each of the six orders once. Each
+input asks a single session to read two synthetic ledgers and calculate paid
+totals. The runner uses automatic permission mode, four Tokio worker threads
+and a restricted tool set. Each launch uses a new process. Default and
+background runs start with a fresh profile and identical provider and tool
+settings. The only override is `BAMBOO_PLUGIN_STARTUP=background`
+for the background arm. For the initialized default, the
+runner first starts `bamboo serve` on loopback, waits for both plugin
+registrations and manifests, and stops the server. The CLI reuses that
+profile. Setup also initializes local state. This comparison cannot isolate
+the cost of installing plugins alone.
+
+| Mode | First request of any kind | First task request (range) | CLI exit | Requests | Strict passes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Default, fresh | 34.07 s | 34.28 s (19.62–52.50) | 46.21 s | 25 | 5/6 |
+| Default, initialized | 7.88 s | 7.88 s (3.80–26.42) | 27.49 s | 15 | 6/6 |
+| Background, fresh | 18.55 s | 18.55 s (9.05–29.95) | 29.12 s | 12 | 6/6 |
+
+Times are medians from just before process launch. `task_request_s` ends
+when the local meter admits the first request with the user prompt and
+the `Read` tool. Earlier auxiliary calls do not stop this clock. We did
+not time the first response token. CLI exit includes model and tool work.
+Setup took a separate 27.40 s median (20.07–50.55). Adding setup to each
+initialized run before taking medians gives **42.01 s** to send the task
+and **61.94 s** to exit. Keep an initialized profile for repeated tasks.
+Creating one just for a single command did not save time at the median.
+
+Both alternatives sent the task sooner on five of six inputs. The median
+of the paired savings relative to fresh defaults was 23.21 s with an
+initialized profile and 20.33 s with background installation. Neither
+difference measures a change between releases. The [10-second budget](../guides/PLUGINS.md#automatic-installation-of-jiandu-and-nova)
+covers local services and initial plugin installation within startup.
+At the first task request, all six fresh defaults had registered Jiandu
+only. None of the six background starts had registered either plugin.
+All six initialized profiles showed Jiandu 0.10.2 and Nova 0.3.9 before
+launch, at the first task request and after exit.
+At exit, both plugins were registered in four fresh defaults and one
+background run. Registration alone does not prove a tool call would succeed.
+
+All 18 answers were exact. A successful read outside the fixture directory
+on default seed 14 failed the strict check. The runner exited 1. Keeping
+only the five fully passing blocks gives paired savings of 32.32 s and
+22.55 s respectively. All 52 requests matched OpenCode Go usage records
+for DeepSeek V4.1 Flash at low effort with no model swap. A separate
+three-run preflight used seed 99 and is excluded from the table.
 
 ### Cold-start results
 
