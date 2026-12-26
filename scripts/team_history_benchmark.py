@@ -33,7 +33,7 @@ def capture(args):
             sides[arm] = argparse.Namespace(binary=binary, url=args.url, model=args.model,
                                            latency=True, auto_review=True, timeout=180, limit=22)
             files[arm] = stack.enter_context((args.output / (arm + ".jsonl")).open("x"))
-            header = dict(schema="team-history-v1", model=args.model, seeds=args.seeds,
+            header = dict(schema="team-history-v2", model=args.model, seeds=args.seeds,
                           cases=CASES, jobs=2, timeout=180, limit=22, binary_sha256=fingerprint(binary))
             print(json.dumps(header), file=files[arm], flush=True)
         pool = stack.enter_context(ThreadPoolExecutor(2))

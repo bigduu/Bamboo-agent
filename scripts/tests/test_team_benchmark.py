@@ -119,6 +119,33 @@ class TeamBenchmark(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             history.reopen()
 
+    def test_history_restores_one_local_provider_but_starts_fresh_accounting(self):
+        def meter():
+            return Meter("https://provider.invalid", "test", "upstream-only", 1)
+
+        with bench.TrialHistory() as history:
+            first, second = meter(), meter()
+            with history.listen(first) as endpoint:
+                index = first.reserve()
+                first.finish(index)
+                self.assertEqual(len(first.calls), 1)
+            with history.listen(second) as restarted:
+                self.assertEqual(endpoint, restarted)
+                self.assertEqual(first.token, second.token)
+                self.assertNotEqual(second.token, second.key)
+                self.assertFalse(second.calls)
+                other = second.reserve()
+                self.assertIsNotNone(other)
+                second.finish(other)
+            self.assertEqual(len(first.calls), 1)
+        self.assertIsNone(history.token)
+        with self.assertRaises(RuntimeError), history.listen(meter()):
+            pass
+        with history:
+            third = meter()
+            with history.listen(third):
+                self.assertNotEqual(first.token, third.token)
+
     def test_launch_order_and_overlap_are_distinct(self):
         a, b = [dict(type="sub_agent_started", child_session_id=c) for c in "ab"]
         x, y = [dict(type="sub_agent_completed", child_session_id=c, status="completed") for c in "ab"]
@@ -498,6 +525,8 @@ class TeamBenchmark(unittest.TestCase):
                     for number in range(2):
                         # Keep the invalid first report in the old data directory.
                         source = FAKE.replace('"root"', f'"root-{number}"')
+                        if number:
+                            source = source.replace('data/"config.json"', 'data/"providers.json"')
                         if not number:
                             source = source.replace('"271" if', '"270" if')
                         old.write_text("#!" + sys.executable + "\n" + source)
@@ -507,6 +536,16 @@ class TeamBenchmark(unittest.TestCase):
                         )
                         self.assertEqual((row["previous_roots"], row["created_roots"]), (number, 1))
                         self.assertEqual(row["reports_verified"], bool(number))
+                        self.assertEqual(row["requests"], 3)
+                        if number == 0:
+                            # Mimic the native sidecar layout and ensure a restart
+                            # does not recreate legacy provider credentials.
+                            cfg = Path(history.home) / "data" / "config.json"
+                            saved = cfg.read_text()
+                            cfg.with_name("providers.json").write_text(saved)
+                            cfg.write_text("{}")
+                        else:
+                            self.assertEqual(cfg.read_text(), "{}")
                 old.write_text("#!" + sys.executable + "\n" + FAKE)
                 unproven = bench.trial(
                     old, "sum", 1, "test", Meter(env["BAMBOO_OPENAI_BASE_URL"], "test", "upstream-only", 4),

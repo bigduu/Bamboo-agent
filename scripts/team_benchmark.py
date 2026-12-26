@@ -4,7 +4,7 @@
 import argparse
 import csv
 from collections import Counter
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from datetime import datetime
 import hashlib
@@ -17,6 +17,7 @@ import signal
 import subprocess
 import tempfile
 import time
+from urllib.parse import urlsplit
 
 from team_evidence import (
     activation_replies, all_observed, diagnose, digest, evidence_counts, handoff, report_status,
@@ -465,16 +466,33 @@ class TrialHistory:
     def __enter__(self):
         self.directory = tempfile.TemporaryDirectory(prefix="bamboo-team-history-")
         self.home = self.directory.__enter__()
+        self.port = 0
+        self.token = None
         return self
 
     def __exit__(self, *info):
-        self.home = None
+        self.home = self.token = None
+        self.port = 0
         return self.directory.__exit__(*info)
 
     def reopen(self):
         if not self.home:
             raise RuntimeError("Trial history is closed")
         return nullcontext(self.home)
+
+    @contextmanager
+    def listen(self, meter):
+        # Native startup migrates providers and credentials out of config.json.
+        # Keep that provider intact across restarts. Fail before launching the
+        # CLI if another listener claimed the port between two processes.
+        if not self.home:
+            raise RuntimeError("Trial history is closed")
+        if self.token is not None:
+            meter.token = self.token
+        with meter.listen(port=self.port) as endpoint:
+            self.port = urlsplit(endpoint).port
+            self.token = meter.token
+            yield endpoint
 
 
 def trial(
@@ -510,7 +528,8 @@ def trial(
                     "标签只写在任务开头，不写入回执。审核员的回执冒号后只写逗号分隔的字母，不带等号或数值。")
     meter.root_prompt = prompt
     directory = history.reopen() if history is not None else tempfile.TemporaryDirectory(prefix="bamboo-team-")
-    with directory as temp, meter.listen() as endpoint:
+    listener = history.listen(meter) if history is not None else meter.listen()
+    with directory as temp, listener as endpoint:
         home = Path(temp).resolve()
         work, data, tmp = home / "work", home / "data", home / "tmp"
         previous = set()
@@ -555,7 +574,8 @@ def trial(
                 "max_admitted_per_root": 1 if kind == "limit" else 2,
             },
         }
-        (data / "config.json").write_text(json.dumps(config))
+        if history is None or not (data / "config.json").exists():
+            (data / "config.json").write_text(json.dumps(config))
         cmd = [
             exe,
             "-p",

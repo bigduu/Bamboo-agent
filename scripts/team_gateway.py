@@ -163,8 +163,10 @@ class Meter:
             self.observations[index] = replace(self.observations[index], **fields)
 
     @contextmanager
-    def listen(self):
-        with ThreadingHTTPServer(("127.0.0.1", 0), getattr(self, "handler", Handler)) as server:
+    def listen(self, *, port=0):
+        # Rebind the same loopback port for a persisted provider. Each trial
+        # still owns a different server, meter, pending set and request cap.
+        with ThreadingHTTPServer(("127.0.0.1", port), getattr(self, "handler", Handler)) as server:
             server.meter = self
             thread = threading.Thread(target=server.serve_forever, args=(0.05,), daemon=True)
             thread.start()
