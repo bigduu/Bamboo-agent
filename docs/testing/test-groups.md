@@ -1164,7 +1164,10 @@ visible in `raw_observed` versus `expected`. The proxy checks the final
 stream's codes and public answer against the transcript. The redelivery
 channel also requires the exact originally faulted notification in a later
 request, the same actor and notice ID, and an exact reply after a verified
-Read. On a retry with an exact reissue, `retained_original` records
+Read. When both frames were reissued, the unaffected sibling must match
+its entire original notification in a prior upstream request and have its
+own matching redelivery and receipt. On a retry with an exact reissue,
+`retained_original` records
 whether the original was also present at the proxy before fault injection.
 No raw prompts, drafts, receipt IDs or codes are saved in the exports.
 

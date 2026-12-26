@@ -61,6 +61,19 @@ class RecoveryTests(unittest.TestCase):
                             original=original, model_reply=text)
 
         self.assertEqual(check(), "redelivery")
+        probe = Probe("drop", "west.txt")
+        probe.root_turn([a])
+        self.assertEqual(probe.previous_notices, set())
+        probe.root_turn([copy])
+
+        def sibling(earlier, needs_repair=False):
+            return delivery(messages, [copy], "a", {"content": "proof"}, {}, {}, set(), needs_repair,
+                            original=digest(b["content"]), model_reply=raw, previous_notices=earlier)
+
+        self.assertEqual(sibling(probe.previous_notices), "redelivery")
+        self.assertIsNone(sibling(probe.previous_notices, needs_repair=True))
+        self.assertIsNone(sibling(set()))
+        self.assertIsNone(sibling({digest(a["content"][:-1])}))
         self.assertIsNone(check(original=None))
         self.assertIsNone(check(original=digest(b["content"])))
         self.assertIsNone(check(wire=dict(copy, content=copy["content"][:-1])))
@@ -69,6 +82,7 @@ class RecoveryTests(unittest.TestCase):
             self.assertIsNone(check(text=header + "\nfinal"))
         self.assertIsNone(check(text=raw + " extra"))
         copy["metadata"]["original_notice_id"] = "b"
+        self.assertIsNone(sibling(probe.previous_notices))
         self.assertIsNone(check())
         end["metadata"]["team_delivery"]["notice_ids"] = ["a", "a"]
         self.assertFalse(receipt_audit(messages, raw)["confirmed"])

@@ -229,6 +229,7 @@ class Probe:
         self.original = self.rerouted = self.actor = None
         self.timing = {}
         self.wire = []
+        self.previous_notices = set()
         self.review_seen = False
         self.previous = []
         self.masked = set()
@@ -297,6 +298,9 @@ class Probe:
 
     def root_turn(self, messages):
         # Kept in memory only, for checking the final model request against the saved transcript.
+        self.previous_notices.update(digest(m["content"]) for m in self.wire
+                                     if m.get("role") == "user" and isinstance(m.get("content"), str)
+                                     and NOTICE.match(m["content"]))
         self.wire = messages
         self.review_seen |= any("Team review status" in str(m.get("content", ""))
                                 for m in messages if m.get("role") in ("system", "user"))
@@ -361,7 +365,7 @@ class Probe:
                     channel = delivery(messages, self.wire, actor, reply, sub, receipts, self.after,
                                        self.fault in ("drop", "truncate") and name == self.target,
                                        original=self.original if self.fault_turns > 1 else None,
-                                       model_reply=self.raw_answer)
+                                       model_reply=self.raw_answer, previous_notices=self.previous_notices)
                     if channel:
                         delivered[name][actor] = channel
 
@@ -437,7 +441,8 @@ def receipt_audit(messages, raw, required_id=None):
                                  for m in messages))
 
 
-def delivery(messages, wire, actor, reply, sub, receipts, after, needs_repair, *, original=None, model_reply=""):
+def delivery(messages, wire, actor, reply, sub, receipts, after, needs_repair, *,
+             original=None, model_reply="", previous_notices=()):
     value = reply["content"].strip()
     notices = {m["content"] for m in wire if m.get("role") == "user" and isinstance(m.get("content"), str)}
     for msg in messages:
@@ -461,9 +466,11 @@ def delivery(messages, wire, actor, reply, sub, receipts, after, needs_repair, *
         if isinstance(raw, str) and raw.strip() == value:
             if text in notices:
                 return "notice"
-            # A second, separately delivered copy must be identical to the entire
-            # original notice that the proxy actually removed or truncated.
-            if (needs_repair and original == digest(text) and REISSUE + text in notices
+            # An unreadable ACK can cause the Host to replay both frames. Match
+            # the target against the actual injection and its sibling against
+            # a complete notification seen in a previous upstream request.
+            seen = original == digest(text) if needs_repair else digest(text) in previous_notices
+            if (seen and REISSUE + text in notices
                     and msg.get("id") and receipt_audit(messages, model_reply, msg["id"])["confirmed"] and any(
                         m.get("role") == "user" and m.get("content") == REISSUE + text
                         and (meta2 := m.get("metadata") or {}).get("runtime_kind") == "child_result_redelivery"
