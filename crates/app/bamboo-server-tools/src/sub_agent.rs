@@ -657,6 +657,8 @@ pub struct SubAgentTool {
     /// through launch/rollback. Two calls for the same child must not both
     /// observe an absent wait and later undo each other's registration.
     synchronous_launch_locks: SynchronousLaunchLocks,
+    /// Presentation only. Invocation checks the live caller independently.
+    child_catalog: bool,
     /// Per-run, read-only canonical Host path for a logical Worker Child.
     owned_tree_host: Option<(bamboo_subagent::executor::HostBridge, String, bool)>,
     forwarded_parent_work: bool,
@@ -676,6 +678,7 @@ impl SubAgentTool {
             resolver,
             catalog: None,
             synchronous_launch_locks: Arc::new(DashMap::new()),
+            child_catalog: false,
             owned_tree_host: None,
             forwarded_parent_work: false,
             parent_work_recheck: Arc::default(),
@@ -690,6 +693,12 @@ impl SubAgentTool {
         self
     }
 
+    /// Select the built-in Child catalog without changing the shared Host ports.
+    pub fn for_child_catalog(mut self) -> Self {
+        self.child_catalog = true;
+        self
+    }
+
     /// Bind only this run's active logical Child to the Host's canonical tree.
     pub fn with_owned_tree_host(
         mut self,
@@ -699,7 +708,7 @@ impl SubAgentTool {
     ) -> Self {
         self.owned_tree_host = Some((bridge, actor_id, forwarded_idle_drafts));
         self.parent_work_recheck = Arc::default();
-        self
+        self.for_child_catalog()
     }
 
     pub fn with_forwarded_parent_work(mut self, enabled: bool) -> Self {
@@ -764,10 +773,8 @@ pub fn subagent_tool_description() -> &'static str {
     facade::description()
 }
 
-/// The `SubAgent` parameters schema. Exposed standalone (mirroring
-/// [`subagent_tool_description`]) so a nested worker's SubAgent proxy advertises
-/// the IDENTICAL schema to its own LLM — no drift between the real tool and the
-/// proxy.
+/// Full Root parameters. Both local and Host-routed Child catalogs derive
+/// from this schema and omit only writable Root condition waits.
 pub fn subagent_parameters_schema() -> serde_json::Value {
     facade::parameters_schema()
 }
@@ -783,7 +790,14 @@ impl Tool for SubAgentTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
-        subagent_parameters_schema()
+        let mut schema = subagent_parameters_schema();
+        if self.child_catalog {
+            schema["properties"]
+                .as_object_mut()
+                .expect("SubAgent parameters have named properties")
+                .retain(|name, _| name != "until");
+        }
+        schema
     }
 
     async fn invoke(

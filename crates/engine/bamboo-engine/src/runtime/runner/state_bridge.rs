@@ -1358,7 +1358,7 @@ pub async fn refresh_turn_boundary_with_inbox(
 ) -> TurnBoundaryRefresh {
     refresh_turn_boundary_inner(
         session,
-        storage,
+        TurnRead::Storage(storage),
         persistence,
         inbox,
         None,
@@ -1377,7 +1377,7 @@ pub(crate) async fn refresh_turn_boundary_with_inbox_for_run(
 ) -> TurnBoundaryRefresh {
     refresh_turn_boundary_inner(
         session,
-        storage,
+        TurnRead::Storage(storage),
         persistence,
         inbox,
         active_run_id,
@@ -1439,19 +1439,20 @@ fn adopt_turn_controls(
     disk_permission_mode
 }
 
-/// Only a continuing, ordinary Root with a proven empty queue can advance
-/// straight to prompt preparation. Never cache this read across turns.
-pub(super) async fn observe_empty_root_turn(
+pub(super) struct RootTurnRefresh {
+    pub refresh: TurnBoundaryRefresh,
+    pub observation: crate::runtime::managers::lifecycle::InputObservation,
+    pub authority_checked: bool,
+}
+
+/// Only a continuing, ordinary Root may supply controls. A nonempty or
+/// uncertain Inbox still goes through regular admission and a fresh tool
+/// authority read after the checkpoint. Never reuse a read across turns.
+pub(super) async fn refresh_bound_root_turn(
     session: &mut Session,
     config: &crate::runtime::config::AgentLoopConfig,
     execution_id: &str,
-) -> Result<
-    Option<(
-        TurnBoundaryRefresh,
-        crate::runtime::managers::lifecycle::InputObservation,
-    )>,
-    AgentError,
-> {
+) -> Result<Option<RootTurnRefresh>, AgentError> {
     let (Some(storage), Some(persistence), Some(inbox)) =
         (&config.storage, &config.persistence, &config.session_inbox)
     else {
@@ -1460,8 +1461,8 @@ pub(super) async fn observe_empty_root_turn(
     if !ordinary_root_uses_tool_authority_proof(session) {
         return Ok(None);
     }
-    let Some(latest) = persistence
-        .observe_empty_root_turn(
+    let Some(controls) = persistence
+        .observe_root_turn_controls(
             session,
             storage,
             inbox.clone(),
@@ -1472,8 +1473,24 @@ pub(super) async fn observe_empty_root_turn(
     else {
         return Ok(None);
     };
-    if latest.pending_injected_messages().is_some() {
-        return Ok(None);
+    let latest = controls.session;
+    if !controls.inbox_empty || latest.has_pending_injected_messages() {
+        let mut observation = Default::default();
+        let refresh = refresh_turn_boundary_inner(
+            session,
+            TurnRead::Controls(latest),
+            Some(persistence),
+            Some(inbox),
+            config.guidance_active_run_id.as_deref(),
+            Some((execution_id, &mut observation)),
+            InboxAdmissionBoundary::ProviderTurn,
+        )
+        .await;
+        return Ok(Some(RootTurnRefresh {
+            refresh,
+            observation,
+            authority_checked: false,
+        }));
     }
     // Includes conversation readback. Do not adopt any metadata if the
     // conversation or the tool authority revision fails validation.
@@ -1485,7 +1502,16 @@ pub(super) async fn observe_empty_root_turn(
     let observation = crate::runtime::managers::lifecycle::InputObservation::projected(
         project_new_committed_inputs(&session.id, execution_id, &[]),
     );
-    Ok(Some((refresh, observation)))
+    Ok(Some(RootTurnRefresh {
+        refresh,
+        observation,
+        authority_checked: true,
+    }))
+}
+
+enum TurnRead<'a> {
+    Storage(Option<&'a Arc<dyn bamboo_agent_core::storage::Storage>>),
+    Controls(Box<Session>),
 }
 
 pub(crate) async fn refresh_turn_boundary_with_observation(
@@ -1503,7 +1529,7 @@ pub(crate) async fn refresh_turn_boundary_with_observation(
     let mut observation = crate::runtime::managers::lifecycle::InputObservation::default();
     let refresh = refresh_turn_boundary_inner(
         session,
-        storage,
+        TurnRead::Storage(storage),
         persistence,
         inbox,
         active_run_id,
@@ -1516,7 +1542,7 @@ pub(crate) async fn refresh_turn_boundary_with_observation(
 
 async fn refresh_turn_boundary_inner(
     session: &mut Session,
-    storage: Option<&Arc<dyn bamboo_agent_core::storage::Storage>>,
+    read: TurnRead<'_>,
     persistence: Option<&Arc<dyn bamboo_domain::RuntimeSessionPersistence>>,
     inbox: Option<&Arc<dyn SessionInboxPort>>,
     active_run_id: Option<&str>,
@@ -1527,8 +1553,9 @@ async fn refresh_turn_boundary_inner(
     boundary: InboxAdmissionBoundary,
 ) -> TurnBoundaryRefresh {
     let mut read_complete = true;
-    let latest = match storage {
-        Some(storage) => match storage.load_session(&session.id).await {
+    let latest = match read {
+        TurnRead::Controls(latest) => Some(*latest),
+        TurnRead::Storage(Some(storage)) => match storage.load_session(&session.id).await {
             Ok(latest) => latest,
             Err(error) => {
                 tracing::warn!(
@@ -1540,7 +1567,7 @@ async fn refresh_turn_boundary_inner(
                 None
             }
         },
-        None => None,
+        TurnRead::Storage(None) => None,
     };
     if let Err(error) = check_conversation_readback(session, latest.as_ref()) {
         return TurnBoundaryRefresh {
@@ -2268,6 +2295,9 @@ mod tests {
         }
     }
 
+    /// The control view can skip admission only on a proven empty Inbox with
+    /// no legacy source. The runner rechecks tool authority after admission.
+    /// The SDK path without an Inbox needs the full durable user history.
     #[tokio::test]
     async fn empty_turn_uses_only_its_bound_store_run_and_current_input() {
         use bamboo_domain::RuntimeSessionPersistence;
@@ -2293,38 +2323,101 @@ mod tests {
             .with_root_chat_prompt("Root system".into())
             .unwrap();
         deliver_interrupt_eligible(&inbox, &envelope).await;
-        assert!(observe_empty_root_turn(&mut root, &config, run)
+        assert!(binding
+            .persistence
+            .observe_empty_root_turn(&root, &storage, inbox.clone(), Some(run))
             .await
             .unwrap()
             .is_none());
-        let (refresh, input) = refresh_turn_boundary_with_observation(
-            &mut root,
-            Some(&storage),
-            Some(&binding.persistence),
-            Some(&inbox),
-            Some(run),
-            run,
-            InboxAdmissionBoundary::ProviderTurn,
-        )
-        .await;
-        assert_eq!(refresh.merged, 1);
-        assert!(input.new_inputs().is_some());
-        root.add_message(Message::assistant("live only", None));
-        let (refresh, empty) = observe_empty_root_turn(&mut root, &config, run)
+        let mut changed = next_conversation(&root);
+        let rejected = refresh_bound_root_turn(&mut changed, &config, run)
             .await
             .unwrap()
             .unwrap();
-        assert!(refresh.committed_messages.is_empty());
-        assert!(empty.is_successful_no_new_input());
+        assert!(rejected
+            .refresh
+            .admission_error
+            .unwrap()
+            .contains("session_conversation_changed"));
+        assert_eq!(inbox.inspect(&root.id).await.unwrap().pending, 1);
+        let turn = refresh_bound_root_turn(&mut root, &config, run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!turn.authority_checked, "recheck tools after admission");
+        assert_eq!(turn.refresh.merged, 1);
+        assert!(turn.observation.new_inputs().is_some());
+        assert!(inbox.was_admitted(&root.id, &envelope.id).await.unwrap());
+        let mut stale = root.clone();
+        stale
+            .runtime_metadata
+            .as_mut()
+            .unwrap()
+            .session_inbox_admission = None;
+        let empty = refresh_bound_root_turn(&mut stale, &config, run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(empty.authority_checked);
+        assert!(stale
+            .session_inbox_admission()
+            .unwrap()
+            .contains(&envelope.id));
+        root.add_message(Message::assistant("live only", None));
+        let empty = refresh_bound_root_turn(&mut root, &config, run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(empty.refresh.committed_messages.is_empty());
+        assert!(empty.observation.is_successful_no_new_input());
         assert_eq!(root.messages.last().unwrap().content, "live only");
+        assert!(
+            refresh_bound_root_turn(&mut next_conversation(&root), &config, run)
+                .await
+                .is_err()
+        );
+        let snapshot = binding
+            .persistence
+            .observe_empty_root_turn(&root, &storage, inbox.clone(), Some(run))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(snapshot
+            .messages
+            .iter()
+            .any(|m| m.id == envelope.id.as_str()));
+        assert!(snapshot.messages.iter().all(|m| m.content != "live only"));
+
+        // An initialized, empty Inbox can still have a legacy source. The
+        // control read must run migration and admit it exactly once.
+        let mut legacy = snapshot;
+        let pending = serde_json::json!({"content": "legacy turn input"});
+        let legacy_id = SessionMessageId::legacy(&root.id, 0, &pending);
+        legacy.set_pending_injected_messages(vec![pending]);
+        storage.save_runtime_state(&legacy).await.unwrap();
+        let migrated = refresh_bound_root_turn(&mut legacy, &config, run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!migrated.authority_checked);
+        assert_eq!(migrated.refresh.merged, 1);
+        assert!(!legacy.has_pending_injected_messages());
+        assert!(inbox.was_admitted(&root.id, &legacy_id).await.unwrap());
+        let next = refresh_bound_root_turn(&mut legacy, &config, run)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(next.authority_checked);
+        assert!(next.observation.is_successful_no_new_input());
+
         config.guidance_active_run_id = Some("other".into());
-        assert!(observe_empty_root_turn(&mut root, &config, run)
+        assert!(refresh_bound_root_turn(&mut root, &config, run)
             .await
             .unwrap()
             .is_none());
         config.guidance_active_run_id = Some(run.into());
         config.storage = Some(Arc::new(TestStorage::default()));
-        assert!(observe_empty_root_turn(&mut root, &config, run)
+        assert!(refresh_bound_root_turn(&mut root, &config, run)
             .await
             .unwrap()
             .is_none());
