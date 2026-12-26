@@ -402,6 +402,11 @@ mod tests {
 
         let rejected = test::call_service(&app, replace(1, " ")).await;
         assert_eq!(rejected.status(), StatusCode::BAD_REQUEST);
+        let rejected: serde_json::Value = test::read_body_json(rejected).await;
+        assert_eq!(
+            rejected["error"]["message"],
+            "Bad request: active credential 'env.TOKEN.value' is invalid; explicitly replace or clear it"
+        );
 
         let cleared = test::call_service(&app, replace(1, "")).await;
         assert_eq!(cleared.status(), StatusCode::OK);
