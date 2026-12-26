@@ -260,7 +260,7 @@ impl Registration {
         let since = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        let namespaces = resources(root, 2).map(|(path, _)| path).collect();
+        let namespaces = resource_paths(root, 2).collect();
         let (stop, stopped) = mpsc::channel();
         let (ready, pending) = mpsc::channel();
         let dir = root.to_owned();
@@ -305,7 +305,9 @@ impl Registration {
     }
 }
 
-fn resources(root: &Path, depth: usize) -> impl Iterator<Item = (PathBuf, std::fs::Metadata)> + '_ {
+// Registration needs names only. Fetch file identity and change time only
+// on the catch-up worker, which actually compares those values.
+fn resource_paths(root: &Path, depth: usize) -> impl Iterator<Item = PathBuf> + '_ {
     WalkDir::new(root)
         .follow_root_links(false)
         .max_depth(depth)
@@ -313,14 +315,9 @@ fn resources(root: &Path, depth: usize) -> impl Iterator<Item = (PathBuf, std::f
         .filter_entry(move |entry| {
             entry.depth() < 2 || project_for_resource_path(root, entry.path()).is_some()
         })
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            if entry.depth() < 2 {
-                return None;
-            }
-            let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
-            Some((entry.into_path(), metadata))
-        })
+        .filter_map(Result::ok)
+        .filter(|entry| entry.depth() >= 2)
+        .map(|entry| entry.into_path())
 }
 
 fn reconcile(
@@ -344,10 +341,21 @@ fn reconcile(
         }
         let mut changed = BTreeSet::new();
         let mut current = BTreeMap::new();
-        for (path, meta) in resources(root, usize::MAX) {
+        for path in resource_paths(root, usize::MAX) {
             if source.events.is_closed() {
                 return;
             }
+            let meta = match std::fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(error) => {
+                    // Enumeration alone can see a name we cannot stat. A
+                    // permission error is not evidence of a startup deletion.
+                    if error.kind() != std::io::ErrorKind::NotFound {
+                        namespaces.remove(&path);
+                    }
+                    continue;
+                }
+            };
             let ctime = (meta.ctime(), meta.ctime_nsec());
             let stamp = stamp(&meta);
             // ctime includes atomic replacements, including files whose
@@ -609,6 +617,30 @@ mod tests {
     }
 
     #[test]
+    fn startup_records_namespaces_without_descending_into_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let home = root.join("project-1");
+        let commands = home.join("commands");
+        let nested = commands.join("nested");
+        let settings = home.join("settings.json");
+        let file = nested.join("example.md");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(&file, "content").unwrap();
+        std::fs::write(&settings, "{}").unwrap();
+        std::fs::create_dir_all(home.join("state")).unwrap();
+        std::fs::write(home.join("state/ignored"), "ignored").unwrap();
+        assert_eq!(
+            resource_paths(root, 2).collect::<BTreeSet<_>>(),
+            BTreeSet::from([commands.clone(), settings.clone()])
+        );
+        assert_eq!(
+            resource_paths(root, usize::MAX).collect::<BTreeSet<_>>(),
+            BTreeSet::from([commands, settings, nested, file])
+        );
+    }
+
+    #[test]
     fn handoff_compares_the_last_gap_and_ignores_unrelated_paths() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -618,7 +650,7 @@ mod tests {
         std::fs::write(&path, "old").unwrap();
         let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (send, ready) = mpsc::channel();
-        let namespaces = resources(root, 2).map(|(p, _)| p).collect();
+        let namespaces = resource_paths(root, 2).collect();
         let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         std::fs::remove_file(&path).unwrap();
         std::fs::write(home.join("project.json"), "ignore").unwrap();
