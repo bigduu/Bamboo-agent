@@ -39,6 +39,18 @@ impl ToolTarget<'_> {
     }
 }
 
+// Match Playwright's Linux registry lookup without exposing the original
+// XDG directories as writable profile or scratch locations.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn linux_playwright_cache(
+    xdg: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    xdg.filter(|dir| !dir.as_os_str().is_empty())
+        .or_else(|| home.map(|dir| dir.join(".cache")))
+        .map(|dir| dir.join("ms-playwright"))
+}
+
 fn capacity() -> BrowserError {
     BrowserError::Unavailable(
         "isolated browser busy; close the active isolated instance or retry after idle retirement"
@@ -214,6 +226,25 @@ impl BrowserManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linux_browser_lookup_preserves_the_original_xdg_cache() {
+        let home = PathBuf::from("/home/test");
+        let xdg = PathBuf::from("/custom/cache");
+        for original in [Some(home.clone()), None] {
+            assert_eq!(
+                linux_playwright_cache(Some(xdg.clone()), original),
+                Some(xdg.join("ms-playwright"))
+            );
+        }
+        for original in [None, Some(PathBuf::new())] {
+            assert_eq!(
+                linux_playwright_cache(original, Some(home.clone())),
+                Some(home.join(".cache/ms-playwright"))
+            );
+        }
+        assert_eq!(linux_playwright_cache(None, None), None);
+    }
 
     #[cfg(unix)]
     #[tokio::test]

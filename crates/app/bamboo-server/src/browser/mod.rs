@@ -861,12 +861,12 @@ impl BrowserSession {
         if isolated && bounded.is_none() {
             // Resolve the executable cache before giving Chromium a private HOME.
             #[cfg(target_os = "linux")]
-            if std::env::var_os("PLAYWRIGHT_BROWSERS_PATH").is_none() {
-                if let Some(home) = std::env::home_dir() {
-                    command.env(
-                        "PLAYWRIGHT_BROWSERS_PATH",
-                        home.join(".cache/ms-playwright"),
-                    );
+            if std::env::var_os("PLAYWRIGHT_BROWSERS_PATH").is_none_or(|path| path.is_empty()) {
+                if let Some(cache) = isolated::linux_playwright_cache(
+                    std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from),
+                    std::env::home_dir(),
+                ) {
+                    command.env("PLAYWRIGHT_BROWSERS_PATH", cache);
                 }
             }
             for key in ["HOME", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME"] {
