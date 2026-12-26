@@ -6,12 +6,25 @@ use bamboo_config::EnvVarEntry;
 
 use super::{
     types::{
-        DeleteEnvVarQuery, EnvVarResponse, EnvVarsListResponse, ReplaceEnvVarsRequest,
+        DeleteEnvVarQuery, EnvVarInput, EnvVarResponse, EnvVarsListResponse, ReplaceEnvVarsRequest,
         UpsertEnvVarRequest,
     },
     validation::{check_duplicate_names, validate_env_var_name, validate_env_var_value},
 };
 use crate::handlers::settings::credential_action::CredentialAction;
+
+fn validate_env_input(entry: &EnvVarInput) -> Result<(), AppError> {
+    validate_env_var_name(&entry.name)?;
+    if let Some(value) = entry.value.as_deref() {
+        validate_env_var_value(value)?;
+        if bamboo_config::patch::is_masked_api_key(value) {
+            return Err(AppError::BadRequest(
+                "environment variable value must not be a mask".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone)]
 enum EnvSecretChange {
@@ -20,9 +33,7 @@ enum EnvSecretChange {
     Clear,
 }
 
-fn resolve_env_secret_change(
-    entry: &super::types::EnvVarInput,
-) -> Result<Option<EnvSecretChange>, AppError> {
+fn resolve_env_secret_change(entry: &EnvVarInput) -> Result<Option<EnvSecretChange>, AppError> {
     if !entry.secret {
         if entry.credential_change.is_some() {
             return Err(AppError::BadRequest(
@@ -132,15 +143,7 @@ pub async fn upsert_env_var(
     let req = payload.into_inner();
     let expected_revision = req.expected_revision;
     let req = req.entry;
-    validate_env_var_name(&req.name)?;
-    if let Some(value) = req.value.as_deref() {
-        validate_env_var_value(value)?;
-        if bamboo_config::patch::is_masked_api_key(value) {
-            return Err(AppError::BadRequest(
-                "environment variable value must not be a mask".to_string(),
-            ));
-        }
-    }
+    validate_env_input(&req)?;
     let secret_change = resolve_env_secret_change(&req)?;
     let name = req.name.clone();
 
@@ -240,15 +243,7 @@ pub async fn replace_env_vars(
     let names: Vec<&str> = req.entries.iter().map(|e| e.name.as_str()).collect();
     check_duplicate_names(&names)?;
     for entry in &req.entries {
-        validate_env_var_name(&entry.name)?;
-        if let Some(value) = entry.value.as_deref() {
-            validate_env_var_value(value)?;
-            if bamboo_config::patch::is_masked_api_key(value) {
-                return Err(AppError::BadRequest(
-                    "environment variable value must not be a mask".to_string(),
-                ));
-            }
-        }
+        validate_env_input(entry)?;
     }
     let requested_entries = req
         .entries
