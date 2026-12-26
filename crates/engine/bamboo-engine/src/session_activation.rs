@@ -223,6 +223,10 @@ pub trait SessionActivationSpawner: Send + Sync {
 pub(crate) enum ChildCompletionBoundary {
     Background,
     SiblingResult(DateTime<Utc>),
+    TargetedResult {
+        birth: DateTime<Utc>,
+        interrupt_generation: u64,
+    },
     ControlTransition,
 }
 
@@ -232,6 +236,9 @@ struct ActiveOwner {
     run_id: String,
     /// Set only by a real registration at its Session-bound execution entry.
     session_created_at: Option<DateTime<Utc>>,
+    /// Only a newly dispatched Inbox owner inherits its triggering generation.
+    /// The target's retry watermark can outlive that owner.
+    activation_generation: Option<u64>,
     finalizing: bool,
     registrations: usize,
     parked_update: Option<ParkedRootOwner>,
@@ -1421,12 +1428,24 @@ impl SessionActivationRouter {
         previous_fenced_run: Option<&str>,
     ) -> Option<String> {
         let mut states = self.states.lock().await;
-        let owner = states.get_mut(target_session_id)?.owner.as_mut()?;
+        let state = states.get_mut(target_session_id)?;
+        let owner = state.owner.as_mut()?;
         let requires_successor = match boundary {
             ChildCompletionBoundary::Background => false,
             ChildCompletionBoundary::ControlTransition => true,
             ChildCompletionBoundary::SiblingResult(birth) => {
                 owner.registrations == 0 || owner.session_created_at != Some(birth)
+            }
+            ChildCompletionBoundary::TargetedResult {
+                birth,
+                interrupt_generation,
+            } => {
+                owner.registrations == 0
+                    || owner.session_created_at != Some(birth)
+                    || owner.parked_update.is_some()
+                    || owner.delivery_sink.is_some()
+                    || state.latest_generation != interrupt_generation
+                    || owner.activation_generation != Some(interrupt_generation)
             }
         };
         owner.child_completions_need_successor |=
@@ -1642,6 +1661,7 @@ impl SessionActivationRouter {
             instance: Arc::new(()),
             run_id: run_id.to_string(),
             session_created_at: None,
+            activation_generation: None,
             finalizing: false,
             registrations: 0,
             parked_update: None,
@@ -1890,6 +1910,7 @@ impl SessionActivationRouter {
                             instance: Arc::new(()),
                             run_id: run_id.to_string(),
                             session_created_at: birth,
+                            activation_generation: None,
                             finalizing: false,
                             registrations: 1,
                             parked_update: None,
@@ -2003,6 +2024,7 @@ impl SessionActivationRouter {
                     instance: Arc::new(()),
                     run_id: run_id.to_string(),
                     session_created_at: None,
+                    activation_generation: None,
                     finalizing: true,
                     registrations: 0,
                     parked_update: None,
@@ -2479,6 +2501,7 @@ impl SessionActivationRouter {
                         instance: Arc::new(()),
                         run_id,
                         session_created_at: None,
+                        activation_generation: Some(generation),
                         finalizing: false,
                         registrations: 0,
                         parked_update: None,
@@ -2513,6 +2536,7 @@ impl SessionActivationRouter {
                     instance: Arc::new(()),
                     run_id,
                     session_created_at: None,
+                    activation_generation: None,
                     finalizing: false,
                     registrations: 0,
                     parked_update: None,

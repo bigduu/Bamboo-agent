@@ -2640,7 +2640,7 @@ impl ChildCompletionCoordinator {
             // A Root already reasoning on this All wait may consume the last
             // sealed result at a safe point. Each sibling must be admitted
             // or independently ready for that turn under this same wait.
-            let ordinary_all = tracked_wait
+            let ordinary_result = tracked_wait
                 && !guardian_control_changed
                 && parent.kind == SessionKind::Root
                 && parent.authority_identity.is_ordinary()
@@ -2652,10 +2652,12 @@ impl ChildCompletionCoordinator {
                     .as_ref()
                     .is_some_and(ordinary_child_replay_candidate)
                 && active_wait.as_ref().is_some_and(|wait| {
-                    wait.wait_for == ChildWaitPolicy::All
-                        && wait.child_session_ids.len() > 1
-                        && wait.provisional_deliveries.is_empty()
+                    wait.wait_for == ChildWaitPolicy::All && wait.provisional_deliveries.is_empty()
                 });
+            let ordinary_all = ordinary_result
+                && active_wait
+                    .as_ref()
+                    .is_some_and(|wait| wait.child_session_ids.len() > 1);
             let mut join_siblings = should_resume && ordinary_all;
             // Ticket draft publication has its own authority and side effects.
             let mut may_refresh = ordinary_all
@@ -2893,8 +2895,31 @@ impl ChildCompletionCoordinator {
                         .and_then(|value| value.strip_prefix("child_completion_after_run:"));
                     // Joining only allows a claim. Finalizing owners and owners
                     // without a matching lifetime still get successors.
-                    let boundary = if guardian_control_changed || (should_resume && !join_siblings)
+                    // An untracked sibling can interrupt a targeted wait. Only
+                    // its actual admission can let this active owner join.
+                    let interrupt = if should_resume
+                        && ordinary_result
+                        && !ordinary_all
+                        && previous_delivery.is_none()
+                        && replay.is_none()
+                        && completion.error.is_none()
+                        && child_final_response.is_some()
                     {
+                        self.targeted_wait_interrupt(
+                            &parent,
+                            loaded_child.as_ref(),
+                            completion.completed_at,
+                        )
+                        .await
+                    } else {
+                        None
+                    };
+                    let boundary = if let Some(interrupt_generation) = interrupt {
+                        ChildCompletionBoundary::TargetedResult {
+                            birth: parent.created_at,
+                            interrupt_generation,
+                        }
+                    } else if guardian_control_changed || (should_resume && !join_siblings) {
                         ChildCompletionBoundary::ControlTransition
                     } else if tracked_wait
                         && completion.source.is_some()
