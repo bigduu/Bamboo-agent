@@ -11,11 +11,18 @@ use crate::session_app::child_session::result_projection::{
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
+// Require the exact Host encoding, including spacing and unique keys. A
+// parsed Value alone cannot distinguish a duplicate key from the original.
+fn parse_host_json(raw: &str) -> Option<Value> {
+    let value = serde_json::from_str(raw).ok()?;
+    (serde_json::to_string(&value).ok()? == raw).then_some(value)
+}
+
 /// The receipt is Host framing *after* the single JSON line. A quoted Child
 /// answer, including a literal receipt or a newline, cannot supply it.
 fn has_read_receipt(suffix: &str, remaining: usize) -> Option<()> {
     let (raw, hint) = suffix.strip_prefix(READ_RECEIPT_PREFIX)?.split_once(". ")?;
-    let receipt: Value = serde_json::from_str(raw).ok()?;
+    let receipt = parse_host_json(raw)?;
     let mut expected = json!({"read_succeeded": true});
     if receipt["path_in_assignment"] == true {
         expected["path_in_assignment"] = json!(true);
@@ -28,10 +35,8 @@ fn has_read_receipt(suffix: &str, remaining: usize) -> Option<()> {
         expected["call_in_batch"] = json!(index);
         expected["batch_size"] = json!(size);
     }
-    (receipt == expected
-        && raw == receipt.to_string()
-        && hint.split("\n\n").next()? == read_guidance(&receipt, remaining))
-    .then_some(())
+    (receipt == expected && hint.split("\n\n").next()? == read_guidance(&receipt, remaining))
+        .then_some(())
 }
 
 pub(crate) fn compact_read_notice(parent: &Session, message: &Message) -> Option<String> {
@@ -59,7 +64,7 @@ pub(crate) fn compact_read_notice(parent: &Session, message: &Message) -> Option
     let (line, suffix) = payload.split_once("\n\n")?;
     let remaining = header.rsplit_once(' ')?.1.strip_suffix('.')?.parse().ok()?;
     has_read_receipt(suffix, remaining)?;
-    let mut result: Value = serde_json::from_str(line).ok()?;
+    let mut result = parse_host_json(line)?;
     let answer = result["child_text"].as_str()?;
     let host = &result["host_observation"];
     let source: ChildCompletionSource =
@@ -69,7 +74,6 @@ pub(crate) fn compact_read_notice(parent: &Session, message: &Message) -> Option
     // fields, missing optional keys and noncanonical JSON keep the full notice.
     if answer.trim().is_empty()
         || answer.len() > SHORT_ANSWER_BYTES
-        || line != result.to_string()
         || body.status != "completed"
         || body.result.is_some()
         || body.error.is_some()
@@ -126,4 +130,17 @@ pub(crate) fn compact_read_notice(parent: &Session, message: &Message) -> Option
     Some(format!(
         "{header}\n\nChild typed result:\n{result}\n\n{suffix}"
     ))
+}
+
+#[test]
+fn compact_child_notice_requires_exact_host_json() {
+    let receipt = json!({"read_succeeded": true});
+    assert_eq!(parse_host_json(r#"{"read_succeeded":true}"#), Some(receipt));
+    for changed in [
+        r#"{"read_succeeded": true}"#,
+        r#"{"read_succeeded":false,"read_succeeded":true}"#,
+        r#"{"read_succeeded":true} trailing"#,
+    ] {
+        assert!(parse_host_json(changed).is_none());
+    }
 }
