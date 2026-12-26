@@ -909,6 +909,217 @@ mod background_outcomes {
         assert_eq!(launches.load(Ordering::SeqCst), successor, "{case}");
     }
 
+    // Stop at the real Chat provider boundary, after request preparation and
+    // before any reply. Only count synthetic report markers in the lowered IR.
+    struct ReportProbe {
+        sent: tokio::sync::mpsc::Sender<[usize; 2]>,
+        reply: tokio::sync::Notify,
+    }
+
+    #[async_trait]
+    impl bamboo_llm::LLMProvider for ReportProbe {
+        async fn chat_stream(
+            &self,
+            messages: &[Message],
+            tools: &[bamboo_agent_core::tools::ToolSchema],
+            limit: Option<u32>,
+            model: &str,
+        ) -> bamboo_llm::provider::Result<bamboo_llm::LLMStream> {
+            let counts = ["result-first", "result-second"].map(|report| {
+                messages
+                    .iter()
+                    .map(|m| m.content.matches(report).count())
+                    .sum()
+            });
+            self.sent.send(counts).await.unwrap();
+            self.reply.notified().await;
+            bamboo_llm::LLMProvider::chat_stream(
+                &CompletedTestProvider,
+                messages,
+                tools,
+                limit,
+                model,
+            )
+            .await
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum SecondPublication {
+        BeforeObservation,
+        BeforeRequest,
+        DuringRequest,
+    }
+
+    #[tokio::test]
+    async fn broad_wait_provider_visibility_tracks_the_admitted_batch() {
+        use SecondPublication::*;
+        for phase in [BeforeObservation, BeforeRequest, DuringRequest] {
+            tokio::time::timeout(Duration::from_secs(30), observe_pair_dispatch(phase))
+                .await
+                .unwrap_or_else(|_| panic!("{phase:?}: dispatch stalled"));
+        }
+    }
+
+    async fn observe_pair_dispatch(phase: SecondPublication) {
+        use crate::runtime::config::AgentLoopConfig;
+        use crate::runtime::runner::{
+            round_lifecycle::execute_llm_round,
+            round_prelude::refresh_round_boundary_with_observation,
+        };
+        use bamboo_agent_core::{FunctionCall, ToolCall};
+        use SecondPublication::*;
+
+        let (_home, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+        let (id, run) = ("pair-dispatch", "resumed");
+        save_waiting_test_parent(
+            &store,
+            id,
+            vec!["first".into(), "second".into()],
+            ChildWaitPolicy::All,
+        )
+        .await;
+        let mut parent = store.load_session(id).await.unwrap().unwrap();
+        parent.set_root_orchestration_prompt_enabled(true);
+        parent.add_message(Message::user("Summarize both reports."));
+        parent.add_message(Message::assistant(
+            "",
+            Some(vec![ToolCall {
+                id: "wait".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "SubAgent".into(),
+                    arguments: r#"{"intent":"wait"}"#.into(),
+                },
+            }]),
+        ));
+        let mut receipt = Message::tool_result("wait", r#"{"status":"waiting"}"#);
+        receipt.metadata = Some(serde_json::json!({
+            "tool_name":"SubAgent", (PARENT_WAIT_ALL): true, (PARENT_WORK_CONSIDERED): true,
+        }));
+        parent.add_message(receipt);
+        store.save_session(&parent).await.unwrap();
+        assert!(explicit_pair_wait(&parent).is_some());
+        let router = coordinator.agent.activation_router().unwrap();
+        router.set_inbox(inbox.clone());
+        let mut owner = router.register_session_run(&parent, run).await.unwrap();
+        let config = AgentLoopConfig {
+            model_name: Some("model".into()),
+            storage: Some(coordinator.agent.storage().clone()),
+            persistence: Some(coordinator.agent.persistence().clone()),
+            session_inbox: Some(inbox.clone()),
+            guidance_active_run_id: Some(run.into()),
+            session_update_router: Some(router.clone()),
+            session_activation_notifications: Some(Arc::new(parking_lot::Mutex::new(
+                router.subscribe(id).await,
+            ))),
+            ..Default::default()
+        };
+        save_completion_test_child(&store, id, "second", "running").await;
+        let publish = async |child: &str| {
+            let completion = save_completion_test_child(&store, id, child, "completed").await;
+            coordinator.on_child_completed(completion).await;
+            let mut pending = inbox.pending_child_outcomes(id, child).await.unwrap();
+            assert_eq!(pending.len(), 1);
+            let outcome = pending.pop().unwrap();
+            assert!(!outcome.child_outcome_waits_for_run(run));
+            assert!(!inbox.was_admitted(id, &outcome.id).await.unwrap());
+            outcome
+        };
+        let first = publish("first").await;
+        let mut second = None;
+        if phase == BeforeObservation {
+            second = Some(publish("second").await);
+        }
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let mut runtime = read_runtime_state(&parent);
+        let (_, _, admitted) = refresh_round_boundary_with_observation(
+            &mut parent,
+            &mut runtime,
+            &config,
+            None,
+            &cancel,
+            None,
+            "execution",
+            false,
+        )
+        .await
+        .unwrap();
+        let together = phase == BeforeObservation;
+        assert_eq!(admitted.len(), 1 + usize::from(together));
+        assert!(inbox.was_admitted(id, &first.id).await.unwrap());
+        if phase == BeforeRequest {
+            second = Some(publish("second").await);
+            let backlog = inbox.inspect(id).await.unwrap();
+            assert_eq!((backlog.pending, backlog.claimed), (1, 0));
+            assert_eq!(backlog.oldest_generation, Some(2));
+        }
+
+        // As in the normal pipeline, render from this turn's session, without
+        // reloading the transcript. A final model reply gives no further turn.
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let probe = Arc::new(ReportProbe {
+            sent: tx,
+            reply: Default::default(),
+        });
+        let provider: Arc<dyn bamboo_llm::LLMProvider> = probe.clone();
+        let (events, _receiver) = tokio::sync::mpsc::channel(128);
+        {
+            let round = execute_llm_round(
+                &mut parent,
+                &config,
+                &provider,
+                &events,
+                &cancel,
+                id,
+                "model",
+                &[],
+                None,
+                None,
+                None,
+            );
+            tokio::pin!(round);
+            tokio::select! {
+                result = &mut round => panic!("no provider request: {:?}", result.err()),
+                counts = rx.recv() => assert_eq!(counts, Some([1, usize::from(together)]), "{phase:?}"),
+            }
+            if phase == DuringRequest {
+                second = Some(publish("second").await);
+            }
+            probe.reply.notify_one();
+            assert_eq!(round.await.unwrap().stream_output.content, "done");
+        }
+        let second = second.unwrap();
+        assert_eq!(inbox.was_admitted(id, &second.id).await.unwrap(), together);
+        owner.begin_finalization().await;
+        let cursor = parent.session_inbox_admission().unwrap();
+        owner.finish(cursor.last_admitted_sequence).await.unwrap();
+        assert_eq!(launches.load(Ordering::SeqCst), usize::from(!together));
+        if !together {
+            let next = router.current_run_id(id).await.unwrap();
+            parent = store.load_session(id).await.unwrap().unwrap();
+            admit_at_safe_point(&coordinator, &inbox, &mut parent, &next).await;
+        }
+        let saved = store.load_session(id).await.unwrap().unwrap();
+        let cursor = saved.session_inbox_admission().unwrap();
+        for (outcome, generation) in [(first, 1), (second, 2)] {
+            let receipt = cursor.receipt_for(outcome.id.as_str()).unwrap();
+            assert_eq!(receipt.generation, generation);
+            assert!(inbox.was_admitted(id, &outcome.id).await.unwrap());
+            assert_eq!(
+                saved
+                    .messages
+                    .iter()
+                    .filter(|m| bamboo_domain::is_matching_session_message(m, &outcome))
+                    .count(),
+                1
+            );
+        }
+        let backlog = inbox.inspect(id).await.unwrap();
+        assert_eq!((backlog.pending, backlog.claimed), (0, 0));
+    }
+
     #[tokio::test]
     async fn ready_sibling_pair_joins_only_at_an_actual_safe_point() {
         for consume in [true, false] {
