@@ -65,7 +65,7 @@ Give Supervisor a goal that spans several sessions. For example, ask one session
 | Use case | Entry point |
 | --- | --- |
 | Serve an agent over HTTP | Start `bamboo serve`. Follow the [curl example](./docs/guides/GETTING_STARTED.md#b-http-server--curl) or [API reference](./docs/guides/API.md). |
-| Keep team members on the same work across batches | [Assign, continue and verify work](./docs/guides/AGENT_TEAM.md) from an ordinary session. |
+| Keep team members on the same work across batches | [Assign, continue and verify work](./docs/guides/API.md#use-agent-team-across-batches) from an ordinary session. |
 | Run a separate headless browser | Pass `"instance":"isolated"` on each [browser tool call](./browser-runtime/README.md#isolated-browser) to keep tabs and site data separate from the workbench. |
 | Stream changes to a client | Subscribe to [Ledger change notifications](./docs/guides/API.md#ledger-change-notifications) on the account event stream. |
 | Embed the runtime in a Rust process | Start with the [Rust SDK example](./examples/sdk_quickstart.rs). |
