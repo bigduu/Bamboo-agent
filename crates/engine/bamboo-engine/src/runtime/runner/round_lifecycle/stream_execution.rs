@@ -2616,13 +2616,16 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .and_then(|policy| policy.pending_observation);
     let mut checkpoint_reprepares = 0usize;
     let mut observation_progress_hint = frame.observation_progress_hint;
+    let child_batch_wait = frame
+        .output_limit_recovery
+        .is_some_and(|p| p.child_batch_wait);
     let mut consider_team = !standalone_discovery
         && !tools_disabled
         && task_split.is_none()
         && !resuming
         && !buffer_acceptance
         && observation_progress_hint.is_none()
-        && config.team_recheck.is_some();
+        && (config.team_recheck.is_some() || child_batch_wait);
     // Keep recovery advice out of durable history. The first request may
     // have spent a substantial part of its budget on private inference.
     // Avoid asking the model to reconstruct any lost private reasoning.
@@ -2702,13 +2705,21 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             .as_ref()
             .map_or(&prepared_context, |item| &item.context);
         let team_hint = if consider_team && recovery.is_none() {
-            crate::runtime::runner::session_setup::capabilities::team_advisory(
-                session,
-                config,
-                tool_schemas,
-                wire_schemas,
-                loading_mode,
-            )
+            use crate::runtime::runner::session_setup::capabilities;
+            capabilities::team_advisory(session, config, tool_schemas, wire_schemas, loading_mode)
+                .or_else(|| {
+                    if child_batch_wait {
+                        capabilities::child_wait_advisory(
+                            session,
+                            config,
+                            tool_schemas,
+                            wire_schemas,
+                            loading_mode,
+                        )
+                    } else {
+                        None
+                    }
+                })
         } else {
             None
         };

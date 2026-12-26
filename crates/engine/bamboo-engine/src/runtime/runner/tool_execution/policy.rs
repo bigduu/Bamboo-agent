@@ -581,8 +581,8 @@ impl ToolPolicyGuard {
         self.child_inspections.finish_round()
     }
 
-    pub(crate) fn dismiss_child_batch_advice(&mut self) {
-        self.child_inspections.dismiss_batch_advice();
+    pub(crate) fn take_child_batch_advice(&mut self) -> bool {
+        self.child_inspections.take_batch_advice()
     }
 
     #[cfg(test)]

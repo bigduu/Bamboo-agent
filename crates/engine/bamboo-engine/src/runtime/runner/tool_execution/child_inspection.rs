@@ -15,6 +15,7 @@ pub(super) struct ChildInspectionProgress {
     last_round: Option<usize>,
     displayed: Option<DisplayedInspection>,
     advised_batch: Vec<[u8; 32]>,
+    new_live_batch: bool,
     wait_result: Option<[u8; 32]>,
     hint: Option<&'static str>,
 }
@@ -111,6 +112,7 @@ impl ChildInspectionProgress {
             self.advised_batch.clear();
         }
         self.hint = None;
+        self.new_live_batch = false;
         self.wait_result = None;
         self.last_round = Some(round);
         self.current = Some(BTreeMap::new());
@@ -403,11 +405,8 @@ impl ChildInspectionProgress {
         self.hint.take()
     }
 
-    pub(super) fn dismiss_batch_advice(&mut self) {
-        if !self.advised_batch.is_empty() {
-            self.hint = None;
-            self.advised_batch.clear();
-        }
+    pub(super) fn take_batch_advice(&mut self) -> bool {
+        std::mem::take(&mut self.new_live_batch)
     }
 
     /// A third unchanged observation in an inspection-only stretch hands off
@@ -428,9 +427,8 @@ impl ChildInspectionProgress {
                 .all(|row| matches!(row.overview, LiveOverview::Displayed))
         {
             if self.advised_batch.iter().ne(current.keys()) {
-                self.hint = Some(
-                    r#"If still blocked on all unfinished children, call SubAgent once with {"intent":"wait"}. For one, add only its target."#,
-                );
+                // Only the final request knows whether this Root can call wait.
+                self.new_live_batch = true;
                 self.advised_batch = current.keys().copied().collect();
             }
         } else {
@@ -573,19 +571,8 @@ mod tests {
                 assert_eq!(outcome.result.unwrap().result, raw);
             }
             assert!(guard.finish_round().is_empty());
-            if i == 0 || i == 3 {
-                let mut policy = super::super::policy::ToolPolicyGuard::new(10, 3);
-                policy.child_inspections = guard.clone();
-                policy.dismiss_child_batch_advice();
-                assert!(policy.feedback_for_next_round(false, true).is_none());
-                policy.child_inspections = guard.clone();
-                assert!(policy.feedback_for_next_round(false, false).is_none());
-                let hint = guard
-                    .take_hint()
-                    .expect("new active group needs a wait example");
-                assert!(hint.contains(r#"{"intent":"wait"}"#));
-                assert!(hint.contains("all unfinished"));
-            }
+            assert_eq!(guard.take_batch_advice(), i == 0 || i == 3);
+            assert!(!guard.take_batch_advice());
             assert!(guard.take_hint().is_none());
         }
     }
@@ -672,6 +659,7 @@ mod tests {
                 );
             }
             assert!(guard.finish_round().is_empty());
+            assert!(!guard.take_batch_advice(), "{invalid}");
             // Repeated checks of one Child retain their named-target hint.
             assert!(
                 guard
