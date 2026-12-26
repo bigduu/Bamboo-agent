@@ -2174,10 +2174,7 @@ impl bamboo_domain::RootActorHeartbeat for Heartbeat {
 
 #[tokio::test]
 async fn root_turn_controls_preserve_main_cursor_and_recheck_both_histories() -> io::Result<()> {
-    use bamboo_domain::session::provider_transcript::{
-        ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor, ProviderTranscriptItem,
-        ProviderTranscriptOrigin,
-    };
+    use bamboo_domain::session::provider_transcript::{ProviderFamily, ProviderProtocol};
     let f = Fixture::new(LeaseDuration::minutes(2)).await;
     let claim = f.claim(LeaseDuration::seconds(15)).await;
     f.checkpoint(&claim).await?;
@@ -2196,11 +2193,8 @@ async fn root_turn_controls_preserve_main_cursor_and_recheck_both_histories() ->
     let message = Message::assistant("large answer".repeat(9000), None);
     let anchor = message.id.clone();
     live.add_message(message);
-    let item = ProviderTranscriptItem::try_from_payload(family, protocol,
-        ProviderTranscriptOrigin::Provider, ProviderTranscriptAuthor::Model,
-        serde_json::json!({"type":"message","id":"msg_live","role":"assistant","status":"completed","content":[{"type":"output_text","text":"native answer","annotations":[]}]}),
-    ).unwrap();
-    live.append_provider_transcript_group(anchor, None, vec![item])
+    let items = super::actor_transcript_tests::items(family, "native-answer");
+    live.append_provider_transcript_group(anchor, None, items)
         .unwrap();
     f.a.save_root_actor_runtime(&f.owner, &live, false, f.publisher())
         .await?;
@@ -2230,7 +2224,7 @@ async fn root_turn_controls_preserve_main_cursor_and_recheck_both_histories() ->
         );
     }
     f.a.flush_search_index().await;
-    for marker in ["original Root transcript", "native answer"] {
+    for marker in ["original Root transcript", "native-answer-call"] {
         let (path, mut bytes, offset) = std::fs::read_dir(f.directory())?
             .filter_map(Result::ok)
             .filter(|entry| history_log::is_log(&entry.file_name().to_string_lossy()))
