@@ -6,61 +6,29 @@ use super::super::task_context::{TaskLoopContext, ToolCallRecord};
 
 /// 构建用于 TaskList 评估的 messages
 pub fn build_task_evaluation_messages(ctx: &TaskLoopContext, _session: &Session) -> Vec<Message> {
-    let mut messages = Vec::new();
-
-    let system_prompt = r#"You are a task progress evaluator. Your job is to evaluate whether tasks are complete based on the execution context.
-
-## Your Task
-Review the task list and execution history, then decide if any tasks should be marked as completed or blocked.
-
-## Rules
-1. Mark as "completed" if the task goal has been achieved
-2. Mark as "blocked" if there are unresolvable issues
-3. Keep as "in_progress" if more work is needed
-4. Add brief notes explaining your decision
-5. If a task includes completion criteria, only mark it completed when every criterion is met
-
-## Available Actions
-- update_task_item: Update the status of a task item
-
-## Constraints
-- Only update items that are currently "in_progress"
-- You MUST call update_task_item if a task is complete
-- Provide clear reasoning in notes
-- When status is "completed" for a task with completion criteria, `criteria_met` MUST use criterion IDs (for example `c1`, `c2`); do not paraphrase criteria text
+    let system_prompt = r#"You are a task progress evaluator. Review only in_progress ([/]) items using task evidence and recent tool results. Do not execute tasks.
+For each supported status change, call update_task_item with item_id, status and brief notes explaining why.
+- completed when the goal and all completion criteria are met. If criteria exist, list all criterion IDs (e.g. c1, c2) in criteria_met.
+- blocked only when an issue the agent cannot resolve prevents progress. Identify the blocker.
+Leave all other items unchanged. If no status changes, make no tool calls and reply only NO_CHANGE without explanation.
 "#;
 
-    messages.push(Message::system(system_prompt));
-
-    // Mirror the prompt-side header: with no configured round cap the run is
-    // unlimited, so show the current round without a denominator.
-    let round_header = match ctx.max_rounds {
-        Some(max_rounds) => format!("(Round {}/{})", ctx.current_round + 1, max_rounds),
-        None => format!("(Round {})", ctx.current_round + 1),
+    // Nonempty lists already include the round header.
+    let tasks = if ctx.items.is_empty() {
+        let round = ctx.current_round + 1;
+        match ctx.max_rounds {
+            Some(max) => format!("## Current Task List (Round {round}/{max})"),
+            None => format!("## Current Task List (Round {round})"),
+        }
+    } else {
+        ctx.format_for_prompt()
     };
     let task_context = format!(
-        r#"
-## Current Task List {round_header}
-
-{}
-
-## Recent Tool Executions
-{}
-
-## Instructions
-Review each "in_progress" task above. For each task:
-1. Check if the goal has been achieved based on tool execution results
-2. If complete, call update_task_item with status="completed", brief notes, and `criteria_met` criterion IDs for tasks that define criteria
-3. If blocked, call update_task_item with status="blocked" and explain the issue
-
-Remember: You are NOT executing the task. You are only evaluating if existing work has completed it.
-"#,
-        ctx.format_for_prompt(),
+        "{}\n\n## Recent Tool Executions\n{}",
+        tasks.trim_start(),
         format_recent_tools(ctx, 5),
     );
-
-    messages.push(Message::user(task_context));
-    messages
+    vec![Message::system(system_prompt), Message::user(task_context)]
 }
 
 /// 格式化最近的 tool 调用（用于 context）

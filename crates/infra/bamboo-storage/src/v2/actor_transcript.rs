@@ -80,10 +80,13 @@ impl<'de> Deserialize<'de> for Object<'de> {
     }
 }
 pub(super) fn decode<'a, T: Deserialize<'a>>(bytes: &'a [u8]) -> Result<T> {
-    serde_json::from_slice(bytes).map_err(|_| ActorTranscriptAppendError::InvalidSource)
+    // Match the strict Session loader even for unknown fields that serde
+    // otherwise skips without checking the UTF-8 inside their string values.
+    let text = std::str::from_utf8(bytes).map_err(|_| ActorTranscriptAppendError::InvalidSource)?;
+    serde_json::from_str(text).map_err(|_| ActorTranscriptAppendError::InvalidSource)
 }
 pub(super) fn object(raw: &str) -> Result<Object<'_>> {
-    decode(raw.as_bytes())
+    serde_json::from_str(raw).map_err(|_| ActorTranscriptAppendError::InvalidSource)
 }
 pub(super) fn encoded<T: Serialize>(value: &T) -> Result<String> {
     serde_json::to_string(value).map_err(|_| ActorTranscriptAppendError::UnsupportedPayload)

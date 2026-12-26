@@ -16,6 +16,13 @@ fn running_command_guidance_keeps_control_with_write_stdin() {
     let poll = WriteStdinTool::new();
     assert!(poll.description().contains("Ctrl-C"));
     assert!(poll.description().contains("stdin_writable"));
+    for guidance in [start, poll.description()] {
+        assert!(guidance.contains(&format!(
+            "{}s after completion",
+            bash_runtime::COMPLETED_SESSION_TTL_SECS
+        )));
+        assert!(guidance.contains("Host restart"));
+    }
     assert!(
         poll.parameters_schema()["properties"]["yield_time_ms"]["description"]
             .as_str()
@@ -1530,6 +1537,8 @@ mod process_tests {
             false,
         )
         .await;
+        let ttl_ms = first["polling"]["terminal_result_ttl_ms"].as_u64().unwrap();
+        assert_eq!(ttl_ms, bash_runtime::COMPLETED_SESSION_TTL_SECS * 1_000);
         let id = first["session_id"].as_str().unwrap();
         let shell = bash_runtime::get_shell(id).unwrap();
         let capture = Arc::downgrade(shell.polled.as_ref().unwrap());
@@ -1552,10 +1561,13 @@ mod process_tests {
         );
         tokio::time::pause();
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(
-            bash_runtime::COMPLETED_SESSION_TTL_SECS + 1,
-        ))
-        .await;
+        tokio::time::advance(Duration::from_millis(ttl_ms / 2)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            bash_runtime::get_shell(id).is_some(),
+            "unread result expired early"
+        );
+        tokio::time::advance(Duration::from_millis(ttl_ms - ttl_ms / 2 + 1_000)).await;
         tokio::task::yield_now().await;
         assert!(bash_runtime::get_shell(id).is_none());
         let expired = WriteStdinTool::new()

@@ -204,6 +204,43 @@ test('read admission: a second mutation stays queued and retains its stale epoch
   assert.equal(f.calls.filter(call => call.action === 'viewport').length, 1);
 });
 
+test('a shared page can contact another origin after its eval reply', async t => {
+  const f = await fixture(t);
+  const page = await f.open();
+  await page.visit();
+
+  // Hold a response until the host has returned. No clock or second tool call
+  // controls when the page initiates the next request.
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const received = [];
+  const other = http.createServer(async (request, response) => {
+    received.push(request.url);
+    if (request.url === '/start') await gate;
+    response.end();
+  });
+  other.listen(0, '127.0.0.1');
+  await once(other, 'listening');
+  t.after(() => {
+    release();
+    other.closeAllConnections();
+    other.close();
+  });
+  const origin = `http://127.0.0.1:${other.address().port}`;
+  assert.notEqual(origin, f.url);
+  const result = await page.evaluate(`(() => {
+    fetch('${origin}/start', { mode: 'no-cors' })
+      .then(() => fetch('${origin}/later', { mode: 'no-cors' }));
+    return 'scheduled';
+  })()`);
+  assert.equal(result, 'scheduled');
+  assert.ok(!received.includes('/later'));
+  const signal = AbortSignal.timeout(10_000);
+  release();
+  while (!received.includes('/later')) await once(other, 'request', { signal });
+  assert.deepEqual(received, ['/start', '/later']);
+});
+
 test('one host routes shared chat pages independently and preserves the account profile on chat close', async t => {
   const f = await fixture(t); const a = await f.open(); const b = await f.open();
   const [sa, sb] = await Promise.all([a.visit(), b.visit()]);

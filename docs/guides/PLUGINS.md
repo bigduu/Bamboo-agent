@@ -58,11 +58,17 @@ Nova registers the `nova` desktop MCP server. Bamboo's managed host declines a n
 planned update while MCP servers are configured, including Nova. The immediate
 update path retains its own readiness checks.
 
-For one-shot `bamboo -p` runs, local service startup and first installs share
-a wait of up to 10 seconds before the first model request. Installed plugins
-refresh in the background. For jobs that do not need plugins on the first
-turn, set `BAMBOO_PLUGIN_STARTUP=background` to start even first installs in
-the background. A short run can exit before a download finishes. Bamboo
+By default, a one-shot `bamboo -p` can query npm for missing official
+plugin versions while it initializes local state. These read-only queries
+can reach npm even if the CLI exits before accepting the session. Bamboo
+checks the plugin registry and trust policy again before downloading.
+Local services and first installs still share a wait of up to 10 seconds
+before the first task request. Installed plugins refresh in the background.
+
+For jobs that do not need plugins on the first turn, set
+`BAMBOO_PLUGIN_STARTUP=background` to skip early queries and run even
+first installs in the background. A short run can exit before a download
+finishes. Bamboo
 cancels pending downloads on exit, drains active installation transactions,
 and retries missing plugins on the next startup. Leave the variable unset
 if you need Jiandu or Nova on the first turn.
