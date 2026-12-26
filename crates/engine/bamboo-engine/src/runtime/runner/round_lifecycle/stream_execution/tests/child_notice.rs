@@ -6,16 +6,25 @@ use super::{
     browser_history_prepared, isolate_prompt_safe_env_cache_blocking, test_config, Message,
     PreparedContext, Session, TokenCounter,
 };
+use crate::runtime::config::AgentLoopConfig;
 use crate::session_app::child_completion_coordinator::read_notice_parent;
 use bamboo_domain::{is_matching_session_message, SessionMessageEnvelope};
 use serde_json::{json, Value};
 
 fn request(parent: &Session, prepared: &PreparedContext) -> (String, u32, [u8; 32]) {
+    request_with_config(parent, prepared, &test_config("system"))
+}
+
+fn request_with_config(
+    parent: &Session,
+    prepared: &PreparedContext,
+    config: &AgentLoopConfig,
+) -> (String, u32, [u8; 32]) {
     let mut hashes = ProjectionContextHashes::final_projection();
     let (envelope, history) = build_request_envelope_with_context_hashes(
         &mut parent.clone(),
         prepared,
-        &test_config("system"),
+        config,
         &[],
         &[],
         "test-model",
@@ -101,6 +110,8 @@ fn compact_child_notice_only_projects_the_wire_and_accounts_for_each_request() {
         assert_ne!(hash, full_hash);
         assert_eq!(prepared.messages[1], original);
         assert!(is_matching_session_message(&parent.messages[1], &envelope));
+        // Choosing delegation guidance does not turn an ordinary Root into a Supervisor.
+        parent.set_root_orchestration_only(true).unwrap();
         parent.add_message(Message::assistant("ack", None));
         parent.add_message(Message::user("next request"));
         assert_eq!(request(&parent, &browser_history_prepared(&parent)).0, wire);
@@ -113,6 +124,12 @@ fn compact_child_notice_skips_unproven_or_transformed_evidence() {
     for case in [
         "no-read",
         "child",
+        "supervisor",
+        "ticket-binding",
+        "duplicate",
+        "duplicate-prepared",
+        "duplicate-body",
+        "replaced",
         "pinned",
         "masked",
         "compressed",
@@ -130,6 +147,20 @@ fn compact_child_notice_skips_unproven_or_transformed_evidence() {
         let msg = &mut prepared.messages[1];
         match case {
             "child" => parent.kind = bamboo_domain::SessionKind::Child,
+            "supervisor" => {
+                parent.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
+                    incarnation_id: uuid::Uuid::new_v4(),
+                }
+            }
+            "ticket-binding" => {
+                parent.metadata.insert(
+                    crate::ticket_runtime::TICKET_DISPATCH_KEY.into(),
+                    "invalid".into(),
+                );
+            }
+            "duplicate" => parent.add_message(msg.clone()),
+            "duplicate-prepared" => prepared.messages.push(parent.messages[1].clone()),
+            "replaced" => parent.messages[1].content = "masked".into(),
             "pinned" => msg.never_compress = true,
             "masked" => msg.content = "masked".into(),
             "compressed" => msg.compression_level = 1,
@@ -139,7 +170,7 @@ fn compact_child_notice_skips_unproven_or_transformed_evidence() {
                     .metadata
                     .insert("responses.previous_response_id".into(), "resp".into());
             }
-            "unknown" | "missing" => {
+            "unknown" | "missing" | "duplicate-body" => {
                 let mut event: SessionMessageEnvelope = serde_json::from_value(
                     msg.metadata.as_ref().unwrap()["session_message"].clone(),
                 )
@@ -151,7 +182,9 @@ fn compact_child_notice_skips_unproven_or_transformed_evidence() {
                 let mut value = projection(text);
                 let original = value.to_string();
                 let host = value["host_observation"].as_object_mut().unwrap();
-                if case == "unknown" {
+                if case == "duplicate-body" {
+                    *text = format!("{text}\n\n{text}");
+                } else if case == "unknown" {
                     host.insert("future".into(), json!(true));
                 } else {
                     host.remove("required_source_count");
@@ -168,4 +201,20 @@ fn compact_child_notice_skips_unproven_or_transformed_evidence() {
             "{case}"
         );
     }
+}
+
+#[test]
+fn compact_child_notice_preserves_worker_receipts_until_an_ordinary_turn() {
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let parent = read_notice_parent("42", true, 0);
+    let prepared = browser_history_prepared(&parent);
+    let render = |cfg: &AgentLoopConfig| request_with_config(&parent, &prepared, cfg).0;
+    let mut cfg = test_config("system");
+    cfg.capability_observations.project_worker = true;
+    assert_eq!(render(&cfg), parent.messages[1].content);
+    cfg.capability_observations.project_worker = false;
+    assert!(projection(&render(&cfg))["host_observation"]["terminal_ref"].is_object());
+    let fixture = crate::ticket_worker_plan::tests::Fixture::new();
+    cfg.bind_ticket_worker_plan(std::sync::Arc::new(fixture.plan()));
+    assert_eq!(render(&cfg), parent.messages[1].content);
 }

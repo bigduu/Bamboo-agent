@@ -1,0 +1,129 @@
+//! Request-only view of an admitted notice. The original source, not this
+//! projection, remains the proof used for delivery, replay and inspection.
+use super::{
+    child_completion_id, child_completion_source_sha256, child_resume_body, parent_work,
+    plain_child_report_message, read_guidance, ChildCompletion, ChildCompletionSource, Message,
+    Session, SessionMessageBody, READ_RECEIPT_PREFIX,
+};
+use crate::session_app::child_session::result_projection::{
+    MAX_CHILD_RESULT_BYTES, SHORT_ANSWER_BYTES,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+/// The receipt is Host framing *after* the single JSON line. A quoted Child
+/// answer, including a literal receipt or a newline, cannot supply it.
+fn has_read_receipt(suffix: &str, remaining: usize) -> Option<()> {
+    let (raw, hint) = suffix.strip_prefix(READ_RECEIPT_PREFIX)?.split_once(". ")?;
+    let receipt: Value = serde_json::from_str(raw).ok()?;
+    let mut expected = json!({"read_succeeded": true});
+    if receipt["path_in_assignment"] == true {
+        expected["path_in_assignment"] = json!(true);
+    }
+    if let Some(index) = receipt["call_in_batch"].as_u64() {
+        let size = receipt["batch_size"].as_u64()?;
+        if index == 0 || index > size {
+            return None;
+        }
+        expected["call_in_batch"] = json!(index);
+        expected["batch_size"] = json!(size);
+    }
+    (receipt == expected
+        && raw == receipt.to_string()
+        && hint.split("\n\n").next()? == read_guidance(&receipt, remaining))
+    .then_some(())
+}
+
+pub(crate) fn compact_read_notice(parent: &Session, message: &Message) -> Option<String> {
+    let meta = message.metadata.as_ref()?;
+    if message.content.len() > MAX_CHILD_RESULT_BYTES
+        || message.never_compress
+        || !plain_child_report_message(message)
+        || meta["hidden_from_ui"] != true
+        || meta["runtime_kind"] != "child_completion_resume"
+        || meta["child_typed_result_included"] != true
+        || meta["child_final_response_included"] != true
+        || meta["child_status"] != "completed"
+    {
+        return None;
+    }
+    let event = parent_work::admitted_outcome(parent, message)?;
+    let SessionMessageBody::ChildOutcome(body) = event.body else {
+        return None;
+    };
+    let mut sections = message.content.split("\n\nChild typed result:\n");
+    let (header, payload) = (sections.next()?, sections.next()?);
+    if sections.next().is_some() {
+        return None;
+    }
+    let (line, suffix) = payload.split_once("\n\n")?;
+    let remaining = header.rsplit_once(' ')?.1.strip_suffix('.')?.parse().ok()?;
+    has_read_receipt(suffix, remaining)?;
+    let mut result: Value = serde_json::from_str(line).ok()?;
+    let answer = result["child_text"].as_str()?;
+    let host = &result["host_observation"];
+    let source: ChildCompletionSource =
+        serde_json::from_value(host["terminal_source"].clone()).ok()?;
+    let assistant = source.last_assistant.as_ref()?;
+    // Reconstruct the entire v1 shape before removing duplicates. Unknown
+    // fields, missing optional keys and noncanonical JSON keep the full notice.
+    if answer.trim().is_empty()
+        || answer.len() > SHORT_ANSWER_BYTES
+        || line != result.to_string()
+        || body.status != "completed"
+        || body.result.is_some()
+        || body.error.is_some()
+        || source.status != body.status
+        || source.error_sha256.is_some()
+        || source.child_session_id != body.child_session_id
+        || meta["child_session_id"] != body.child_session_id
+        || source.parent_session_id != parent.id
+        || source.project_id != parent.project_id_meta()
+        || source.activation_run_id.is_empty()
+        || source.assignment_sha256.is_none()
+        || source.result_message_id.as_ref() != Some(&assistant.message_id)
+        || host["terminal_source"].as_object()?.len() != 12
+        || result
+            != json!({
+                "view":"typed_result", "version":1, "available":true, "format":"unstructured",
+                "child_text":answer, "child_status":"completed",
+                "result_sha256":hex::encode(Sha256::digest(answer.as_bytes())),
+                "host_observation":{
+                    "kind":"committed_terminal_source", "last_run_status":"completed",
+                    "parent_session_id":parent.id, "parent_created_at":parent.created_at,
+                    "root_session_id":parent.root_session_id, "spawn_depth":1,
+                    "child_session_id":source.child_session_id, "child_created_at":source.child_created_at,
+                    "current_project_id":source.project_id, "assignment_sha256":source.assignment_sha256,
+                    "source_contents_match":true, "required_source_count":host["required_source_count"].as_u64()?,
+                    "optional_source_count":host["optional_source_count"].as_u64()?, "terminal_source":source
+                }
+            })
+    {
+        return None;
+    }
+    let reference = json!({
+        "activation_run_id":source.activation_run_id, "runtime_run_id":source.runtime_run_id,
+        "result_message_id":source.result_message_id, "input_sha256":source.input_sha256,
+        "message_sha256":assistant.message_sha256
+    });
+    let completion = ChildCompletion {
+        parent_session_id: parent.id.clone(),
+        child_session_id: body.child_session_id,
+        status: body.status,
+        error: None,
+        completed_at: event.created_at,
+        source: Some(source),
+    };
+    if child_completion_id(&completion, event.created_at, Some(answer), false) != event.id
+        || meta["child_completion_source_sha256"] != child_completion_source_sha256(&completion)?
+        || header != child_resume_body(&completion, remaining, None)
+    {
+        return None;
+    }
+    let host = result["host_observation"].as_object_mut()?;
+    host.remove("terminal_source");
+    host.insert("terminal_ref".into(), reference);
+    Some(format!(
+        "{header}\n\nChild typed result:\n{result}\n\n{suffix}"
+    ))
+}

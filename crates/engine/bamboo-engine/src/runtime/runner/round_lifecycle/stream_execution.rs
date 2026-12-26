@@ -1310,6 +1310,73 @@ fn team_outcome(msg: &Message) -> bool {
             .is_some_and(|m| m["runtime_kind"] == "child_completion_resume")
 }
 
+// Only existing, intact rows can shrink. Never restore content from an
+// envelope into a masked or compressed view, or use a name as authority.
+fn project_child_notices(
+    history: &mut headless_receipts::TranscriptProjection,
+    session: &Session,
+    config: &AgentLoopConfig,
+    messages: &[Message],
+) {
+    use crate::session_app::child_completion_coordinator::compact_read_notice;
+    use bamboo_domain::session::inbox::SESSION_INBOX_ADMITTED_CAPACITY;
+    use bamboo_orchestration::session_capabilities::{SessionCapabilities, SessionRole};
+    if session.session_inbox_admission().is_none()
+        || session.supervisor_management.is_some()
+        || crate::ticket_runtime::is_managed_work_root(session)
+        || session.spawn_depth != 0
+        || session.parent_session_id.is_some()
+        || session.parent_created_at.is_some()
+        || session.root_session_id != session.id
+        || session.is_project_manager_session()
+        || !bamboo_domain::SessionCallerReference::from(session).is_ordinary_root()
+    {
+        return;
+    }
+    let mut candidates = std::collections::HashMap::new();
+    for row in messages.iter().filter(|m| team_outcome(m)) {
+        if candidates.insert(row.id.as_str(), Some(row)).is_some() {
+            return;
+        }
+    }
+    if candidates.is_empty() {
+        return;
+    }
+    // A Project or supervised Worker may also have an ordinary Root identity.
+    // Only the current role matters here. Native leaf restrictions apply to Children.
+    let observed = SessionCapabilities::observe(
+        session,
+        config.capability_observations,
+        config.permission_mode.unwrap_or_default(),
+        config.guidance_active_run_id.as_deref(),
+        config.ticket_worker_plan.is_some(),
+        false,
+    );
+    if observed.role != SessionRole::Root {
+        return;
+    }
+    // Bound the durable side to the same window as has_team_history.
+    for row in session
+        .messages
+        .iter()
+        .rev()
+        .take(SESSION_INBOX_ADMITTED_CAPACITY + 1)
+    {
+        if let Some(prepared) = candidates.get_mut(row.id.as_str()) {
+            // A second durable match is ambiguous, even with the same text.
+            if prepared.take() != Some(row) {
+                history.child_notices.remove(&row.id);
+                continue;
+            }
+            if let Some(compact) = compact_read_notice(session, row) {
+                history
+                    .child_notices
+                    .insert(row.id.clone(), (row.content.clone(), compact));
+            }
+        }
+    }
+}
+
 /// Placement only. A retained team turn never grants permission or restores
 /// a target. Read the same bounded source window as the roster, including
 /// compressed messages that a budget refit can omit from the provider view.
@@ -1356,7 +1423,19 @@ fn build_request_envelope_with_context_hashes<'a>(
         standalone_discovery,
         config.context_management.strategy,
     );
+    if !standalone_discovery
+        && native_protocol.is_none()
+        && session.provider_transcript.groups().is_empty()
+        && session_previous_response_id(session).is_none()
+    {
+        project_child_notices(&mut history, session, config, &prepared_context.messages);
+    }
     if let Some(hashes) = context_hashes.as_deref_mut() {
+        for (id, (_, projected)) in &history.child_notices {
+            hash_projection_part(&mut hashes.live, b"child-read-notice");
+            hash_projection_part(&mut hashes.live, id.as_bytes());
+            hash_projection_part(&mut hashes.live, projected.as_bytes());
+        }
         for (call, preview) in &history.arguments {
             hash_projection_part(&mut hashes.live, b"archived-arguments");
             hash_projection_part(&mut hashes.live, call.as_bytes());
