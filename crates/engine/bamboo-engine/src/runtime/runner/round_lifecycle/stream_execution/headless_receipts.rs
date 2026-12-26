@@ -157,6 +157,7 @@ fn protected(row: &Message) -> bool {
 pub(super) struct TranscriptProjection {
     pub(super) results: ToolHistoryProjection,
     pub(super) arguments: BTreeMap<String, ArgumentPreview>,
+    pub(super) child_notices: BTreeMap<String, (String, String)>,
 }
 
 pub(super) struct ArgumentPreview {
@@ -169,7 +170,7 @@ pub(super) struct ArgumentPreview {
 
 impl TranscriptProjection {
     pub(super) fn is_empty(&self) -> bool {
-        self.results.is_empty() && self.arguments.is_empty()
+        self.results.is_empty() && self.arguments.is_empty() && self.child_notices.is_empty()
     }
 
     pub(super) fn message_tokens(&self, messages: &[Message]) -> u32 {
@@ -273,6 +274,15 @@ impl TranscriptProjection {
     }
 
     pub(super) fn apply(&self, messages: &mut [Message]) {
+        if !self.child_notices.is_empty() {
+            for row in messages.iter_mut().filter(|m| super::team_outcome(m)) {
+                if let Some((original, compact)) = self.child_notices.get(&row.id) {
+                    if &row.content == original {
+                        row.content.clone_from(compact);
+                    }
+                }
+            }
+        }
         if !self.arguments.is_empty() {
             let mut valid = HashSet::new();
             for batch in older_batches(messages).unwrap_or_default() {

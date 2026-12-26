@@ -1279,6 +1279,8 @@ async fn execute_round_tool_calls_inner(
 
 #[cfg(test)]
 mod tests {
+    mod child_question;
+
     use super::{
         execute_round_tool_calls, is_shared_read, legacy_effective_callable_set,
         noninteractive_admission, RoundToolExecution, RoundToolExecutionResult,

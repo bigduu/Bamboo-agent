@@ -58,11 +58,17 @@ Nova registers the `nova` desktop MCP server. Bamboo's managed host declines a n
 planned update while MCP servers are configured, including Nova. The immediate
 update path retains its own readiness checks.
 
-For one-shot `bamboo -p` runs, local service startup and first installs share
-a wait of up to 10 seconds before the first model request. Installed plugins
-refresh in the background. For jobs that do not need plugins on the first
-turn, set `BAMBOO_PLUGIN_STARTUP=background` to start even first installs in
-the background. A short run can exit before a download finishes. Bamboo
+By default, a one-shot `bamboo -p` can query npm for missing official
+plugin versions while it initializes local state. These read-only queries
+can reach npm even if the CLI exits before accepting the session. Bamboo
+checks the plugin registry and trust policy again before downloading.
+Local services and first installs still share a wait of up to 10 seconds
+before the first task request. Installed plugins refresh in the background.
+
+For jobs that do not need plugins on the first turn, set
+`BAMBOO_PLUGIN_STARTUP=background` to skip early queries and run even
+first installs in the background. A short run can exit before a download
+finishes. Bamboo
 cancels pending downloads on exit, drains active installation transactions,
 and retries missing plugins on the next startup. Leave the variable unset
 if you need Jiandu or Nova on the first turn.
@@ -111,11 +117,19 @@ In **Settings → Plugins → Plugin download source**, choose a source and save
 The setting applies to future automatic installs, manual installs and updates
 of Nova and Jiandu on this Bamboo server. It leaves installed plugins in place.
 
-Automatic mode compares the first 8 KiB of the same pinned archive across
+On a cache miss, automatic mode compares the first 8 KiB of the same pinned archive across
 npm, Tencent Cloud and [Alibaba Cloud (npmmirror)](https://developer.aliyun.com/mirror/npm). A mirror gets priority only after two
 consistent, decisive wins. If a download stalls, fails or has the wrong
 archive digest, Bamboo tries the remaining allowed npm sources. Choosing a
 specific source disables probing and fallback. No mode falls back to GitHub.
+
+To prioritize a direct mirror in automatic mode, set
+`BAMBOO_PLUGIN_NPM_MIRROR=tencent` or `BAMBOO_PLUGIN_NPM_MIRROR=npmmirror`.
+For archive downloads Bamboo skips speed probes, tries that mirror first,
+then the other allowed mirror and finally npm. The host allowlist and fixed
+source settings still apply. Automatic version discovery continues to check
+registry metadata, including npm, so a stale mirror cannot hide an update.
+Use a fixed source to constrain both kinds of requests.
 
 For a headless server, set `plugin_trust.npm_source` in `tools-skills.json`.
 Use `{"source":"auto"}` (default), `{"source":"npm"}`, `{"source":"tencent"}`,
@@ -126,6 +140,25 @@ Both use `https://registry.npmmirror.com` and share a single automatic probe
 per round. Only this built-in route can redirect to the matching CDN archive.
 If a mirror has not synced the pinned version, switch to automatic mode to try
 other registries without changing versions.
+
+### Reuse official plugin downloads
+
+Bamboo keeps one compressed archive per plugin and built-in source under
+`bamboo/official-npm-v1` in the user's OS cache directory. For disposable
+homes, set `BAMBOO_PLUGIN_CACHE_DIR` to the same private absolute directory
+in each process. Bamboo creates `official-npm-v1` there. An empty or relative
+override disables disk caching. Custom registries bypass the cache.
+
+Processes coordinate downloads for each plugin with a file lock and publish
+complete archives by atomic replacement. Every reuse requires a current
+allowed source and a match against the expected archive digest. Installation
+still checks the publisher signature, manifest and executable. Profiles keep
+separate installations and local state. An unavailable cache falls back to
+normal downloads. Delete the cache between runs to reclaim disk space.
+
+For tasks that need neither plugin, `BAMBOO_PLUGIN_OFFLINE=1` skips automatic
+discovery and installation entirely. Background startup can still download
+both packages.
 
 An explicit host allowlist must include the canonical package paths for the
 plugins you want, plus the corresponding paths on any mirrors you allow.

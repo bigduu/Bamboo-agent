@@ -31,6 +31,39 @@ pub(crate) fn ready_ids(parent: &Session) -> Vec<String> {
 
 pub(crate) const PARENT_WAIT_ALL: &str = "subagent_wait_all";
 
+/// Only an explicit broad suspension at the very end of this Root turn.
+/// The launch may own the original registration tag, so prove the scope
+/// from the actual tool receipt, not a call ID or the rendered message.
+pub(crate) fn explicit_pair_wait(
+    parent: &Session,
+) -> Option<&bamboo_domain::WaitingForChildrenState> {
+    let runtime = parent.agent_runtime_state.as_ref()?;
+    let wait = runtime.waiting_for_children.as_ref()?;
+    let message = parent.messages.last()?;
+    let metadata = message.metadata.as_ref()?;
+    (wait.wait_for == ChildWaitPolicy::All
+        && wait.child_session_ids.len() == 2
+        && wait.provisional_deliveries.is_empty()
+        && message.created_at >= wait.registered_at
+        && message.role == Role::Tool
+        && message.tool_success == Some(true)
+        && message
+            .tool_call_id
+            .as_deref()
+            .is_some_and(|id| !id.is_empty())
+        && metadata[PARENT_WAIT_ALL] == true
+        && metadata[PARENT_WORK_CONSIDERED] == true
+        && parent.parent_session_id.is_none()
+        && bamboo_domain::SessionCallerReference::from(parent).is_ordinary_root()
+        && !crate::ticket_runtime::is_managed_work_root(parent)
+        && runtime.plan_mode.is_none()
+        && parent.task_list.is_none()
+        && !parent.has_pending_question()
+        && !parent.has_pending_injected_messages()
+        && !runtime.has_background_wait())
+    .then_some(wait)
+}
+
 /// A pre-launch arm keeps its original tag even if a later explicit wait
 /// selects a different scope. Consult only a successful suspension receipt
 /// since this wait began, never text from the model or a tool preview.

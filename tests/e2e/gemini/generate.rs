@@ -292,8 +292,13 @@ async fn mismatched_function_response_is_rejected_before_provider_dispatch() {
         {"role":"model","parts":[{"functionCall":{"name":"lookup","id":"a","args":{}}}]},
         {"role":"user","parts":[{"functionResponse":{"name":"lookup","id":"b","response":{}}}]}
     ]});
-    for method in ["generateContent", "streamGenerateContent"] {
-        let uri = format!("/gemini/v1beta/models/{MODEL}:{method}");
+    for (model, method) in [
+        (MODEL, "generateContent"),
+        (MODEL, "streamGenerateContent"),
+        ("unmapped", "generateContent"),
+        ("unmapped", "streamGenerateContent"),
+    ] {
+        let uri = format!("/gemini/v1beta/models/{model}:{method}");
         let error = request_json(
             state.clone(),
             test::TestRequest::post().uri(&uri).set_json(&body),

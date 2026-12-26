@@ -93,6 +93,7 @@ pub async fn submit_response(
 }
 
 struct TypedPermissionResponse<'a> {
+    source: bamboo_engine::session_app::respond::ResponseSource,
     receipt: PermissionDecisionReceipt,
     guard: &'a bamboo_engine::session_app::respond::PendingResponseGuard,
     approval: Option<Arc<bamboo_domain::storage::SupervisorApprovalCommit>>,
@@ -103,7 +104,10 @@ pub(super) async fn submit_typed_permission_response(
     state: web::Data<AppState>,
     session_id: web::Path<String>,
     req: web::Json<RespondRequest>,
-    permission_receipt: PermissionDecisionReceipt,
+    decision: (
+        PermissionDecisionReceipt,
+        bamboo_engine::session_app::respond::ResponseSource,
+    ),
     response_guard: &bamboo_engine::session_app::respond::PendingResponseGuard,
     approval: Option<bamboo_domain::storage::SupervisorApprovalCommit>,
     permission_guard: Option<tokio::sync::OwnedMutexGuard<()>>,
@@ -114,7 +118,8 @@ pub(super) async fn submit_typed_permission_response(
         req,
         ResponseEndpoint::TypedPermission,
         Some(TypedPermissionResponse {
-            receipt: permission_receipt,
+            receipt: decision.0,
+            source: decision.1,
             guard: response_guard,
             approval: approval.map(Arc::new),
             permission_guard,
@@ -307,11 +312,12 @@ async fn submit_response_inner(
     let response_access: &dyn SessionAccess = bound_access.as_deref().unwrap_or(state.as_ref());
 
     let submission = if let Some(permission) = permission.as_ref() {
-        bamboo_engine::session_app::respond::submit_resumable_permission_response_checked_guarded(
+        bamboo_engine::session_app::respond::submit_resumable_decision(
             response_access,
             input,
             expected_tool_call_id,
             permission.receipt.clone(),
+            permission.source,
             response_guard,
         )
         .await
@@ -632,6 +638,8 @@ pub(super) async fn recover_committed_once_response(
     let Some(current) = current.filter(|current| {
         expected.matches_session(current)
             && current.check_execution_compatibility().is_ok()
+            && bamboo_domain::pending_timeout_handoff(current)
+                == bamboo_domain::pending_timeout_handoff(session)
             && needs_once_response_handoff(current, receipt)
     }) else {
         handoff.abandon().await;
