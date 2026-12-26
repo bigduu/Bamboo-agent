@@ -136,25 +136,6 @@ target size. Standard [Ubuntu runners](https://docs.github.com/en/actions/how-to
 advertise 14 GB SSD storage. A full cold hosted run must establish that the
 suite fits; a tiny executor fixture or cache hit does not prove capacity.
 
-Cargo cache writes prioritize the longer merge-gate jobs. The Ticket, Server
-settings, packages-0, Windows ARM64 and MSRV jobs save dependency outputs. The
-Linux Shell shard saves a separate Ubuntu 22.04 cache when selected. The
-selected Observer tests save their API-only test dependencies, and Planner
-lint saves dependencies for the shared Planner and Observer API-only lint
-checks. Cargo compiles and validates workspace crates from the exact event
-source.
-
-The packages-3 pilot restores packages-0 dependencies on the same Linux
-profile. Only packages-0 saves that key. Measure the restore plus compilation
-time on matching cold and warm runs before extending this to more shards.
-All package tests still run independently.
-
-Same-repository feature PRs can warm these caches for their own retries.
-To seed shared caches for later PRs, dispatch CI on the current exact `dev`
-SHA with `warm_feature_caches=true`. That dispatch includes the Linux Shell
-probes and keeps the optional Windows x64 and macOS diagnostics controlled by
-`native_diagnostics`. A PR continues to run its own required checks.
-
 The Windows ARM64 frontend check uses the bundled LLVM linker with the native
 MSVC target. It verifies the CLI's PE architecture and launches the executable
 to exercise the committed embedded frontend.
@@ -207,3 +188,39 @@ Release-source publication cutover is separate from #2311. Frozen legacy release
 matrices, main admission and historical recovery remain active until it lands.
 See [CI and publication flow](../releases/ci-publication-flow.md) for those
 activation boundaries. No new production dispatch is implied.
+
+## Cargo dependency caches
+
+Feature CI restores Cargo dependencies, then builds workspace crates from
+the tested commit and runs every selected check. PRs only read these caches.
+GitHub [scopes caches saved on a PR to its merge ref](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache).
+Concurrent PRs can read their base branch's caches, but cannot share each
+other's copies.
+
+Only an explicit warm run on protected `dev` saves dependencies. After a
+toolchain change or repeated misses on new PRs, check the shared keys.
+If the relevant cache is missing, dispatch CI once from this repository.
+
+```bash
+gh api 'repos/{owner}/{repo}/actions/caches?ref=refs/heads/dev&per_page=100' \
+  --jq '.actions_caches[] | [.key, .size_in_bytes, .last_accessed_at] | @tsv'
+sha=$(gh api 'repos/{owner}/{repo}/branches/dev' --jq .commit.sha)
+gh workflow run ci.yml --ref dev -f snapshot_sha="$sha" -F warm_feature_caches=true
+```
+
+The dispatch validates that exact SHA and runs full feature CI, including
+Linux Shell probes. Windows x64 and macOS diagnostics still require
+`native_diagnostics`. Check the next PR's Rust cache steps for restores.
+A cold PR still runs all selected checks, but its retry cannot use a new
+PR-local cache.
+
+One job saves each key. Ticket and Server settings seed the Agent and Server
+shards. The Shell probe uses its own Ubuntu 22.04 key. The packages-3 pilot
+reads packages-0 dependencies. The remaining package shards, both ARM64
+targets and MSRV each use separate keys. Lint seeds the all-features
+dependencies for Lint and Documentation. Documentation never saves its
+target directory. Every run builds its own Rustdoc site and packages a fresh
+`target/pages` with the current source receipt. Observer tests seed their
+API-only test dependencies. Planner lint seeds the shared Planner and
+Observer API-only lint key. Measure restore and compilation times on matching
+cold and warm runs before sharing more keys.

@@ -35,12 +35,7 @@ pub fn configure_routes(cfg: &mut web::ServiceConfig) {
 /// rate limiting is App-level middleware, not route configuration. See
 /// [`crate::config::build_rate_limiter`]. (Name kept for back-compat.) #13.
 pub fn configure_routes_with_rate_limiting(cfg: &mut web::ServiceConfig) {
-    cfg.configure(agent_routes)
-        .configure(bamboo_v1_routes)
-        .configure(openai_prefixed_routes)
-        .configure(anthropic_routes)
-        .configure(gemini_routes)
-        .configure(crate::discussions::http::guest_routes);
+    configure_routes(cfg);
 }
 
 #[cfg(test)]
