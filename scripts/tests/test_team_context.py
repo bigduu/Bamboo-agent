@@ -167,6 +167,21 @@ class TeamContext(unittest.TestCase):
             for s in ("EVIDENCE=delta.txt:", "EVIDENCE=base.txt:R=10", "R=1", ""):
                 self.assertEqual(perturb(draft(s), case, False, False, True), 0)
 
+    def test_duplicate_read_probe_only_alters_a_real_single_followup(self):
+        for case in ("repeated_read", "peer_read", "repeated_read_twice"):
+            parts = stream("Read", {"file_path": "/fixture/delta.txt"})
+            self.assertFalse(perturb(parts, case, False, True, False))
+            parts[0]["choices"][0]["delta"]["tool_calls"][0]["id"]="call_first"
+            self.assertFalse(perturb(parts, case, True, True, False))
+            self.assertFalse(perturb(parts, case, False, False, True))
+            self.assertEqual(perturb(parts, case, False, True, False),1)
+            self.assertFalse(perturb(parts, case, False, True, False))
+            calls = list(tool_fragments(parts))
+            self.assertEqual([v[0] for v in calls], ["Read","Read"])
+            self.assertEqual(calls[0][1]["file_path"],"/fixture/delta.txt")
+            target = "audit.txt" if case=="peer_read" else "delta.txt"
+            self.assertEqual(calls[1][1]["file_path"],"/fixture/"+target)
+
     def test_parent_arithmetic_probe_keeps_the_complete_receipts_and_all_other_fields(self):
         ack = "ACK 012300 025031 712342\n"
         def frames(prefix):

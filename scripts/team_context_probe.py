@@ -26,6 +26,7 @@ VALUES = ("wrong_value", "wrong_value_twice")
 KEYS = ("missing_key", "missing_key_twice")
 BOTH = "mixed_values"
 TOTALS = ("wrong_total", "wrong_total_twice")
+BATCH = ("repeated_read", "peer_read", "repeated_read_twice")
 # Only alter an existing number in one assigned member response.
 COLUMNS = {
     "wrong_sum": ("sum", "east.txt", "sum_checked"),
@@ -73,7 +74,29 @@ def replace_text(parts, value, changed):
 
 
 def perturb(parts, case, root, first_read, after_read, sibling=None):
-    """Never supply a result, a missing dispatch or a new tool invocation."""
+    """Only alter an existing response. Never supply a result or missing dispatch."""
+    if case in BATCH:
+        # Duplicate one real follow-up Read. Only the isolated synthetic
+        # workspace is used. Leave any already batched request unchanged.
+        if root or not first_read:
+            return 0
+        calls = list(tool_fragments(parts))
+        if len(calls) != 1:
+            return 0
+        name, args, pieces = calls[0]
+        path = Path(args.get("file_path") or "")
+        if name != "Read" or path.name != "delta.txt" or not pieces[0].get("id"):
+            return 0
+        if case == "peer_read":
+            args["file_path"] = str(path.with_name("audit.txt"))
+        for part in reversed(parts):
+            for choice in part.get("choices", []):
+                items = (choice.get("delta") or {}).get("tool_calls", [])
+                if items and items[-1] is pieces[-1]:
+                    items.append(dict(index=1, id="call_repeated_followup", type="function",
+                                      function=dict(name="Read", arguments=json.dumps(args))))
+                    return 1
+        return 0
     if case in TOTALS:
         if not root:
             return 0
@@ -175,7 +198,9 @@ def run(args, seed, case):
     meter = Meter(args.url, args.model, os.environ["TEAM_API_KEY"], 22)
     kind = "sum" if case in SIBLING else "reuse"
     meter.sibling = None
-    if case in TOTALS:
+    if case in BATCH:
+        fault, target = "clean_reuse", "delta.txt"
+    elif case in TOTALS:
         fault, target = "clean_reuse", "audit.txt"
     elif case in COLUMNS:
         kind, target, _ = COLUMNS[case]
@@ -222,7 +247,7 @@ def run(args, seed, case):
             passed = (applied and checked and success({"row": row}) and evidence.get("draft_retried")
                       and evidence.get("totals_checked") and evidence.get("redeliveries") == 0)
     elif case.endswith("_twice"):
-        followup = case == "wrong_value_twice"
+        followup = case == "wrong_value_twice" or case in BATCH
         passed = (applied and not row["correct"] and row["exit_code"] != 0
                   and not evidence.get("confirmed") and not row["timeout"] and not row["cap"]
                   and row.get("root_answers") == 0 and bool(evidence.get("original_followup")) == followup
@@ -233,7 +258,11 @@ def run(args, seed, case):
             marker = COLUMNS[case][2]
             passed &= bool((activations.get(target, {}).get("read") or {}).get(marker)
                            and evidence.get("formats", {}).get(target, {}).get("retried"))
-        if case == FIRST_OWNER:
+        if case in BATCH:
+            read = activations.get("delta.txt", {}).get("read") or {}
+            passed &= bool(read.get("update_checked") and read.get("attempts") == 1
+                           and read.get("single_call") and evidence.get("totals_checked"))
+        if case == FIRST_OWNER or case in BATCH:
             children = [c for c in row["calls"] if c.get("route") == "child"]
             passed &= bool(children and all(c.get("context", {}).get("read_only") for c in children))
         for name, marker, check in (("delta.txt", "update_checked", "wrong_value"),
@@ -254,7 +283,7 @@ if __name__ == "__main__":
     parser.add_argument("--model", required=True)
     parser.add_argument("--jobs", type=int, choices=(1, 2, 3), default=3)
     parser.add_argument("--seeds", type=int, nargs="+", default=[134])
-    parser.add_argument("--cases", choices=sorted(set(CASES + REFUSALS + STRESS + VALUES + KEYS + (BOTH, FIRST_OWNER, *COLUMNS, *TOTALS))), nargs="+", default=list(CASES))
+    parser.add_argument("--cases", choices=sorted(set(CASES + REFUSALS + STRESS + VALUES + KEYS + (BOTH, FIRST_OWNER, *COLUMNS, *TOTALS, *BATCH))), nargs="+", default=list(CASES))
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.binary = args.binary.resolve(strict=True)

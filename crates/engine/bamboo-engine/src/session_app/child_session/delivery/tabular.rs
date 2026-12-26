@@ -25,7 +25,7 @@ pub(super) const MARKERS: &[&str] = &[
 type Values = BTreeMap<u8, i64>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Op {
+pub(super) enum Op {
     Add,
     Subtract,
 }
@@ -82,7 +82,7 @@ fn all_keys(spec: &str, name: &str) -> bool {
     })
 }
 
-fn operation<'a>(input: &'a str, spec: &str, name: &str) -> Option<(Op, &'a str)> {
+pub(super) fn operation<'a>(input: &'a str, spec: &str, name: &str) -> Option<(Op, &'a str)> {
     if !all_keys(spec, name) {
         return None;
     }

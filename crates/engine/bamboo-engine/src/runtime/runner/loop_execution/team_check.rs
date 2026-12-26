@@ -94,6 +94,39 @@ impl TeamCheck {
                 .is_none_or(|scope| scope.owns_live_root(&session.root_session_id))
     }
 
+    /// A provider may ignore parallel_tool_calls=false. Recheck the
+    /// dispatch only on an unexpected batch in a fresh, admitted follow-up.
+    pub(super) async fn redundant_reads(
+        &self,
+        session: &Session,
+        config: &AgentLoopConfig,
+        calls: &[bamboo_domain::ToolCall],
+    ) -> bool {
+        if !matches!(self, Self::NeedRead { repeat: false })
+            || !config.compact_read_context
+            || calls.len() < 2
+            || !session
+                .session_inbox_admission()
+                .and_then(|a| a.latest_admitted_id())
+                .is_some_and(|id| {
+                    session
+                        .messages
+                        .last()
+                        .is_some_and(|m| m.role == Role::User && m.id == id.as_str())
+                })
+        {
+            return false;
+        }
+        let (Some(store), Some(id)) = (config.storage.as_ref(), session.parent_session_id.as_ref())
+        else {
+            return false;
+        };
+        let Ok(Some(parent)) = store.load_session(id).await else {
+            return false;
+        };
+        delivery::redundant_update_reads(&parent, session, calls)
+    }
+
     /// One corrective full Read per assignment. A second successful tool
     /// result without proof (e.g. another range or a clipped file) cannot
     /// be repaired by polling, nor by accepting a plausible-looking draft.
@@ -116,7 +149,9 @@ impl TeamCheck {
         }
         match self {
             Self::NeedRead { repeat: true } => "No complete receipt. Call Read once on the assigned file from the start, with file_path only. Omit limit and offset. Do not answer from fragments.".into(),
-            Self::NeedRead { repeat: false } => "Read the assigned file now with file_path only. Use its absolute path directly. Omit limit and offset. No directory listing.".into(),
+            Self::NeedRead { repeat: false } if matches!(retry,Some(Retry::Requested)) =>
+                "Use exactly one Read for the current assignment. Use the new file's absolute file_path only. Earlier values are in your previous report. No batch, limit, offset, other files or directory listing.".into(),
+            Self::NeedRead { repeat: false } => "Call Read once for the assigned file with file_path only. Use its absolute path. Omit limit, offset, other files and directory listings.".into(),
             Self::Member { report, .. } => match retry {
                 Some(Retry::Member { receipt, correction }) if session.messages.last().is_some_and(|m| m.id == *receipt) => {
                     format!("Report rejected. {correction} {}", report.hint())

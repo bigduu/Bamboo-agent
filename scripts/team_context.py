@@ -38,7 +38,9 @@ def request_context(message):
     # They are diagnostic hints only. Only persisted report metadata counts.
     text = "\n".join(str(m.get("content", "")) for m in prompts
                      if m.get("role") in ("system", "developer", "user"))
+    parallel=message.get("parallel_tool_calls")
     return dict(tool_count=len(tools), tool_bytes=encoded_size(tools), prompt_sizes=prompt_sizes(prompts),
+                parallel=parallel if isinstance(parallel,bool) else None,
                 system_bytes=encoded_size(system), message_bytes=encoded_size(prompts),
                 has_read="Read" in names, has_dispatch="SubAgent" in names,
                 read_only=names == ["Read"], dispatch_only=names == ["SubAgent"],

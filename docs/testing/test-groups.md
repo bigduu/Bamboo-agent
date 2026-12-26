@@ -1317,6 +1317,22 @@ missing receipt can it re-read the parent once, without a timer. It must
 still prove the same task, actor and successful dispatch. Otherwise the
 ordinary catalog stays in force and no unverified report is admitted.
 
+For scoped Read members the Host asks the provider to disable parallel
+tool calls inside a member request. The parent can still dispatch both
+members together. A provider can ignore that option. Before executing
+a batch on a fresh update from the original member, the Host checks for
+a duplicate or an unassigned file alongside the explicitly assigned
+update. Only an unambiguous one-table update with a matching dispatch
+gets this protection. The Host rejects the entire proposed batch and
+can request one single Read under the existing correction limits. It
+does not execute a subset or apply this check to ordinary multi-file work.
+
+Use `--cases repeated_read peer_read repeated_read_twice` to copy a real
+follow-up Read within the synthetic test workspace. The second case
+points the copy at the reviewer's file. The last case repeats the fault
+on the correction and must stop before publication. Check actual tool
+counts, wire options and fresh Read receipts in addition to the answer.
+
 Use `--cases wrong_value wrong_value_twice` to change one number in a
 real follow-up response while retaining valid syntax and transport. The
 first case requires a corrected, numerically checked report and confirmed

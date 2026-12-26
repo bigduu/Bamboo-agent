@@ -3167,7 +3167,12 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         required_tool,
         final_usage,
     );
-    if task_split.is_some() || standalone_discovery {
+    // A compact report is tied to one Read receipt. Sibling members
+    // still run in parallel and the parent's dispatch remains batched.
+    let single_read = config.compact_read_context
+        && session.kind == bamboo_domain::SessionKind::Child
+        && matches!(tool_schemas,[only] if only.function.name=="Read");
+    if task_split.is_some() || standalone_discovery || single_read {
         planned.request_options.parallel_tool_calls = Some(false);
     }
     if !continuation_enabled {

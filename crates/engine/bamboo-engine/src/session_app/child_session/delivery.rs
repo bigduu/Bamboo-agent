@@ -245,6 +245,69 @@ pub(crate) async fn assigned_local_read(
         && assignment(&saved, child, true).is_some()
 }
 
+/// Only an explicit, complete, one-table update can reject a proposed
+/// batch before execution. A prior assignment, unbound peer message or
+/// multiple files requested together must not activate this correction.
+pub(crate) fn redundant_update_reads(
+    parent: &Session,
+    child: &Session,
+    calls: &[bamboo_domain::ToolCall],
+) -> bool {
+    if !local_member(parent, child) {
+        return false;
+    }
+    let (Some(input), Some(contract), Some(task)) = (
+        local_request(parent),
+        contract(parent),
+        assignment(parent, child, true),
+    ) else {
+        return false;
+    };
+    redundant_reads(input, &contract, &task.message, calls).unwrap_or(false)
+}
+
+fn redundant_reads(
+    input: &str,
+    contract: &Contract<'_>,
+    task: &str,
+    calls: &[bamboo_domain::ToolCall],
+) -> Option<bool> {
+    if !(2..=16).contains(&calls.len()) {
+        return None;
+    }
+    let mut assigned = None;
+    for call in calls {
+        if call.function.name != "Read" || call.function.arguments.len() > 16384 {
+            return None;
+        }
+        let args = super::result_projection::unique_json(&call.function.arguments).ok()?;
+        let path = args["file_path"].as_str()?;
+        let name = std::path::Path::new(path).file_name()?.to_str()?;
+        if name.len() > 128
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        {
+            return None;
+        }
+        if mentions_file(task, name) {
+            if let Some(expected) = &assigned {
+                if expected != path {
+                    return None;
+                }
+                continue;
+            }
+            if contract.shape(name) != Shape::Pairs
+                || tabular::operation(input, contract.spec, name).is_none()
+            {
+                return None;
+            }
+            assigned = Some(path.to_owned());
+        }
+    }
+    Some(assigned.is_some())
+}
+
 pub(crate) const INVALID_REPORT: &str = "team_report: invalid or incomplete compact Read report";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1042,6 +1105,37 @@ mod tests {
         assert!(!valid(&child, "read other.log"));
         child.messages.last_mut().unwrap().content = "NOTE=wrong.log:23".into();
         assert!(!valid(&child, "read data.log"));
+    }
+
+    #[test]
+    fn a_single_keyed_update_rejects_duplicate_or_unassigned_reads_only() {
+        let input="读取 patch.csv 按键加上 qty。成员只回复一行 LOG=文件名.csv:结果，patch 列出所有新值，写作字母=整数。";
+        let contract = parse_contract(input).unwrap();
+        let check = |task: &str, names: &[&str]| {
+            let calls = names
+                .iter()
+                .enumerate()
+                .map(|(i, name)| bamboo_domain::ToolCall {
+                    id: format!("{i}"),
+                    tool_type: "function".into(),
+                    function: bamboo_domain::FunctionCall {
+                        name: "Read".into(),
+                        arguments: json!({"file_path":name}).to_string(),
+                    },
+                })
+                .collect::<Vec<_>>();
+            redundant_reads(input, &contract, task, &calls).unwrap_or(false)
+        };
+        assert!(check("Read patch.csv", &["/d/patch.csv", "/d/patch.csv"]));
+        assert!(check("Read patch.csv", &["/d/other.csv", "/d/patch.csv"]));
+        assert!(!check("Read patch.csv", &["/d/patch.csv"]));
+        assert!(!check("Read patch.csv", &["/d/other.csv", "/d/third.csv"]));
+        assert!(!check(
+            "Read patch.csv and other.csv",
+            &["/d/patch.csv", "/d/other.csv"]
+        ));
+        assert!(!check("Read patch.csv", &["/d/patch.csv", "/b/patch.csv"]));
+        assert!(!check("Read other.csv", &["/d/other.csv", "/d/other.csv"]));
     }
 
     #[test]

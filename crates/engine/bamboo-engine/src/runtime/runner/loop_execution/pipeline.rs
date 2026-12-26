@@ -5594,6 +5594,33 @@ async fn run_pipeline_inner(
                 ));
                 break;
             }
+            if !llm_output.output_truncated && stream_output.tool_calls.len() > 1 {
+                if let Some(check) = &team_check {
+                    if check.redundant_reads(session, config, &stream_output.tool_calls).await {
+                        // Discard the whole private proposal before dispatch.
+                        // Never execute a selected subset of a tool batch.
+                        if let Some(visible) = stream_output.visible_message {
+                            let _ = event_tx.send(AgentEvent::VisibleMessageDiscard {
+                                message_id: visible.message_id,
+                            }).await;
+                        }
+                        record_no_tool_calls_round_completed(
+                            state.metrics_collector.as_ref(), &round_id, &state.session_id,
+                            session, round_activity.token_usage(),
+                        );
+                        let room = config.run_budget.max_rounds
+                            .is_none_or(|max| turn_counter.saturating_add(1) < max);
+                        if cancel_token.is_cancelled() {
+                            terminal_error = Some(AgentError::Cancelled);
+                        } else if room && check.retry(session, config, "", &mut report_retry, false).await.is_some() {
+                            turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                        } else {
+                            terminal_error = Some(AgentError::Tool(check.error().into()));
+                        }
+                        break;
+                    }
+                }
+            }
             let activation_attempt =
                 match validate_explicit_activation_first_step(session, &stream_output.tool_calls) {
                     Ok(attempt) => attempt,
