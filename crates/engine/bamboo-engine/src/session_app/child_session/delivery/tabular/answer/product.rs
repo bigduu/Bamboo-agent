@@ -220,7 +220,7 @@ pub(super) fn prepare(task: &str, spec: &str, reports: [(&str, &str); 2]) -> Opt
 
 impl Plan {
     pub(super) fn hint(&self, errors: Vec<usize>) -> String {
-        let mut hint = String::from("ACK complete. Recompute from the selected rows.");
+        let mut hint = String::from("Recompute from the selected rows.");
         for i in errors {
             hint.push_str(&format!(
                 " Field {} is the {}.",
@@ -303,6 +303,30 @@ mod tests {
                 && !hint.contains("9999")
                 && !hint.contains("20")
         );
+        for replayed in [false, true] {
+            d.replayed = replayed;
+            let hint = d.correction(&retry).unwrap();
+            assert!(hint.contains("exactly two plain lines"));
+            assert!(hint.contains("repeat ACK followed by all 2 distinct"));
+            assert!(hint.contains("USE= followed by exactly 4"));
+            for forbidden in [
+                "ACK complete",
+                "output only ACK",
+                "655123",
+                "431129",
+                "9999",
+            ] {
+                assert!(!hint.contains(forbidden));
+            }
+            for invalid in [
+                "ACK 431129 655123",
+                "USE=16,7,-6,20",
+                "ACK 431129 431129\nUSE=16,7,-6,20",
+                "ACK 431129 655123\nUSE=16,7,-6,20\nok",
+            ] {
+                assert!(d.validate(invalid).is_none());
+            }
+        }
         let proof = d.validate("ACK 431129 655123\nUSE=16,7,-6,20").unwrap().1;
         assert_eq!(proof["integer_layout_checked"], true);
         assert_eq!(proof["matched_products_checked"], true);

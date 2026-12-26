@@ -613,6 +613,9 @@ impl Report {
 
     pub(crate) fn correction(&self, draft: &str) -> String {
         let Some(values) = self.normalized_values(draft) else {
+            if let Some(hint) = self.check.as_ref().and_then(tabular::Check::copy_format) {
+                return hint;
+            }
             return "Use the exact prefix and format below, with no task tags, prose or markup. Never repeat a key.".into();
         };
         if let Some(check) = self.check.as_ref().filter(|c| !c.accepts(&values)) {
@@ -1020,8 +1023,19 @@ impl Delivery {
     }
 
     pub(crate) fn correction(&self, recheck: &Recheck) -> Option<String> {
-        (self.answer.is_some() && self.frames.iter().map(|f| &f.source).eq(&recheck.sources))
-            .then(|| format!("{} {}", recheck.hint, self.hint()))
+        let answer = self.answer.as_ref()?;
+        if !self.frames.iter().map(|f| &f.source).eq(&recheck.sources) {
+            return None;
+        }
+        // This correction follows an authenticated, complete ACK. The first
+        // attempt's missing-receipt fallback would invite an ACK-only reply.
+        // Still require fresh confirmation without quoting codes or draft text.
+        Some(format!(
+            "{} Host transport protocol (first line removed before display): reply again with exactly two plain lines. Line 1 must repeat ACK followed by all {} distinct six-digit RECEIPT codes separated by spaces. {} No tools or commentary.",
+            recheck.hint,
+            self.frames.len(),
+            answer.retry_layout(),
+        ))
     }
 
     pub(crate) fn validate(&self, draft: &str) -> Option<(String, Value)> {

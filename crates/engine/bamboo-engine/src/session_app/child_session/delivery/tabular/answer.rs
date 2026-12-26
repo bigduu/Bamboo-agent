@@ -275,13 +275,17 @@ impl Answer {
         self.mismatches(answer).is_some_and(|v| v.is_empty())
     }
 
+    pub(in super::super) fn retry_layout(&self) -> String {
+        format!(
+            "Line 2 must start with {}= followed by exactly {} comma-separated integers in the requested order.",
+            self.label,
+            self.count()
+        )
+    }
+
     pub(in super::super) fn correction(&self, answer: &str) -> Option<String> {
         let Some(errors) = self.mismatches(answer) else {
-            return Some(format!(
-                "After ACK, return {}= and exactly {} comma-separated integers.",
-                self.label,
-                self.count()
-            ));
+            return Some("Rebuild the entire final line from the delivered rows.".into());
         };
         if errors.is_empty() {
             return None;
@@ -292,8 +296,7 @@ impl Answer {
         let Fields::Totals(fields) = &self.fields else {
             return None;
         };
-        let mut hint =
-            String::from("ACK complete. Recompute the following total(s) from the delivered rows.");
+        let mut hint = String::from("Recompute the following total(s) from the delivered rows.");
         for i in errors {
             let inputs = &fields[i].inputs;
             hint.push_str(&format!(" Field {} uses {} rows.", i + 1, inputs.len()));
@@ -420,6 +423,8 @@ mod tests {
         let recheck = delivery.recheck(bad).unwrap();
         let hint = delivery.correction(&recheck).unwrap();
         assert!(hint.contains("Field 3") && hint.contains("[8, 11]"));
+        assert!(hint.contains("all 3 distinct") && hint.contains("CHECK="));
+        assert!(!hint.contains("ACK complete") && !hint.contains("output only ACK"));
         assert!(!hint.contains("12345") && !hint.contains("19"));
         for wrong in [
             "CHECK=8,19,24",

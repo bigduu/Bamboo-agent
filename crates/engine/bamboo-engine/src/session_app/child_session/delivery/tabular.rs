@@ -469,6 +469,18 @@ impl Check {
         }
     }
 
+    /// A malformed copy has no trustworthy draft fields. Use only the
+    /// cardinality obtained independently from the successful Read.
+    pub(super) fn copy_format(&self) -> Option<String> {
+        let Rule::Copy(source) = &self.0 else {
+            return None;
+        };
+        Some(format!(
+            "Use the exact prefix below and exactly {} requested pairs. Keep each key with its own integer from the same row. Omit line numbers, headers, duplicate keys and commentary.",
+            source.len()
+        ))
+    }
+
     /// One retry can reference the member's own, already verified operands.
     /// Never name a missing key, quote draft text or supply computed results.
     pub(super) fn feedback(&self, values: &str) -> String {
@@ -483,7 +495,7 @@ impl Check {
                     .take(6)
                     .map(|(id, _)| char::from(*id))
                     .collect::<String>();
-                let mut hint = format!("Rebuild the complete list from the Read. Include exactly {} requested pairs, preserving the original value of every matching row.",source.len());
+                let mut hint = format!("Rebuild exactly {} requested pairs from the Read. Keep each key with its own integer from the same row. Ignore line numbers.",source.len());
                 if !ids.is_empty() {
                     hint.push_str(&format!(" Pay special attention to key(s) {ids}."));
                 }
@@ -655,6 +667,32 @@ mod tests {
         let (_, proof) = report.validate("SUMMARY=checks.tsv:B,Y", true).unwrap();
         assert_eq!(proof["selection_checked"], true);
         assert!(proof.get("update_checked").is_none());
+    }
+
+    #[test]
+    fn malformed_copy_corrects_the_count_without_leaking_values_or_keys() {
+        let report = Report {
+            shape: Shape::Pairs,
+            followup: false,
+            check: Some(Check(Rule::Copy(pairs(PRIOR).unwrap()))),
+            prefix: "SUMMARY=incoming.csv:".into(),
+            sort: true,
+        };
+        for bad in [
+            "INJECT=R=8,X=0",
+            "SUMMARY=incoming.csv:R=8,R=8,P=10",
+            "SUMMARY=incoming.csv:P=10,R=8",
+        ] {
+            assert!(report.validate(bad, true).is_none());
+            let hint = report.correction(bad);
+            assert!(hint.contains("3 requested pairs") && hint.contains("same row"));
+            for forbidden in ["INJECT", "P=", "R=", "Z=", "X=", "10", "8", "-2"] {
+                assert!(!hint.contains(forbidden));
+            }
+        }
+        assert!(report
+            .validate("SUMMARY=incoming.csv:P=10,R=8,Z=-2", true)
+            .is_some());
     }
 
     #[test]
