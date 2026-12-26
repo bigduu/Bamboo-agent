@@ -13,6 +13,7 @@ use bamboo_domain::{
     CapabilityLoadingMode, EffectiveCallableSet, SessionCallerReference, SessionKind,
     DISCOVERY_CONTROL_FALLBACK_TOOL_NAME,
 };
+use bamboo_orchestration::parent_work::TeamReview;
 use bamboo_orchestration::session_capabilities::{
     Availability::{self, Blocked, Callable, Discoverable, Unavailable},
     Blocker, SessionCapabilities, SessionRole,
@@ -632,7 +633,7 @@ pub(crate) fn reconsider_team(
     session: &Session,
     schedule: &mut bamboo_orchestration::parent_work::TeamSchedule,
     prior_team: &[team_continuity::TeamMember],
-) -> Option<bamboo_orchestration::parent_work::TeamOpportunity> {
+) -> Option<TeamReview> {
     let Some(list) = session
         .task_list
         .as_ref()
@@ -641,13 +642,16 @@ pub(crate) fn reconsider_team(
         *schedule = Default::default();
         return None;
     };
-    let route_event = if prior_team.is_empty() {
-        None
-    } else {
-        team_continuity::first_plan_receipt(session)
+    let selected = orchestration_selected(session);
+    if !prior_team.is_empty() {
+        if let Some(receipt) = team_continuity::first_plan_receipt(session) {
+            return schedule.review_plan(&list.items, selected, receipt.id);
+        }
     }
-    .or_else(|| crate::session_app::child_completion_coordinator::released_member_event(session));
-    schedule.opportunity(&list.items, orchestration_selected(session), route_event)
+    let release = crate::session_app::child_completion_coordinator::released_member_event(session);
+    schedule
+        .opportunity(&list.items, selected, release)
+        .map(TeamReview::Work)
 }
 
 /// A compact conditional suggestion, never an assignment or a capacity grant.
@@ -659,20 +663,34 @@ pub(crate) fn team_advisory(
     wire: &[ToolSchema],
     mode: CapabilityLoadingMode,
 ) -> Option<String> {
-    let work = config.team_recheck.as_ref()?;
+    let review = config.team_recheck.as_ref()?;
     let list = session.task_list.as_ref()?;
     if list.session_id != session.id
         || session.is_project_manager_session()
         || !SessionCallerReference::from(session).is_ordinary_root()
-        || !work.still_matches(&list.items)
-        || !work.warrants_advice(orchestration_selected(session))
     {
         return None;
     }
     let routes = RequestRoutes::new(session, config, eligible, wire, mode);
-    (routes.policy.role == SessionRole::Root
-        && routes.route("Task", None) == Callable
-        && routes.route("SubAgent", Some("chat")) == Callable)
+    if routes.policy.role != SessionRole::Root
+        || routes.route("Task", None) != Callable
+        || routes.route("SubAgent", Some("chat")) != Callable
+    {
+        return None;
+    }
+    let work = match review {
+        TeamReview::PriorTargets { receipt_id } => {
+            let receipt = team_continuity::first_plan_receipt(session)?;
+            if !receipt.targets_only || receipt.id != receipt_id.as_str() {
+                return None;
+            }
+            let mut hint = String::from("[Team scheduling] Keep existing owners. For related follow-ups only, use SubAgent chat within scope and capacity.");
+            return append_prior_targets(&mut hint, &config.prior_team, " By launch.", 256)
+                .then_some(hint);
+        }
+        TeamReview::Work(work) => work,
+    };
+    (work.still_matches(&list.items) && work.warrants_advice(orchestration_selected(session)))
         .then(|| {
             let step = work.pending_step;
             let split = if let Some(running) = work.running_step {

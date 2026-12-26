@@ -1106,6 +1106,71 @@ fn prior_team_parent_with_plan() -> Session {
 }
 
 #[test]
+fn active_plan_targets_are_only_matches_at_the_exact_callable_receipt() {
+    use bamboo_domain::{FunctionCall, Message, TaskItemStatus, ToolCall};
+    use bamboo_orchestration::parent_work::{select_parent_work, TeamSchedule};
+    let mut parent = prior_team_parent_with_plan();
+    for item in &mut parent.task_list.as_mut().unwrap().items {
+        item.status = TaskItemStatus::InProgress;
+    }
+    parent.add_message(Message::assistant("", Some(vec![ToolCall {
+        id: "plan".into(),
+        tool_type: "function".into(),
+        function: FunctionCall {
+            name: "Task".into(),
+            arguments: json!({"tasks":[
+                {"content":"private","status":"in_progress"},{"content":"more","status":"in_progress"}
+            ]}).to_string(),
+        },
+    }])));
+    parent.add_message(Message::tool_result("plan", "recorded"));
+    let mut cfg = config(2);
+    let mut schedule = TeamSchedule::default();
+    for id in 1..=3 {
+        cfg.prior_team.push(team_continuity::TeamMember {
+            target: format!("prior/{id:016x}"),
+            role: "implementer",
+        });
+    }
+    assert!(reconsider_team(&parent, &mut schedule, &cfg.prior_team).is_none());
+    parent.set_root_orchestration_prompt_enabled(true);
+    let items = &parent.task_list.as_ref().unwrap().items;
+    assert!(select_parent_work(items).is_none());
+    assert!(schedule.opportunity(items, true, None).is_none());
+    assert!(reconsider_team(&parent, &mut schedule, &[]).is_none());
+    cfg.team_recheck = reconsider_team(&parent, &mut schedule, &cfg.prior_team);
+    let tools = [schema("Task", &[]), schema("SubAgent", &["chat"])];
+    let hint = |s: &Session, cfg: &AgentLoopConfig, wire: &[ToolSchema]| {
+        team_advisory(s, cfg, &tools, wire, CapabilityLoadingMode::StickyFallback)
+    };
+    let note = hint(&parent, &cfg, &tools).expect("two active leaves can match prior members");
+    assert!(note.len() <= 256 && note.contains("Keep existing owners."));
+    assert!(!note.contains("unassigned") && !note.contains('#') && !note.contains("private"));
+    assert_eq!(
+        quoted_targets(&note, "implementer"),
+        ["prior/0000000000000001", "prior/0000000000000002"]
+    );
+    assert!(reconsider_team(&parent, &mut schedule, &cfg.prior_team).is_none());
+    assert!(hint(&parent, &cfg, &tools[..1]).is_none());
+    assert!(hint(&parent, &cfg, &tools[1..]).is_none());
+    cfg.permission_mode = Some(PermissionMode::Plan);
+    assert!(hint(&parent, &cfg, &tools).is_none());
+    cfg.permission_mode = None;
+    cfg.capability_observations.project_worker = true;
+    assert!(hint(&parent, &cfg, &tools).is_none());
+    cfg.capability_observations.project_worker = false;
+    let mut changed = parent.clone();
+    changed.task_list.as_mut().unwrap().items[0].status = TaskItemStatus::Pending;
+    assert!(hint(&changed, &cfg, &tools).is_none());
+    parent.messages.last_mut().unwrap().id.push('x');
+    assert!(hint(&parent, &cfg, &tools).is_none());
+    cfg.team_recheck = reconsider_team(&parent, &mut schedule, &cfg.prior_team);
+    assert!(hint(&parent, &cfg, &tools).is_some());
+    cfg.prior_team.clear();
+    assert!(hint(&parent, &cfg, &tools).is_none());
+}
+
+#[test]
 fn prior_team_after_planning_fits_the_existing_advisory_budget() {
     use bamboo_domain::{FunctionCall, Message, ToolCall};
     let mut parent = prior_team_parent_with_plan();
