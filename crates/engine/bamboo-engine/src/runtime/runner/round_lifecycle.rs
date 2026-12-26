@@ -1320,29 +1320,47 @@ mod tests {
     #[test]
     fn promoting_the_board_keeps_the_ordinary_tool_prefix() {
         let catalog = ["Read", "SubAgent", "team_board", "Task", "WebFetch"].map(schema);
+        let mut human = catalog.to_vec();
+        human.insert(1, schema("session_loop"));
+        let mut root = Session::new("root", "model");
+        for mode in [
+            CapabilityLoadingMode::LegacyFullCatalog,
+            CapabilityLoadingMode::Progressive,
+        ] {
+            let wire = request_tool_schemas_for_loading_mode(&root, &human, mode, true);
+            assert_eq!(json!(wire.as_ref()), json!(human));
+        }
         for mode in [
             CapabilityLoadingMode::StickyFallback,
             CapabilityLoadingMode::StickyFallbackForRootChat,
         ] {
             for discovery in [true, false] {
-                let mut root = Session::new("root", "model");
-                let project = |s: &Session| {
-                    request_tool_schemas_for_loading_mode(s, &catalog, mode, discovery).into_owned()
+                let project = |s: &Session, tools: &[ToolSchema]| {
+                    request_tool_schemas_for_loading_mode(s, tools, mode, discovery).into_owned()
                 };
-                let before = project(&root);
-                assert!(!before.iter().any(|t| t.function.name == "team_board"));
-                root.agent_runtime_state
-                    .get_or_insert_default()
-                    .round
-                    .total_subagents_spawned = 1;
-                let after = project(&root);
-                let (board, prefix) = after.split_last().unwrap();
-                assert_eq!(board.function.name, "team_board");
-                assert_eq!(json!(prefix), json!(before));
-                assert_eq!(json!(board), json!(catalog[2]));
-                root.agent_runtime_state = None;
-                assert_eq!(json!(project(&root)), json!(before));
+                let mut prefix = ["Read", "SubAgent", "Task"].map(schema).to_vec();
+                if discovery {
+                    prefix.push(bamboo_domain::discovery_control_fallback_schema());
+                }
+                let mut with_loop = prefix.clone();
+                with_loop.push(human[1].clone());
+                for (tools, expected) in [(&catalog[..], prefix), (&human[..], with_loop)] {
+                    assert_eq!(json!(project(&root, tools)), json!(expected));
+                    root.agent_runtime_state
+                        .get_or_insert_default()
+                        .round
+                        .total_subagents_spawned = 1;
+                    let after = project(&root, tools);
+                    let (board, before) = after.split_last().unwrap();
+                    assert_eq!(json!(before), json!(expected));
+                    assert_eq!(json!(board), json!(catalog[2]));
+                    root.agent_runtime_state = None;
+                    assert_eq!(json!(project(&root, tools)), json!(expected));
+                }
             }
+            let child = Session::new_child("child", "root", "model", "Worker");
+            let wire = request_tool_schemas_for_loading_mode(&child, &catalog, mode, false);
+            assert_eq!(json!(wire.as_ref()), json!(&catalog[..4]));
         }
     }
 
