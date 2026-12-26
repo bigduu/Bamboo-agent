@@ -1824,23 +1824,23 @@ fn build_request_envelope_with_context_hashes<'a>(
             wire_tool_schemas,
             loading_mode,
         );
-        // A team's short-lived roster and board state share one bounded guide.
-        // Keep all of it after history even when a roster disappears on the
-        // next tool round. A one-request relocation would still break the prefix.
-        let live_team = guidance.team_chat_callable
-            && requested_family == Some(ProviderFamily::OpenAi)
+        // The roster and current Task version share one bounded guide. Keep
+        // it after history between roster observations and even when the
+        // current plan has no remaining ready steps.
+        let live_root = requested_family == Some(ProviderFamily::OpenAi)
             && super::uses_sticky_fallback(loading_mode)
             && session.authority_identity.is_ordinary()
             && !session.is_project_manager_session()
-            && has_team_history(session);
-        if live_team
+            && (guidance.root_task_visible
+                || (guidance.team_chat_callable && has_team_history(session)));
+        if live_root
             || session.supervisor_incarnation_id().is_some()
             || requested_family == Some(ProviderFamily::Anthropic)
         {
             live_routes = guidance.routes;
             // Pending results are the Parent's current input. Keep the guide
             // before the first of them, after any prior reply or tool batch.
-            if live_team {
+            if live_root {
                 if let Some(first) = real_transcript
                     .iter()
                     .rev()
@@ -2695,13 +2695,16 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
         .and_then(|policy| policy.pending_observation);
     let mut checkpoint_reprepares = 0usize;
     let mut observation_progress_hint = frame.observation_progress_hint;
+    let child_batch_wait = frame
+        .output_limit_recovery
+        .is_some_and(|p| p.child_batch_wait);
     let mut consider_team = !standalone_discovery
         && !tools_disabled
         && task_split.is_none()
         && !resuming
         && !buffer_acceptance
         && observation_progress_hint.is_none()
-        && config.team_recheck.is_some();
+        && (config.team_recheck.is_some() || child_batch_wait);
     // Keep recovery advice out of durable history. The first request may
     // have spent a substantial part of its budget on private inference.
     // Avoid asking the model to reconstruct any lost private reasoning.
@@ -2781,13 +2784,21 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             .as_ref()
             .map_or(&prepared_context, |item| &item.context);
         let team_hint = if consider_team && recovery.is_none() {
-            crate::runtime::runner::session_setup::capabilities::team_advisory(
-                session,
-                config,
-                tool_schemas,
-                wire_schemas,
-                loading_mode,
-            )
+            use crate::runtime::runner::session_setup::capabilities;
+            capabilities::team_advisory(session, config, tool_schemas, wire_schemas, loading_mode)
+                .or_else(|| {
+                    if child_batch_wait {
+                        capabilities::child_wait_advisory(
+                            session,
+                            config,
+                            tool_schemas,
+                            wire_schemas,
+                            loading_mode,
+                        )
+                    } else {
+                        None
+                    }
+                })
         } else {
             None
         };

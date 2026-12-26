@@ -257,7 +257,18 @@ pub(super) fn description() -> &'static str {
 
 /// Must run before launch-owner classification. Only legacy calls retain the
 /// previous missing-action → create behavior.
-pub(super) fn normalize(mut args: Value) -> Result<NormalizedCall, ToolError> {
+pub(super) fn normalize(args: Value) -> Result<NormalizedCall, ToolError> {
+    let example = bamboo_tools::permission::tool_permissions::subagent_wait_example(&args);
+    normalize_request(args).map_err(|error| match error {
+        ToolError::InvalidArguments(mut reason) if !example.is_empty() => {
+            reason.push_str(example);
+            ToolError::InvalidArguments(reason)
+        }
+        other => other,
+    })
+}
+
+fn normalize_request(mut args: Value) -> Result<NormalizedCall, ToolError> {
     if !args.is_object() {
         return Err(invalid("SubAgent arguments must be an object"));
     }

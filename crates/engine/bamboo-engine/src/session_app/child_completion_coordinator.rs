@@ -105,11 +105,12 @@ use child_completion_recovery::{
     can_replay_after_child_wait, ordinary_child_replay_candidate, ReleasedChildReplay,
     ReleasedWaitEvidence,
 };
-pub use parent_work::{parent_work_before_wait, worker_parent_work};
 pub(crate) use parent_work::{
-    ready_ids, released_member_event, MAX_CANDIDATES as MAX_PARENT_WORK_OUTCOMES, PARENT_READY_IDS,
-    PARENT_WAIT_ALL, PARENT_WORK_CONSIDERED,
+    explicit_pair_wait, ready_ids, released_member_event,
+    MAX_CANDIDATES as MAX_PARENT_WORK_OUTCOMES, PARENT_READY_IDS, PARENT_WAIT_ALL,
+    PARENT_WORK_CONSIDERED,
 };
+pub use parent_work::{parent_work_before_wait, worker_parent_work};
 
 enum ResumeOrigin {
     Legacy,
@@ -2068,26 +2069,27 @@ impl ChildCompletionCoordinator {
     /// A pending sibling is only a candidate for the same safe point. Its
     /// staged, fenced, leased or superseded delivery must not authorize a join.
     /// The owner's admission cursor still advances only on a real Inbox claim.
-    async fn ready_partial_sibling(
+    async fn ready_partial_generation(
         inbox: &dyn bamboo_domain::SessionInboxPort,
         pending: &SessionMessageEnvelope,
         current: &SessionMessageEnvelope,
-    ) -> bool {
+    ) -> Option<u64> {
         if pending.id != current.id || pending.correlation_id != current.correlation_id {
-            return false;
+            return None;
         }
         inbox
             .inspect_wake_readiness(&current.target_session_id, Utc::now())
             .await
             .ok()
             .and_then(|readiness| readiness.ready)
-            .is_some_and(|candidate| {
+            .filter(|candidate| {
                 candidate.id == pending.id
                     && candidate.lease_epoch.is_none()
                     && candidate.activation_policy == SessionActivationPolicy::InterruptSpecificWait
                     && candidate.coordinator_message_policy
                         == Some(SessionActivationPolicy::InterruptSpecificWait)
             })
+            .map(|candidate| candidate.generation)
     }
 
     /// Avoid waking an idle Root for a partial result when the last
@@ -2648,7 +2650,7 @@ impl ChildCompletionCoordinator {
             // A Root already reasoning on this All wait may consume the last
             // sealed result at a safe point. Each sibling must be admitted
             // or independently ready for that turn under this same wait.
-            let ordinary_all = tracked_wait
+            let ordinary_result = tracked_wait
                 && !guardian_control_changed
                 && parent.kind == SessionKind::Root
                 && parent.authority_identity.is_ordinary()
@@ -2660,11 +2662,14 @@ impl ChildCompletionCoordinator {
                     .as_ref()
                     .is_some_and(ordinary_child_replay_candidate)
                 && active_wait.as_ref().is_some_and(|wait| {
-                    wait.wait_for == ChildWaitPolicy::All
-                        && wait.child_session_ids.len() > 1
-                        && wait.provisional_deliveries.is_empty()
+                    wait.wait_for == ChildWaitPolicy::All && wait.provisional_deliveries.is_empty()
                 });
+            let ordinary_all = ordinary_result
+                && active_wait
+                    .as_ref()
+                    .is_some_and(|wait| wait.child_session_ids.len() > 1);
             let mut join_siblings = should_resume && ordinary_all;
+            let mut ready_generation = None;
             // Ticket draft publication has its own authority and side effects.
             let mut may_refresh = ordinary_all
                 && !refreshed_batch
@@ -2814,15 +2819,19 @@ impl ChildCompletionCoordinator {
                                 Some((previous, admitted))
                                     if previous.created_at >= wait.registered_at =>
                                 {
-                                    *admitted
-                                        || (may_refresh
-                                            && sibling_completion.source.is_some()
-                                            && Self::ready_partial_sibling(
-                                                sender.inbox().as_ref(),
-                                                previous,
-                                                &envelope,
-                                            )
-                                            .await)
+                                    if *admitted {
+                                        true
+                                    } else if may_refresh && sibling_completion.source.is_some() {
+                                        ready_generation = Self::ready_partial_generation(
+                                            sender.inbox().as_ref(),
+                                            previous,
+                                            &envelope,
+                                        )
+                                        .await;
+                                        ready_generation.is_some()
+                                    } else {
+                                        false
+                                    }
                                 }
                                 _ => false,
                             };
@@ -2901,8 +2910,31 @@ impl ChildCompletionCoordinator {
                         .and_then(|value| value.strip_prefix("child_completion_after_run:"));
                     // Joining only allows a claim. Finalizing owners and owners
                     // without a matching lifetime still get successors.
-                    let boundary = if guardian_control_changed || (should_resume && !join_siblings)
+                    // An untracked sibling can interrupt a targeted wait. Only
+                    // its actual admission can let this active owner join.
+                    let interrupt = if should_resume
+                        && ordinary_result
+                        && !ordinary_all
+                        && previous_delivery.is_none()
+                        && replay.is_none()
+                        && completion.error.is_none()
+                        && child_final_response.is_some()
                     {
+                        self.targeted_wait_interrupt(
+                            &parent,
+                            loaded_child.as_ref(),
+                            completion.completed_at,
+                        )
+                        .await
+                    } else {
+                        None
+                    };
+                    let boundary = if let Some(interrupt_generation) = interrupt {
+                        ChildCompletionBoundary::TargetedResult {
+                            birth: parent.created_at,
+                            interrupt_generation,
+                        }
+                    } else if guardian_control_changed || (should_resume && !join_siblings) {
                         ChildCompletionBoundary::ControlTransition
                     } else if tracked_wait
                         && completion.source.is_some()
@@ -2993,6 +3025,32 @@ impl ChildCompletionCoordinator {
                 {
                     refreshed_batch = true;
                     continue 'check_wait;
+                }
+                // Only the final, already verified publication may join the
+                // next observation. Do not include projection, control-plane
+                // changes, parent activation, or any still-running Child.
+                let _publishing = match (
+                    ready_generation,
+                    self.agent.activation_router(),
+                    explicit_pair_wait(&parent),
+                ) {
+                    (Some(generation), Some(router), Some(wait))
+                        if join_siblings
+                            && envelope
+                                .correlation_id
+                                .as_deref()
+                                .is_some_and(|id| id.starts_with("child_completion:")) =>
+                    {
+                        router.publishing_sibling(&parent, wait, generation)
+                    }
+                    _ => None,
+                };
+                #[cfg(test)]
+                if let Ok((entered, release)) =
+                    tests::BEFORE_CHILD_PUBLICATION.try_with(Clone::clone)
+                {
+                    entered.notify_one();
+                    release.notified().await;
                 }
                 match messenger.admit_child_outcome(envelope, sample).await {
                     Ok(admission) => {
@@ -7301,6 +7359,11 @@ impl ChildCompletionCoordinator {
         );
         Ok(())
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static OBSERVING_CHILD_PUBLICATION: Arc<tokio::sync::Notify>;
 }
 
 #[cfg(test)]
