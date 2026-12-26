@@ -84,7 +84,7 @@ impl TeamCheck {
             Self::NeedRead { repeat: true } => "No complete receipt. Call Read once on the assigned file from the start, with file_path only. Omit limit and offset. Do not answer from fragments.".into(),
             Self::NeedRead { repeat: false } => "Read the assigned file now with file_path only. Use its absolute path directly. Omit limit and offset. No directory listing.".into(),
             Self::Member { report, .. } if retried => {
-                format!("Invalid format. Start with the exact prefix below. Use the successful Read and omit task tags, prose and markup. {}", report.hint())
+                format!("Report rejected. Recheck each value and the exact prefix below. Use the successful Read and omit task tags, prose and markup. {}", report.hint())
             }
             Self::Member { report, .. } => report.hint(),
             Self::Parent(check) => check.hint(),

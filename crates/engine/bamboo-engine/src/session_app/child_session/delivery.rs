@@ -1,5 +1,6 @@
 //! Request-scoped compact Read reports. Shape, source and delivery are
-//! separate checks. None establishes that a member's calculation is true.
+//! separate checks. Only explicit integer updates also get a value check.
+mod update;
 use super::{
     result_projection::{read_path, SHORT_ANSWER_BYTES},
     team_review,
@@ -256,6 +257,7 @@ pub(crate) struct Report {
     sort: bool,
     shape: Shape,
     followup: bool,
+    update: Option<update::Update>,
 }
 
 impl Report {
@@ -284,14 +286,22 @@ impl Report {
         {
             return None;
         }
+        let shape = contract.shape(name);
+        let followup = child
+            .session_inbox_admission()
+            .and_then(|s| s.latest_admitted_id())
+            .is_some();
+        let update = if followup && shape == Shape::Pairs {
+            update::Update::prepare(parent, child, &contract, name)
+        } else {
+            None
+        };
         Some(Self {
             prefix: format!("{}={name}:", contract.label),
             sort: contract.sort,
-            shape: contract.shape(name),
-            followup: child
-                .session_inbox_admission()
-                .and_then(|s| s.latest_admitted_id())
-                .is_some(),
+            shape,
+            followup,
+            update,
         })
     }
 
@@ -313,6 +323,7 @@ impl Report {
             .as_str()
             .is_some_and(super::result_projection::lowercase_sha256)
             && Self::for_file(parent, child, task, path)
+                .filter(|check| check.update.is_some() == (meta["update_checked"] == true))
                 .and_then(|check| check.canonical(&reply.content))
                 .as_ref()
                 == Some(&reply.content)
@@ -330,7 +341,9 @@ impl Report {
         } else {
             ""
         };
-        let follow = if self.followup {
+        let follow = if let Some(update) = &self.update {
+            update.hint()
+        } else if self.followup {
             " Use the prior reply when required. If asked for updated values, apply each change to its original key and verify the result."
         } else {
             ""
@@ -395,13 +408,23 @@ impl Report {
             })
             .collect::<Vec<_>>()
             .join(",");
+        if self
+            .update
+            .as_ref()
+            .is_some_and(|update| !update.accepts(&list))
+        {
+            return None;
+        }
         Some(format!("{}{list}", self.prefix))
     }
 
     pub(crate) fn validate(&self, raw: &str, retried: bool) -> Option<(String, Value)> {
         let canonical = self.canonical(raw)?;
-        let proof = json!({"raw_sha256":hex::encode(Sha256::digest(raw.as_bytes())),
+        let mut proof = json!({"raw_sha256":hex::encode(Sha256::digest(raw.as_bytes())),
             "normalized": canonical!=raw.trim(),"retried":retried});
+        if self.update.is_some() {
+            proof["update_checked"] = json!(true);
+        }
         Some((canonical, proof))
     }
 }
@@ -720,6 +743,7 @@ mod tests {
             sort: true,
             shape: Shape::List,
             followup: false,
+            update: None,
         }
     }
 
