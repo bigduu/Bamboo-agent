@@ -88,6 +88,26 @@ fn env_response(
     }
 }
 
+fn env_mutation_response(
+    updated: &bamboo_config::Config,
+    revision: u64,
+    metadata: bamboo_config::CredentialSectionRuntimeMetadata,
+    section: Option<bamboo_config::SectionEnvelope<serde_json::Value>>,
+) -> Result<HttpResponse, AppError> {
+    let section = section.ok_or_else(|| {
+        AppError::InternalError(anyhow::anyhow!(
+            "env mutation completed without a typed section envelope"
+        ))
+    })?;
+    Ok(HttpResponse::Ok().json(env_response(
+        updated,
+        revision,
+        &metadata.credential_statuses,
+        section,
+        metadata.credential_health,
+    )))
+}
+
 /// `GET /bamboo/env-vars` – list all env vars without secret values or masks.
 pub async fn list_env_vars(app_state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
     let exact = app_state
@@ -205,18 +225,7 @@ pub async fn upsert_env_var(
         )
         .await?;
 
-    let section = section.ok_or_else(|| {
-        AppError::InternalError(anyhow::anyhow!(
-            "env mutation completed without a typed section envelope"
-        ))
-    })?;
-    Ok(HttpResponse::Ok().json(env_response(
-        &updated,
-        revision,
-        &metadata.credential_statuses,
-        section,
-        metadata.credential_health,
-    )))
+    env_mutation_response(&updated, revision, metadata, section)
 }
 
 /// `PUT /bamboo/env-vars` – replace the entire env vars list.
@@ -329,18 +338,7 @@ pub async fn replace_env_vars(
         })
         .await?;
 
-    let section = section.ok_or_else(|| {
-        AppError::InternalError(anyhow::anyhow!(
-            "env mutation completed without a typed section envelope"
-        ))
-    })?;
-    Ok(HttpResponse::Ok().json(env_response(
-        &updated,
-        revision,
-        &metadata.credential_statuses,
-        section,
-        metadata.credential_health,
-    )))
+    env_mutation_response(&updated, revision, metadata, section)
 }
 
 /// `DELETE /bamboo/env-vars/{name}` – delete a single env var.
@@ -372,18 +370,7 @@ pub async fn delete_env_var(
         )
         .await?;
 
-    let section = section.ok_or_else(|| {
-        AppError::InternalError(anyhow::anyhow!(
-            "env mutation completed without a typed section envelope"
-        ))
-    })?;
-    Ok(HttpResponse::Ok().json(env_response(
-        &updated,
-        revision,
-        &metadata.credential_statuses,
-        section,
-        metadata.credential_health,
-    )))
+    env_mutation_response(&updated, revision, metadata, section)
 }
 
 #[cfg(test)]
