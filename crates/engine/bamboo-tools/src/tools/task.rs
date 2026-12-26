@@ -631,7 +631,7 @@ impl Tool for TaskTool {
             "Preserve outcome, criteria and active or completed work. ",
             "Reusable workflows are optional. ",
             "Group via parentId. Keep dependsOn acyclic. ",
-            "For independent steps, delegate via SubAgent chat when allowed before reading assigned inputs. Reuse matching members. ",
+            "If requested or worth the overhead, delegate when allowed before reading assigned inputs. ",
             "Start only ready steps, one local step in_progress. ",
             "Completion needs all verified criteriaMet. ",
             "Host observations verify delivery.",
@@ -746,10 +746,9 @@ mod tests {
     fn parallel_input_ownership_is_visible_before_the_first_plan_update() {
         let tool = TaskTool::new();
         let description = tool.description();
-        assert!(description.contains("independent steps"));
-        assert!(description.contains("delegate via SubAgent chat when allowed"));
-        assert!(description.contains("before reading assigned inputs"));
-        assert!(description.contains("Reuse matching members"));
+        assert!(description.contains("before reading"));
+        assert!(description.contains("worth the overhead"));
+        assert!(description.contains("when allowed"));
         assert!(description.contains("verified criteriaMet"));
     }
 

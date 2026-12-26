@@ -156,7 +156,7 @@ impl TeamOpportunity {
 #[derive(Default)]
 pub struct TeamSchedule {
     ready: std::collections::HashSet<String>,
-    last_release: Option<String>,
+    last_route_event: Option<String>,
 }
 
 impl TeamSchedule {
@@ -170,21 +170,25 @@ impl TeamSchedule {
             .map(|item| item.work)
     }
 
+    /// A Host event can change available routes without changing leaf IDs,
+    /// for example a child release or renewed targets after a planning call.
+    /// Replaying the same event does not create another opportunity.
     pub fn opportunity(
         &mut self,
         tasks: &[TaskItem],
         orchestration_selected: bool,
-        release: Option<&str>,
+        route_event: Option<&str>,
     ) -> Option<TeamOpportunity> {
-        let released = release.is_some_and(|id| self.last_release.as_deref() != Some(id));
-        if released {
-            self.last_release = release.map(str::to_owned);
+        let routes_changed =
+            route_event.is_some_and(|id| self.last_route_event.as_deref() != Some(id));
+        if routes_changed {
+            self.last_route_event = route_event.map(str::to_owned);
         }
         let mut ready = std::collections::HashSet::new();
         let proposal = TeamOpportunity::select(tasks, |id| {
             ready.insert(id.to_owned());
         })
-        // A release can refresh an existing split, but cannot create work.
+        // A routing change can refresh an existing split, but cannot create work.
         .filter(|item| item.warrants_advice(orchestration_selected));
         // An unchanged pending leaf can first become parallel when another
         // step starts. Only suppress opportunities that were already eligible.
@@ -194,7 +198,7 @@ impl TeamSchedule {
         }
         let new_work = !ready.is_subset(&self.ready);
         self.ready = ready;
-        if new_work || released {
+        if new_work || routes_changed {
             proposal
         } else {
             None
