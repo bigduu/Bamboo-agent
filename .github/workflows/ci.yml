@@ -1498,9 +1498,10 @@ jobs:
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
-          shared-key: bamboo-ci-docs-${{ runner.os }}
+          # Only Clippy seeds this key. The Pages site must belong to this run.
+          shared-key: bamboo-ci-lint-${{ runner.os }}
           cache-workspace-crates: false
-          save-if: ${{ env.BAMBOO_RELEASE_CACHE_WRITE_ALLOWED == 'true' && env.BAMBOO_FEATURE_CACHE_WRITE_ALLOWED == 'true' }}
+          save-if: false
 
       - name: Build documentation
         run: cargo doc --no-deps --all-features --document-private-items
