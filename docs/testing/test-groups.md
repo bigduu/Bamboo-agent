@@ -1276,6 +1276,14 @@ cases limit the other member's first Read to one line. `direct_reviewer`,
 missing review and wrong follow-up target tasks. Report these additional
 conditions separately from natural dispatch.
 
+Use `--cases default_owner` to omit the review dispatch and run the
+remaining primary with the default profile. Check the member catalog on
+every model call, including the very first one. A newly launched member
+can start before its dispatch result reaches storage. Only on an initially
+missing receipt can it re-read the parent once, without a timer. It must
+still prove the same task, actor and successful dispatch. Otherwise the
+ordinary catalog stays in force and no unverified report is admitted.
+
 Use `--cases wrong_value wrong_value_twice` to change one number in a
 real follow-up response while retaining valid syntax and transport. The
 first case requires a corrected, numerically checked report and confirmed

@@ -187,16 +187,62 @@ fn mentions_file(message: &str, name: &str) -> bool {
     })
 }
 
-pub(crate) fn assigned_local_read(parent: &Session, child: &Session) -> bool {
-    if !requires_full_read(parent)
-        || !super::result_projection::observable_member(parent, child)
-        || !child.host_run_matches_launch()
-        || child.has_runtime_wait()
-        || child.is_child_launch_cancelled(child.child_launch_generation())
+fn local_member(parent: &Session, child: &Session) -> bool {
+    requires_full_read(parent)
+        && super::result_projection::observable_member(parent, child)
+        && child.host_run_matches_launch()
+        && !child.has_runtime_wait()
+        && !child.is_child_launch_cancelled(child.child_launch_generation())
+}
+
+/// A new member can run while its parent is persisting the dispatch.
+/// Re-read once on a missing initial receipt. The ordinary fast path
+/// neither loads a second snapshot nor waits for the other member.
+pub(crate) async fn assigned_local_read(
+    parent: &Session,
+    child: &Session,
+    reload: impl std::future::Future<Output = Option<Session>>,
+) -> bool {
+    if !local_member(parent, child) {
+        return false;
+    }
+    if assignment(parent, child, true).is_some() {
+        return true;
+    }
+    let Some((initial, prefix)) = child.messages.split_last() else {
+        return false;
+    };
+    if initial.role != Role::User
+        || prefix.iter().any(|m| m.role != Role::System)
+        || child.child_launch_generation() != 1
+        || child
+            .metadata
+            .get("spawned_by")
+            .is_none_or(|s| s != "SubAgent")
+        || child
+            .session_inbox_admission()
+            .and_then(|s| s.latest_admitted_id())
+            .is_some()
     {
         return false;
     }
-    assignment(parent, child, true).is_some()
+    let Some(index) = team_review::intent::request(parent) else {
+        return false;
+    };
+    let request = &parent.messages[index];
+    if request.created_at > child.created_at {
+        return false;
+    }
+    let Some(saved) = reload.await else {
+        return false;
+    };
+    saved.id == parent.id
+        && saved.created_at == parent.created_at
+        && team_review::intent::request(&saved).is_some_and(|i| {
+            saved.messages[i].id == request.id && saved.messages[i].content == request.content
+        })
+        && local_member(&saved, child)
+        && assignment(&saved, child, true).is_some()
 }
 
 pub(crate) const INVALID_REPORT: &str = "team_report: invalid or incomplete compact Read report";

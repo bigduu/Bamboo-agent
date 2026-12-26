@@ -62,7 +62,8 @@ impl TeamCheck {
             return None;
         }
         let id = session.parent_session_id.as_deref()?;
-        let parent = config.storage.as_ref()?.load_session(id).await.ok()??;
+        let storage = config.storage.as_ref()?;
+        let parent = storage.load_session(id).await.ok()??;
         if read {
             if let Some(report) = Report::prepare(&parent, session) {
                 return Some(Self::Member {
@@ -71,7 +72,12 @@ impl TeamCheck {
                 });
             }
         }
-        delivery::assigned_local_read(&parent, session).then_some(Self::NeedRead { repeat: read })
+        delivery::assigned_local_read(&parent, session, async {
+            tokio::task::yield_now().await;
+            storage.load_session(id).await.ok().flatten()
+        })
+        .await
+        .then_some(Self::NeedRead { repeat: read })
     }
 
     /// Only the first private inference of a verified local assignment can

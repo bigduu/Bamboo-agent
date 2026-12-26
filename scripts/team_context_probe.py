@@ -17,6 +17,7 @@ from team_recovery_probe import Probe, arguments, chunks, last_read, pack, strea
 from team_recovery_score import success
 
 ROLE_PAIRS = ("default", "explorer")
+FIRST_OWNER = "default_owner"
 REVIEW_ROLES = ("direct_reviewer", "reviewer", "reviewer_bad")
 CASES = (*ROLE_PAIRS, "redispatch", "period", "limit", "partial", "bad_label",
          *REVIEW_ROLES, "followup_range")
@@ -83,6 +84,9 @@ def perturb(parts, case, root, first_read, after_read, sibling=None):
                     args.pop("role", None)
                 else:
                     args["role"] = "explorer"
+            elif case == FIRST_OWNER and text.startswith("[owner] ") and "base.txt" in text:
+                # After the omitted-review injection only one chat is left.
+                args.pop("role", None)
             elif (case in REVIEW_ROLES or case in REVIEW_STRESS) and "audit.txt" in text and text.startswith("[review] "):
                 args["role"] = "reviewer"
             elif case == "period" and "audit.txt" in text:
@@ -164,6 +168,8 @@ def run(args, seed, case):
         applied &= read.get("ranged", 0) > 0
     if case in REVIEW_ROLES or case in REVIEW_STRESS:
         applied &= activations.get("audit.txt", {}).get("role") == "reviewer"
+    if case == FIRST_OWNER:
+        applied &= activations.get("base.txt", {}).get("role") == "worker"
     if case in ROLE_PAIRS:
         role = "worker" if case == "default" else "explorer"
         applied &= all(activations.get(k, {}).get("role") == role for k in ("base.txt", "audit.txt"))
@@ -177,6 +183,9 @@ def run(args, seed, case):
                   and target not in evidence.get("formats", {}) and not row.get("evidence_error"))
     else:
         passed = applied and success({"row": row}) and checked
+        if case == FIRST_OWNER:
+            children = [c for c in row["calls"] if c.get("route") == "child"]
+            passed &= bool(children and all(c.get("context", {}).get("read_only") for c in children))
         for name, marker, check in (("delta.txt", "update_checked", "wrong_value"),
                                     ("audit.txt", "selection_checked", "missing_key")):
             if case in (check, BOTH):
@@ -195,7 +204,7 @@ if __name__ == "__main__":
     parser.add_argument("--model", required=True)
     parser.add_argument("--jobs", type=int, choices=(1, 2, 3), default=3)
     parser.add_argument("--seeds", type=int, nargs="+", default=[134])
-    parser.add_argument("--cases", choices=sorted(set(CASES + REFUSALS + STRESS + VALUES + KEYS + (BOTH,))), nargs="+", default=list(CASES))
+    parser.add_argument("--cases", choices=sorted(set(CASES + REFUSALS + STRESS + VALUES + KEYS + (BOTH, FIRST_OWNER))), nargs="+", default=list(CASES))
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     args.binary = args.binary.resolve(strict=True)

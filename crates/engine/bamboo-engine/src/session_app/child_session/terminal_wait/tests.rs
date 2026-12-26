@@ -337,3 +337,44 @@ fn an_inline_completion_shares_the_notices_source_key_only_for_a_declared_review
         hex::encode(Sha256::digest(serde_json::to_vec(&source).unwrap()))
     );
 }
+
+#[tokio::test]
+async fn only_a_fresh_matching_launch_receipt_can_close_a_first_read_race() {
+    use super::super::delivery::assigned_local_read;
+    let (mut saved, mut child) = fixture("OLD");
+    saved.messages[0].content = "Use two agents in parallel via SubAgent, use only Read on local files, then wait. Do not read files yourself. Reply in one line DATA=<filename>.log:<result> with one integer.".into();
+    child.messages.pop();
+    child
+        .metadata
+        .insert("spawned_by".into(), "SubAgent".into());
+    child.set_host_run_id("run");
+    child.set_last_run_status("running");
+    let mut earlier = saved.clone();
+    earlier.messages.pop();
+    assert!(assigned_local_read(&saved, &child, async { panic!("unnecessary reload") }).await);
+    assert!(assigned_local_read(&earlier, &child, async { Some(saved.clone()) }).await);
+    assert!(!assigned_local_read(&earlier, &child, async { Some(earlier.clone()) }).await);
+    assert!(!assigned_local_read(&earlier, &child, async { None }).await);
+    for mode in ["actor", "request", "edit", "failure", "generation"] {
+        let mut changed = saved.clone();
+        match mode {
+            "actor" => {
+                changed.messages.last_mut().unwrap().content =
+                    json!({"actor_id":"other","observed_status":"running_in_background"})
+                        .to_string()
+            }
+            "request" => changed.messages[0].id = "other".into(),
+            "edit" => changed.messages[0].content.push(' '),
+            "failure" => changed.messages.last_mut().unwrap().tool_success = Some(false),
+            "generation" => changed.created_at += chrono::Duration::seconds(1),
+            _ => unreachable!(),
+        }
+        assert!(
+            !assigned_local_read(&earlier, &child, async { Some(changed) }).await,
+            "{mode}"
+        );
+    }
+    child.add_message(Message::assistant("", None));
+    child.add_message(Message::user("different task"));
+    assert!(!assigned_local_read(&earlier, &child, async { panic!("not a fresh launch") }).await);
+}

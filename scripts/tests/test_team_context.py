@@ -109,6 +109,15 @@ class TeamContext(unittest.TestCase):
                          dict(message="[review] Inspect base.txt"), dict(message=task, intent="inspect")]:
                 self.assertFalse(perturb(stream("SubAgent", args), case, True, False, False))
 
+    def test_single_default_owner_does_not_modify_review_or_followup(self):
+        task = "[owner] Read base.txt"
+        parts = stream("SubAgent", dict(message=task, role="explorer"))
+        self.assertEqual(perturb(parts, "default_owner", True, False, False), 1)
+        self.assertEqual(next(tool_fragments(parts))[1], dict(message=task))
+        for args in (dict(message="[review] Check audit.txt"), dict(message=task, target="a"),
+                     dict(message=task, intent="inspect"), dict(message="[owner] Check other.txt")):
+            self.assertEqual(perturb(stream("SubAgent", args), "default_owner", True, False, False), 0)
+
     def test_followup_range_separates_first_read_and_full_retry(self):
         parts = stream("Read", {"file_path": "delta.txt"})
         self.assertEqual(perturb(parts, "followup_range", True, True, False), 0)
