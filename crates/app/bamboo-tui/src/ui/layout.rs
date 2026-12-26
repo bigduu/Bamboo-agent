@@ -223,8 +223,7 @@ pub fn render_status_info(f: &mut Frame, area: Rect, app: &App) {
             .map(|id| id.chars().take(8).collect::<String>());
         let phase_text = match phase {
             RunPhase::Running => {
-                let tick = app.spinner_tick % theme::BRAILLE_SPINNER.len();
-                format!("{} RUNNING", theme::BRAILLE_SPINNER[tick])
+                format!("{} RUNNING", app.spinner())
             }
             RunPhase::WaitingForInput => "? INPUT REQUIRED".to_string(),
             RunPhase::WaitingForPermission => "! PERMISSION REQUIRED".to_string(),
@@ -343,8 +342,7 @@ pub fn render_status_info(f: &mut Frame, area: Rect, app: &App) {
             ));
         }
     } else if app.chat.streaming {
-        let tick = app.spinner_tick % theme::BRAILLE_SPINNER.len();
-        let spinner = theme::BRAILLE_SPINNER[tick];
+        let spinner = app.spinner();
         items.push((
             format!("{spinner} RUNNING"),
             Style::default().fg(colors::tool_running()),

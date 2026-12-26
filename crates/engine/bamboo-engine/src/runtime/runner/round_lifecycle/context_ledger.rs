@@ -626,6 +626,49 @@ mod tests {
     }
 
     #[test]
+    fn refreshing_scope_preserves_visible_initial_facts_but_resets_event_identity() {
+        let mut session = Session::new("ledger-team", "model");
+        let mut workspace = block("/work");
+        workspace.block_type = ContextBlockType::Workspace;
+        let transcript = [Message::user("next step")];
+        let reconcile = |session: &mut Session, scope: &str| {
+            reconcile_model_context(
+                session,
+                vec![workspace.clone()],
+                &transcript,
+                scope.into(),
+                false,
+            )
+        };
+        let first = reconcile(&mut session, "human");
+        let original = session.model_context_state.as_ref().unwrap().events[0].clone();
+        let reset = reconcile(&mut session, "child wake");
+        assert_eq!(
+            reset.reset_reason,
+            Some(ModelContextResetReason::CacheScopeChanged)
+        );
+        let refreshed = &session.model_context_state.as_ref().unwrap().events[0];
+        assert_ne!(original.id, refreshed.id);
+        assert_eq!(refreshed.epoch, original.epoch + 1);
+        assert_eq!(reset.transcript[0].id, refreshed.id);
+        assert_eq!(reset.transcript[0].content, first.transcript[0].content);
+        assert_eq!(reset.transcript[1].content, "next step");
+
+        // A persisted rendering from a previous release remains authoritative
+        // until its scope or content changes.
+        let old = &mut session.model_context_state.as_mut().unwrap().events[0];
+        old.rendered_text = "existing persisted rendering".into();
+        let mut resumed: Session =
+            serde_json::from_slice(&serde_json::to_vec(&session).unwrap()).unwrap();
+        let restored = reconcile(&mut resumed, "child wake");
+        assert_eq!(
+            restored.transcript[0].content,
+            "existing persisted rendering"
+        );
+        assert!(!restored.changed);
+    }
+
+    #[test]
     fn automatic_cache_scope_and_history_rewrite_invalidate_native_replay() {
         let mut session = Session::new("ledger-native-reset", "model");
         let assistant = Message::assistant("before", None);

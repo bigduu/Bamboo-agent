@@ -2042,10 +2042,19 @@ async fn root_input_observation_refreshes_each_control_revision_even_when_empty(
 async fn empty_root_turn_checks_the_current_pair_and_never_consumes_input() -> io::Result<()> {
     let f = Fixture::new(LeaseDuration::minutes(2)).await;
     let observe = || f.a.observe_empty_root_turn(&f.owner, f.bound.as_ref());
+    let controls = || f.a.observe_root_turn_controls(&f.owner, f.bound.as_ref());
+    assert!(!controls().await.unwrap().unwrap().1.inbox_empty);
     assert!(observe().await.unwrap().is_none());
     let claim = f.claim(LeaseDuration::seconds(15)).await;
+    assert!(!controls().await.unwrap().unwrap().1.inbox_empty);
     assert!(observe().await.unwrap().is_none());
     f.checkpoint(&claim).await?;
+    assert!(f
+        .a
+        .observe_root_turn_controls(&f.owner, f.raw.as_ref())
+        .await
+        .unwrap()
+        .is_none());
     assert!(f
         .a
         .observe_empty_root_turn(&f.owner, f.raw.as_ref())
@@ -2055,10 +2064,17 @@ async fn empty_root_turn_checks_the_current_pair_and_never_consumes_input() -> i
     let (_, latest) = observe().await.unwrap().unwrap();
     let mut disk = f.b.load_session(ROOT).await?.unwrap();
     assert_eq!(serde_json::to_value(&latest)?, serde_json::to_value(&disk)?);
+    let (_, projected) = controls().await.unwrap().unwrap();
+    assert!(projected.inbox_empty);
+    assert_eq!(
+        serde_json::to_value(projected.session)?,
+        serde_json::to_value(disk.clone_without_transcript())?
+    );
 
     disk.metadata_version += 1;
     disk.title = "changed during a tool".into();
     f.b.save_runtime_state(&disk).await?;
+    assert!(controls().await.unwrap().is_none());
     assert!(
         observe().await.unwrap().is_none(),
         "directory must advance the control revision"
@@ -2067,12 +2083,17 @@ async fn empty_root_turn_checks_the_current_pair_and_never_consumes_input() -> i
     let (entry, updated) = observe().await.unwrap().unwrap();
     assert_eq!(updated.title, disk.title);
     assert_eq!(entry.actor.observed_metadata_version, disk.metadata_version);
+    assert_eq!(
+        controls().await.unwrap().unwrap().1.session.title,
+        disk.title
+    );
 
     let proof = f
         .directory()
         .join(root_context::ROOT_TOOL_AUTHORITY_PROOF_FILE);
     let original = std::fs::read(&proof)?;
     std::fs::write(&proof, b"{}")?;
+    assert!(controls().await.is_err());
     assert!(
         observe().await.is_err(),
         "actor ownership alone cannot grant tools"
@@ -2083,6 +2104,16 @@ async fn empty_root_turn_checks_the_current_pair_and_never_consumes_input() -> i
     f.raw.deliver(&next).await.unwrap();
     assert!(observe().await.unwrap().is_none());
     assert!(observe().await.unwrap().is_none());
+    assert!(!controls().await.unwrap().unwrap().1.inbox_empty);
+    assert_eq!(f.raw.inspect(ROOT).await.unwrap().pending, 1);
+    // A metadata revision gap normally requests a fallback. Revocation
+    // must still fail the observation first, even with pending input.
+    disk.metadata_version += 1;
+    f.b.save_runtime_state(&disk).await?;
+    assert!(controls().await.unwrap().is_none());
+    assert!(f.b.revoke_root_lifetime(ROOT).await?);
+    assert!(controls().await.is_err());
+    assert!(observe().await.is_err());
     Ok(())
 }
 
@@ -2133,15 +2164,89 @@ async fn running_checkpoint_rechecks_owner_proof_and_revocation_before_publicati
     Ok(())
 }
 
+struct Heartbeat;
+#[async_trait::async_trait]
+impl bamboo_domain::RootActorHeartbeat for Heartbeat {
+    async fn renew_if_due(&self) -> Result<(), bamboo_domain::ActorDirectoryError> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn root_turn_controls_preserve_main_cursor_and_recheck_both_histories() -> io::Result<()> {
+    use bamboo_domain::session::provider_transcript::{ProviderFamily, ProviderProtocol};
+    let f = Fixture::new(LeaseDuration::minutes(2)).await;
+    let claim = f.claim(LeaseDuration::seconds(15)).await;
+    f.checkpoint(&claim).await?;
+    let heartbeat: Arc<dyn bamboo_domain::RootActorHeartbeat> = Arc::new(Heartbeat);
+    let _registration =
+        f.a.register_root_heartbeat(&f.owner, Arc::downgrade(&heartbeat));
+    let mut live = f.b.load_session(ROOT).await?.unwrap();
+    let mut run = bamboo_domain::AgentRuntimeState::new("run-a");
+    run.status = bamboo_domain::AgentStatusState::Running;
+    run.set_permission_mode(bamboo_domain::SessionPermissionMode::Auto);
+    live.agent_runtime_state = Some(run);
+    let family = ProviderFamily::OpenAi;
+    let protocol = ProviderProtocol::OpenAiResponsesV1;
+    live.activate_provider_transcript_route(family, protocol, &"a".repeat(64))
+        .unwrap();
+    let message = Message::assistant("large answer".repeat(9000), None);
+    let anchor = message.id.clone();
+    live.add_message(message);
+    let items = super::actor_transcript_tests::items(family, "native-answer");
+    live.append_provider_transcript_group(anchor, None, items)
+        .unwrap();
+    f.a.save_root_actor_runtime(&f.owner, &live, false, f.publisher())
+        .await?;
+    let controls = || f.a.observe_root_turn_controls(&f.owner, f.bound.as_ref());
+    for _ in 0..2 {
+        let (_, projected) = controls().await.unwrap().unwrap();
+        let (_, full) =
+            f.a.observe_empty_root_turn(&f.owner, f.bound.as_ref())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(projected.inbox_empty);
+        assert!(
+            projected.session.messages.is_empty()
+                && projected.session.provider_transcript.is_empty()
+        );
+        assert!(projected
+            .session
+            .session_inbox_admission()
+            .unwrap()
+            .contains(&f.input.id));
+        assert_eq!(full.messages.len(), live.messages.len());
+        assert_eq!(full.provider_transcript, live.provider_transcript);
+        assert_eq!(
+            serde_json::to_value(projected.session)?,
+            serde_json::to_value(full.clone_without_transcript())?
+        );
+    }
+    f.a.flush_search_index().await;
+    for marker in ["original Root transcript", "native-answer-call"] {
+        let (path, mut bytes, offset) = std::fs::read_dir(f.directory())?
+            .filter_map(Result::ok)
+            .filter(|entry| history_log::is_log(&entry.file_name().to_string_lossy()))
+            .find_map(|entry| {
+                let bytes = std::fs::read(entry.path()).ok()?;
+                let offset = memchr::memmem::find(&bytes, marker.as_bytes())?;
+                Some((entry.path(), bytes, offset))
+            })
+            .expect("committed history row");
+        assert!(controls().await.unwrap().unwrap().1.inbox_empty);
+        bytes[offset] ^= 1;
+        std::fs::write(&path, &bytes)?;
+        assert!(controls().await.is_err(), "same-size edit of {marker}");
+        bytes[offset] ^= 1;
+        std::fs::write(path, bytes)?;
+    }
+    assert!(controls().await.unwrap().unwrap().1.inbox_empty);
+    Ok(())
+}
+
 #[tokio::test]
 async fn registered_root_shares_only_validated_main_during_one_activation() -> io::Result<()> {
-    struct Heartbeat;
-    #[async_trait::async_trait]
-    impl bamboo_domain::RootActorHeartbeat for Heartbeat {
-        async fn renew_if_due(&self) -> Result<(), bamboo_domain::ActorDirectoryError> {
-            Ok(())
-        }
-    }
     let f = Fixture::new(LeaseDuration::minutes(2)).await;
     let heartbeat: Arc<dyn bamboo_domain::RootActorHeartbeat> = Arc::new(Heartbeat);
     let registration =

@@ -707,6 +707,21 @@ pub trait RuntimeSessionPersistence: Send + Sync {
         Ok(None)
     }
 
+    /// Observe controls for one unselected provider turn. Older adapters
+    /// retain their existing empty observation and full admission fallback.
+    async fn observe_root_turn_controls(
+        &self,
+        session: &Session,
+        storage: &Arc<dyn crate::storage::Storage>,
+        inbox: Arc<dyn crate::SessionInboxPort>,
+        active_run_id: Option<&str>,
+    ) -> io::Result<Option<crate::RootTurnControls>> {
+        Ok(self
+            .observe_empty_root_turn(session, storage, inbox, active_run_id)
+            .await?
+            .map(|session| crate::RootTurnControls::new(session, true)))
+    }
+
     async fn admit_root_inbox(
         &self,
         _session: &mut Session,
@@ -1244,6 +1259,18 @@ impl<T: RuntimeSessionPersistence + ?Sized> RuntimeSessionPersistence for Arc<T>
     ) -> io::Result<Option<Box<Session>>> {
         (**self)
             .observe_empty_root_turn(session, storage, inbox, active_run_id)
+            .await
+    }
+
+    async fn observe_root_turn_controls(
+        &self,
+        session: &Session,
+        storage: &Arc<dyn crate::storage::Storage>,
+        inbox: Arc<dyn crate::SessionInboxPort>,
+        active_run_id: Option<&str>,
+    ) -> io::Result<Option<crate::RootTurnControls>> {
+        (**self)
+            .observe_root_turn_controls(session, storage, inbox, active_run_id)
             .await
     }
 
