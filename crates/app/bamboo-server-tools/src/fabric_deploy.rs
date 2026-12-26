@@ -1703,13 +1703,10 @@ pub fn worker_id_for(node: &Node) -> String {
 /// Only local workers share the Host filesystem. SSH workers use their
 /// own configured file or the node's system roots.
 fn worker_ca_cert<'a>(node: &'a Node, broker: &'a BrokerClientConfig) -> Option<&'a str> {
-    node.deploy
-        .tls_ca_cert
-        .as_deref()
-        .or_else(|| match node.placement {
-            NodePlacement::Local => broker.tls_ca_cert.as_deref(),
-            NodePlacement::Ssh(_) => None,
-        })
+    node.deploy.tls_ca_cert.as_deref().or(match node.placement {
+        NodePlacement::Local => broker.tls_ca_cert.as_deref(),
+        NodePlacement::Ssh(_) => None,
+    })
 }
 
 /// Resolve a deployed worker's FULL `ProvisionSpec` parent-side (model + creds +
