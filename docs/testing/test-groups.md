@@ -1147,8 +1147,9 @@ wait can carry the reissue on the existing next model turn after the
 original frames were admitted. Attaching those notices to an existing
 query leaves one chance to correct the receipt header. That retry reuses
 the same frames. The trial records `draft_retried` on a confirmed reply.
-This creates no new completion,
-Read, dispatch, or review credit. The codes detect lost or clipped frames.
+The provider projection omits the superseded copy while an exact
+reissue remains selected. The durable original stays in the Inbox.
+This creates no new completion, Read, dispatch, or review credit. The codes detect lost or clipped frames.
 They do not authenticate a transport or rule out an interior edit that
 preserves a footer.
 
@@ -1163,7 +1164,9 @@ visible in `raw_observed` versus `expected`. The proxy checks the final
 stream's codes and public answer against the transcript. The redelivery
 channel also requires the exact originally faulted notification in a later
 request, the same actor and notice ID, and an exact reply after a verified
-Read. No raw prompts, drafts, receipt IDs or codes are saved in the exports.
+Read. On a retry with an exact reissue, `retained_original` records
+whether the original was also present at the proxy before fault injection.
+No raw prompts, drafts, receipt IDs or codes are saved in the exports.
 
 #### Explicit review and return to the original worker
 

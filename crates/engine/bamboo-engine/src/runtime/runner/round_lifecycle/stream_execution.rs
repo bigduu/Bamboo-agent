@@ -1574,7 +1574,14 @@ fn build_request_envelope_with_context_hashes<'a>(
     let mut system_remainder_messages = Vec::new();
     let mut conversation_messages = Vec::new();
     let mut protected_history_notice = None;
+    let superseded = crate::session_app::child_session::delivery::superseded(
+        session,
+        &prepared_context.messages,
+    );
     for message in &prepared_context.messages {
+        if !superseded.is_empty() && team_outcome(message) && superseded.contains(&message.id) {
+            continue;
+        }
         if is_protected_history_omission_notice(message) {
             let mut notice = message.clone();
             notice.role = Role::User;

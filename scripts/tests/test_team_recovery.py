@@ -73,6 +73,18 @@ class RecoveryTests(unittest.TestCase):
         end["metadata"]["team_delivery"]["notice_ids"] = ["a", "a"]
         self.assertFalse(receipt_audit(messages, raw)["confirmed"])
 
+    def test_original_copy_is_observed_before_the_next_injection(self):
+        text = "Runtime notification: child session \x60a\x60\n\nEVIDENCE=east.txt:456"
+        probe = Probe("truncate", "east.txt")
+        original = dict(role="user", content=text)
+        replay = dict(role="user", content=REISSUE + text)
+        self.assertTrue(probe.alter_notice([original.copy()]))
+        self.assertIsNone(probe.retained_original)
+        self.assertTrue(probe.alter_notice([original.copy(), replay]))
+        self.assertTrue(probe.retained_original)
+        self.assertFalse(probe.alter_notice([replay]))
+        self.assertFalse(probe.retained_original)
+
     def test_wire_receipts_are_content_only_and_preserve_chunk_order(self):
         parts = [{"choices": [{"delta": {"content": piece, "reasoning_content": "untrusted"}},
                               {"index": 1, "delta": {"content": "ignored"}}]} for piece in ("ACK ", "01", "23")]

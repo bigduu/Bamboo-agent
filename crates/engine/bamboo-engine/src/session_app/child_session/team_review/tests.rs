@@ -609,7 +609,15 @@ fn report_replay_requires_the_same_admitted_frame_and_cannot_satisfy_another_ste
         .content
         .ends_with(&parent.messages.last().unwrap().content));
     assert!(admitted_outcome(&parent, &replay[0]).is_none());
+    let original_id = parent.messages.last().unwrap().id.clone();
     parent.add_message(replay.into_iter().next().unwrap());
+    use crate::session_app::child_session::delivery::superseded;
+    assert_eq!(superseded(&parent, &parent.messages), vec![original_id]);
+    let mut clipped = parent.messages.clone();
+    clipped.last_mut().unwrap().content.pop();
+    assert!(superseded(&parent, &clipped).is_empty());
+    clipped.pop();
+    assert!(superseded(&parent, &clipped).is_empty());
     let next = Delivery::current(&parent).unwrap();
     assert!(next.replay(&parent, &partial).is_none());
     assert!(!next.queried(&queried));

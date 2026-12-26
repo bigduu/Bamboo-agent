@@ -236,10 +236,17 @@ class Probe:
         self.raw_answer = ""
         self.member_streams = defaultdict(list)
         self.fault_turns = 0
+        self.retained_original = None
 
     def alter_notice(self, messages):
         if self.fault not in ("drop", "truncate"):
             return False
+        if self.original:
+            users = [m["content"] for m in messages
+                     if m.get("role") == "user" and isinstance(m.get("content"), str)]
+            if any(text.startswith(REISSUE) and digest(text[len(REISSUE):]) == self.original for text in users):
+                # Observe before injection. The model should see one authoritative copy on retry.
+                self.retained_original = any(digest(text) == self.original for text in users)
         prefix = "EVIDENCE=" + self.target + ":"
         # Bamboo may also inline the same result in a wait receipt before
         # (or alongside) the notification. Remove only that initial duplicate.
@@ -387,6 +394,7 @@ class Probe:
             exposed=exposed, leaked=self.leaked, redirected=redirected, masked_waits=len(self.masked),
             raw_first={k: streams[0] == digest(expected[k]) for k, streams in self.member_streams.items()
                        if k in expected and streams},
+            retained_original=self.retained_original,
             formats={k: formats[k, actor] for k, actor in required.items() if (k, actor) in formats},
             **receipt_audit(messages, self.raw_answer),
             **(inline_summary(messages) if self.review else {}),

@@ -464,6 +464,62 @@ impl Delivery {
     }
 }
 
+/// Do not present the same result twice during recovery. A transport may
+/// keep clipping the first copy to a valid-looking number. Suppress it only
+/// when the exact reissue survives provider context selection. The durable
+/// admitted outcome and its source remain unchanged.
+pub(crate) fn superseded(parent: &Session, selected: &[Message]) -> Vec<String> {
+    let replay = |m: &Message| {
+        m.role == Role::User
+            && !m.compressed
+            && m.compressed_by_event_id.is_none()
+            && m.compression_level == 0
+            && m.metadata
+                .as_ref()
+                .is_some_and(|a| a["runtime_kind"] == REPLAY && a["hidden_from_ui"] == true)
+    };
+    if !selected.iter().rev().take(128).any(replay) {
+        return Vec::new();
+    }
+    let Some(delivery) = Delivery::current(parent).filter(|d| d.replayed) else {
+        return Vec::new();
+    };
+    delivery
+        .frames
+        .into_iter()
+        .filter_map(|frame| {
+            let original = parent
+                .messages
+                .iter()
+                .rev()
+                .take(128)
+                .find(|m| m.id == frame.id)?;
+            let copy = selected.iter().rev().take(128).find(|m| {
+                replay(m)
+                    && m.metadata.as_ref().is_some_and(|a| {
+                        a["original_notice_id"] == frame.id
+                            && a["child_session_id"] == frame.actor
+                            && a["source_sha256"] == frame.source
+                    })
+                    && m.content.strip_prefix(REISSUE) == Some(original.content.as_str())
+                    && m.content_parts.as_ref().is_none_or(Vec::is_empty)
+            })?;
+            parent
+                .messages
+                .iter()
+                .rev()
+                .take(128)
+                .any(|m| {
+                    m.id == copy.id
+                        && replay(m)
+                        && m.content == copy.content
+                        && m.metadata == copy.metadata
+                })
+                .then_some(frame.id)
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
