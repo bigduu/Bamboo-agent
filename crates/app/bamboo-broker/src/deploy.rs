@@ -573,6 +573,14 @@ pub struct SshDeployer {
 }
 
 impl SshDeployer {
+    /// Same-host system SSH shares the broker loopback address.
+    pub fn uses_reverse_tunnel(host: &str) -> bool {
+        !matches!(
+            host.rsplit('@').next().unwrap_or(host),
+            "localhost" | "127.0.0.1" | "::1"
+        )
+    }
+
     pub fn new(host: impl Into<String>) -> Self {
         Self {
             host: host.into(),
@@ -875,16 +883,14 @@ impl SshDeployer {
         // Same-host ssh (localhost): the worker shares the host's loopback and
         // reaches the broker directly — skip the reverse tunnel, which would only
         // collide with the broker on the same port. Remote hosts get the -R tunnel.
-        let host_only = self.host.rsplit('@').next().unwrap_or(self.host.as_str());
-        let same_host = matches!(host_only, "localhost" | "127.0.0.1" | "::1");
-        let port = if same_host {
-            None
+        let tunnel = if Self::uses_reverse_tunnel(&self.host) {
+            broker_tunnel(&d.broker_endpoint)
         } else {
-            broker_port(&d.broker_endpoint)
+            None
         };
         let mut a = vec!["-tt".to_string()];
         a.extend(self.ssh_conn_flags());
-        if let Some(p) = port {
+        if let Some((p, _)) = &tunnel {
             // A worker must never launch against an unrelated listener if
             // the SSH server refuses to bind the requested loopback port.
             a.extend(["-o".into(), "ExitOnForwardFailure=yes".into()]);
@@ -894,9 +900,8 @@ impl SshDeployer {
         a.push(self.host.clone());
 
         let mut tunneled = d.clone();
-        if let Some(p) = port {
-            let scheme = broker_scheme(&d.broker_endpoint);
-            tunneled.broker_endpoint = format!("{scheme}://127.0.0.1:{p}");
+        if let Some((_, address)) = tunnel {
+            tunneled.broker_endpoint = address;
         }
         // No secret value is interpolated here (#1276): the remote shell reads
         // the broker token from its staged 0600 file into BAMBOO_BROKER_TOKEN,
@@ -1151,6 +1156,15 @@ pub(crate) fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
+/// Address reached by workers through either SSH reverse tunnel.
+pub fn broker_tunnel(endpoint: &str) -> Option<(u16, String)> {
+    let port = broker_port(endpoint)?;
+    Some((
+        port,
+        format!("{}://127.0.0.1:{port}", broker_scheme(endpoint)),
+    ))
+}
+
 /// Parse the port out of a `ws://host:port[/path]` broker endpoint, for the
 /// reverse tunnel (`ssh -R port:127.0.0.1:port`).
 pub(crate) fn broker_port(endpoint: &str) -> Option<u16> {
@@ -1243,6 +1257,17 @@ mod tests {
             spec_path: Some(format!("{}/spec.json", remote_secrets_dir("w1"))),
             ..secrets()
         }
+    }
+
+    #[test]
+    fn broker_ca_path_is_one_worker_argument() {
+        let mut deployment = dep();
+        assert!(!agent_argv(&deployment).iter().any(|a| a == "--tls-ca-cert"));
+        deployment.broker_endpoint = "wss://broker:9600".into();
+        deployment.tls_ca_cert = Some("/node/broker root.pem".into());
+        assert!(agent_argv(&deployment)
+            .windows(2)
+            .any(|pair| pair == ["--tls-ca-cert", "/node/broker root.pem"]));
     }
 
     #[test]

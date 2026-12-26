@@ -60,7 +60,29 @@ impl BrokerChildLink {
         token: &str,
         child: impl Into<String>,
     ) -> BrokerResult<Self> {
-        let mut client = BrokerClient::connect_actor(endpoint, parent.clone(), token).await?;
+        Self::connect_on(
+            crate::BrokerTarget::new(endpoint, None),
+            parent,
+            token,
+            child,
+        )
+        .await
+    }
+
+    /// Subscribe to a child using the configured trust for the ordered actor lane.
+    pub async fn connect_on(
+        broker: crate::BrokerTarget<'_>,
+        parent: AgentRef,
+        token: &str,
+        child: impl Into<String>,
+    ) -> BrokerResult<Self> {
+        let mut client = BrokerClient::connect_actor_with_tls(
+            broker.endpoint,
+            parent.clone(),
+            token,
+            broker.tls_config().await?,
+        )
+        .await?;
         client.subscribe().await?;
         let broker_identity = client.durable_broker_identity().await?;
         Ok(Self {
@@ -93,26 +115,8 @@ impl BrokerChildLink {
     ) -> BrokerResult<Self> {
         // The legacy broker accepts an authenticated ACK without a subscription.
         // Avoid replacing an active parent subscription during periodic repair.
-        let mut client = BrokerClient::connect_actor(endpoint, parent.clone(), token).await?;
-        let broker_identity = client.durable_broker_identity().await?;
-        Ok(Self {
-            client,
-            child: String::new(),
-            me: parent,
-            broker_identity,
-            run_id: None,
-            done: false,
-            selected_worker: None,
-            selected_host_observation: None,
-            expected_run: None,
-            require_environment_lease: false,
-            recovery_only: true,
-            subagent_reply: None,
-            pending_durable: VecDeque::new(),
-            pending_terminal: None,
-            observed_terminal_status: None,
-            accepted_terminal_status: None,
-        })
+        let client = BrokerClient::connect_actor(endpoint, parent.clone(), token).await?;
+        Self::receipt_recovery(client, parent).await
     }
 
     /// Scoped TLS counterpart of [`Self::connect_receipt_recovery`]. The
@@ -123,9 +127,13 @@ impl BrokerChildLink {
         token: &str,
         tls: rustls::ClientConfig,
     ) -> BrokerResult<Self> {
-        let mut client =
+        let client =
             BrokerClient::connect_actor_with_tls(endpoint, parent.clone(), token, Some(tls))
                 .await?;
+        Self::receipt_recovery(client, parent).await
+    }
+
+    async fn receipt_recovery(mut client: BrokerClient, parent: AgentRef) -> BrokerResult<Self> {
         let broker_identity = client.durable_broker_identity().await?;
         Ok(Self {
             client,

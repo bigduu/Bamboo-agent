@@ -336,12 +336,18 @@ pub async fn run() -> std::result::Result<(), String> {
             role: Some(spec.identity.role.clone()),
         };
         let idle_timeout = bus_idle_timeout(&spec);
-        let reason = bamboo_broker::serve_executor_with_lifecycle(
+        let tls = bamboo_broker::BrokerTarget::new(&bus.endpoint, bus.tls_ca_cert.as_deref())
+            .tls_config()
+            .await
+            .map_err(|e| format!("bus TLS: {e}"))?
+            .map(Arc::new);
+        let reason = bamboo_broker::serve_executor_full_with_lifecycle(
             &bus.endpoint,
             me,
             &bus.token,
             executor,
             CancellationToken::new(),
+            tls,
             idle_timeout,
         )
         .await
@@ -733,8 +739,13 @@ impl BambooRuntimeExecutor {
             // to `None` (unrestricted), matching the rest of the allowlist's
             // "no role" semantics.
             let role = (!spec.identity.role.trim().is_empty()).then(|| spec.identity.role.clone());
-            let executor = Arc::new(bamboo_broker::McpProxyExecutor::deferred(
-                &proxy.endpoint,
+            let ca = spec
+                .bus
+                .as_ref()
+                .filter(|bus| bus.endpoint == proxy.endpoint)
+                .and_then(|bus| bus.tls_ca_cert.as_deref());
+            let executor = Arc::new(bamboo_broker::McpProxyExecutor::deferred_on(
+                bamboo_broker::BrokerTarget::new(&proxy.endpoint, ca),
                 proxy_id,
                 role,
                 &proxy.token,

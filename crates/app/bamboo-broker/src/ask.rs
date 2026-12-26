@@ -17,6 +17,7 @@ use tokio::time::Instant;
 use crate::client::BrokerClient;
 use crate::error::{BrokerError, BrokerResult};
 use crate::mux::MultiplexedClient;
+use crate::BrokerTarget;
 
 const MAX_ACTIVE_CALLER_ROUTES: usize = 4096;
 
@@ -26,6 +27,7 @@ struct CallerRouteKey {
     session_id: String,
     role: Option<String>,
     credential_digest: [u8; 32],
+    trust_id: Option<[u8; 32]>,
 }
 
 impl Hash for CallerRouteKey {
@@ -34,18 +36,25 @@ impl Hash for CallerRouteKey {
         self.session_id.hash(state);
         self.role.hash(state);
         self.credential_digest.hash(state);
+        self.trust_id.hash(state);
     }
 }
 
 type CallerRoute = Mutex<Weak<MultiplexedClient>>;
 
-fn caller_route(endpoint: &str, me: &AgentRef, token: &str) -> BrokerResult<Arc<CallerRoute>> {
+fn caller_route(
+    endpoint: &str,
+    me: &AgentRef,
+    token: &str,
+    trust_id: Option<[u8; 32]>,
+) -> BrokerResult<Arc<CallerRoute>> {
     static ROUTES: OnceLock<StdMutex<HashMap<CallerRouteKey, Arc<CallerRoute>>>> = OnceLock::new();
     let key = CallerRouteKey {
         endpoint: endpoint.to_owned(),
         session_id: me.session_id.clone(),
         role: me.role.clone(),
         credential_digest: Sha256::digest(token.as_bytes()).into(),
+        trust_id,
     };
     let mut routes = ROUTES
         .get_or_init(|| StdMutex::new(HashMap::new()))
@@ -72,16 +81,18 @@ fn caller_route(endpoint: &str, me: &AgentRef, token: &str) -> BrokerResult<Arc<
 }
 
 async fn shared_caller_mux(
-    endpoint: &str,
+    broker: BrokerTarget<'_>,
     me: &AgentRef,
     token: &str,
 ) -> BrokerResult<Arc<MultiplexedClient>> {
-    let route = caller_route(endpoint, me, token)?;
+    let (tls, trust_id) = broker.trust().await?.unzip();
+    let route = caller_route(broker.endpoint, me, token, trust_id)?;
     let mut current = route.lock().await;
     if let Some(mux) = current.upgrade().filter(|mux| mux.reader_alive()) {
         return Ok(mux);
     }
-    let mut client = BrokerClient::connect(endpoint, me.clone(), token).await?;
+    let mut client =
+        BrokerClient::connect_with_tls(broker.endpoint, me.clone(), token, tls).await?;
     client.subscribe().await?;
     let mux = Arc::new(client.into_multiplexed(me.clone()));
     *current = Arc::downgrade(&mux);
@@ -100,19 +111,36 @@ pub async fn ask_agent(
     mode: AskMode,
     timeout: Duration,
 ) -> BrokerResult<String> {
-    let deadline = Instant::now() + timeout;
-    let mux = tokio::time::timeout_at(deadline, shared_caller_mux(endpoint, &me, token))
+    BrokerTarget::new(endpoint, None)
+        .ask_agent(me, token, target, question, mode, timeout)
         .await
-        .map_err(|_| {
-            BrokerError::Transport(format!("ask to '{target}' timed out after {timeout:?}"))
-        })??;
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        return Err(BrokerError::Transport(format!(
-            "ask to '{target}' timed out after {timeout:?}"
-        )));
+}
+
+impl BrokerTarget<'_> {
+    /// Ask using a reply route scoped to both caller credentials and the exact roots.
+    pub async fn ask_agent(
+        self,
+        me: AgentRef,
+        token: &str,
+        target: &str,
+        question: &str,
+        mode: AskMode,
+        timeout: Duration,
+    ) -> BrokerResult<String> {
+        let deadline = Instant::now() + timeout;
+        let mux = tokio::time::timeout_at(deadline, shared_caller_mux(self, &me, token))
+            .await
+            .map_err(|_| {
+                BrokerError::Transport(format!("ask to '{target}' timed out after {timeout:?}"))
+            })??;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(BrokerError::Transport(format!(
+                "ask to '{target}' timed out after {timeout:?}"
+            )));
+        }
+        mux.ask(target, question, mode, remaining).await
     }
-    mux.ask(target, question, mode, remaining).await
 }
 
 /// Ask over an already-connected, already-subscribed client — so an orchestrator

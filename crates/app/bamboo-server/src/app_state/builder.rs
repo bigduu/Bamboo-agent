@@ -1982,6 +1982,7 @@ pub(super) async fn maybe_embed_broker(
     // Set the endpoint IN MEMORY ONLY — `subagents.broker` is `#[serde(skip)]`, so
     // this ephemeral loopback port is regenerated every boot and never touches disk.
     config.subagents_mut().broker = Some(bamboo_config::BrokerClientConfig {
+        tls_ca_cert: None,
         endpoint: format!("ws://127.0.0.1:{port}"),
         token,
         token_encrypted: None,
@@ -2205,11 +2206,12 @@ mod broker_embed_tests {
         // A well-formed broker.json ⇒ parsed external broker.
         std::fs::write(
             dir.path().join("broker.json"),
-            r#"{ "endpoint": "wss://broker.example:9600", "token": "t" }"#,
+            r#"{ "endpoint": "wss://broker.example:9600", "token": "t", "tls_ca_cert": "/host/root.pem" }"#,
         )
         .unwrap();
         let got = load_external_broker(dir.path()).expect("parsed");
         assert_eq!(got.endpoint, "wss://broker.example:9600");
+        assert_eq!(got.tls_ca_cert.as_deref(), Some("/host/root.pem"));
         assert_eq!(got.token, "t");
         assert_eq!(
             got.credential_ref.as_ref().unwrap().as_str(),
@@ -2367,6 +2369,7 @@ mod broker_embed_tests {
         let mut config = Config::default();
         config.subagents_mut().fabric_dir = Some("stale-discovery".into());
         config.subagents_mut().broker = Some(bamboo_config::BrokerClientConfig {
+            tls_ca_cert: None,
             endpoint: "ws://127.0.0.1:1".into(),
             token: "stale-runtime-token".into(),
             token_encrypted: None,
