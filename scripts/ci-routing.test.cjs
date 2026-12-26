@@ -710,3 +710,26 @@ test("automatic Docker releases restore cache without attempting a read-only exp
   assert.equal(select("workflow_run"), "");
   assert.equal(select("workflow_dispatch"), "type=gha,mode=max,scope=linux/amd64,ignore-error=true");
 });
+
+test("Bamboo Review accepts PR comment requests and manual dispatches only", () => {
+  const workflow = read(".github/workflows/bamboo-review.yml");
+  const triggers = workflow.split("\non:\n")[1].split("\npermissions:")[0];
+  assert.deepEqual([...triggers.matchAll(/^  (\w+):/gm)].map(m => m[1]).sort(), ["issue_comment", "workflow_dispatch"]);
+  assert.match(triggers, /issue_comment:\n +types: \[created\]/);
+  const review = job(workflow, "review");
+  const gate = review.match(/if: >-\n +\$\{\{ ([\s\S]*?) \}\}/)[1];
+  const request = { body: "@bamboo review", user: { login: "alice" } };
+  const pr = { number: 42, pull_request: {} };
+  function route(event_name, issue = {}, comment = request, inputs = {}) {
+    const evaluate = expr => runInNewContext(expr, {
+      github: { event_name, event: { issue, comment } }, inputs, contains: (body, text) => body.includes(text),
+    });
+    if (!evaluate(gate)) return null;
+    const value = pattern => evaluate(review.match(pattern)[1]);
+    return [value(/pr: \$\{\{ (.+) \}\}/), value(/group: bamboo-review-\$\{\{ (.+) \}\}/), value(/requester: \$\{\{ (.+) \}\}/)];
+  }
+  assert.deepEqual(route("issue_comment", pr), [42, 42, "alice"]);
+  assert.deepEqual(route("workflow_dispatch", {}, {}, { pr: 73 }), [73, 73, ""]);
+  assert.equal(route("issue_comment", { number: 42 }), null);
+  assert.equal(route("issue_comment", pr, { body: "Looks good" }), null);
+});

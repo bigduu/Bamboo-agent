@@ -5,14 +5,8 @@ name: Bamboo Review
 #   vars.BAMBOO_REVIEW_BASE_URL    OpenAI-compatible endpoint, e.g. https://host/v1
 #   vars.BAMBOO_REVIEW_MODEL       exact model id accepted by that endpoint
 #   secrets.BAMBOO_REVIEW_API_KEY  token for that endpoint
-#
-# A review only runs on request: the `review:needed` label, an
-# "@bamboo review" comment, or a manual dispatch naming a PR number.
-# Nothing triggers on push.
 
 on:
-  pull_request_target:
-    types: [labeled]
   issue_comment:
     types: [created]
   workflow_dispatch:
@@ -31,19 +25,16 @@ jobs:
   review:
     name: Bamboo review
     if: >-
-      ${{ (github.event_name == 'pull_request_target' &&
-           github.event.label.name == 'review:needed' &&
-           github.event.pull_request.draft == false) ||
-          (github.event_name == 'issue_comment' &&
+      ${{ (github.event_name == 'issue_comment' &&
            github.event.issue.pull_request &&
            contains(github.event.comment.body, '@bamboo review')) ||
           github.event_name == 'workflow_dispatch' }}
     concurrency:
-      group: bamboo-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
+      group: bamboo-review-${{ github.event.issue.number || inputs.pr }}
       cancel-in-progress: true
     uses: bigduu/reusables/.github/workflows/review.yml@reusables-v1
     with:
-      pr: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr }}
+      pr: ${{ github.event.issue.number || inputs.pr }}
       base_url: ${{ vars.BAMBOO_REVIEW_BASE_URL }}
       model: ${{ vars.BAMBOO_REVIEW_MODEL }}
       requester: ${{ github.event_name == 'issue_comment' && github.event.comment.user.login || '' }}

@@ -362,10 +362,10 @@ jobs or replace an immutable published artifact.
 - Bamboo Review runs the agent in read-only headless mode over a PR diff and
   posts one comment naming the reviewed base and head commits. The review
   itself lives in the reusable workflow
-  `bigduu/reusables/.github/workflows/review.yml`, called with `workflow_call`. This
-  repository only keeps the trigger. It is opt-in: add the `review:needed`
-  label, comment `@bamboo review` as a collaborator with write access, or dispatch
-  the workflow with a PR number. The endpoint, model and token are the
+  `bigduu/reusables/.github/workflows/review.yml`, called with `workflow_call`.
+  Collaborators with write access can comment `@bamboo review` on a PR or
+  dispatch the workflow with a PR number. The `review:needed` label blocks
+  queue admission without starting a review. The endpoint, model and token are the
   `BAMBOO_REVIEW_BASE_URL`, `BAMBOO_REVIEW_MODEL` repository variables and the
   `BAMBOO_REVIEW_API_KEY` secret, so any OpenAI-compatible provider can be
   used. Each run is bounded by rounds and tokens, and the diff is fetched for
