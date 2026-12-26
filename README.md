@@ -88,25 +88,24 @@ The [native Bamboo desktop preview](https://github.com/bigduu/Bodhi-AI/tree/dev/
 
 ### CLI startup
 
-**Keep your Bamboo data directory between runs.** With the default plugin settings, a new process sent the task sooner on five of six inputs when it reused a profile with Jiandu and Nova installed.
+**Keep your Bamboo data directory between runs.** In a [separate release test](./docs/testing/test-groups.md#release-cli-startup), reusing an initialized profile cut the median time to send a task from 34.28 s to 7.88 s. Preparing a profile just for one command took 42.01 s including setup.
 
-| DeepSeek V4.1 Flash · six paired inputs | Median time to send the task | Median time to exit | Strict passes |
+On a fresh profile, the default CLI now checks for missing plugin versions while it initializes local state. We compared two local release builds with DeepSeek V4.1 Flash on a busy M1 Pro.
+
+| Fresh profile · default settings | Median time to send the task | Median time to exit | Strict passes |
 | --- | ---: | ---: | ---: |
-| Default, fresh profile | 34.28 s | 46.21 s | 5/6 |
-| Default, initialized profile | **7.88 s** | 27.49 s | 6/6 |
-| Background install, fresh profile | 18.55 s | 29.12 s | 6/6 |
+| Before · `a406e4d16` | 19.82 s | 33.12 s | 10/12 |
+| Parallel checks · `c00b55200` | 23.22 s | 39.23 s | 10/12 |
 
-We timed a local release build on a busy M1 Pro. The task clock stops when the gateway receives the first request for the task, before the model answers. All 18 answers were correct. The original path check rejected one read. It also rejected listings of the test directory itself.
+Both builds timed out on the same two inputs. The medians cover the ten completed pairs. The task clock stops when the local gateway receives the task, before the model answers. Comparing each input separately, parallel checks sent the task sooner in 6/10 pairs, with a median saving of 0.15 s. **We found no consistent speedup.**
 
-**For a single command, skip the separate setup.** It took a median 27.40 s. Including setup, the median time to send the task was 42.01 s.
-
-If the first turn needs neither plugin, you can start installation in the background. A short process can exit before installation finishes.
+If your first turn needs neither Jiandu nor Nova, you can let both install in the background. A short process can exit before installation finishes.
 
 ```sh
 BAMBOO_PLUGIN_STARTUP=background bamboo -p "Read README.md and list the test commands."
 ```
 
-[All 18 runs](./docs/benchmarks/deepseek-2026-12-26/startup.csv) · [Setup costs and reproduction](./docs/testing/test-groups.md#release-cli-startup)
+[All 24 launches](./docs/benchmarks/deepseek-2026-12-26/comparison.csv) · [Timing, timeouts and reproduction](./docs/testing/test-groups.md#default-cli-startup-comparison)
 
 ### When to delegate
 

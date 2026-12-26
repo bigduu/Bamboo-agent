@@ -627,6 +627,7 @@ and exercise scoring on synthetic messages without calling a provider.
 python3 -B -m unittest discover -s scripts/tests -p 'test_*benchmark.py'
 python3 -B docs/benchmarks/deepseek-2026-12-24/check.py
 python3 -B docs/benchmarks/deepseek-2026-12-26/check.py
+python3 -B docs/benchmarks/deepseek-2026-12-26/compare.py
 ```
 
 ### Delegation and cold startup
@@ -655,6 +656,7 @@ Startup uses ledger seeds starting at 11. Use identical build profiles.
 Without `--baseline` or `--with-installed`, the runner alternates between
 the default and [background installation](../guides/PLUGINS.md). Adding a previous
 binary covers all six orderings of three arms in six inputs, for 18 launches.
+Use `--defaults-only` with `--baseline` for the two-release comparison below.
 This is cold application state. Disk, DNS and provider caches can remain warm.
 `first_request_s` measures launch to the first local meter reservation,
 including service initialization and request preparation. `seconds` ends at
@@ -663,6 +665,103 @@ receipts is excluded. Exit 1 indicates a failed check or missing usage.
 An unverified route or effort stops the run with exit 2. Keep every row.
 An initialization failure records the input and arm with `phase=setup`,
 `timed=false` and the error type, then exits 1 before launching the task.
+
+### Default CLI startup comparison
+
+This experiment changes the binary and keeps the default plugin settings
+on both sides. A new `bamboo -p` can start read-only npm version queries
+for missing Jiandu and Nova while local initialization runs. It still
+checks the registry and trust policy before installation. The shared
+[10-second wait](../guides/PLUGINS.md#automatic-installation-of-jiandu-and-nova)
+starts later, so it does not bound the full startup time.
+
+Build each revision in its own checkout. Save each executable before
+building the next. Use the provider environment above and the runner
+from the candidate revision for both executables.
+
+```sh
+BAMBOO_FRONTEND_BUILD_MODE=embedded cargo build --locked --release --bin bamboo -j 4
+python3 -B scripts/paired_benchmark.py --live --scenario startup --defaults-only \
+  --baseline ./previous-bamboo --binary ./candidate-bamboo --pairs 12 --output defaults.jsonl
+```
+
+| Local release build | Bamboo commit | Executable SHA-256 |
+| --- | --- | --- |
+| Previous | [`a406e4d16`](https://github.com/bigduu/Bamboo-agent/commit/a406e4d163e5a82ef93b306313e5260c9b6c1e68) | `fa81bb9aa297040bd183eb395e50fa2bb4fc0de12673a150b231ca073f979db1` |
+| Candidate | [`c00b55200`](https://github.com/bigduu/Bamboo-agent/commit/c00b55200ebe1f44eccb03ad52022bb2dc11be3d) | `340088be9b27b9e2cc288249a2d5f5b92235f84c85e9f67a56dc3d1098ee9b19` |
+
+On 2026-12-26 we used Rust 1.99.1 on an M1 Pro with 32 GB of memory
+and macOS 26.6.2. Both executables ran from an external SSD. Each
+launch used fresh internal storage for its home, data and workspace.
+We used two synthetic ledgers, four Tokio workers, a restricted tool
+set and automatic permissions. Seeds 11–22 alternated which release ran
+first, starting with the previous release. Each process started with
+both plugins absent. There was no separate initialization.
+
+The primary clock starts just before launch and stops at the first
+local meter reservation containing the ledger prompt and the `Read`
+tool. This excludes the wait for the first answer token. Auxiliary
+requests can start sooner. Exit time includes inference, tool calls
+and shutdown. In a separate debug preflight with seed 99, the candidate
+started both npm queries by 2.87 s and reused their results at 18.17 s.
+This trace confirms overlap. It cannot tell us how much time was saved.
+
+Other builds were running. In separate offline startup samples both
+executables blocked in macOS `FSEventsGetCurrentEventId` while registering
+file watchers. On seed 12 both reached the 205 s process guard. The
+previous release sent no request, so the runner stopped with exit 2.
+The command above gives the original schedule. For this run a local
+wrapper resumed the same schedule after a zero-request timeout by
+checking the binary hashes and skipping only the recorded prefix.
+We used the scoring code from `c00b55200` throughout. No launches were
+replaced.
+
+- Seeds 11–12 ran without a host check.
+- For seeds 13–17 we waited before each pair for three consecutive
+  calls to the macOS function to take under two seconds each.
+- Before seed 18 one call took 1,535.75 s. After waiting over 98 minutes
+  we restarted the host check with a 15-minute cap per pair for seeds
+  18–22. We did not check the host between the two launches in any pair.
+  These waits are outside the timers.
+
+The cap was reached before seeds 18 and 19. Both launches on seed 18
+timed out without sending a request. On seed 12 the candidate sent the
+task at 176.32 s and timed out after two requests. A missing observation
+has no model receipt and no task time. We report all four timeouts as
+failures and exclude their pairs from timing comparisons.
+
+#### Results for fresh profiles
+
+The ten pairs with observed task times were also the ten pairs where
+both processes exited normally, gave exact answers and passed the file
+checks. The table reports medians over those same ten pairs. The last
+two columns include all [24 launches](../benchmarks/deepseek-2026-12-26/comparison.csv).
+
+| Default release | First request of any kind | First task request (range) | Exit | Requests | Strict passes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous | 19.81 s | 19.82 s (14.91–56.39) | 33.12 s | 34 | 10/12 |
+| Candidate | 23.12 s | 23.22 s (14.72–91.54) | 39.23 s | 40 | 10/12 |
+
+Subtracting the candidate time from the previous time **within each pair**
+gave a median saving of 0.1525 s to send the task (6/10 wins, two-sided
+exact sign test p = 0.754). The candidate exited a median 0.476 s later
+by the same calculation (4/10 wins). Medians of each column can point in
+a different direction because they do not preserve the input pairs.
+Both failed pairs ran the candidate first. When the candidate ran first it
+sent the task earlier in 4/4 comparable pairs (median saving 8.33 s).
+When it ran second it won 2/6 (median loss 6.17 s). By host-check phase
+the candidate won 0/1, 3/5 and 3/4. These small, noisy samples do not
+establish a consistent speedup.
+
+Including the one task request followed by a timeout gives the candidate
+a median of 23.77 s over its 11 observed requests. All 74 model calls
+matched OpenCode Go usage records for DeepSeek V4.1 Flash at low effort
+with HTTP 200 and no model swap. At the first task request, the previous
+release had registered Jiandu 0.10.2 alone in all 10 observations.
+The candidate had Jiandu in all 11 and also Nova 0.3.9 in one. At the end
+of the process both plugins were registered in 6/12 previous and 7/12
+candidate runs. The task only used local files, so it did not exercise
+the plugins themselves.
 
 ### Release CLI startup
 
