@@ -729,6 +729,129 @@ mod background_outcomes {
     }
 
     #[tokio::test]
+    async fn targeted_wait_joins_only_the_root_resumed_by_a_current_sibling() {
+        for case in [
+            "admit",
+            "no_turn",
+            "rearmed",
+            "replaced",
+            "steering",
+            "finalizing",
+        ] {
+            let (_home, store, inbox, coordinator, _, launches) = completion_inbox_fixture().await;
+            let id = "targeted-parent";
+            save_waiting_test_parent(&store, id, vec!["target".into()], ChildWaitPolicy::All).await;
+            let mut parent = store.load_session(id).await.unwrap().unwrap();
+            parent.add_message(Message::user("Compare both reports"));
+            let mut state = read_runtime_state(&parent);
+            state
+                .waiting_for_children
+                .as_mut()
+                .unwrap()
+                .registered_by_tool_call_id = Some("wait".into());
+            write_runtime_state(&mut parent, &state);
+            let mut receipt = Message::tool_result(
+                "wait",
+                r#"{"status":"waiting","waiting_on":1,"wait_for":"all","runtime_control":"waiting_for_children"}"#,
+            );
+            receipt.metadata = Some(
+                serde_json::json!({"tool_name":"SubAgent","success":true,(PARENT_WAIT_ALL):false}),
+            );
+            parent.add_message(receipt);
+            store.save_session(&parent).await.unwrap();
+            let router = coordinator.agent.activation_router().unwrap();
+            router.set_inbox(inbox.clone());
+
+            // A different Child interrupts the single-target wait. Adopt the
+            // actual reservation, then commit and ACK its typed outcome.
+            let mut first = typed_test_child(&parent, "first", "First report");
+            first.parent_created_at = Some(parent.created_at);
+            store.save_session(&first).await.unwrap();
+            let mut target = Session::new_child_of("target", &parent, "model", "Child");
+            target.set_last_run_status("running");
+            store.save_session(&target).await.unwrap();
+            coordinator
+                .on_child_completed(typed_test_completion(&first))
+                .await;
+            let run = router.current_run_id(id).await.unwrap();
+            let mut owner = router.register_session_run(&parent, &run).await.unwrap();
+            let mut state = read_runtime_state(&parent);
+            state.status = AgentStatusState::Running;
+            state.suspension = None;
+            write_runtime_state(&mut parent, &state);
+            parent.metadata.remove("runtime.suspend_reason");
+            store.save_session(&parent).await.unwrap();
+            let mut generation = admit_at_safe_point(&coordinator, &inbox, &mut parent, &run).await;
+            match case {
+                "rearmed" => {
+                    let mut state = read_runtime_state(&parent);
+                    state.waiting_for_children.as_mut().unwrap().registered_at = Utc::now();
+                    write_runtime_state(&mut parent, &state);
+                    store.save_session(&parent).await.unwrap();
+                }
+                "replaced" => {
+                    // The same answer from another generation is not proof.
+                    ChildCompletionSource::prepare(&mut first, "new-run", &Default::default());
+                    store.save_session(&first).await.unwrap();
+                }
+                "steering" => {
+                    let user = SessionMessageEnvelope::user_input(id, "Recheck the scope");
+                    inbox
+                        .deliver_with_activation_intent(
+                            &user,
+                            SessionActivationPolicy::InterruptSpecificWait,
+                            None,
+                        )
+                        .await
+                        .unwrap();
+                }
+                "finalizing" => owner.begin_finalization().await,
+                _ => {}
+            }
+            let mut second = typed_test_child(&parent, "target", "Second report");
+            second.created_at = target.created_at;
+            second.parent_created_at = Some(parent.created_at);
+            ChildCompletionSource::prepare(&mut second, "target-run", &Default::default());
+            store.save_session(&second).await.unwrap();
+            let completion = typed_test_completion(&second);
+            coordinator.on_child_completed(completion.clone()).await;
+            let pending = inbox.pending_child_outcomes(id, "target").await.unwrap();
+            assert_eq!(pending.len(), 1, "{case}");
+            let joined = matches!(case, "admit" | "no_turn");
+            assert_eq!(
+                pending[0].child_outcome_waits_for_run(&run),
+                !joined,
+                "{case}"
+            );
+            if case == "admit" {
+                generation = admit_at_safe_point(&coordinator, &inbox, &mut parent, &run).await;
+                let message = parent.messages.last().unwrap();
+                assert!(bamboo_domain::is_matching_session_message(
+                    message,
+                    &pending[0]
+                ));
+                assert_eq!(
+                    message.metadata.as_ref().unwrap()["child_typed_result_included"],
+                    true
+                );
+                assert!(message.content.contains("Second report"));
+                assert!(inbox.was_admitted(id, &pending[0].id).await.unwrap());
+                coordinator.on_child_completed(completion).await;
+                assert_eq!(inbox.inspect(id).await.unwrap().pending, 0);
+            }
+            if case != "finalizing" {
+                owner.begin_finalization().await;
+            }
+            owner.finish(generation).await.unwrap();
+            assert_eq!(
+                launches.load(Ordering::SeqCst),
+                if case == "admit" { 1 } else { 2 },
+                "{case}"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn last_sibling_keeps_a_successor_for_ineligible_pairs() {
         for (mode, status) in [
             ("staged", "completed"),
