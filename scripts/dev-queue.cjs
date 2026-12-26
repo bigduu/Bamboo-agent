@@ -80,14 +80,15 @@ function snapshot(response) {
       throw new Error(`Stale head for #${pr.number}. Read the queue again.`);
     }
     const parents = commit?.parents?.nodes;
-    const age = now - Date.parse(commit?.committedDate);
+    const committedAt = Date.parse(commit?.committedDate);
+    const age = now - committedAt;
     const changes = complete(pr.latestOpinionatedReviews).some((r) => r.state === "CHANGES_REQUESTED");
     return {
       number: pr.number, createdAt: pr.createdAt, state: pr.state, base: pr.baseRefName,
       repo: owner, branch: pr.headRefName, head, draft: pr.isDraft,
       batch: batches.parse(pr.headRefName, commit?.message),
       reviewExpired: age >= reviewHoldMs,
-      syncedToDev: parents?.length === 2 && parents[1].oid === dev.target.oid && age >= 0,
+      syncedAt: parents?.length === 2 && parents[1].oid === dev.target.oid && age >= 0 ? committedAt : undefined,
       labels: complete(pr.labels).map((label) => label.name.toLowerCase()),
       unresolved: pr.reviewThreads?.pageInfo?.hasNextPage !== false ||
         !pr.reviewThreads.nodes?.every((thread) => thread.isResolved === true),
@@ -149,7 +150,7 @@ function classify(pr) {
   if (["FAILURE", "ERROR"].includes(pr.checks)) return skip("checks failed");
   if (pr.labels.includes("review:needed") || !pr.labels.includes("review:agent") ||
       ![null, "APPROVED"].includes(pr.review)) {
-    if (pr.syncedToDev && !pr.reviewExpired && !pr.grant) {
+    if (pr.syncedAt !== undefined && !pr.reviewExpired && !pr.grant) {
       return { action: "hold", reason: "awaiting review after dev sync" };
     }
     return skip("awaiting review");
@@ -176,16 +177,17 @@ function classify(pr) {
 function selectQueue({ dev, prs }) {
   if (!sha.test(dev)) throw new Error("Missing or invalid dev SHA.");
   const priority = ["ready", "granted", "reserved", "admit", "validating", "hold", "sync", "skip"];
-  const rank = pr => {
+  const tier = pr => {
     const validating = pr.action === "validating" || pr.action === "admit";
     const held = pr.action === "hold" && !pr.reviewExpired;
-    return priority.indexOf(pr.syncedToDev && (held || validating) ? "reserved" : pr.action);
+    return pr.syncedAt !== undefined && (held || validating) ? "reserved" : pr.action;
   };
   const sorted = prs.map((pr) => {
     if (!Number.isSafeInteger(pr.number) || pr.number < 1 || !sha.test(pr.head) ||
         !Number.isFinite(Date.parse(pr.createdAt))) throw new Error("Invalid PR identity.");
     return { ...pr, ...classify(pr) };
-  }).sort((a, b) => rank(a) - rank(b) ||
+  }).sort((a, b) => priority.indexOf(tier(a)) - priority.indexOf(tier(b)) ||
+    (tier(a) === "reserved" ? b.syncedAt - a.syncedAt : 0) ||
     Date.parse(a.createdAt) - Date.parse(b.createdAt) || a.number - b.number);
   const rows = batches.prioritize(dev, sorted);
   const first = rows[0];

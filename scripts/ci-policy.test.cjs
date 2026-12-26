@@ -1096,6 +1096,16 @@ test("packages-3 reads the packages-0 dependency cache without sharing workspace
   assert.match(block, /cache-workspace-crates: false/u)
 })
 
+test("Documentation only reads Lint dependencies so the cache never captures the Pages site", () => {
+  const lint = job("lint"), docs = job("docs")
+  const key = "shared-key: bamboo-ci-lint-${{ runner.os }}"
+  for (const block of [lint, docs]) {
+    assert.deepEqual(block.match(/shared-key: .+/gu), [key])
+  }
+  assert.equal(cacheSaveExpression(docs), "false")
+  assert.doesNotMatch(lint, /cargo doc\b|docs_site\.py|target\/pages/u)
+})
+
 test("feature cache writes require an explicit warm dispatch on protected dev", () => {
   const rule = workflow.match(/^  BAMBOO_FEATURE_CACHE_WRITE_ALLOWED: >-\n    \$\{\{ ([\s\S]+?) \}\}$/mu)[1]
   const repository = "owner/bamboo"
@@ -1139,7 +1149,7 @@ test("a warm dev run seeds each feature dependency graph once and both write gat
   assert.equal(maySave("arm64-feature", { matrix: { target: "aarch64-pc-windows-msvc" } }), true)
   assert.equal(maySave("arm64-feature", { matrix: { target: "aarch64-unknown-linux-gnu" } }), true)
   assert.equal(maySave("arm64-feature", { matrix: { target: "unknown" } }), false)
-  for (const id of ["msrv", "observer-e2e", "lint", "docs"]) assert.equal(maySave(id), true, id)
+  for (const id of ["msrv", "observer-e2e", "lint"]) assert.equal(maySave(id), true, id)
   for (const check of ["planner-lint", "observer-lint", "root-birth-lint", "jiandu-registry", "release-cargo-isolation"]) {
     assert.equal(maySave("targeted-tests", { matrix: { check } }), check === "planner-lint", check)
   }

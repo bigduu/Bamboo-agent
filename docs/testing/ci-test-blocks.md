@@ -217,7 +217,10 @@ PR-local cache.
 One job saves each key. Ticket and Server settings seed the Agent and Server
 shards. The Shell probe uses its own Ubuntu 22.04 key. The packages-3 pilot
 reads packages-0 dependencies. The remaining package shards, both ARM64
-targets, MSRV, Lint and Documentation each use separate keys. Observer tests
-seed their API-only test dependencies. Planner lint seeds the shared Planner
-and Observer API-only lint key. Measure restore and compilation times on
-matching cold and warm runs before sharing more keys.
+targets and MSRV each use separate keys. Lint seeds the all-features
+dependencies for Lint and Documentation. Documentation never saves its
+target directory. Every run builds its own Rustdoc site and packages a fresh
+`target/pages` with the current source receipt. Observer tests seed their
+API-only test dependencies. Planner lint seeds the shared Planner and
+Observer API-only lint key. Measure restore and compilation times on matching
+cold and warm runs before sharing more keys.
