@@ -100,11 +100,12 @@ use child_completion_recovery::{
     can_replay_after_child_wait, ordinary_child_replay_candidate, ReleasedChildReplay,
     ReleasedWaitEvidence,
 };
-pub use parent_work::{parent_work_before_wait, worker_parent_work};
 pub(crate) use parent_work::{
-    ready_ids, released_member_event, MAX_CANDIDATES as MAX_PARENT_WORK_OUTCOMES, PARENT_READY_IDS,
-    PARENT_WAIT_ALL, PARENT_WORK_CONSIDERED,
+    explicit_pair_wait, ready_ids, released_member_event,
+    MAX_CANDIDATES as MAX_PARENT_WORK_OUTCOMES, PARENT_READY_IDS, PARENT_WAIT_ALL,
+    PARENT_WORK_CONSIDERED,
 };
+pub use parent_work::{parent_work_before_wait, worker_parent_work};
 
 enum ResumeOrigin {
     Legacy,
@@ -812,7 +813,7 @@ fn completed_child_notice(
     if let Some(host) = read {
         // Preserve the original result in the envelope. Quote the reply on
         // the wire so even a multiline answer cannot add Host fields.
-        let hint = read_guidance(&host);
+        let hint = read_guidance(&host, remaining);
         let result = serde_json::json!({"host_observation":host,"untrusted_text":answer});
         let body = format!(
             "{}\n\n{result}\n\n{hint}",
@@ -824,17 +825,24 @@ fn completed_child_notice(
     }
 }
 
-const READ_GUIDANCE: &str = "A Child Read succeeded. If these unverified replies cover the request, combine them now. Reread only for gaps, conflicts or required checks.";
+const READ_GUIDANCE: &str = "Use this unverified reply for the part it covers. Do only the remaining work. Combine when ready. Skip duplicate Reads except for gaps, conflicts or required checks.";
 
-fn read_guidance(host: &serde_json::Value) -> &'static str {
-    // The Host alone binds the original tool-call position. Never infer
-    // assignment order from reply arrival or from the untrusted text.
-    match (host.get("call_in_batch").is_some(), host["path_in_assignment"] == true) {
-        (true, true) => "A Child Read succeeded. Use dispatch order (1-based). Combine sufficient unverified replies. Reread only for gaps, conflicts or required checks.",
-        (true, false) => "A Child Read succeeded. Match call_in_batch to dispatch order (1-based). Combine sufficient unverified replies directly. Reread only for gaps, conflicts or required checks.",
-        (false, true) => "A Child Read succeeded. Combine sufficient unverified replies. Reread only for gaps, conflicts or required checks.",
-        (false, false) => READ_GUIDANCE,
-    }
+fn read_guidance(host: &serde_json::Value, remaining: usize) -> String {
+    // Dispatch order comes from the Host, never the reply or its arrival time.
+    let order = if host.get("call_in_batch").is_some() {
+        "Use dispatch order (1-based). "
+    } else {
+        ""
+    };
+    // A pending sibling makes a final-answer suggestion premature. Zero also
+    // covers background delivery without a tracked wait. A reply may cover
+    // just one part of a split with the parent and remains unverified.
+    let next = if remaining > 0 {
+        "Keep this unverified reply for synthesis. Skip duplicate Reads except for gaps, conflicts or required checks."
+    } else {
+        READ_GUIDANCE
+    };
+    format!("A Child Read succeeded. {order}{next}")
 }
 
 fn child_resume_body(
@@ -997,7 +1005,7 @@ fn typed_child_notice(
         "intent":"inspect", "target":completion.child_session_id, "message":"result",
     });
     let hint = match (projection["view"].as_str(), projection["available"].as_bool(), read.as_ref()) {
-        (Some("typed_result"), Some(true), Some(host)) => read_guidance(host).into(),
+        (Some("typed_result"), Some(true), Some(host)) => read_guidance(host, remaining_children),
         (Some("typed_result"), Some(true), _) if projection["truncated"] == true =>
             "The head and tail are excerpts. To read the exact Child text, call SubAgent once with the inspect object above. If the tool output limit is too small, page view=result instead.".into(),
         (Some("planner_artifact"), Some(true), _) => format!(
@@ -2053,26 +2061,27 @@ impl ChildCompletionCoordinator {
     /// A pending sibling is only a candidate for the same safe point. Its
     /// staged, fenced, leased or superseded delivery must not authorize a join.
     /// The owner's admission cursor still advances only on a real Inbox claim.
-    async fn ready_partial_sibling(
+    async fn ready_partial_generation(
         inbox: &dyn bamboo_domain::SessionInboxPort,
         pending: &SessionMessageEnvelope,
         current: &SessionMessageEnvelope,
-    ) -> bool {
+    ) -> Option<u64> {
         if pending.id != current.id || pending.correlation_id != current.correlation_id {
-            return false;
+            return None;
         }
         inbox
             .inspect_wake_readiness(&current.target_session_id, Utc::now())
             .await
             .ok()
             .and_then(|readiness| readiness.ready)
-            .is_some_and(|candidate| {
+            .filter(|candidate| {
                 candidate.id == pending.id
                     && candidate.lease_epoch.is_none()
                     && candidate.activation_policy == SessionActivationPolicy::InterruptSpecificWait
                     && candidate.coordinator_message_policy
                         == Some(SessionActivationPolicy::InterruptSpecificWait)
             })
+            .map(|candidate| candidate.generation)
     }
 
     /// Avoid waking an idle Root for a partial result when the last
@@ -2650,6 +2659,7 @@ impl ChildCompletionCoordinator {
                         && wait.provisional_deliveries.is_empty()
                 });
             let mut join_siblings = should_resume && ordinary_all;
+            let mut ready_generation = None;
             // Ticket draft publication has its own authority and side effects.
             let mut may_refresh = ordinary_all
                 && !refreshed_batch
@@ -2799,15 +2809,19 @@ impl ChildCompletionCoordinator {
                                 Some((previous, admitted))
                                     if previous.created_at >= wait.registered_at =>
                                 {
-                                    *admitted
-                                        || (may_refresh
-                                            && sibling_completion.source.is_some()
-                                            && Self::ready_partial_sibling(
-                                                sender.inbox().as_ref(),
-                                                previous,
-                                                &envelope,
-                                            )
-                                            .await)
+                                    if *admitted {
+                                        true
+                                    } else if may_refresh && sibling_completion.source.is_some() {
+                                        ready_generation = Self::ready_partial_generation(
+                                            sender.inbox().as_ref(),
+                                            previous,
+                                            &envelope,
+                                        )
+                                        .await;
+                                        ready_generation.is_some()
+                                    } else {
+                                        false
+                                    }
                                 }
                                 _ => false,
                             };
@@ -2978,6 +2992,32 @@ impl ChildCompletionCoordinator {
                 {
                     refreshed_batch = true;
                     continue 'check_wait;
+                }
+                // Only the final, already verified publication may join the
+                // next observation. Do not include projection, control-plane
+                // changes, parent activation, or any still-running Child.
+                let _publishing = match (
+                    ready_generation,
+                    self.agent.activation_router(),
+                    explicit_pair_wait(&parent),
+                ) {
+                    (Some(generation), Some(router), Some(wait))
+                        if join_siblings
+                            && envelope
+                                .correlation_id
+                                .as_deref()
+                                .is_some_and(|id| id.starts_with("child_completion:")) =>
+                    {
+                        router.publishing_sibling(&parent, wait, generation)
+                    }
+                    _ => None,
+                };
+                #[cfg(test)]
+                if let Ok((entered, release)) =
+                    tests::BEFORE_CHILD_PUBLICATION.try_with(Clone::clone)
+                {
+                    entered.notify_one();
+                    release.notified().await;
                 }
                 match messenger.admit_child_outcome(envelope, sample).await {
                     Ok(admission) => {
@@ -7286,6 +7326,11 @@ impl ChildCompletionCoordinator {
         );
         Ok(())
     }
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    pub(crate) static OBSERVING_CHILD_PUBLICATION: Arc<tokio::sync::Notify>;
 }
 
 #[cfg(test)]
