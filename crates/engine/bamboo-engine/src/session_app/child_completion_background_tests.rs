@@ -735,6 +735,7 @@ mod background_outcomes {
             "no_turn",
             "rearmed",
             "replaced",
+            "new_owner",
             "steering",
             "finalizing",
         ] {
@@ -773,7 +774,7 @@ mod background_outcomes {
             coordinator
                 .on_child_completed(typed_test_completion(&first))
                 .await;
-            let run = router.current_run_id(id).await.unwrap();
+            let mut run = router.current_run_id(id).await.unwrap();
             let mut owner = router.register_session_run(&parent, &run).await.unwrap();
             let mut state = read_runtime_state(&parent);
             state.status = AgentStatusState::Running;
@@ -793,6 +794,12 @@ mod background_outcomes {
                     // The same answer from another generation is not proof.
                     ChildCompletionSource::prepare(&mut first, "new-run", &Default::default());
                     store.save_session(&first).await.unwrap();
+                }
+                "new_owner" => {
+                    owner.begin_finalization().await;
+                    owner.finish(generation).await.unwrap();
+                    run = "manual-owner".into();
+                    owner = router.register_session_run(&parent, &run).await.unwrap();
                 }
                 "steering" => {
                     let user = SessionMessageEnvelope::user_input(id, "Recheck the scope");
