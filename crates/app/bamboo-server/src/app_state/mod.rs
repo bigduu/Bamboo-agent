@@ -169,6 +169,8 @@ pub struct AppState {
 
     /// Independent Jiandu store shared by every memory surface in this state.
     pub memory_store: bamboo_memory::memory_store::MemoryStore,
+    /// Bound only by active hosts. Passive stores and inspections stay local.
+    pub(crate) official_plugins: Arc<crate::handlers::agent::plugin::OfficialPlugins>,
 
     /// Instance-local, best-effort tool-event boundary. Production publication
     /// fans into `tool_event_router`; the additional publisher preserves the
