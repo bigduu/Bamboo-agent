@@ -270,7 +270,7 @@ fn hash_field(fingerprint: &mut Sha256, bytes: &[u8]) {
     fingerprint.update(bytes);
 }
 
-const STRICT_ARGUMENT_TOOL_NAMES: [&str; 10] = [
+const STRICT_ARGUMENT_TOOL_NAMES: [&str; 11] = [
     "Write",
     "Edit",
     "NotebookEdit",
@@ -281,6 +281,7 @@ const STRICT_ARGUMENT_TOOL_NAMES: [&str; 10] = [
     "scheduler",
     "sub_session_manager",
     "memory",
+    "personal_ledger",
 ];
 
 fn normalize_tool_for_policy(raw_tool_name: &str, admitted_execution_name: Option<&str>) -> String {
@@ -927,6 +928,17 @@ mod tests {
         let invalid = tool_call("Write", "{invalid");
         let err = validate_tool_call_arguments(&invalid).expect_err("expected strict rejection");
         assert!(err.contains("Tool policy blocked 'Write'"));
+    }
+
+    #[test]
+    fn personal_ledger_rejects_truncated_create_instead_of_repairing_it() {
+        let call = tool_call(
+            "personal_ledger",
+            r#"{"action":"create","title":"private errand""#,
+        );
+        let error =
+            validate_tool_call_arguments_for_execution(&call, "personal_ledger").unwrap_err();
+        assert!(!error.contains("private errand"));
     }
 
     #[test]

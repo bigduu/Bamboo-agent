@@ -47,22 +47,37 @@ fn preview_for_log(value: &str, max_chars: usize) -> String {
     preview.replace('\n', "\\n").replace('\r', "\\r")
 }
 
+/// Repaired JSON warnings contain the input twice, in the raw preview and
+/// in the repair detail. Keep both out of every executor's logs.
+pub fn private_tool_arguments(name: &str) -> bool {
+    matches!(
+        canonical_tool_name(name).to_ascii_lowercase().as_str(),
+        "browser"
+            | "browser_eval"
+            | "session_message"
+            | "session_coordination"
+            | "session_loop"
+            | "spawn_session"
+            | "personal_ledger"
+            | "ledger"
+            | "work_overview"
+            | "work_search"
+            | "work_inspect"
+            | "work_changes"
+            | "work_update"
+            | "work_dispatch"
+            | "work_review"
+            | "project_manager_work"
+            | "work_project_manager"
+    )
+}
+
 fn parse_warning_log_details<'a>(
     execution_name: &str,
     args_raw: &str,
     warning: &'a str,
 ) -> (String, &'a str) {
-    let canonical = canonical_tool_name(execution_name);
-    if [
-        "browser",
-        "browser_eval",
-        "session_message",
-        "session_coordination",
-        "session_loop",
-    ]
-    .iter()
-    .any(|name| canonical.eq_ignore_ascii_case(name))
-    {
+    if private_tool_arguments(execution_name) {
         // A repaired JSON warning embeds its own preview, so both strings
         // must be hidden for private browser input, peer text, or loop prompts.
         ("[redacted]".to_string(), "[redacted]")

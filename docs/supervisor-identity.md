@@ -97,6 +97,11 @@ other edits such as changing the due date, open the [Ledger](guides/API.md#ledge
 Saving a to-do and scheduling its reminder are separate outcomes. A scheduled
 reminder still depends on the running service and notification setup.
 
+These items use the existing global Ledger. They are visible in the Ledger
+view and to other sessions with global Ledger access. Enabling
+`memory.ledger_agenda_injection` can also add personal titles to session
+context. Keep sensitive details out of titles you want to share selectively.
+
 This tool does not expose the general scheduler, direct Jiandu memory access,
 shell commands or external messaging. See the [embedded manual](../crates/infra/bamboo-skills/assets/bamboo-manual/references/work.md)
 for the supported actions and how to interpret their receipts.

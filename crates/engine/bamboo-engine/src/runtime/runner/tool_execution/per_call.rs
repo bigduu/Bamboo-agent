@@ -44,24 +44,7 @@ fn parse_warning_log_details<'a>(
     raw_arguments: &str,
     warning: &'a str,
 ) -> (String, &'a str) {
-    if execution_name.eq_ignore_ascii_case("browser")
-        || execution_name.eq_ignore_ascii_case("browser_eval")
-        || execution_name.eq_ignore_ascii_case("session_message")
-        || execution_name.eq_ignore_ascii_case(SESSION_COORDINATION_TOOL_NAME)
-        || [
-            "session_loop",
-            "spawn_session",
-            "work_overview",
-            "work_search",
-            "work_inspect",
-            "work_changes",
-            "work_update",
-            "work_dispatch",
-            "work_review",
-        ]
-        .iter()
-        .any(|name| execution_name.eq_ignore_ascii_case(name))
-    {
+    if bamboo_tools::executor::private_tool_arguments(execution_name) {
         ("[redacted]".to_string(), "[redacted]")
     } else {
         (preview_for_log(raw_arguments, 180), warning)
@@ -6217,7 +6200,12 @@ mod hook_tests {
         let warning = warning.expect("repair warning includes the synthetic instruction");
         assert!(warning.contains("private Root instruction"));
         assert_eq!(parsed["message"], "private Root instruction");
-        for execution_name in ["spawn_session", "SPAWN_SESSION"] {
+        for execution_name in [
+            "spawn_session",
+            "SPAWN_SESSION",
+            "personal_ledger",
+            "host::PERSONAL_LEDGER",
+        ] {
             let (preview, warning) = parse_warning_log_details(execution_name, raw, &warning);
             assert_eq!(preview, "[redacted]");
             assert_eq!(warning, "[redacted]");
