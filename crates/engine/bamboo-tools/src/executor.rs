@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use bamboo_agent_core::tools::input_guard::{check_parsed_tool_input, check_raw_tool_input};
+use bamboo_agent_core::tools::result_handler::format_log_preview;
 use bamboo_agent_core::{
     parse_tool_args_best_effort, Tool, ToolCall, ToolError, ToolExecutionContext, ToolExecutor,
     ToolOutcome, ToolResult, ToolSchema,
@@ -32,21 +33,6 @@ use bamboo_plugin_protocol::{
 };
 use tokio::sync::RwLock;
 
-fn preview_for_log(value: &str, max_chars: usize) -> String {
-    let mut iter = value.chars();
-    let mut preview = String::new();
-    for _ in 0..max_chars {
-        match iter.next() {
-            Some(ch) => preview.push(ch),
-            None => break,
-        }
-    }
-    if iter.next().is_some() {
-        preview.push_str("...");
-    }
-    preview.replace('\n', "\\n").replace('\r', "\\r")
-}
-
 fn parse_warning_log_details<'a>(
     execution_name: &str,
     args_raw: &str,
@@ -67,7 +53,7 @@ fn parse_warning_log_details<'a>(
         // must be hidden for private browser input, peer text, or loop prompts.
         ("[redacted]".to_string(), "[redacted]")
     } else {
-        (preview_for_log(args_raw, 180), warning)
+        (format_log_preview(args_raw, 180), warning)
     }
 }
 

@@ -6,6 +6,7 @@ use tokio::sync::mpsc;
 use crate::runtime::config::AgentLoopConfig;
 use crate::runtime::counted_loop::{self, TestShellReceipt};
 use crate::runtime::task_context::TaskLoopContext;
+use bamboo_agent_core::tools::result_handler::format_log_preview;
 use bamboo_agent_core::tools::{
     parse_tool_args_best_effort, tool_start_arguments_for_display, ExecutingSupervisorObservation,
     RunningCompletion, ToolCall, ToolError, ToolExecutionContext, ToolExecutionSessionFlags,
@@ -23,21 +24,6 @@ use super::execution_paths;
 use super::loop_state::RoundExecutionState;
 use super::policy;
 use crate::session_app::approval_replay::PermissionReplayOrigin;
-
-fn preview_for_log(value: &str, max_chars: usize) -> String {
-    let mut iter = value.chars();
-    let mut preview = String::new();
-    for _ in 0..max_chars {
-        match iter.next() {
-            Some(ch) => preview.push(ch),
-            None => break,
-        }
-    }
-    if iter.next().is_some() {
-        preview.push_str("...");
-    }
-    preview.replace('\n', "\\n").replace('\r', "\\r")
-}
 
 fn parse_warning_log_details<'a>(
     execution_name: &str,
@@ -64,7 +50,7 @@ fn parse_warning_log_details<'a>(
     {
         ("[redacted]".to_string(), "[redacted]")
     } else {
-        (preview_for_log(raw_arguments, 180), warning)
+        (format_log_preview(raw_arguments, 180), warning)
     }
 }
 
