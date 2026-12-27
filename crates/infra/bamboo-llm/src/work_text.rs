@@ -569,9 +569,14 @@ mod tests {
     #[tokio::test]
     async fn personal_followup_is_single_send_and_rejects_patched_tools() {
         let client = WorkTextClient::from_config(&Config::default()).unwrap();
-        for status in [307, 308, 503, 200] {
+        for (status, patched, authorized) in [
+            (307, false, true),
+            (308, false, true),
+            (503, false, true),
+            (200, true, true),
+            (200, false, false),
+        ] {
             let server = MockServer::start().await;
-            let patched = status == 200;
             Mock::given(method("POST"))
                 .respond_with(
                     ResponseTemplate::new(status)
@@ -591,6 +596,11 @@ mod tests {
             let provider = OpenAIProvider::new("controlled-key")
                 .with_base_url(server.uri())
                 .with_request_overrides(overrides);
+            let admission: Admission = if authorized {
+                allow()
+            } else {
+                Arc::new(|| Box::pin(async { Err(LLMError::RequestFailed("withdrawn".into())) }))
+            };
             let (reply, _) = personal_followup(
                 &client,
                 &provider,
@@ -601,12 +611,23 @@ mod tests {
                     output_cap: 128,
                     remaining: Duration::from_secs(5),
                 },
-                allow(),
+                admission,
             )
             .await;
-            assert_eq!(reply, WorkTextReply::Unknown);
+            assert_eq!(
+                reply,
+                if authorized {
+                    WorkTextReply::Unknown
+                } else {
+                    WorkTextReply::NotSent
+                }
+            );
             let requests = server.received_requests().await.unwrap();
-            assert_eq!(requests.len(), usize::from(!patched), "{status}");
+            assert_eq!(
+                requests.len(),
+                usize::from(!patched && authorized),
+                "{status}"
+            );
             for request in requests {
                 let body: serde_json::Value = request.body_json().unwrap();
                 assert!(body.get("tools").is_none());

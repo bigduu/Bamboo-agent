@@ -142,6 +142,38 @@ fn brief_waits_behind_active_chat_but_never_replays_an_expired_slot() {
 }
 
 #[test]
+fn a_cancelled_brief_yields_to_new_signals_until_its_retry_floor() {
+    let mut book = start(json!({"kind":"inbox"}));
+    let id = book.watches[0].id;
+    edit(
+        &mut book,
+        json!({"action":"configure","settings":{
+            "timezone":"UTC","language":"en","morning":"01:01"
+        }}),
+        now(),
+    )
+    .unwrap();
+    let slot = book.next_brief.unwrap();
+    book.reserve(Due::Brief(slot), slot.at).unwrap();
+    for second in 1..60 {
+        let at = slot.at + Duration::seconds(second);
+        edit(
+            &mut book,
+            json!({"action":"signal","id":id,
+            "event_id":second.to_string(),"text":"Updated"}),
+            at,
+        )
+        .unwrap();
+        assert_eq!(book.due(at, &Default::default()), Some(Due::Watch(id)));
+    }
+    assert_eq!(book.attempts.len(), 1);
+    assert_eq!(
+        book.due(slot.at + Duration::minutes(1), &Default::default()),
+        Some(Due::Brief(slot))
+    );
+}
+
+#[test]
 fn reopening_clears_live_admission_and_skips_missed_slots_even_after_hard_exit() {
     let mut book = start(json!({"kind":"agenda"}));
     edit(
@@ -401,27 +433,28 @@ fn failures_back_off_and_rolling_budget_reserves_briefing_capacity() {
 }
 
 #[tokio::test]
-async fn a_failed_save_stops_admission_even_if_a_pause_cannot_be_persisted() {
+async fn a_failed_silent_write_stops_admission_and_interrupts_the_worker() {
     let home = tempfile::tempdir().unwrap();
     let store = Store::new(home.path());
     let mut book = start(json!({"kind":"agenda"}));
     let mut guard = store.access().await;
     store.load(&mut guard, book.owner.clone()).await.unwrap();
     store
-        .commit(guard, book.clone(), CancellationToken::new(), None)
+        .commit(guard, book.clone(), CancellationToken::new(), false)
         .await
         .unwrap();
     let path = home.path().join("personal-followups.json");
     std::fs::remove_file(&path).unwrap();
     std::fs::create_dir(&path).unwrap();
-    let (tx, rx) = watch::channel(0);
-    book.paused = true;
+    let rx = store.changes.subscribe();
+    book.propose("Something else".into(), Source::Agenda, "request".into())
+        .unwrap();
     assert!(store
         .commit(
             store.access().await,
             book.clone(),
             CancellationToken::new(),
-            Some(tx)
+            false
         )
         .await
         .is_err());
@@ -442,7 +475,7 @@ async fn second_host_cannot_claim_the_same_watch_and_restart_cannot_run_it() {
     let mut guard = first.access().await;
     first.load(&mut guard, owner.clone()).await.unwrap();
     first
-        .commit(guard, book, CancellationToken::new(), None)
+        .commit(guard, book, CancellationToken::new(), false)
         .await
         .unwrap();
     let next = Store::new(home.path());

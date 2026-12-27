@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{path::Path, sync::Arc};
-use tokio::sync::{watch, RwLock};
+use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -127,7 +127,6 @@ pub(crate) struct PersonalFollowups {
     ledger: LedgerStore,
     tickets: Arc<TicketApplication>,
     shutdown: CancellationToken,
-    changes: watch::Sender<u64>,
 }
 
 impl PersonalFollowups {
@@ -151,7 +150,6 @@ impl PersonalFollowups {
             ledger: account.ledger_store(data_dir.to_path_buf()),
             tickets,
             shutdown: shutdown.child_token(),
-            changes: watch::channel(0).0,
         })
     }
 
@@ -295,12 +293,7 @@ impl PersonalFollowups {
         next.revision = Uuid::new_v4();
         let snapshot = next.snapshot();
         self.store
-            .commit(
-                guard,
-                next,
-                self.shutdown.clone(),
-                notify.then(|| self.changes.clone()),
-            )
+            .commit(guard, next, self.shutdown.clone(), notify)
             .await?;
         Ok(snapshot)
     }
@@ -329,7 +322,7 @@ impl PersonalFollowups {
         }
         next.revision = Uuid::new_v4();
         self.store
-            .commit(guard, next, self.shutdown.clone(), None)
+            .commit(guard, next, self.shutdown.clone(), false)
             .await?;
         Ok(receipt)
     }

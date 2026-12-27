@@ -96,7 +96,7 @@ enum Outcome {
 impl PersonalFollowups {
     pub(in crate::app_state) fn listen(self: &Arc<Self>, account: &AccountEventSink) {
         let host = Arc::downgrade(self);
-        let mut changes = self.changes.subscribe();
+        let mut changes = self.store.changes.subscribe();
         let shutdown = self.shutdown.clone();
         let mut events = Events {
             ledger: account.subscribe(),
@@ -166,7 +166,7 @@ impl PersonalFollowups {
                 next.revision = Uuid::new_v4();
                 let running = next.running();
                 self.store
-                    .commit(guard, next, self.shutdown.clone(), None)
+                    .commit(guard, next, self.shutdown.clone(), false)
                     .await?;
                 return Ok(running);
             }
@@ -177,7 +177,7 @@ impl PersonalFollowups {
         let job = Arc::new(Job {
             due,
             owner: local.book.owner.clone(),
-            epoch: *self.changes.borrow(),
+            epoch: *self.store.changes.borrow(),
             source: local
                 .book
                 .watch(due)
@@ -187,11 +187,14 @@ impl PersonalFollowups {
         });
         drop(guard);
         let running = match self.analyze(&job, now).await? {
-            Some(outcome) => self.publish(&job, outcome, Utc::now()).await?,
+            Some(outcome) => self.publish(&job, outcome).await?,
             None => true,
         };
         // Keep an early event pending across cancellation and failed saves.
-        if let Some(id) = due.id().filter(|_| job.epoch == *self.changes.borrow()) {
+        if let Some(id) = due
+            .id()
+            .filter(|_| job.epoch == *self.store.changes.borrow())
+        {
             events.dirty.remove(&id);
         }
         Ok(running)
@@ -215,7 +218,7 @@ impl PersonalFollowups {
 
     fn live(&self, job: &Job, book: &Book, now: DateTime<Utc>) -> bool {
         !self.shutdown.is_cancelled()
-            && job.epoch == *self.changes.borrow()
+            && job.epoch == *self.store.changes.borrow()
             && book.owner == job.owner
             && book.still_current(job.due, now)
     }
@@ -239,6 +242,8 @@ impl PersonalFollowups {
                     || LLMError::RequestFailed("Personal follow-up admission changed".into());
                 let host = host.upgrade().ok_or_else(denied)?;
                 let facts = host.facts(&job, Utc::now()).await.map_err(|_| denied())?;
+                let guard = host.store.access().await;
+                let live = &guard.as_ref().ok_or_else(denied)?.book;
                 let (session, owner) = host.current().await.map_err(|_| denied())?;
                 if owner != job.owner
                     || digest(facts.to_string().as_bytes()) != hash
@@ -255,9 +260,8 @@ impl PersonalFollowups {
                 let now = Utc::now();
                 if current.target != route.target
                     || !Arc::ptr_eq(&current.provider, &route.provider)
-                    || !host.live(&job, &job.snapshot, now)
-                    || job
-                        .snapshot
+                    || !host.live(&job, live, now)
+                    || live
                         .settings
                         .as_ref()
                         .is_none_or(|s| s.quiet_end(now).is_some())
@@ -320,12 +324,9 @@ impl PersonalFollowups {
         if let Some(until) = next.budget_until(job.due, admission) {
             return Ok(Some(Outcome::Defer(Reason::Budget, until)));
         }
-        next.attempts.push(admission);
-        if let Some(id) = job.due.id() {
-            next.watch_mut(id)?.last_attempt_at = Some(admission);
-        }
+        next.reserve(job.due, admission)?;
         self.store
-            .commit(guard, next, self.shutdown.clone(), None)
+            .commit(guard, next, self.shutdown.clone(), false)
             .await?;
 
         let (current, owner) = self.current().await?;
@@ -384,9 +385,10 @@ impl PersonalFollowups {
         Ok(Some(Outcome::Decision(hash, decision)))
     }
 
-    async fn publish(&self, job: &Job, result: Outcome, now: DateTime<Utc>) -> Result<bool, Error> {
+    async fn publish(&self, job: &Job, result: Outcome) -> Result<bool, Error> {
         let guard = self.store.access().await;
         let mut next = guard.as_ref().ok_or(Error::Unavailable)?.book.clone();
+        let now = Utc::now();
         if !self.live(job, &next, now) {
             return Ok(next.running());
         }
@@ -416,7 +418,7 @@ impl PersonalFollowups {
         next.revision = Uuid::new_v4();
         let running = next.running();
         self.store
-            .commit(guard, next, self.shutdown.clone(), None)
+            .commit(guard, next, self.shutdown.clone(), false)
             .await?;
         Ok(running)
     }

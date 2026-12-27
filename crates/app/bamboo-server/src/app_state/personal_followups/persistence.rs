@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::sync::{Mutex, OwnedMutexGuard};
+use tokio::sync::{watch, Mutex, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
 const MAX_BYTES: usize = 2 * 1024 * 1024;
@@ -84,6 +84,7 @@ pub(super) type Guard = OwnedMutexGuard<Option<Local>>;
 pub(super) struct Store {
     path: PathBuf,
     state: Arc<Mutex<Option<Local>>>,
+    pub changes: watch::Sender<u64>,
 }
 
 impl Store {
@@ -91,6 +92,7 @@ impl Store {
         Self {
             path: data_dir.join("personal-followups.json"),
             state: Arc::default(),
+            changes: watch::channel(0).0,
         }
     }
 
@@ -120,9 +122,10 @@ impl Store {
         mut guard: Guard,
         next: Book,
         shutdown: CancellationToken,
-        notify: Option<tokio::sync::watch::Sender<u64>>,
+        notify: bool,
     ) -> Result<(), Error> {
         let path = self.path.clone();
+        let changes = self.changes.clone();
         tokio::task::spawn_blocking(move || {
             let local = guard.as_mut().ok_or(Error::Unavailable)?;
             if local.lock.is_none() {
@@ -139,14 +142,14 @@ impl Store {
             }
             if let Err(error) = save(&path, &next) {
                 local.book.suspend();
-                if let Some(sender) = notify {
-                    sender.send_modify(|sequence| *sequence = sequence.wrapping_add(1));
-                }
+                // Even a normally silent acknowledgement or proposal must
+                // interrupt any in-flight check if we have disarmed the Host.
+                changes.send_modify(|sequence| *sequence = sequence.wrapping_add(1));
                 return Err(error.into());
             }
             local.book = next;
-            if let Some(sender) = notify {
-                sender.send_modify(|sequence| *sequence = sequence.wrapping_add(1));
+            if notify {
+                changes.send_modify(|sequence| *sequence = sequence.wrapping_add(1));
             }
             Ok(())
         })

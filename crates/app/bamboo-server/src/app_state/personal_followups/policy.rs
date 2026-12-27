@@ -109,6 +109,17 @@ impl Book {
         None
     }
 
+    /// The reservation and its retry floor become durable together. If a
+    /// control edit interrupts a slow briefing it must yield to other work.
+    pub fn reserve(&mut self, due: Due, now: DateTime<Utc>) -> Result<(), super::Error> {
+        match due {
+            Due::Brief(_) => self.brief_retry_at = Some(now + EVENT_COOLDOWN),
+            Due::Watch(id) => self.watch_mut(id)?.last_attempt_at = Some(now),
+        }
+        self.attempts.push(now);
+        Ok(())
+    }
+
     pub fn report(&mut self, due: Due, kind: ReportKind, text: String, now: DateTime<Utc>) {
         self.reports.insert(
             0,
