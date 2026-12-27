@@ -693,3 +693,32 @@ test("stack regressions keep normal runs intact and report every aborted or miss
   assert.equal(STACK_CASES["bamboo-engine"].shard, packageShard("bamboo-engine"));
   assert.equal(STACK_CASES["bamboo-agent"].shard, "agent-core");
 });
+
+test("starting server-other first leaves overlapping server tests with one Cargo owner", () => {
+  const { defaultShardArguments, SERVER_LIB_SHARDS } = require("./run-feature-tests.cjs");
+  const owner = { name: "bamboo-server" };
+  const order = ["server-other", ...SERVER_LIB_SHARDS.filter(name => name !== "server-other")];
+  const selections = order.map(shard => {
+    const args = defaultShardArguments(owner, shard);
+    assert.ok(args.includes("--"));
+    const include = [], exclude = [];
+    const filters = args.slice(args.indexOf("--") + 1);
+    for (let i = 0; i < filters.length; i++) {
+      if (filters[i] === "--skip") exclude.push(filters[++i]);
+      else include.push(filters[i]);
+    }
+    return { shard, include, exclude };
+  });
+  for (const [name, expected] of [
+    ["runtime::background", "server-other"],
+    ["handlers::agent::chat::browser::action", "server-browser"],
+    ["handlers::agent::chat::turn", "server-chat"],
+    ["handlers::tickets::event", "server-handlers"],
+    ["app_state::session", "server-app-state"],
+  ]) {
+    const matches = selections.filter(({ include, exclude }) =>
+      (!include.length || include.some(filter => name.includes(filter))) &&
+      !exclude.some(filter => name.includes(filter)));
+    assert.deepEqual(matches.map(match => match.shard), [expected], name);
+  }
+});
