@@ -44,3 +44,17 @@ pub mod tickets;
 pub mod traces;
 pub mod worktrees;
 pub mod ws_v2;
+
+async fn running_session_ids(
+    state: &crate::app_state::AppState,
+) -> std::collections::HashSet<String> {
+    use crate::app_state::AgentStatus;
+    state
+        .agent_runners
+        .read()
+        .await
+        .iter()
+        .filter(|(_, runner)| matches!(runner.status, AgentStatus::Running))
+        .map(|(id, _)| id.clone())
+        .collect()
+}

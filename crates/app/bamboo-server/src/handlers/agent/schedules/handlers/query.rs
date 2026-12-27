@@ -1,8 +1,8 @@
 use actix_web::{web, HttpResponse, Result};
 use chrono::Utc;
-use std::collections::HashSet;
 
-use crate::app_state::{AgentStatus, AppState};
+use crate::app_state::AppState;
+use crate::handlers::agent::running_session_ids;
 use crate::schedule_app::{store::resolve_initial_schedule_timing, ScheduleWindow};
 
 use super::super::types::{
@@ -95,18 +95,4 @@ pub async fn list_runs_for_schedule(
         .collect();
 
     Ok(HttpResponse::Ok().json(ListScheduleRunsResponse { schedule_id, runs }))
-}
-
-async fn running_session_ids(state: &web::Data<AppState>) -> HashSet<String> {
-    let runners = state.agent_runners.read().await;
-    runners
-        .iter()
-        .filter_map(|(session_id, runner)| {
-            if matches!(runner.status, AgentStatus::Running) {
-                Some(session_id.clone())
-            } else {
-                None
-            }
-        })
-        .collect()
 }
