@@ -704,6 +704,8 @@ test("Bamboo workflows are CI and publication entrypoints", () => {
     "bamboo-review.yml",
     "ci.yml",
     "dev-queue.yml",
+    "dev-request.yml",
+    "dev-schedule.yml",
     "dev-source.yml",
     "docker-publish.yml",
     "docs.yml",

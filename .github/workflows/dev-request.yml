@@ -1,0 +1,41 @@
+name: Request dev merge
+run-name: Request dev PR ${{ inputs.number }} at ${{ inputs.head }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      number:
+        description: Reviewed dev pull request
+        type: string
+        required: true
+      head:
+        description: Full reviewed commit SHA
+        type: string
+        required: true
+
+permissions:
+  contents: read
+  actions: read
+  checks: read
+  issues: read
+  pull-requests: read
+  statuses: read
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Require protected dev
+        run: test "$GITHUB_REF" = refs/heads/dev && test "$GITHUB_REF_PROTECTED" = true
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Authorize the reviewed head for automatic integration
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BAMBOO_QUEUE_CLIENT_ID: ${{ vars.BAMBOO_QUEUE_CLIENT_ID }}
+          NUMBER: ${{ inputs.number }}
+          HEAD_SHA: ${{ inputs.head }}
+        run: node scripts/dev-queue.cjs --register "$NUMBER" "$HEAD_SHA"
