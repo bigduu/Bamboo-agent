@@ -1741,6 +1741,7 @@ dependencies = [
  "grep-regex",
  "grep-searcher",
  "ignore",
+ "imara-diff",
  "libc",
  "regex",
  "reqwest",
