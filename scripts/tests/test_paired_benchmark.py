@@ -131,6 +131,7 @@ class PairedTests(unittest.TestCase):
                 "BAMBOO_OPENAI_MODEL": "test",
                 "BAMBOO_OPENAI_API_KEY": "unused",
             }
+            env.update(BAMBOO_PLUGIN_CACHE_DIR="/private/path", BAMBOO_PLUGIN_NPM_MIRROR="tencent")
             with (
                 patch.object(sys, "argv", args),
                 patch.dict(os.environ, env, clear=True),
@@ -139,6 +140,9 @@ class PairedTests(unittest.TestCase):
                 self.assertEqual(main(), 1)
             meta, *rows = map(json.loads, output.read_text().splitlines())
             self.assertTrue(meta["defaults_only"])
+            self.assertTrue(meta["shared_plugin_cache"])
+            self.assertEqual(meta["plugin_mirror"], "tencent")
+            self.assertNotIn("/private/path", output.read_text())
             self.assertNotEqual(meta["binary_sha256"], meta["baseline_sha256"])
             self.assertEqual(seen, [(11, "old"), (11, "new"), (12, "new"), (12, "old")])
             self.assertEqual(
@@ -168,7 +172,7 @@ class PairedTests(unittest.TestCase):
             with (
                 patch.object(sys, "argv", argv),
                 patch.object(sys, "platform", "darwin"),
-                patch.dict(os.environ, env, clear=True),
+                patch.dict(os.environ, {**env, "HOME": "/parent"}, clear=True),
                 patch.object(
                     StartupMeter,
                     "listen",
@@ -177,9 +181,14 @@ class PairedTests(unittest.TestCase):
                 patch(
                     "paired_benchmark.prime_plugins",
                     side_effect=RuntimeError("sensitive detail"),
-                ),
+                ) as setup,
             ):
                 self.assertEqual(main(), 1)
+            child = setup.call_args.args[-1]
+            self.assertEqual(child["BAMBOO_PLUGIN_CACHE_DIR"], "/parent/Library/Caches/bamboo/benchmarks")
+            self.assertNotEqual(child["HOME"], "/parent")
+            self.assertNotIn("BAMBOO_PLUGIN_STARTUP", child)
+            self.assertNotIn("BAMBOO_PLUGIN_NPM_MIRROR", child)
             _, row = map(json.loads, path.read_text().splitlines())
             self.assertEqual(
                 (row["arm"], row["seed"], row["phase"], row["error"]),
@@ -202,7 +211,7 @@ class PairedTests(unittest.TestCase):
                 self.assertIsNone(meter.task_at)
 
     def test_only_untimed_setup_requests_installation(self):
-        env = {"HOME": "/temporary"}
+        env = {"HOME": "/temporary", "BAMBOO_PLUGIN_CACHE_DIR": "/shared"}
         with (
             patch("paired_benchmark.subprocess.Popen") as start,
             patch("paired_benchmark.installed_plugins", return_value={"jiandu": "1", "nova": "2"}),
@@ -211,7 +220,7 @@ class PairedTests(unittest.TestCase):
             prime_plugins("bamboo", "workspace", "data", env)
         self.assertEqual(start.call_args.kwargs["env"],
                          {**env, "BAMBOO_PLUGIN_STARTUP": "background"})
-        self.assertEqual(env, {"HOME": "/temporary"})
+        self.assertEqual(env, {"HOME": "/temporary", "BAMBOO_PLUGIN_CACHE_DIR": "/shared"})
 
     def test_count_only_committed_local_plugins(self):
         with tempfile.TemporaryDirectory() as temp:
