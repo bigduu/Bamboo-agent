@@ -45,6 +45,23 @@ def last_read(messages):
             return None
 
 
+def member_request(message):
+    """Recognize report-only streams as members, including retries without schemas.
+
+    This is routing for measurement and injection only. The persisted Read,
+    report and receipt remain mandatory for credit in the score.
+    """
+    if message.get("tools"):
+        return True
+    messages = message.get("messages") or []
+    return bool(message.get("stream") and last_read(messages) and any(
+        m.get("role") in ("system", "developer", "user")
+        and "Reply only " in str(m.get("content"))
+        and "No spaces or placeholders" in str(m.get("content"))
+        for m in messages
+    ))
+
+
 def chunks(data):
     if not data.strip().endswith(b"data: [DONE]"):
         return []
@@ -133,7 +150,7 @@ class RecoveryHandler(Handler):
             with meter.lock:
                 if probe.alter_notice(msg["messages"]):
                     body = json.dumps(msg, ensure_ascii=False).encode()
-        elif (probe.fault == "budget" and msg.get("tools")
+        elif (probe.fault == "budget" and member_request(msg)
               and last_read(msg["messages"]) == probe.target):
             with meter.lock:
                 if not probe.attempted:
@@ -158,7 +175,7 @@ class RecoveryHandler(Handler):
         meter = self.server.meter
         probe = meter.probe
         self.buffer = bytearray() if self.is_root or self.capped else None
-        name = None if self.is_root or not message.get("tools") else last_read(message["messages"])
+        name = None if self.is_root or not member_request(message) else last_read(message["messages"])
         # Observe streamed bytes without changing when child replies reach Bamboo.
         self.monitor = bytearray() if name and TASK.fullmatch(name) else None
         start = time.monotonic()
@@ -184,7 +201,7 @@ class RecoveryHandler(Handler):
                             self.buffer = pack(parts)
             self.wfile.write(self.buffer)
         with meter.lock:
-            probe.timing[index] = ("root" if self.is_root else "child" if message.get("tools")
+            probe.timing[index] = ("root" if self.is_root else "child" if member_request(message)
                                    else "aux", round(time.monotonic() - start, 3))
 
 

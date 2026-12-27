@@ -13,7 +13,7 @@ from team_benchmark import fingerprint
 from team_history_benchmark import ARMS
 from team_latency import LatencyHandler
 from team_recovery_benchmark import run
-from team_recovery_probe import last_read
+from team_recovery_probe import member_request, last_read
 
 # Match both observed report stalls and the opening stall. The last trial
 # is an unopened worker in a different task, without a second injected fault.
@@ -26,7 +26,7 @@ class SilentMember(LatencyHandler):
     def forward(self, index, message, body):
         meter = self.server.meter
         self.lost = False
-        if (not self.is_root and message.get("tools") and message.get("stream")
+        if (not self.is_root and member_request(message) and message.get("stream")
                 and last_read(message["messages"]) == meter.stage):
             with meter.lock:
                 if meter.lost_index is None:

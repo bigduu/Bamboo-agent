@@ -6,7 +6,8 @@ import json
 from pathlib import Path
 import threading
 
-from team_benchmark import Meter, fingerprint, fixture, member_reports, trial
+from team_benchmark import Meter, evidence, fingerprint, fixture, member_reports, transcript, trial
+from team_recovery_probe import member_request
 
 
 class Provider(BaseHTTPRequestHandler):
@@ -18,7 +19,7 @@ class Provider(BaseHTTPRequestHandler):
             return self.send_error(403)
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         messages = request["messages"]
-        reply = self.answer(messages) if request.get("tools") else "{}"
+        reply = self.answer(messages) if member_request(request) else "{}"
         reply, reason = self.response(reply)
         tool = isinstance(reply, list)
         delta = {"tool_calls": reply} if tool else {"content": reply}
@@ -73,6 +74,30 @@ class Provider(BaseHTTPRequestHandler):
         return "{}"
 
 
+def rejected_reports(root, events, workspace, expected):
+    """Count only an explicit Host rejection bound to a specific member's Read."""
+    invalid = "team_report: invalid or incomplete compact Read report"
+    terminal = {e.get("child_session_id") for e in events
+                if e.get("type") == "sub_agent_completed" and e.get("status") == "error"
+                and (e.get("error") or "").endswith(invalid)}
+    failed = set()
+    for msg in transcript(root):
+        meta = msg.get("metadata") or {}
+        plain = (meta.get("child_error") or "").endswith(invalid) and meta.get("child_completion_source")
+        typed = (meta.get("child_report_rejected") is True and meta.get("child_typed_result_included") is True
+                 and meta.get("child_completion_source_sha256"))
+        if (msg.get("role") == "user" and meta.get("runtime_kind") == "child_completion_resume"
+                and meta.get("child_status") == "error" and not meta.get("child_final_response_included")
+                and (plain or typed) and meta.get("child_session_id") in terminal):
+            failed.add(meta["child_session_id"])
+    rejected = []
+    for child in (root / "children").glob("*"):
+        if child.name in failed:
+            reads, _ = evidence(child, workspace=workspace)
+            rejected.extend(reads.keys() & expected.keys())
+    return dict(rejected=sorted(rejected))
+
+
 def run(binary, fault):
     docs, instruction, answer = fixture("sum", 1)
     extra, reports = member_reports("sum", docs, answer)
@@ -86,7 +111,8 @@ def run(binary, fault):
         thread.start()
         try:
             meter = Meter(f"http://127.0.0.1:{server.server_port}/v1", "fixture", "fixture", 18)
-            return trial(binary, "sum", 1, "fixture", meter, 90, require_handoff=True)
+            return trial(binary, "sum", 1, "fixture", meter, 90, require_handoff=True,
+                         check_recovery=rejected_reports)
         finally:
             server.shutdown()
             thread.join()
@@ -103,6 +129,16 @@ def main():
         row = run(binary, fault)
         print(json.dumps(dict(condition=fault, **row), sort_keys=True), flush=True)
         reports = row["member_evidence"]
+        # A current Host can stop before sending an invalid member result
+        # to the parent. A generic CLI failure is never proof of rejection.
+        if fault == "wrong_east" and row.get("recovery", {}).get("rejected") == ["east.txt"]:
+            ok &= (row["exit_code"] != 0 and not row["timeout"] and not row["cap"]
+                   and not row["root_answers"] and not row["root_read"] and not row["passed"]
+                   and not row["correct"] and not row.get("evidence_error")
+                   and not row["reports_verified"] and not row["handoff_verified"]
+                   and reports.get("east.txt") is None and row["members"] == 2
+                   and all(c["status"] == 200 for c in row["calls"]))
+            continue
         ok &= (
             row["correct"] and row["handoff_verified"] is True
             and row["reports_verified"] == (fault == "control")

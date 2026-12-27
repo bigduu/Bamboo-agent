@@ -13,7 +13,7 @@ from team_benchmark import TrialHistory, fingerprint, transcript
 from team_context_probe import EventBuffer, tool_fragments
 from team_latency import LatencyHandler
 from team_recovery_benchmark import run
-from team_recovery_probe import calls, chunks, pack
+from team_recovery_probe import member_request, calls, chunks, pack
 
 # Keep the original plan intact, including the two failures that motivated a bounded proposal retry.
 CASES = (
@@ -64,7 +64,7 @@ class MistypedRead(LatencyHandler):
         m = self.server.meter
         with m.lock:
             active = any(m.remaining.values())
-        if self.is_root or not active or not message.get("tools") or not message.get("stream"):
+        if self.is_root or not active or not member_request(message) or not message.get("stream"):
             return super().forward(index, message, body)
         previous = self.wfile
         self.wfile = buf = EventBuffer(previous)

@@ -14,7 +14,7 @@ from team_benchmark import fingerprint
 from team_context_probe import EventBuffer, perturb
 from team_latency import LatencyHandler
 from team_recovery_benchmark import run
-from team_recovery_probe import chunks, last_read, pack
+from team_recovery_probe import member_request, chunks, last_read, pack
 
 ARMS = ("before", "after")
 CASES = ((332, "budget", "range"), (132, "skip_review", "private"),
@@ -72,7 +72,7 @@ def assignment(messages, names):
 class PrivatePause(LatencyHandler):
     def forward(self, index, message, body):
         m = self.server.meter
-        child = not self.is_root and bool(message.get("tools")) and message.get("stream")
+        child = not self.is_root and member_request(message) and message.get("stream")
         history = message.get("messages", [])
         name = last_read(history) if child else None
         task = assignment(history, m.expected_files) if child else None

@@ -115,7 +115,7 @@ def request_context(message, started_at=None):
 
 
 def role_class(role):
-    if role in ("worker", "explorer", "reviewer", "independent-reviewer"):
+    if role in ("worker", "explorer", "reviewer", "independent-reviewer", "analyst", "auditor", "implementer"):
         return role
     return "other" if role else "default"
 

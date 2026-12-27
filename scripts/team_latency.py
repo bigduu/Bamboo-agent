@@ -8,7 +8,7 @@ from statistics import mean, median
 import time
 
 from team_context import request_context
-from team_recovery_probe import NOTICE, RecoveryHandler, arguments, last_read
+from team_recovery_probe import member_request, NOTICE, RecoveryHandler, arguments, last_read
 
 FILES = {"sum": ("east.txt", "west.txt"), "join": ("items.txt", "rates.txt"),
          "reuse": ("base.txt", "audit.txt", "delta.txt")}
@@ -93,7 +93,7 @@ class LatencyHandler(RecoveryHandler):
         meter = self.server.meter
         since = meter.first_request_at
         begin = time.monotonic()
-        route = "root" if self.is_root else "child" if message.get("tools") else "aux"
+        route = "root" if self.is_root else "child" if member_request(message) else "aux"
         messages = message.get("messages") or []
         digest = hashlib.sha256(body).digest()
         info = dict(begin_ms=round((begin-since)*1000, 2),

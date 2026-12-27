@@ -13,7 +13,7 @@ import re
 from team_benchmark import fingerprint, trial
 from team_gateway import Meter
 from team_latency import FILES, LatencyHandler, enable, attach
-from team_recovery_probe import Probe, arguments, chunks, last_read, pack, stream_text
+from team_recovery_probe import member_request, Probe, arguments, chunks, last_read, pack, stream_text
 from team_recovery_score import success
 
 ROLE_PAIRS = ("default", "explorer")
@@ -222,7 +222,7 @@ class ContextWire(LatencyHandler):
         case = meter.condition
         after = last_read(message.get("messages") or [])
         root = self.is_root
-        if not (root or message.get("tools")) or case == "redispatch":
+        if not (root or member_request(message)) or case == "redispatch":
             return super().forward(index, message, body)
         original = self.wfile
         try:
