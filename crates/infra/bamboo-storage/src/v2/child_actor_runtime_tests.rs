@@ -488,6 +488,33 @@ fn held(store: &SessionStoreV2, inbox: Option<&Path>) {
 }
 
 #[tokio::test]
+async fn child_snapshot_reuse_retains_runtime_and_persists_new_transcript() {
+    use bamboo_domain::{AgentRuntimeState, AgentStatusState};
+    let f = Fixture::new().await;
+    let mut child = f.base.clone();
+    let mut state = AgentRuntimeState::new(&f.owner.fence.run_id);
+    state.status = AgentStatusState::Running;
+    child.agent_runtime_state = Some(state);
+    child.set_last_run_status("running");
+    f.save(&mut child, false).await.unwrap();
+    let path = f.directory().join(RUNTIME_SIDECAR_FILE);
+    let before = std::fs::read(&path).unwrap();
+    let stable = child.updated_at;
+    child.add_message(Message::assistant("more text", None));
+    child.updated_at = stable;
+    f.save(&mut child, false).await.unwrap();
+    let saved = f.b.load_session(CHILD).await.unwrap().unwrap();
+    assert_eq!(saved.messages.last().unwrap().content, "more text");
+    assert_eq!(saved.last_run_status().as_deref(), Some("running"));
+    child.set_last_run_status("completed");
+    child.agent_runtime_state.as_mut().unwrap().status = AgentStatusState::Completed;
+    f.save(&mut child, false).await.unwrap();
+    assert_ne!(std::fs::read(&path).unwrap(), before);
+    let saved = f.b.load_session(CHILD).await.unwrap().unwrap();
+    assert_eq!(saved.last_run_status().as_deref(), Some("completed"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn running_child_tail_reopens_and_folds_back_on_finalization() {
     use bamboo_domain::{AgentRuntimeState, AgentStatusState};
     let f = Fixture::new().await;

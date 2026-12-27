@@ -55,6 +55,13 @@ impl HeadlessRunner {
 }
 
 impl SessionActivationRouter {
+    pub(crate) fn has_live_headless_root(&self, id: &str) -> bool {
+        self.headless
+            .lock()
+            .upgrade()
+            .is_some_and(|run| run.root == id && !run.stopped.is_cancelled())
+    }
+
     pub fn bind_headless_run(&self, root: String) -> Arc<HeadlessRun> {
         let run = Arc::new(HeadlessRun {
             commands: Arc::new(ExecCommandScope::headless(&root)),
@@ -203,6 +210,20 @@ impl HeadlessRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn live_headless_root_excludes_children_and_cancelled_or_replaced_runs() {
+        let router = SessionActivationRouter::new();
+        let run = router.bind_headless_run("root".into());
+        assert!(router.has_live_headless_root("root"));
+        assert!(!router.has_live_headless_root("child"));
+        run.cancel();
+        assert!(!router.has_live_headless_root("root"));
+        let other = router.bind_headless_run("other".into());
+        assert!(router.has_live_headless_root("other"));
+        drop(other);
+        assert!(!router.has_live_headless_root("other"));
+    }
 
     #[tokio::test]
     async fn retirement_is_local_and_remembered_until_the_cli_checks() {

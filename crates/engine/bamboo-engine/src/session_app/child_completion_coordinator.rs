@@ -171,6 +171,66 @@ fn write_runtime_state(session: &mut Session, runtime_state: &AgentRuntimeState)
     }
 }
 
+fn inbox_gate_closed(latest: &Session) -> bool {
+    latest.is_parked_for_planned_update()
+        || latest.has_pending_question()
+        || is_local_chat_delegation_parent(latest)
+        || latest
+            .metadata
+            .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
+}
+
+/// The child-wait CAS can have already opened the reasoning gate. In that
+/// case a second full save would change only updated_at. Use a fresh strict
+/// execution snapshot, never the earlier callback's session or cached history.
+async fn settled_inbox_parent(
+    persistence: &LockedSessionStore,
+    id: &str,
+) -> std::io::Result<Option<Session>> {
+    let _guard = persistence.acquire_lock(id).await;
+    let Some(parent) = persistence
+        .storage()
+        .load_execution_admission_snapshot(id)
+        .await?
+    else {
+        return Ok(None);
+    };
+    if parent.id != id
+        || parent.kind != SessionKind::Root
+        || !parent.authority_identity.is_ordinary()
+        || crate::ticket_runtime::is_managed_work_root(&parent)
+        || parent.supervisor_management.is_some()
+        || parent.last_run_status().as_deref() != Some("suspended")
+        || parent.last_run_error().is_some()
+        || inbox_gate_closed(&parent)
+        || parent.metadata.contains_key("runtime.suspend_reason")
+    {
+        return Ok(None);
+    }
+    let Some(runtime) = parent.agent_runtime_state.as_ref() else {
+        return Ok(None);
+    };
+    if runtime.status != AgentStatusState::Idle
+        || runtime.suspension.is_some()
+        || runtime.waiting_for_children.is_some()
+        || runtime.has_background_wait()
+        || runtime
+            .plan_mode
+            .as_ref()
+            .is_some_and(|p| p.status == bamboo_domain::PlanModeStatus::AwaitingApproval)
+        || parent
+            .metadata
+            .get(AGENT_RUNTIME_STATE_METADATA_KEY)
+            .and_then(|raw| serde_json::from_str::<AgentRuntimeState>(raw).ok())
+            .as_ref()
+            != Some(runtime)
+    {
+        return Ok(None);
+    }
+    tracing::debug!(target: "bamboo.session_persistence", phase="idle_parent", "Reusing committed parent activation state");
+    Ok(Some(parent))
+}
+
 /// Re-read and prepare an activation target under the same per-session
 /// persistence lock that commits the generic suspension clear.
 ///
@@ -192,12 +252,7 @@ async fn prepare_session_inbox_activation(
             // has already advanced the prefix's interrupt watermark.
             if expected_birth.is_some_and(|birth| {
                 latest.created_at != birth || crate::ticket_runtime::is_managed_work_root(latest)
-            }) || latest.is_parked_for_planned_update()
-                || latest.has_pending_question()
-                || is_local_chat_delegation_parent(latest)
-                || latest
-                    .metadata
-                    .contains_key(bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY)
+            }) || inbox_gate_closed(latest)
             {
                 return;
             }
@@ -3988,30 +4043,52 @@ impl ChildCompletionCoordinator {
         if !backlog.activation_pending() {
             return Ok(SessionActivationReserveOutcome::NoWork);
         }
-        if runtime_startup.is_none()
+        let interrupt = runtime_startup.is_none() && backlog.interrupt_pending();
+        let settled = if interrupt
+            && self.storage.supports_atomic_child_wait_control_plane()
             && self
-                .defer_prior_child_interrupt(inbox.as_ref(), target_session_id, backlog)
-                .await
+                .agent
+                .activation_router()
+                .is_some_and(|router| router.has_live_headless_root(target_session_id))
         {
-            return Ok(SessionActivationReserveOutcome::NoWork);
-        }
-        // Load and mutate under the persistence lock. A coordinator that armed
-        // a child/Bash wait immediately before this activation therefore wins.
-        let prepared = prepare_session_inbox_activation(
-            &self.persistence,
-            target_session_id,
-            runtime_startup.is_none() && backlog.interrupt_pending(),
-            runtime_startup
-                .as_ref()
-                .map(|startup| startup.target_created_at),
-            child_scheduler.is_some(),
-        )
-        .await
-        .map_err(|error| {
-            bamboo_domain::SessionActivationError::Internal(format!(
-                "persist resumable SessionInbox target: {error}"
-            ))
-        })?;
+            settled_inbox_parent(&self.persistence, target_session_id)
+                .await
+                .map_err(|error| {
+                    bamboo_domain::SessionActivationError::Internal(format!(
+                        "verify idle parent: {error}"
+                    ))
+                })?
+        } else {
+            None
+        };
+        let prepared = if let Some(parent) = settled {
+            // No outstanding wait, so this cannot be a prior-generation
+            // interrupt of a reused Child. Reservation and admission still run.
+            Some((parent, true))
+        } else {
+            if runtime_startup.is_none()
+                && self
+                    .defer_prior_child_interrupt(inbox.as_ref(), target_session_id, backlog)
+                    .await
+            {
+                return Ok(SessionActivationReserveOutcome::NoWork);
+            }
+            prepare_session_inbox_activation(
+                &self.persistence,
+                target_session_id,
+                interrupt,
+                runtime_startup
+                    .as_ref()
+                    .map(|startup| startup.target_created_at),
+                child_scheduler.is_some(),
+            )
+            .await
+            .map_err(|error| {
+                bamboo_domain::SessionActivationError::Internal(format!(
+                    "persist resumable SessionInbox target: {error}"
+                ))
+            })?
+        };
         let Some((session, ready)) = prepared else {
             return Ok(SessionActivationReserveOutcome::NotFound);
         };
@@ -12555,6 +12632,54 @@ mod tests {
         let parent = store.load_session(parent_id).await.unwrap().unwrap();
         assert!(read_runtime_state(&parent).waiting_for_children.is_none());
         assert_eq!(observed_storage.child_index_reads.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn settled_parent_reuses_only_a_current_idle_gate_and_keeps_history() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let locked = LockedSessionStore::new(store.clone());
+        let mut session = Session::new("idle-headless-parent", "model");
+        session.add_message(Message::user("original input"));
+        let mut gate = AgentRuntimeState::new("run");
+        gate.status = AgentStatusState::Idle;
+        write_runtime_state(&mut session, &gate);
+        session.set_last_run_status("suspended");
+        store.save_session(&session).await.unwrap();
+        let original = store.load_session(&session.id).await.unwrap().unwrap();
+        let ready = settled_inbox_parent(&locked, &session.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready.updated_at, original.updated_at);
+        assert_eq!(ready.messages.last().unwrap().content, "original input");
+        // A later durable wait must win even if the previous callback loaded
+        // its own settled snapshot. No time-based cache of idle status.
+        locked
+            .update_runtime_config(&session.id, |latest| {
+                let mut state = read_runtime_state(latest);
+                state.status = AgentStatusState::Suspended;
+                write_runtime_state(latest, &state);
+                latest.metadata.insert(
+                    "runtime.suspend_reason".into(),
+                    "waiting_for_children".into(),
+                );
+            })
+            .await
+            .unwrap();
+        assert!(settled_inbox_parent(&locked, &session.id)
+            .await
+            .unwrap()
+            .is_none());
+        let saved = store.load_session(&session.id).await.unwrap().unwrap();
+        assert_eq!(
+            saved.metadata["runtime.suspend_reason"],
+            "waiting_for_children"
+        );
     }
 
     #[tokio::test]

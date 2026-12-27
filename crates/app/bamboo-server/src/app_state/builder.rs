@@ -743,8 +743,13 @@ impl AppState {
         );
         let (mcp_manager, _legacy_mcp_bootstrap) =
             init_mcp_manager(config.clone(), &bamboo_home_dir);
-        let skill_manager = init_skill_manager(&data_dir).await;
-        let metrics_service = init_metrics_service(&data_dir).await?;
+        // Both consumers need the configured paths and neither depends on
+        // the other's store. Join them before starting metrics recovery.
+        let (skill_manager, metrics_service) = tokio::join!(
+            init_skill_manager(&data_dir),
+            init_metrics_service(&data_dir),
+        );
+        let metrics_service = metrics_service?;
 
         // Service input and ToolEvent routing share one AppState-owned
         // lifecycle. The router is built before the tool surfaces so every

@@ -550,6 +550,7 @@ async fn run_session(
     }
 
     // ---- session: continue or create ----
+    let mut fresh_team = None;
     let session_id = match &args.session {
         Some(id) => {
             let existing = state
@@ -672,17 +673,28 @@ async fn run_session(
                 session.workspace = Some(display);
             }
             let id = session.id.clone();
-            state
-                .storage
-                .save_session(&session)
-                .await
-                .map_err(|e| format!("save session: {e}"))?;
-            if separate_session_index(&state) {
+            // No live actor or external index can see this fresh CLI root yet.
+            // Make its first durable snapshot include the admitted user prompt,
+            // permission mode and model. Recovery still needs a saved owner.
+            if builtin_team
+                && args.recovery_dir.is_none()
+                && terminal.artifacts.is_none()
+                && !separate_session_index(&state)
+            {
+                fresh_team = Some(Box::new(session));
+            } else {
                 state
-                    .session_store
+                    .storage
                     .save_session(&session)
                     .await
-                    .map_err(|e| format!("index session: {e}"))?;
+                    .map_err(|e| format!("save session: {e}"))?;
+                if separate_session_index(&state) {
+                    state
+                        .session_store
+                        .save_session(&session)
+                        .await
+                        .map_err(|e| format!("index session: {e}"))?;
+                }
             }
             id
         }
@@ -746,12 +758,15 @@ async fn run_session(
     // and later reopened interactively correctly resets to the human-present
     // posture instead of staying sticky-true.
     {
-        let mut session = state
-            .storage
-            .load_session(&session_id)
-            .await
-            .map_err(|e| format!("load session: {e}"))?
-            .ok_or_else(|| "session vanished".to_string())?;
+        let mut session = match fresh_team {
+            Some(session) => *session,
+            None => state
+                .storage
+                .load_session(&session_id)
+                .await
+                .map_err(|e| format!("load session: {e}"))?
+                .ok_or_else(|| "session vanished".to_string())?,
+        };
         originals = originals::prepare(
             &args,
             &session,
