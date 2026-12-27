@@ -1,9 +1,5 @@
+use crate::services::model_mapping::ModelResolution;
 use bamboo_config::model_mapping::AnthropicModelMapping;
-
-pub(super) struct ModelResolution {
-    pub(super) mapped_model: String,
-    pub(super) response_model: String,
-}
 
 pub(super) fn resolve_model(mapping: &AnthropicModelMapping, model: &str) -> ModelResolution {
     tracing::info!(
@@ -12,50 +8,22 @@ pub(super) fn resolve_model(mapping: &AnthropicModelMapping, model: &str) -> Mod
         mapping.mappings
     );
 
-    // Match by keyword in model name (case-insensitive)
-    let model_lower = model.to_lowercase();
-
-    let model_type = if model_lower.contains("opus") {
-        "opus"
-    } else if model_lower.contains("sonnet") {
-        "sonnet"
-    } else if model_lower.contains("haiku") {
-        "haiku"
-    } else {
-        tracing::warn!(
-            "No Anthropic model mapping found for '{}', falling back to default model",
-            model
-        );
-        return ModelResolution {
-            mapped_model: String::new(),
-            response_model: model.to_string(),
-        };
-    };
-
-    if let Some(mapped) = mapping
-        .mappings
-        .get(model_type)
-        .filter(|value| !value.trim().is_empty())
-    {
-        tracing::info!(
-            "Model '{}' (type: {}) mapped to '{}'",
-            model,
-            model_type,
-            mapped
-        );
-        return ModelResolution {
-            mapped_model: mapped.to_string(),
-            response_model: model.to_string(),
-        };
+    let name = model.to_lowercase();
+    let model_type = ["opus", "sonnet", "haiku"]
+        .into_iter()
+        .find(|key| name.contains(key));
+    let resolution = ModelResolution::from_mapping(model, model_type, &mapping.mappings);
+    match model_type {
+        None => tracing::warn!(
+            "No Anthropic model mapping found for '{model}', falling back to default model"
+        ),
+        Some(key) if resolution.mapped_model.is_empty() => tracing::warn!(
+            "No mapping configured for model type '{key}', falling back to default model"
+        ),
+        Some(key) => tracing::info!(
+            "Model '{model}' (type: {key}) mapped to '{}'",
+            resolution.mapped_model
+        ),
     }
-
-    tracing::warn!(
-        "No mapping configured for model type '{}', falling back to default model",
-        model_type
-    );
-
-    ModelResolution {
-        mapped_model: String::new(),
-        response_model: model.to_string(),
-    }
+    resolution
 }
