@@ -578,6 +578,7 @@ impl Patrol {
         }
         cp.cursor = observation.cursor;
         cp.source_revision = observation.source_revision;
+        let detected = self.assess_observation(&observation, &mut cp);
         let staged_status = stage.is_some();
         // An active diagnosis has a reservation but no completed usage yet.
         // Only drain completed/legacy debt here, once per pass and with the
@@ -629,7 +630,6 @@ impl Patrol {
                 return Ok(report(&cp, Status::Resolved));
             }
         }
-        let detected = self.reason(&observation, now);
         if let Some(wait) = &observation.expected_wait {
             if wait.until_ms > now {
                 cp.next_check_ms = cp.next_check_ms.min(wait.until_ms);
@@ -891,7 +891,8 @@ impl Patrol {
         Ok((cp, version, observation, now))
     }
 
-    fn reason(&self, o: &Observation, now: u64) -> Option<Reason> {
+    fn assess_observation(&self, o: &Observation, cp: &mut Checkpoint) -> Option<Reason> {
+        let now = cp.last_check_ms;
         if o.terminal {
             return None;
         }
@@ -931,9 +932,19 @@ impl Patrol {
         // A start is not a heartbeat or a meaningful-progress measurement.
         // Producers that cannot persist either measurement remain unknown even
         // after a long execution; never diagnose its absence as measured loss.
-        if o.heartbeat_at_ms.is_none() || o.progress.is_none() {
+        let (Some(heartbeat), Some(progress)) = (o.heartbeat_at_ms, o.progress) else {
             return Some(Reason::EvidenceUnknown);
-        }
+        };
+        // An unchanged revision may skip checks until this timestamp. A fresh
+        // heartbeat must never push the progress deadline further out.
+        cp.next_check_ms = cp
+            .next_check_ms
+            .min(heartbeat.saturating_add(self.policy.heartbeat_timeout_ms))
+            .min(
+                progress
+                    .at_ms
+                    .saturating_add(self.policy.progress_timeout_ms),
+            );
         None
     }
 

@@ -209,6 +209,7 @@ impl ProgramPatrol {
         }
         cp.cursor = observation.cursor;
         cp.source_revision = observation.source_revision;
+        let detected = self.patrol.assess_observation(&observation, &mut cp);
         if let Some(wait) = &observation.expected_wait {
             if wait.until_ms > now {
                 cp.next_check_ms = cp.next_check_ms.min(wait.until_ms);
@@ -242,7 +243,6 @@ impl ProgramPatrol {
             }
         }
 
-        let detected = self.patrol.reason(&observation, now);
         if detected.is_none() && observation.expected_wait.is_some() {
             // Current supported waiting is not missing execution progress.
             // Preserve every earlier incident/notice/charge for its original
