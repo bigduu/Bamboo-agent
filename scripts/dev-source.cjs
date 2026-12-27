@@ -102,7 +102,7 @@ function assertQueueRules(read) {
 }
 
 function verifyCandidate({ number, head, dev, admission = false }, {
-  read = githubRead, log, actions = process.env.GITHUB_ACTIONS === 'true', graphql = queryReview,
+  read = githubRead, log, actions = false, graphql = queryReview,
   review = number => reviewState(number, actions, graphql),
 } = {}) {
   assert.ok(positive(number))
@@ -132,8 +132,15 @@ function verifyCandidate({ number, head, dev, admission = false }, {
   if (actions) {
     const branch = read('branches/dev')
     assert.equal(checkedTip(branch), dev)
-    const required = branch.protection?.required_status_checks
-    if (required) {
+    // The branch summary is required. A ruleset-only branch may omit its
+    // classic status policy, but malformed evidence must never mean absent.
+    const { protection } = branch
+    assert.ok(protection && typeof protection === 'object' && !Array.isArray(protection),
+      'Missing dev protection summary')
+    if (Object.hasOwn(protection, 'enabled')) assert.equal(protection.enabled, true)
+    if (Object.hasOwn(protection, 'required_status_checks')) {
+      const required = protection.required_status_checks
+      assert.ok(Array.isArray(required?.checks), 'Incomplete dev status checks')
       for (const name of FEATURE_CHECKS.slice(1)) {
         assert.ok(required.checks.some(c => c.context === name && c.app_id === 15368),
           'Missing Actions check ' + name)

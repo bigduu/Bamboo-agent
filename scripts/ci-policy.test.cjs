@@ -1673,3 +1673,15 @@ test("external agent routing keeps vendor dispatch out of the router", () => {
   }
   checkExternalAgentBoundary(provision, "match profile.protocol { ExternalAgentProtocol::AcpStdio => run(profile) }")
 })
+
+test("single CPU runners execute only the three Bash result checks", () => {
+  const jobs = [...workflow.matchAll(/^  ([a-z][a-z0-9-]*):$/gmu)].map(match => match[1])
+  const slim = jobs.filter(id => /^    runs-on: .*ubuntu-slim/mu.test(job(id)))
+  assert.deepEqual(slim.sort(), ["e2e-test", "feature-tests", "test"])
+  for (const id of slim) {
+    const steps = job(id).split("\n    steps:\n")[1]
+    assert.doesNotMatch(steps, /uses:|\b(?:cargo|docker|node|sudo|npm)\b/u, id)
+    assert.match(steps, /^        shell: bash$/mu, id)
+    assert.equal(steps.match(/^        run: /gmu)?.length, 1, id)
+  }
+})

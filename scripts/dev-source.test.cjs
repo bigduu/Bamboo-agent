@@ -305,7 +305,15 @@ test('the Actions merge reader needs no administration fields and still checks p
     return x
   }
   assert.deepEqual(verifyCandidate(candidate, setup().api), proof)
+  const rulesOnly = setup()
+  rulesOnly.routes['branches/dev'].protection = {}
+  assert.deepEqual(verifyCandidate(candidate, rulesOnly.api), proof)
   for (const change of [
+    x => delete x.routes['branches/dev'].protection,
+    x => x.routes['branches/dev'].protection = [],
+    x => x.routes['branches/dev'].protection.enabled = false,
+    x => x.routes['branches/dev'].protection.required_status_checks = null,
+    x => x.routes['branches/dev'].protection.required_status_checks = false,
     x => x.routes['branches/dev'].protected = false,
     x => x.routes['branches/dev'].commit.sha = tip,
     x => x.routes['branches/dev'].protection.required_status_checks.checks[0].app_id = 99,
@@ -322,4 +330,22 @@ test('the Actions merge reader needs no administration fields and still checks p
     change(x)
     assert.throws(() => verifyCandidate(candidate, x.api))
   }
+})
+
+test('release tracking accepts reordered shards but requires the original summary before merge', () => {
+  const x = fixture()
+  const summary = x.jobs.find(job => job.name === 'Feature Unit and E2E')
+  const shards = require('./run-feature-tests.cjs').FEATURE_SHARDS.map((name, index) => ({
+    ...summary, name: 'Feature Unit and E2E (' + name + ')', id: 100 + index,
+  }))
+  x.jobs.reverse().unshift(...shards.reverse())
+  const page = x.routes['actions/runs/21/jobs?filter=latest&per_page=100&page=1']
+  page.total_count = x.jobs.length
+  assert.deepEqual(verifyCut(source, x.api), proof)
+  summary.completed_at = x.pr.merged_at
+  assert.throws(() => verifyCut(source, x.api), /precede Dev admission/)
+  summary.completed_at = '2026-01-01T00:59:00Z'
+  x.jobs.splice(x.jobs.indexOf(summary), 1)
+  page.total_count = x.jobs.length
+  assert.throws(() => verifyCut(source, x.api), /Feature Unit and E2E/)
 })

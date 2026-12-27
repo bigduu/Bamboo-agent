@@ -276,7 +276,7 @@ test("land waits locally through another turn and GitHub transitions then verifi
   const result = run(land(ready), {
     read: () => ({ dev, prs: reads.shift() }), workflow: workflowStatus,
     wait: (seconds) => calls.push(seconds),
-    verify: (candidate) => { calls.push(candidate); return proof; },
+    verify: (candidate, options) => { assert.equal(options.actions, false); calls.push(candidate); return proof; },
     merge: (...args) => { calls.push(args); return merged; },
     commit: (id) => { calls.push(id); return commit; },
   });
@@ -962,7 +962,13 @@ test("five concurrent requests survive separate wakes and one app integration pa
   assert.match(x.wake(), /Validating integration/);
   checks.state = "SUCCESS";
   checks.contexts.nodes[0].status = "COMPLETED";
+  const proofs = [];
+  api.verify = (candidate, options) => {
+    proofs.push([candidate.admission === true, options.actions]);
+    return proof;
+  };
   assert.match(x.wake(), /Merged #6/);
+  assert.deepEqual(proofs, [[true, true], [false, true]]);
   assert.deepEqual(writes.map(w => w.route), ["git/trees", "git/commits", "git/refs", "pulls", "grant", "merge"]);
   assert.equal(writes.at(-1).sha, x.head);
 });
