@@ -15,13 +15,19 @@
 use async_trait::async_trait;
 use bamboo_agent_core::{Tool, ToolClass, ToolCtx, ToolError, ToolOutcome, ToolResult};
 use serde::Deserialize;
-use serde_json::json;
+
+use super::parameter_schema;
 
 /// Canonical tool name. Kept identical to Codex so prompts transfer cleanly.
 pub const UPDATE_GOAL_TOOL_NAME: &str = "update_goal";
 
-#[derive(Debug, Deserialize)]
+const GOAL_STATUSES: [&str; 2] = ["complete", "blocked"];
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[schemars(deny_unknown_fields)]
 struct UpdateGoalArgs {
+    /// Use `complete` for verified achievement of the full objective. Use `blocked` when all useful work depends on a specific missing input or external change.
+    #[schemars(extend("enum" = GOAL_STATUSES))]
     status: String,
 }
 
@@ -47,11 +53,13 @@ pub fn parse_update_goal_status(arguments: &str) -> Result<String, String> {
     let parsed: UpdateGoalArgs = serde_json::from_str(arguments)
         .map_err(|e| format!("invalid update_goal arguments: {e}"))?;
     let status = parsed.status.trim().to_ascii_lowercase();
-    match status.as_str() {
-        "complete" | "blocked" => Ok(status),
-        other => Err(format!(
-            "update_goal.status must be 'complete' or 'blocked', got '{other}'"
-        )),
+    if GOAL_STATUSES.contains(&status.as_str()) {
+        Ok(status)
+    } else {
+        Err(format!(
+            "update_goal.status must be '{}', got '{status}'",
+            GOAL_STATUSES.join("' or '")
+        ))
     }
 }
 
@@ -75,18 +83,7 @@ impl Tool for UpdateGoalTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
-        json!({
-            "type": "object",
-            "properties": {
-                "status": {
-                    "type": "string",
-                    "enum": ["complete", "blocked"],
-                    "description": "Use `complete` for verified achievement of the full objective. Use `blocked` when all useful work depends on a specific missing input or external change."
-                }
-            },
-            "required": ["status"],
-            "additionalProperties": false
-        })
+        parameter_schema::for_arguments::<UpdateGoalArgs>()
     }
 
     async fn invoke(
@@ -162,9 +159,13 @@ mod tests {
     #[test]
     fn parse_helper_normalizes_case() {
         assert_eq!(
-            parse_update_goal_status(r#"{"status":"Complete"}"#).unwrap(),
+            parse_update_goal_status(r#"{"status":"  Complete  "}"#).unwrap(),
             "complete"
         );
-        assert!(parse_update_goal_status(r#"{"status":"nope"}"#).is_err());
+        assert_eq!(
+            parse_update_goal_status(r#"{"status":"nope"}"#).unwrap_err(),
+            "update_goal.status must be 'complete' or 'blocked', got 'nope'"
+        );
+        assert!(parse_update_goal_status(r#"{"status":true}"#).is_err());
     }
 }

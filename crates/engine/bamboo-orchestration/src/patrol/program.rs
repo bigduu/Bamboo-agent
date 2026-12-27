@@ -6,7 +6,7 @@
 //! requests and settlement debt remain intact for their original adapters.
 
 use super::{
-    escalate, needs_resync, open_incident, report, save, status, Block, Checkpoint, CheckpointPort,
+    escalate, needs_resync, open_incident, report, status, Block, Checkpoint, CheckpointPort,
     Clock, DiagnosticInput, Error, Observation, ObservationPort, Phase, Policy, PortError, Report,
     Scope, Status, StoredCheckpoint, SupervisorReason,
 };
@@ -204,11 +204,12 @@ impl ProgramPatrol {
         let (mut cp, mut version, observation, now) =
             self.patrol.begin_tick(scope, clock, &mut host)?;
         if needs_resync(&cp, &observation) {
-            save(&mut host, &mut version, &mut cp)?;
+            self.patrol.save(&mut host, &mut version, &mut cp)?;
             return Ok(report(&cp, Status::ResyncRequired));
         }
         cp.cursor = observation.cursor;
         cp.source_revision = observation.source_revision;
+        let detected = self.patrol.assess_observation(&observation, &mut cp);
         if let Some(wait) = &observation.expected_wait {
             if wait.until_ms > now {
                 cp.next_check_ms = cp.next_check_ms.min(wait.until_ms);
@@ -221,7 +222,7 @@ impl ProgramPatrol {
             matches!(incident.phase, Phase::Diagnosing { .. })
                 || incident.pending_settlement.is_some()
         }) {
-            save(&mut host, &mut version, &mut cp)?;
+            self.patrol.save(&mut host, &mut version, &mut cp)?;
             return Ok(report(&cp, Status::NeedsSupervisor));
         }
 
@@ -237,17 +238,16 @@ impl ProgramPatrol {
                     at_ms: now,
                     cursor: cp.cursor,
                 };
-                save(&mut host, &mut version, &mut cp)?;
+                self.patrol.save(&mut host, &mut version, &mut cp)?;
                 return Ok(report(&cp, Status::Resolved));
             }
         }
 
-        let detected = self.patrol.reason(&observation, now);
         if detected.is_none() && observation.expected_wait.is_some() {
             // Current supported waiting is not missing execution progress.
             // Preserve every earlier incident/notice/charge for its original
             // reconciliation; a wait is not meaningful progress or resolution.
-            save(&mut host, &mut version, &mut cp)?;
+            self.patrol.save(&mut host, &mut version, &mut cp)?;
             return Ok(report(&cp, Status::ExpectedWait));
         }
         if detected.is_none()
@@ -256,7 +256,7 @@ impl ProgramPatrol {
                 .as_ref()
                 .is_none_or(|incident| matches!(incident.phase, Phase::Resolved { .. }))
         {
-            save(&mut host, &mut version, &mut cp)?;
+            self.patrol.save(&mut host, &mut version, &mut cp)?;
             return Ok(report(
                 &cp,
                 if observation.expected_wait.is_some() {
@@ -277,7 +277,7 @@ impl ProgramPatrol {
             })
         {
             cp.incident = Some(open_incident(reason, &observation, now));
-            save(&mut host, &mut version, &mut cp)?;
+            self.patrol.save(&mut host, &mut version, &mut cp)?;
             return Ok(report(&cp, Status::Incident));
         }
 
@@ -307,7 +307,7 @@ impl ProgramPatrol {
                 escalate(incident, reason, &observation, now);
             }
         }
-        save(&mut host, &mut version, &mut cp)?;
+        self.patrol.save(&mut host, &mut version, &mut cp)?;
         Ok(report(&cp, status(&cp)))
     }
 }

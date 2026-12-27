@@ -35,7 +35,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{Mutex, Notify};
 
 use crate::deploy::{
-    agent_argv, broker_port, broker_scheme, sh_quote, AgentDeployment, DeployedAgent, Deployer,
+    agent_argv, broker_tunnel, sh_quote, AgentDeployment, DeployedAgent, Deployer,
     RemoteDeployment, UploadSpec,
 };
 use crate::error::{BrokerError, BrokerResult};
@@ -462,7 +462,7 @@ fn exact_process_argument_pattern(literal: &str) -> String {
 #[async_trait]
 impl Deployer for RusshDeployer {
     async fn deploy(&self, d: &AgentDeployment) -> BrokerResult<DeployedAgent> {
-        let bport = broker_port(&d.broker_endpoint)
+        let (bport, tunneled_endpoint) = broker_tunnel(&d.broker_endpoint)
             .ok_or_else(|| transport(format!("no broker port in '{}'", d.broker_endpoint)))?;
         let broker_local = format!("127.0.0.1:{bport}");
         let forwarded_connections = Arc::new(ForwardedConnections::default());
@@ -507,8 +507,7 @@ impl Deployer for RusshDeployer {
         // raw bytes end-to-end, so a `wss://` broker still needs the worker to
         // open a TLS handshake over it — hardcoding `ws://` would break that.
         let mut tunneled = d.clone();
-        tunneled.broker_endpoint =
-            format!("{}://127.0.0.1:{bport}", broker_scheme(&d.broker_endpoint));
+        tunneled.broker_endpoint = tunneled_endpoint;
         let remote_cmd = build_launch_cmd(
             &tunneled,
             &self.bamboo_on_remote,

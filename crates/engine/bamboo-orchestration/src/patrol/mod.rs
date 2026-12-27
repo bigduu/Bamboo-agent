@@ -573,11 +573,12 @@ impl Patrol {
     ) -> Result<Report, Error> {
         let (mut cp, mut version, observation, now) = self.begin_tick(scope, clock, host)?;
         if needs_resync(&cp, &observation) {
-            save(host, &mut version, &mut cp)?;
+            self.save(host, &mut version, &mut cp)?;
             return Ok(report(&cp, Status::ResyncRequired));
         }
         cp.cursor = observation.cursor;
         cp.source_revision = observation.source_revision;
+        let detected = self.assess_observation(&observation, &mut cp);
         let staged_status = stage.is_some();
         // An active diagnosis has a reservation but no completed usage yet.
         // Only drain completed/legacy debt here, once per pass and with the
@@ -625,11 +626,10 @@ impl Patrol {
                     at_ms: now,
                     cursor: cp.cursor,
                 };
-                save(host, &mut version, &mut cp)?;
+                self.save(host, &mut version, &mut cp)?;
                 return Ok(report(&cp, Status::Resolved));
             }
         }
-        let detected = self.reason(&observation, now);
         if let Some(wait) = &observation.expected_wait {
             if wait.until_ms > now {
                 cp.next_check_ms = cp.next_check_ms.min(wait.until_ms);
@@ -643,7 +643,7 @@ impl Patrol {
         {
             // Persist clearing the old receipt before a later pass may open a
             // new incident. Failed or ambiguous CAS will retry the same pair.
-            save(host, &mut version, &mut cp)?;
+            self.save(host, &mut version, &mut cp)?;
             return Ok(report(
                 &cp,
                 if detected.is_some() {
@@ -659,7 +659,7 @@ impl Patrol {
                 .as_ref()
                 .is_none_or(|i| matches!(i.phase, Phase::Resolved { .. }))
         {
-            save(host, &mut version, &mut cp)?;
+            self.save(host, &mut version, &mut cp)?;
             return Ok(report(
                 &cp,
                 if observation.expected_wait.is_some() {
@@ -679,13 +679,13 @@ impl Patrol {
                 }))
         {
             cp.incident = Some(open_incident(reason, &observation, now));
-            save(host, &mut version, &mut cp)?;
+            self.save(host, &mut version, &mut cp)?;
             return Ok(report(&cp, Status::Incident));
         }
         let mut incident = cp.incident.take().ok_or(Error::InvalidCheckpoint)?;
         if matches!(incident.phase, Phase::Resolved { .. }) {
             cp.incident = Some(incident);
-            save(host, &mut version, &mut cp)?;
+            self.save(host, &mut version, &mut cp)?;
             return Ok(report(&cp, Status::Resolved));
         }
         incident.reason = reason;
@@ -756,11 +756,13 @@ impl Patrol {
                         )?;
                         if stage.as_ref().is_some_and(|stage| stage.demand.is_some()) {
                             cp.incident = Some(incident);
+                            // Staging this input demand returns without saving.
+                            cp.next_check_ms = self.next_check_ms(&cp);
                             return Ok(report(&cp, status(&cp)));
                         }
                         // Persist incident/operation/attempt BEFORE any provider side effect.
                         cp.incident = Some(incident);
-                        save(host, &mut version, &mut cp)?;
+                        self.save(host, &mut version, &mut cp)?;
                         let mut incident = cp.incident.take().ok_or(Error::InvalidCheckpoint)?;
                         if let Phase::Diagnosing {
                             request,
@@ -785,7 +787,7 @@ impl Patrol {
                             }
                         }
                         cp.incident = Some(incident);
-                        save(host, &mut version, &mut cp)?;
+                        self.save(host, &mut version, &mut cp)?;
                         return Ok(report(&cp, status(&cp)));
                     }
                 }
@@ -801,22 +803,61 @@ impl Patrol {
             {
                 escalation.deliveries += 1;
                 escalation.next_delivery_ms = now.saturating_add(self.policy.cooldown_ms);
+                // Persist a retry deadline before enqueueing, but recompute
+                // from the program deadline once the outcome is known.
+                let before_delivery = cp.next_check_ms;
                 cp.incident = Some(incident);
-                save(host, &mut version, &mut cp)?;
+                self.save(host, &mut version, &mut cp)?;
                 let mut incident = cp.incident.take().ok_or(Error::InvalidCheckpoint)?;
                 let escalation = incident
                     .escalation
                     .as_mut()
                     .ok_or(Error::InvalidCheckpoint)?;
                 escalation.queued = host.queue_escalation(escalation).is_ok();
+                cp.next_check_ms = before_delivery;
                 cp.incident = Some(incident);
-                save(host, &mut version, &mut cp)?;
+                self.save(host, &mut version, &mut cp)?;
                 return Ok(report(&cp, status(&cp)));
             }
         }
         cp.incident = Some(incident);
-        save(host, &mut version, &mut cp)?;
+        self.save(host, &mut version, &mut cp)?;
         Ok(report(&cp, status(&cp)))
+    }
+
+    fn save<H: CheckpointPort + ?Sized>(
+        &self,
+        host: &mut H,
+        version: &mut Option<u64>,
+        checkpoint: &mut Checkpoint,
+    ) -> Result<(), Error> {
+        checkpoint.next_check_ms = self.next_check_ms(checkpoint);
+        *version = Some(host.save(*version, checkpoint)?);
+        Ok(())
+    }
+
+    fn next_check_ms(&self, cp: &Checkpoint) -> u64 {
+        let mut next = cp.next_check_ms;
+        if let Some(incident) = &cp.incident {
+            let deadline = match &incident.phase {
+                Phase::Diagnosing { request, .. } => Some(request.deadline_ms),
+                Phase::Cooldown { until_ms } => Some(*until_ms),
+                _ => None,
+            };
+            if let Some(deadline) = deadline.filter(|at| *at > cp.last_check_ms) {
+                next = next.min(deadline);
+            }
+            if let Some(escalation) = &incident.escalation {
+                if !matches!(incident.phase, Phase::Resolved { .. })
+                    && !escalation.queued
+                    && escalation.deliveries < self.policy.max_escalation_deliveries
+                    && escalation.next_delivery_ms > cp.last_check_ms
+                {
+                    next = next.min(escalation.next_delivery_ms);
+                }
+            }
+        }
+        next
     }
 
     fn begin_tick<H: CheckpointPort + ObservationPort + ?Sized>(
@@ -850,7 +891,8 @@ impl Patrol {
         Ok((cp, version, observation, now))
     }
 
-    fn reason(&self, o: &Observation, now: u64) -> Option<Reason> {
+    fn assess_observation(&self, o: &Observation, cp: &mut Checkpoint) -> Option<Reason> {
+        let now = cp.last_check_ms;
         if o.terminal {
             return None;
         }
@@ -890,9 +932,19 @@ impl Patrol {
         // A start is not a heartbeat or a meaningful-progress measurement.
         // Producers that cannot persist either measurement remain unknown even
         // after a long execution; never diagnose its absence as measured loss.
-        if o.heartbeat_at_ms.is_none() || o.progress.is_none() {
+        let (Some(heartbeat), Some(progress)) = (o.heartbeat_at_ms, o.progress) else {
             return Some(Reason::EvidenceUnknown);
-        }
+        };
+        // An unchanged revision may skip checks until this timestamp. A fresh
+        // heartbeat must never push the progress deadline further out.
+        cp.next_check_ms = cp
+            .next_check_ms
+            .min(heartbeat.saturating_add(self.policy.heartbeat_timeout_ms))
+            .min(
+                progress
+                    .at_ms
+                    .saturating_add(self.policy.progress_timeout_ms),
+            );
         None
     }
 
@@ -1306,16 +1358,6 @@ fn escalate(incident: &mut Incident, reason: SupervisorReason, o: &Observation, 
     }
 }
 
-fn save<H: CheckpointPort + ?Sized>(
-    host: &mut H,
-    version: &mut Option<u64>,
-    checkpoint: &mut Checkpoint,
-) -> Result<(), Error> {
-    checkpoint.next_check_ms = report(checkpoint, Status::Healthy).next_check_ms;
-    *version = Some(host.save(*version, checkpoint)?);
-    Ok(())
-}
-
 fn status(cp: &Checkpoint) -> Status {
     let Some(incident) = &cp.incident else {
         return Status::Healthy;
@@ -1336,25 +1378,9 @@ fn status(cp: &Checkpoint) -> Status {
 }
 
 fn report(cp: &Checkpoint, status: Status) -> Report {
-    let mut next = cp.next_check_ms;
-    if let Some(incident) = &cp.incident {
-        let deadline = match &incident.phase {
-            Phase::Diagnosing { request, .. } => Some(request.deadline_ms),
-            Phase::Cooldown { until_ms } => Some(*until_ms),
-            _ => None,
-        };
-        if let Some(deadline) = deadline.filter(|at| *at > cp.last_check_ms) {
-            next = next.min(deadline);
-        }
-        if let Some(escalation) = &incident.escalation {
-            if !escalation.queued && escalation.next_delivery_ms > cp.last_check_ms {
-                next = next.min(escalation.next_delivery_ms);
-            }
-        }
-    }
     Report {
         status,
         incident: cp.incident.as_ref().map(|i| i.id.clone()),
-        next_check_ms: next,
+        next_check_ms: cp.next_check_ms,
     }
 }

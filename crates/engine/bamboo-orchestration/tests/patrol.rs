@@ -395,6 +395,74 @@ fn start_diagnosis(patrol: &Patrol, host: &mut FakeHost, provider: &mut Controll
 }
 
 #[test]
+fn measured_timeout_limits_healthy_checks_and_opens_an_incident_at_expiry() {
+    for program_only in [false, true] {
+        for (heartbeat, progress, deadline, reason) in [
+            (74, 7, 104, Reason::MissingHeartbeat),
+            (90, 6, 106, Reason::NoProgress),
+        ] {
+            let mut host = FakeHost::new();
+            host.observation.heartbeat_at_ms = Some(heartbeat);
+            host.observation.progress.as_mut().unwrap().at_ms = progress;
+            let mut observations = FakeHost::new();
+            observations.observation = host.observation.clone();
+            let mut provider = ControlledProvider::new(&host);
+            let patrol = configured();
+            let program =
+                bamboo_orchestration::patrol::program::ProgramPatrol::new(policy()).unwrap();
+            let mut check = |host: &mut FakeHost, now| {
+                if program_only {
+                    program
+                        .tick(&scope(), &FakeClock(now), host, &mut observations)
+                        .unwrap()
+                } else {
+                    tick(&patrol, host, &mut provider, now)
+                }
+            };
+            for now in [100, deadline - 1] {
+                let report = check(&mut host, now);
+                assert_eq!(report.status, Status::Healthy);
+                assert_eq!(report.next_check_ms, deadline);
+                assert_eq!(host.checkpoint().next_check_ms, deadline);
+            }
+            assert_eq!(check(&mut host, deadline).status, Status::Incident);
+            assert_eq!(host.incident().reason, reason);
+            assert!(provider.submits.is_empty());
+            assert!(provider.polls.is_empty());
+        }
+    }
+}
+
+#[test]
+fn measured_timeout_preserves_earlier_checks_and_excludes_terminal_and_waiting_work() {
+    let patrol = configured();
+    let mut host = FakeHost::new();
+    let mut provider = ControlledProvider::new(&host);
+    host.observation.progress.as_mut().unwrap().at_ms = 100;
+    assert_eq!(
+        tick(&patrol, &mut host, &mut provider, 100).next_check_ms,
+        110
+    );
+    host.observation.expected_wait = Some(ExpectedWait {
+        kind: WaitKind::Dependency,
+        issued_at_ms: 100,
+        until_ms: 135,
+        progress_sequence: 1,
+        evidence_ref: "dependency".into(),
+    });
+    let waiting = tick(&patrol, &mut host, &mut provider, 129);
+    assert_eq!(waiting.status, Status::ExpectedWait);
+    assert_eq!(waiting.next_check_ms, 135);
+    host.observation.expected_wait = None;
+    host.observation.terminal = true;
+    assert_eq!(
+        tick(&patrol, &mut host, &mut provider, 129).next_check_ms,
+        139
+    );
+    assert!(provider.submits.is_empty());
+}
+
+#[test]
 fn healthy_progress_and_empty_model_configuration_make_zero_provider_calls() {
     for configured_model in [None, Some(model())] {
         let patrol = Patrol::new(policy(), configured_model).unwrap();
@@ -982,6 +1050,74 @@ fn event_gap_or_out_of_order_revision_requires_snapshot_without_new_model_calls(
         Status::ResyncRequired
     );
     assert_eq!(provider.submits.len(), 1);
+}
+
+#[test]
+fn only_a_remaining_delivery_attempt_can_shorten_the_next_check() {
+    for (fail_queue, limit, expected) in [(true, 2, 140), (true, 1, 1100), (false, 2, 1100)] {
+        let mut config = policy();
+        config.check_interval_ms = 1000;
+        config.max_escalation_deliveries = limit;
+        let patrol = Patrol::new(config, None).unwrap();
+        let mut host = FakeHost::new();
+        let mut provider = ControlledProvider::new(&host);
+        host.fail_queue = fail_queue;
+        tick(&patrol, &mut host, &mut provider, 100);
+        let report = tick(&patrol, &mut host, &mut provider, 100);
+        let escalation = host.incident().escalation.unwrap();
+        assert_eq!(escalation.deliveries, 1);
+        assert_eq!(escalation.queued, !fail_queue);
+        assert_eq!(escalation.next_delivery_ms, 140);
+        assert_eq!(
+            report.next_check_ms, expected,
+            "failure={fail_queue} limit={limit}"
+        );
+        assert_eq!(host.checkpoint().next_check_ms, expected);
+    }
+}
+
+#[test]
+fn program_rechecks_skip_spent_or_resolved_delivery_deadlines() {
+    for (limit, terminal, expected) in [(2, false, 140), (1, false, 1101), (2, true, 1101)] {
+        let mut config = policy();
+        config.check_interval_ms = 1000;
+        config.max_escalation_deliveries = limit;
+        let patrol = Patrol::new(config.clone(), None).unwrap();
+        let mut host = FakeHost::new();
+        let mut provider = ControlledProvider::new(&host);
+        host.fail_queue = true;
+        tick(&patrol, &mut host, &mut provider, 100);
+        tick(&patrol, &mut host, &mut provider, 100);
+        let saved = host.incident().escalation;
+        let mut observations = FakeHost::new();
+        observations.observation.terminal = terminal;
+        let program = bamboo_orchestration::patrol::program::ProgramPatrol::new(config).unwrap();
+        let report = program
+            .tick(&scope(), &FakeClock(101), &mut host, &mut observations)
+            .unwrap();
+        assert_eq!(
+            report.next_check_ms, expected,
+            "terminal={terminal} limit={limit}"
+        );
+        assert_eq!(host.checkpoint().next_check_ms, expected);
+        assert_eq!(host.incident().escalation, saved);
+
+        if !terminal {
+            observations.observation.expected_wait = Some(ExpectedWait {
+                kind: WaitKind::Dependency,
+                issued_at_ms: 101,
+                until_ms: 120,
+                progress_sequence: 1,
+                evidence_ref: "dependency".into(),
+            });
+            let during_wait = program
+                .tick(&scope(), &FakeClock(102), &mut host, &mut observations)
+                .unwrap();
+            assert_eq!(during_wait.next_check_ms, 120);
+            assert_eq!(host.checkpoint().next_check_ms, 120);
+            assert_eq!(host.incident().escalation, saved);
+        }
+    }
 }
 
 #[test]

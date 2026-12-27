@@ -139,6 +139,7 @@ pub async fn send(
                 text: body.text.clone(),
                 parts,
                 skill_request: None,
+                root_orchestration_prompt: None,
             });
     }
     envelope.id = id;

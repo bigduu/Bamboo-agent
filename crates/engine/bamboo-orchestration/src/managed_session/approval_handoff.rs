@@ -47,6 +47,14 @@ pub fn select_candidates(
 
 pub const DELAY: TimeDelta = TimeDelta::minutes(10);
 
+/// These apply even when optional Supervisor handoff is disabled.
+pub const REMINDER: TimeDelta = TimeDelta::minutes(15);
+pub const EXPIRY: TimeDelta = TimeDelta::minutes(30);
+
+pub fn expired(session: &Session, now: DateTime<Utc>) -> bool {
+    bamboo_domain::pending_permission_since(session).is_some_and(|since| now - since >= EXPIRY)
+}
+
 pub struct ApprovalHandoff {
     pub pending: PendingApproval,
     pub reference: String,

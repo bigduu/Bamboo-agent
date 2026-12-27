@@ -1,4 +1,5 @@
 use actix_web::{web, HttpResponse, Responder};
+use bamboo_mcp::McpRuntimeSnapshot;
 
 use super::api_types::{ToolInfo, ToolListResponse};
 use crate::app_state::AppState;
@@ -8,25 +9,7 @@ use crate::app_state::AppState;
 /// # HTTP Route
 /// `GET /mcp/tools`
 pub async fn list_tools(state: web::Data<AppState>) -> impl Responder {
-    let snapshot = state.mcp_manager.snapshot();
-    let aliases = snapshot.aliases();
-
-    let tools: Vec<ToolInfo> = aliases
-        .into_iter()
-        .filter_map(|alias| {
-            snapshot
-                .tool(&alias.server_id, &alias.original_name)
-                .map(|tool| ToolInfo {
-                    alias: alias.alias,
-                    server_id: alias.server_id,
-                    original_name: alias.original_name,
-                    description: tool.description,
-                    parameters: tool.parameters,
-                })
-        })
-        .collect();
-
-    HttpResponse::Ok().json(ToolListResponse { tools })
+    tool_list_response(&state.mcp_manager.snapshot(), None)
 }
 
 /// Lists tools for a specific MCP server
@@ -40,29 +23,30 @@ pub async fn get_server_tools(
     let server_id = path.into_inner();
     let snapshot = state.mcp_manager.snapshot();
 
-    match snapshot.server_info(&server_id) {
-        Some(_) => {
-            let tools: Vec<ToolInfo> = snapshot
-                .aliases()
-                .into_iter()
-                .filter(|alias| alias.server_id == server_id)
-                .filter_map(|alias| {
-                    snapshot
-                        .tool(&alias.server_id, &alias.original_name)
-                        .map(|tool| ToolInfo {
-                            alias: alias.alias,
-                            server_id: alias.server_id,
-                            original_name: alias.original_name,
-                            description: tool.description,
-                            parameters: tool.parameters,
-                        })
-                })
-                .collect();
-
-            HttpResponse::Ok().json(ToolListResponse { tools })
-        }
-        None => HttpResponse::NotFound().json(serde_json::json!({
+    if snapshot.server_info(&server_id).is_none() {
+        return HttpResponse::NotFound().json(serde_json::json!({
             "error": crate::error::error_value(format!("Server '{}' not found", server_id))
-        })),
+        }));
     }
+    tool_list_response(&snapshot, Some(&server_id))
+}
+
+fn tool_list_response(snapshot: &McpRuntimeSnapshot, server_id: Option<&str>) -> HttpResponse {
+    let tools = snapshot
+        .aliases()
+        .into_iter()
+        .filter(|alias| server_id.is_none_or(|id| alias.server_id == id))
+        .filter_map(|alias| {
+            let tool = snapshot.tool(&alias.server_id, &alias.original_name)?;
+            Some(ToolInfo {
+                alias: alias.alias,
+                server_id: alias.server_id,
+                original_name: alias.original_name,
+                description: tool.description,
+                parameters: tool.parameters,
+            })
+        })
+        .collect();
+
+    HttpResponse::Ok().json(ToolListResponse { tools })
 }

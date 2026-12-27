@@ -18,6 +18,7 @@ enum PermissionPass {
 }
 
 use crate::guide::{context::GuideBuildContext, EnhancedPromptBuilder, ToolGuide};
+use crate::permission::tool_permissions::BROWSER_PAGE_TRAFFIC_NOTICE;
 use crate::permission::{check_permissions, PermissionChecker, PermissionError};
 use crate::tools::{
     EditTool, ExecCommandTool, ExitPlanModeTool, GetFileInfoTool, GlobTool, GrepTool,
@@ -1081,8 +1082,9 @@ impl BuiltinToolExecutor {
                         display_request.matched_rule = None;
                         display_request.suggested_matchers.clear();
                         if browser_eval {
-                            display_request.operation_summary =
-                                "Execute browser page JavaScript".to_string();
+                            display_request.operation_summary = format!(
+                                "Execute browser page JavaScript. {BROWSER_PAGE_TRAFFIC_NOTICE}"
+                            );
                         }
                     }
                     let approved = proxy
@@ -1119,16 +1121,20 @@ impl BuiltinToolExecutor {
                         })
                         .await;
 
-                    let question = format!(
+                    let mut question = format!(
                         "**Permission required**\n\nThe `{}` tool needs approval to {} on:\n\n`{}`",
                         approval_tool_name_for_display(&tool_name),
                         approval_permission_description(&tool_name, &args, permission_type),
                         approval_display_resource
                     );
-                    if let Some(config) = config {
-                        config.register_pending_request(request.clone());
+                    if browser_eval
+                        || (permission_type == crate::permission::PermissionType::HttpRequest
+                            && canonical_tool_name(&tool_name).eq_ignore_ascii_case("browser"))
+                    {
+                        question.push_str("\n\n");
+                        question.push_str(BROWSER_PAGE_TRAFFIC_NOTICE);
                     }
-                    let payload = serde_json::json!({
+                    let mut payload = serde_json::json!({
                         "status": "awaiting_permission_approval",
                         "question": question,
                         "permission_type": permission_type,
@@ -1137,6 +1143,12 @@ impl BuiltinToolExecutor {
                         "allow_custom": false,
                         "permission_request": request,
                     });
+                    if let Some(config) = config {
+                        if config.approval_deadlines_enabled() {
+                            payload["approval_started_at"] = serde_json::json!(chrono::Utc::now());
+                        }
+                        config.register_pending_request(request.clone());
+                    }
                     return Ok(Some(ToolOutcome::Completed(ToolResult {
                         success: true,
                         result: payload.to_string(),
@@ -3297,6 +3309,10 @@ mod tests {
         let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
         assert_eq!(payload["status"], "awaiting_permission_approval");
         assert_eq!(payload["resource"], "Execute browser page JavaScript");
+        assert!(payload["question"]
+            .as_str()
+            .unwrap()
+            .contains("Pages can send data to other sites"));
         assert_eq!(payload["permission_request"]["resource"], private_resource);
         for secret in ["private-source", "private-query", &private_resource] {
             assert!(!payload["question"].as_str().unwrap().contains(secret));
@@ -3330,7 +3346,7 @@ mod tests {
         assert_eq!(display_request.resource, "[redacted]");
         assert_eq!(
             display_request.operation_summary,
-            "Execute browser page JavaScript"
+            format!("Execute browser page JavaScript. {BROWSER_PAGE_TRAFFIC_NOTICE}")
         );
         assert!(display_request.suggested_matchers.is_empty());
         for secret in ["private-source", "private-query", &private_resource] {
@@ -4193,6 +4209,10 @@ mod tests {
         let request = &payload["permission_request"];
         assert_eq!(request["request_id"], call.id);
         assert_eq!(request["session_id"], "s-interactive");
+        assert!(
+            payload.get("approval_started_at").is_none(),
+            "standalone SDKs have no timeout worker"
+        );
         assert_eq!(request["workspace_path"], "/workspace/project");
         assert_eq!(request["reason_code"], "configured_always_ask");
         assert_eq!(
@@ -6605,6 +6625,7 @@ mod tests {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("ordinary-ask.txt");
             let config = Arc::new(crate::permission::PermissionConfig::new());
+            config.enable_approval_deadlines();
             config.set_ask_rules([format!("Write({})", path.display())]);
             let executor = BuiltinToolExecutor::new_with_permissions(Arc::new(
                 crate::permission::ConfigPermissionChecker::new(config.clone()),
@@ -6628,6 +6649,12 @@ mod tests {
                 result.display_preference.as_deref(),
                 Some("request_permissions")
             );
+            let payload: serde_json::Value = serde_json::from_str(&result.result).unwrap();
+            assert!(payload["approval_started_at"]
+                .as_str()
+                .unwrap()
+                .parse::<chrono::DateTime<chrono::Utc>>()
+                .is_ok());
             assert!(config.pending_request("ordinary-ask", &call.id).is_some());
             assert!(matches!(
                 rx.try_recv().unwrap(),

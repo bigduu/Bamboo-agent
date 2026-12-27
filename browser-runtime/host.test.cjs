@@ -1903,6 +1903,12 @@ test('popup and explicit tabs keep active DOM, frames, and epochs on one page', 
 test('hover and straight drag change the shared page and reject stale coordinates', async () => {
   let wrongPagePointerEvents = 0;
   const noContentWaiters = [];
+  // Only test-owned strings may enter the inline navigation script.
+  const noDocumentOutcomes = ['204', '205', 'redirect', 'download'];
+  const noDocumentPages = new Map(noDocumentOutcomes.map(outcome => [
+    `/no-document-start/${outcome}`,
+    `<button id="hover" onpointerenter="document.querySelector('output').textContent='hovered'">Hover</button><output>idle</output><script>setTimeout(()=>location.href="/no-document/${outcome}",100)</script>`,
+  ]));
   let heldDestination;
   const fixture = http.createServer((request, response) => {
     if (request.url === '/bad-pointer') {
@@ -1919,8 +1925,12 @@ test('hover and straight drag change the shared page and reject stale coordinate
       return;
     }
     if (request.url?.startsWith('/no-document-start/')) {
-      const destination = request.url.replace('/no-document-start/', '/no-document/');
-      response.end(`<button id="hover" onpointerenter="document.querySelector('output').textContent='hovered'">Hover</button><output>idle</output><script>setTimeout(()=>location.href=${JSON.stringify(destination)},100)</script>`);
+      const page = noDocumentPages.get(request.url);
+      if (!page) {
+        response.writeHead(404).end();
+        return;
+      }
+      response.end(page);
       return;
     }
     if (request.url === '/very-slow-hover') {
@@ -2104,6 +2114,11 @@ test('hover and straight drag change the shared page and reject stale coordinate
     throw new Error('no current popup frame');
   };
   try {
+    for (const suffix of ['unknown', '204?extra=marker']) {
+      const rejected = await fetch(url + 'no-document-start/' + suffix);
+      assert.equal(await rejected.text(), '');
+      assert.equal(rejected.status, 404);
+    }
     const initial = (await call('state')).result;
     const navigated = await call('navigate', { url, expected_epoch: initial.page_epoch });
     assert.equal(navigated.ok, true);
@@ -2500,7 +2515,7 @@ test('a stalled mouse release returns a timeout and retires the affected tab', a
 
 test('hover and drag settle a reused named tab without following background navigation', async () => {
   const arrivals = new Map(['/slow-hover-named', '/slow-drag-named', '/slow-background'].map(url => [
-    url, { started: Promise.withResolvers(), finish: Promise.withResolvers() },
+    url, { url, started: Promise.withResolvers(), finish: Promise.withResolvers() },
   ]));
   const background = Promise.withResolvers();
   const backgroundCommitted = Promise.withResolvers();
@@ -2510,10 +2525,10 @@ test('hover and drag settle a reused named tab without following background navi
     if (pending) {
       pending.started.resolve();
       void pending.finish.promise.then(() => {
-        if (request.url === '/slow-background') {
+        if (pending.url === '/slow-background') {
           response.writeHead(302, { location: url + '/background-committed' }).end();
         } else {
-          response.end(`<main>${request.url}</main>`);
+          response.end(`<main>${pending.url}</main>`);
         }
       });
       return;
@@ -3127,6 +3142,12 @@ test('bounded page eval changes the same DOM and rejects stale or unsafe results
   const slowReloadGate = new Promise(resolve => { releaseSlowReload = resolve; });
   let markSlowReloadStarted;
   const slowReloadStarted = new Promise(resolve => { markSlowReloadStarted = resolve; });
+  const pages = new Map([
+    ['/next', '<title>Next</title><main>New page</main>'],
+    ['/prepatched', '<title>Prepatched</title><script src="/prepatch.js"></script><output>0</output>'],
+    ['/lexical-window', '<title>Lexical</title><script src="/lexical-window.js"></script><output>0</output>'],
+    ['/lexical-global', '<title>Lexical</title><script src="/lexical-global.js"></script><output>0</output>'],
+  ]);
   const fixture = http.createServer((request, response) => {
     if (request.url === '/slow-popup-eval') {
       markSlowPopupStarted();
@@ -3180,13 +3201,7 @@ test('bounded page eval changes the same DOM and rejects stale or unsafe results
       'content-type': 'text/html; charset=utf-8',
       'content-security-policy': "script-src 'self'",
     });
-    response.end(request.url === '/next'
-      ? '<title>Next</title><main>New page</main>'
-      : request.url === '/prepatched'
-        ? '<title>Prepatched</title><script src="/prepatch.js"></script><output>0</output>'
-        : request.url === '/lexical-window' || request.url === '/lexical-global'
-          ? `<title>Lexical</title><script src="/${request.url.slice(1)}.js"></script><output>0</output>`
-        : '<title>Eval</title><output>0</output>');
+    response.end(pages.get(request.url) ?? '<title>Eval</title><output>0</output>');
   });
   fixture.listen(0, '127.0.0.1');
   await once(fixture, 'listening');

@@ -38,6 +38,7 @@ const MAX_TIMEOUT_SECS: u64 = 300;
 
 pub struct AskAgentTool {
     endpoint: String,
+    tls_ca_cert: Option<String>,
     token: String,
     deployments: Option<(DeployedRegistry, Arc<SessionStoreV2>)>,
     messenger: Option<Arc<SessionMessenger>>,
@@ -47,11 +48,17 @@ impl AskAgentTool {
     pub fn new(endpoint: impl Into<String>, token: impl Into<String>) -> Self {
         Self {
             endpoint: endpoint.into(),
+            tls_ca_cert: None,
             token: token.into(),
             deployments: None,
             messenger: None,
         }
     }
+    pub fn with_tls_ca_cert(mut self, path: Option<String>) -> Self {
+        self.tls_ca_cert = path;
+        self
+    }
+
     pub fn with_deployments(
         mut self,
         registry: DeployedRegistry,
@@ -482,20 +489,15 @@ impl Tool for AskAgentTool {
                 }));
             }
         }
-        let answer = bamboo_broker::ask_agent(
-            &self.endpoint,
-            me,
-            &self.token,
-            target,
-            &parsed.question,
-            mode,
-            timeout,
-        )
-        .await
-        .map_err(|error| {
-            tracing::warn!(%error, "ask_agent transport failed");
-            ToolError::Execution("ask_agent could not obtain a reply from the deployment".into())
-        })?;
+        let answer = bamboo_broker::BrokerTarget::new(&self.endpoint, self.tls_ca_cert.as_deref())
+            .ask_agent(me, &self.token, target, &parsed.question, mode, timeout)
+            .await
+            .map_err(|error| {
+                tracing::warn!(%error, "ask_agent transport failed");
+                ToolError::Execution(
+                    "ask_agent could not obtain a reply from the deployment".into(),
+                )
+            })?;
 
         // A deployment may be stopped or its alias reused while the broker
         // call is in flight. Do not return a reply from an owner that has lost
