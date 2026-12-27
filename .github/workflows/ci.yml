@@ -83,6 +83,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       cache_writers: ${{ steps.cache_budget.outputs.writers }}
+      shard_parallelism: ${{ steps.runners.outputs.limit }}
       full: ${{ steps.source.outputs.full }}
       feature: ${{ steps.source.outputs.feature }}
       docs_only: ${{ steps.scope.outputs.docs_only }}
@@ -168,6 +169,23 @@ jobs:
             if [[ "$NATIVE_DIAGNOSTICS" == true || "${WARM_FEATURE_CACHES:-false}" == true ]]; then shell_sandbox=true; fi
           fi
           printf 'shell_sandbox=%s\n' "$shell_sandbox" >> "$GITHUB_OUTPUT"
+
+      - name: Share feature runners across concurrent PRs
+        id: runners
+        if: github.event_name == 'pull_request' && steps.scope.outputs.docs_only == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! limit="$(timeout 5s gh api "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/runs?event=pull_request&per_page=20" 2>/dev/null |
+            env -u GH_TOKEN -u GITHUB_OUTPUT node scripts/ci-shard-limit.cjs 2>/dev/null)" || [[ ! "$limit" =~ ^(9|12|14|19)$ ]]; then
+            echo "Concurrent CI data unavailable. Keeping full feature parallelism."
+            limit=19
+          fi
+          printf 'Feature shard parallelism %s\n' "$limit"
+          printf 'limit=%s\n' "$limit" >> "$GITHUB_OUTPUT"
 
       - name: Install Rust 1.97 for dependency preflight
         if: steps.scope.outputs.cargo_preflight != 'false'
@@ -379,7 +397,7 @@ jobs:
     name: Test
     needs: [validation-source, quick-checks, feature-shards, arm64-feature, native-feature-tests, browser-runtime-tests, lint, msrv, docs, security, deny, targeted-tests]
     if: always() && !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'dev'))
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
       - name: Require validation admission
         env:
@@ -434,9 +452,10 @@ jobs:
     name: Feature Unit and E2E
     needs: [validation-source, feature-shards, arm64-feature]
     if: always() && !cancelled() && needs.validation-source.outputs.docs_only != 'true' && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'dev'))
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
       - name: Require all feature shards
+        shell: bash
         env:
           SOURCE_RESULT: ${{ needs.validation-source.result }}
           SHARDS_RESULT: ${{ needs.feature-shards.result }}
@@ -452,28 +471,29 @@ jobs:
     needs: validation-source
     if: needs.validation-source.outputs.feature == 'true' && needs.validation-source.outputs.docs_only == 'false'
     strategy:
+      max-parallel: ${{ fromJSON(needs.validation-source.outputs.shard_parallelism || '19') }}
       fail-fast: false
       matrix:
         shard:
-          - agent-core
-          - agent-tests-0
-          - agent-tests-1
-          - agent-tests-2
-          - agent-tests-3
-          - server-browser
-          - server-chat
-          - server-execute
-          - server-settings
-          - server-app-state
-          - server-handlers
           - server-other
-          - server-tests-0
+          - agent-tests-1
+          - server-app-state
+          - agent-tests-0
+          - server-execute
+          - server-chat
+          - server-handlers
           - server-tests-1
+          - server-tests-0
+          - agent-tests-2
+          - packages-3
+          - server-settings
+          - server-browser
+          - packages-4
+          - agent-tests-3
+          - packages-2
+          - agent-core
           - packages-0
           - packages-1
-          - packages-2
-          - packages-3
-          - packages-4
     runs-on: ${{ matrix.shard == 'agent-tests-3' && needs.validation-source.outputs.shell_sandbox == 'true' && 'ubuntu-22.04' || 'ubuntu-latest' }}
     timeout-minutes: 90
     env:
@@ -1286,9 +1306,10 @@ jobs:
     name: E2E Tests
     needs: [validation-source, feature-shards, arm64-feature, native-feature-tests, browser-runtime-tests, observer-e2e, native-budget]
     if: always() && !cancelled() && (github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'dev'))
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
       - name: Require feature E2E execution
+        shell: bash
         env:
           SOURCE_RESULT: ${{ needs.validation-source.result }}
           DOCS_ONLY: ${{ needs.validation-source.outputs.docs_only }}
