@@ -276,50 +276,7 @@ pub(super) fn shared_v1_routes(cfg: &mut web::ServiceConfig) {
             "/bamboo/keyword-masking/validate",
             web::post().to(settings::validate_keyword_entries),
         )
-        .route(
-            "/bamboo/permission/ask-rules",
-            web::get().to(settings::get_permission_ask_rules),
-        )
-        .route(
-            "/bamboo/permission/ask-rules",
-            web::put().to(settings::update_permission_ask_rules),
-        )
-        .route(
-            "/bamboo/permission/default-session-mode",
-            web::get().to(settings::get_default_session_permission_mode),
-        )
-        .route(
-            "/bamboo/permission/default-session-mode",
-            web::put().to(settings::update_default_session_permission_mode),
-        )
-        .route(
-            "/bamboo/permission/supervisor-handoff",
-            web::put().to(settings::update_supervisor_approval_handoff),
-        )
-        .route(
-            "/bamboo/permission/policy",
-            web::get().to(settings::get_permission_policy),
-        )
-        .route(
-            "/bamboo/permission/rules",
-            web::get().to(settings::get_permission_policy),
-        )
-        .route(
-            "/bamboo/permission/rules",
-            web::post().to(settings::create_permission_rule),
-        )
-        .route(
-            "/bamboo/permission/rules/{rule_id}",
-            web::put().to(settings::update_permission_rule),
-        )
-        .route(
-            "/bamboo/permission/rules/{rule_id}",
-            web::delete().to(settings::delete_permission_rule),
-        )
-        .route(
-            "/bamboo/permission/diagnose",
-            web::post().to(settings::diagnose_permission),
-        )
+        .configure(permission_routes)
         .route(
             "/bamboo/settings/reload",
             web::post().to(settings::reload_provider_config),
@@ -460,6 +417,49 @@ pub(super) fn shared_v1_routes(cfg: &mut web::ServiceConfig) {
             "/bamboo/settings/clusters/{name}",
             web::delete().to(settings::delete_cluster),
         );
+}
+
+fn permission_routes(cfg: &mut web::ServiceConfig) {
+    cfg.route(
+        "/bamboo/permission/ask-rules",
+        web::get().to(settings::get_permission_ask_rules),
+    )
+    .route(
+        "/bamboo/permission/ask-rules",
+        web::put().to(settings::update_permission_ask_rules),
+    )
+    .route(
+        "/bamboo/permission/default-session-mode",
+        web::get().to(settings::get_default_session_permission_mode),
+    )
+    .route(
+        "/bamboo/permission/default-session-mode",
+        web::put().to(settings::update_default_session_permission_mode),
+    )
+    .route(
+        "/bamboo/permission/supervisor-handoff",
+        web::put().to(settings::update_supervisor_approval_handoff),
+    );
+
+    for path in ["/bamboo/permission/policy", "/bamboo/permission/rules"] {
+        cfg.route(path, web::get().to(settings::get_permission_policy));
+    }
+    cfg.route(
+        "/bamboo/permission/rules",
+        web::post().to(settings::create_permission_rule),
+    )
+    .route(
+        "/bamboo/permission/rules/{rule_id}",
+        web::put().to(settings::update_permission_rule),
+    )
+    .route(
+        "/bamboo/permission/rules/{rule_id}",
+        web::delete().to(settings::delete_permission_rule),
+    )
+    .route(
+        "/bamboo/permission/diagnose",
+        web::post().to(settings::diagnose_permission),
+    );
 }
 
 /// Register the permanent `/v1` alias for the shared subset of `/api/v1`.
