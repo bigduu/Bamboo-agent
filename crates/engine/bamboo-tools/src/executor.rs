@@ -750,6 +750,7 @@ impl BuiltinToolExecutor {
         if ctx.plan_read_only
             && (!crate::orchestrator::plan_mode_allows_tool(&tool_name)
                 || (tool_name == "session_message" && action != Some("list_targets"))
+                || (tool_name == "personal_ledger" && action != Some("agenda"))
                 || (tool_name == "session_coordination" && action != Some("list_running")))
         {
             return Err(ToolError::Execution(format!(

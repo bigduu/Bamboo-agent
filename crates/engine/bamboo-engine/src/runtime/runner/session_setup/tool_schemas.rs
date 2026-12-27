@@ -23,6 +23,16 @@ const EXPOSURE_SIGNATURE: &str = "prompt_tool_exposure_signature";
 const EXPOSURE_ACTIVATED: &str = "prompt_tool_exposure_activated";
 const PHYSICAL_SUBAGENT_TOOLS: [&str; 3] = ["ask_agent", "deploy_agent", "cluster"];
 
+pub(crate) fn registered_personal_ledger(tools: &dyn ToolExecutor) -> bool {
+    tools
+        .tool_instance_for_exact("personal_ledger")
+        .is_some_and(|tool| {
+            tool.requires_executing_supervisor()
+                && tool.execution_contract()
+                    == Some(bamboo_domain::tool_names::PERSONAL_LEDGER_CONTRACT)
+        })
+}
+
 pub(crate) fn registered_session_loop_tool(
     tools: &dyn ToolExecutor,
 ) -> Option<std::sync::Arc<dyn Tool>> {
@@ -430,6 +440,14 @@ pub(crate) fn authorized_catalog(
         }
     }
     by_execution_name.retain(|name, _| !disabled_execution_names.contains(name));
+    // A narrower view of Ledger cannot bypass a disabled underlying feature.
+    if disabled_tools.iter().any(|reference| {
+        resolve_disabled_tool_reference_name(reference, |name| name == "ledger").as_deref()
+            == Some("ledger")
+    }) || !registered_personal_ledger(tools)
+    {
+        by_execution_name.remove("personal_ledger");
+    }
     retain_legacy_plan_exit(session, &mut by_execution_name);
     // Root and Child models delegate through the logical SubAgent facade. Keep the
     // physical broker/deployment tools registered for existing direct callers,

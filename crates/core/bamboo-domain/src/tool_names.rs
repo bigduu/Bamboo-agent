@@ -87,11 +87,14 @@ pub const SERVER_TOOL_NAMES: [&str; 12] = [
     "read_skill_resource",
 ];
 
+/// Native personal ledger commands and their approval/replay semantics.
+pub const PERSONAL_LEDGER_CONTRACT: &str = "bamboo.personal_ledger.v1";
+
 /// Canonical capability names supplied by Bamboo's server-side overlays.
 ///
 /// This superset is used by catalogs and discovery without broadening the
 /// legacy `normalize_tool_ref`/`is_builtin_tool` acceptance surface above.
-pub const SERVER_CAPABILITY_NAMES: [&str; 35] = [
+pub const SERVER_CAPABILITY_NAMES: [&str; 36] = [
     "SubAgent",
     "Project",
     "archive_context",
@@ -102,6 +105,7 @@ pub const SERVER_CAPABILITY_NAMES: [&str; 35] = [
     "compact_context",
     "deploy_agent",
     "ledger",
+    "personal_ledger",
     "load_skill",
     "manage_mcp",
     "manage_skills",

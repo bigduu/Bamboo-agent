@@ -1497,6 +1497,22 @@ pub fn check_permissions(
                 )),
             }
         }
+        "personal_ledger" => match required_string_arg(args, "action")? {
+            "agenda" => Ok(None),
+            action @ ("create" | "reschedule" | "complete" | "cancel") => {
+                Ok(Some(vec![PermissionContext::new(
+                    PermissionType::WriteFile,
+                    format!(
+                        "personal_ledger {action} {}",
+                        args.get("id").and_then(|id| id.as_str()).unwrap_or("new")
+                    ),
+                    format!("Personal ledger {action} may update a to-do and its reminder"),
+                )]))
+            }
+            _ => Err(PermissionError::InvalidArguments(
+                "unsupported personal ledger action".into(),
+            )),
+        },
         "supervisor_log_monitor" => match required_string_arg(args, "action")? {
             "list" => Ok(None),
             action @ ("start" | "stop" | "resume") => Ok(Some(vec![PermissionContext::new(
@@ -4225,6 +4241,22 @@ mod tests {
 
         let read = check_permissions("session_note", &json!({"action": "read"})).unwrap();
         assert!(read.is_none());
+    }
+
+    #[test]
+    fn personal_ledger_checks_every_mutation_and_rejects_unknown_actions() {
+        assert!(
+            check_permissions("personal_ledger", &json!({"action":"agenda"}))
+                .unwrap()
+                .is_none()
+        );
+        for action in ["create", "reschedule", "complete", "cancel"] {
+            let checks = check_permissions("personal_ledger", &json!({"action":action}))
+                .unwrap()
+                .unwrap();
+            assert_eq!(checks[0].permission_type, PermissionType::WriteFile);
+        }
+        assert!(check_permissions("personal_ledger", &json!({"action":"upsert"})).is_err());
     }
 
     #[test]

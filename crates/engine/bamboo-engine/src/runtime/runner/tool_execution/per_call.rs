@@ -398,6 +398,23 @@ pub async fn execute_approved_tool<'a>(
     name: &str,
     tool_ctx: ToolExecutionContext<'_>,
 ) -> Result<ToolOutcome, ToolError> {
+    // A pending approval must not restore a feature disabled since the
+    // original call. Resolve the current profile only on routes needing it.
+    let current_config = async {
+        let mut config = AgentLoopConfig::default();
+        config.disabled_tools.extend(disabled.into_iter().cloned());
+        if let Some(profile) = profile {
+            config
+                .disabled_tools
+                .extend(profile.read().await.disabled_tool_references());
+        }
+        if let Some(raw) = session.metadata.get("disabled_tools") {
+            let blocked = serde_json::from_str::<Vec<String>>(raw)
+                .map_err(|_| ToolError::Execution("Cannot verify disabled tools".into()))?;
+            config.disabled_tools.extend(blocked);
+        }
+        Ok::<_, ToolError>(config)
+    };
     if name == "exec_command" {
         let (args, _) = parse_tool_args_best_effort(&call.function.arguments);
         if let Some(command) = args
@@ -409,19 +426,19 @@ pub async fn execute_approved_tool<'a>(
             if !super::super::session_setup::tool_schemas::native_cli(tools) {
                 return Err(ToolError::NotFound("MCP Skill owner unavailable".into()));
             }
-            let mut config = AgentLoopConfig::default();
-            config.disabled_tools.extend(disabled.into_iter().cloned());
-            if let Some(profile) = profile {
-                config
-                    .disabled_tools
-                    .extend(profile.read().await.disabled_tool_references());
-            }
-            if let Some(raw) = session.metadata.get("disabled_tools") {
-                let blocked = serde_json::from_str::<Vec<String>>(raw)
-                    .map_err(|_| ToolError::Execution("Cannot verify disabled tools".into()))?;
-                config.disabled_tools.extend(blocked);
-            }
+            let config = current_config.await?;
             return dispatch_mcp_skill(command, tools, call, &config, session, tool_ctx).await;
+        }
+    } else if name == "personal_ledger" {
+        let catalog = super::super::session_setup::tool_schemas::authorized_catalog(
+            &current_config.await?,
+            tools,
+            session,
+        );
+        if !catalog.iter().any(|entry| entry.execution_name() == name) {
+            return Err(ToolError::Execution(
+                "Personal ledger no longer available".into(),
+            ));
         }
     }
     tools
@@ -654,6 +671,11 @@ async fn execute_tool_call_only_with_execution_name_inner(
             .is_some_and(|proof| Some(proof.kind()) == session_kind && proof.is_current());
     let work_unavailable =
         bamboo_domain::supervisor_work_tool(execution_name) && !executing_supervisor;
+    let personal_unavailable = execution_name == "personal_ledger"
+        && (!executing_supervisor
+            || !super::super::session_setup::tool_schemas::registered_personal_ledger(
+                ctx.tools.as_ref(),
+            ));
     let evaluation_history = bamboo_tools::tools::exec_command::evaluation::enabled()
         && execution_name == "session_history_current";
     let outside_evaluation = bamboo_tools::tools::exec_command::evaluation::enabled()
@@ -670,6 +692,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
             ));
     if outside_evaluation
         || framework_unavailable
+        || personal_unavailable
         || work_unavailable
         || (executing_supervisor
             && (exact_owner_shadowed
@@ -700,6 +723,8 @@ async fn execute_tool_call_only_with_execution_name_inner(
                     "session_framework_port_unavailable"
                 };
                 format!("{code}: {execution_name} requires an installed concrete Host instance; names/contracts grant no capability and no operation was started")
+            } else if personal_unavailable {
+                "Personal ledger requires the current Supervisor and its native Ledger tool".into()
             } else if work_unavailable {
                 "Work tools require a trusted Supervisor session".into()
             } else {
@@ -4270,6 +4295,46 @@ mod hook_tests {
             concrete.entered(),
             ["vendor::exec_command", "vendor::write_stdin"]
         );
+    }
+
+    #[tokio::test]
+    async fn personal_ledger_rechecks_disabled_policy_before_approval_replay() {
+        let tools = crate::session_app::approval_replay::framework_fixture::FixtureTools::new(&[
+            "personal_ledger",
+            "ledger",
+        ]);
+        let mut session = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
+        session.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
+            incarnation_id: uuid::Uuid::new_v4(),
+        };
+        let call = ToolCall {
+            id: "personal-approved".into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "personal_ledger".into(),
+                arguments: json!({"action":"create","title":"Booked"}).to_string(),
+            },
+        };
+        for disabled in ["ledger", "personal_ledger"] {
+            session
+                .metadata
+                .insert("disabled_tools".into(), json!([disabled]).to_string());
+            let result = super::execute_approved_tool(
+                tools.as_ref(),
+                &session,
+                None,
+                [],
+                &call,
+                "personal_ledger",
+                bamboo_agent_core::tools::ToolExecutionContext::none(&call.id),
+            )
+            .await;
+            assert!(result
+                .unwrap_err()
+                .to_string()
+                .contains("no longer available"));
+            assert!(tools.invocations().is_empty());
+        }
     }
 
     #[tokio::test]
