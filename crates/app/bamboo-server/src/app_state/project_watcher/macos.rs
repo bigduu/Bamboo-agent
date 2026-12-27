@@ -14,16 +14,38 @@ use walkdir::WalkDir;
 
 const INTERVAL: Duration = Duration::from_millis(500);
 
-type Stamp = (u64, u64, i64, i64, u64);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stamp {
+    // A name seen at registration whose metadata is not yet readable.
+    Namespace((i64, i64)),
+    Observed {
+        identity: (u64, u64),
+        ctime: (i64, i64),
+        len: u64,
+    },
+}
 
 fn stamp(meta: &std::fs::Metadata) -> Stamp {
-    (
-        meta.dev(),
-        meta.ino(),
-        meta.ctime(),
-        meta.ctime_nsec(),
-        meta.len(),
-    )
+    Stamp::Observed {
+        identity: (meta.dev(), meta.ino()),
+        ctime: (meta.ctime(), meta.ctime_nsec()),
+        len: meta.len(),
+    }
+}
+
+impl Stamp {
+    fn changed(self, old: Option<Self>, ignore_child_edits: bool) -> bool {
+        match (old, self) {
+            (Some(Self::Namespace(since)), Self::Observed { ctime, .. }) => ctime >= since,
+            (
+                Some(Self::Observed {
+                    identity: before, ..
+                }),
+                Self::Observed { identity, .. },
+            ) if ignore_child_edits => before != identity,
+            _ => old != Some(self),
+        }
+    }
 }
 
 // Native callbacks can start before watch() returns, or arrive long after
@@ -144,11 +166,7 @@ impl Live {
         let old = entries.insert(path.to_owned(), now);
         // Creating a file also changes its directory's ctime. Count the
         // child once, while still noticing directory replacement/removal.
-        if meta.is_dir() {
-            old.map(|s| (s.0, s.1)) != Some((now.0, now.1))
-        } else {
-            old != Some(now)
-        }
+        now.changed(old, meta.is_dir())
     }
 }
 
@@ -308,6 +326,13 @@ impl Registration {
 // Registration needs names only. Fetch file identity and change time only
 // on the catch-up worker, which actually compares those values.
 fn resource_paths(root: &Path, depth: usize) -> impl Iterator<Item = PathBuf> + '_ {
+    resource_walk(root, depth).filter_map(Result::ok)
+}
+
+fn resource_walk(
+    root: &Path,
+    depth: usize,
+) -> impl Iterator<Item = Result<PathBuf, walkdir::Error>> + '_ {
     WalkDir::new(root)
         .follow_root_links(false)
         .max_depth(depth)
@@ -315,9 +340,8 @@ fn resource_paths(root: &Path, depth: usize) -> impl Iterator<Item = PathBuf> + 
         .filter_entry(move |entry| {
             entry.depth() < 2 || project_for_resource_path(root, entry.path()).is_some()
         })
-        .filter_map(Result::ok)
-        .filter(|entry| entry.depth() >= 2)
-        .map(|entry| entry.into_path())
+        .filter(|entry| !matches!(entry, Ok(e) if e.depth() < 2))
+        .map(|entry| entry.map(walkdir::DirEntry::into_path))
 }
 
 fn reconcile(
@@ -325,9 +349,11 @@ fn reconcile(
     source: &Native,
     ready: &mpsc::Receiver<()>,
     since: Duration,
-    mut namespaces: BTreeSet<PathBuf>,
+    namespaces: BTreeSet<PathBuf>,
 ) {
-    let mut previous = None::<BTreeMap<_, _>>;
+    let initial = Stamp::Namespace((since.as_secs() as i64, since.subsec_nanos() as i64));
+    let mut previous: BTreeMap<_, _> = namespaces.into_iter().map(|p| (p, initial)).collect();
+    let mut first = true;
     loop {
         // Always compare once *after* registration so an edit between the
         // last scan and the native subscription cannot fall into a gap.
@@ -341,48 +367,56 @@ fn reconcile(
         }
         let mut changed = BTreeSet::new();
         let mut current = BTreeMap::new();
-        for path in resource_paths(root, usize::MAX) {
+        let mut unreadable = BTreeSet::new();
+        for entry in resource_walk(root, usize::MAX) {
             if source.events.is_closed() {
                 return;
             }
-            let meta = match std::fs::symlink_metadata(&path) {
-                Ok(meta) => meta,
+            let path = match entry {
+                Ok(path) => path,
                 Err(error) => {
-                    // Enumeration alone can see a name we cannot stat. A
-                    // permission error is not evidence of a startup deletion.
-                    if error.kind() != std::io::ErrorKind::NotFound {
-                        namespaces.remove(&path);
-                    }
+                    unreadable.insert(error.path().unwrap_or(root).to_owned());
                     continue;
                 }
             };
-            let ctime = (meta.ctime(), meta.ctime_nsec());
-            let stamp = stamp(&meta);
-            // ctime includes atomic replacements, including files whose
-            // mtime was preserved. A deletion changes its parent directory.
-            let updated = match &previous {
-                Some(old) => old.get(&path) != Some(&stamp),
-                None => ctime >= (since.as_secs() as i64, since.subsec_nanos() as i64),
-            };
-            if updated {
-                changed.insert(path.clone());
+            let old = previous.remove(&path);
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    let now = stamp(&meta);
+                    // The first scan uses ctime to include atomic replacements
+                    // without publishing every file that predates registration.
+                    if now.changed(old.or(first.then_some(initial)), false) {
+                        changed.insert(path.clone());
+                    }
+                    current.insert(path, now);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if old.is_some() {
+                        changed.insert(path);
+                    }
+                }
+                Err(_) => {
+                    if let Some(old) = old {
+                        current.insert(path, old);
+                    }
+                }
             }
-            current.insert(path, stamp);
         }
-        if let Some(old) = previous {
-            changed.extend(old.into_keys().filter(|p| !current.contains_key(p)));
-        } else {
-            changed.extend(
-                std::mem::take(&mut namespaces)
-                    .into_iter()
-                    .filter(|p| !current.contains_key(p)),
-            );
+        for (path, old) in previous {
+            // A failed walk cannot confirm a deletion. Keep the observation
+            // for the next scan or live sweep without following new symlinks.
+            if !unreadable.is_empty() && path.ancestors().any(|p| unreadable.contains(p)) {
+                current.insert(path, old);
+            } else {
+                changed.insert(path);
+            }
         }
         source.publish(changed, &mut current, bound);
         if bound {
             return;
         }
-        previous = Some(current);
+        previous = current;
+        first = false;
     }
 }
 
@@ -638,6 +672,41 @@ mod tests {
             resource_paths(root, usize::MAX).collect::<BTreeSet<_>>(),
             BTreeSet::from([commands, settings, nested, file])
         );
+    }
+
+    #[test]
+    fn unreadable_namespace_survives_handoff_until_deletion_is_confirmed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for mode in [0o400, 0o300] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let home = root.join("project-1");
+            let path = home.join("settings.json");
+            std::fs::create_dir(&home).unwrap();
+            std::fs::write(&path, "{}").unwrap();
+            let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let namespaces = resource_paths(root, 2).collect();
+            // Deny either metadata lookup or directory listing at handoff.
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(mode)).unwrap();
+            let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let source = Native::new(root, events);
+            let (send, ready) = mpsc::channel();
+            send.send(()).unwrap();
+            reconcile(root, &source, &ready, since, namespaces);
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(rx.try_recv().is_err());
+            let mut sweep = Sweep::new(root);
+            if mode == 0o300 {
+                sweep.tick(&source);
+                assert!(rx.try_recv().is_err());
+            }
+            std::fs::remove_file(&path).unwrap();
+            sweep.tick(&source);
+            assert_eq!(rx.try_recv().unwrap().unwrap().paths, vec![path]);
+            sweep.tick(&source);
+            assert!(rx.try_recv().is_err());
+        }
     }
 
     #[test]
