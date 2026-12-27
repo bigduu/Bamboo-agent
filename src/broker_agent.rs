@@ -103,6 +103,30 @@ pub struct BrokerAgentArgs {
     pub tls_ca_cert: Option<String>,
 }
 
+/// The spec owns the bus. CLI trust may supplement an older spec only
+/// when it addresses that same broker.
+fn resolve_bus(
+    spec: Option<&bamboo_subagent::BusEndpoint>,
+    endpoint: &str,
+    token: &str,
+    ca: Option<&str>,
+) -> Result<bamboo_subagent::BusEndpoint, String> {
+    let mut bus = spec
+        .cloned()
+        .unwrap_or_else(|| bamboo_subagent::BusEndpoint {
+            endpoint: endpoint.to_owned(),
+            token: token.to_owned(),
+            tls_ca_cert: None,
+        });
+    if let Some(path) = ca {
+        if bus.endpoint != endpoint || bus.tls_ca_cert.as_deref().is_some_and(|p| p != path) {
+            return Err("broker-agent: --tls-ca-cert conflicts with provisioned bus".into());
+        }
+        bus.tls_ca_cert = Some(path.to_owned());
+    }
+    Ok(bus)
+}
+
 /// Connect to the broker and serve until the connection drops or a graceful
 /// stop signal (SIGTERM/ctrl_c) has been received and in-flight work drained.
 pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
@@ -123,17 +147,6 @@ pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
     // stops pulling new work, finishes + replies to the in-flight Ask/Task/Run,
     // and returns — instead of the process dying mid-answer.
     let shutdown = install_shutdown_signal();
-
-    // #48: an explicit CA cert to trust for a self-signed `wss://` broker,
-    // instead of the OS native root store. Built once and shared (as an `Arc`)
-    // across the worker's inbound subscription and fixed control/event uplinks.
-    let tls_config = match &args.tls_ca_cert {
-        Some(path) => Some(Arc::new(
-            bamboo_broker::client_config_trusting_cert(std::path::Path::new(path))
-                .map_err(|e| format!("broker-agent: --tls-ca-cert '{path}': {e}"))?,
-        )),
-        None => None,
-    };
 
     // Parent-shipped bootstrap: read the authoritative ProvisionSpec the
     // orchestrator resolved (identity, bus, model, creds, MCP) — from an uploaded
@@ -156,6 +169,18 @@ pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
     } else {
         None
     };
+    let bus = resolve_bus(
+        piped_spec.as_ref().and_then(|s| s.bus.as_ref()),
+        &args.broker,
+        &args.token,
+        args.tls_ca_cert.as_deref(),
+    )?;
+    let tls_config = bamboo_broker::BrokerTarget::new(&bus.endpoint, bus.tls_ca_cert.as_deref())
+        .tls_config()
+        .await
+        .map_err(|e| format!("broker-agent: {e}"))?
+        .map(Arc::new);
+
     if let Some(mut spec) = piped_spec {
         if spec.storage_dir.is_none() {
             spec.storage_dir = Some(
@@ -173,11 +198,10 @@ pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
             session_id: spec.identity.child_id.clone(),
             role: Some(spec.identity.role.clone()),
         };
-        // The spec's bus is authoritative when present; fall back to the CLI flags.
-        let (endpoint, token) = match &spec.bus {
-            Some(bus) => (bus.endpoint.clone(), bus.token.clone()),
-            None => (args.broker.clone(), args.token.clone()),
-        };
+        // The worker-side proxy uses this same trust only for the same broker.
+        let endpoint = bus.endpoint.clone();
+        let token = bus.token.clone();
+        spec.bus = Some(bus);
         tracing::info!(id = %me.session_id, broker = %endpoint, "broker-agent serving from piped spec");
         let executor: Arc<dyn bamboo_subagent::ChildExecutor> = match spec.executor {
             ExecutorSpec::Echo => Arc::new(EchoExecutor),
@@ -330,7 +354,8 @@ pub async fn run(args: BrokerAgentArgs) -> Result<(), String> {
         .map_err(|e| format!("broker-agent (echo) failed: {e}"));
     }
 
-    let spec = build_spec(&args)?;
+    let mut spec = build_spec(&args)?;
+    spec.bus = Some(bus);
     let isolated = args
         .scoped_worker
         .then(|| std::env::var_os("BAMBOO_WORKER_ISOLATED_CHECKOUT"))
@@ -556,6 +581,21 @@ fn parse_model(s: &str) -> Result<Option<ModelRefSpec>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broker_ca_respects_authoritative_spec_and_legacy_cli() {
+        let url = "wss://broker:9600";
+        let old: bamboo_subagent::BusEndpoint =
+            serde_json::from_value(serde_json::json!({"endpoint":url,"token":"spec"})).unwrap();
+        let ca = Some("/node/root.pem");
+        let bus = resolve_bus(Some(&old), url, "cli", ca).unwrap();
+        assert_eq!(bus.token, "spec");
+        assert_eq!(bus.tls_ca_cert.as_deref(), ca);
+        assert_eq!(resolve_bus(Some(&bus), url, "cli", None).unwrap(), bus);
+        assert_eq!(resolve_bus(Some(&bus), url, "cli", ca).unwrap(), bus);
+        assert!(resolve_bus(Some(&old), "wss://other", "cli", ca).is_err());
+        assert!(resolve_bus(Some(&bus), url, "cli", Some("different")).is_err());
+    }
 
     #[test]
     fn parse_model_handles_provider_pair_and_bare() {

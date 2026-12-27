@@ -245,6 +245,7 @@ async fn fixture() {
         credential_ref: None,
     });
     spec.bus = Some(BusEndpoint {
+        tls_ca_cert: None,
         endpoint: url.clone(),
         token: WORKER.into(),
     });

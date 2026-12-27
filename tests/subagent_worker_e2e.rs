@@ -297,6 +297,7 @@ async fn real_bamboo_bus_worker_exits_after_true_idle_timeout_and_leaves_presenc
         dir.path().join("fabric").to_string_lossy().into_owned(),
     );
     spec.bus = Some(BusEndpoint {
+        tls_ca_cert: None,
         endpoint,
         token: token.into(),
     });

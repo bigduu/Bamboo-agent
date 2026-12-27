@@ -503,6 +503,7 @@ pub(super) fn build_root_tools(
                 tools_with_control,
                 Arc::new(
                     crate::tools::AskAgentTool::new(b.endpoint.clone(), b.token.clone())
+                        .with_tls_ca_cert(b.tls_ca_cert.clone())
                         .with_deployments(fabric_deployer.registry(), session_store.clone())
                         .with_messenger(session_messenger),
                 ),
@@ -522,6 +523,7 @@ pub(super) fn build_root_tools(
                             fabric_deployer.registry(),
                             config.clone(),
                         )
+                        .with_tls_ca_cert(b.tls_ca_cert)
                         .with_actor_store(session_store)
                         .with_child_port(adapter),
                     ),

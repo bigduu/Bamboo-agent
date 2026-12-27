@@ -8026,6 +8026,7 @@ for line in sys.stdin:
     #[test]
     fn preserve_runtime_broker_keeps_legacy_injected_broker() {
         let broker = bamboo_config::BrokerClientConfig {
+            tls_ca_cert: None,
             endpoint: "ws://127.0.0.1:41001".to_string(),
             token: "legacy-fixture".to_string(),
             token_encrypted: None,
@@ -8045,6 +8046,7 @@ for line in sys.stdin:
     #[test]
     fn preserve_runtime_broker_keeps_explicit_broker() {
         let previous_broker = bamboo_config::BrokerClientConfig {
+            tls_ca_cert: None,
             endpoint: "ws://127.0.0.1:41001".to_string(),
             token: "previous".to_string(),
             token_encrypted: None,
@@ -8052,6 +8054,7 @@ for line in sys.stdin:
             configured: false,
         };
         let explicit_broker = bamboo_config::BrokerClientConfig {
+            tls_ca_cert: None,
             endpoint: "wss://broker.example.test".to_string(),
             token: "explicit".to_string(),
             token_encrypted: None,

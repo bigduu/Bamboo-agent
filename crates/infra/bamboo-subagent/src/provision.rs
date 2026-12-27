@@ -314,6 +314,9 @@ impl Capabilities {
 /// The mailbox bus an actor dials home to (the unified transport).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BusEndpoint {
+    /// PEM trust roots on the machine running the worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ca_cert: Option<String>,
     /// Broker WebSocket endpoint, e.g. `ws://127.0.0.1:9600`.
     pub endpoint: String,
     /// Bearer token presented in the broker handshake.
