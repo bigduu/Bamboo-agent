@@ -46,7 +46,8 @@ function parse(branch, message) {
 function matches(dev, rows, batch, reserved = false) {
   return batch.dev === dev && batch.members.every(({ number, head, checks }, i) => {
     const row = reserved ? rows.find(p => p.number === number) : rows[i];
-    return row?.number === number && row.head === head && row.missingGate && row.fullChecks &&
+    return row?.number === number && row.head === head && row.fullChecks &&
+      (row.missingGate || (row.integrationOnly && row.action === "sync" && row.requestId)) &&
       (!batch.requests || row.requestId === batch.requests[i]) &&
       (!checks || row.fullChecks === checks) && ["admit", "sync"].includes(row.action);
   });

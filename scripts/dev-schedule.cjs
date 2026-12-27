@@ -100,6 +100,13 @@ function compatible(read, dev, members) {
   }
 }
 
+function sameAcceptance(pr, dev, member) {
+  if (!pr.grant) return pr.missingGate;
+  const prior = /^dev-queue\/([1-9]\d*)\/([a-f0-9]{40})\/[1-9]\d*\/([1-9]\d*)\/([1-9]\d*)$/.exec(pr.grant);
+  return prior && prior[1] === String(pr.number) && prior[2] !== dev &&
+    prior[3] === String(member.runId) && prior[4] === String(member.attempt);
+}
+
 function authorized(api, env = {}) {
   const objects = new Map();
   const preflight = new Map();
@@ -140,23 +147,25 @@ function authorized(api, env = {}) {
       }
       for (const pr of prs) {
         pr.requestId = requests.get(key(pr))?.id;
-        if (!pr.requestId || !pr.missingGate || !["BEHIND", "BLOCKED"].includes(pr.mergeState)) continue;
         const behind = pr.mergeState === "BEHIND";
+        if (!pr.requestId || !(pr.missingGate || (behind && pr.grant)) || !(behind || pr.mergeState === "BLOCKED")) continue;
         if (!pr.fullChecks) {
           if (behind) incompatible.set(key(pr), syncReason);
           continue;
         }
-        const id = JSON.stringify([dev, key(pr), pr.branch, pr.requestId, pr.fullChecks, behind]);
+        const id = JSON.stringify([dev, key(pr), pr.branch, pr.requestId, pr.fullChecks, pr.grant, behind]);
         if (!preflight.has(id)) {
           try {
             const members = batches.memberRuns(get, [pr], [pr]);
-            preflight.set(id, !behind || (compatible(get, dev, [pr]) && batches.availableRefresh(get, dev, pr, prs, members)));
+            preflight.set(id, !behind || (sameAcceptance(pr, dev, members[0]) &&
+              compatible(get, dev, [pr]) && batches.availableRefresh(get, dev, pr, prs, members)));
           } catch (error) {
             if (!(error instanceof assert.AssertionError)) throw error;
             preflight.set(id, false);
           }
         }
         if (!preflight.get(id)) incompatible.set(key(pr), behind ? syncReason : "ambiguous or incomplete member CI");
+        else if (behind && pr.grant) pr.integrationOnly = true;
       }
     }
     return { dev, prs, server: { now, requests, failed, pending, incompatible } };
@@ -185,7 +194,7 @@ function order(dev, rows, { now, requests, failed, pending, incompatible }) {
       }
     } else if (!requests.has(pin)) skip("no current request for this head");
     else if (row.action === "sync" && row.grant) {
-      skip(syncReason);
+      if (!row.integrationOnly) skip(syncReason);
       continue;
     } else if (row.action === "hold" || row.action === "validating" || (row.action === "sync" && !row.missingGate)) {
       skip("waiting for review or checks without a reservation");

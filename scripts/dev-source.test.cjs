@@ -42,6 +42,7 @@ function fixture(open = false) {
     'actions/runs/21/jobs?filter=latest&per_page=100&page=1': { total_count: jobs.length, jobs },
   }
   const api = {
+    actions: false,
     read(route) {
       if (route.startsWith('contents/.github/workflows/') && route.endsWith('?ref=' + source)) {
         return { encoding: 'base64', content: readFileSync(route.split('?')[0].slice(9), 'base64') }
@@ -281,4 +282,44 @@ test('release tracking follows the tested integration PR and its frozen batch me
 test('release tracking verifies all five scheduled members and a disjoint single replay', () => {
   checkBatchTracking([41, 42, 43, 44, 45])
   checkBatchTracking([41])
+})
+
+test('the Actions merge reader needs no administration fields and still checks protected dev, apps and reviews', () => {
+  function setup() {
+    const x = fixture(true)
+    const branch = x.routes['branches/dev']
+    branch.commit.sha = dev
+    branch.protection = { required_status_checks: {
+      checks: names.slice(1).map(context => ({ context, app_id: 15368 })),
+    } }
+    const { review } = x.api
+    delete x.api.review
+    x.api.actions = true
+    x.api.graphql = (query, number) => {
+      assert.doesNotMatch(query, /branchProtectionRule/)
+      assert.match(query, /reviewThreads/)
+      const data = review(number)
+      delete data.ref.branchProtectionRule
+      return { data: { repository: data } }
+    }
+    return x
+  }
+  assert.deepEqual(verifyCandidate(candidate, setup().api), proof)
+  for (const change of [
+    x => x.routes['branches/dev'].protected = false,
+    x => x.routes['branches/dev'].commit.sha = tip,
+    x => x.routes['branches/dev'].protection.required_status_checks.checks[0].app_id = 99,
+    x => x.routes['branches/dev'].protection.required_status_checks.checks.pop(),
+    x => x.routes['rules/branches/dev'][1].parameters.strict_required_status_checks_policy = false,
+    x => x.routes['rules/branches/dev'][1].parameters.required_status_checks.pop(),
+    x => x.routes['rules/branches/dev'][1].parameters.required_status_checks[0].integration_id = 42,
+    x => x.routes['rules/branches/dev'][0].parameters.required_review_thread_resolution = false,
+    x => x.threads.nodes[0].isResolved = false,
+    x => x.threads.pageInfo.hasNextPage = true,
+    x => x.api.graphql = () => ({ errors: [{ message: 'Resource not accessible by integration' }] }),
+  ]) {
+    const x = setup()
+    change(x)
+    assert.throws(() => verifyCandidate(candidate, x.api))
+  }
 })

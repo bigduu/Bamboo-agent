@@ -92,4 +92,24 @@ module.exports = ({ automatedQueue, run, dev }) => {
     assert.match(x.wake(), /Merged #1/);
     assert.deepEqual(x.writes.map(w => w.route), ["grant", "merge"]);
   });
+
+  test("an earlier dev grant never lands a member but its unchanged CI can enter a fresh integration", () => {
+    const x = automatedQueue();
+    const first = x.nodes[0];
+    const old = "e".repeat(40);
+    const gate = {
+      name: "Dev queue", status: "COMPLETED", conclusion: "SUCCESS", completedAt: x.times(1),
+      checkSuite: { app: { databaseId: 15368 } },
+      externalId: "dev-queue/1/" + old + "/123/" + x.runs[0].id + "/1",
+    };
+    first.commits.nodes[0].commit.statusCheckRollup.contexts.nodes.push(gate);
+    assert.throws(() => run(["--admit", "1", first.headRefOid, dev], x.api, x.admission));
+    assert.match(x.wake(), /Opened batch #6/);
+    assert.deepEqual(x.writes[1].parents, [dev, ...x.members.map(m => m.head)]);
+    gate.externalId = gate.externalId.replace(/1$/, "2");
+    assert.throws(() => run(x.admit, x.api, x.admission));
+    gate.externalId = gate.externalId.replace(/2$/, "1");
+    assert.match(x.wake(), /Merged #6/);
+    assert.deepEqual(x.writes.filter(w => w.route === "merge" || w.route === "grant").map(w => w.sha), [x.head, x.head]);
+  });
 };
