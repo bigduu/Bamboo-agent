@@ -5,6 +5,7 @@
 //! - Errors present → keep error/warning lines with context, drop notes/help/info noise
 //! - Group by severity: errors first, then warnings
 
+use super::rebuild_json;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -1072,33 +1073,6 @@ fn try_terraform_compress(
 
     let (capped, _) = filters::cap_lines(&result, MAX_COMPRESSED_LINES);
     Some(rebuild_json(original, &capped, ""))
-}
-
-// ── JSON Rebuild Helper ─────────────────────────────────────────────────────
-
-fn rebuild_json(
-    original: &serde_json::Value,
-    new_stdout: &str,
-    new_stderr: &str,
-) -> CompressionResult {
-    let mut obj = original.clone();
-    if let Some(map) = obj.as_object_mut() {
-        map.insert(
-            "stdout".to_string(),
-            serde_json::Value::String(new_stdout.to_string()),
-        );
-        map.insert(
-            "stderr".to_string(),
-            serde_json::Value::String(new_stderr.to_string()),
-        );
-    }
-
-    let compressed = serde_json::to_string(&obj).unwrap_or_else(|_| new_stdout.to_string());
-
-    CompressionResult {
-        compressed,
-        was_compressed: true,
-    }
 }
 
 /// Fallback for non-JSON build output.

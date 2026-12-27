@@ -5,6 +5,7 @@
 //! - Drop progress bars, download indicators, tree output
 //! - Keep warnings and audit notices
 
+use super::rebuild_json;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -625,31 +626,6 @@ fn compress_dotnet_restore(
 
     let (capped, _) = filters::cap_lines(&result, MAX_OUTPUT_LINES);
     Some(rebuild_json(original, &capped, ""))
-}
-
-fn rebuild_json(
-    original: &serde_json::Value,
-    new_stdout: &str,
-    new_stderr: &str,
-) -> CompressionResult {
-    let mut obj = original.clone();
-    if let Some(map) = obj.as_object_mut() {
-        map.insert(
-            "stdout".to_string(),
-            serde_json::Value::String(new_stdout.to_string()),
-        );
-        map.insert(
-            "stderr".to_string(),
-            serde_json::Value::String(new_stderr.to_string()),
-        );
-    }
-
-    let compressed = serde_json::to_string(&obj).unwrap_or_else(|_| new_stdout.to_string());
-
-    CompressionResult {
-        compressed,
-        was_compressed: true,
-    }
 }
 
 fn compress_plain_package_text(text: &str) -> CompressionResult {

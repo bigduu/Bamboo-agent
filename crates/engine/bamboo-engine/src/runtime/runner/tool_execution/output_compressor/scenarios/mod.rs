@@ -9,6 +9,33 @@ pub(crate) mod grep_results;
 pub(crate) mod read_code;
 pub(crate) mod web_fetch;
 
+use super::CompressionResult;
+
+fn rebuild_json(
+    original: &serde_json::Value,
+    new_stdout: &str,
+    new_stderr: &str,
+) -> CompressionResult {
+    let mut obj = original.clone();
+    if let Some(map) = obj.as_object_mut() {
+        map.insert(
+            "stdout".to_string(),
+            serde_json::Value::String(new_stdout.to_string()),
+        );
+        map.insert(
+            "stderr".to_string(),
+            serde_json::Value::String(new_stderr.to_string()),
+        );
+    }
+
+    let compressed = serde_json::to_string(&obj).unwrap_or_else(|_| new_stdout.to_string());
+
+    CompressionResult {
+        compressed,
+        was_compressed: true,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
