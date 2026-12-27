@@ -3,7 +3,7 @@ use actix_web::{
     dev::{HttpServiceFactory, ServiceRequest, ServiceResponse},
     http::{Method, StatusCode},
     middleware::{from_fn, Next},
-    web, Error, Scope,
+    web, Error,
 };
 
 use crate::handlers::llm_compat::{activation, forward_headers};
@@ -41,8 +41,9 @@ async fn selected_access_errors<B: MessageBody + 'static>(
     Ok(ServiceResponse::new(request, response).map_into_right_body())
 }
 
-fn provider_scope(scope: Scope) -> impl HttpServiceFactory {
-    scope
+fn provider_scope(prefix: &str, routes: fn(&mut web::ServiceConfig)) -> impl HttpServiceFactory {
+    web::scope(prefix)
+        .configure(routes)
         .wrap(from_fn(forward_headers::forward))
         .wrap(from_fn(settings::enforce_access_password_middleware))
         .wrap(from_fn(selected_access_errors))
@@ -54,39 +55,15 @@ fn provider_scope(scope: Scope) -> impl HttpServiceFactory {
 /// and Gemini (/gemini/v1beta/*), making it easier to configure OpenAI clients with a base URL
 /// like `http://localhost:9562/openai`.
 pub fn openai_prefixed_routes(cfg: &mut web::ServiceConfig) {
-    cfg.service(provider_scope(
-        web::scope("/openai/v1")
-            .route(
-                "/chat/completions",
-                web::post().to(openai::chat_completions),
-            )
-            .route("/responses", web::post().to(openai::responses_create))
-            .route("/models", web::get().to(openai::get_models)),
-    ));
+    cfg.service(provider_scope("/openai/v1", openai::config));
 }
 
 /// Configure Anthropic API routes (/anthropic/v1/*)
 pub fn anthropic_routes(cfg: &mut web::ServiceConfig) {
-    cfg.service(provider_scope(
-        web::scope("/anthropic/v1")
-            .route("/messages", web::post().to(anthropic::messages))
-            .route("/complete", web::post().to(anthropic::complete))
-            .route("/models", web::get().to(anthropic::get_models)),
-    ));
+    cfg.service(provider_scope("/anthropic/v1", anthropic::config));
 }
 
 /// Configure Gemini API routes (/gemini/v1beta/*)
 pub fn gemini_routes(cfg: &mut web::ServiceConfig) {
-    cfg.service(provider_scope(
-        web::scope("/gemini/v1beta")
-            .route("/models", web::get().to(gemini::list_models))
-            .route(
-                "/models/{model}:generateContent",
-                web::post().to(gemini::generate_content),
-            )
-            .route(
-                "/models/{model}:streamGenerateContent",
-                web::post().to(gemini::stream_generate_content),
-            ),
-    ));
+    cfg.service(provider_scope("/gemini/v1beta", gemini::config));
 }
