@@ -817,7 +817,11 @@ fn compact_review_only_asks_for_the_missing_assignment_before_waiting() {
     assert!(initial.supplies_report_hint());
     assert!(initial.hint().contains("[owner]") && initial.hint().contains("[review]"));
     dispatch(&mut parent, "owner", "author", false);
-    let missing = Review::current(&parent).unwrap().unwrap().hint();
+    let live = Review::current(&parent).unwrap().unwrap();
+    assert!(live.active_assignment("author", "[owner] assignment", false));
+    assert!(!live.active_assignment("critic", "[owner] assignment", false));
+    assert!(!live.active_assignment("author", "[review] assignment", false));
+    let missing = live.hint();
     assert!(missing.contains("[review]"));
     assert!(!missing.contains("[owner]") && !missing.contains("Wait for target"));
     assert!(!Review::current(&root())
@@ -923,6 +927,11 @@ fn failed_followup_needs_one_queued_retry_of_the_same_input_and_a_fresh_frame() 
     let b = notify(&mut root, "critic", 'b', None, None);
     assert!(!Review::current(&root).unwrap().unwrap().finished());
     dispatch(&mut root, "followup", "author", true);
+    let pending = Review::current(&root).unwrap().unwrap();
+    assert!(pending.active_assignment("author", "[followup] assignment", true));
+    assert!(!pending.active_assignment("critic", "[followup] assignment", true));
+    assert!(!pending.active_assignment("author", "[followup] assignment", false));
+    assert!(!pending.active_assignment("author", "[owner] assignment", false));
     for mode in [
         "exact",
         "actor",

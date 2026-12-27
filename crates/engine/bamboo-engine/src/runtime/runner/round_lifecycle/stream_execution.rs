@@ -3105,6 +3105,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             output_plan,
             required_tool,
             RoundToolDispatch {
+                host_read: false,
                 desktop_error: None,
                 reads: Vec::new(),
                 mode: loading_mode,

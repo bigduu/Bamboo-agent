@@ -431,6 +431,8 @@ pub(crate) async fn request_tool_schemas_for_session(
 }
 
 pub(super) struct RoundToolDispatch {
+    /// Chosen by this activation, never derived from a provider call ID.
+    pub host_read: bool,
     /// A completed provider response can fail to bind to an earlier desktop launch.
     pub desktop_error: Option<AgentError>,
     pub reads: Vec<Arc<bamboo_tools::tools::read::PreparedRead>>,

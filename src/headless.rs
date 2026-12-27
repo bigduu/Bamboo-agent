@@ -390,6 +390,19 @@ async fn execute(
             return Err("run cancelled before execution".into());
         }
         let owns_host = state.is_none();
+        let builtin_team = owns_host
+            && args.session.is_none()
+            && args.project_id.is_none()
+            && args.skill_mode.is_none()
+            && args.protect_workspace_originals.is_none()
+            && bamboo_engine::session_app::child_session::builtin_read_team(&args.prompt);
+        // Initialize the bundled tokenizer concurrently with storage, skills
+        // and local service setup. The ordinary first count shares its OnceLock.
+        let _preload = builtin_team.then(|| {
+            tokio::task::spawn_blocking(
+                bamboo_engine::session_app::child_session::prepare_read_team,
+            )
+        });
         let state = match state {
             Some(state) => state,
             None => web::Data::new(
@@ -402,6 +415,7 @@ async fn execute(
             args,
             state.clone(),
             owns_host,
+            builtin_team,
             output,
             &mut terminal,
             control,
@@ -471,6 +485,7 @@ async fn run_session(
     args: HeadlessArgs,
     state: web::Data<AppState>,
     owns_host: bool,
+    builtin_team: bool,
     output: OutputMode,
     terminal: &mut StreamResult,
     control: &RunControl,
@@ -849,12 +864,6 @@ async fn run_session(
         }
     }
 
-    let builtin_team = owns_host
-        && args.session.is_none()
-        && requested_project.is_none()
-        && args.skill_mode.is_none()
-        && args.protect_workspace_originals.is_none()
-        && bamboo_engine::session_app::child_session::builtin_read_team(&args.prompt);
     if owns_host {
         let budget = admission_deadline.map_or(Duration::from_secs(10), |d| {
             d.remaining().min(Duration::from_secs(10))

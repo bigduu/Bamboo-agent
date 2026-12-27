@@ -152,6 +152,7 @@ pub(super) async fn execute(
     event_tx: &tokio::sync::mpsc::Sender<bamboo_agent_core::AgentEvent>,
     cancel_token: &tokio_util::sync::CancellationToken,
     tools: &[bamboo_agent_core::tools::ToolSchema],
+    first_read: Option<&Arc<dyn bamboo_agent_core::tools::ToolExecutor>>,
     progress: Option<&str>,
     memory: Option<crate::runtime::runner::round_lifecycle::PromptMemoryExposureFrame<'_>>,
     recovery: Option<crate::runtime::runner::round_lifecycle::RoundRecoveryPolicy<'_>>,
@@ -166,6 +167,23 @@ pub(super) async fn execute(
             return Err(AgentError::Cancelled);
         }
         refresh(session, state, config, llm).await?;
+        if let Some(executor) = first_read {
+            if let Some(output) = super::team_check::host_read(
+                session,
+                config,
+                executor.as_ref(),
+                tools,
+                llm.as_ref(),
+                &state.model_name,
+            )
+            .await
+            {
+                if cancel_token.is_cancelled() {
+                    return Err(AgentError::Cancelled);
+                }
+                return Ok(output);
+            }
+        }
         let launch = desktop
             .as_mut()
             .zip(memory)

@@ -303,8 +303,46 @@ impl Review {
         self.reviewed() && (self.plan.followup.is_empty() || self.steps[2].source.is_some())
     }
 
+    /// A running chat is only eligible for its own stage. An admitted
+    /// follow-up must reference the same actor after both validated replies.
+    pub(super) fn active_assignment(&self, actor: &str, task: &str, follow: bool) -> bool {
+        self.plan.index(task).is_some_and(|i| {
+            self.compact_reports
+                && !self.inconsistent
+                && !self.failed_followup
+                && follow == (i == 2)
+                && self.steps[i].actor.as_deref() == Some(actor)
+                && self.steps[i].source.is_none()
+                && (!follow || (self.reviewed() && self.steps[0].actor.as_deref() == Some(actor)))
+        })
+    }
+
     pub(crate) fn supplies_report_hint(&self) -> bool {
         self.compact_reports
+    }
+
+    pub(crate) fn dispatch_hint(&self, session: &Session) -> String {
+        let [owner, review, follow] = &self.steps;
+        if !self.compact_reports || self.failed_followup {
+            return self.hint();
+        }
+        if self.reviewed() && !self.plan.followup.is_empty() && follow.actor.is_none() {
+            if let (Some(actor), Some(names)) = (
+                owner.actor.as_deref(),
+                super::delivery::dispatch_files(session, true),
+            ) {
+                return format!(
+                    "Team review status — both verified. Call SubAgent once now. target={actor}, message starts '[{}] {} '. Append just the requested operation. Owner retains earlier values. No role, other files, template or calculation. Host waits.",
+                    self.plan.followup, names[0]);
+            }
+        } else if owner.actor.is_none() && review.actor.is_none() {
+            if let Some(names) = super::delivery::dispatch_files(session, false) {
+                return format!(
+                    "Team review status — first round only. Call SubAgent twice in parallel now. Start messages with [{}] and [{}] respectively for primary and independent review. Assign one file each ({}, {}). Only message unless a profile is required. {READ_TASK}",
+                    self.plan.owner, self.plan.review, names[0], names[1]);
+            }
+        }
+        self.hint()
     }
 
     pub(crate) fn hint(&self) -> String {
@@ -317,7 +355,7 @@ impl Review {
             // Members receive the exact report prefix and grammar from their
             // own activated Read. Avoid repeating the entire protocol in each
             // chat and avoid a wait before a missing dispatch.
-            const TASK: &str = "Keep each message to the tag, exact path and extraction rule. Host handles the one-line format and wait. No plan, example, calculation or other step in this dispatch.";
+            const TASK: &str = "Use just the tag, one literal filename and a brief operation in the user's language. Host handles the Read path, report format and wait. No plan, data, later steps or examples.";
             match (&owner.actor, &review.actor) {
                 (None, None) => return format!("Team review status — first round only. Call SubAgent twice in parallel now. Start each message with its tag and a space: [{}] primary, [{}] independent reviewer. Only message, except requested profiles. {TASK}", plan.owner, plan.review),
                 (None, _) | (_, None) => {
@@ -325,7 +363,7 @@ impl Review {
                     return format!("Team review status — send only the missing SubAgent chat now. Begin message with [{missing}] and a space. Use only message unless a profile was requested. Omit target. {TASK}");
                 }
                 _ if self.reviewed() && !plan.followup.is_empty() && follow.actor.is_none() => {
-                    return format!("Team review status — both done. Send one SubAgent chat with only target={} and message beginning [{}] then a space. Omit role. {TASK}", owner.actor.as_deref().unwrap_or_default(), plan.followup);
+                    return format!("Team review status — both done. Call SubAgent now with only target={} and message starting '[{}] '. Owner retains prior values. Name only the new file. Omit role. {TASK}", owner.actor.as_deref().unwrap_or_default(), plan.followup);
                 }
                 _ => {}
             }
@@ -466,6 +504,12 @@ fn parallel_read_input(input: &str) -> bool {
             .any(|s| input.contains(s))
 }
 
+/// No session or prompt data is captured. Only immutable local tables
+/// that a compact dispatch will need can overlap the one-shot host boot.
+pub fn prepare_read_team() {
+    bamboo_compression::TiktokenTokenCounter::preload();
+}
+
 /// A fresh one-shot host can schedule first installs in the background
 /// when the first turn explicitly restricts the team to built-in file reads.
 /// This changes no tool policy. A plugin-dependent turn keeps normal readiness.
@@ -551,6 +595,22 @@ pub(crate) fn join_read_pair(
         }
     }
     seen == [true, true]
+}
+
+const READ_TASK: &str = "Write just the required tag if any, one literal filename, then the user's short extraction rule. No plan, path expansion, other files, example or reply template. Host supplies format and waits.";
+
+pub(crate) fn dispatch_hint(session: &Session) -> Option<String> {
+    let hint = report_hint(session)?;
+    let request = intent::request(session)?;
+    if !session.messages[request + 1..]
+        .iter()
+        .any(|m| m.role == Role::Tool)
+    {
+        if let Some(names) = super::delivery::dispatch_files(session, false) {
+            return Some(format!("Parallel Read. Call SubAgent twice now in one batch. One message for {} and one for {}. Only message unless a profile is requested. {READ_TASK}", names[0],names[1]));
+        }
+    }
+    Some(hint.to_owned())
 }
 
 pub(crate) fn report_hint(session: &Session) -> Option<&'static str> {

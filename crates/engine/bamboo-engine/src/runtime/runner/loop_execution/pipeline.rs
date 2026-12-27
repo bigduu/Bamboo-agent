@@ -3707,7 +3707,7 @@ async fn handle_tool_calls_path(
         }
     }
     let mut native_items = Some(stream_output.provider_transcript_items);
-    let assistant = assistant_with_visible_identity(
+    let mut assistant = assistant_with_visible_identity(
         Message::assistant_with_reasoning(
             stream_output.content,
             (!usable.is_empty()).then_some(usable),
@@ -3716,6 +3716,9 @@ async fn handle_tool_calls_path(
         .with_reasoning_signature(reasoning_signature),
         stream_output.visible_message,
     );
+    if tool_dispatch.host_read {
+        assistant.metadata = Some(serde_json::json!({"tool_origin":"host_first_read"}));
+    }
     let hosted_anchor = if native_items.iter().flatten().any(|item| {
         item.kind() == ProviderTranscriptItemKind::OpenAiToolSearchOutput
             && item.origin() == ProviderTranscriptOrigin::Provider
@@ -4752,7 +4755,7 @@ async fn run_pipeline_inner(
             && turn_counter == 0
             && !standalone_discovery
         {
-            crate::session_app::child_session::team_review::report_hint(session)
+            crate::session_app::child_session::team_review::dispatch_hint(session)
         } else {
             None
         };
@@ -4767,8 +4770,8 @@ async fn run_pipeline_inner(
             if pending_review.is_some() || report_hint.is_some() || protocol_hint.is_some() {
                 let parts = [
                     protocol_hint,
-                    pending_review.as_ref().map(|r| r.hint()),
-                    report_hint.map(str::to_owned),
+                    pending_review.as_ref().map(|r| r.dispatch_hint(session)),
+                    report_hint,
                     observation_progress_hint,
                 ];
                 Some(parts.into_iter().flatten().collect::<Vec<_>>().join("\n"))
@@ -5024,6 +5027,10 @@ async fn run_pipeline_inner(
             let llm_output = match boxed_for_debug(|| super::session_model::execute(
                 session, state, config, &mut llm, event_tx, cancel_token,
                 request_tools,
+                (ordinary && turn_counter == 0 && pending_observation.is_none()
+                    && report_retry.is_none() && !cancel_token.is_cancelled()
+                    && matches!(&team_check, Some(TeamCheck::NeedRead { repeat: false })))
+                    .then_some(&tools),
                 observation_progress_hint.as_deref(),
                 Some(
                     crate::runtime::runner::round_lifecycle::PromptMemoryExposureFrame {
@@ -5158,6 +5165,7 @@ async fn run_pipeline_inner(
                             match boxed_for_debug(|| super::session_model::execute(
                                 session, state, config, &mut llm, event_tx, cancel_token,
                                 &tool_schemas_after_recovery,
+                                None,
                                 observation_progress_hint.as_deref(),
                                 Some(
                                     crate::runtime::runner::round_lifecycle::PromptMemoryExposureFrame {
@@ -17157,6 +17165,7 @@ mod tests {
             &CancellationToken::new(),
             false,
             &super::RoundToolDispatch {
+                host_read: false,
                 desktop_error: None,
                 reads: early.completed,
                 mode: CapabilityLoadingMode::LegacyFullCatalog,
@@ -17218,6 +17227,7 @@ mod tests {
         let mut task = None;
         let cancel = CancellationToken::new();
         let dispatch = super::RoundToolDispatch {
+            host_read: false,
             desktop_error: None,
             reads: Vec::new(),
             mode: CapabilityLoadingMode::LegacyFullCatalog,
@@ -17331,6 +17341,7 @@ mod tests {
                 &cancel_token,
                 false,
                 &super::RoundToolDispatch {
+                    host_read: false,
                     desktop_error: None,
                     reads: Vec::new(),
                     mode: CapabilityLoadingMode::LegacyFullCatalog,
@@ -17650,6 +17661,7 @@ mod tests {
                 &cancel_token,
                 false,
                 &super::RoundToolDispatch {
+                    host_read: false,
                     desktop_error: None,
                     reads: Vec::new(),
                     mode: CapabilityLoadingMode::LegacyFullCatalog,

@@ -352,6 +352,90 @@ impl TeamCheck {
     }
 }
 
+/// The model's only action would be to copy one literal file_path. Return
+/// a tool intent, never a tool result. Rejoin the ordinary checkpoint, hooks,
+/// permission, execution and receipt pipeline without opening a model span.
+pub(super) async fn host_read(
+    session: &Session,
+    config: &AgentLoopConfig,
+    executor: &dyn bamboo_agent_core::tools::ToolExecutor,
+    schemas: &[ToolSchema],
+    llm: &dyn bamboo_llm::LLMProvider,
+    model: &str,
+) -> Option<super::super::round_lifecycle::RoundLlmExecutionOutput> {
+    use super::super::round_lifecycle as round;
+    use bamboo_agent_core::Tool;
+    let [schema] = schemas else {
+        return None;
+    };
+    if !config.compact_read_context
+        || config.run_budget.max_total_tokens.is_some()
+        || session.kind != bamboo_domain::SessionKind::Child
+        || session.parent_session_id.as_deref()? != session.root_session_id
+        || !session.allows_model_tool_execution("Read")
+        || round::required_tool_for_session(session).is_some()
+        || !executor
+            .exact_tool_owner("Read")?
+            .local_tool_is_native_builtin("Read")
+        || bamboo_domain::ChildContextBinding::from_session(session)
+            .ok()?
+            .is_some()
+        || bamboo_tools::tools::exec_command::ExecCommandScope::current()
+            .is_some_and(|scope| !scope.owns_live_root(&session.root_session_id))
+    {
+        return None;
+    }
+    let builtin = bamboo_tools::tools::read::ReadTool::new().to_schema();
+    if schema.schema_type != builtin.schema_type
+        || schema.function.name != builtin.function.name
+        || schema.function.description != builtin.function.description
+        || schema.function.parameters != builtin.function.parameters
+    {
+        return None;
+    }
+    let (mode, selection) = round::request_tool_policy(llm, model, None).await.ok()?;
+    if selection != Default::default() || llm.native_transcript_protocol(model).is_some() {
+        return None;
+    }
+    let selected = round::select_request_tool_schemas(session, schemas, &selection, mode).ok()?;
+    let wire = round::request_tool_schemas_for_loading_mode(session, &selected, mode, true);
+    if !matches!(&*wire, [s] if s.function.name == "Read") {
+        return None;
+    }
+    let parent = config
+        .storage
+        .as_ref()?
+        .load_session(&session.root_session_id)
+        .await
+        .ok()??;
+    let call = delivery::first_read(&parent, session).await?;
+    Some(round::RoundLlmExecutionOutput {
+        stream_output: crate::runtime::stream::handler::StreamHandlingOutput {
+            tool_calls: vec![call],
+            ..Default::default()
+        },
+        tool_dispatch: round::RoundToolDispatch {
+            host_read: true,
+            desktop_error: None,
+            reads: Vec::new(),
+            mode,
+            catalog: selected.into_owned(),
+            fallback_discovery: false,
+            selection,
+        },
+        restore: Default::default(),
+        standalone_supervisor_spawn: false,
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        attempt_usage: Default::default(),
+        terminal_validation_error: None,
+        output_limit_recovery: None,
+        can_resume_truncated_messages: false,
+        output_truncated: false,
+        host_gold_attempt: None,
+    })
+}
+
 /// Shrink only the provider-facing catalog for this turn. Honor disabled
 /// tools, explicit skill selections, and the executor's original schemas.
 /// Return true only for the built-in dispatch definition. This lets the

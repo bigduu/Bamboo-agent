@@ -53,7 +53,7 @@ pub use result_projection::{
     unavailable_child_result, MAX_CHILD_RESULT_BYTES, MAX_RECOVERABLE_RESULT_BYTES,
 };
 pub use shared_workspace::resolve_shared_child_workspace;
-pub use team_review::builtin_read_team;
+pub use team_review::{builtin_read_team, prepare_read_team};
 pub use terminal_wait::terminal_wait_observations;
 
 /// One idle assignment to an existing resident. Both the workspace and task

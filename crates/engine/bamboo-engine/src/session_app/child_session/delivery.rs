@@ -1,5 +1,6 @@
 //! Request-scoped compact Read reports. Shape, source and delivery are
 //! separate checks. Some explicit two-column operations also get a value check.
+mod first_read;
 mod tabular;
 use super::{
     result_projection::{read_path, SHORT_ANSWER_BYTES},
@@ -8,6 +9,7 @@ use super::{
 };
 use crate::session_app::child_completion_coordinator::admitted_outcome;
 use bamboo_domain::{Message, Role, Session, SessionMessageBody};
+pub(crate) use first_read::{dispatch_files, plan as first_read};
 use regex::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -68,7 +70,7 @@ fn local_request(parent: &Session) -> Option<&str> {
 }
 
 static PARTIAL_READ: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:第|前|后|末)\s*[0-9一二三四五六七八九十百千]+(?:\s*[-到至]\s*[0-9]+)?\s*[行页段]|\b(?:first|last|top|next)\s+\d+|\b(?:limit|offset|range|partial|sample|pages?)\b|\b(?:lines?|rows?)\s+\d+\b").unwrap()
+    Regex::new(r"(?i)(?:第|前|后|末)\s*[0-9一二两三四五六七八九十百千]+(?:\s*[-到至]\s*[0-9]+)?\s*[行页段]|\b(?:first|last|top|next)\s+\d+|\b(?:limit|offset|range|partial|sample|pages?)\b|\b(?:lines?|rows?)\s+\d+\b").unwrap()
 });
 
 pub(crate) fn requires_full_read(parent: &Session) -> bool {

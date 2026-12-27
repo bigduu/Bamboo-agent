@@ -431,3 +431,64 @@ async fn only_a_fresh_matching_launch_receipt_can_close_a_first_read_race() {
         !assigned_local_read(&earlier, &child, || async { panic!("not a fresh launch") }).await
     );
 }
+
+#[tokio::test]
+async fn first_read_requires_the_whole_fresh_assignment_and_a_regular_file() {
+    use super::super::{delivery::first_read, helpers::format_child_assignment};
+    let tmp = tempfile::tempdir().unwrap();
+    let work = tmp.path().canonicalize().unwrap();
+    let path = work.join("ledger.log");
+    let (mut root, mut member) = fixture("OLD");
+    root.set_workspace_path_meta(work.to_str().unwrap());
+    member.set_workspace_path_meta(work.to_str().unwrap());
+    let task = "Read ledger.log";
+    root.messages[0].content = "Use two agents in parallel via SubAgent, use only Read on local files, then wait. Do not read files yourself. Each must read ledger.log separately. Reply in one line DATA=<filename>.log:<result> with one integer.".into();
+    root.messages[1].tool_calls.as_mut().unwrap()[0]
+        .function
+        .arguments = json!({"message":task}).to_string();
+    member.messages.pop();
+    member
+        .metadata
+        .insert("responsibility".into(), "Audit".into());
+    member
+        .metadata
+        .insert("assignment_prompt".into(), task.into());
+    member
+        .metadata
+        .insert("spawned_by".into(), "SubAgent".into());
+    member.messages[0].content = format_child_assignment("West", "Audit", "worker", task);
+    member.set_host_run_id("run");
+    member.set_last_run_status("running");
+    assert!(first_read(&root, &member).await.is_none());
+    std::fs::create_dir(&path).unwrap();
+    assert!(first_read(&root, &member).await.is_none());
+    std::fs::remove_dir(&path).unwrap();
+    #[cfg(unix)]
+    {
+        let other = work.join("other.log");
+        std::fs::write(&other, b"x").unwrap();
+        std::os::unix::fs::symlink(&other, &path).unwrap();
+        assert!(first_read(&root, &member).await.is_none());
+        std::fs::remove_file(&path).unwrap();
+    }
+    std::fs::write(&path, b"1").unwrap();
+    let call = first_read(&root, &member).await.expect("authorized");
+    assert_eq!(call.function.name, "Read");
+    assert_eq!(
+        serde_json::from_str::<Value>(&call.function.arguments).unwrap(),
+        json!({"file_path":path})
+    );
+    let mut changed = root.clone();
+    changed.messages[0]
+        .content
+        .push_str(" Do not read ledger.log.");
+    assert!(first_read(&changed, &member).await.is_none());
+    let mut changed = root.clone();
+    changed.messages.pop();
+    assert!(first_read(&changed, &member).await.is_none());
+    let mut changed = member.clone();
+    changed.messages[0].content.push_str(" Edit.");
+    assert!(first_read(&root, &changed).await.is_none());
+    member.add_message(Message::user("Read ledger.log"));
+    assert!(first_read(&root, &member).await.is_none());
+}

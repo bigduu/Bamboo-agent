@@ -385,6 +385,7 @@ pub(crate) async fn publish_buffered_response(
     }
 }
 
+#[derive(Default)]
 pub struct StreamHandlingOutput {
     pub response_id: Option<String>,
     /// Stable identity shared by the safe realtime text and persisted message.
