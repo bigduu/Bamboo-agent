@@ -22,7 +22,9 @@ mod tests {
     use bamboo_llm::providers::common::tool_schema::sanitize_openai_function_parameters_schema;
     use serde_json::json;
 
-    use crate::tools::{GlobTool, GrepTool, ReadTool, SleepTool, ViewImageTool, WriteTool};
+    use crate::tools::{
+        GlobTool, GrepTool, ReadTool, SleepTool, UpdateGoalTool, ViewImageTool, WriteTool,
+    };
 
     fn anthropic_input_schema(
         tool: &dyn Tool,
@@ -64,6 +66,25 @@ mod tests {
         assert_eq!(
             anthropic_input_schema(tool, &generated).to_string(),
             anthropic_input_schema(tool, &previous).to_string()
+        );
+    }
+
+    #[test]
+    fn update_goal_schema_preserves_existing_parameter_contract() {
+        assert_unchanged(
+            &UpdateGoalTool,
+            json!({
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "enum": ["complete", "blocked"],
+                        "description": "Use `complete` for verified achievement of the full objective. Use `blocked` when all useful work depends on a specific missing input or external change."
+                    }
+                },
+                "required": ["status"],
+                "additionalProperties": false
+            }),
         );
     }
 
