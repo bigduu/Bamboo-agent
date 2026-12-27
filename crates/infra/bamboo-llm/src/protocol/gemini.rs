@@ -22,7 +22,9 @@
 //! }
 //! ```
 
-use crate::protocol::{FromProvider, ProtocolError, ProtocolResult, ToProvider};
+use crate::protocol::{
+    parse_data_url_base64, FromProvider, ProtocolError, ProtocolResult, ToProvider,
+};
 use bamboo_domain::{FunctionCall, ToolCall};
 use bamboo_domain::{FunctionSchema, ToolSchema};
 use bamboo_domain::{Message, Role};
@@ -777,33 +779,6 @@ fn image_url_to_gemini_part(url: &str) -> Option<GeminiPart> {
         function_call: None,
         function_response: None,
     })
-}
-
-pub(crate) fn parse_data_url_base64(url: &str) -> Option<(String, String)> {
-    let rest = url.strip_prefix("data:")?;
-    let (meta, data) = rest.split_once(',')?;
-    let data = data.trim();
-    if data.is_empty() {
-        return None;
-    }
-
-    let mut mime_type = "application/octet-stream";
-    let mut is_base64 = false;
-    for (idx, seg) in meta.split(';').enumerate() {
-        let segment = seg.trim();
-        if idx == 0 && !segment.is_empty() && !segment.eq_ignore_ascii_case("base64") {
-            mime_type = segment;
-        }
-        if segment.eq_ignore_ascii_case("base64") {
-            is_base64 = true;
-        }
-    }
-
-    if !is_base64 {
-        return None;
-    }
-
-    Some((mime_type.to_string(), data.to_string()))
 }
 
 fn inline_data_to_data_url(inline: &GeminiInlineData) -> Option<String> {
