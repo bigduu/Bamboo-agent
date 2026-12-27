@@ -954,6 +954,7 @@ impl AppState {
             session_inbox.clone(),
             session_activation_router.clone(),
         );
+        let official_plugins = Arc::new(crate::handlers::agent::plugin::OfficialPlugins::default());
         let (base_tools, native_tool_ceiling) = build_base_tools(
             config.clone(),
             permission_checker.clone(),
@@ -971,7 +972,9 @@ impl AppState {
             account_sink.clone(),
             workspace_resolver.clone(),
             tool_event_publisher.clone(),
-            memory_store.clone(),
+            memory_store
+                .clone()
+                .with_interactive_activation(official_plugins.clone()),
             session_messenger.clone(),
             agent_runners.clone(),
             session_activation_router.clone(),
@@ -1831,6 +1834,7 @@ impl AppState {
             child_adapter,
             app_data_dir: bamboo_home_dir,
             discussions,
+            official_plugins,
             memory_store,
             tool_event_publisher,
             tool_event_router,
