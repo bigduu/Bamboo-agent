@@ -717,60 +717,7 @@ fn agent_v1_routes(cfg: &mut web::ServiceConfig) {
             web::delete().to(agent::delete::handler),
         )
         .route("/health", web::get().to(agent::health::handler))
-        // Metrics routes (agent metrics)
-        .route(
-            "/agent/metrics/compression-threshold-sweep",
-            web::get().to(agent::metrics::compression_threshold_sweep),
-        )
-        .route(
-            "/metrics/compression-threshold-sweep",
-            web::get().to(agent::metrics::compression_threshold_sweep),
-        )
-        .route("/metrics/summary", web::get().to(agent::metrics::summary))
-        .route("/metrics/by-model", web::get().to(agent::metrics::by_model))
-        .route("/metrics/sessions", web::get().to(agent::metrics::sessions))
-        .route(
-            "/metrics/sessions/{session_id}",
-            web::get().to(agent::metrics::session_detail),
-        )
-        .route("/metrics/daily", web::get().to(agent::metrics::daily))
-        .route(
-            "/metrics/usage-breakdown",
-            web::get().to(agent::metrics::usage_breakdown),
-        )
-        .route(
-            "/metrics/memory/summary",
-            web::get().to(agent::metrics::memory_summary),
-        )
-        .route(
-            "/metrics/memory/timeline",
-            web::get().to(agent::metrics::memory_timeline),
-        )
-        .route(
-            "/metrics/persistence",
-            web::get().to(agent::metrics::persistence),
-        )
-        // Forward metrics routes (API proxy metrics)
-        .route(
-            "/metrics/forward/summary",
-            web::get().to(agent::metrics::forward_summary),
-        )
-        .route(
-            "/metrics/forward/by-endpoint",
-            web::get().to(agent::metrics::forward_by_endpoint),
-        )
-        .route(
-            "/metrics/forward/requests",
-            web::get().to(agent::metrics::forward_requests),
-        )
-        .route(
-            "/metrics/v2/summary",
-            web::get().to(agent::metrics::v2_unified_summary),
-        )
-        .route(
-            "/metrics/v2/timeline",
-            web::get().to(agent::metrics::v2_unified_timeline),
-        )
+        .configure(metrics_routes)
         .service(mcp_scope())
         .service(plugin_scope())
         .service(ledger_scope())
@@ -828,6 +775,62 @@ fn session_aliases(cfg: &mut web::ServiceConfig) {
     ] {
         cfg.route(path, web::post().to(agent::child_approval::handler));
     }
+}
+
+fn metrics_routes(cfg: &mut web::ServiceConfig) {
+    for path in [
+        "/agent/metrics/compression-threshold-sweep",
+        "/metrics/compression-threshold-sweep",
+    ] {
+        cfg.route(
+            path,
+            web::get().to(agent::metrics::compression_threshold_sweep),
+        );
+    }
+    cfg.route("/metrics/summary", web::get().to(agent::metrics::summary))
+        .route("/metrics/by-model", web::get().to(agent::metrics::by_model))
+        .route("/metrics/sessions", web::get().to(agent::metrics::sessions))
+        .route(
+            "/metrics/sessions/{session_id}",
+            web::get().to(agent::metrics::session_detail),
+        )
+        .route("/metrics/daily", web::get().to(agent::metrics::daily))
+        .route(
+            "/metrics/usage-breakdown",
+            web::get().to(agent::metrics::usage_breakdown),
+        )
+        .route(
+            "/metrics/memory/summary",
+            web::get().to(agent::metrics::memory_summary),
+        )
+        .route(
+            "/metrics/memory/timeline",
+            web::get().to(agent::metrics::memory_timeline),
+        )
+        .route(
+            "/metrics/persistence",
+            web::get().to(agent::metrics::persistence),
+        )
+        .route(
+            "/metrics/forward/summary",
+            web::get().to(agent::metrics::forward_summary),
+        )
+        .route(
+            "/metrics/forward/by-endpoint",
+            web::get().to(agent::metrics::forward_by_endpoint),
+        )
+        .route(
+            "/metrics/forward/requests",
+            web::get().to(agent::metrics::forward_requests),
+        )
+        .route(
+            "/metrics/v2/summary",
+            web::get().to(agent::metrics::v2_unified_summary),
+        )
+        .route(
+            "/metrics/v2/timeline",
+            web::get().to(agent::metrics::v2_unified_timeline),
+        );
 }
 
 fn device_routes(cfg: &mut web::ServiceConfig) {
