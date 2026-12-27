@@ -37,6 +37,9 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Fixed
 
+- Preserve running and accepted Work when a replaced dependency changes. Project
+  Managers now use the same dependency check for Supervisor review.
+
 - Keep a synchronized dev PR at the front during review and through long CI runs once reviewed.
 
 - Explain MCP initialization failures with bounded, credential-free diagnostics

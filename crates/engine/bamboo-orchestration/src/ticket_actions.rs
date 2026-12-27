@@ -79,12 +79,10 @@ impl Context<'_> {
             }
             parent = card.parent.as_ref();
         }
-        self.board.assignments.values().any(|assignment| {
-            assignment
-                .dependency_inputs
-                .iter()
-                .any(|input| input.work_id == self.ticket.id)
-        })
+        self.board
+            .dependency_consumers(&self.ticket.id)
+            .next()
+            .is_some()
     }
 
     pub fn decisions(&self) -> Vec<Decision> {
