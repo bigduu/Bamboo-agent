@@ -24,16 +24,16 @@ CLI 数据为在 `dev` 上用 DeepSeek V4.1 Flash 跑 12 组配对任务的中�
 
 ![流程示意。Supervisor 分派两项检查，汇总构建日志和遗漏的配置步骤，交给用户复核。](docs/demos/supervisor-zh.svg)
 
-Supervisor 把检查交给已获授权的会话，每个会话使用各自的工具和权限。你可以集中查看待审批项，追问缺失的证据，再决定是否验收。
+默认 Supervisor 可以协调当前用户在本实例中的项目和会话。执行会话各自使用自己的工具和权限。你可以查看待审批项，追问缺失的证据，再决定是否验收。
 
 **[动手体验分工与审批](https://bigduu.github.io/Pavilion/tour/?lang=zh)** · 在浏览器模拟环境中分派两个子代理，补上缺失的封面，再决定是否允许执行 `npm test`。
 
-[Supervisor 的职责与范围](./docs/supervisor-identity.md#model-role-and-thinking-mode) · [双项目恢复测试](./docs/testing/test-groups.md#two-project-recovery)
+[打开默认 Supervisor](./docs/guides/API.md#open-the-default-supervisor) · [查看会话历史](./docs/guides/supervisor-current-user-history.md) · [双项目恢复测试](./docs/testing/test-groups.md#two-project-recovery)
 
 <details>
 <summary>用本地 Supervisor 试试这个任务</summary>
 
-这个示例需要宿主已为默认 Supervisor [授权目标项目并关联两个执行会话](./docs/supervisor-identity.md#trusted-project-scope-and-links)。把上面的项目名和提交号换成实际值，将提示词保存为班布源码目录下的 `task.txt`。运行脚本的目录不会指定目标项目，也不会授予访问权限。
+选一个你已在班布中登记的项目，把上面的项目名和提交号换成实际值。同名项目请补上登记的工作区路径。将提示词保存为班布源码目录下的 `task.txt`。脚本不会根据当前目录选择目标项目。
 
 在班布源码目录使用 Node.js 22 或更高版本，检查运行在 `127.0.0.1:9562` 的班布或菩提服务。服务需已配置模型，并允许该客户端以本地所有者身份访问。脚本不会登录或使用浏览器的 Cookie。
 
@@ -106,7 +106,7 @@ bamboo -p "读 README.md，只返回测试命令。"
 | 你需要什么 | 怎么做 |
 | --- | --- |
 | 在同一次对话中交叉核对 | 用 [Agent Team](./docs/guides/API.md#多批任务如何使用-agent-team) 把独立检查分给子代理。下一批任务可以继续交给原来负责的成员。 |
-| 持续跟进多个独立会话 | 把目标交给 [Supervisor](#supervisor)。它在授权范围内跟进工作，各会话保留自己的历史。 |
+| 持续跟进多个独立会话 | 把目标交给 [Supervisor](#supervisor)。它可以跟进当前用户的工作，各会话保留自己的历史。 |
 | 管理有先后依赖的交付 | 把[项目工作](./docs/guides/PROJECT_WORK_BOARD.md)拆成工单，设置依赖，检查产物并[验收提交](./docs/guides/TICKET_CONTROLS.md)。派发受宿主策略和可用执行容量限制。 |
 
 需要在其他环境执行时，可以配置[远端执行节点](./docs/README.md#remote-sub-agents)，也可以选用 Claude Code 或 Codex 等[外部执行器](./docs/config-reference.md#sub-agents--external-cli-executors)。

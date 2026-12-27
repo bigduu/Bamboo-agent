@@ -24,16 +24,16 @@ CLI medians cover 12 paired runs with DeepSeek V4.1 Flash and fresh profiles. Bo
 
 ![Example workflow. Supervisor assigns two checks and brings back a build log and a missing setup step for review.](docs/demos/supervisor-en.svg)
 
-Supervisor delegates the checks to authorized sessions. Each uses its own tools and permissions. You can see what needs approval, ask for missing evidence and decide whether to accept the work.
+The default Supervisor coordinates your projects and sessions in this Bamboo instance. Each execution session uses its own tools and permissions. Review pending approvals, ask for missing evidence and decide whether to accept the work.
 
 **[Try the interactive tour](https://bigduu.github.io/Pavilion/tour/?lang=en)** · In this browser simulation, assign two subagents, add a missing cover and decide whether to allow `npm test`.
 
-[Supervisor role and scope](./docs/supervisor-identity.md#model-role-and-thinking-mode) · [Two-project recovery test](./docs/testing/test-groups.md#two-project-recovery)
+[Open the default Supervisor](./docs/guides/API.md#open-the-default-supervisor) · [Read session history](./docs/guides/supervisor-current-user-history.md) · [Two-project recovery test](./docs/testing/test-groups.md#two-project-recovery)
 
 <details>
 <summary>Try this with your local Supervisor</summary>
 
-This example assumes your host has already [authorized the project and attached two sessions](./docs/supervisor-identity.md#trusted-project-scope-and-links) to the default Supervisor. Replace `[project]` and `[commit]` above and save the prompt as `task.txt` in the Bamboo source checkout. The script's working directory does not select the project or grant access.
+Choose a project registered in your Bamboo instance. Replace `[project]` and `[commit]` above. Include the registered workspace path if the project name is ambiguous. Save the prompt as `task.txt` in the Bamboo source checkout. The script's working directory does not select the target project.
 
 From a Bamboo source checkout, use Node.js 22+ to check a running Bamboo or Bodhi backend at `127.0.0.1:9562`. The backend must already allow local owner access from this client and have a model configured. The script cannot sign in or use your browser cookies.
 
@@ -106,7 +106,7 @@ Run `bamboo tui` in a terminal. If the default local server is unavailable, Bamb
 | What you need | How to do it |
 | --- | --- |
 | A second opinion during one conversation | Ask an [Agent Team](./docs/guides/API.md#use-agent-team-across-batches) to split independent checks. The main session can call on the same members for follow-up batches. |
-| Progress across separate sessions | Give [Supervisor](#supervisor) the goal. It can follow up on authorized work while each session keeps its own history. |
+| Progress across separate sessions | Give [Supervisor](#supervisor) the goal. It can follow up on your work while each session keeps its own history. |
 | Delivery with dependencies | Organize [project work](./docs/guides/PROJECT_WORK_BOARD.md) into tickets. Set dependencies, inspect artifacts and [review submissions](./docs/guides/TICKET_CONTROLS.md). Dispatch depends on the Host's policy and capacity. |
 
 To run workers elsewhere, configure [remote workers](./docs/README.md#remote-sub-agents) or choose an [external executor](./docs/config-reference.md#sub-agents--external-cli-executors) such as Claude Code or Codex.
