@@ -25,6 +25,7 @@ use actix_web::middleware::{Condition, DefaultHeaders, Next};
 use actix_web::{web, App};
 use std::collections::HashSet;
 use std::net::IpAddr;
+use std::num::NonZeroUsize;
 use tracing::info;
 use tracing::warn;
 
@@ -48,31 +49,28 @@ const DEFAULT_RATE_LIMIT_BURST: u32 = 20;
 /// than the configured trusted-hop count (so a rogue/short XFF can't inject a key).
 #[derive(Clone, Debug)]
 pub struct ClientIpKeyExtractor {
-    trust_xff: bool,
     /// Number of trusted proxies between us and the client. The real client is
     /// the `trusted_hops`-th entry from the RIGHT of `X-Forwarded-For` (each proxy
     /// appends the peer it saw as the request travels outward-to-inward).
-    trusted_hops: usize,
+    trusted_hops: Option<NonZeroUsize>,
 }
 
 impl ClientIpKeyExtractor {
     /// The default, non-spoofable peer-IP extractor.
     #[cfg(test)]
     fn peer_ip() -> Self {
-        Self {
-            trust_xff: false,
-            trusted_hops: 1,
-        }
+        Self { trusted_hops: None }
     }
 
     fn client_ip_from_xff(&self, req: &ServiceRequest) -> Option<IpAddr> {
+        let hops = self.trusted_hops?;
         req.headers()
             .get_all("x-forwarded-for")
             .filter_map(|value| value.to_str().ok())
             .flat_map(|line| line.split(','))
             .map(str::trim)
             .filter(|entry| !entry.is_empty())
-            .nth_back(self.trusted_hops.max(1) - 1)
+            .nth_back(hops.get() - 1)
             .and_then(parse_forwarded_ip)
     }
 }
@@ -82,16 +80,12 @@ impl KeyExtractor for ClientIpKeyExtractor {
     type KeyExtractionError = SimpleKeyExtractionError;
 
     fn extract(&self, req: &ServiceRequest) -> Result<Self::Key, Self::KeyExtractionError> {
-        if self.trust_xff {
-            if let Some(client) = self.client_ip_from_xff(req) {
-                return Ok(mask_ipv6_prefix(client));
-            }
-            // else: fall through to the peer IP (fail closed).
-        }
-        let ip = req.peer_addr().map(|socket| socket.ip()).ok_or_else(|| {
-            SimpleKeyExtractionError::new("Could not extract peer IP address from request")
-        })?;
-        Ok(mask_ipv6_prefix(ip))
+        self.client_ip_from_xff(req)
+            .or_else(|| req.peer_addr().map(|socket| socket.ip()))
+            .map(mask_ipv6_prefix)
+            .ok_or_else(|| {
+                SimpleKeyExtractionError::new("Could not extract peer IP address from request")
+            })
     }
 }
 
@@ -166,20 +160,19 @@ pub(crate) fn production_rate_limiter(
         .and_then(|v| v.trim().parse::<u32>().ok())
         .unwrap_or(DEFAULT_RATE_LIMIT_BURST);
 
-    let trust_xff = std::env::var("BAMBOO_RATE_LIMIT_TRUST_XFF")
-        .ok()
-        .map(|v| {
-            let t = v.trim();
-            t == "1" || t.eq_ignore_ascii_case("true")
+    let trusted_hops = std::env::var("BAMBOO_RATE_LIMIT_TRUST_XFF")
+        .is_ok_and(|value| {
+            let value = value.trim();
+            value == "1" || value.eq_ignore_ascii_case("true")
         })
-        .unwrap_or(false);
-    let trusted_hops = std::env::var("BAMBOO_RATE_LIMIT_TRUSTED_HOPS")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|n| *n >= 1)
-        .unwrap_or(1);
+        .then(|| {
+            std::env::var("BAMBOO_RATE_LIMIT_TRUSTED_HOPS")
+                .ok()
+                .and_then(|value| value.trim().parse().ok())
+                .unwrap_or(NonZeroUsize::MIN)
+        });
 
-    if trust_xff {
+    if let Some(trusted_hops) = trusted_hops {
         warn!(
             "Rate limiter is trusting X-Forwarded-For (trusted_hops={trusted_hops}). \
              Only enable this when the server is reachable exclusively through a trusted \
@@ -187,14 +180,7 @@ pub(crate) fn production_rate_limiter(
         );
     }
 
-    let limiter = rate_limiter_config(
-        per_second,
-        burst,
-        ClientIpKeyExtractor {
-            trust_xff,
-            trusted_hops,
-        },
-    );
+    let limiter = rate_limiter_config(per_second, burst, ClientIpKeyExtractor { trusted_hops });
     if serve_frontend_assets {
         // A cold Lotus page loads many asset chunks together. Give these reads
         // their own finite burst so they cannot exhaust the API/login budget.
@@ -800,8 +786,6 @@ mod tests {
         use actix_web::test;
         use std::net::{Ipv4Addr, SocketAddr};
 
-        // Default (trust_xff = false): a client-supplied XFF must be ignored so it
-        // can't spoof its rate-limit key on a directly-exposed server.
         let ke = ClientIpKeyExtractor::peer_ip();
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 5000);
         let req = test::TestRequest::get()
@@ -822,8 +806,7 @@ mod tests {
         // trusted_hops = 1: only the entry OUR proxy appended (rightmost) is
         // trusted; a client prepending a fake IP can't change the key.
         let ke = ClientIpKeyExtractor {
-            trust_xff: true,
-            trusted_hops: 1,
+            trusted_hops: NonZeroUsize::new(1),
         };
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 5000); // proxy
         let req = test::TestRequest::get()
@@ -842,8 +825,7 @@ mod tests {
         use std::net::{Ipv4Addr, SocketAddr};
 
         let ke = ClientIpKeyExtractor {
-            trust_xff: true,
-            trusted_hops: 2,
+            trusted_hops: NonZeroUsize::new(2),
         };
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 5000);
         let req = test::TestRequest::get()
@@ -862,8 +844,7 @@ mod tests {
         use std::net::{Ipv4Addr, SocketAddr};
 
         let ke = ClientIpKeyExtractor {
-            trust_xff: true,
-            trusted_hops: 2,
+            trusted_hops: NonZeroUsize::new(2),
         };
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 5000);
 
@@ -895,8 +876,7 @@ mod tests {
         // (client-first ... proxy-last), so 1-hop still selects the true rightmost
         // entry authored by the nearest proxy — not the first line's value.
         let ke = ClientIpKeyExtractor {
-            trust_xff: true,
-            trusted_hops: 1,
+            trusted_hops: NonZeroUsize::new(1),
         };
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 5000);
         let req = test::TestRequest::get()
