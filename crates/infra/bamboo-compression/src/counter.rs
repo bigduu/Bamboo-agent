@@ -60,6 +60,25 @@ pub trait TokenCounter: Send + Sync {
     fn count_text(&self, text: &str) -> u32;
 }
 
+// Both built-in counters use the same message framing. Each supplies its own
+// text estimator and metadata cost.
+fn message_tokens(counter: &impl TokenCounter, message: &Message, metadata_overhead: u32) -> u32 {
+    let mut tokens = counter.count_text(&message.content);
+    for call in message.tool_calls.iter().flatten() {
+        tokens = tokens
+            .saturating_add(counter.count_text(&call.function.arguments))
+            .saturating_add(counter.count_text(&call.id))
+            .saturating_add(counter.count_text(&call.function.name))
+            .saturating_add(5); // tool call framing
+    }
+    if let Some(id) = &message.tool_call_id {
+        tokens = tokens
+            .saturating_add(counter.count_text(id))
+            .saturating_add(3);
+    }
+    tokens.saturating_add(metadata_overhead)
+}
+
 /// Deterministic aggregate for ordered provider-visible tool positions.
 ///
 /// This is a local context-window estimate, not provider-authoritative billing
@@ -118,41 +137,7 @@ impl Default for HeuristicTokenCounter {
 
 impl TokenCounter for HeuristicTokenCounter {
     fn count_message(&self, message: &Message) -> u32 {
-        let content_tokens = self.count_text(&message.content);
-
-        // Add tokens for tool calls if present
-        let tool_calls_tokens = message
-            .tool_calls
-            .as_ref()
-            .map(|tc| {
-                tc.iter()
-                    .map(|c| {
-                        // Rough estimate: id + name + arguments
-                        let args_tokens = self.count_text(&c.function.arguments);
-                        let id_tokens = self.count_text(&c.id);
-                        let name_tokens = self.count_text(&c.function.name);
-                        // Use saturating_add to prevent overflow
-                        args_tokens
-                            .saturating_add(id_tokens)
-                            .saturating_add(name_tokens)
-                            .saturating_add(5) // type overhead
-                    })
-                    .fold(0u32, |acc, x| acc.saturating_add(x))
-            })
-            .unwrap_or(0);
-
-        // Add tokens for tool_call_id if present
-        let tool_call_id_tokens = message
-            .tool_call_id
-            .as_ref()
-            .map(|id| self.count_text(id).saturating_add(3)) // +3 for field name overhead
-            .unwrap_or(0);
-
-        // Use saturating_add to prevent overflow
-        content_tokens
-            .saturating_add(tool_calls_tokens)
-            .saturating_add(tool_call_id_tokens)
-            .saturating_add(self.metadata_overhead)
+        message_tokens(self, message, self.metadata_overhead)
     }
 
     fn count_text(&self, text: &str) -> u32 {
@@ -488,36 +473,7 @@ impl Default for TiktokenTokenCounter {
 
 impl TokenCounter for TiktokenTokenCounter {
     fn count_message(&self, message: &Message) -> u32 {
-        let content_tokens = self.count_text(&message.content);
-
-        let tool_calls_tokens = message
-            .tool_calls
-            .as_ref()
-            .map(|tc| {
-                tc.iter()
-                    .map(|c| {
-                        let args_tokens = self.count_text(&c.function.arguments);
-                        let id_tokens = self.count_text(&c.id);
-                        let name_tokens = self.count_text(&c.function.name);
-                        args_tokens
-                            .saturating_add(id_tokens)
-                            .saturating_add(name_tokens)
-                            .saturating_add(5)
-                    })
-                    .fold(0u32, |acc, x| acc.saturating_add(x))
-            })
-            .unwrap_or(0);
-
-        let tool_call_id_tokens = message
-            .tool_call_id
-            .as_ref()
-            .map(|id| self.count_text(id).saturating_add(3))
-            .unwrap_or(0);
-
-        content_tokens
-            .saturating_add(tool_calls_tokens)
-            .saturating_add(tool_call_id_tokens)
-            .saturating_add(self.metadata_overhead)
+        message_tokens(self, message, self.metadata_overhead)
     }
 
     fn count_text(&self, text: &str) -> u32 {
@@ -615,6 +571,14 @@ mod tests {
                 counter.count_message(&Message::assistant("search", Some(vec![call])))
             };
             let base = call_tokens("id", "read", "{}");
+            assert_eq!(
+                base,
+                10 + counter.count_text("search")
+                    + counter.count_text("{}")
+                    + counter.count_text("id")
+                    + counter.count_text("read")
+                    + 5
+            );
             assert!(base > counter.count_message(&Message::assistant("search", None)));
             assert!(call_tokens(&long, "read", "{}") > base);
             assert!(call_tokens("id", &long, "{}") > base);
@@ -625,6 +589,19 @@ mod tests {
                     > counter.count_message(&Message::tool_result("id", "ok"))
             );
         }
+    }
+
+    #[test]
+    fn tool_result_overhead_is_configurable_and_saturates() {
+        let message = Message::tool_result("id", "ok");
+        let counter = HeuristicTokenCounter::new(1.0, 1.0, 7);
+        assert_eq!(counter.count_message(&message), 7 + 2 + 2 + 3);
+        let full = HeuristicTokenCounter::new(1.0, 1.0, u32::MAX);
+        assert_eq!(full.count_message(&message), u32::MAX);
+        assert_eq!(
+            TiktokenTokenCounter::new(u32::MAX).count_message(&message),
+            u32::MAX
+        );
     }
 
     #[test]
