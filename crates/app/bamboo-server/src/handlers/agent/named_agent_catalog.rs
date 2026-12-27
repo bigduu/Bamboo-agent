@@ -3,7 +3,6 @@ use actix_web::{
     http::{header, StatusCode},
     web, HttpRequest, HttpResponse,
 };
-use bamboo_skills::named_agents::NamedAgentLimits;
 
 use crate::app_state::AppState;
 use crate::handlers::settings::{bootstrap_access_snapshot, BootstrapRequestState};
@@ -40,9 +39,7 @@ pub async fn handler(
             "error": crate::error::error_value("invalid_catalog_selector")
         }));
     }
-    match named_agent_catalog::discover(&state, &path.into_inner(), NamedAgentLimits::default())
-        .await
-    {
+    match named_agent_catalog::discover(&state, &path.into_inner()).await {
         Ok(catalog) => HttpResponse::Ok()
             .insert_header((header::CACHE_CONTROL, "private, no-store"))
             .json(catalog.metadata()),
