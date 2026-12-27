@@ -146,13 +146,41 @@ the Project assignment.
 Project list/detail responses include `sidebar: null` until a snapshot is saved
 or imported. This explicit field distinguishes support from older servers.
 Project manifests and their derived index use schema 3. Loading schema 1 or 2
-migrates the manifest with the existing revision floor and atomic writer;
-schema 2 paths, bindings and sidebar data are preserved. Both the primary and
-normal recovery backup use schema 3 so older binaries cannot recover a schema 2
-backup and silently discard sidebar data. Exact legacy primary bytes remain in
-`project.json.migrated-v1` or `project.json.migrated-v2` for inspection, outside
-the recovery path. The derived index is rebuilt from manifests on startup,
-including after an older binary rewrites only that cache.
+migrates the manifest, preserving schema 2 paths, bindings and sidebar data.
+The index is rebuilt from manifests on startup.
+
+#### Upgrading a data directory
+
+Stop every older Bamboo process using the data directory before the first
+load. Back up the directory while it is idle. Keep older binaries off the
+migrated directory, even for reads. The Project lock serializes cooperating
+operations, but an old process can acquire it after an interruption.
+
+Bamboo saves the original bytes in `project.json.migrated-v1` or
+`project.json.migrated-v2` for inspection. It writes a schema 3
+`project.json.bak`, advances `state/manifest-revision`, then replaces
+`project.json`. **Only after primary publication** does the archived schema 2
+reader reject both manifests. Earlier, an old metadata update can
+discard unknown fields such as an experimental sidebar. Once the revision
+floor advances, even an old read can rewrite the legacy primary.
+
+If the upgrade stops, keep older processes stopped and restart the new
+version. It can retry migration when the legacy bytes still match the saved
+snapshot. If the Projects API reports HTTP 409 with “manifest differs from
+its saved migration snapshot”, stop writers and preserve the entire Project
+directory, including both manifests, the snapshot and the revision floor.
+Reconcile the differing copies before retrying. Do not delete the snapshot
+or copy it over the primary. There is no automatic merge.
+
+The [Project store](../crates/infra/bamboo-projects/src/lib.rs) replaces one
+file at a time. It syncs the temporary file and uses rename with directory
+sync on Unix or write-through replacement on Windows. The
+[compatibility harness](../scripts/project-migration-compat/reproduce.py)
+tests old reads and updates at the three publication stages using isolated
+fixtures. It does not simulate power loss.
+
+#### Saving a sidebar
+
 `PATCH /api/v1/projects/{id}` accepts a complete non-null `sidebar` snapshot:
 
 ```json
