@@ -593,6 +593,36 @@ mod tests {
     }
 
     #[actix_web::test]
+    async fn apps_share_separate_quotas_for_asset_reads_and_api_requests() {
+        let period = Duration::from_secs(60);
+        let key = FixedKeyExtractor(Ipv4Addr::LOCALHOST.into());
+        let config = RateLimiterConfig::new(period, 1, key).with_frontend_asset_quota(period, 2);
+        let app = || {
+            App::new()
+                .wrap(RateLimit::new(&config))
+                .default_service(web::to(|| async { Resp::Ok().finish() }))
+        };
+        let first = test::init_service(app()).await;
+        let second = test::init_service(app()).await;
+
+        let asset = "/assets/app.js";
+        let throttled = HttpStatusCode::TOO_MANY_REQUESTS;
+        for (app, method, path, expected) in [
+            (&first, Method::GET, asset, HttpStatusCode::OK),
+            (&second, Method::HEAD, asset, HttpStatusCode::OK),
+            (&first, Method::GET, asset, throttled),
+            (&second, Method::POST, asset, HttpStatusCode::OK),
+            (&first, Method::GET, "/api", throttled),
+        ] {
+            let req = test::TestRequest::default()
+                .method(method)
+                .uri(path)
+                .to_request();
+            assert_eq!(test::call_service(app, req).await.status(), expected);
+        }
+    }
+
+    #[actix_web::test]
     async fn burst_then_429_with_retry_after_header() {
         let key = IpAddr::V4(Ipv4Addr::new(10, 1, 1, 1));
         let conf = RateLimiterConfig::new(Duration::from_millis(100), 3, FixedKeyExtractor(key));
