@@ -403,182 +403,7 @@ pub(super) fn browser(tool_name: &str, args: &Value) -> CheckResult {
         }
         "click" | "click_at" | "fill" | "select_option" | "type" | "press" | "key" | "scroll"
         | "history" | "viewport" | "new_tab" | "activate_tab" | "close_tab" => {
-            let focused_input = is_focused_browser_input(tool_name, args);
-            // Bind remembered grants to the page generation. Navigation
-            // increments the epoch, so a selector approved on one site
-            // cannot silently carry authority to the next site.
-            let epoch = args
-                .get("expected_epoch")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| {
-                    PermissionError::InvalidArguments(
-                        "browser interaction requires expected_epoch from a snapshot".into(),
-                    )
-                })?;
-            let semantic = if matches!(action, "click" | "fill" | "press") {
-                browser_semantic_target(args)?
-            } else {
-                None
-            };
-            let target = match action {
-                "new_tab" => "new".to_string(),
-                "activate_tab" | "close_tab" => browser_tab_id_arg(args)?.to_string(),
-                "click" | "fill" => match &semantic {
-                    Some((identity, _)) => identity.clone(),
-                    None => required_string_arg(args, "selector")?.to_string(),
-                },
-                "select_option" => {
-                    if args.get("target").is_some_and(|value| !value.is_null()) {
-                        return Err(PermissionError::InvalidArguments(
-                            "browser select_option accepts only a CSS selector".into(),
-                        ));
-                    }
-                    let selector = required_string_arg(args, "selector")?;
-                    if selector.trim().is_empty() || selector.encode_utf16().count() > 512 {
-                        return Err(PermissionError::InvalidArguments(
-                            "browser select requires a bounded CSS selector".into(),
-                        ));
-                    }
-                    let values = args
-                        .get("values")
-                        .and_then(Value::as_array)
-                        .filter(|values| (1..=16).contains(&values.len()))
-                        .ok_or_else(|| {
-                            PermissionError::InvalidArguments(
-                                "browser select requires 1..16 option values".into(),
-                            )
-                        })?;
-                    if values
-                        .iter()
-                        .any(|value| value.as_str().is_none_or(|value| value.len() > 512))
-                    {
-                        return Err(PermissionError::InvalidArguments(
-                            "browser select option values must be bounded strings".into(),
-                        ));
-                    }
-                    let payload = serde_json::json!([selector, values]).to_string();
-                    let fingerprint = browser_persistent_fingerprint("select-option-v1", &payload)?;
-                    format!("options:{fingerprint}")
-                }
-                "press" => match &semantic {
-                    Some((identity, _)) => identity.clone(),
-                    None => match args.get("selector") {
-                        None | Some(Value::Null) => "focused".to_string(),
-                        Some(value) => value
-                            .as_str()
-                            .filter(|selector| !selector.trim().is_empty())
-                            .ok_or_else(|| {
-                                PermissionError::InvalidArguments(
-                                    "browser press selector must be nonempty".into(),
-                                )
-                            })?
-                            .to_string(),
-                    },
-                },
-                "scroll" => args
-                    .get("selector")
-                    .and_then(Value::as_str)
-                    .unwrap_or("page")
-                    .to_string(),
-                "history" => {
-                    let direction = required_string_arg(args, "direction")?;
-                    if !matches!(direction, "back" | "forward" | "reload") {
-                        return Err(PermissionError::InvalidArguments(
-                            "invalid browser history direction".into(),
-                        ));
-                    }
-                    direction.to_string()
-                }
-                "viewport" => {
-                    let width = args.get("width").and_then(Value::as_u64);
-                    let height = args.get("height").and_then(Value::as_u64);
-                    match (width, height) {
-                        (Some(width @ 320..=1200), Some(height @ 240..=1000)) => {
-                            format!("{width}x{height}")
-                        }
-                        _ => {
-                            return Err(PermissionError::InvalidArguments(
-                                "browser viewport must be within 320..1200 by 240..1000".into(),
-                            ));
-                        }
-                    }
-                }
-                "click_at" => {
-                    let coordinate = |name| {
-                        args.get(name)
-                            .and_then(Value::as_f64)
-                            .filter(|value| value.is_finite() && *value >= 0.0)
-                            .ok_or_else(|| {
-                                PermissionError::InvalidArguments(format!(
-                                    "browser requires nonnegative {name}"
-                                ))
-                            })
-                    };
-                    let x = coordinate("x")?;
-                    let y = coordinate("y")?;
-                    let button = match args.get("button") {
-                        None => "left",
-                        Some(value) => value.as_str().ok_or_else(|| {
-                            PermissionError::InvalidArguments("invalid browser button".into())
-                        })?,
-                    };
-                    if !matches!(button, "left" | "right" | "middle") {
-                        return Err(PermissionError::InvalidArguments(
-                            "invalid browser button".into(),
-                        ));
-                    }
-                    format!("{x},{y},{button}")
-                }
-                "type" => {
-                    let text = required_string_arg(args, "text")?;
-                    format!("focused:{}", browser_focused_type_fingerprint(text)?)
-                }
-                "key" => {
-                    let key = browser_press_key(args)?;
-                    browser_persistent_fingerprint("focused-key-v1", key)?
-                }
-                _ => unreachable!(),
-            };
-            let description = if action == "select_option" {
-                "Select native browser options".to_string()
-            } else if action == "type" {
-                "Type into focused browser element".to_string()
-            } else if focused_input && action == "key" {
-                "Send key to focused browser element".to_string()
-            } else if focused_input && action == "press" {
-                "Press key on focused browser element".to_string()
-            } else if let Some((_, semantic_description)) = &semantic {
-                format!("Browser {action} on {semantic_description}")
-            } else {
-                format!("Browser {action} on {target}")
-            };
-            let target = if action == "fill" && semantic.is_some() {
-                let text = required_string_arg(args, "text")?;
-                format!("{target}:text:{}", browser_type_fingerprint(text))
-            } else if action == "press" {
-                let key = browser_press_key(args)?;
-                if focused_input {
-                    format!(
-                        "{target}:key:{}",
-                        browser_persistent_fingerprint("focused-press-v1", key)?
-                    )
-                } else if semantic.is_none() {
-                    // CSS selectors are arbitrary text. Prefix their
-                    // resource namespace so a selector literally
-                    // named `focused` cannot impersonate the private
-                    // focused-input marker after restart.
-                    format!("css:{target}:key:{}", browser_target_fingerprint(key))
-                } else {
-                    format!("{target}:key:{}", browser_target_fingerprint(key))
-                }
-            } else {
-                target
-            };
-            Ok(Some(vec![PermissionContext::new(
-                PermissionType::BrowserInteraction,
-                format!("browser:{epoch}:{action}:{target}"),
-                description,
-            )]))
+            browser_interaction(tool_name, action, args)
         }
         "tabs" | "snapshot" | "screenshot" => Ok(None),
         _ => Err(PermissionError::InvalidArguments(
@@ -593,6 +418,186 @@ pub(super) fn browser(tool_name: &str, args: &Value) -> CheckResult {
         }
     }
     Ok(permissions)
+}
+
+// Keep the outer browser handler responsible for isolation labels on every action.
+fn browser_interaction(tool_name: &str, action: &str, args: &Value) -> CheckResult {
+    let focused_input = is_focused_browser_input(tool_name, args);
+    // Bind remembered grants to the page generation. Navigation
+    // increments the epoch, so a selector approved on one site
+    // cannot silently carry authority to the next site.
+    let epoch = args
+        .get("expected_epoch")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| {
+            PermissionError::InvalidArguments(
+                "browser interaction requires expected_epoch from a snapshot".into(),
+            )
+        })?;
+    let semantic = if matches!(action, "click" | "fill" | "press") {
+        browser_semantic_target(args)?
+    } else {
+        None
+    };
+    let target = match action {
+        "new_tab" => "new".to_string(),
+        "activate_tab" | "close_tab" => browser_tab_id_arg(args)?.to_string(),
+        "click" | "fill" => match &semantic {
+            Some((identity, _)) => identity.clone(),
+            None => required_string_arg(args, "selector")?.to_string(),
+        },
+        "select_option" => {
+            if args.get("target").is_some_and(|value| !value.is_null()) {
+                return Err(PermissionError::InvalidArguments(
+                    "browser select_option accepts only a CSS selector".into(),
+                ));
+            }
+            let selector = required_string_arg(args, "selector")?;
+            if selector.trim().is_empty() || selector.encode_utf16().count() > 512 {
+                return Err(PermissionError::InvalidArguments(
+                    "browser select requires a bounded CSS selector".into(),
+                ));
+            }
+            let values = args
+                .get("values")
+                .and_then(Value::as_array)
+                .filter(|values| (1..=16).contains(&values.len()))
+                .ok_or_else(|| {
+                    PermissionError::InvalidArguments(
+                        "browser select requires 1..16 option values".into(),
+                    )
+                })?;
+            if values
+                .iter()
+                .any(|value| value.as_str().is_none_or(|value| value.len() > 512))
+            {
+                return Err(PermissionError::InvalidArguments(
+                    "browser select option values must be bounded strings".into(),
+                ));
+            }
+            let payload = serde_json::json!([selector, values]).to_string();
+            let fingerprint = browser_persistent_fingerprint("select-option-v1", &payload)?;
+            format!("options:{fingerprint}")
+        }
+        "press" => match &semantic {
+            Some((identity, _)) => identity.clone(),
+            None => match args.get("selector") {
+                None | Some(Value::Null) => "focused".to_string(),
+                Some(value) => value
+                    .as_str()
+                    .filter(|selector| !selector.trim().is_empty())
+                    .ok_or_else(|| {
+                        PermissionError::InvalidArguments(
+                            "browser press selector must be nonempty".into(),
+                        )
+                    })?
+                    .to_string(),
+            },
+        },
+        "scroll" => args
+            .get("selector")
+            .and_then(Value::as_str)
+            .unwrap_or("page")
+            .to_string(),
+        "history" => {
+            let direction = required_string_arg(args, "direction")?;
+            if !matches!(direction, "back" | "forward" | "reload") {
+                return Err(PermissionError::InvalidArguments(
+                    "invalid browser history direction".into(),
+                ));
+            }
+            direction.to_string()
+        }
+        "viewport" => {
+            let width = args.get("width").and_then(Value::as_u64);
+            let height = args.get("height").and_then(Value::as_u64);
+            match (width, height) {
+                (Some(width @ 320..=1200), Some(height @ 240..=1000)) => {
+                    format!("{width}x{height}")
+                }
+                _ => {
+                    return Err(PermissionError::InvalidArguments(
+                        "browser viewport must be within 320..1200 by 240..1000".into(),
+                    ));
+                }
+            }
+        }
+        "click_at" => {
+            let coordinate = |name| {
+                args.get(name)
+                    .and_then(Value::as_f64)
+                    .filter(|value| value.is_finite() && *value >= 0.0)
+                    .ok_or_else(|| {
+                        PermissionError::InvalidArguments(format!(
+                            "browser requires nonnegative {name}"
+                        ))
+                    })
+            };
+            let x = coordinate("x")?;
+            let y = coordinate("y")?;
+            let button = match args.get("button") {
+                None => "left",
+                Some(value) => value.as_str().ok_or_else(|| {
+                    PermissionError::InvalidArguments("invalid browser button".into())
+                })?,
+            };
+            if !matches!(button, "left" | "right" | "middle") {
+                return Err(PermissionError::InvalidArguments(
+                    "invalid browser button".into(),
+                ));
+            }
+            format!("{x},{y},{button}")
+        }
+        "type" => {
+            let text = required_string_arg(args, "text")?;
+            format!("focused:{}", browser_focused_type_fingerprint(text)?)
+        }
+        "key" => {
+            let key = browser_press_key(args)?;
+            browser_persistent_fingerprint("focused-key-v1", key)?
+        }
+        _ => unreachable!(),
+    };
+    let description = if action == "select_option" {
+        "Select native browser options".to_string()
+    } else if action == "type" {
+        "Type into focused browser element".to_string()
+    } else if focused_input && action == "key" {
+        "Send key to focused browser element".to_string()
+    } else if focused_input && action == "press" {
+        "Press key on focused browser element".to_string()
+    } else if let Some((_, semantic_description)) = &semantic {
+        format!("Browser {action} on {semantic_description}")
+    } else {
+        format!("Browser {action} on {target}")
+    };
+    let target = if action == "fill" && semantic.is_some() {
+        let text = required_string_arg(args, "text")?;
+        format!("{target}:text:{}", browser_type_fingerprint(text))
+    } else if action == "press" {
+        let key = browser_press_key(args)?;
+        if focused_input {
+            format!(
+                "{target}:key:{}",
+                browser_persistent_fingerprint("focused-press-v1", key)?
+            )
+        } else if semantic.is_none() {
+            // CSS selectors are arbitrary text. Prefix their
+            // resource namespace so a selector literally
+            // named `focused` cannot impersonate the private
+            // focused-input marker after restart.
+            format!("css:{target}:key:{}", browser_target_fingerprint(key))
+        } else {
+            format!("{target}:key:{}", browser_target_fingerprint(key))
+        }
+    } else {
+        target
+    };
+    Ok(Some(vec![PermissionContext::new(
+        PermissionType::BrowserInteraction,
+        format!("browser:{epoch}:{action}:{target}"),
+        description,
+    )]))
 }
 
 pub(super) fn subagent(args: &Value) -> CheckResult {
