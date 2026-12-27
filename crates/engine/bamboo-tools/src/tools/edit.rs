@@ -117,7 +117,7 @@ impl EditTool {
     fn ensure_safe_scope(
         replace_all: bool,
         replacements: usize,
-        touched_lines: usize,
+        diff: &file_change::LineDiff<'_>,
     ) -> Result<(), ToolError> {
         if replace_all && replacements > MAX_SAFE_REPLACE_ALL_OCCURRENCES {
             return Err(ToolError::Execution(format!(
@@ -132,15 +132,20 @@ impl EditTool {
             MAX_SAFE_EDIT_SCOPE_LINES
         };
 
+        let touched_lines = diff.touched_lines();
         if touched_lines > max_scope {
+            let estimate = if diff.used_span_fallback() {
+                format!("up to {touched_lines} diff lines by conservative span")
+            } else {
+                format!("{touched_lines} diff lines")
+            };
             let guidance = if replace_all {
                 "provide a more specific old_string or use patch mode"
             } else {
                 "split independent hunks into separate Edit calls or use Write for intentional full-file rewrites"
             };
             return Err(ToolError::Execution(format!(
-                "Edit would touch {} diff lines, exceeding the safe limit of {}; {}",
-                touched_lines, max_scope, guidance
+                "Edit would touch {estimate}, exceeding the safe limit of {max_scope}; {guidance}"
             )));
         }
 
@@ -644,14 +649,8 @@ impl Tool for EditTool {
         };
         let mode_label = if used_patch_mode { "patch" } else { "legacy" };
         let diff = file_change::LineDiff::new(&content, &updated);
-        if diff.used_span_fallback() {
-            return Err(ToolError::Execution(
-                "Edit spans too many lines to safely compare changes. Split distant changes into separate Edit calls.".to_string(),
-            ));
-        }
+        Self::ensure_safe_scope(requested_replace_all, replacements, &diff)?;
         let touched_lines = diff.touched_lines();
-
-        Self::ensure_safe_scope(requested_replace_all, replacements, touched_lines)?;
 
         let mut checkpoint = file_change::create_checkpoint(path, Some(content.as_bytes())).await?;
 
@@ -1952,11 +1951,11 @@ mod tests {
 
     #[tokio::test]
     async fn separated_replace_all_enforces_total_limit_before_writing() {
-        for lines in [20, 21] {
+        for (lines, distance) in [(20, 10), (21, 10), (20, 100), (21, 100)] {
             let file = tempfile::NamedTempFile::new().unwrap();
             let old = "old\n".repeat(lines);
             let new = "new\n".repeat(lines);
-            let before = format!("{old}{}{old}", "gap\n".repeat(100));
+            let before = format!("{old}{}{old}", "gap\n".repeat(distance));
             tokio::fs::write(file.path(), &before).await.unwrap();
             let result = run(&EditTool::new(), json!({
                 "file_path": file.path(), "old_string": old, "new_string": new, "replace_all": true
@@ -2004,7 +2003,11 @@ mod tests {
         .await;
 
         assert!(
-            matches!(result, Err(ToolError::Execution(msg)) if msg.contains("exceeding the safe limit"))
+            matches!(result, Err(ToolError::Execution(msg)) if msg.contains("exceeding the safe limit of 120") && msg.contains("conservative span"))
+        );
+        assert_eq!(
+            tokio::fs::read_to_string(file.path()).await.unwrap(),
+            format!("{old_block}\n")
         );
     }
 

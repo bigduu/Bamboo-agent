@@ -1,12 +1,12 @@
 use super::{CONTEXT_LINES, MAX_DIFF_CHARS, MAX_DIFF_LINES};
-use imara_diff::{Algorithm, Diff, InternedInput};
 use serde_json::{json, Value};
 use std::ops::Range;
 use std::path::Path;
 
-// Bound the extra token table even for files containing millions of short
-// lines. Outside this window keep the original conservative span.
-const MAX_DIFF_TOKENS: usize = 128 * 1024;
+// Search beyond both Edit limits, but never keep an unbounded edit graph.
+// A large rewrite can still use the original span for a conservative preview.
+const MAX_DISTANCE: usize = 128;
+const COMPARISON_BUDGET: usize = 64 * 1024 * 1024;
 
 #[derive(Debug, PartialEq)]
 struct Change {
@@ -14,7 +14,7 @@ struct Change {
     new: Range<usize>,
 }
 
-fn changes(old: &[&str], new: &[&str]) -> Vec<Change> {
+fn changes(old: &[&str], new: &[&str]) -> (Vec<Change>, bool) {
     let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
     let suffix = old[prefix..]
         .iter()
@@ -25,28 +25,119 @@ fn changes(old: &[&str], new: &[&str]) -> Vec<Change> {
     let old = &old[prefix..old.len() - suffix];
     let new = &new[prefix..new.len() - suffix];
     if old.is_empty() && new.is_empty() {
-        return Vec::new();
+        return (Vec::new(), false);
     }
-    if old.is_empty() || new.is_empty() || old.len() + new.len() > MAX_DIFF_TOKENS {
-        return vec![Change {
+    let two_sided = !old.is_empty() && !new.is_empty();
+    if two_sided && old.len().abs_diff(new.len()) <= MAX_DISTANCE {
+        if let Some(exact) = shortest_changes(old, new, prefix, COMPARISON_BUDGET) {
+            return (exact, false);
+        }
+    }
+    (
+        vec![Change {
             old: prefix..prefix + old.len(),
             new: prefix..prefix + new.len(),
-        }];
-    }
+        }],
+        two_sided,
+    )
+}
 
-    // Use the existing line semantics (LF/CRLF equivalent, final newline
-    // reported separately). Myers keeps common lines between distant edits.
-    let mut input = InternedInput::default();
-    input.update_before(old.iter().copied());
-    input.update_after(new.iter().copied());
-    let at = |range: Range<u32>| prefix + range.start as usize..prefix + range.end as usize;
-    Diff::compute(Algorithm::Myers, &input)
-        .hunks()
-        .map(|hunk| Change {
-            old: at(hunk.before),
-            new: at(hunk.after),
-        })
-        .collect()
+// A path ends after the matching lines following one insertion or deletion.
+#[derive(Clone, Copy)]
+struct Step {
+    old: usize,
+    new: usize,
+    parent: usize,
+    inserted: bool,
+}
+
+// Bounded Myers search. Common edges have already been stripped, so the
+// zero-edit path ends at (0, 0). On each diagonal keep only the furthest
+// path. Unlike frequency-based pruning this also preserves repeated lines.
+fn shortest_changes(
+    old: &[&str],
+    new: &[&str],
+    prefix: usize,
+    mut budget: usize,
+) -> Option<Vec<Change>> {
+    let mut paths = vec![Step {
+        old: 0,
+        new: 0,
+        parent: 0,
+        inserted: false,
+    }];
+    let mut frontier = vec![Some(0usize)];
+    for distance in 1..=MAX_DISTANCE {
+        let mut next = vec![None; distance + 1];
+        // At a fixed distance, the insertion count identifies a diagonal.
+        for (adds, slot) in next.iter_mut().enumerate() {
+            let delete = frontier
+                .get(adds)
+                .copied()
+                .flatten()
+                .filter(|&i| paths[i].old < old.len());
+            let insert = adds
+                .checked_sub(1)
+                .and_then(|a| frontier[a])
+                .filter(|&i| paths[i].new < new.len());
+            let (parent, inserted) = match (delete, insert) {
+                (Some(d), Some(i)) if paths[i].old > paths[d].old => (i, true),
+                (Some(d), _) => (d, false),
+                (None, Some(i)) => (i, true),
+                (None, None) => continue,
+            };
+            let mut x = paths[parent].old + usize::from(!inserted);
+            let mut y = paths[parent].new + usize::from(inserted);
+            while x < old.len() && y < new.len() {
+                // Charge for each visited line and for bytes we may compare.
+                // Even millions of empty lines consume the work budget.
+                budget = budget.checked_sub(16 + old[x].len().min(new[y].len()))?;
+                if old[x] != new[y] {
+                    break;
+                }
+                x += 1;
+                y += 1;
+            }
+            *slot = Some(paths.len());
+            paths.push(Step {
+                old: x,
+                new: y,
+                parent,
+                inserted,
+            });
+            if x == old.len() && y == new.len() {
+                return Some(backtrack(&paths, prefix));
+            }
+        }
+        frontier = next;
+    }
+    None
+}
+
+fn backtrack(paths: &[Step], prefix: usize) -> Vec<Change> {
+    let mut index = paths.len() - 1;
+    let mut result: Vec<Change> = Vec::new();
+    while index != 0 {
+        let step = paths[index];
+        index = step.parent;
+        let x = prefix + paths[index].old;
+        let y = prefix + paths[index].new;
+        let old_end = x + usize::from(!step.inserted);
+        let new_end = y + usize::from(step.inserted);
+        // Consecutive edits with no equal line between form one change.
+        match result.last_mut() {
+            Some(last) if last.old.start == old_end && last.new.start == new_end => {
+                last.old.start = x;
+                last.new.start = y;
+            }
+            _ => result.push(Change {
+                old: x..old_end,
+                new: y..new_end,
+            }),
+        }
+    }
+    result.reverse();
+    result
 }
 
 pub(crate) struct LineDiff<'a> {
@@ -55,25 +146,26 @@ pub(crate) struct LineDiff<'a> {
     old_newline: bool,
     new_newline: bool,
     changes: Vec<Change>,
+    conservative: bool,
 }
 
 impl<'a> LineDiff<'a> {
     pub(crate) fn new(before: &'a str, after: &'a str) -> Self {
         let old: Vec<_> = before.lines().collect();
         let new: Vec<_> = after.lines().collect();
-        let changes = changes(&old, &new);
+        let (changes, conservative) = changes(&old, &new);
         Self {
             old,
             new,
             changes,
+            conservative,
             old_newline: before.ends_with('\n'),
             new_newline: after.ends_with('\n'),
         }
     }
 
     pub(crate) fn used_span_fallback(&self) -> bool {
-        matches!(self.changes.as_slice(), [change] if !change.old.is_empty()
-            && !change.new.is_empty() && change.old.len() + change.new.len() > MAX_DIFF_TOKENS)
+        self.conservative
     }
 
     pub(crate) fn touched_lines(&self) -> usize {
@@ -269,7 +361,29 @@ mod tests {
         for old in &samples {
             for new in &samples {
                 let mut restored = old.clone();
-                for change in changes(old, new).into_iter().rev() {
+                let (diff, fallback) = changes(old, new);
+                assert!(!fallback);
+                // Independent insert/delete distance via dynamic programming.
+                let mut costs: Vec<usize> = (0..=new.len()).collect();
+                for a in old {
+                    let mut diagonal = costs[0];
+                    costs[0] += 1;
+                    for (i, b) in new.iter().enumerate() {
+                        let cost = if a == b {
+                            diagonal
+                        } else {
+                            1 + costs[i].min(costs[i + 1])
+                        };
+                        diagonal = std::mem::replace(&mut costs[i + 1], cost);
+                    }
+                }
+                assert_eq!(
+                    diff.iter()
+                        .map(|c| c.old.len() + c.new.len())
+                        .sum::<usize>(),
+                    costs[new.len()]
+                );
+                for change in diff.into_iter().rev() {
                     restored.splice(change.old, new[change.new].iter().copied());
                 }
                 assert_eq!(restored, *new);
@@ -296,17 +410,25 @@ mod tests {
     }
 
     #[test]
-    fn very_large_unmatched_windows_stay_conservative() {
-        let gap = "x\n".repeat(MAX_DIFF_TOKENS / 2);
-        let before = format!("a\n{gap}a\n");
-        let after = format!("b\n{gap}b\n");
+    fn comparison_work_and_edit_distance_are_bounded() {
+        assert!(shortest_changes(&["a", "b"], &["c", "d"], 0, 0).is_none());
+        let before = "old\n".repeat(MAX_DISTANCE / 2 + 1);
+        let after = "new\n".repeat(MAX_DISTANCE / 2 + 1);
         let diff = LineDiff::new(&before, &after);
         assert!(diff.used_span_fallback());
-        assert_eq!(diff.touched_lines(), MAX_DIFF_TOKENS + 4);
-        // Equal edges never consume the token budget.
-        assert_eq!(
-            LineDiff::new(&before, &format!("a\n{gap}b\n")).touched_lines(),
-            2
-        );
+        assert_eq!(diff.touched_lines(), MAX_DISTANCE + 2);
+    }
+
+    #[test]
+    fn long_repeated_gap_is_free_at_the_patch_limit() {
+        let gap = "x\n".repeat(65_530);
+        for rows in [30, 31] {
+            let old = "old\n".repeat(rows);
+            let before = format!("{old}{gap}{old}");
+            let after = before.replace("old", "new");
+            let diff = LineDiff::new(&before, &after);
+            assert!(!diff.used_span_fallback());
+            assert_eq!(diff.touched_lines(), 4 * rows);
+        }
     }
 }
