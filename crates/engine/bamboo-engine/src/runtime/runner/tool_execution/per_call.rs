@@ -4282,6 +4282,8 @@ mod hook_tests {
 
     #[tokio::test]
     async fn personal_ledger_rechecks_disabled_policy_before_approval_replay() {
+        use serde_json::json;
+
         let tools = crate::session_app::approval_replay::framework_fixture::FixtureTools::new(&[
             "personal_ledger",
             "ledger",

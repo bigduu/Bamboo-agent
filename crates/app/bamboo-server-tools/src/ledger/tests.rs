@@ -171,17 +171,25 @@ async fn personal_ledger_rejects_untrusted_and_stale_callers_and_invalid_inputs(
         json!({"action":"create","title":"Plan","recurrence":{"kind":"daily"}}),
         json!({"action":"complete","id":"item"}),
     ] {
+        let result = bamboo_tools::permission::with_permission_replay_generation(
+            ctx.session_id().unwrap(),
+            &ctx.tool_call_id,
+            Some("invalid-request"),
+            tool.invoke(invalid.clone(), ctx.clone()),
+        )
+        .await;
         assert!(
-            tool.invoke(invalid.clone(), ctx.clone()).await.is_err(),
+            matches!(result, Err(ToolError::InvalidArguments(_))),
             "{invalid}"
         );
     }
     let mut plan = ctx.clone();
     plan.plan_read_only = true;
-    assert!(tool
+    let error = tool
         .invoke(json!({"action":"create","title":"Forbidden"}), plan.clone())
         .await
-        .is_err());
+        .unwrap_err();
+    assert!(error.to_string().contains("Plan mode"));
     assert_eq!(personal_call(&tool, &plan, query).await["total"], 0);
 }
 
