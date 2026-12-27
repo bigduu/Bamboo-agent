@@ -40,6 +40,9 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Fixed
 
+- A targeted Agent Team wait can return a worker’s completed report after
+  a direct clarification when the original dispatch and answer still match (#5155).
+
 - Preserve running and accepted Work when a replaced dependency changes. Project
   Managers now use the same dependency check for Supervisor review.
 
