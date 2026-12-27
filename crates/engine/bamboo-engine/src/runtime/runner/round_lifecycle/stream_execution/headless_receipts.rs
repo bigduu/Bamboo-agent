@@ -1,11 +1,11 @@
 //! Request-only previews of completed command output. The original tool rows
 //! remain the source of truth for persistence, the context ledger and replay.
 use super::{
-    session_previous_response_id, ContextManagementStrategy, Message, ProviderProtocol, Role,
-    Session, ToolHistoryProjection, ToolSchema,
+    session_previous_response_id, ContextManagementStrategy, Message, Role, Session,
+    ToolHistoryProjection, ToolSchema,
 };
 use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
-use bamboo_domain::{session::history::is_hidden_from_ui, SessionKind};
+use bamboo_domain::{session::history::is_hidden_from_ui, ProviderProtocol, SessionKind};
 use bamboo_tools::tools::exec_command::{ArgumentPreviewBudget, ExecCommandScope};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashSet};
