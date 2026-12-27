@@ -1528,59 +1528,46 @@ async fn bamboo_v1_routes_resolve_under_both_canonical_and_legacy_prefix() {
     }
 }
 
-/// #251 (finding 4): per-session actions (execute/events/stop/history/task/
-/// respond/child-approval) must resolve under BOTH their new canonical nested
-/// `/sessions/{id}/…` form AND their original flat `/…/{id}` form — the flat
-/// form is a permanent legacy alias to the same handler, not a breaking move.
 #[actix_web::test]
 async fn session_subresource_routes_resolve_under_nested_and_flat_alias() {
+    use actix_web::http::Method;
+
     let app = test::init_service(App::new().configure(configure_routes)).await;
-
-    // (method, nested path, flat legacy alias path)
-    let pairs: Vec<(&str, String, String)> = vec![
-        (
-            "GET",
-            "/api/v1/sessions/example/history".to_string(),
-            "/api/v1/history/example".to_string(),
-        ),
-        (
-            "GET",
-            "/api/v1/sessions/example/task".to_string(),
-            "/api/v1/task/example".to_string(),
-        ),
-        (
-            "GET",
-            "/api/v1/sessions/example/task/exists".to_string(),
-            "/api/v1/task/example/exists".to_string(),
-        ),
-        (
-            "GET",
-            "/api/v1/sessions/example/respond/pending".to_string(),
-            "/api/v1/respond/example/pending".to_string(),
-        ),
-        (
-            "POST",
-            "/api/v1/sessions/example/stop".to_string(),
-            "/api/v1/stop/example".to_string(),
-        ),
-        (
-            "POST",
-            "/api/v1/sessions/example/child-approval".to_string(),
-            "/api/v1/child-approval/example".to_string(),
-        ),
-    ];
-
-    for (method, nested, flat) in pairs {
-        for uri in [&nested, &flat] {
-            let req = match method {
-                "POST" => test::TestRequest::post().uri(uri).to_request(),
-                _ => test::TestRequest::get().uri(uri).to_request(),
-            };
+    for (method, action, flat) in [
+        (Method::GET, "execute/retry", "execute/example/retry"),
+        (Method::GET, "events", "events/example"),
+        (Method::GET, "history", "history/example"),
+        (Method::GET, "task", "task/example"),
+        (Method::GET, "task/exists", "task/example/exists"),
+        (Method::GET, "respond/pending", "respond/example/pending"),
+        (Method::POST, "respond", "respond/example"),
+        (Method::POST, "stop", "stop/example"),
+        (Method::POST, "child-approval", "child-approval/example"),
+    ] {
+        for uri in [
+            format!("/api/v1/sessions/example/{action}"),
+            format!("/api/v1/{flat}"),
+        ] {
+            let req = test::TestRequest::default()
+                .method(method.clone())
+                .uri(&uri)
+                .to_request();
             let resp = test::call_service(&app, req).await;
-            assert_ne!(
-                resp.status(),
-                StatusCode::NOT_FOUND,
-                "expected {method} {uri} to be registered (nested/alias parity, #251 finding 4)"
+            assert!(
+                !matches!(
+                    resp.status(),
+                    StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+                ),
+                "{method} {uri} returned {}",
+                resp.status()
+            );
+            let req = test::TestRequest::put().uri(&uri).to_request();
+            let resp = test::call_service(&app, req).await;
+            assert_eq!(resp.status(), StatusCode::METHOD_NOT_ALLOWED, "PUT {uri}");
+            assert_eq!(
+                resp.headers().get(header::ALLOW).unwrap(),
+                method.as_str(),
+                "PUT {uri}"
             );
         }
     }
