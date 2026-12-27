@@ -14,16 +14,38 @@ use walkdir::WalkDir;
 
 const INTERVAL: Duration = Duration::from_millis(500);
 
-type Stamp = (u64, u64, i64, i64, u64);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stamp {
+    // A name seen at registration whose metadata is not yet readable.
+    Namespace((i64, i64)),
+    Observed {
+        identity: (u64, u64),
+        ctime: (i64, i64),
+        len: u64,
+    },
+}
 
 fn stamp(meta: &std::fs::Metadata) -> Stamp {
-    (
-        meta.dev(),
-        meta.ino(),
-        meta.ctime(),
-        meta.ctime_nsec(),
-        meta.len(),
-    )
+    Stamp::Observed {
+        identity: (meta.dev(), meta.ino()),
+        ctime: (meta.ctime(), meta.ctime_nsec()),
+        len: meta.len(),
+    }
+}
+
+impl Stamp {
+    fn changed(self, old: Option<Self>, ignore_child_edits: bool) -> bool {
+        match (old, self) {
+            (Some(Self::Namespace(since)), Self::Observed { ctime, .. }) => ctime >= since,
+            (
+                Some(Self::Observed {
+                    identity: before, ..
+                }),
+                Self::Observed { identity, .. },
+            ) if ignore_child_edits => before != identity,
+            _ => old != Some(self),
+        }
+    }
 }
 
 // Native callbacks can start before watch() returns, or arrive long after
@@ -53,6 +75,24 @@ impl Native {
         }
     }
 
+    // A callback or a path left over at the end of a sweep need not be
+    // reachable by our non-link-following walk anymore. In particular,
+    // symlink_metadata alone follows links in the parent components.
+    fn recheck(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
+        use std::io::ErrorKind::NotFound;
+        let relative = path.strip_prefix(&self.root).map_err(|_| NotFound)?;
+        let mut parent = self.root.clone();
+        for component in relative.components() {
+            if !matches!(component, std::path::Component::Normal(_))
+                || !std::fs::symlink_metadata(&parent)?.is_dir()
+            {
+                return Err(NotFound.into());
+            }
+            parent.push(component);
+        }
+        std::fs::symlink_metadata(path)
+    }
+
     fn publish(
         &self,
         mut changed: BTreeSet<PathBuf>,
@@ -68,7 +108,7 @@ impl Native {
         // A callback for a path already reported by an earlier scan may
         // arrive in this batch. A newer edit always survives this check.
         for path in std::mem::take(&mut state.pending) {
-            if !state.echo(&path) {
+            if !state.echo(self, &path) {
                 changed.insert(path);
             }
         }
@@ -80,7 +120,7 @@ impl Native {
             };
             for path in &changed {
                 if project_for_resource_path(&self.root, path).is_some() {
-                    live.observe(path);
+                    live.observe(path, self.recheck(path));
                 }
             }
             state.observations = live;
@@ -95,11 +135,11 @@ impl Native {
 }
 
 impl Handoff {
-    fn echo(&mut self, path: &Path) -> bool {
+    fn echo(&mut self, source: &Native, path: &Path) -> bool {
         let Some(previous) = self.scanned.remove(path) else {
             return false;
         };
-        match std::fs::symlink_metadata(path) {
+        match source.recheck(path) {
             Ok(meta) => previous == Some(stamp(&meta)),
             Err(e) => e.kind() == std::io::ErrorKind::NotFound && previous.is_none(),
         }
@@ -118,21 +158,21 @@ struct Live {
 impl Live {
     // Only a sweep advances its cursor. In particular, a delayed echo must
     // not defer discovery of a subsequent deletion until the next pass.
-    fn visit(&mut self, path: &Path) -> bool {
-        let changed = self.observe(path);
+    fn visit(&mut self, path: &Path, meta: std::io::Result<std::fs::Metadata>) -> bool {
+        let changed = self.observe(path, meta);
         if let Some((path, stamp)) = self.remaining.remove_entry(path) {
             self.visited.insert(path, stamp);
         }
         changed
     }
 
-    fn observe(&mut self, path: &Path) -> bool {
+    fn observe(&mut self, path: &Path, meta: std::io::Result<std::fs::Metadata>) -> bool {
         let entries = if self.visited.contains_key(path) {
             &mut self.visited
         } else {
             &mut self.remaining
         };
-        let meta = match std::fs::symlink_metadata(path) {
+        let meta = match meta {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return entries.remove(path).is_some();
@@ -144,11 +184,7 @@ impl Live {
         let old = entries.insert(path.to_owned(), now);
         // Creating a file also changes its directory's ctime. Count the
         // child once, while still noticing directory replacement/removal.
-        if meta.is_dir() {
-            old.map(|s| (s.0, s.1)) != Some((now.0, now.1))
-        } else {
-            old != Some(now)
-        }
+        now.changed(old, meta.is_dir())
     }
 }
 
@@ -200,7 +236,13 @@ impl Sweep {
             };
             // Re-read under the same lock as the callback, so an older
             // directory entry can never overwrite a newer observation.
-            if source.handoff.lock().unwrap().observations.visit(&path) {
+            let mut state = source.handoff.lock().unwrap();
+            let meta = if self.finished_walk {
+                source.recheck(&path)
+            } else {
+                std::fs::symlink_metadata(&path)
+            };
+            if state.observations.visit(&path, meta) {
                 event.paths.push(path);
             }
         }
@@ -220,7 +262,9 @@ impl EventHandler for Native {
             }
             event.paths.retain(|path| {
                 let live = &mut state.observations;
-                if project_for_resource_path(&self.root, path).is_none() || !live.observe(path) {
+                if project_for_resource_path(&self.root, path).is_none()
+                    || !live.observe(path, self.recheck(path))
+                {
                     return false;
                 }
                 // FSEvents can report only the child of a newly created
@@ -232,7 +276,7 @@ impl EventHandler for Native {
                     {
                         break;
                     }
-                    live.observe(parent);
+                    live.observe(parent, self.recheck(parent));
                 }
                 true
             });
@@ -260,7 +304,7 @@ impl Registration {
         let since = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default();
-        let namespaces = resources(root, 2).map(|(path, _)| path).collect();
+        let namespaces = resource_paths(root, 2).collect();
         let (stop, stopped) = mpsc::channel();
         let (ready, pending) = mpsc::channel();
         let dir = root.to_owned();
@@ -305,7 +349,16 @@ impl Registration {
     }
 }
 
-fn resources(root: &Path, depth: usize) -> impl Iterator<Item = (PathBuf, std::fs::Metadata)> + '_ {
+// Registration needs names only. Fetch file identity and change time only
+// on the catch-up worker, which actually compares those values.
+fn resource_paths(root: &Path, depth: usize) -> impl Iterator<Item = PathBuf> + '_ {
+    resource_walk(root, depth).filter_map(Result::ok)
+}
+
+fn resource_walk(
+    root: &Path,
+    depth: usize,
+) -> impl Iterator<Item = Result<PathBuf, walkdir::Error>> + '_ {
     WalkDir::new(root)
         .follow_root_links(false)
         .max_depth(depth)
@@ -313,14 +366,8 @@ fn resources(root: &Path, depth: usize) -> impl Iterator<Item = (PathBuf, std::f
         .filter_entry(move |entry| {
             entry.depth() < 2 || project_for_resource_path(root, entry.path()).is_some()
         })
-        .filter_map(|entry| {
-            let entry = entry.ok()?;
-            if entry.depth() < 2 {
-                return None;
-            }
-            let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
-            Some((entry.into_path(), metadata))
-        })
+        .filter(|entry| !matches!(entry, Ok(e) if e.depth() < 2))
+        .map(|entry| entry.map(walkdir::DirEntry::into_path))
 }
 
 fn reconcile(
@@ -328,9 +375,11 @@ fn reconcile(
     source: &Native,
     ready: &mpsc::Receiver<()>,
     since: Duration,
-    mut namespaces: BTreeSet<PathBuf>,
+    namespaces: BTreeSet<PathBuf>,
 ) {
-    let mut previous = None::<BTreeMap<_, _>>;
+    let initial = Stamp::Namespace((since.as_secs() as i64, since.subsec_nanos() as i64));
+    let mut previous: BTreeMap<_, _> = namespaces.into_iter().map(|p| (p, initial)).collect();
+    let mut first = true;
     loop {
         // Always compare once *after* registration so an edit between the
         // last scan and the native subscription cannot fall into a gap.
@@ -344,37 +393,56 @@ fn reconcile(
         }
         let mut changed = BTreeSet::new();
         let mut current = BTreeMap::new();
-        for (path, meta) in resources(root, usize::MAX) {
+        let mut unreadable = BTreeSet::new();
+        for entry in resource_walk(root, usize::MAX) {
             if source.events.is_closed() {
                 return;
             }
-            let ctime = (meta.ctime(), meta.ctime_nsec());
-            let stamp = stamp(&meta);
-            // ctime includes atomic replacements, including files whose
-            // mtime was preserved. A deletion changes its parent directory.
-            let updated = match &previous {
-                Some(old) => old.get(&path) != Some(&stamp),
-                None => ctime >= (since.as_secs() as i64, since.subsec_nanos() as i64),
+            let path = match entry {
+                Ok(path) => path,
+                Err(error) => {
+                    unreadable.insert(error.path().unwrap_or(root).to_owned());
+                    continue;
+                }
             };
-            if updated {
-                changed.insert(path.clone());
+            let old = previous.remove(&path);
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    let now = stamp(&meta);
+                    // The first scan uses ctime to include atomic replacements
+                    // without publishing every file that predates registration.
+                    if now.changed(old.or(first.then_some(initial)), false) {
+                        changed.insert(path.clone());
+                    }
+                    current.insert(path, now);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    if old.is_some() {
+                        changed.insert(path);
+                    }
+                }
+                Err(_) => {
+                    if let Some(old) = old {
+                        current.insert(path, old);
+                    }
+                }
             }
-            current.insert(path, stamp);
         }
-        if let Some(old) = previous {
-            changed.extend(old.into_keys().filter(|p| !current.contains_key(p)));
-        } else {
-            changed.extend(
-                std::mem::take(&mut namespaces)
-                    .into_iter()
-                    .filter(|p| !current.contains_key(p)),
-            );
+        for (path, old) in previous {
+            // A failed walk cannot confirm a deletion. Keep the observation
+            // for the next scan or live sweep without following new symlinks.
+            if !unreadable.is_empty() && path.ancestors().any(|p| unreadable.contains(p)) {
+                current.insert(path, old);
+            } else {
+                changed.insert(path);
+            }
         }
         source.publish(changed, &mut current, bound);
         if bound {
             return;
         }
-        previous = Some(current);
+        previous = current;
+        first = false;
     }
 }
 
@@ -609,6 +677,90 @@ mod tests {
     }
 
     #[test]
+    fn startup_records_namespaces_without_descending_into_them() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let home = root.join("project-1");
+        let commands = home.join("commands");
+        let nested = commands.join("nested");
+        let settings = home.join("settings.json");
+        let file = nested.join("example.md");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(&file, "content").unwrap();
+        std::fs::write(&settings, "{}").unwrap();
+        std::fs::create_dir_all(home.join("state")).unwrap();
+        std::fs::write(home.join("state/ignored"), "ignored").unwrap();
+        assert_eq!(
+            resource_paths(root, 2).collect::<BTreeSet<_>>(),
+            BTreeSet::from([commands.clone(), settings.clone()])
+        );
+        assert_eq!(
+            resource_paths(root, usize::MAX).collect::<BTreeSet<_>>(),
+            BTreeSet::from([commands, settings, nested, file])
+        );
+    }
+
+    #[test]
+    fn unreadable_namespace_survives_handoff_until_deletion_is_confirmed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for mode in [0o400, 0o300] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            let home = root.join("project-1");
+            let path = home.join("settings.json");
+            std::fs::create_dir(&home).unwrap();
+            std::fs::write(&path, "{}").unwrap();
+            let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let namespaces = resource_paths(root, 2).collect();
+            // Deny either metadata lookup or directory listing at handoff.
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(mode)).unwrap();
+            let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let source = Native::new(root, events);
+            let (send, ready) = mpsc::channel();
+            send.send(()).unwrap();
+            reconcile(root, &source, &ready, since, namespaces);
+            std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(rx.try_recv().is_err());
+            let mut sweep = Sweep::new(root);
+            if mode == 0o300 {
+                sweep.tick(&source);
+                assert!(rx.try_recv().is_err());
+            }
+            std::fs::remove_file(&path).unwrap();
+            sweep.tick(&source);
+            assert_eq!(rx.try_recv().unwrap().unwrap().paths, vec![path]);
+            sweep.tick(&source);
+            assert!(rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn sweep_drops_a_namespace_when_its_project_becomes_a_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("projects");
+        let home = root.join("project-1");
+        let external = temp.path().join("external");
+        let path = home.join("settings.json");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut source = Native::new(&root, events);
+        let mut pending = BTreeMap::from([(path.clone(), Stamp::Namespace((0, 0)))]);
+        source.publish(BTreeSet::new(), &mut pending, true);
+
+        std::fs::rename(&home, &external).unwrap();
+        std::os::unix::fs::symlink(&external, &home).unwrap();
+        let mut sweep = Sweep::new(&root);
+        sweep.tick(&source);
+        assert_eq!(rx.try_recv().unwrap().unwrap().paths, vec![path.clone()]);
+        std::fs::write(external.join("settings.json"), "outside edit").unwrap();
+        source.handle_event(Ok(Event::new(EventKind::Any).add_path(path)));
+        sweep.tick(&source);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
     fn handoff_compares_the_last_gap_and_ignores_unrelated_paths() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();
@@ -618,7 +770,7 @@ mod tests {
         std::fs::write(&path, "old").unwrap();
         let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let (send, ready) = mpsc::channel();
-        let namespaces = resources(root, 2).map(|(p, _)| p).collect();
+        let namespaces = resource_paths(root, 2).collect();
         let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         std::fs::remove_file(&path).unwrap();
         std::fs::write(home.join("project.json"), "ignore").unwrap();
