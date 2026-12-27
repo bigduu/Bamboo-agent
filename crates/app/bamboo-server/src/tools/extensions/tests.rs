@@ -66,6 +66,72 @@ async fn extensions_are_root_only_and_gate_changes_before_execution() {
 const MARKDOWN: &str =
     "---\nname: demo\ndescription: Explain a demo\n---\nUse the demo reference.\n";
 
+#[cfg(unix)]
+#[tokio::test]
+async fn skill_management_reads_reuse_publication_but_detect_external_edits() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = AppState::new(temp.path().join("host")).await.unwrap();
+    // Own a separate store without a watcher. Only the management reads
+    // below can publish changes to this catalog.
+    let manager = Arc::new(SkillManager::with_config(bamboo_skills::SkillStoreConfig {
+        skills_dir: temp.path().join("catalog/skills"),
+        project_dir: None,
+        active_mode: None,
+    }));
+    let store = manager.store();
+    store.initialize().await.unwrap();
+    let tool = skills::ManageSkills {
+        manager: manager.clone(),
+        editor: Arc::new(OnceLock::from(McpEditor::from(&state))),
+        writes: Default::default(),
+    };
+    let demo = store.skills_dir().join("demo");
+    std::fs::create_dir_all(&demo).unwrap();
+    let file = demo.join("SKILL.md");
+    std::fs::write(&file, MARKDOWN).unwrap();
+    // Without native watches the store needs the initial ctime tick
+    // to pass before it can reuse a publication.
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    // An unchanged rebuild also retains the old publication. Count actual
+    // discovery starts, using the first read as a positive control.
+    let log = temp.path().join("discovery.log");
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::sync::Mutex::new(std::fs::File::create(&log).unwrap()))
+        .finish();
+    use tracing::instrument::WithSubscriber;
+    let dispatch = tracing::Dispatch::new(subscriber);
+    let list = || {
+        run(&tool, json!({"action":"list","query":"Explain a demo"}))
+            .with_subscriber(dispatch.clone())
+    };
+    let status =
+        || run(&tool, json!({"action":"status","id":"demo"})).with_subscriber(dispatch.clone());
+    let discoveries = || {
+        std::fs::read_to_string(&log)
+            .unwrap()
+            .matches("Reloading skills from disk")
+            .count()
+    };
+    assert_eq!(list().await["skills"][0]["id"], "demo");
+    let warm = discoveries();
+    assert!(warm > 0);
+    let (listed, inspected) = tokio::join!(list(), status());
+    assert_eq!(listed["skills"][0]["id"], "demo");
+    assert_eq!(inspected["valid"], true);
+    assert_eq!(discoveries() - warm, 0);
+
+    std::fs::write(
+        &file,
+        MARKDOWN.replace("Explain a demo", "Show a different example"),
+    )
+    .unwrap();
+    assert_eq!(list().await["skills"], json!([]));
+    assert!(discoveries() > warm);
+    std::fs::remove_file(file).unwrap();
+    assert_eq!(status().await["discovered"], false);
+}
+
 #[tokio::test]
 async fn skills_publish_verify_replace_and_retain_previous_without_overwriting() {
     let temp = tempfile::tempdir().unwrap();

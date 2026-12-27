@@ -4869,7 +4869,9 @@ impl SkillStore {
         self.reload_from_disk(false).await
     }
 
-    async fn refresh_current(&self) -> SkillResult<usize> {
+    /// Refresh before a read, reusing the catalog only when all observed inputs
+    /// still match. Discovery errors propagate to the caller.
+    pub async fn refresh_current(&self) -> SkillResult<usize> {
         self.reload_from_disk(true).await
     }
 
