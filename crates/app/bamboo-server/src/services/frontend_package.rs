@@ -828,35 +828,27 @@ mod tests {
         write_test_zip(&package_path, &manifest);
 
         let data_temp = tempdir().unwrap();
-        let status = ensure_current_frontend_dir_in(data_temp.path(), Some(&package_path))
-            .expect("frontend extraction should succeed");
-
+        let install =
+            || ensure_current_frontend_dir_in(data_temp.path(), Some(&package_path)).unwrap();
+        let status = install();
+        let entry = status.frontend_dir.join(&manifest.entry);
         assert!(status.refreshed);
         assert_eq!(status.package_path.as_deref(), Some(package_path.as_path()));
         assert_eq!(status.bundled_manifest, manifest);
-        assert_eq!(
-            std::fs::read_to_string(status.frontend_dir.join("index.html")).unwrap(),
-            "<html><body>ok</body></html>"
-        );
-        assert!(status
-            .frontend_dir
-            .join(&status.bundled_manifest.entry)
-            .is_file());
+        assert_eq!(std::fs::read(&entry).unwrap(), TEST_INDEX_HTML);
         assert!(status
             .frontend_dir
             .join(DUPLICATE_FRONTEND_MANIFEST_NAME)
             .is_file());
-        let local_manifest = read_local_manifest(&status.local_manifest_path)
-            .expect("local manifest should read")
-            .expect("local manifest should exist");
         assert_eq!(
-            local_manifest.frontend_version,
-            status.bundled_manifest.frontend_version
+            read_local_manifest(&status.local_manifest_path).unwrap(),
+            Some(manifest)
         );
-        assert_eq!(
-            local_manifest.bundle_hash,
-            status.bundled_manifest.bundle_hash
-        );
+
+        assert!(!install().refreshed);
+        std::fs::remove_file(&entry).unwrap();
+        assert!(install().refreshed);
+        assert_eq!(std::fs::read(entry).unwrap(), TEST_INDEX_HTML);
     }
 
     #[test]
