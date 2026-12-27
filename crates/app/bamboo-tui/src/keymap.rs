@@ -302,6 +302,16 @@ pub(crate) enum ActionAvailability {
 }
 
 macro_rules! spec {
+    // Only omit explicit contexts when each has a default, in the same order.
+    ($id:ident, $label:literal, $description:literal, $palette:expr, $($availability:ident,)?
+        [$(($context:ident, $keys:literal)),+ $(,)?]
+    ) => {
+        spec!(
+            $id, $label, $description, $palette, $($availability,)?
+            [$($context),+],
+            [$(($context, $keys)),+]
+        )
+    };
     ($id:ident, $label:literal, $description:literal, $palette:expr, $availability:ident,
         [$($context:ident),* $(,)?],
         [$(($default_context:ident, $keys:literal)),* $(,)?]
@@ -341,7 +351,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Quit or stop",
         "Stop an active run, otherwise quit the TUI",
         false,
-        [Global],
         [(Global, "Ctrl+C")]
     ),
     spec!(
@@ -349,7 +358,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Show help",
         "Open the resolved contextual keybinding reference",
         true,
-        [Global, Navigation],
         [(Global, "F1; Leader h"), (Navigation, "?")]
     ),
     spec!(
@@ -357,7 +365,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Show notifications",
         "Open the full status, warning, and error log",
         true,
-        [Global],
         [(Global, "Ctrl+L; Leader l")]
     ),
     spec!(
@@ -365,7 +372,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Command palette",
         "Search built-in and session-aware commands",
         false,
-        [Global],
         [(Global, "Ctrl+K; Leader k")]
     ),
     spec!(
@@ -374,7 +380,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Start fresh and keep the current session in background",
         true,
         Always,
-        [Global],
         [(Global, "Ctrl+N; Leader n")]
     ),
     spec!(
@@ -382,7 +387,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Reopen question",
         "Restore a dismissed pending agent question",
         false,
-        [Global],
         [(Global, "Ctrl+Q; Leader q")]
     ),
     spec!(
@@ -391,7 +395,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Choose a provider-qualified model and reasoning profile",
         true,
         Chat,
-        [Global],
         [(Global, "Ctrl+O; Leader m")]
     ),
     spec!(
@@ -400,7 +403,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Search and resume an existing session",
         true,
         Chat,
-        [Global],
         [(Global, "Ctrl+P; Leader p")]
     ),
     spec!(
@@ -409,7 +411,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Return to the parent of the active child session",
         false,
         Chat,
-        [Global],
         [(Global, "F4")]
     ),
     spec!(
@@ -418,7 +419,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Inspect and navigate the active parent/child session graph",
         true,
         Chat,
-        [Global],
         [(Global, "Leader a")]
     ),
     spec!(
@@ -427,7 +427,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Inspect the active session's live task tree and plan lifecycle",
         true,
         Chat,
-        [Global],
         [(Global, "Leader t")]
     ),
     spec!(
@@ -436,7 +435,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Request cancellation of the active agent run",
         true,
         ActiveRun,
-        [Global, Chat],
         [(Global, "Ctrl+S; Leader s"), (Chat, "Ctrl+S; Leader s")]
     ),
     spec!(
@@ -445,7 +443,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Toggle the focused block or the default for new details",
         true,
         Chat,
-        [Chat, ConversationBlock],
         [
             (Chat, "Ctrl+X; Leader x"),
             (ConversationBlock, "Ctrl+X; Leader x")
@@ -512,7 +509,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Next tab",
         "Switch to the next top-level tab",
         false,
-        [Global],
         [(Global, "Tab")]
     ),
     spec!(
@@ -520,7 +516,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Previous tab",
         "Switch to the previous top-level tab",
         false,
-        [Global],
         [(Global, "Shift+Tab")]
     ),
     spec!(
@@ -528,7 +523,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Open Chat tab",
         "Switch directly to Chat outside text entry",
         false,
-        [Navigation],
         [(Navigation, "1")]
     ),
     spec!(
@@ -536,7 +530,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Open Sessions tab",
         "Switch directly to Sessions outside text entry",
         false,
-        [Navigation],
         [(Navigation, "2")]
     ),
     spec!(
@@ -544,7 +537,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Open MCP tab",
         "Switch directly to MCP outside text entry",
         false,
-        [Navigation],
         [(Navigation, "3")]
     ),
     spec!(
@@ -552,7 +544,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Open Schedules tab",
         "Switch directly to Schedules outside text entry",
         false,
-        [Navigation],
         [(Navigation, "4")]
     ),
     spec!(
@@ -560,7 +551,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Open Skills tab",
         "Switch directly to Skills outside text entry",
         false,
-        [Navigation],
         [(Navigation, "5")]
     ),
     spec!(
@@ -568,7 +558,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Open Config tab",
         "Switch directly to Config outside text entry",
         false,
-        [Navigation],
         [(Navigation, "6")]
     ),
     spec!(
@@ -576,28 +565,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Move up",
         "Move selection or scroll one row upward",
         false,
-        [
-            Help,
-            Notifications,
-            QuestionOptions,
-            QuestionInspect,
-            PermissionRuleConfirm,
-            Sessions,
-            Mcp,
-            Schedules,
-            ScheduleRuns,
-            ScheduleSessions,
-            FenceCopyPicker,
-            Skills,
-            Config,
-            Permissions,
-            SubagentTree,
-            TaskPlan,
-            SessionPickerBrowse,
-            ModelPicker,
-            CommandPalette,
-            TerminalSettings
-        ],
         [
             (Help, "Up; k"),
             (Notifications, "Up; k"),
@@ -627,28 +594,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Move selection or scroll one row downward",
         false,
         [
-            Help,
-            Notifications,
-            QuestionOptions,
-            QuestionInspect,
-            PermissionRuleConfirm,
-            Sessions,
-            Mcp,
-            Schedules,
-            ScheduleRuns,
-            ScheduleSessions,
-            FenceCopyPicker,
-            Skills,
-            Config,
-            Permissions,
-            SubagentTree,
-            TaskPlan,
-            SessionPickerBrowse,
-            ModelPicker,
-            CommandPalette,
-            TerminalSettings
-        ],
-        [
             (Help, "Down; j"),
             (Notifications, "Down; j"),
             (QuestionOptions, "Down; j"),
@@ -677,21 +622,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Move or scroll one page upward",
         false,
         [
-            Help,
-            Notifications,
-            QuestionOptions,
-            QuestionInspect,
-            PermissionRuleConfirm,
-            Config,
-            ScheduleRuns,
-            ScheduleSessions,
-            FenceCopyPicker,
-            SubagentTree,
-            TaskPlan,
-            ModelPicker,
-            CommandPalette
-        ],
-        [
             (Help, "PageUp"),
             (Notifications, "PageUp"),
             (QuestionOptions, "PageUp"),
@@ -712,21 +642,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Page down",
         "Move or scroll one page downward",
         false,
-        [
-            Help,
-            Notifications,
-            QuestionOptions,
-            QuestionInspect,
-            PermissionRuleConfirm,
-            Config,
-            ScheduleRuns,
-            ScheduleSessions,
-            FenceCopyPicker,
-            SubagentTree,
-            TaskPlan,
-            ModelPicker,
-            CommandPalette
-        ],
         [
             (Help, "PageDown"),
             (Notifications, "PageDown"),
@@ -749,18 +664,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Move to the first item or row",
         false,
         [
-            Help,
-            Notifications,
-            QuestionOptions,
-            QuestionInspect,
-            PermissionRuleConfirm,
-            ConversationBlock,
-            SubagentTree,
-            TaskPlan,
-            ModelPicker,
-            CommandPalette
-        ],
-        [
             (Help, "Home"),
             (Notifications, "Home"),
             (QuestionOptions, "Home"),
@@ -779,18 +682,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Move to the final item or row",
         false,
         [
-            Help,
-            Notifications,
-            QuestionOptions,
-            QuestionInspect,
-            PermissionRuleConfirm,
-            ConversationBlock,
-            SubagentTree,
-            TaskPlan,
-            ModelPicker,
-            CommandPalette
-        ],
-        [
             (Help, "End"),
             (Notifications, "End"),
             (QuestionOptions, "End"),
@@ -808,7 +699,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Pan left",
         "View earlier columns of the code fence source",
         false,
-        [FenceCopyPicker],
         [(FenceCopyPicker, "Left")]
     ),
     spec!(
@@ -816,7 +706,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Pan right",
         "View later columns of the code fence source",
         false,
-        [FenceCopyPicker],
         [(FenceCopyPicker, "Right")]
     ),
     spec!(
@@ -824,30 +713,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Activate",
         "Use, submit, open, or toggle the selected item",
         false,
-        [
-            QuestionOptions,
-            QuestionCustom,
-            QuestionNumber,
-            ConversationBlock,
-            Notifications,
-            Sessions,
-            Mcp,
-            Schedules,
-            ScheduleForm,
-            ScheduleRename,
-            ScheduleInterval,
-            ScheduleRuns,
-            ScheduleSessions,
-            FenceCopyPicker,
-            Skills,
-            Permissions,
-            SubagentTree,
-            SessionPickerBrowse,
-            SessionPickerRename,
-            ModelPicker,
-            CommandPalette,
-            TerminalSettings
-        ],
         [
             (QuestionOptions, "Enter"),
             (QuestionCustom, "Enter"),
@@ -878,32 +743,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Cancel or close",
         "Cancel the current mode without applying changes",
         false,
-        [
-            Help,
-            Notifications,
-            QuestionOptions,
-            QuestionCustom,
-            QuestionNumber,
-            QuestionInspect,
-            ScheduleForm,
-            ScheduleRename,
-            ScheduleInterval,
-            SchedulePrompt,
-            ScheduleRuns,
-            ScheduleSessions,
-            FenceCopyPicker,
-            ConfigEditor,
-            Permissions,
-            PermissionEditor,
-            SubagentTree,
-            TaskPlan,
-            SessionPickerBrowse,
-            SessionPickerRename,
-            SessionPickerPinning,
-            ModelPicker,
-            CommandPalette,
-            TerminalSettings
-        ],
         [
             (Help, "Esc; q; F1"),
             (Notifications, "Esc; q; F1"),
@@ -937,17 +776,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Remove the previous character from the focused input",
         false,
         [
-            QuestionCustom,
-            QuestionNumber,
-            ScheduleForm,
-            ScheduleRename,
-            ScheduleInterval,
-            SessionPickerBrowse,
-            SessionPickerRename,
-            ModelPicker,
-            CommandPalette
-        ],
-        [
             (QuestionCustom, "Backspace"),
             (QuestionNumber, "Backspace"),
             (ScheduleForm, "Backspace"),
@@ -964,20 +792,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Refresh",
         "Reload the current catalog or retry its last request",
         false,
-        [
-            Sessions,
-            Mcp,
-            ScheduleRuns,
-            SubagentTree,
-            TaskPlan,
-            SessionPickerBrowse,
-            SessionPickerRename,
-            SessionPickerPinning,
-            ModelPicker,
-            CommandPalette,
-            Permissions,
-            PermissionModeConfirm
-        ],
         [
             (Sessions, "r"),
             (Mcp, "r"),
@@ -999,12 +813,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Clear the current input",
         false,
         [
-            SessionPickerBrowse,
-            ModelPicker,
-            CommandPalette,
-            ScheduleInterval
-        ],
-        [
             (SessionPickerBrowse, "Ctrl+U"),
             (ModelPicker, "Ctrl+U"),
             (CommandPalette, "Ctrl+U"),
@@ -1016,7 +824,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Previous reasoning effort",
         "Select the previous canonical reasoning profile",
         false,
-        [ModelPicker],
         [(ModelPicker, "Left")]
     ),
     spec!(
@@ -1024,7 +831,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Next reasoning effort",
         "Select the next canonical reasoning profile",
         false,
-        [ModelPicker],
         [(ModelPicker, "Right")]
     ),
     spec!(
@@ -1032,14 +838,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Confirm",
         "Accept the pending confirmation",
         false,
-        [
-            ServeOffer,
-            SessionDeleteConfirm,
-            ScheduleDeleteConfirm,
-            PermissionDeleteConfirm,
-            PermissionRuleConfirm,
-            PermissionModeConfirm
-        ],
         [
             (ServeOffer, "y; Enter"),
             (SessionDeleteConfirm, "y; Enter"),
@@ -1055,14 +853,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Decline or cancel the pending confirmation",
         false,
         [
-            ServeOffer,
-            SessionDeleteConfirm,
-            ScheduleDeleteConfirm,
-            PermissionDeleteConfirm,
-            PermissionRuleConfirm,
-            PermissionModeConfirm
-        ],
-        [
             (ServeOffer, "n; Esc"),
             (SessionDeleteConfirm, "n; Esc"),
             (ScheduleDeleteConfirm, "n; Esc"),
@@ -1076,7 +866,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Slash commands",
         "Open command discovery from an empty Chat composer",
         false,
-        [Chat],
         [(Chat, "/")]
     ),
     spec!(
@@ -1084,7 +873,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Send message",
         "Send the current Chat composer draft",
         false,
-        [Chat],
         [(Chat, "Enter")]
     ),
     ActionSpec {
@@ -1108,7 +896,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Insert newline",
         "Insert a newline without sending the Chat draft",
         false,
-        [Chat],
         [(Chat, "Alt+Enter; Shift+Enter")]
     ),
     spec!(
@@ -1116,7 +903,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Scroll transcript up",
         "Scroll the Chat transcript upward",
         false,
-        [Chat],
         [(Chat, "PageUp; Alt+Up")]
     ),
     spec!(
@@ -1124,7 +910,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Scroll transcript down",
         "Scroll the Chat transcript downward",
         false,
-        [Chat],
         [(Chat, "PageDown; Alt+Down")]
     ),
     spec!(
@@ -1132,7 +917,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Transcript top",
         "Jump to the top of the Chat transcript",
         false,
-        [Chat],
         [(Chat, "Ctrl+Home")]
     ),
     spec!(
@@ -1140,7 +924,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Transcript bottom",
         "Jump to the newest Chat output",
         false,
-        [Chat],
         [(Chat, "Ctrl+End; Ctrl+G")]
     ),
     spec!(
@@ -1148,7 +931,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Focus conversation blocks",
         "Move keyboard focus from the composer into rendered blocks",
         false,
-        [Chat],
         [(Chat, "Ctrl+B")]
     ),
     spec!(
@@ -1156,7 +938,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Focus composer",
         "Return keyboard focus to the Chat composer",
         false,
-        [ConversationBlock],
         [(ConversationBlock, "Esc; Ctrl+B")]
     ),
     spec!(
@@ -1164,7 +945,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Previous block",
         "Move focus to the previous conversation block",
         false,
-        [ConversationBlock],
         [(ConversationBlock, "Up")]
     ),
     spec!(
@@ -1172,7 +952,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Next block",
         "Move focus to the next conversation block",
         false,
-        [ConversationBlock],
         [(ConversationBlock, "Down")]
     ),
     spec!(
@@ -1180,7 +959,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Scroll block up",
         "Scroll the focused detail block upward",
         false,
-        [ConversationBlock],
         [(ConversationBlock, "k")]
     ),
     spec!(
@@ -1188,7 +966,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Scroll block down",
         "Scroll the focused detail block downward",
         false,
-        [ConversationBlock],
         [(ConversationBlock, "j")]
     ),
     spec!(
@@ -1196,7 +973,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Page block up",
         "Scroll the focused detail block up by one viewport",
         false,
-        [ConversationBlock],
         [(ConversationBlock, "PageUp")]
     ),
     spec!(
@@ -1204,7 +980,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Page block down",
         "Scroll the focused detail block down by one viewport",
         false,
-        [ConversationBlock],
         [(ConversationBlock, "PageDown")]
     ),
     spec!(
@@ -1212,7 +987,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Previous diff hunk",
         "Jump to the previous hunk in the focused file change",
         false,
-        [ConversationBlock],
         [(ConversationBlock, "[")]
     ),
     spec!(
@@ -1220,7 +994,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Next diff hunk",
         "Jump to the next hunk in the focused file change",
         false,
-        [ConversationBlock],
         [(ConversationBlock, "]")]
     ),
     spec!(
@@ -1228,7 +1001,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Toggle diff wrapping",
         "Wrap or clip long lines in the focused diff without changing copied content",
         false,
-        [ConversationBlock],
         [(ConversationBlock, "w")]
     ),
     spec!(
@@ -1254,7 +1026,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Inspect full value",
         "Open the full question/value inspector",
         false,
-        [QuestionOptions, QuestionCustom],
         [(QuestionOptions, "v"), (QuestionCustom, "Ctrl+V")]
     ),
     spec!(
@@ -1262,7 +1033,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Toggle inspected value",
         "Switch between the question and selected option",
         false,
-        [QuestionInspect, TaskPlan],
         [(QuestionInspect, "Tab"), (TaskPlan, "Tab")]
     ),
     spec!(
@@ -1270,7 +1040,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Custom answer",
         "Enter a free-text answer",
         false,
-        [QuestionOptions],
         [(QuestionOptions, "c")]
     ),
     spec!(
@@ -1278,7 +1047,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Option by number",
         "Enter a multi-digit option number",
         false,
-        [QuestionOptions],
         [(QuestionOptions, "g")]
     ),
     spec!(
@@ -1286,7 +1054,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Answer option 1",
         "Submit question option 1",
         false,
-        [QuestionOptions],
         [(QuestionOptions, "1")]
     ),
     spec!(
@@ -1294,7 +1061,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Answer option 2",
         "Submit question option 2",
         false,
-        [QuestionOptions],
         [(QuestionOptions, "2")]
     ),
     spec!(
@@ -1302,7 +1068,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Answer option 3",
         "Submit question option 3",
         false,
-        [QuestionOptions],
         [(QuestionOptions, "3")]
     ),
     spec!(
@@ -1310,7 +1075,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Answer option 4",
         "Submit question option 4",
         false,
-        [QuestionOptions],
         [(QuestionOptions, "4")]
     ),
     spec!(
@@ -1318,7 +1082,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Answer option 5",
         "Submit question option 5",
         false,
-        [QuestionOptions],
         [(QuestionOptions, "5")]
     ),
     spec!(
@@ -1326,7 +1089,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Answer option 6",
         "Submit question option 6",
         false,
-        [QuestionOptions],
         [(QuestionOptions, "6")]
     ),
     spec!(
@@ -1334,7 +1096,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Answer option 7",
         "Submit question option 7",
         false,
-        [QuestionOptions],
         [(QuestionOptions, "7")]
     ),
     spec!(
@@ -1342,7 +1103,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Answer option 8",
         "Submit question option 8",
         false,
-        [QuestionOptions],
         [(QuestionOptions, "8")]
     ),
     spec!(
@@ -1350,7 +1110,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Answer option 9",
         "Submit question option 9",
         false,
-        [QuestionOptions],
         [(QuestionOptions, "9")]
     ),
     spec!(
@@ -1358,7 +1117,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Delete selection",
         "Open a destructive confirmation for the selected item",
         false,
-        [Sessions, Schedules, SessionPickerBrowse, Permissions],
         [
             (Sessions, "d"),
             (Schedules, "d"),
@@ -1371,7 +1129,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Check session loop status",
         "Read the selected session's paced loop status",
         false,
-        [Sessions],
         [(Sessions, "l")]
     ),
     spec!(
@@ -1379,7 +1136,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Next page",
         "Load the next page of sessions",
         false,
-        [Sessions],
         [(Sessions, "]")]
     ),
     spec!(
@@ -1387,7 +1143,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Previous page",
         "Load the previous page of sessions",
         false,
-        [Sessions],
         [(Sessions, "[")]
     ),
     spec!(
@@ -1395,7 +1150,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Show tools",
         "Load tools for the selected MCP server",
         false,
-        [Mcp],
         [(Mcp, "t")]
     ),
     spec!(
@@ -1403,7 +1157,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "New schedule",
         "Open the new schedule form",
         false,
-        [Schedules],
         [(Schedules, "n")]
     ),
     spec!(
@@ -1411,7 +1164,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Rename schedule",
         "Change the selected schedule's name",
         false,
-        [Schedules],
         [(Schedules, "e")]
     ),
     spec!(
@@ -1419,7 +1171,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Edit schedule interval",
         "Change how many seconds pass between runs of the selected Interval schedule",
         false,
-        [Schedules],
         [(Schedules, "i")]
     ),
     spec!(
@@ -1427,7 +1178,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Edit Daily schedule time",
         "Change the selected Daily schedule's saved local clock time",
         false,
-        [Schedules],
         [(Schedules, "c")]
     ),
     spec!(
@@ -1435,7 +1185,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Edit Weekly schedule time",
         "Change the selected Weekly Task schedule's saved local clock time",
         false,
-        [Schedules],
         [(Schedules, "w")]
     ),
     spec!(
@@ -1443,7 +1192,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Edit Monthly schedule time",
         "Change the selected Monthly Task schedule's saved local clock time",
         false,
-        [Schedules],
         [(Schedules, "m")]
     ),
     spec!(
@@ -1451,7 +1199,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Edit Once schedule time",
         "Move an upcoming Once Task schedule to another date and time",
         false,
-        [Schedules],
         [(Schedules, "o")]
     ),
     spec!(
@@ -1459,7 +1206,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Edit Cron schedule expression",
         "Change the selected Cron Task schedule's saved expression",
         false,
-        [Schedules],
         [(Schedules, "x")]
     ),
     spec!(
@@ -1467,7 +1213,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Edit task prompt",
         "Edit the selected Task schedule's saved prompt",
         false,
-        [Schedules],
         [(Schedules, "p")]
     ),
     spec!(
@@ -1475,7 +1220,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Save task prompt",
         "Save the task prompt editor buffer",
         false,
-        [SchedulePrompt],
         [(SchedulePrompt, "F2; Ctrl+S")]
     ),
     spec!(
@@ -1483,7 +1227,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Open schedule Sessions",
         "List Sessions created by the selected schedule",
         false,
-        [Schedules],
         [(Schedules, "s")]
     ),
     spec!(
@@ -1491,7 +1234,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Run schedule now",
         "Trigger the selected schedule immediately",
         false,
-        [Schedules],
         [(Schedules, "r")]
     ),
     spec!(
@@ -1499,7 +1241,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Enable or disable schedule",
         "Change whether the selected schedule runs automatically",
         false,
-        [Schedules],
         [(Schedules, "t")]
     ),
     spec!(
@@ -1507,7 +1248,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Cancel scheduled run",
         "Request cancellation of the selected active schedule occurrence",
         false,
-        [ScheduleRuns],
         [(ScheduleRuns, "x")]
     ),
     spec!(
@@ -1515,7 +1255,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Next field",
         "Move focus to the next form field",
         false,
-        [ScheduleForm],
         [(ScheduleForm, "Tab; Down")]
     ),
     spec!(
@@ -1523,7 +1262,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Previous field",
         "Move focus to the previous form field",
         false,
-        [ScheduleForm],
         [(ScheduleForm, "Shift+Tab; Up")]
     ),
     spec!(
@@ -1531,7 +1269,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Previous trigger",
         "Choose the previous schedule trigger while the Trigger field has focus",
         false,
-        [ScheduleForm],
         [(ScheduleForm, "Left")]
     ),
     spec!(
@@ -1539,7 +1276,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Next trigger",
         "Choose the next schedule trigger while the Trigger field has focus",
         false,
-        [ScheduleForm],
         [(ScheduleForm, "Right")]
     ),
     spec!(
@@ -1547,7 +1283,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Edit config",
         "Open the raw JSON configuration editor",
         false,
-        [Config],
         [(Config, "e")]
     ),
     spec!(
@@ -1555,7 +1290,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Save config",
         "Validate and save the configuration editor buffer",
         false,
-        [ConfigEditor],
         [(ConfigEditor, "F2; Ctrl+S; Leader s")]
     ),
     spec!(
@@ -1579,7 +1313,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "New permission rule",
         "Create a typed permission rule from exact JSON",
         false,
-        [Permissions],
         [(Permissions, "n")]
     ),
     spec!(
@@ -1587,7 +1320,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Edit permission rule",
         "Edit the selected typed permission rule",
         false,
-        [Permissions],
         [(Permissions, "e")]
     ),
     spec!(
@@ -1595,7 +1327,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Diagnose permission",
         "Evaluate a typed permission request without consuming a grant",
         false,
-        [Permissions],
         [(Permissions, "x")]
     ),
     spec!(
@@ -1603,7 +1334,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Submit permission form",
         "Validate and submit the typed permission JSON",
         false,
-        [PermissionEditor],
         [(PermissionEditor, "F2; Ctrl+S; Leader s")]
     ),
     spec!(
@@ -1611,7 +1341,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Rename session",
         "Rename the selected session",
         false,
-        [SessionPickerBrowse],
         [(SessionPickerBrowse, "F2")]
     ),
     spec!(
@@ -1619,7 +1348,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Pin or unpin session",
         "Toggle the selected session's pinned state",
         false,
-        [SessionPickerBrowse],
         [(SessionPickerBrowse, "F3")]
     ),
     spec!(
@@ -1627,7 +1355,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Load more",
         "Load the next session-picker page",
         false,
-        [SessionPickerBrowse],
         [(SessionPickerBrowse, "PageDown; ]")]
     ),
     spec!(
@@ -1635,7 +1362,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Expand tree node",
         "Expand the selected child-session branch or enter its first child",
         false,
-        [SubagentTree],
         [(SubagentTree, "Right; l")]
     ),
     spec!(
@@ -1643,7 +1369,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Collapse tree node",
         "Collapse the selected branch or move to its parent",
         false,
-        [SubagentTree],
         [(SubagentTree, "Left; h")]
     ),
     spec!(
@@ -1651,7 +1376,6 @@ pub(crate) static ACTION_SPECS: &[ActionSpec] = &[
         "Open pending child request",
         "Jump to the exact selected child's clarification or permission request",
         false,
-        [SubagentTree],
         [(SubagentTree, "p")]
     ),
 ];
