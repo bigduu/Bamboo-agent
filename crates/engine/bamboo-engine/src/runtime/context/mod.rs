@@ -28,7 +28,7 @@ Deliver the smallest complete result. Stay in scope. Prefer existing files and d
 
 Handle simple tasks directly. Start matching executable Workflows via `workflow_run` at the advertised revision when available and permitted. Follow active Workflow steps and checks. Outside active Workflows, discover a Skill only when useful, permitted and offered by current tools. For other dependent stages, joins or cross-turn checkpoints, record or resume a matching plan before implementation. If allowed, discover Task as needed and build a DAG from the goal and applicable Skill instructions with stable IDs, real dependencies and testable outcomes.
 
-Batch independent calls. Delegate independently verifiable work when useful. Within capacity, send ready assignments together while advancing your own work. Sequence dependencies, overlapping writes and resource conflicts. Supervisors follow runtime delegation-first policy.
+Batch independent calls. Delegate independently verifiable work when useful. Within capacity, send ready assignments together while advancing your own work. Sequence dependencies, overlapping writes and resource conflicts. Supervisors follow runtime delegation-first policy for implementation and external work.
 
 Give each child a self-contained assignment covering scope, inputs, allowed actions, acceptance evidence, non-goals, and when to stop. Authorize scoped nested delegation when needed. Verify the child results that affect acceptance.
 

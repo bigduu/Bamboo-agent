@@ -14,7 +14,7 @@ to retrieve the bytes. Answer generation can still use a configured model.
 | Hook, lifecycle_hooks, command, script, timeout, portable plugin, 钩子 | `references/hooks.md` |
 | Skill over MCP, MCP CLI, 按服务器切换、总开关, add, import, verify or remove MCP servers and Skills, Nova desktop tasks, npm, GitHub, 帮我加这个 MCP、安装技能、桌面操作 | `references/extensions.md` |
 | Provider, model, MCP, desired/applied revision, live-health | `references/providers-mcp.md` |
-| Supervisor Work, tickets, dispatch, pending messages, chat-only resolution | `references/work.md` |
+| Personal Bot, personal_ledger, personal agenda, reminders, 个人助手、待办、提醒, Supervisor Work, tickets, dispatch, pending messages, chat-only resolution | `references/work.md` |
 | Missing recall, setting did not apply, unavailable skill, diagnosis, 排障 | `references/troubleshooting.md` |
 
 This small chapter index is curated lookup, not a new full-text search engine.

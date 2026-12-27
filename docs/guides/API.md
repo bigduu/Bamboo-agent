@@ -27,8 +27,9 @@ Open the persistent, independent `bamboo-default-supervisor` Session without
 appending a message or starting a run. No request body is required. This owner
 endpoint uses the atomic Supervisor bootstrap port; concurrent clicks and
 reopening after restart return the same `session_id` and `incarnation_id`.
-Existing messages, model selection and birth identity are preserved. Clients
-can then read the normal Session detail and history endpoints.
+New Sessions start with the title **Personal Bot**. Existing titles, messages,
+model selection and birth identity are preserved. Clients can then read the
+normal Session detail and history endpoints.
 
 ```json
 {
@@ -49,6 +50,11 @@ credentials cannot create or open this authority.
 This endpoint is independent of `ticket_mutation` and `ticket_dispatch`: it
 does not change either flag or attach/import a Ticket scope. Session-list GETs
 remain read-only and include the real empty Supervisor after it is opened.
+
+Show Personal Bot conversation starters only with verified owner access and
+the `supervisor.personal_ledger.v1` bootstrap capability. This signals server
+support for the conversation tool. Current session policy and permissions
+still apply. Older hosts can continue to open the same conversation.
 
 ### Ledger todos
 
@@ -318,9 +324,11 @@ permissions and Skill eligibility. Setting a Goal does not explicitly select
 any Skill. The separate Goal evaluator receives no Skill tools. Replaying a
 saved Goal prompt cannot grant discovery access to a new run.
 
-The trusted default Supervisor uses its own delegation policy in both
-Standard and Ultra. It can use Work tools with current Work authority and
-scoped Session management through the installed Host ports. Its independent-Root followup
+The trusted default Supervisor handles conversation, drafts and the
+[personal agenda](../supervisor-identity.md#personal-bot) directly in both
+Standard and Ultra. It delegates implementation. It can use Work tools with
+current Work authority and scoped Session management through the installed
+Host ports. Its independent-Root followup
 requires an explicitly attached target in current authorized Project/lifetime
 scope. The Supervisor prefers eligible Work for deliverables that need durable
 tracking or acceptance. For assignments routed to independent Sessions, it lists

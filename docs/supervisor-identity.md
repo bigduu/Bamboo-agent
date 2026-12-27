@@ -76,10 +76,40 @@ its rejected identity to a cache. Unrelated I/O failures keep their existing
 runtime publication behavior. Task writes, migration, clear, copy and recovery
 must respect the same authority integrity boundary.
 
+## Personal Bot
+
+New default Supervisor conversations start with the title **Personal Bot**.
+Opening an existing one preserves its title, history, model and identity.
+Changing a title or choosing Ultra never grants Supervisor access.
+
+In either mode, ask questions, draft a message or check the personal Ledger
+in this conversation. For example, “I’m waiting for Lin’s quote. Remind me
+tomorrow at 10 am Shanghai time to follow up. Draft a message for me to review.”
+The assistant can record who you are waiting for and schedule a single
+reminder. It does not watch for replies or send the draft. Share personal
+details with a worker only when the user authorizes that handoff.
+
+When the server offers `personal_ledger`, the trusted default Supervisor can
+read the global personal agenda and manage single-occurrence to-dos.
+Project records stay in their own scope. The assistant can create, complete
+or cancel a to-do and move a reminder without changing its deadline. For
+other edits such as changing the due date, open the [Ledger](guides/API.md#ledger-todos).
+Saving a to-do and scheduling its reminder are separate outcomes. A scheduled
+reminder still depends on the running service and notification setup.
+
+These items use the existing global Ledger. They are visible in the Ledger
+view and to other sessions with global Ledger access. Enabling
+`memory.ledger_agenda_injection` can also add personal titles to session
+context. Keep sensitive details out of titles you want to share selectively.
+
+This tool does not expose the general scheduler, direct Jiandu memory access,
+shell commands or external messaging. See the [embedded manual](../crates/infra/bamboo-skills/assets/bamboo-manual/references/work.md)
+for the supported actions and how to interpret their receipts.
+
 ## Model role and thinking mode
 
 Supervisor identity and Ultra thinking mode
-are independent. A trusted Supervisor delegates execution in both Standard and
+are independent. A trusted Supervisor delegates implementation in both Standard and
 Ultra. Switching to Standard does not turn it into an implementation worker;
 selecting Ultra on an Ordinary Root does not make it a Supervisor.
 
@@ -87,7 +117,7 @@ selecting Ultra on an Ordinary Root does not make it a Supervisor.
 | --- | --- | --- |
 | Ordinary Root, Standard | Existing configured execution tools and permissions | Existing ordinary checks; no Supervisor exception |
 | Ordinary Root, Ultra | Proactive parallel delegation and verification with the same eligible tools as Standard | Ordinary Root authority |
-| Trusted Supervisor, Standard or Ultra | Bounded Session and Work orchestration | Only current, explicitly authorized scope |
+| Trusted Supervisor, Standard or Ultra | Direct conversation, personal Ledger, Session and Work orchestration | Only current, explicitly authorized scope |
 | Child | Its own profile, tools and permissions | Does not inherit Supervisor identity or management scope |
 
 The Supervisor owns task boundaries, planning, dispatch, progress, coordination,

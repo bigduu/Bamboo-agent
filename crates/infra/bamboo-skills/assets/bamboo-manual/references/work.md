@@ -1,4 +1,37 @@
-# Supervisor Work
+# Personal Bot and Supervisor Work
+
+## Personal requests
+
+Personal Bot uses the default Supervisor conversation in Standard and Ultra.
+New default conversations start with the title Personal Bot. Existing ones
+keep their history and title. Answer questions and draft messages here.
+Do not forward personal details to workers, create Tickets or contact others
+without authorization.
+
+For a request like “Remind me tomorrow at 10 am Shanghai time to follow up
+with Lin on the quote”, use the default Supervisor's `personal_ledger` if
+offered. It lists open, confirmed personal items in the global Ledger.
+Project items remain in their own scope. Plan mode permits only `agenda`.
+
+| Action | How to use it |
+| --- | --- |
+| `agenda` | Read `items`. For people you are waiting on, set `waiting_only` to true. To continue, pass `next_offset` as `offset`. Check coverage before claiming a complete list. |
+| `create` | Check for an existing item first. Supply a `title`. Optionally set `due_at` for a deadline, `remind_at` for one future reminder or `waiting_for` to record who owes a reply. |
+| `reschedule` | Give a new `remind_at`. The deadline stays unchanged. |
+| `complete`, `cancel` | Apply the requested change to the matched item. |
+
+Only change an item when `editable` is true. Copy its `id` and pass the latest
+`updated_at` as `expected_updated_at`. Refresh after a conflict and clarify
+ambiguous matches. Use the Ledger page for recurring items, multiple reminders
+or a change of deadline.
+
+Use the user's time zone, include an explicit offset and ask if the time is
+ambiguous. A deadline alone schedules no reminder. Check `reminder_scheduled`,
+`warnings` and `schedule_ids` before confirming a reminder. If only the to-do
+was saved, say so. Scheduling alone cannot confirm delivery. Recording
+`waiting_for` does not monitor replies or send messages.
+
+## Project work
 
 Work records a deliverable, its acceptance criteria and its execution history.
 Ask the Supervisor to create a draft or explicitly ask it to start a ready Work.

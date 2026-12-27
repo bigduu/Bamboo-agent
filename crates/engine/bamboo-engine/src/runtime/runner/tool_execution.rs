@@ -797,11 +797,12 @@ pub(super) async fn execute_admitted_tool_calls(
         && execution.session.authority_identity.is_ordinary();
     let call_batch = if execution.frame.config.persistence.is_some()
         && (ordinary_root
-            || execution
-                .tool_calls
-                .iter()
-                .any(|call| resolve(&call.function.name).as_deref() == Some("SubAgent")))
-    {
+            || execution.tool_calls.iter().any(|call| {
+                matches!(
+                    resolve(&call.function.name).as_deref(),
+                    Some("SubAgent" | "personal_ledger")
+                )
+            })) {
         bamboo_agent_core::tools::context::AssistantToolCallBatch::capture_checkpointed(
             execution.session,
             execution.tool_calls,
