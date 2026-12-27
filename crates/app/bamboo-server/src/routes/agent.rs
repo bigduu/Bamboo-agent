@@ -728,7 +728,9 @@ fn agent_v1_routes(cfg: &mut web::ServiceConfig) {
                 .route(web::post().to(agent::paced_loop::mutate)),
         );
 
-    if dev_endpoints_enabled() {
+    if cfg!(debug_assertions)
+        || dev_endpoints_requested(std::env::var("BAMBOO_ENABLE_DEV_ENDPOINTS").ok().as_deref())
+    {
         cfg.route("/dev/reset", web::post().to(agent::dev::reset));
     }
 
@@ -848,66 +850,24 @@ fn device_routes(cfg: &mut web::ServiceConfig) {
         .route("/stream", web::get().to(agent::ws_v2::handler));
 }
 
-/// Whether the dev-only HTTP endpoints (e.g. `POST /api/v1/dev/reset`) should be
-/// registered. OFF by default in release builds; ON in debug builds (the local
-/// dev workflow) or when `BAMBOO_ENABLE_DEV_ENDPOINTS` is explicitly truthy. #11.
-fn dev_endpoints_enabled() -> bool {
-    cfg!(debug_assertions) || dev_endpoints_env_enabled()
+fn dev_endpoints_requested(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
 }
 
-/// The env-var half of [`dev_endpoints_enabled`], split out so it's testable
-/// independently of the build profile (`cfg!(debug_assertions)` is always true
-/// under `cargo test`).
-fn dev_endpoints_env_enabled() -> bool {
-    std::env::var("BAMBOO_ENABLE_DEV_ENDPOINTS")
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
-}
-
-#[cfg(test)]
-mod dev_gate_tests {
-    use super::dev_endpoints_env_enabled;
-
-    const VAR: &str = "BAMBOO_ENABLE_DEV_ENDPOINTS";
-
-    // Single test so the process-global env var is mutated serially (no other test
-    // reads this var). Saves/restores any pre-existing value.
-    #[test]
-    fn dev_endpoints_env_gate_is_off_by_default_and_only_on_for_truthy_values() {
-        let saved = std::env::var(VAR).ok();
-
-        std::env::remove_var(VAR);
-        assert!(
-            !dev_endpoints_env_enabled(),
-            "unset -> dev endpoints OFF (production default)"
-        );
-
-        for off in ["0", "false", "no", "off", "", "  ", "maybe"] {
-            std::env::set_var(VAR, off);
-            assert!(
-                !dev_endpoints_env_enabled(),
-                "{off:?} must NOT enable dev endpoints"
-            );
-        }
-
-        for on in [
-            "1", "true", "TRUE", "True", "yes", "Yes", "on", "ON", " on ",
-        ] {
-            std::env::set_var(VAR, on);
-            assert!(
-                dev_endpoints_env_enabled(),
-                "{on:?} must enable dev endpoints"
-            );
-        }
-
-        match saved {
-            Some(v) => std::env::set_var(VAR, v),
-            None => std::env::remove_var(VAR),
-        }
+#[test]
+fn dev_endpoints_require_an_explicit_opt_in_outside_debug_builds() {
+    assert!(!dev_endpoints_requested(None));
+    for off in ["0", "false", "no", "off", "", "  ", "maybe"] {
+        assert!(!dev_endpoints_requested(Some(off)), "{off:?}");
+    }
+    for on in [
+        "1", "true", "TRUE", "True", "yes", "Yes", "on", "ON", " on ",
+    ] {
+        assert!(dev_endpoints_requested(Some(on)), "{on:?}");
     }
 }
