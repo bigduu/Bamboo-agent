@@ -3,6 +3,65 @@ use actix_web::{dev::HttpServiceFactory, web};
 use super::{bamboo_v1::shared_v1_routes, native_scope};
 use crate::handlers::{agent, settings};
 
+/// Register the canonical API, public health probes and device endpoints.
+pub fn agent_routes(cfg: &mut web::ServiceConfig) {
+    cfg.service(native_scope("/api/v1", agent_v1_routes))
+        .route("/healthz", web::get().to(agent::health::healthz))
+        .route("/readyz", web::get().to(agent::health::readyz))
+        .service(native_scope("/v2", device_routes));
+}
+
+fn agent_v1_routes(cfg: &mut web::ServiceConfig) {
+    cfg.service(crate::handlers::minilm::resource())
+        .route("/bootstrap", web::get().to(agent::bootstrap::handler))
+        .configure(supervisor_routes)
+        .service(tickets_scope())
+        .configure(browser_routes)
+        .configure(chat_routes)
+        .configure(session_index_routes)
+        .configure(project_routes)
+        .configure(session_management_routes)
+        .configure(message_routes)
+        .configure(schedule_routes)
+        .configure(session_action_routes)
+        .route("/stream", web::get().to(agent::stream::handler))
+        .route(
+            "/notifications/preferences",
+            web::get().to(agent::notifications::get_preferences),
+        )
+        .route(
+            "/notifications/preferences",
+            web::put().to(agent::notifications::update_preferences),
+        )
+        .route(
+            "/notifications/test",
+            web::post().to(agent::notifications::send_test_notification),
+        )
+        .route(
+            "/sessions/{session_id}",
+            web::delete().to(agent::delete::handler),
+        )
+        .route("/health", web::get().to(agent::health::handler))
+        .configure(metrics_routes)
+        .service(mcp_scope())
+        .service(plugin_scope())
+        .service(ledger_scope())
+        .service(crate::discussions::http::local_scope())
+        .service(
+            web::resource("/sessions/{session_id}/loop")
+                .route(web::get().to(agent::paced_loop::status))
+                .route(web::post().to(agent::paced_loop::mutate)),
+        );
+
+    if cfg!(debug_assertions)
+        || dev_endpoints_requested(std::env::var("BAMBOO_ENABLE_DEV_ENDPOINTS").ok().as_deref())
+    {
+        cfg.route("/dev/reset", web::post().to(agent::dev::reset));
+    }
+
+    cfg.configure(shared_v1_routes);
+}
+
 fn mcp_scope() -> impl HttpServiceFactory {
     web::scope("/mcp")
         .route("/servers", web::get().to(agent::mcp::list_servers))
@@ -112,151 +171,147 @@ fn ledger_scope() -> impl HttpServiceFactory {
         .route("/agenda", web::get().to(agent::ledger::agenda))
 }
 
-/// Register the canonical API, public health probes and device endpoints.
-pub fn agent_routes(cfg: &mut web::ServiceConfig) {
-    cfg.service(native_scope("/api/v1", agent_v1_routes))
-        .route("/healthz", web::get().to(agent::health::healthz))
-        .route("/readyz", web::get().to(agent::health::readyz))
-        .service(native_scope("/v2", device_routes));
+fn supervisor_routes(cfg: &mut web::ServiceConfig) {
+    cfg.route(
+        "/supervisor/default",
+        web::post().to(agent::supervisor::open_default),
+    )
+    .service(
+        web::resource("/supervisor/default/scope")
+            .route(web::get().to(agent::supervisor::inspect_project_scope))
+            .route(web::put().to(agent::supervisor::configure_project_scope)),
+    )
+    .route(
+        "/supervisor/default/sessions",
+        web::get().to(agent::supervisor::inspect_managed_sessions),
+    )
+    .route(
+        "/supervisor/default/approvals",
+        web::get().to(agent::respond::list_supervisor_approval_cards),
+    )
+    .route(
+        "/supervisor/default/approvals/receipt",
+        web::get().to(agent::supervisor::read_approval_receipt),
+    )
+    .route(
+        "/supervisor/default/sessions/{target_id}/history",
+        web::post().to(agent::supervisor::inspect_managed_history),
+    )
+    .route(
+        "/supervisor/default/sessions/{target_id}",
+        web::put().to(agent::supervisor::configure_managed_session),
+    );
 }
 
-fn agent_v1_routes(cfg: &mut web::ServiceConfig) {
-    cfg.service(crate::handlers::minilm::resource())
-        .route("/bootstrap", web::get().to(agent::bootstrap::handler))
+fn tickets_scope() -> impl HttpServiceFactory {
+    web::scope("/tickets")
+        .configure(agent::tickets::codex_handoff::configure)
+        .configure(agent::tickets::patrol::configure)
+        .configure(agent::tickets::ready_policy::configure)
+        .configure(agent::tickets::sprints::configure)
+        .configure(agent::tickets::token_budget::configure)
+        .route("/scope", web::get().to(agent::tickets::scope))
+        .route("/initialize", web::post().to(agent::tickets::initialize))
+        .route("/overview", web::get().to(agent::tickets::overview))
+        .route("/world", web::post().to(agent::tickets::world))
         .route(
-            "/supervisor/default",
-            web::post().to(agent::supervisor::open_default),
-        )
-        .service(
-            web::resource("/supervisor/default/scope")
-                .route(web::get().to(agent::supervisor::inspect_project_scope))
-                .route(web::put().to(agent::supervisor::configure_project_scope)),
-        )
-        .route(
-            "/supervisor/default/sessions",
-            web::get().to(agent::supervisor::inspect_managed_sessions),
-        )
-        .route(
-            "/supervisor/default/approvals",
-            web::get().to(agent::respond::list_supervisor_approval_cards),
+            "/ingress/{message_id}",
+            web::get().to(agent::tickets::inspect_ingress),
         )
         .route(
-            "/supervisor/default/approvals/receipt",
-            web::get().to(agent::supervisor::read_approval_receipt),
+            "/ingress/{message_id}/dismiss",
+            web::post().to(agent::tickets::dismiss_ingress),
+        )
+        .route("/search", web::post().to(agent::tickets::search))
+        .route(
+            "/project-board",
+            web::post().to(agent::tickets::project_board),
         )
         .route(
-            "/supervisor/default/sessions/{target_id}/history",
-            web::post().to(agent::supervisor::inspect_managed_history),
+            "/project-run",
+            web::post().to(crate::app_state::ticket_application::project_manager::native_run::run),
+        )
+        .route("/inspect", web::post().to(agent::tickets::inspect))
+        .route("/changes", web::post().to(agent::tickets::changes))
+        .route(
+            "/control-receipt",
+            web::post().to(agent::tickets::control_receipt),
+        )
+        .route("/update", web::post().to(agent::tickets::update))
+        .route("/requests/respond", web::post().to(agent::tickets::respond))
+        .route("/dispatch", web::post().to(agent::tickets::dispatch))
+        .route(
+            "/bind-work-session",
+            web::post().to(agent::tickets::bind_work_session),
         )
         .route(
-            "/supervisor/default/sessions/{target_id}",
-            web::put().to(agent::supervisor::configure_managed_session),
+            "/dispatch/{key:.*}",
+            web::get().to(agent::tickets::dispatch_query),
         )
-        .service(
-            web::scope("/tickets")
-                .configure(agent::tickets::codex_handoff::configure)
-                .configure(agent::tickets::patrol::configure)
-                .configure(agent::tickets::ready_policy::configure)
-                .configure(agent::tickets::sprints::configure)
-                .configure(agent::tickets::token_budget::configure)
-                .route("/scope", web::get().to(agent::tickets::scope))
-                .route("/initialize", web::post().to(agent::tickets::initialize))
-                .route("/overview", web::get().to(agent::tickets::overview))
-                .route("/world", web::post().to(agent::tickets::world))
-                .route(
-                    "/ingress/{message_id}",
-                    web::get().to(agent::tickets::inspect_ingress),
-                )
-                .route(
-                    "/ingress/{message_id}/dismiss",
-                    web::post().to(agent::tickets::dismiss_ingress),
-                )
-                .route("/search", web::post().to(agent::tickets::search))
-                .route(
-                    "/project-board",
-                    web::post().to(agent::tickets::project_board),
-                )
-                .route(
-                    "/project-run",
-                    web::post()
-                        .to(crate::app_state::ticket_application::project_manager::native_run::run),
-                )
-                .route("/inspect", web::post().to(agent::tickets::inspect))
-                .route("/changes", web::post().to(agent::tickets::changes))
-                .route(
-                    "/control-receipt",
-                    web::post().to(agent::tickets::control_receipt),
-                )
-                .route("/update", web::post().to(agent::tickets::update))
-                .route("/requests/respond", web::post().to(agent::tickets::respond))
-                .route("/dispatch", web::post().to(agent::tickets::dispatch))
-                .route(
-                    "/bind-work-session",
-                    web::post().to(agent::tickets::bind_work_session),
-                )
-                .route(
-                    "/dispatch/{key:.*}",
-                    web::get().to(agent::tickets::dispatch_query),
-                )
-                .route("/artifacts/{hash}", web::get().to(agent::tickets::artifact)),
-        )
-        .route(
-            "/browser/sessions/{session_id}",
-            web::put().to(agent::browser::open),
-        )
-        .route(
-            "/browser/sessions/{session_id}",
-            web::get().to(agent::browser::state),
-        )
-        .route(
-            "/browser/sessions/{session_id}",
-            web::delete().to(agent::browser::close),
-        )
-        .route(
-            "/browser/sessions/{session_id}/tabs",
-            web::post().to(agent::browser::tab_create),
-        )
-        .route(
-            "/browser/sessions/{session_id}/tabs/activate",
-            web::post().to(agent::browser::tab_activate),
-        )
-        .route(
-            "/browser/sessions/{session_id}/tabs/close",
-            web::post().to(agent::browser::tab_close),
-        )
-        .route(
-            "/browser/sessions/{session_id}/navigate",
-            web::post().to(agent::browser::navigate),
-        )
-        .route(
-            "/browser/sessions/{session_id}/history",
-            web::post().to(agent::browser::history),
-        )
-        .route(
-            "/browser/sessions/{session_id}/viewport",
-            web::post().to(agent::browser::viewport),
-        )
-        .route(
-            "/browser/sessions/{session_id}/input",
-            web::post().to(agent::browser::input),
-        )
-        .route(
-            "/browser/sessions/{session_id}/dialog",
-            web::post().to(agent::browser::dialog_respond),
-        )
-        .route(
-            "/browser/sessions/{session_id}/dom",
-            web::get().to(agent::browser::dom),
-        )
-        .route(
-            "/browser/sessions/{session_id}/frame",
-            web::get().to(agent::browser::frame),
-        )
-        .route(
-            "/browser/sessions/{session_id}/screenshot",
-            web::get().to(agent::browser::screenshot),
-        )
-        .route("/chat", web::post().to(agent::chat::submit))
+        .route("/artifacts/{hash}", web::get().to(agent::tickets::artifact))
+}
+
+fn browser_routes(cfg: &mut web::ServiceConfig) {
+    cfg.route(
+        "/browser/sessions/{session_id}",
+        web::put().to(agent::browser::open),
+    )
+    .route(
+        "/browser/sessions/{session_id}",
+        web::get().to(agent::browser::state),
+    )
+    .route(
+        "/browser/sessions/{session_id}",
+        web::delete().to(agent::browser::close),
+    )
+    .route(
+        "/browser/sessions/{session_id}/tabs",
+        web::post().to(agent::browser::tab_create),
+    )
+    .route(
+        "/browser/sessions/{session_id}/tabs/activate",
+        web::post().to(agent::browser::tab_activate),
+    )
+    .route(
+        "/browser/sessions/{session_id}/tabs/close",
+        web::post().to(agent::browser::tab_close),
+    )
+    .route(
+        "/browser/sessions/{session_id}/navigate",
+        web::post().to(agent::browser::navigate),
+    )
+    .route(
+        "/browser/sessions/{session_id}/history",
+        web::post().to(agent::browser::history),
+    )
+    .route(
+        "/browser/sessions/{session_id}/viewport",
+        web::post().to(agent::browser::viewport),
+    )
+    .route(
+        "/browser/sessions/{session_id}/input",
+        web::post().to(agent::browser::input),
+    )
+    .route(
+        "/browser/sessions/{session_id}/dialog",
+        web::post().to(agent::browser::dialog_respond),
+    )
+    .route(
+        "/browser/sessions/{session_id}/dom",
+        web::get().to(agent::browser::dom),
+    )
+    .route(
+        "/browser/sessions/{session_id}/frame",
+        web::get().to(agent::browser::frame),
+    )
+    .route(
+        "/browser/sessions/{session_id}/screenshot",
+        web::get().to(agent::browser::screenshot),
+    );
+}
+
+fn chat_routes(cfg: &mut web::ServiceConfig) {
+    cfg.route("/chat", web::post().to(agent::chat::submit))
         .route(
             "/chat/recover",
             web::post().to(agent::chat::recover_first_chat),
@@ -282,462 +337,393 @@ fn agent_v1_routes(cfg: &mut web::ServiceConfig) {
         .route(
             "/prompt-presets/{preset_id}",
             web::delete().to(agent::prompt_presets::delete_prompt_preset),
-        )
-        // Session index / management (V2)
-        .route(
-            "/runs/active",
-            web::get().to(agent::sessions::running_sessions_snapshot),
-        )
-        .route(
-            "/subagents/team/{session_id}",
-            web::get().to(agent::subagent_snapshot::team),
-        )
-        .route(
-            "/subagents/snapshot",
-            web::get().to(agent::subagent_snapshot::handler),
-        )
-        .route(
-            "/actors/{root_id}/snapshot",
-            web::get().to(agent::actor_snapshot::handler),
-        )
-        .route(
-            "/sessions/{session_id}/guidance",
-            web::get().to(agent::guidance::list),
-        )
-        .route(
-            "/sessions/{session_id}/guidance",
-            web::post().to(agent::guidance::send),
-        )
-        .route(
-            "/sessions/{session_id}/guidance/{message_id}",
-            web::delete().to(agent::guidance::cancel),
-        )
-        .route(
-            "/sessions/{session_id}/dead-letters",
-            web::get().to(agent::dead_letters::inspect),
-        )
-        .route(
-            "/sessions/{session_id}/cache-diagnostics",
-            web::get().to(agent::traces::cache_diagnostics),
-        )
-        .route(
-            "/sessions/{session_id}/traces",
-            web::get().to(agent::traces::list),
-        )
-        .route(
-            "/sessions/{session_id}/traces/{trace_id}",
-            web::get().to(agent::traces::detail),
-        )
-        .route(
-            "/sessions/{session_id}/dead-letters/{message_id}/retry",
-            web::post().to(agent::dead_letters::retry),
-        )
-        .route("/sessions", web::get().to(agent::sessions::list_sessions))
-        .route("/sessions", web::post().to(agent::sessions::create_session))
-        .service(agent::sessions::content_search::resource())
-        .service(agent::sessions::file_preview::resource())
-        .route(
-            "/session-create-operations/{key}",
-            web::get().to(agent::sessions::get_session_create_operation),
-        )
-        // First-class Project registry. Register the literal migration route
-        // before `/{id}` so it cannot be captured as a Project id.
-        .route(
-            "/projects/migrations/legacy/dry-run",
-            web::post().to(agent::projects::legacy_dry_run),
-        )
-        .route(
-            "/worktrees/preferences",
-            web::get().to(agent::worktrees::get_preferences),
-        )
-        .route(
-            "/worktrees/preferences",
-            web::put().to(agent::worktrees::set_preferences),
-        )
-        .route(
-            "/worktrees/validate-root",
-            web::post().to(agent::worktrees::validate_root),
-        )
-        .route(
-            "/projects/{project_id}/worktrees",
-            web::get().to(agent::worktrees::list),
-        )
-        .route(
-            "/projects/{project_id}/worktrees",
-            web::post().to(agent::worktrees::create),
-        )
-        .route(
-            "/projects/{project_id}/worktrees/merge-state",
-            web::get().to(agent::worktrees::merge_state),
-        )
-        .route("/projects", web::get().to(agent::projects::list_projects))
-        .route("/projects", web::post().to(agent::projects::create_project))
-        .route(
-            "/projects/{project_id}/manager",
-            web::post().to(crate::app_state::ticket_application::project_manager::open),
-        )
-        .route(
-            "/projects/{project_id}/scan",
-            web::get().to(crate::app_state::ticket_application::project_scan::status),
-        )
-        .route(
-            "/projects/{project_id}/scan",
-            web::post().to(crate::app_state::ticket_application::project_scan::control),
-        )
-        .route(
-            "/projects/{project_id}",
-            web::get().to(agent::projects::get_project),
-        )
-        .route(
-            "/projects/{project_id}/session-categories",
-            web::get().to(agent::projects::project_session_categories),
-        )
-        .service(agent::projects::category_suggestion::resource())
-        .route(
-            "/projects/{project_id}",
-            web::patch().to(agent::projects::patch_project),
-        )
-        .route(
-            "/projects/{project_id}/workspaces",
-            web::post().to(agent::projects::bind_workspace),
-        )
-        .route(
-            "/projects/{project_id}/workspaces",
-            web::delete().to(agent::projects::unbind_workspace),
-        )
-        .route(
-            "/projects/{project_id}/resources",
-            web::get().to(agent::projects::project_resources),
-        )
-        .route(
-            "/projects/{project_id}/archive",
-            web::post().to(agent::projects::archive_project),
-        )
-        .route(
-            "/projects/{project_id}/unarchive",
-            web::post().to(agent::projects::unarchive_project),
-        )
-        .route(
-            "/sessions/cleanup",
-            web::post().to(agent::sessions::cleanup_sessions),
-        )
-        .route(
-            "/sessions/{session_id}",
-            web::get().to(agent::sessions::get_session),
-        )
-        .route(
-            "/sessions/{session_id}/root-mode-operations/{operation_id}",
-            web::post().to(agent::sessions::select_root_mode),
-        )
-        .service(
-            web::resource("/sessions/{session_id}/version-migration")
-                .route(web::get().to(agent::sessions::inspect_session_version_migration))
-                .route(web::post().to(agent::sessions::migrate_session_version)),
-        )
-        .route(
-            "/session-storage/archive-preview",
-            web::get().to(agent::sessions::preview_session_archives),
-        )
-        .route(
-            "/sessions/{session_id}/storage-archive",
-            web::post().to(agent::sessions::archive_session),
-        )
-        .route(
-            "/sessions/{session_id}/storage-archive/restore",
-            web::post().to(agent::sessions::restore_session_archive),
-        )
-        .route(
-            "/sessions/{session_id}/named-agent-profiles",
-            web::get().to(agent::named_agent_catalog::handler),
-        )
-        .route(
-            "/sessions/{session_id}/root-mode-operations/{operation_id}/recover",
-            web::post().to(agent::sessions::recover_root_mode),
-        )
-        .route(
-            "/sessions/{session_id}/copy",
-            web::post().to(agent::sessions::copy_session),
-        )
-        .route(
-            "/sessions/{session_id}/fork",
-            web::post().to(agent::sessions::fork_session),
-        )
-        .route(
-            "/sessions/{session_id}/system-prompt",
-            web::get().to(agent::sessions::get_system_prompt_snapshot),
-        )
-        .route(
-            "/sessions/{session_id}/discoverable-tools",
-            web::get().to(agent::sessions::list_discoverable_tools),
-        )
-        .route(
-            "/sessions/{session_id}/discoverable-tools",
-            web::post().to(agent::sessions::activate_discoverable_tools),
-        )
-        .route(
-            "/sessions/{session_id}/discoverable-tools",
-            web::delete().to(agent::sessions::deactivate_discoverable_tools),
-        )
-        .route(
-            "/sessions/{session_id}",
-            web::patch().to(agent::sessions::patch_session),
-        )
-        .route(
-            "/sessions/{session_id}/regenerate-title",
-            web::post().to(agent::sessions::regenerate_session_title),
-        )
-        .route(
-            "/sessions/{session_id}/clear",
-            web::post().to(agent::sessions::clear_session),
-        )
-        .route(
-            "/sessions/{session_id}/compact",
-            web::post().to(agent::sessions::compact_session),
-        )
-        .route(
-            "/sessions/{session_id}/compact",
-            web::get().to(agent::sessions::get_session_compaction),
-        )
-        .route(
-            "/sessions/{session_id}/compact/history",
-            web::get().to(agent::sessions::get_compaction_history),
-        )
-        .route(
-            "/sessions/{session_id}/compact/history",
-            web::post().to(agent::sessions::update_compaction_history),
-        )
-        .route(
-            "/sessions/{session_id}/compact/review",
-            web::post().to(agent::sessions::start_summary_review),
-        )
-        .route(
-            "/sessions/{session_id}/compact/review/{attempt}",
-            web::get().to(agent::sessions::summary_review_status),
-        )
-        .route(
-            "/sessions/{session_id}/compact/review/{attempt}/cancel",
-            web::post().to(agent::sessions::cancel_summary_review),
-        )
-        .route(
-            "/sessions/{session_id}/compact/{attempt_id}/recovery",
-            web::post().to(agent::sessions::respond_to_compaction),
-        )
-        .route(
-            "/sessions/{session_id}/compact/{attempt_id}/cancel",
-            web::post().to(agent::sessions::cancel_session_compaction),
-        )
-        .route(
-            "/sessions/{session_id}/project-dream/run",
-            web::post().to(agent::sessions::run_project_dream),
-        )
-        .service(
-            web::resource("/sessions/{session_id}/messages/{message_id}/corrections")
-                .route(web::get().to(agent::chat::corrections::list))
-                .route(web::post().to(agent::chat::corrections::apply)),
-        )
-        .service(
-            web::resource("/sessions/{session_id}/correction-evidence")
-                .route(web::get().to(agent::chat::corrections::evidence::preview))
-                .route(web::post().to(agent::chat::corrections::evidence::apply)),
-        )
-        .service(
-            web::resource("/sessions/{session_id}/correction-skill-draft")
-                .route(web::get().to(agent::chat::corrections::skill_draft::list))
-                .route(web::post().to(agent::chat::corrections::skill_draft::generate)),
-        )
-        .service(
-            web::resource("/sessions/{session_id}/correction-recurrence")
-                .route(web::post().to(agent::chat::corrections::shadow::recurrence::compare)),
-        )
-        .service(
-            web::resource("/sessions/{session_id}/correction-shadow")
-                .route(web::get().to(agent::chat::corrections::shadow::preview))
-                .route(web::post().to(agent::chat::corrections::shadow::propose)),
-        )
-        // Message management
-        .route(
-            "/sessions/{session_id}/messages/truncate",
-            web::post().to(agent::messages::truncate_messages),
-        )
-        .route(
-            "/sessions/{session_id}/checkpoint/preview",
-            web::post().to(agent::messages::preview_checkpoint),
-        )
-        .route(
-            "/sessions/{session_id}/checkpoint/confirm",
-            web::post().to(agent::messages::confirm_checkpoint),
-        )
-        .route(
-            "/sessions/{session_id}/restore",
-            web::post().to(agent::messages::restore_session_state),
-        )
-        .route(
-            "/sessions/{session_id}/messages/{message_id}",
-            web::patch().to(agent::messages::patch_message),
-        )
-        .route(
-            "/sessions/{session_id}/messages/{message_id}",
-            web::delete().to(agent::messages::delete_message),
-        )
-        .route(
-            "/sessions/{session_id}/attachments/{attachment_id}",
-            web::get().to(agent::sessions::get_attachment),
-        )
-        // Schedules (timed tasks)
-        .route(
-            "/schedules",
-            web::get().to(agent::schedules::list_schedules),
-        )
-        .route(
-            "/schedules",
-            web::post().to(agent::schedules::create_schedule),
-        )
-        .route(
-            "/schedules/preview",
-            web::post().to(agent::schedules::preview_schedule),
-        )
-        .route(
-            "/schedules/{schedule_id}",
-            web::patch().to(agent::schedules::patch_schedule),
-        )
-        .route(
-            "/schedules/{schedule_id}/name",
-            web::patch().to(agent::schedules::rename_schedule),
-        )
-        .route(
-            "/schedules/{schedule_id}/interval",
-            web::patch().to(agent::schedules::set_schedule_interval),
-        )
-        .route(
-            "/schedules/{schedule_id}/cron-expression",
-            web::patch().to(agent::schedules::set_schedule_cron_expression),
-        )
-        .route(
-            "/schedules/{schedule_id}/once-at",
-            web::patch().to(agent::schedules::set_schedule_once_at),
-        )
-        .route(
-            "/schedules/{schedule_id}/daily-time",
-            web::patch().to(agent::schedules::set_schedule_daily_time),
-        )
-        .route(
-            "/schedules/{schedule_id}/weekly-time",
-            web::patch().to(agent::schedules::set_schedule_weekly_time),
-        )
-        .route(
-            "/schedules/{schedule_id}/monthly-time",
-            web::patch().to(agent::schedules::set_schedule_monthly_time),
-        )
-        .route(
-            "/schedules/{schedule_id}/prompt",
-            web::patch().to(agent::schedules::set_schedule_prompt),
-        )
-        .route(
-            "/schedules/{schedule_id}",
-            web::delete().to(agent::schedules::delete_schedule),
-        )
-        .route(
-            "/schedules/{schedule_id}/run",
-            web::post().to(agent::schedules::run_now),
-        )
-        .route(
-            "/schedules/{schedule_id}/sessions",
-            web::get().to(agent::schedules::list_sessions_for_schedule),
-        )
-        .route(
-            "/schedules/{schedule_id}/runs",
-            web::get().to(agent::schedules::list_runs_for_schedule),
-        )
-        .route(
-            "/schedules/{schedule_id}/runs/{run_id}/cancel",
-            web::post().to(agent::schedules::cancel_schedule_run),
-        )
-        // Read-only execution defaults used when composing a turn.
-        .route(
-            "/execute/defaults",
-            web::get().to(agent::execute::defaults_handler),
-        )
-        .configure(session_aliases)
-        .route(
-            "/sessions/{session_id}/runs/{run_id}/output",
-            web::get().to(agent::run_output::handler),
-        )
-        .route(
-            "/sessions/{session_id}/runs/stop",
-            web::post().to(agent::stop::stop_run),
-        )
-        .route(
-            "/sessions/{session_id}/background-command-wait/cancel",
-            web::post().to(agent::stop::cancel_background_command_wait),
-        )
-        .route(
-            "/sessions/{session_id}/runs/{run_id}/background-commands/{command_id}",
-            web::get().to(agent::background_command::handler),
-        )
-        .route(
-            "/sessions/{session_id}/history/reasoning/{reference}",
-            web::get().to(agent::history::reasoning),
-        )
-        .route(
-            "/sessions/{session_id}/orchestration",
-            web::get().to(agent::task::orchestration),
-        )
-        .route(
-            "/sessions/{session_id}/orchestration/recheck",
-            web::post().to(agent::task::refresh_delivery),
-        )
-        .route(
-            "/sessions/{session_id}/task-requests",
-            web::post().to(agent::task::preview),
-        )
-        .route(
-            "/sessions/{session_id}/task-requests/decision",
-            web::post().to(agent::task::decide),
-        )
-        .route(
-            "/sessions/{session_id}/permission-decisions",
-            web::post().to(agent::respond::submit_permission_decision),
-        )
-        .route("/stream", web::get().to(agent::stream::handler))
-        // Notification preferences (backend-owned; replaces frontend localStorage)
-        .route(
-            "/notifications/preferences",
-            web::get().to(agent::notifications::get_preferences),
-        )
-        .route(
-            "/notifications/preferences",
-            web::put().to(agent::notifications::update_preferences),
-        )
-        .route(
-            "/notifications/test",
-            web::post().to(agent::notifications::send_test_notification),
-        )
-        .route(
-            "/sessions/{session_id}",
-            web::delete().to(agent::delete::handler),
-        )
-        .route("/health", web::get().to(agent::health::handler))
-        .configure(metrics_routes)
-        .service(mcp_scope())
-        .service(plugin_scope())
-        .service(ledger_scope())
-        .service(crate::discussions::http::local_scope())
-        .service(
-            web::resource("/sessions/{session_id}/loop")
-                .route(web::get().to(agent::paced_loop::status))
-                .route(web::post().to(agent::paced_loop::mutate)),
         );
-
-    if cfg!(debug_assertions)
-        || dev_endpoints_requested(std::env::var("BAMBOO_ENABLE_DEV_ENDPOINTS").ok().as_deref())
-    {
-        cfg.route("/dev/reset", web::post().to(agent::dev::reset));
-    }
-
-    cfg.configure(shared_v1_routes);
 }
 
-fn session_aliases(cfg: &mut web::ServiceConfig) {
+fn session_index_routes(cfg: &mut web::ServiceConfig) {
+    cfg.route(
+        "/runs/active",
+        web::get().to(agent::sessions::running_sessions_snapshot),
+    )
+    .route(
+        "/subagents/team/{session_id}",
+        web::get().to(agent::subagent_snapshot::team),
+    )
+    .route(
+        "/subagents/snapshot",
+        web::get().to(agent::subagent_snapshot::handler),
+    )
+    .route(
+        "/actors/{root_id}/snapshot",
+        web::get().to(agent::actor_snapshot::handler),
+    )
+    .route(
+        "/sessions/{session_id}/guidance",
+        web::get().to(agent::guidance::list),
+    )
+    .route(
+        "/sessions/{session_id}/guidance",
+        web::post().to(agent::guidance::send),
+    )
+    .route(
+        "/sessions/{session_id}/guidance/{message_id}",
+        web::delete().to(agent::guidance::cancel),
+    )
+    .route(
+        "/sessions/{session_id}/dead-letters",
+        web::get().to(agent::dead_letters::inspect),
+    )
+    .route(
+        "/sessions/{session_id}/cache-diagnostics",
+        web::get().to(agent::traces::cache_diagnostics),
+    )
+    .route(
+        "/sessions/{session_id}/traces",
+        web::get().to(agent::traces::list),
+    )
+    .route(
+        "/sessions/{session_id}/traces/{trace_id}",
+        web::get().to(agent::traces::detail),
+    )
+    .route(
+        "/sessions/{session_id}/dead-letters/{message_id}/retry",
+        web::post().to(agent::dead_letters::retry),
+    )
+    .route("/sessions", web::get().to(agent::sessions::list_sessions))
+    .route("/sessions", web::post().to(agent::sessions::create_session))
+    .service(agent::sessions::content_search::resource())
+    .service(agent::sessions::file_preview::resource())
+    .route(
+        "/session-create-operations/{key}",
+        web::get().to(agent::sessions::get_session_create_operation),
+    );
+}
+
+fn project_routes(cfg: &mut web::ServiceConfig) {
+    cfg.route(
+        "/projects/migrations/legacy/dry-run",
+        web::post().to(agent::projects::legacy_dry_run),
+    )
+    .route(
+        "/worktrees/preferences",
+        web::get().to(agent::worktrees::get_preferences),
+    )
+    .route(
+        "/worktrees/preferences",
+        web::put().to(agent::worktrees::set_preferences),
+    )
+    .route(
+        "/worktrees/validate-root",
+        web::post().to(agent::worktrees::validate_root),
+    )
+    .route(
+        "/projects/{project_id}/worktrees",
+        web::get().to(agent::worktrees::list),
+    )
+    .route(
+        "/projects/{project_id}/worktrees",
+        web::post().to(agent::worktrees::create),
+    )
+    .route(
+        "/projects/{project_id}/worktrees/merge-state",
+        web::get().to(agent::worktrees::merge_state),
+    )
+    .route("/projects", web::get().to(agent::projects::list_projects))
+    .route("/projects", web::post().to(agent::projects::create_project))
+    .route(
+        "/projects/{project_id}/manager",
+        web::post().to(crate::app_state::ticket_application::project_manager::open),
+    )
+    .route(
+        "/projects/{project_id}/scan",
+        web::get().to(crate::app_state::ticket_application::project_scan::status),
+    )
+    .route(
+        "/projects/{project_id}/scan",
+        web::post().to(crate::app_state::ticket_application::project_scan::control),
+    )
+    .route(
+        "/projects/{project_id}",
+        web::get().to(agent::projects::get_project),
+    )
+    .route(
+        "/projects/{project_id}/session-categories",
+        web::get().to(agent::projects::project_session_categories),
+    )
+    .service(agent::projects::category_suggestion::resource())
+    .route(
+        "/projects/{project_id}",
+        web::patch().to(agent::projects::patch_project),
+    )
+    .route(
+        "/projects/{project_id}/workspaces",
+        web::post().to(agent::projects::bind_workspace),
+    )
+    .route(
+        "/projects/{project_id}/workspaces",
+        web::delete().to(agent::projects::unbind_workspace),
+    )
+    .route(
+        "/projects/{project_id}/resources",
+        web::get().to(agent::projects::project_resources),
+    )
+    .route(
+        "/projects/{project_id}/archive",
+        web::post().to(agent::projects::archive_project),
+    )
+    .route(
+        "/projects/{project_id}/unarchive",
+        web::post().to(agent::projects::unarchive_project),
+    );
+}
+
+fn session_management_routes(cfg: &mut web::ServiceConfig) {
+    cfg.route(
+        "/sessions/cleanup",
+        web::post().to(agent::sessions::cleanup_sessions),
+    )
+    .route(
+        "/sessions/{session_id}",
+        web::get().to(agent::sessions::get_session),
+    )
+    .route(
+        "/sessions/{session_id}/root-mode-operations/{operation_id}",
+        web::post().to(agent::sessions::select_root_mode),
+    )
+    .service(
+        web::resource("/sessions/{session_id}/version-migration")
+            .route(web::get().to(agent::sessions::inspect_session_version_migration))
+            .route(web::post().to(agent::sessions::migrate_session_version)),
+    )
+    .route(
+        "/session-storage/archive-preview",
+        web::get().to(agent::sessions::preview_session_archives),
+    )
+    .route(
+        "/sessions/{session_id}/storage-archive",
+        web::post().to(agent::sessions::archive_session),
+    )
+    .route(
+        "/sessions/{session_id}/storage-archive/restore",
+        web::post().to(agent::sessions::restore_session_archive),
+    )
+    .route(
+        "/sessions/{session_id}/named-agent-profiles",
+        web::get().to(agent::named_agent_catalog::handler),
+    )
+    .route(
+        "/sessions/{session_id}/root-mode-operations/{operation_id}/recover",
+        web::post().to(agent::sessions::recover_root_mode),
+    )
+    .route(
+        "/sessions/{session_id}/copy",
+        web::post().to(agent::sessions::copy_session),
+    )
+    .route(
+        "/sessions/{session_id}/fork",
+        web::post().to(agent::sessions::fork_session),
+    )
+    .route(
+        "/sessions/{session_id}/system-prompt",
+        web::get().to(agent::sessions::get_system_prompt_snapshot),
+    )
+    .route(
+        "/sessions/{session_id}/discoverable-tools",
+        web::get().to(agent::sessions::list_discoverable_tools),
+    )
+    .route(
+        "/sessions/{session_id}/discoverable-tools",
+        web::post().to(agent::sessions::activate_discoverable_tools),
+    )
+    .route(
+        "/sessions/{session_id}/discoverable-tools",
+        web::delete().to(agent::sessions::deactivate_discoverable_tools),
+    )
+    .route(
+        "/sessions/{session_id}",
+        web::patch().to(agent::sessions::patch_session),
+    )
+    .route(
+        "/sessions/{session_id}/regenerate-title",
+        web::post().to(agent::sessions::regenerate_session_title),
+    )
+    .route(
+        "/sessions/{session_id}/clear",
+        web::post().to(agent::sessions::clear_session),
+    )
+    .route(
+        "/sessions/{session_id}/compact",
+        web::post().to(agent::sessions::compact_session),
+    )
+    .route(
+        "/sessions/{session_id}/compact",
+        web::get().to(agent::sessions::get_session_compaction),
+    )
+    .route(
+        "/sessions/{session_id}/compact/history",
+        web::get().to(agent::sessions::get_compaction_history),
+    )
+    .route(
+        "/sessions/{session_id}/compact/history",
+        web::post().to(agent::sessions::update_compaction_history),
+    )
+    .route(
+        "/sessions/{session_id}/compact/review",
+        web::post().to(agent::sessions::start_summary_review),
+    )
+    .route(
+        "/sessions/{session_id}/compact/review/{attempt}",
+        web::get().to(agent::sessions::summary_review_status),
+    )
+    .route(
+        "/sessions/{session_id}/compact/review/{attempt}/cancel",
+        web::post().to(agent::sessions::cancel_summary_review),
+    )
+    .route(
+        "/sessions/{session_id}/compact/{attempt_id}/recovery",
+        web::post().to(agent::sessions::respond_to_compaction),
+    )
+    .route(
+        "/sessions/{session_id}/compact/{attempt_id}/cancel",
+        web::post().to(agent::sessions::cancel_session_compaction),
+    )
+    .route(
+        "/sessions/{session_id}/project-dream/run",
+        web::post().to(agent::sessions::run_project_dream),
+    );
+}
+
+fn message_routes(cfg: &mut web::ServiceConfig) {
+    cfg.service(
+        web::resource("/sessions/{session_id}/messages/{message_id}/corrections")
+            .route(web::get().to(agent::chat::corrections::list))
+            .route(web::post().to(agent::chat::corrections::apply)),
+    )
+    .service(
+        web::resource("/sessions/{session_id}/correction-evidence")
+            .route(web::get().to(agent::chat::corrections::evidence::preview))
+            .route(web::post().to(agent::chat::corrections::evidence::apply)),
+    )
+    .service(
+        web::resource("/sessions/{session_id}/correction-skill-draft")
+            .route(web::get().to(agent::chat::corrections::skill_draft::list))
+            .route(web::post().to(agent::chat::corrections::skill_draft::generate)),
+    )
+    .service(
+        web::resource("/sessions/{session_id}/correction-recurrence")
+            .route(web::post().to(agent::chat::corrections::shadow::recurrence::compare)),
+    )
+    .service(
+        web::resource("/sessions/{session_id}/correction-shadow")
+            .route(web::get().to(agent::chat::corrections::shadow::preview))
+            .route(web::post().to(agent::chat::corrections::shadow::propose)),
+    )
+    .route(
+        "/sessions/{session_id}/messages/truncate",
+        web::post().to(agent::messages::truncate_messages),
+    )
+    .route(
+        "/sessions/{session_id}/checkpoint/preview",
+        web::post().to(agent::messages::preview_checkpoint),
+    )
+    .route(
+        "/sessions/{session_id}/checkpoint/confirm",
+        web::post().to(agent::messages::confirm_checkpoint),
+    )
+    .route(
+        "/sessions/{session_id}/restore",
+        web::post().to(agent::messages::restore_session_state),
+    )
+    .route(
+        "/sessions/{session_id}/messages/{message_id}",
+        web::patch().to(agent::messages::patch_message),
+    )
+    .route(
+        "/sessions/{session_id}/messages/{message_id}",
+        web::delete().to(agent::messages::delete_message),
+    )
+    .route(
+        "/sessions/{session_id}/attachments/{attachment_id}",
+        web::get().to(agent::sessions::get_attachment),
+    );
+}
+
+fn schedule_routes(cfg: &mut web::ServiceConfig) {
+    cfg.route(
+        "/schedules",
+        web::get().to(agent::schedules::list_schedules),
+    )
+    .route(
+        "/schedules",
+        web::post().to(agent::schedules::create_schedule),
+    )
+    .route(
+        "/schedules/preview",
+        web::post().to(agent::schedules::preview_schedule),
+    )
+    .route(
+        "/schedules/{schedule_id}",
+        web::patch().to(agent::schedules::patch_schedule),
+    )
+    .route(
+        "/schedules/{schedule_id}/name",
+        web::patch().to(agent::schedules::rename_schedule),
+    )
+    .route(
+        "/schedules/{schedule_id}/interval",
+        web::patch().to(agent::schedules::set_schedule_interval),
+    )
+    .route(
+        "/schedules/{schedule_id}/cron-expression",
+        web::patch().to(agent::schedules::set_schedule_cron_expression),
+    )
+    .route(
+        "/schedules/{schedule_id}/once-at",
+        web::patch().to(agent::schedules::set_schedule_once_at),
+    )
+    .route(
+        "/schedules/{schedule_id}/daily-time",
+        web::patch().to(agent::schedules::set_schedule_daily_time),
+    )
+    .route(
+        "/schedules/{schedule_id}/weekly-time",
+        web::patch().to(agent::schedules::set_schedule_weekly_time),
+    )
+    .route(
+        "/schedules/{schedule_id}/monthly-time",
+        web::patch().to(agent::schedules::set_schedule_monthly_time),
+    )
+    .route(
+        "/schedules/{schedule_id}/prompt",
+        web::patch().to(agent::schedules::set_schedule_prompt),
+    )
+    .route(
+        "/schedules/{schedule_id}",
+        web::delete().to(agent::schedules::delete_schedule),
+    )
+    .route(
+        "/schedules/{schedule_id}/run",
+        web::post().to(agent::schedules::run_now),
+    )
+    .route(
+        "/schedules/{schedule_id}/sessions",
+        web::get().to(agent::schedules::list_sessions_for_schedule),
+    )
+    .route(
+        "/schedules/{schedule_id}/runs",
+        web::get().to(agent::schedules::list_runs_for_schedule),
+    )
+    .route(
+        "/schedules/{schedule_id}/runs/{run_id}/cancel",
+        web::post().to(agent::schedules::cancel_schedule_run),
+    );
+}
+
+fn session_action_routes(cfg: &mut web::ServiceConfig) {
+    cfg.route(
+        "/execute/defaults",
+        web::get().to(agent::execute::defaults_handler),
+    );
     for path in [
         "/sessions/{session_id}/execute/retry",
         "/execute/{session_id}/retry",
@@ -777,6 +763,46 @@ fn session_aliases(cfg: &mut web::ServiceConfig) {
     ] {
         cfg.route(path, web::post().to(agent::child_approval::handler));
     }
+    cfg.route(
+        "/sessions/{session_id}/runs/{run_id}/output",
+        web::get().to(agent::run_output::handler),
+    )
+    .route(
+        "/sessions/{session_id}/runs/stop",
+        web::post().to(agent::stop::stop_run),
+    )
+    .route(
+        "/sessions/{session_id}/background-command-wait/cancel",
+        web::post().to(agent::stop::cancel_background_command_wait),
+    )
+    .route(
+        "/sessions/{session_id}/runs/{run_id}/background-commands/{command_id}",
+        web::get().to(agent::background_command::handler),
+    )
+    .route(
+        "/sessions/{session_id}/history/reasoning/{reference}",
+        web::get().to(agent::history::reasoning),
+    )
+    .route(
+        "/sessions/{session_id}/orchestration",
+        web::get().to(agent::task::orchestration),
+    )
+    .route(
+        "/sessions/{session_id}/orchestration/recheck",
+        web::post().to(agent::task::refresh_delivery),
+    )
+    .route(
+        "/sessions/{session_id}/task-requests",
+        web::post().to(agent::task::preview),
+    )
+    .route(
+        "/sessions/{session_id}/task-requests/decision",
+        web::post().to(agent::task::decide),
+    )
+    .route(
+        "/sessions/{session_id}/permission-decisions",
+        web::post().to(agent::respond::submit_permission_decision),
+    );
 }
 
 fn metrics_routes(cfg: &mut web::ServiceConfig) {
