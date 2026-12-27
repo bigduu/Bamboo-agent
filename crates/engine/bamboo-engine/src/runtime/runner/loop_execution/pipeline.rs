@@ -4375,6 +4375,7 @@ async fn run_pipeline_inner(
     let mut acceptance = super::acceptance::AcceptanceReview::new(session);
     let mut review_retried = false;
     let mut report_retry = None;
+    let mut retry_read_pair = false;
     let mut repeated_read_receipt = None;
     let mut disconnect_retried = false;
     let mut discovery_correction_used = false;
@@ -4627,6 +4628,7 @@ async fn run_pipeline_inner(
             acceptance = super::acceptance::AcceptanceReview::new(session);
             review_retried = false;
             report_retry = None;
+            retry_read_pair = false;
             repeated_read_receipt = None;
             tool_policy_guard.reset_observation_progress();
         }
@@ -4788,10 +4790,16 @@ async fn run_pipeline_inner(
                 .as_ref()
                 .is_some_and(|r| r.supplies_report_hint())
             && delivery_eligible
-            && turn_counter == 0
+            && (turn_counter == 0 || retry_read_pair)
             && !standalone_discovery
         {
-            crate::session_app::child_session::team_review::dispatch_hint(session)
+            crate::session_app::child_session::team_review::dispatch_hint(session).map(|hint| {
+                if retry_read_pair {
+                    format!("Both calls selected the same assignment. Neither ran. Choose the first message once and the second once. {hint}")
+                } else {
+                    hint
+                }
+            })
         } else {
             None
         };
@@ -5646,6 +5654,43 @@ async fn run_pipeline_inner(
                     "Supervisor tool discovery correction returned no tool call".into(),
                 ));
                 break;
+            }
+            // A closed two-file assignment is a single batch. Never start
+            // either worker on a duplicate proposal or invent a replacement
+            // call. Charge the attempt and allow one fresh proposal.
+            if retry_read_pair || (direct_dispatch && turn_counter == 0
+                && pending_review.is_none() && team_check.is_none()
+                && stream_output.tool_calls.len() == 2) {
+                let coverage = if direct_dispatch && !llm_output.output_truncated {
+                    crate::session_app::child_session::dispatch_schema::opening_coverage(
+                        &tool_schemas, &stream_output.tool_calls,
+                    )
+                } else {
+                    None
+                };
+                if coverage == Some(false) || (retry_read_pair && coverage != Some(true)) {
+                    if let Some(visible) = stream_output.visible_message {
+                        let _ = event_tx.send(AgentEvent::VisibleMessageDiscard {
+                            message_id: visible.message_id,
+                        }).await;
+                    }
+                    record_no_tool_calls_round_completed(
+                        state.metrics_collector.as_ref(), &round_id, &state.session_id,
+                        session, round_activity.token_usage(),
+                    );
+                    let room = config.run_budget.max_rounds
+                        .is_none_or(|max| turn_counter.saturating_add(1) < max);
+                    if cancel_token.is_cancelled() {
+                        terminal_error = Some(AgentError::Cancelled);
+                    } else if !retry_read_pair && room {
+                        retry_read_pair = true;
+                        turn_outcome = Some(TurnOutcome { should_break: false, sent_complete: false });
+                    } else {
+                        terminal_error = Some(AgentError::Tool("Both distinct read assignments are required before dispatch".into()));
+                    }
+                    break;
+                }
+                retry_read_pair = false;
             }
             if !llm_output.output_truncated && !stream_output.tool_calls.is_empty() {
                 if let Some(check) = &team_check {

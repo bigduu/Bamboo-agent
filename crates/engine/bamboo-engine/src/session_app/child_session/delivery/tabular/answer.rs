@@ -357,6 +357,8 @@ mod tests {
         };
         let hint = delivery.hint();
         assert!(hint.contains("NET_1=") && hint.contains("exactly 3"));
+        assert!(hint.contains("write ACK followed by all 2"));
+        assert!(hint.ends_with("Always begin with ACK."));
         assert!(!hint.contains("987001") && !hint.contains("446622"));
         assert_eq!(
             delivery

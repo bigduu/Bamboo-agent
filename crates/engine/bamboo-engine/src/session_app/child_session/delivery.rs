@@ -1036,8 +1036,8 @@ impl Delivery {
                 ""
             };
             return format!(
-                "Host transport protocol (first line removed before display): two plain lines, no tools.\nLine 1: ACK then {} distinct six-digit RECEIPT codes, space-separated. Keep leading zeros. {source} Missing any? Send only ACK with visible codes for redelivery. Never guess.\n{}{}",
-                self.frames.len(), check.retry_layout(), math
+                "Host transport protocol (first line removed before display): write ACK followed by all {} six-digit RECEIPT codes separated by spaces on line 1. Keep leading zeros. Only line 2 goes to the user. {} {source} If fewer codes, stop after ACK with visible codes for redelivery. Never guess. No tools.{math} Always begin with ACK.",
+                self.frames.len(), check.retry_layout()
             );
         }
         let recovery = if self.replayed {

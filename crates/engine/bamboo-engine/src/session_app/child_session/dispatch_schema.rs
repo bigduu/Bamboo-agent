@@ -181,6 +181,47 @@ fn opening_pair(session: &bamboo_domain::Session) -> Option<Vec<&str>> {
     super::delivery::dispatch_files(session, false)
 }
 
+/// Only for the built-in, closed two-message launch projection. A JSON
+/// enum constrains one invocation but cannot ensure coverage across calls.
+/// Do not reinterpret open-ended messages, control or follow-up actions.
+pub(crate) fn opening_coverage(
+    wire: &[ToolSchema],
+    calls: &[bamboo_domain::ToolCall],
+) -> Option<bool> {
+    let [schema] = wire else { return None };
+    let tool = &schema.function;
+    if tool.name != "SubAgent" || tool.description != OPENING_DESCRIPTION {
+        return None;
+    }
+    let [left, right] = tool.parameters["properties"]["message"]["enum"]
+        .as_array()?
+        .as_slice()
+    else {
+        return None;
+    };
+    if left == right || !left.is_string() || !right.is_string() || calls.len() != 2 {
+        return None;
+    }
+    let mut covered = [false; 2];
+    for call in calls {
+        if call.function.name != tool.name || call.tool_type != "function" {
+            return None;
+        }
+        let args = super::result_projection::unique_json(&call.function.arguments).ok()?;
+        if !args
+            .as_object()?
+            .keys()
+            .all(|k| matches!(k.as_str(), "message" | "role" | "max_total_secs"))
+        {
+            return None;
+        }
+        let message = args.get("message")?;
+        let slot = [left, right].iter().position(|&choice| choice == message)?;
+        covered[slot] = true;
+    }
+    Some(covered == [true, true])
+}
+
 pub(crate) fn is_read_projection(wire: &[ToolSchema]) -> bool {
     matches!(wire, [tool] if tool.function.name == "SubAgent" && matches!(tool.function.description.as_str(), READ_DESCRIPTION | OPENING_DESCRIPTION | UPDATE_DESCRIPTION))
 }
@@ -285,6 +326,39 @@ mod tests {
         }
         session.add_message(bamboo_domain::Message::user(request));
         assert!(opening_pair(&session).is_none());
+    }
+
+    #[test]
+    fn closed_launch_requires_each_message_once_in_either_order() {
+        let mut session = bamboo_domain::Session::new("root", "model");
+        session.add_message(bamboo_domain::Message::user("用 SubAgent 并行派出两名独立成员，先派完再等待结果。每人只用 Read 查自己负责的工作区文件。你自己不要读文件。禁止联网、执行命令或修改文件。一人只读 items.csv 提取 id 和价格，另一人只读 sales.csv 求销量之和。只回复一行 DATA=文件名:结果，整数。"));
+        let mut wire = [original()];
+        assert!(project_dispatch(&session, &mut wire[0]));
+        let call = |id: &str, message: &str| bamboo_domain::ToolCall {
+            id: id.into(),
+            tool_type: "function".into(),
+            function: bamboo_domain::FunctionCall {
+                name: "SubAgent".into(),
+                arguments: json!({"message":message}).to_string(),
+            },
+        };
+        let a = "items.csv 提取 id 和价格";
+        let b = "sales.csv 求销量之和";
+        for (first, second, result) in [(a, b, true), (b, a, true), (a, a, false), (b, b, false)] {
+            let mut calls = [call("one", first), call("two", second)];
+            assert_eq!(opening_coverage(&wire, &calls), Some(result));
+            assert_eq!(opening_coverage(&[original()], &calls), None);
+            assert_eq!(opening_coverage(&wire, &calls[..1]), None);
+            calls[1].function.arguments = json!({"target":"prior","message":second}).to_string();
+            assert_eq!(opening_coverage(&wire, &calls), None);
+            calls[1].function.arguments =
+                format!(r#"{{"message":"{first}","message":"{second}"}}"#);
+            assert_eq!(opening_coverage(&wire, &calls), None);
+        }
+        assert_eq!(
+            opening_coverage(&wire, &[call("one", a), call("two", "different task")]),
+            None
+        );
     }
 
     #[test]
