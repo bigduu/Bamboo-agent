@@ -39,7 +39,7 @@ async function retryRegistryRead(read, wait = ms => new Promise(resolve => setTi
 
 // Each entrypoint binds this controller to a checked-in, single-release profile.
 function createFrozenRecovery({ target: TARGET, tail: TAIL, attempts, artifacts: ARTIFACTS, stateKey, workflow,
-  publishedPrefix, retainedPending, retryRegistry = false, verifyCargoDownload = false }) {
+  publishedPrefix, retainedPending, retryRegistry = false, verifyCargoDownload = false, confirmIndex }) {
   const admission = { source: TARGET.source, featurePr: TARGET.featurePr, featureRunId: TARGET.featureRunId, workflow }
 
   const clone = value => JSON.parse(JSON.stringify(value))
@@ -428,6 +428,15 @@ with zipfile.ZipFile(io.BytesIO(data)) as archive:
     // No reserve/plan/finalize path: old publisher owns completion and native reuse.
     const registry = context.registry.bind(context)
     context.registry = async (name, version) => verifyRegistryMetadata(authority.receipt, name, version, await registry(name, version))
+    if (confirmIndex) {
+      // An uploaded archive can be public before Cargo can resolve it. Wait
+      // before the next package gets its irreversible compilation marker.
+      const verify = context.verifyArchive.bind(context)
+      context.verifyArchive = async (name, receipt, checksum) => {
+        await verify(name, receipt, checksum)
+        await confirmIndex(name, checksum)
+      }
+    }
     if (retainedPending) await authority.reconcileOriginal(context)
     await core.publishCrates(context, authority.release, authority.receipt)
     if (!stateOf(authority.receipt)?.completed) {
