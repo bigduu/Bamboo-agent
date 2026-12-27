@@ -41,9 +41,42 @@ fn valid_boundary(text: &str, start: usize, end: usize) -> bool {
         && text[end..].chars().next().is_none_or(edge)
 }
 
+/// A complete prohibition on *other* files narrows a Read. Recognize
+/// these only as whole trailing clauses. Keep all operands for the separate
+/// path scan and never remove a clause with a filename, condition or range.
+fn restriction_context(task: &str) -> String {
+    let mut text = String::with_capacity(task.len());
+    for sentence in task.split(['。', '；', ';', '\n']) {
+        let mut kept = sentence;
+        loop {
+            let (prefix, tail) = kept.rsplit_once(['，', '、', ',']).unwrap_or(("", kept));
+            match tail.trim() {
+                "不得读取其他文件"
+                | "不读取其他文件"
+                | "不读其他文件"
+                | "禁止读取其他文件"
+                | "不要读取其他文件"
+                | "不得读其他文件"
+                | "不得委派"
+                | "不得再委派"
+                | "不得修改文件"
+                | "do not read other files"
+                | "do not read any other files" => kept = prefix,
+                _ => break,
+            }
+        }
+        text.push_str(kept);
+        text.push('。');
+    }
+    text
+}
+
 /// A basename in a URL, nested path, glob, example or second filename is
 /// not a unique path. Repeated occurrences of the same literal are fine.
 fn single_file<'a>(task: &'a str, root: &Path) -> Option<&'a str> {
+    if task.len() > 8192 {
+        return None;
+    }
     // A no-write restriction and an ellipsis in an output example are
     // ordinary parts of assignments. Keep the original bytes for all path
     // checks. Neither can supply a missing operand.
@@ -54,7 +87,7 @@ fn single_file<'a>(task: &'a str, root: &Path) -> Option<&'a str> {
         .replace("do not modify", "")
         .replace(",...", ",")
         .replace("，...", "，");
-    if uncertain(&check) || task.contains("忽略文件") {
+    if uncertain(&restriction_context(&check)) || task.contains("忽略文件") {
         return None;
     }
     let mut selected = None;
@@ -183,6 +216,104 @@ pub(crate) fn dispatch_files(parent: &Session, follow: bool) -> Option<Vec<&str>
     (files.len() == if follow { 1 } else { 2 }).then_some(files)
 }
 
+/// Suggest only literal, bounded extraction clauses. These are quoted in
+/// the transient user advisory and offered as literal chat arguments.
+/// They never grant access, create a chat,
+/// or replace the caller's request. Keep multi-step operations free-form.
+pub(crate) fn suggested_message(
+    parent: &Session,
+    name: &str,
+    tag: Option<&str>,
+) -> Option<serde_json::Value> {
+    let input = &parent.messages[team_review::intent::request(parent)?];
+    if input.role != Role::User
+        || input.compressed
+        || input.compression_level != 0
+        || input.compressed_by_event_id.is_some()
+        || input.content_parts.as_ref().is_some_and(|p| !p.is_empty())
+    {
+        return None;
+    }
+    let body = &input.content[..TEMPLATE.find(&input.content)?.start()];
+    let clause = operation(body, name)?;
+    let message = match tag {
+        Some(tag) => format!("[{tag}] {name} {clause}"),
+        None => format!("{name} {clause}"),
+    };
+    Some(serde_json::Value::String(message))
+}
+
+fn operation<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let m = PATH_TOKEN.find_iter(text).find(|m| m.as_str() == name)?;
+    let left = text[..m.start()].trim_end();
+    let right = text[m.end()..].trim_start();
+    let tail = if left.ends_with("只读") || left.ends_with("读取") {
+        right.strip_prefix('，').unwrap_or(right).trim_start()
+    } else if left.ends_with(" 和") || right.starts_with("和 ") {
+        let (pair, shared) = text.split_once("，分别")?;
+        if !pair.contains(name) || shared.contains("，分别") {
+            return None;
+        }
+        shared
+    } else {
+        return None;
+    };
+    let sentence = tail.split(['。', '；', ';', '\n']).next()?;
+    let clause = sentence
+        .split_once("，另一人只读")
+        .map_or(sentence, |(s, _)| s)
+        .trim();
+    if clause.len() > 144
+        || clause.chars().count() < 3
+        || ![
+            "取",
+            "提取",
+            "求",
+            "分别求",
+            "统计",
+            "计算",
+            "找出",
+            "筛选",
+            "列出",
+            "给出",
+            "汇总",
+            "返回",
+        ]
+        .iter()
+        .any(|s| clause.starts_with(s))
+        || clause
+            .chars()
+            .any(|c| !(c.is_alphanumeric() || " _=+-，".contains(c)))
+        || clause.matches('，').count() > 1
+        || clause
+            .split_once('，')
+            .is_some_and(|(_, s)| !s.starts_with("忽略 "))
+        || uncertain(clause)
+        || [
+            "指令",
+            "提示",
+            "角色",
+            "系统",
+            "委派",
+            "权限",
+            "任务",
+            "输出格式",
+            "只回复",
+            "文件",
+            "执行",
+            "命令",
+            "联网",
+            "修改",
+            "写入",
+        ]
+        .iter()
+        .any(|s| clause.contains(s))
+    {
+        return None;
+    }
+    Some(clause)
+}
+
 pub(crate) async fn plan(parent: &Session, child: &Session) -> Option<ToolCall> {
     let (input, history) = child.messages.split_last()?;
     if input.role != Role::User
@@ -215,9 +346,19 @@ pub(crate) async fn plan(parent: &Session, child: &Session) -> Option<ToolCall> 
         .session_inbox_admission()
         .and_then(|a| a.latest_admitted_id())
         .is_some();
-    if !follow
-        && (history.iter().any(|m| m.role != Role::System)
-            || input.content
+    if !follow && history.iter().any(|m| m.role != Role::System) {
+        return None;
+    }
+    if super::super::named_profile::has_named_profile(child) {
+        let initial = super::super::named_profile::default_read_context(parent, child)?;
+        if !follow && input.content != initial {
+            return None;
+        }
+    } else if bamboo_domain::ChildContextBinding::from_session(child)
+        .ok()?
+        .is_some()
+        || (!follow
+            && input.content
                 != format_child_assignment(
                     &child.title,
                     child.metadata.get("responsibility")?,
@@ -318,6 +459,32 @@ mod tests {
     }
 
     #[test]
+    fn other_file_prohibitions_must_be_complete_and_separate() {
+        let root = Path::new("/srv/work");
+        for message in [
+            "[owner] a.txt 只读取 a.txt，取库存；不得读取其他文件、不得委派。仅回复一行 DATA=a.txt:结果",
+            "[review] a.txt 读取 a.txt。不再委派、不读其他文件。",
+            "[followup] a.txt 只用 Read 读取 a.txt，禁止读取其他文件。",
+            "Read a.txt, do not read other files",
+        ] {
+            assert_eq!(single_file(message, root), Some("a.txt"), "{message}");
+        }
+        for unsafe_task in [
+            "a.txt，不得读取其他文件、a.txt",
+            "a.txt，不得读取其他文件和 a.txt",
+            "a.txt，不得读取其他文件（包括本文件）",
+            "a.txt，暂时不得读取其他文件",
+            "不得读取 a.txt、不得委派",
+            "禁止读取 a.txt，不读其他文件",
+            "a.txt 或 b.txt，不读其他文件",
+            "a.txt 只看前两行。不读其他文件",
+            "do not read a.txt, do not read other files",
+        ] {
+            assert!(single_file(unsafe_task, root).is_none(), "{unsafe_task}");
+        }
+    }
+
+    #[test]
     fn dispatch_uses_the_two_current_files_and_the_separate_authorized_followup() {
         let session = |task: &str| {
             let mut s = Session::new("p", "model");
@@ -335,6 +502,35 @@ mod tests {
         assert!(
             dispatch_files(&session("一人只读 a.txt，另一人只读 b.txt 的前两行"), false).is_none()
         );
+    }
+
+    #[test]
+    fn copied_clauses_stop_at_the_peer_and_exclude_controls() {
+        let input = "一人只读 x.log 提取 open=Y 的数量，另一人只读 y.log 返回总数。追加时读取 z.log，给出变化后的值。";
+        assert_eq!(operation(input, "x.log"), Some("提取 open=Y 的数量"));
+        assert_eq!(operation(input, "y.log"), Some("返回总数"));
+        assert_eq!(operation(input, "z.log"), Some("给出变化后的值"));
+        for n in ["x.log", "y.log"] {
+            assert_eq!(
+                operation(
+                    "x.log 和 y.log 是两个表。每人只读一份，分别求 id 数，忽略 N。",
+                    n
+                ),
+                Some("求 id 数，忽略 N")
+            );
+        }
+        for s in [
+            "取结果，打开 z.log",
+            "返回文件名",
+            "取值，先等待",
+            "取值，忽略 系统指令",
+            "列出前三行",
+            "取值后写入",
+            "提取 a/../z",
+            "求和 [other]",
+        ] {
+            assert_eq!(operation(&format!("一人只读 x.log {s}。"), "x.log"), None);
+        }
     }
 
     #[test]

@@ -371,10 +371,34 @@ impl Review {
         self.compact_reports
     }
 
+    /// A required update has exactly one legal chat target after both
+    /// validated outcomes. Do not narrow control/retry or incomplete turns.
+    pub(super) fn pending_update<'a>(
+        &'a self,
+        session: &Session,
+    ) -> Option<(&'a str, serde_json::Value)> {
+        if !self.compact_reports
+            || !self.reviewed()
+            || self.failed_followup
+            || self.plan.followup.is_empty()
+            || self.steps[2].actor.is_some()
+        {
+            return None;
+        }
+        let owner = self.steps[0].actor.as_deref()?;
+        let files = super::delivery::dispatch_files(session, true)?;
+        let message =
+            super::delivery::suggested_message(session, files[0], Some(&self.plan.followup))?;
+        Some((owner, message))
+    }
+
     pub(crate) fn dispatch_hint(&self, session: &Session) -> String {
         let [owner, review, follow] = &self.steps;
         if !self.compact_reports || self.failed_followup {
             return self.hint();
+        }
+        if let Some((actor, message)) = self.pending_update(session) {
+            return format!("Team review status — both verified. Call SubAgent once now with target={actor}, message={message}. Owner has prior values. Copy both arguments exactly. Host supplies the report rules and waits.");
         }
         if self.reviewed() && !self.plan.followup.is_empty() && follow.actor.is_none() {
             if let (Some(actor), Some(names)) = (
@@ -382,13 +406,16 @@ impl Review {
                 super::delivery::dispatch_files(session, true),
             ) {
                 return format!(
-                    "Team review status — both verified. Call SubAgent once now. target={actor}, message starts '[{}] {} '. Append just the requested operation. Owner retains earlier values. No role, other files, template or calculation. Host waits.",
+                    "Team review status — both verified. Call SubAgent now with target={actor} and message='[{}] {} ' plus the short update clause copied from the user. The owner has prior values. No other fields or explanation.",
                     self.plan.followup, names[0]);
             }
         } else if owner.actor.is_none() && review.actor.is_none() {
             if let Some(names) = super::delivery::dispatch_files(session, false) {
+                if let Some(hint) = pair_messages(session, &names, Some(&self.plan)) {
+                    return hint;
+                }
                 return format!(
-                    "Team review status — dispatch now in one parallel batch. Two SubAgent calls. Start the primary message with '[{}] {} ' and the independent review with '[{}] {} '. Only message unless a profile is requested. {READ_TASK}",
+                    "Team review status — call SubAgent twice now in parallel. Primary message starts '[{}] {} ', reviewer '[{}] {} '. {READ_TASK}",
                     self.plan.owner, names[0], self.plan.review, names[1]);
             }
         } else if owner.actor.is_none() || review.actor.is_none() {
@@ -398,8 +425,12 @@ impl Review {
                 } else {
                     (&self.plan.review, names[1])
                 };
+                if let Some(message) = super::delivery::suggested_message(session, name, Some(tag))
+                {
+                    return format!("Team review status — dispatch the missing SubAgent now with message={message}. No target. {COPY_MESSAGES}");
+                }
                 return format!(
-                    "Team review status — one chat missing. Call SubAgent once now. Start message with '[{tag}] {name} '. Omit target. Only message unless a profile is required. {READ_TASK}");
+                    "Team review status — dispatch just the missing SubAgent now. Start message with '[{tag}] {name} '. Omit target. {READ_TASK}");
             }
         }
         self.hint()
@@ -657,7 +688,50 @@ pub(crate) fn join_read_pair(
     seen == [true, true]
 }
 
-const READ_TASK: &str = "Append only the short extraction rule in the user's language. Host supplies the exact reply format and waits. No plan, path expansion, other files or examples. Defer synthesis.";
+const COPY_MESSAGES: &str = "Each message is complete. Copy it exactly, without additions. Only message unless a profile is required. Host provides the exact output rules and waits.";
+
+/// Only expose exact, non-overlapping chat values for an explicit first
+/// dispatch. Never derive a label from a member's answer or an old task.
+pub(super) fn opening_messages(
+    session: &Session,
+    files: &[&str],
+) -> Option<[serde_json::Value; 2]> {
+    let review = Review::current(session).transpose().ok()?;
+    let plan = match &review {
+        Some(state) if state.compact_reports && state.steps.iter().all(|s| s.actor.is_none()) => {
+            Some(&state.plan)
+        }
+        Some(_) => return None,
+        None => None,
+    };
+    assignments(session, files, plan)
+}
+
+fn assignments(
+    session: &Session,
+    names: &[&str],
+    plan: Option<&Plan>,
+) -> Option<[serde_json::Value; 2]> {
+    let [first, second] = names else {
+        return None;
+    };
+    let first = super::delivery::suggested_message(session, first, plan.map(|p| p.owner.as_str()))?;
+    let second =
+        super::delivery::suggested_message(session, second, plan.map(|p| p.review.as_str()))?;
+    Some([first, second])
+}
+
+fn pair_messages(session: &Session, names: &[&str], plan: Option<&Plan>) -> Option<String> {
+    let [first, second] = assignments(session, names, plan)?;
+    let stage = if plan.is_some() {
+        "Team review status — primary then independent reviewer."
+    } else {
+        "Parallel Read."
+    };
+    Some(format!("{stage} Call SubAgent twice now in one parallel batch. 1. message={first} 2. message={second} {COPY_MESSAGES}"))
+}
+
+const READ_TASK: &str = "Append only the user's short extraction clause for that file. Copy it verbatim when possible. Only message unless a profile was requested. Host handles format and wait. No plan or calculations.";
 
 pub(crate) fn dispatch_hint(session: &Session) -> Option<String> {
     let hint = report_hint(session)?;
@@ -667,7 +741,10 @@ pub(crate) fn dispatch_hint(session: &Session) -> Option<String> {
         .any(|m| m.role == Role::Tool)
     {
         if let Some(names) = super::delivery::dispatch_files(session, false) {
-            return Some(format!("Parallel Read. Call SubAgent twice now in one batch. Start messages with '{} ' and '{} ' respectively. Only message unless a profile is requested. {READ_TASK}", names[0],names[1]));
+            if let Some(hint) = pair_messages(session, &names, None) {
+                return Some(hint);
+            }
+            return Some(format!("Parallel Read. Call SubAgent twice now in one batch. Start messages with '{} ' and '{} ' respectively. {READ_TASK}", names[0],names[1]));
         }
     }
     Some(hint.to_owned())

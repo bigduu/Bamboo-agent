@@ -1,5 +1,5 @@
 //! Shared SubAgent definition, excluding the Host-specific Project wait.
-//! A scoped projection can replace prose only for the unchanged built-in.
+//! Provider projections apply only to the unchanged built-in.
 
 use bamboo_agent_core::tools::ToolSchema;
 use serde_json::{json, Value};
@@ -84,8 +84,105 @@ pub(crate) fn compact_read(schema: &mut ToolSchema) -> bool {
     true
 }
 
+const UPDATE_DESCRIPTION: &str = "Send the authorized read-only follow-up to the verified owner. The host checks the target and waits.";
+const OPENING_DESCRIPTION: &str = "Start two separate read-only chats in parallel. One message per call. Host checks permissions, supplies the report format and waits.";
+
+/// A blank root with exactly two explicit delegations has no existing
+/// targets to inspect, reply to or steer. Present only new-chat arguments
+/// on that first request. A verified update has its own projection below.
+/// The actual executor and its authorization checks are unchanged.
+pub(crate) fn project_dispatch(session: &bamboo_domain::Session, schema: &mut ToolSchema) -> bool {
+    if !compact_read(schema) {
+        return false;
+    }
+    if let Some(files) = opening_pair(session) {
+        schema.function.description = OPENING_DESCRIPTION.into();
+        let params = &mut schema.function.parameters;
+        params["properties"]
+            .as_object_mut()
+            .expect("checked built-in schema")
+            .retain(|key, _| matches!(key.as_str(), "message" | "role" | "max_total_secs"));
+        params["properties"]["message"]["description"] =
+            json!("Exact filename and short extraction rule. Keep any required prefix.");
+        if let Some(messages) = super::team_review::opening_messages(session, &files) {
+            params["properties"]["message"]["enum"] = json!(messages);
+            params["properties"]["message"]["description"] =
+                json!("One complete assignment. Use each value exactly once without adding text.");
+        }
+        params["required"] = json!(["message"]);
+    } else if let Some(Ok(review)) = super::team_review::Review::current(session) {
+        if let Some((actor, message)) = review.pending_update(session) {
+            schema.function.description = UPDATE_DESCRIPTION.into();
+            let params = &mut schema.function.parameters;
+            params["properties"]
+                .as_object_mut()
+                .expect("checked built-in schema")
+                .retain(|key, _| matches!(key.as_str(), "target" | "message"));
+            params["properties"]["target"]["enum"] = json!([actor]);
+            params["properties"]["message"]["enum"] = json!([message]);
+            params["properties"]["target"]["description"] = json!("Original owner actor_id.");
+            params["properties"]["message"]["description"] =
+                json!("Follow-up tag, filename and requested operation.");
+            params["required"] = json!(["target", "message"]);
+        }
+    }
+    true
+}
+
+fn opening_pair(session: &bamboo_domain::Session) -> Option<Vec<&str>> {
+    use bamboo_domain::{Role, SessionCallerReference};
+    let (input, history) = session.messages.split_last()?;
+    if !SessionCallerReference::from(session).is_ordinary_root()
+        || session.has_runtime_wait()
+        || session.is_project_manager_session()
+        || input.role != Role::User
+        || input.compressed
+        || input.compression_level != 0
+        || input.compressed_by_event_id.is_some()
+        || input.content_parts.as_ref().is_some_and(|p| !p.is_empty())
+        || history.iter().any(|m| m.role != Role::System)
+        || input.content.len() > 8192
+    {
+        return None;
+    }
+    let text = input.content.to_ascii_lowercase();
+    if !(text.contains("派出两名独立成员") || text.contains("start two new"))
+        || [
+            "model",
+            "provider",
+            "inspect",
+            "control",
+            "reply_to",
+            "target",
+            "max_total",
+            "reasoning",
+            "effort",
+            "reuse",
+            "existing",
+            "模型",
+            "供应商",
+            "推理",
+            "已有",
+            "复用",
+            "重用",
+            "现有",
+            "已创建",
+            "查询",
+            "重试",
+            "取消",
+            "配置",
+            "列出成员",
+        ]
+        .iter()
+        .any(|s| text.contains(s))
+    {
+        return None;
+    }
+    super::delivery::dispatch_files(session, false)
+}
+
 pub(crate) fn is_read_projection(wire: &[ToolSchema]) -> bool {
-    matches!(wire, [tool] if tool.function.name == "SubAgent" && tool.function.description == READ_DESCRIPTION)
+    matches!(wire, [tool] if tool.function.name == "SubAgent" && matches!(tool.function.description.as_str(), READ_DESCRIPTION | OPENING_DESCRIPTION | UPDATE_DESCRIPTION))
 }
 
 /// Legacy sessions can have a metadata-only catalog chosen before the
@@ -158,6 +255,72 @@ mod tests {
             session.metadata.insert(key.into(), "active".into());
             assert!(!omits_suggestions(&session, &wire));
             session.metadata.remove(key);
+        }
+    }
+
+    #[test]
+    fn only_a_new_pair_can_project_launch_arguments() {
+        let request = "用 SubAgent 并行派出两名独立成员，先派完再等待结果。每人只用 Read 查自己负责的工作区文件。你自己不要读文件。禁止联网、执行命令或修改文件。一人只读 a.txt 取值，另一人只读 b.txt 审核。只回复一行 DATA=文件名.txt:结果，整数。";
+        let mut session = bamboo_domain::Session::new("root", "model");
+        session.add_message(bamboo_domain::Message::user(request));
+        let mut chat = original();
+        assert!(project_dispatch(&session, &mut chat));
+        assert!(is_read_projection(&[chat.clone()]));
+        let fields = &chat.function.parameters["properties"];
+        assert_eq!(chat.function.parameters["required"], json!(["message"]));
+        assert!(fields.get("target").is_none() && fields.get("role").is_some());
+        let mut custom = original();
+        custom.function.parameters["properties"]["extra"] = json!({});
+        assert!(!project_dispatch(&session, &mut custom));
+        for prefix in [
+            "请先查看模型。",
+            "Inspect existing agents. ",
+            "复用现有成员。",
+            "只读前两行。",
+        ] {
+            session.messages[0].content = format!("{prefix}{request}");
+            let mut fallback = original();
+            assert!(project_dispatch(&session, &mut fallback));
+            assert_eq!(rules(fallback.function.parameters), rules(parameters()));
+        }
+        session.add_message(bamboo_domain::Message::user(request));
+        assert!(opening_pair(&session).is_none());
+    }
+
+    #[test]
+    fn message_choices_require_two_complete_bounded_clauses() {
+        let mut session = bamboo_domain::Session::new("root", "model");
+        session.add_message(bamboo_domain::Message::user(""));
+        for (task, choices) in [
+            (
+                "一人只读 items.csv 提取 id 和价格，另一人只读 sales.csv 求销量之和",
+                json!(["items.csv 提取 id 和价格", "sales.csv 求销量之和"]),
+            ),
+            (
+                "a.log 和 b.log 是两份日志。每人只读一份，分别统计 tag=ok 的记录数",
+                json!(["a.log 统计 tag=ok 的记录数", "b.log 统计 tag=ok 的记录数"]),
+            ),
+            ("一人只读 x.txt 提取金额，另一人只读 y.txt", Value::Null),
+            (
+                "一人只读 x.txt 提取金额，等待审核，另一人只读 y.txt 提取条目",
+                Value::Null,
+            ),
+            (
+                "一人只读 x.txt 提取金额，另一人只读 y.txt 前两行",
+                Value::Null,
+            ),
+            (
+                "一人只读 x.txt 提取金额，另一人只读 y.txt 计算总额，另一个条件稍后提供",
+                Value::Null,
+            ),
+        ] {
+            session.messages[0].content=format!("用 SubAgent 并行派出两名独立成员，先派完再等待结果。每人只用 Read 查自己负责的工作区文件。你自己不要读文件。禁止联网、执行命令或修改文件。{task}。只回复一行 DATA=文件名:结果，整数。");
+            let mut tool = original();
+            assert!(project_dispatch(&session, &mut tool));
+            assert_eq!(
+                &tool.function.parameters["properties"]["message"]["enum"], &choices,
+                "{task}"
+            );
         }
     }
 

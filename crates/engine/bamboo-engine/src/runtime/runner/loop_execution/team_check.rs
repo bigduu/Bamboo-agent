@@ -377,9 +377,6 @@ pub(super) async fn host_read(
         || !executor
             .exact_tool_owner("Read")?
             .local_tool_is_native_builtin("Read")
-        || bamboo_domain::ChildContextBinding::from_session(session)
-            .ok()?
-            .is_some()
         || bamboo_tools::tools::exec_command::ExecCommandScope::current()
             .is_some_and(|scope| !scope.owns_live_root(&session.root_session_id))
     {
@@ -475,7 +472,10 @@ pub(super) fn narrow_catalog(
     config.compact_read_context = schemas.len() == 1;
     let direct = name == "SubAgent"
         && config.compact_read_context
-        && crate::session_app::child_session::dispatch_schema::compact_read(&mut schemas[0]);
+        && crate::session_app::child_session::dispatch_schema::project_dispatch(
+            session,
+            &mut schemas[0],
+        );
     // Remove the last schema only for a proven text turn. A member must
     // have the complete receipt and a content check, not merely a format.
     let report_only = config.compact_read_context

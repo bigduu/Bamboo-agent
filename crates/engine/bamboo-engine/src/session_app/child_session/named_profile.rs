@@ -363,6 +363,55 @@ pub fn has_named_profile(session: &Session) -> bool {
     session.metadata.contains_key(NAMED_PROFILE_BINDING_KEY)
 }
 
+/// Host-generated packet for ordinary named assignments. Ticket creators
+/// and callers with explicit context use their own packets.
+pub(super) fn default_context() -> bamboo_domain::ChildContextPacket {
+    bamboo_domain::ChildContextPacket {
+                version: 1,
+                objective: "Complete the task described in task_brief.".into(),
+                constraints: Vec::new(),
+                acceptance: vec!["Complete the assigned task; report concrete evidence, verification and remaining blockers.".into()],
+                non_goals: Vec::new(),
+                necessary_user_instructions: Vec::new(),
+                recorded_decisions: Vec::new(),
+                source_user_message_ids: Vec::new(),
+                background_message_ids: Vec::new(),
+            }
+}
+
+/// Match the entire installed packet, including the initial task (also on
+/// follow-up), parent lifetime and child budget. A required packet with
+/// extra constraints or background needs a model turn before any Read.
+pub(super) fn default_read_context(parent: &Session, child: &Session) -> Option<String> {
+    let binding = read_binding(child).ok()??;
+    let role = child.subagent_type()?;
+    if binding.source != "builtin"
+        || binding.name != role
+        || !matches!(
+            role.as_str(),
+            "implementer" | "explorer" | "reviewer" | "independent-reviewer"
+        )
+        || !binding.tools.iter().any(|tool| tool == "Read")
+    {
+        return None;
+    }
+    let packet = bamboo_domain::ChildContextBinding::from_session(child).ok()??;
+    let resolved = default_context()
+        .resolve(parent, child.metadata.get("assignment_prompt")?)
+        .ok()?;
+    let assignment = super::helpers::format_child_assignment(
+        &child.title,
+        child.metadata.get("responsibility")?,
+        &role,
+        &resolved.required_brief,
+    );
+    let mut expected =
+        bamboo_domain::ChildContextBinding::new(parent, &child.id, assignment, resolved).ok()?;
+    expected.bind_host_budget(child).ok()?;
+    (expected.assignment_sha256 == packet.assignment_sha256)
+        .then_some(expected.payload.required_assignment)
+}
+
 /// A reviewer tag in a chat message does not confer this role. Require the
 /// matching frozen inspection profile and its actual, inherited Read grant.
 pub(super) fn bound_read_reviewer(session: &Session) -> bool {
@@ -484,6 +533,91 @@ mod tests {
         child.add_message(Message::system(prompt));
         profile.bind(&mut child, parent).unwrap();
         child
+    }
+
+    #[test]
+    fn direct_read_requires_the_exact_default_builtin_packet() {
+        let parent = Session::new("parent", "model");
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let catalog = ScopedNamedAgentCatalog::discover_with_builtins(
+            &home,
+            None,
+            NamedAgentLimits::default(),
+        )
+        .unwrap();
+        for name in ["implementer", "explorer", "reviewer"] {
+            let id = catalog
+                .metadata()
+                .entries
+                .iter()
+                .find_map(|row| row.identity.as_ref().filter(|id| id.name == name))
+                .unwrap()
+                .clone();
+            let profile = ResolvedChildProfile::from_catalog(
+                id.clone(),
+                catalog.get(&id).unwrap(),
+                &parent,
+                "openai",
+            )
+            .unwrap();
+            let mut child = bound(profile, &parent);
+            child.set_subagent_type(name);
+            child
+                .metadata
+                .insert("assignment_prompt".into(), "Read ledger.log".into());
+            child
+                .metadata
+                .insert("responsibility".into(), "check".into());
+            assert!(default_read_context(&parent, &child).is_none());
+            let install = |context: bamboo_domain::ChildContextPacket| {
+                let mut child = child.clone();
+                let data = context.resolve(&parent, "Read ledger.log").unwrap();
+                let assignment = super::super::helpers::format_child_assignment(
+                    &child.title,
+                    "check",
+                    name,
+                    &data.required_brief,
+                );
+                let mut binding =
+                    bamboo_domain::ChildContextBinding::new(&parent, &child.id, assignment, data)
+                        .unwrap();
+                binding.bind_host_budget(&child).unwrap();
+                binding.install(&mut child).unwrap();
+                child.add_message(binding.assignment_message());
+                child
+            };
+            let member = install(default_context());
+            assert_eq!(
+                default_read_context(&parent, &member).unwrap(),
+                member.messages.last().unwrap().content
+            );
+            let mut context = default_context();
+            context.constraints.push("Wait for approval.".into());
+            assert!(default_read_context(&parent, &install(context)).is_none());
+            let mut tampered = member.clone();
+            tampered
+                .messages
+                .last_mut()
+                .unwrap()
+                .content
+                .push_str(" extra");
+            assert!(default_read_context(&parent, &tampered).is_none());
+            let mut tampered = member.clone();
+            tampered
+                .metadata
+                .insert("assignment_prompt".into(), "Read other.log".into());
+            assert!(default_read_context(&parent, &tampered).is_none());
+            let mut other = parent.clone();
+            other.created_at += chrono::Duration::seconds(1);
+            assert!(default_read_context(&other, &member).is_none());
+            let mut custom = member;
+            let raw = custom.metadata.get_mut(NAMED_PROFILE_BINDING_KEY).unwrap();
+            let mut value: serde_json::Value = serde_json::from_str(raw).unwrap();
+            value["source"] = serde_json::json!("global");
+            *raw = value.to_string();
+            assert!(default_read_context(&parent, &custom).is_none());
+        }
     }
 
     #[test]

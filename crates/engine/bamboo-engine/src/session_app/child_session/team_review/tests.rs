@@ -830,66 +830,122 @@ fn compact_review_only_asks_for_the_missing_assignment_before_waiting() {
         .supplies_report_hint());
 }
 
-#[test]
-fn failed_followup_needs_one_queued_retry_of_the_same_input_and_a_fresh_frame() {
+fn notify(
+    root: &mut Session,
+    actor: &str,
+    key: char,
+    input: Option<char>,
+    failure: Option<&str>,
+) -> String {
     use crate::session_app::child_result_frame::{RESULT_END, RESULT_GUARD};
-    use crate::session_app::child_session::delivery::{frame, Delivery};
-
-    fn notify(
-        root: &mut Session,
-        actor: &str,
-        key: char,
-        input: Option<char>,
-        failure: Option<&str>,
-    ) -> String {
-        let mut m = Message::user(format!("Runtime notification: child session `{actor}` finished.{RESULT_GUARD}\n\n{{\"untrusted_text\":\"DOC={actor}.log:3\"}}{RESULT_END}"));
-        m.metadata = Some(
-            json!({"child_session_id":actor,"child_typed_result_included":true,
-            "child_completion_source_sha256":key.to_string().repeat(64)}),
+    use crate::session_app::child_session::delivery::frame;
+    let mut m = Message::user(format!("Runtime notification: child session `{actor}` finished.{RESULT_GUARD}\n\n{{\"untrusted_text\":\"DOC={actor}.log:3\"}}{RESULT_END}"));
+    m.metadata = Some(
+        json!({"child_session_id":actor,"child_typed_result_included":true,
+        "child_completion_source_sha256":key.to_string().repeat(64)}),
+    );
+    let token = if failure.is_some() {
+        m.content = "Child failed. No answer.".into();
+        String::new()
+    } else {
+        frame(root, &mut m, true);
+        m.content.rsplit_once("\nRECEIPT ").unwrap().1.to_owned()
+    };
+    let id = outcome_message(root, actor, key, false, &m.content);
+    let msg = root.messages.pop().unwrap();
+    let mut envelope: SessionMessageEnvelope =
+        serde_json::from_value(msg.metadata.unwrap()["session_message"].clone()).unwrap();
+    let SessionMessageBody::ChildOutcome(outcome) = &mut envelope.body else {
+        panic!()
+    };
+    let meta = &mut outcome.provider_message.as_mut().unwrap().metadata;
+    if let Some(input) = input {
+        meta.insert(
+            "child_followup_sha256".into(),
+            json!(input.to_string().repeat(64)),
         );
-        let token = if failure.is_some() {
-            m.content = "Child failed. No answer.".into();
-            String::new()
-        } else {
-            frame(root, &mut m, true);
-            m.content.rsplit_once("\nRECEIPT ").unwrap().1.to_owned()
-        };
-        let id = outcome_message(root, actor, key, false, &m.content);
-        let msg = root.messages.pop().unwrap();
-        let mut envelope: SessionMessageEnvelope =
-            serde_json::from_value(msg.metadata.unwrap()["session_message"].clone()).unwrap();
-        let SessionMessageBody::ChildOutcome(outcome) = &mut envelope.body else {
-            panic!()
-        };
-        let meta = &mut outcome.provider_message.as_mut().unwrap().metadata;
-        if let Some(input) = input {
+    }
+    if let Some(mode) = failure {
+        outcome.status = "error".into();
+        meta.insert("child_status".into(), json!("error"));
+        meta.insert("child_final_response_included".into(), json!(false));
+        if mode != "unsealed" {
             meta.insert(
-                "child_followup_sha256".into(),
-                json!(input.to_string().repeat(64)),
+                "child_failed_source_sha256".into(),
+                json!(key.to_string().repeat(64)),
             );
         }
-        if let Some(mode) = failure {
-            outcome.status = "error".into();
-            meta.insert("child_status".into(), json!("error"));
-            meta.insert("child_final_response_included".into(), json!(false));
-            if mode != "unsealed" {
-                meta.insert(
-                    "child_failed_source_sha256".into(),
-                    json!(key.to_string().repeat(64)),
-                );
-            }
-            if mode == "rejected" {
-                meta.insert("child_report_rejected".into(), json!(true));
-            }
-        } else {
-            meta.insert("child_report_validated".into(), json!(true));
+        if mode == "rejected" {
+            meta.insert("child_report_rejected".into(), json!(true));
         }
-        root.add_message(envelope.to_provider_message().unwrap());
-        if failure != Some("unadmitted") {
-            root.session_inbox_admission_mut().record(id, 1);
-        }
-        token
+    } else {
+        meta.insert("child_report_validated".into(), json!(true));
     }
+    root.add_message(envelope.to_provider_message().unwrap());
+    if failure != Some("unadmitted") {
+        root.session_inbox_admission_mut().record(id, 1);
+    }
+    token
+}
+
+#[test]
+fn update_schema_requires_both_validated_outcomes_and_a_pending_owner_action() {
+    use super::super::dispatch_schema as dispatch;
+    use bamboo_agent_core::tools::{FunctionSchema, ToolSchema};
+    let mut s = natural("请安排两名成员进行独立审核，追加任务交回原成员。用 SubAgent 并行派出两名独立成员，先派完再等待结果。每人只用 Read 读取自己的工作区文件。你自己不要读文件。禁止联网、执行命令或修改文件。第一轮，一人只读 a.log 提取数量，另一人只读 b.log 列出异常。给原成员追加任务，让其读取 c.log，给出变动后的数量。只回复一行 DOC=文件名.log:结果，整数。");
+    let projected = |session: &Session| {
+        let mut schema = ToolSchema {
+            schema_type: "function".into(),
+            function: FunctionSchema {
+                name: "SubAgent".into(),
+                description: dispatch::description().into(),
+                parameters: dispatch::parameters(),
+            },
+        };
+        assert!(dispatch::project_dispatch(session, &mut schema));
+        assert!(dispatch::is_read_projection(&[schema.clone()]));
+        schema.function.parameters
+    };
+    let prompt = |session: &Session| {
+        Review::current(session)
+            .unwrap()
+            .unwrap()
+            .dispatch_hint(session)
+    };
+    let start = prompt(&s);
+    assert_eq!(
+        projected(&s)["properties"]["message"]["enum"],
+        json!(["[owner] a.log 提取数量", "[review] b.log 列出异常"])
+    );
+    assert!(start.contains("[owner] a.log 提取数量") && start.contains("[review] b.log 列出异常"));
+    assert!(!start.contains("c.log"));
+    dispatch(&mut s, "owner", "author", false);
+    assert!(prompt(&s).contains("[review] b.log 列出异常"));
+    dispatch(&mut s, "review", "critic", false);
+    notify(&mut s, "author", 'a', None, None);
+    assert!(projected(&s)["properties"]["target"]["enum"].is_null());
+    notify(&mut s, "critic", 'b', None, None);
+    assert_eq!(
+        projected(&s)["properties"]["target"]["enum"],
+        json!(["author"])
+    );
+    assert_eq!(projected(&s)["required"], json!(["target", "message"]));
+    assert_eq!(
+        projected(&s)["properties"]["message"]["enum"],
+        json!(["[followup] c.log 给出变动后的数量"])
+    );
+    assert!(prompt(&s).contains("[followup] c.log 给出变动后的数量"));
+    assert!(blocked(
+        &s,
+        json!({"message":"[followup] c.log 给出变动后的数量"})
+    ));
+    dispatch(&mut s, "followup", "author", true);
+    assert!(projected(&s)["properties"]["target"]["enum"].is_null());
+}
+
+#[test]
+fn failed_followup_needs_one_queued_retry_of_the_same_input_and_a_fresh_frame() {
+    use crate::session_app::child_session::delivery::Delivery;
 
     fn retry(root: &mut Session, mode: &str) {
         let mut args = json!({"intent":"control","message":"retry","target":"author"});

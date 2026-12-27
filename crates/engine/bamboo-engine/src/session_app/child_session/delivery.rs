@@ -9,7 +9,7 @@ use super::{
 };
 use crate::session_app::child_completion_coordinator::admitted_outcome;
 use bamboo_domain::{Message, Role, Session, SessionMessageBody};
-pub(crate) use first_read::{dispatch_files, plan as first_read};
+pub(crate) use first_read::{dispatch_files, plan as first_read, suggested_message};
 use regex::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

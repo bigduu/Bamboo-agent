@@ -284,17 +284,7 @@ async fn create_child_action_inner(
             .runtime_metadata
             .contains_key(bamboo_domain::CHILD_PACKET_INPUT_KEY)
         {
-            let packet = bamboo_domain::ChildContextPacket {
-                version: 1,
-                objective: "Complete the task described in task_brief.".into(),
-                constraints: Vec::new(),
-                acceptance: vec!["Complete the assigned task; report concrete evidence, verification and remaining blockers.".into()],
-                non_goals: Vec::new(),
-                necessary_user_instructions: Vec::new(),
-                recorded_decisions: Vec::new(),
-                source_user_message_ids: Vec::new(),
-                background_message_ids: Vec::new(),
-            };
+            let packet = super::named_profile::default_context();
             input.runtime_metadata.insert(
                 bamboo_domain::CHILD_PACKET_INPUT_KEY.into(),
                 serde_json::to_string(&packet).map_err(|_| {
