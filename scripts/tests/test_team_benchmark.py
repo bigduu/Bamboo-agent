@@ -156,6 +156,47 @@ class TeamBenchmark(unittest.TestCase):
         with patch.dict(os.environ, BAMBOO_PLUGIN_NPM_MIRROR="tencent"):
             self.assertEqual(bench.plugin_metadata(True)["plugin_mirror"], "tencent")
 
+    @unittest.skipUnless(os.name == "posix", "POSIX CLI")
+    def test_team_reuses_archives_between_runners_but_never_trial_homes(self):
+        with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(
+            ("127.0.0.1", 0), LocalProvider
+        ) as provider:
+            parent = Path(tmp).resolve()
+            cache = parent / ("Library/Caches" if sys.platform == "darwin" else ".cache")
+            marker = cache / "bamboo/benchmarks/observer"
+            cli = parent / "bamboo"
+            cli.write_text("#!" + sys.executable + "\n" + FAKE + f"""
+assert os.environ["BAMBOO_PLUGIN_STARTUP"] == "eager"
+assert "BAMBOO_PLUGIN_NPM_MIRROR" not in os.environ
+assert "BAMBOO_PLUGIN_OFFLINE" not in os.environ
+marker = Path(os.environ["BAMBOO_PLUGIN_CACHE_DIR"]) / "observer"
+assert marker == Path({str(marker)!r})
+marker.parent.mkdir(parents=True, exist_ok=True)
+with marker.open("a") as stream:
+    print(Path.home(), file=stream)
+""")
+            cli.chmod(0o700)
+            thread = threading.Thread(target=provider.serve_forever, daemon=True)
+            thread.start()
+            try:
+                for run in ("first", "second"):
+                    result = subprocess.run(
+                        [sys.executable, "-B", SCRIPTS / "team_benchmark.py", "--live",
+                         "--with-plugins", "--old", cli, "--new", cli, "--cases", "sum",
+                         "--output", parent / run],
+                        env=dict(HOME=str(parent), BAMBOO_OPENAI_MODEL="test",
+                                 BAMBOO_OPENAI_API_KEY="upstream-only",
+                                 BAMBOO_OPENAI_BASE_URL=f"http://127.0.0.1:{provider.server_port}/v1"),
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                homes = set(marker.read_text().splitlines())
+                self.assertEqual(len(homes), 4)
+                self.assertFalse(any(Path(home).exists() for home in homes))
+            finally:
+                provider.shutdown()
+                thread.join()
+
     def test_launch_order_and_overlap_are_distinct(self):
         a, b = [dict(type="sub_agent_started", child_session_id=c) for c in "ab"]
         x, y = [dict(type="sub_agent_completed", child_session_id=c, status="completed") for c in "ab"]
