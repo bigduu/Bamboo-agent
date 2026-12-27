@@ -64,19 +64,33 @@ fn summary(record: &LedgerRecord, now: DateTime<Utc>) -> Value {
 
 // Retried dispatch of the same checkpointed call must not create a second
 // reminder. A reused provider call ID in a later message is a new request.
-fn create_id(ctx: &ToolCtx) -> String {
+fn create_id(ctx: &ToolCtx) -> Result<String, ToolError> {
     use bamboo_agent_core::tools::context::assistant_tool_call_for_dispatch;
+    use bamboo_tools::permission::current_permission_replay_generation;
     use sha2::{Digest, Sha256};
 
-    let Some((message_id, _)) = assistant_tool_call_for_dispatch(
-        DEFAULT_SUPERVISOR_SESSION_ID,
-        &ctx.tool_call_id,
-        "personal_ledger",
-    ) else {
-        return new_record_id();
+    let call_id = ctx.tool_call_id.as_ref();
+    let key = if let Some(generation) =
+        current_permission_replay_generation(DEFAULT_SUPERVISOR_SESSION_ID, call_id)
+    {
+        // Approval resumes have no active assistant batch. The Host binds
+        // the parked call to the same request generation on each retry.
+        json!(["approval", generation, call_id])
+    } else {
+        let (message_id, _) = assistant_tool_call_for_dispatch(
+            DEFAULT_SUPERVISOR_SESSION_ID,
+            call_id,
+            "personal_ledger",
+        )
+        .ok_or_else(|| {
+            ToolError::Execution("Cannot identify the original personal request".into())
+        })?;
+        json!(["assistant", message_id.as_ref(), call_id])
     };
-    let key = json!([message_id.as_ref(), ctx.tool_call_id.as_ref()]);
-    format!("rec_{}", hex::encode(Sha256::digest(key.to_string())))
+    Ok(format!(
+        "rec_{}",
+        hex::encode(Sha256::digest(key.to_string()))
+    ))
 }
 
 fn conflict() -> ToolError {
@@ -255,7 +269,7 @@ impl Tool for PersonalLedgerTool {
             } => {
                 let title = bamboo_memory::ledger_store::validate_record_title(&title)
                     .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
-                let mut record = LedgerRecord::new(create_id(&ctx), RecordKind::Todo, title);
+                let mut record = LedgerRecord::new(create_id(&ctx)?, RecordKind::Todo, title);
                 record.source.session_id = Some(DEFAULT_SUPERVISOR_SESSION_ID.to_owned());
                 record.source.created_by = RecordActor::Agent;
                 record.time.due_at = due_at;

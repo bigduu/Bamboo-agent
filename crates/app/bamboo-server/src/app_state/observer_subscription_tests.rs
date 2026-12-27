@@ -925,6 +925,23 @@ async fn personal_ledger_supervisor_manages_a_followup_via_the_installed_schedul
     )
     .await;
     assert_eq!(saved["reminder_scheduled"], true, "{saved}");
+    let parent = load(&f.state, &f.reference.session_id).await;
+    let assistant = parent
+        .messages
+        .iter()
+        .find(|message| {
+            message
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| calls.iter().any(|call| call.id == "remember"))
+        })
+        .unwrap();
+    use sha2::{Digest, Sha256};
+    let key = json!(["assistant", assistant.id, "remember"]);
+    assert_eq!(
+        saved["item"]["id"],
+        format!("rec_{}", hex::encode(Sha256::digest(key.to_string())))
+    );
     let schedule_id = saved["schedule_ids"][0].as_str().unwrap();
     let schedule = f
         .state

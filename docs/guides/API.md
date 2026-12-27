@@ -51,6 +51,11 @@ This endpoint is independent of `ticket_mutation` and `ticket_dispatch`: it
 does not change either flag or attach/import a Ticket scope. Session-list GETs
 remain read-only and include the real empty Supervisor after it is opened.
 
+Show Personal Bot conversation starters only with verified owner access and
+the `supervisor.personal_ledger.v1` bootstrap capability. This signals server
+support for the conversation tool. Current session policy and permissions
+still apply. Older hosts can continue to open the same conversation.
+
 ### Ledger todos
 
 Check bootstrap for `ledger.todos.v1`. With verified owner access,

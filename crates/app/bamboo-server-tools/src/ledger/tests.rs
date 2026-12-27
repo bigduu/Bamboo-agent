@@ -186,6 +186,49 @@ async fn personal_ledger_rejects_untrusted_and_stale_callers_and_invalid_inputs(
 }
 
 #[tokio::test]
+async fn personal_ledger_retries_are_bound_to_the_original_assistant_message() {
+    use bamboo_agent_core::tools::{context::AssistantToolCallBatch, FunctionCall, ToolCall};
+    let dir = tempfile::tempdir().unwrap();
+    let (tool, ctx) = personal_tool(dir.path()).await;
+    let session = tool
+        .0
+        .session_repo
+        .storage()
+        .load_session(ctx.session_id().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let args = json!({"action":"create","title":"Book the next visit"});
+    let create = |message_id: &str| {
+        let batch = AssistantToolCallBatch::from_forwarded_checkpoint(
+            &session,
+            &bamboo_domain::SessionMessageId::parse(message_id).unwrap(),
+            ToolCall {
+                id: ctx.tool_call_id.to_string(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: "personal_ledger".into(),
+                    arguments: args.to_string(),
+                },
+            },
+        );
+        AssistantToolCallBatch::scope(Some(batch), tool.invoke(args.clone(), ctx.clone()))
+    };
+    assert!(tool.invoke(args.clone(), ctx.clone()).await.is_err());
+    create("message-one").await.unwrap();
+    assert!(create("message-one").await.is_err());
+    assert_eq!(
+        personal_call(&tool, &ctx, json!({"action":"agenda"})).await["total"],
+        1
+    );
+    create("message-two").await.unwrap();
+    assert_eq!(
+        personal_call(&tool, &ctx, json!({"action":"agenda"})).await["total"],
+        2
+    );
+}
+
+#[tokio::test]
 async fn personal_ledger_scopes_reads_preserves_deadlines_and_guards_edits() {
     let dir = tempfile::tempdir().unwrap();
     let (tool, ctx) = personal_tool(dir.path()).await;
@@ -213,9 +256,20 @@ async fn personal_ledger_scopes_reads_preserves_deadlines_and_guards_edits() {
         .is_err());
     let next = Utc::now() + chrono::Duration::hours(4);
     let due = next + chrono::Duration::hours(2);
-    let saved = personal_call(&tool,&ctx,json!({
+    let create = json!({
         "action":"create","title":"Collect tickets","waiting_for":"Lina","remind_at":next,"due_at":due
-    })).await;
+    });
+    let replay = || {
+        bamboo_tools::permission::with_permission_replay_generation(
+            ctx.session_id().unwrap(),
+            &ctx.tool_call_id,
+            Some("request-1"),
+            tool.invoke(create.clone(), ctx.clone()),
+        )
+    };
+    let saved: Value =
+        serde_json::from_str(&replay().await.unwrap().into_tool_result().result).unwrap();
+    assert!(replay().await.is_err());
     assert_eq!(saved["saved"], true);
     assert_eq!(saved["reminder_scheduled"], false);
     assert!(!saved["warnings"].as_array().unwrap().is_empty());
