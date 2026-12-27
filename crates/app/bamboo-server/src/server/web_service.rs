@@ -13,7 +13,7 @@ use crate::config::{
     build_cors, build_rate_limiter, build_security_headers, configure_body_limits,
     is_loopback_bind, require_limiter_for_nonloopback, wrap_governor_and_cors,
 };
-use crate::routes::{configure_routes, configure_routes_with_rate_limiting};
+use crate::routes::configure_routes;
 use bamboo_config::TlsConfig;
 
 /// Manageable web service with start/stop lifecycle
@@ -147,7 +147,7 @@ impl WebService {
                 .wrap(actix_web::middleware::from_fn(
                     crate::config::add_asset_cache_headers,
                 ))
-                .configure(configure_routes_with_rate_limiting)
+                .configure(configure_routes)
                 .service(static_files(&dir))
             };
             build_h1_server(factory, listeners, DEFAULT_WORKER_COUNT, rustls_config)
