@@ -15,5 +15,5 @@ pub use handler::handler;
 pub(crate) use handler::{recover_first_chat, resume_goal};
 pub(crate) use handler::{GoalCommandResponse, HttpExecuteAdmission};
 pub(crate) use task_retry::start_task_retry;
-pub(crate) use turn::submit;
+pub(crate) use turn::{submit, Admission as ChatAdmission};
 pub use types::{ChatImage, ChatRequest, ChatResponse};

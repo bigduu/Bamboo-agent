@@ -130,11 +130,12 @@ pub(super) enum Delivery {
 
 /// Kept typed between admission and activation, including durable first-chat
 /// reconciliation. The external response is serialized after the run decision.
-pub(super) struct Admission {
-    chat: ChatResponse,
-    replay: bool,
-    admitted_birth: Option<DateTime<Utc>>,
-    owner: Option<bamboo_engine::execution::SessionExecutionReservation>,
+pub(crate) struct Admission {
+    pub(crate) chat: ChatResponse,
+    pub(crate) replay: bool,
+    pub(crate) admitted_birth: Option<DateTime<Utc>>,
+    pub(crate) failed_turn: Option<bamboo_engine::config::FailedTurn>,
+    pub(crate) owner: Option<bamboo_engine::execution::SessionExecutionReservation>,
 }
 
 impl Admission {
@@ -142,11 +143,13 @@ impl Admission {
         chat: ChatResponse,
         replay: bool,
         admitted_birth: Option<DateTime<Utc>>,
+        failed_turn: Option<bamboo_engine::config::FailedTurn>,
     ) -> HttpResponse {
         Self {
             chat,
             replay,
             admitted_birth,
+            failed_turn: failed_turn.filter(|_| !replay),
             owner: None,
         }
         .into_response()
@@ -160,6 +163,7 @@ impl Admission {
             chat,
             replay: false,
             admitted_birth: None,
+            failed_turn: None,
             owner: Some(owner),
         }
         .into_response()
@@ -193,38 +197,24 @@ impl Delivery {
         mut response: HttpResponse,
     ) -> HttpResponse {
         let admission = response.extensions_mut().remove::<Admission>();
-        let Some(Admission {
-            mut chat,
-            replay,
-            admitted_birth,
-            owner,
-        }) = admission
-        else {
+        let Some(mut admission) = admission else {
             return response;
         };
         let Self::Start {
             execution, birth, ..
         } = self
         else {
-            if let Some(owner) = owner {
+            if let Some(owner) = admission.owner {
                 owner.abandon().await;
             }
-            return HttpResponse::build(response.status()).json(chat);
+            return HttpResponse::build(response.status()).json(admission.chat);
         };
-        if let Some(goal) = chat.goal_command.as_mut() {
+        if let Some(goal) = admission.chat.goal_command.as_mut() {
             goal.should_execute = false;
         }
         let execution = execution.map(|options| *options).unwrap_or_default();
-        let result = execute::start_chat_turn(
-            state,
-            &chat,
-            execution,
-            replay,
-            birth,
-            admitted_birth,
-            owner,
-        )
-        .await;
+        let result = execute::start_chat_turn(state, &mut admission, execution, birth).await;
+        let mut chat = admission.chat;
         if result.status().is_success() {
             return result;
         }
