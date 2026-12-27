@@ -91,55 +91,40 @@ fn resolve_discovered_frontend_package_path() -> Option<PathBuf> {
 fn resolve_configured_frontend_package_path(
     explicit_path: Option<&Path>,
 ) -> Result<Option<PathBuf>, FrontendPackageError> {
-    if let Some(path) = explicit_path {
-        if path.is_file() {
-            return Ok(Some(path.to_path_buf()));
-        }
-        return Err(FrontendPackageError::ConfiguredPackageNotFound(
-            path.to_path_buf(),
-        ));
-    }
-
-    match std::env::var(FRONTEND_PACKAGE_ENV) {
-        Ok(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
+    let path = if let Some(path) = explicit_path {
+        path.to_path_buf()
+    } else {
+        let raw = match std::env::var(FRONTEND_PACKAGE_ENV) {
+            Ok(raw) => raw,
+            Err(std::env::VarError::NotPresent) => return Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
                 return Err(FrontendPackageError::InvalidConfiguredPackagePath(format!(
-                    "{FRONTEND_PACKAGE_ENV} is empty"
+                    "{FRONTEND_PACKAGE_ENV} must be valid UTF-8"
                 )));
             }
-            let path = PathBuf::from(trimmed);
-            if path.is_file() {
-                Ok(Some(path))
-            } else {
-                Err(FrontendPackageError::ConfiguredPackageNotFound(path))
-            }
+        };
+        let path = raw.trim();
+        if path.is_empty() {
+            return Err(FrontendPackageError::InvalidConfiguredPackagePath(format!(
+                "{FRONTEND_PACKAGE_ENV} is empty"
+            )));
         }
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err(FrontendPackageError::InvalidConfiguredPackagePath(format!(
-                "{FRONTEND_PACKAGE_ENV} must be valid UTF-8"
-            )))
-        }
+        PathBuf::from(path)
+    };
+
+    if path.is_file() {
+        Ok(Some(path))
+    } else {
+        Err(FrontendPackageError::ConfiguredPackageNotFound(path))
     }
 }
 
 pub fn resolve_frontend_package_path(explicit_path: Option<&Path>) -> Option<PathBuf> {
-    if let Some(path) = explicit_path {
-        return path.is_file().then(|| path.to_path_buf());
+    match resolve_configured_frontend_package_path(explicit_path) {
+        Ok(Some(path)) => Some(path),
+        Err(_) if explicit_path.is_some() => None,
+        _ => resolve_discovered_frontend_package_path(),
     }
-
-    if let Ok(raw) = std::env::var(FRONTEND_PACKAGE_ENV) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let candidate = PathBuf::from(trimmed);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    resolve_discovered_frontend_package_path()
 }
 
 pub fn read_bundled_manifest(
@@ -814,9 +799,19 @@ mod tests {
         std::env::set_current_dir(temp.path()).unwrap();
 
         let resolved = resolve_frontend_package_path(None);
+        let missing = temp.path().join("missing.zip");
+        let _environment = ScopedFrontendPackageEnv::set(&missing);
+        let discovered = resolve_frontend_package_path(None);
+        let explicit = resolve_frontend_package_path(Some(&missing));
+        let configured = ensure_current_frontend_dir_in(temp.path(), None);
 
         std::env::set_current_dir(original_dir).unwrap();
 
+        assert_eq!(discovered, resolved);
+        assert_eq!(explicit, None);
+        assert!(
+            matches!(configured, Err(FrontendPackageError::ConfiguredPackageNotFound(p)) if p == missing)
+        );
         let resolved = resolved.expect("frontend package path should resolve");
         let resolved_canonical = resolved.canonicalize().unwrap();
         let expected_canonical = package_path.canonicalize().unwrap();
