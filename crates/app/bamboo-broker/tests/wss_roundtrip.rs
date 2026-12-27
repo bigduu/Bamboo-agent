@@ -14,7 +14,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use bamboo_broker::{BrokerClient, BrokerCore, BrokerServer};
+use bamboo_broker::{BrokerClient, BrokerCore, BrokerServer, BrokerTarget};
 use bamboo_subagent::{AgentRef, AskBody, AskMode, InboxKind, InboxMessage, MsgId, ReplyBody};
 use chrono::Utc;
 use tempfile::TempDir;
@@ -279,4 +279,267 @@ async fn with_tls_fails_fast_on_missing_cert() {
         Err(other) => panic!("expected a Tls error naming cert_file, got {other:?}"),
         Ok(_) => panic!("missing cert must fail, not build a BrokerServer"),
     }
+}
+
+#[tokio::test]
+async fn self_signed_requires_trust_across_broker_helpers() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((cert, key)) = gen_self_signed(dir.path()) else {
+        return;
+    };
+    let (endpoint, _mail, _server) = start_tls_broker(&cert, &key).await;
+    let limit = Duration::from_secs(5);
+    let ask = bamboo_broker::ask_agent(
+        &endpoint,
+        agent("caller"),
+        TOKEN,
+        "child",
+        "hello",
+        AskMode::Query,
+        limit,
+    )
+    .await
+    .err()
+    .unwrap();
+    let child = bamboo_broker::BrokerChildLink::connect(&endpoint, agent("parent"), TOKEN, "child")
+        .await
+        .err()
+        .unwrap();
+    let mcp =
+        bamboo_broker::McpProxyExecutor::connect(&endpoint, "proxy", None, TOKEN, "orch", limit)
+            .await
+            .err()
+            .unwrap();
+    for err in [ask, child, mcp] {
+        assert!(
+            matches!(err, bamboo_broker::BrokerError::Transport(_)),
+            "{err}"
+        );
+    }
+
+    let ca = cert.to_str();
+    let broker = BrokerTarget::new(&endpoint, ca);
+    assert!(BrokerTarget::new("ws://127.0.0.1:1", ca)
+        .tls_config()
+        .await
+        .is_err());
+    let link = bamboo_broker::BrokerChildLink::connect_on(broker, agent("parent"), TOKEN, "child")
+        .await
+        .unwrap();
+    assert_eq!(link.parent_mailbox(), "parent");
+    let mut child = broker.connect(agent("child"), TOKEN).await.unwrap();
+    child.subscribe().await.unwrap();
+    child.list_connected("worker").await.unwrap();
+
+    // Hold a valid shared reply route open. Neither native roots nor a
+    // different certificate at the same path may borrow that connection.
+    let other = tempfile::tempdir().unwrap();
+    let (other_cert, _) = gen_self_signed(other.path()).unwrap();
+    let ask = broker.ask_agent(
+        agent("caller"),
+        TOKEN,
+        "child",
+        "hello",
+        AskMode::Query,
+        limit,
+    );
+    let reply = async {
+        let msg = recv(&mut child).await;
+        assert_eq!(msg.kind, InboxKind::Ask);
+        std::fs::copy(other_cert, &cert).unwrap();
+        for ca in [None, ca] {
+            let error = BrokerTarget::new(&endpoint, ca)
+                .ask_agent(
+                    agent("caller"),
+                    TOKEN,
+                    "child",
+                    "hello",
+                    AskMode::Query,
+                    limit,
+                )
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, bamboo_broker::BrokerError::Transport(_)),
+                "{error}"
+            );
+            assert!(!error.to_string().contains("timed out"));
+        }
+        child.ack(msg.id.clone()).await.unwrap();
+        child
+            .deliver(
+                "caller",
+                InboxMessage {
+                    id: MsgId::new(),
+                    from: agent("child"),
+                    kind: InboxKind::Reply,
+                    body: serde_json::to_value(ReplyBody {
+                        answer: "ok".into(),
+                    })
+                    .unwrap(),
+                    created_at: Utc::now(),
+                    correlation_id: Some(msg.id),
+                },
+            )
+            .await
+            .unwrap();
+    };
+    let (answer, ()) = tokio::join!(ask, reply);
+    assert_eq!(answer.unwrap(), "ok");
+    std::fs::remove_file(&cert).unwrap();
+    assert!(matches!(
+        broker.tls_config().await,
+        Err(bamboo_broker::BrokerError::Tls(_))
+    ));
+}
+
+struct EmptyBackend;
+
+#[async_trait::async_trait]
+impl bamboo_agent_core::tools::ToolExecutor for EmptyBackend {
+    async fn execute(
+        &self,
+        _: &bamboo_agent_core::tools::ToolCall,
+    ) -> bamboo_agent_core::tools::executor::Result<bamboo_agent_core::tools::ToolResult> {
+        panic!("discovery should not execute tools");
+    }
+    fn list_tools(&self) -> Vec<bamboo_agent_core::tools::ToolSchema> {
+        Vec::new()
+    }
+}
+
+#[tokio::test]
+async fn self_signed_mcp_manifest_over_supervised_wss() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((cert, key)) = gen_self_signed(dir.path()) else {
+        return;
+    };
+    let (endpoint, _mail, _server) = start_tls_broker(&cert, &key).await;
+    let broker = BrokerTarget::new(&endpoint, cert.to_str());
+    let stop = tokio_util::sync::CancellationToken::new();
+    let serve = bamboo_broker::serve_mcp_proxy_supervised_on(
+        broker,
+        agent("orch"),
+        TOKEN,
+        Arc::new(EmptyBackend),
+        Arc::new(bamboo_broker::RoleToolAllowlist::unrestricted()),
+        stop.clone(),
+    );
+    let discover = async {
+        let proxy = bamboo_broker::McpProxyExecutor::deferred_on(
+            broker,
+            "worker",
+            None,
+            TOKEN,
+            "orch",
+            Duration::from_secs(5),
+        );
+        assert_eq!(proxy.refresh_manifest().await.unwrap(), 0);
+        stop.cancel();
+    };
+    tokio::time::timeout(Duration::from_secs(8), async {
+        tokio::join!(serve, discover);
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn overlapping_ca_rotation_keeps_the_authorized_reply_mailbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((cert, key)) = gen_self_signed(dir.path()) else {
+        return;
+    };
+    let next = tempfile::tempdir().unwrap();
+    let (other, _) = gen_self_signed(next.path()).unwrap();
+    let (endpoint, _mail, server) = start_tls_broker(&cert, &key).await;
+    let broker = BrokerTarget::new(&endpoint, cert.to_str());
+    let mut worker = broker.connect(agent("worker"), TOKEN).await.unwrap();
+    worker.subscribe().await.unwrap();
+    let limit = Duration::from_secs(8);
+    let ask = |question| {
+        broker.ask_agent(
+            agent("caller"),
+            TOKEN,
+            "worker",
+            question,
+            AskMode::Query,
+            limit,
+        )
+    };
+    let (rotate, ready) = tokio::sync::oneshot::channel();
+    let mut rotate = Some(rotate);
+    let (retry, retry_ready) = tokio::sync::oneshot::channel();
+    let mut retry_ready = Some(retry_ready);
+    let wait_connections = |count| {
+        let server = Arc::clone(&server);
+        async move {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while server.active_connections() != count {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    };
+    let responder = async {
+        for question in ["old", "new"] {
+            let msg = recv(&mut worker).await;
+            assert_eq!(msg.from.session_id, "caller");
+            assert_eq!(msg.body["question"], question);
+            if question == "old" {
+                let mut roots = std::fs::read(&cert).unwrap();
+                roots.extend(std::fs::read(other.as_path()).unwrap());
+                std::fs::write(&cert, roots).unwrap();
+                rotate.take().unwrap().send(()).unwrap();
+                // A valid handshake with the expanded roots must not take over
+                // the old Ask's reply subscription while its answer is pending.
+                retry_ready.take().unwrap().await.unwrap();
+                wait_connections(3).await;
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(250), worker.next_message())
+                        .await
+                        .is_err(),
+                    "replacement Ask was sent before the first reply"
+                );
+            }
+            worker.ack(msg.id.clone()).await.unwrap();
+            worker
+                .deliver(
+                    "caller",
+                    InboxMessage {
+                        id: MsgId::new(),
+                        from: agent("worker"),
+                        kind: InboxKind::Reply,
+                        body: serde_json::to_value(ReplyBody {
+                            answer: question.to_owned(),
+                        })
+                        .unwrap(),
+                        created_at: Utc::now(),
+                        correlation_id: Some(msg.id),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let (old, new, ()) = tokio::join!(
+        ask("old"),
+        async {
+            ready.await.unwrap();
+            // Cancel one rotation while the first reply is still pending.
+            // The next attempt must be able to acquire the same mailbox.
+            tokio::select! {
+                result = ask("cancelled") => panic!("unexpected completion: {result:?}"),
+                _ = wait_connections(3) => {}
+            }
+            wait_connections(2).await;
+            retry.send(()).unwrap();
+            ask("new").await
+        },
+        responder
+    );
+    assert_eq!(old.unwrap(), "old");
+    assert_eq!(new.unwrap(), "new");
 }

@@ -366,6 +366,9 @@ impl std::fmt::Debug for SshAuth {
 /// What to launch on the node + which artifact to upload (RFC v2 §6).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DeployProfile {
+    /// PEM trust roots already installed on this node for its WSS broker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ca_cert: Option<String>,
     /// Local-on-bamboo-host binary path to SFTP-upload (correct remote arch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact_path: Option<String>,

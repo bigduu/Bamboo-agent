@@ -1090,6 +1090,7 @@ impl BrokerTerminalReceiptReconciler {
             bus: subagents.broker.clone().and_then(|broker| {
                 (!broker.endpoint.trim().is_empty() && !broker.token.is_empty()).then_some(
                     bamboo_subagent::BusEndpoint {
+                        tls_ca_cert: broker.tls_ca_cert,
                         endpoint: broker.endpoint,
                         token: broker.token,
                     },
@@ -1261,15 +1262,35 @@ impl BrokerTerminalReceiptReconciler {
                     .bus
                     .as_ref()
                     .ok_or("local broker receipt bus unavailable")?;
-                bamboo_broker::BrokerChildLink::connect_receipt_recovery(
-                    &bus.endpoint,
-                    bamboo_subagent::AgentRef {
-                        session_id: local_mailbox,
-                        role: None,
-                    },
-                    &bus.token,
-                )
-                .await
+                let parent = bamboo_subagent::AgentRef {
+                    session_id: local_mailbox,
+                    role: None,
+                };
+                let target =
+                    bamboo_broker::BrokerTarget::new(&bus.endpoint, bus.tls_ca_cert.as_deref());
+                match target
+                    .tls_config()
+                    .await
+                    .map_err(|_| "local broker receipt trust unavailable")?
+                {
+                    Some(tls) => {
+                        bamboo_broker::BrokerChildLink::connect_receipt_recovery_with_tls(
+                            &bus.endpoint,
+                            parent,
+                            &bus.token,
+                            tls,
+                        )
+                        .await
+                    }
+                    None => {
+                        bamboo_broker::BrokerChildLink::connect_receipt_recovery(
+                            &bus.endpoint,
+                            parent,
+                            &bus.token,
+                        )
+                        .await
+                    }
+                }
                 .map_err(|_| "local broker receipt connection unavailable")?
             } else if let Some(remote) = self.remote.get(role) {
                 let route = remote
@@ -3583,8 +3604,8 @@ impl ExternalChildRunner for ActorChildRunner {
                         session_id: format!("p-{}", job.child_session_id),
                         role: None,
                     };
-                    let link = bamboo_broker::BrokerChildLink::connect(
-                        &bus.endpoint,
+                    let link = bamboo_broker::BrokerChildLink::connect_on(
+                        bamboo_broker::BrokerTarget::new(&bus.endpoint, bus.tls_ca_cert.as_deref()),
                         parent,
                         &bus.token,
                         actor.mailbox_id.clone(),
