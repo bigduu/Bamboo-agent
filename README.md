@@ -1,14 +1,48 @@
 # Bamboo
 
-[Quickstart](#try-it) · [Supervisor](#supervisor) · [HTTP and SDKs](#build-with-bamboo) · [Benchmarks](#benchmarks) · [简体中文](./README.zh-CN.md)
+**A high-performance AI agent harness in Rust.** Start in a terminal. Coordinate sessions with Supervisor.
 
-**Run a task in your terminal or coordinate several sessions with Supervisor.** Bamboo is a Rust agent runtime. Choose a model and permissions, then let the agent work with files, commands and MCP tools. Bamboo stores sessions locally and streams progress to your terminal or app.
+[Quickstart](#try-it) · [Supervisor demo](#supervisor) · [Features](#features) · [Benchmarks](#benchmarks) · [Contribute](#contribute) · [简体中文](./README.zh-CN.md)
 
-[CLI startup](#cli-startup) · [When to delegate](#when-to-delegate) · [Run the benchmarks](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
+- **Delegate and review.** Split checks within a session using Agent Team. Review results across sessions with Supervisor.
+- **Pick up where you left off.** Resume a chat, retrieve earlier turns or save project decisions with Jiandu.
+- **Control access.** Choose models and permissions. Add MCP tools, browse the web or connect Nova for desktop tasks.
 
-![Bamboo starts a session, reads README.md, and returns the test command.](docs/demos/cli-en.svg)
+## Performance at a glance
 
-*Selected events from Bamboo CLI 2026.12.21, animated for clarity. A local test endpoint requested a real file read and returned a scripted answer.*
+| Local benchmark | Result |
+| --- | --- |
+| [CLI cold start](#cli-startup) | **13.44 → 3.51 s** to first task request, down **73.9%** |
+| [Full CLI run](#cli-startup) | **19.80 → 9.79 s** to exit, down **50.6%** |
+| [Terminal-Bench 2.1](./docs/benchmarks/terminal-bench-2.1-2026-11-15/README.md) | **60/78** on a local subset, including 9 passes after timeout |
+
+CLI medians cover 12 paired runs with DeepSeek V4.1 Flash and fresh profiles. Both local release-mode builds from `dev` passed 12/12. Startup ends at the local gateway, before the first token.
+
+## Supervisor
+
+> Check the release candidate. Have one session build it and another follow the installation guide. Bring me the log and any missing steps. I’ll decide whether to release.
+
+![Example workflow. Supervisor assigns two checks and brings back a build log and a missing setup step for review.](docs/demos/supervisor-en.svg)
+
+Supervisor delegates the checks to authorized sessions. Each uses its own tools and permissions. You can see what needs approval, ask for missing evidence and decide whether to accept the work.
+
+**[Try the interactive tour](https://bigduu.github.io/Pavilion/tour/?lang=en)** · In this browser simulation, assign two subagents, add a missing cover and decide whether to allow `npm test`.
+
+[Supervisor role and scope](./docs/supervisor-identity.md#model-role-and-thinking-mode) · [Two-project recovery test](./docs/testing/test-groups.md#two-project-recovery)
+
+<details>
+<summary>Try this with your local Supervisor</summary>
+
+Save the prompt as `task.txt` in a Bamboo source checkout. You need Node.js 22+ and a running Bamboo or Bodhi backend at `127.0.0.1:9562` with local owner access. Check the server with the first command before submitting the task.
+
+```sh
+node scripts/bamboo-task.cjs inspect
+node scripts/bamboo-task.cjs submit --supervisor --prompt-file task.txt --watch --include-output
+```
+
+Submitting requests real work and may incur model costs. A receipt confirms submission. Review the returned evidence separately. It uses existing permissions and does not attach other sessions. [Access requirements and output options](./docs/guides/SUPERVISOR_TASK_CLI.md)
+
+</details>
 
 ## Try it
 
@@ -24,9 +58,11 @@ Download the executable for your platform from the [latest GitHub release](https
 
 Rename the executable to `bamboo` (`bamboo.exe` on Windows) and put it on your `PATH`. On macOS and Linux, make it executable with `chmod +x bamboo`.
 
-If you already use Rust, install the published crate with Cargo.
+You can also install with [npm](./npm/README.md) on Node.js 22.14+ or with Cargo if you use Rust. Choose one command.
 
-```bash
+```sh
+npm install --global @bigduu/bamboo-agent
+# or
 cargo install bamboo-agent --locked
 ```
 
@@ -44,36 +80,60 @@ In a project whose README documents its tests, run the following command.
 bamboo -p "Read README.md. Return just the test command."
 ```
 
+![Bamboo starts a session, reads README.md, and returns the test command.](docs/demos/cli-en.svg)
+
+*Selected events from Bamboo CLI 2026.12.21, animated for clarity. A local test endpoint requested a real file read and returned a scripted answer.*
+
 For the sample project above the answer was `python3 -m unittest discover -s tests`. Add `--stream-json` to follow the tool calls and final result in a script. Use `--json` for a single result.
 
 To try the local transport before connecting a model, run `bamboo -p "ping" --echo`. This check makes no model call. [CLI guide](./docs/guides/GETTING_STARTED.md#a-headless-one-shot-fastest-way-to-see-it-work) · [Custom model setup](./docs/config-reference.md#choosing-a-provider-and-model)
 
-## Supervisor
+### Work interactively
 
-Give Supervisor a goal that spans several sessions. For example, ask one session to check a build and another to review the setup guide. Inspect each session's evidence before accepting the work.
+Run `bamboo tui` in a terminal. If the default local server is unavailable, Bamboo offers to start it. Press `Ctrl+P` to find a session, `Ctrl+O` to choose a model and reasoning effort, or `F1` for [keybindings](./docs/tui-keybindings.md).
 
-![Illustrated example. Supervisor assigns two checks and brings back a build log and a missing documentation step for review.](docs/demos/supervisor-en.svg)
+## Features
 
-*Example workflow. Each execution session has its own permissions. A submission still needs review.*
+### Choose how to split the work
+
+| What you need | How to do it |
+| --- | --- |
+| A second opinion during one conversation | Ask an [Agent Team](./docs/guides/API.md#use-agent-team-across-batches) to split independent checks. The main session can call on the same members for follow-up batches. |
+| Progress across separate sessions | Give [Supervisor](#supervisor) the goal. It can follow up on authorized work while each session keeps its own history. |
+| Delivery with dependencies | Organize [project work](./docs/guides/PROJECT_WORK_BOARD.md) into tickets. Set dependencies, inspect artifacts and [review submissions](./docs/guides/TICKET_CONTROLS.md). Dispatch depends on the Host's policy and capacity. |
+
+To run workers elsewhere, configure [remote workers](./docs/README.md#remote-sub-agents) or choose an [external executor](./docs/config-reference.md#sub-agents--external-cli-executors) such as Claude Code or Codex.
+
+### Keep a task moving
+
+- **Resume and steer.** Continue a saved session with `bamboo -s SESSION_ID -p "Check the failing test again."`. During a run, [queue a correction](./docs/session-guidance.md) for the next model call or the next run. In long conversations the default context strategy lets the agent retrieve earlier turns from [local history](./docs/architecture.md#sessions-and-recovery).
+- **Track commitments.** Confirm a suggested [Ledger todo](./docs/guides/API.md#ledger-todos), change its due date, snooze a reminder or mark it done. Use [schedules](./docs/config-reference.md#schedules-schedulesjson) for recurring tasks and [workflows](./docs/guides/WORKFLOW-DEFINITION-AUTHORING.md) for repeatable steps.
+- **Remember decisions.** Ask [Jiandu](#local-memory) to save or retrieve a project decision across sessions. Project memory requires a project binding. Automatic recall is optional.
+
+### Tools and permissions
+
+- **Workspace.** Read and edit files, search code, inspect images and run commands. [Permission modes](./docs/config-reference.md#permissions) govern what runs unattended. Model providers and remote tools may receive task context.
+- **Web and desktop.** Use the browser tool for web pages. With a supported browser backend, pass `"instance":"isolated"` on each call for a [separate headless browser](./browser-runtime/README.md#isolated-browser). For native windows, explicitly connect the [Nova desktop service](#desktop-startup-with-nova). On macOS, prepare Nova.app and grant the required OS permissions separately.
+- **Extensions.** Connect [MCP servers](./docs/config-reference.md#mcp-servers), package team instructions as [Skills](./docs/skills-and-project-instructions.md) and automate steps with [hooks](./docs/lifecycle-hooks.md).
+
+On `dev`, Bamboo checks for official plugin updates after startup by default. The first explicit memory operation or Nova connection can install the corresponding missing signed plugin on supported hosts. Removing a plugin opts it out of automatic reinstallation. [Choose on-demand, eager, background or offline operation](./docs/guides/PLUGINS.md#choose-a-startup-policy).
+
+<details>
+<summary>Handling approvals while the server is running</summary>
 
 When `bamboo serve` asks for tool approval, open the waiting session to answer. For new requests, Bamboo sends one reminder after 15 minutes if approval notifications are enabled. After 30 minutes it denies only that invocation and resumes the session. Restarting preserves the deadline. Requests already waiting when you upgrade keep their original behavior.
 
-[Interactive tour](https://bigduu.github.io/Pavilion/tour/?lang=en) · Dispatch two subagents, add the missing cover and decide whether to allow `npm test`. The interactive example runs locally in your browser.
-
-[Supervisor](./docs/supervisor-identity.md#model-role-and-thinking-mode) · [Work controls](./docs/guides/TICKET_CONTROLS.md) · [Sub-agent settings](./docs/config-reference.md#sub-agents--external-cli-executors)
+</details>
 
 ## Build with Bamboo
 
 | Use case | Entry point |
 | --- | --- |
-| Serve an agent over HTTP | Start `bamboo serve`. Follow the [curl example](./docs/guides/GETTING_STARTED.md#b-http-server--curl) or [API reference](./docs/guides/API.md). |
-| Keep team members on the same work across batches | [Assign, continue and verify work](./docs/guides/API.md#use-agent-team-across-batches) from an ordinary session. |
-| Run a separate headless browser | Pass `"instance":"isolated"` on each [browser tool call](./browser-runtime/README.md#isolated-browser) to keep tabs and site data separate from the workbench. |
-| Stream changes to a client | Subscribe to [Ledger change notifications](./docs/guides/API.md#ledger-change-notifications) on the account event stream. |
+| Start a chat over HTTP and stream events | Run `bamboo serve`. See the [curl example](./docs/guides/GETTING_STARTED.md#b-http-server--curl) and [API and SSE reference](./docs/guides/API.md). Builds with a frontend also serve browser chat at [localhost:9562](http://127.0.0.1:9562). |
+| Connect an ACP editor or evaluation harness | Run `bamboo acp` for [ACP v1 over stdio](./docs/guides/GETTING_STARTED.md#evaluate-bamboo-with-harbor). |
 | Embed the runtime in a Rust process | Start with the [Rust SDK example](./examples/sdk_quickstart.rs). |
-| Write a client in another language | See the [Python, JavaScript, TypeScript, Go, and Java SDKs](./sdk/). |
-
-A build with the frontend also serves browser chat at [localhost:9562](http://127.0.0.1:9562). Model providers and remote tools may receive the task context you send.
+| Connect to a running server | Use the [Python, JavaScript, TypeScript, Go or Java clients](./sdk/). Subscribe to [Ledger changes](./docs/guides/API.md#ledger-change-notifications) on the account event stream. |
+| Receive messages and trace requests | Connect Telegram or Feishu with [Magpie](./docs/guides/CONNECT.md). Trace requests with [OpenTelemetry](./docs/guides/OPENTELEMETRY.md). |
 
 ## Bodhi desktop app
 
@@ -91,14 +151,14 @@ The [native Bamboo desktop preview](https://github.com/bigduu/Bodhi-AI/tree/dev/
 
 ### CLI startup
 
-**Median time to send the first task fell 73.9%, from 13.44 s to 3.51 s**, in a local test with DeepSeek V4.1 Flash and fresh profiles. Bamboo now checks plugin versions in the background after startup. A file task can run without installing Jiandu or Nova.
+On a busy M1 Pro we compared two local release-mode builds using DeepSeek V4.1 Flash. We alternated which build ran first across 12 matched pairs of synthetic ledger tasks, each with a fresh profile. The tasks only needed files. The on-demand build checked plugin versions in the background after startup and ran without installing Jiandu or Nova.
 
 | Fresh profile · release builds | Median time to send the task | Median time to exit | Strict passes |
 | --- | ---: | ---: | ---: |
 | Before · `40433745e` | 13.44 s | 19.80 s | 12/12 |
 | On demand · `875653f07` | **3.51 s** | **9.79 s** | 12/12 |
 
-On a busy M1 Pro, we ran both builds on the same 12 inputs and alternated which build ran first. The new default sent the task earlier in 12/12 pairs, with a median paired saving of 9.46 s. This clock stops when the local gateway receives the task, before the model answers.
+The on-demand build sent the first task earlier in all 12 pairs, with a median paired saving of **9.46 s**. Timing stops at the local gateway. The two builds made 36 and 24 model calls respectively, all matched to OpenCode Go receipts. The change in total CLI time includes the difference in model activity.
 
 **First use still includes installation.** In separate tests with empty caches, the first memory write took 33.86 s and the first Nova connection took 39.20 s with Nova.app already available. For preinstallation or offline use, see [plugin settings](./docs/guides/PLUGINS.md#choose-a-startup-policy).
 
@@ -132,6 +192,8 @@ In a local pilot, [two Terminal-Bench 4.1 tasks and four FrontierHarness v1.1 ta
 
 ### Desktop startup with Nova
 
+When [Nova](./docs/guides/PLUGINS.md#jiandu-and-nova-on-demand) is connected, Bamboo gives the model its desktop guidance. For “click Start, then Finish”, the model can plan by label and verify each screen before acting again. In supervised terminal sessions, Nova Live can use local MiniLM for simple requests and stream multi-step plans from Bamboo.
+
 For explicit app commands, Bamboo can start the app while DeepSeek Flash plans the next steps. In the [12 timed runs](https://github.com/bigduu/Nova/blob/e308dc8c7f1598ef90a68bef8fae7024ebbadd84/docs/demos/desktop-task-macos.csv), median request preparation fell from 1.41 s to 0.70 s. The model still took about 1.7 s to return its first output. All six parallel launches started before that output arrived.
 
 We tested Calculator, Dictionary and App Store with reasoning disabled on one Mac using a Bamboo development build. Median time to the first captured window frame fell from 4.45 s to 1.61 s across five pairs with recordings. Median time to the final reply fell from 10.54 s to 9.40 s across five pairs where both runs succeeded.
@@ -147,9 +209,7 @@ Can Bamboo find a project decision from a previous session? Bamboo uses [Jiandu]
 | LongMemEval-S · All labeled sessions in top 3 | 51.7% (243/470) | **73.4% (345/470)** |
 | LoCoMo · All labeled turns in top 3 | 39.5% (606/1,533) | 39.5% (606/1,533) |
 
-These scores measure Jiandu’s ability to find sources. On supported hosts, the first explicit memory request installs the signed [Jiandu plugin](./docs/guides/PLUGINS.md#jiandu-and-nova-on-demand) from npm if needed. See [Jiandu’s benchmark](https://github.com/bigduu/Jiandu#memory-benchmarks) for exclusions and reproduction steps.
-
-When [Nova](./docs/guides/PLUGINS.md#jiandu-and-nova-on-demand) is connected, Bamboo gives the model its desktop guidance. For “click Start, then Finish”, the model can plan by label and verify each screen before acting again. In supervised terminal sessions, Nova Live can use local MiniLM for simple requests and stream multi-step plans from Bamboo.
+These scores measure Jiandu’s ability to find sources. See [Jiandu’s benchmark](https://github.com/bigduu/Jiandu#memory-benchmarks) for exclusions and reproduction steps.
 
 The native `memory` tool accepts optional `aliases` on a single `query` call. For example, a host searching for `极光` can include `"aliases": ["aurora"]`. Bamboo searches both terms without saving the alias or translating future queries. To refresh a pre-0.7 index, run `rebuild` in the authorized scope.
 
