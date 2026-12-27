@@ -136,6 +136,17 @@ class TeamBenchmark(unittest.TestCase):
                 self.assertEqual(bench.plugin_metadata(True),
                                  {"shared_plugin_cache": True, "plugin_mirror": None})
 
+    def test_missing_absolute_cache_root_disables_reuse(self):
+        for platform in ("darwin", "linux"):
+            for home in ("", "relative"):
+                with (
+                    self.subTest(platform=platform, home=home),
+                    patch.object(sys, "platform", platform),
+                    patch.dict(os.environ, {"HOME": home}, clear=True),
+                ):
+                    self.assertEqual(bench.plugin_cache_dir(), "")
+                    self.assertEqual(bench.plugin_cache_dir("/explicit"), "/explicit")
+
     def test_cache_opt_out_and_mirror_allowlist(self):
         for root in ("", "relative"):
             with patch.dict(os.environ, {"BAMBOO_PLUGIN_CACHE_DIR": root,

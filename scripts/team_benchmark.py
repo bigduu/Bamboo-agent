@@ -403,12 +403,13 @@ def plugin_cache_dir(override=None):
     if override is not None:
         return os.fspath(override) if os.path.isabs(override) else ""
     base = os.getenv("XDG_CACHE_HOME", "")
-    if sys.platform == "darwin":
-        base = os.path.expanduser("~/Library/Caches")
-    elif not os.path.isabs(base):
-        base = os.path.expanduser("~/.cache")
-    if not os.path.isabs(base):
-        return ""
+    if sys.platform == "darwin" or not os.path.isabs(base):
+        # expanduser("~/...") can turn an explicitly empty HOME into a root path.
+        home = os.getenv("HOME", os.path.expanduser("~"))
+        if not os.path.isabs(home):
+            return ""
+        suffix = "Library/Caches" if sys.platform == "darwin" else ".cache"
+        base = os.path.join(home, suffix)
     return os.path.join(base, "bamboo", "benchmarks")
 
 
