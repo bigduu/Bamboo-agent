@@ -657,17 +657,7 @@ fn agent_v1_routes(cfg: &mut web::ServiceConfig) {
             "/execute/defaults",
             web::get().to(agent::execute::defaults_handler),
         )
-        // ── Session sub-resources — canonical nested form (#251 finding 4) ──
-        // Flat aliases remain for session observation and control. Submitting
-        // new input and resuming a turn both use POST /chat.
-        .route(
-            "/sessions/{session_id}/execute/retry",
-            web::get().to(agent::execute::retry_waiting_handler),
-        )
-        .route(
-            "/sessions/{session_id}/events",
-            web::get().to(agent::events::handler),
-        )
+        .configure(session_aliases)
         .route(
             "/sessions/{session_id}/runs/{run_id}/output",
             web::get().to(agent::run_output::handler),
@@ -677,20 +667,12 @@ fn agent_v1_routes(cfg: &mut web::ServiceConfig) {
             web::post().to(agent::stop::stop_run),
         )
         .route(
-            "/sessions/{session_id}/stop",
-            web::post().to(agent::stop::handler_with_run),
-        )
-        .route(
             "/sessions/{session_id}/background-command-wait/cancel",
             web::post().to(agent::stop::cancel_background_command_wait),
         )
         .route(
             "/sessions/{session_id}/runs/{run_id}/background-commands/{command_id}",
             web::get().to(agent::background_command::handler),
-        )
-        .route(
-            "/sessions/{session_id}/history",
-            web::get().to(agent::history::handler),
         )
         .route(
             "/sessions/{session_id}/history/reasoning/{reference}",
@@ -705,22 +687,6 @@ fn agent_v1_routes(cfg: &mut web::ServiceConfig) {
             web::post().to(agent::task::refresh_delivery),
         )
         .route(
-            "/sessions/{session_id}/task",
-            web::get().to(agent::task::get_task_list),
-        )
-        .route(
-            "/sessions/{session_id}/task/exists",
-            web::get().to(agent::task::has_task_list),
-        )
-        .route(
-            "/sessions/{session_id}/respond",
-            web::post().to(agent::respond::submit_response),
-        )
-        .route(
-            "/sessions/{session_id}/respond/pending",
-            web::get().to(agent::respond::get_pending_question),
-        )
-        .route(
             "/sessions/{session_id}/task-requests",
             web::post().to(agent::task::preview),
         )
@@ -732,54 +698,7 @@ fn agent_v1_routes(cfg: &mut web::ServiceConfig) {
             "/sessions/{session_id}/permission-decisions",
             web::post().to(agent::respond::submit_permission_decision),
         )
-        // Phase 2: deliver a human approval decision to a child sub-agent's
-        // blocked gated tool (surfaced via AgentEvent::ChildApprovalRequested).
-        .route(
-            "/sessions/{child_session_id}/child-approval",
-            web::post().to(agent::child_approval::handler),
-        )
-        // ── Legacy flat aliases (#251 finding 4) — kept byte-identical to their
-        // pre-refactor paths, wired to the SAME handlers as the nested routes
-        // above, so no existing client breaks.
-        .route(
-            "/execute/{session_id}/retry",
-            web::get().to(agent::execute::retry_waiting_handler),
-        )
-        .route(
-            "/events/{session_id}",
-            web::get().to(agent::events::handler),
-        )
-        // Account-scoped change feed: one resumable SSE stream across all
-        // sessions (multi-client sync, replaces session-index polling).
         .route("/stream", web::get().to(agent::stream::handler))
-        .route(
-            "/stop/{session_id}",
-            web::post().to(agent::stop::handler_with_run),
-        )
-        .route(
-            "/child-approval/{child_session_id}",
-            web::post().to(agent::child_approval::handler),
-        )
-        .route(
-            "/history/{session_id}",
-            web::get().to(agent::history::handler),
-        )
-        .route(
-            "/task/{session_id}",
-            web::get().to(agent::task::get_task_list),
-        )
-        .route(
-            "/task/{session_id}/exists",
-            web::get().to(agent::task::has_task_list),
-        )
-        .route(
-            "/respond/{session_id}",
-            web::post().to(agent::respond::submit_response),
-        )
-        .route(
-            "/respond/{session_id}/pending",
-            web::get().to(agent::respond::get_pending_question),
-        )
         // Notification preferences (backend-owned; replaces frontend localStorage)
         .route(
             "/notifications/preferences",
@@ -867,6 +786,48 @@ fn agent_v1_routes(cfg: &mut web::ServiceConfig) {
     }
 
     cfg.configure(shared_v1_routes);
+}
+
+fn session_aliases(cfg: &mut web::ServiceConfig) {
+    for path in [
+        "/sessions/{session_id}/execute/retry",
+        "/execute/{session_id}/retry",
+    ] {
+        cfg.route(path, web::get().to(agent::execute::retry_waiting_handler));
+    }
+    for path in ["/sessions/{session_id}/events", "/events/{session_id}"] {
+        cfg.route(path, web::get().to(agent::events::handler));
+    }
+    for path in ["/sessions/{session_id}/stop", "/stop/{session_id}"] {
+        cfg.route(path, web::post().to(agent::stop::handler_with_run));
+    }
+    for path in ["/sessions/{session_id}/history", "/history/{session_id}"] {
+        cfg.route(path, web::get().to(agent::history::handler));
+    }
+    for path in ["/sessions/{session_id}/task", "/task/{session_id}"] {
+        cfg.route(path, web::get().to(agent::task::get_task_list));
+    }
+    for path in [
+        "/sessions/{session_id}/task/exists",
+        "/task/{session_id}/exists",
+    ] {
+        cfg.route(path, web::get().to(agent::task::has_task_list));
+    }
+    for path in ["/sessions/{session_id}/respond", "/respond/{session_id}"] {
+        cfg.route(path, web::post().to(agent::respond::submit_response));
+    }
+    for path in [
+        "/sessions/{session_id}/respond/pending",
+        "/respond/{session_id}/pending",
+    ] {
+        cfg.route(path, web::get().to(agent::respond::get_pending_question));
+    }
+    for path in [
+        "/sessions/{child_session_id}/child-approval",
+        "/child-approval/{child_session_id}",
+    ] {
+        cfg.route(path, web::post().to(agent::child_approval::handler));
+    }
 }
 
 fn device_routes(cfg: &mut web::ServiceConfig) {
