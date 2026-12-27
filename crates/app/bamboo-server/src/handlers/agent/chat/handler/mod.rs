@@ -955,6 +955,10 @@ async fn handle_chat(
     } else {
         None
     };
+    let workflow_metadata_checkpoint =
+        WorkflowMetadataCheckpoint::capture(authoritative_session.as_ref());
+    let root_tool_authority_checkpoint =
+        RootToolAuthorityCheckpoint::capture(authoritative_session.as_ref());
     // Only this fresh chat can use the failure seen under the persistence
     // lock. Delivery to an already-running session may hand off much later.
     let failed_turn = if matches!(
@@ -973,10 +977,6 @@ async fn handle_chat(
     } else {
         None
     };
-    let workflow_metadata_checkpoint =
-        WorkflowMetadataCheckpoint::capture(authoritative_session.as_ref());
-    let root_tool_authority_checkpoint =
-        RootToolAuthorityCheckpoint::capture(authoritative_session.as_ref());
     let authoritative_workspace_present = authoritative_session.as_ref().is_some_and(|session| {
         session.workspace_path_meta().is_some()
             && session
