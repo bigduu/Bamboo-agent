@@ -1120,7 +1120,9 @@ absolute path to a PEM file on the Host, for example `/etc/bamboo/root.pem`.
 The Host uses those roots for Ask, MCP, Child links, receipt recovery and
 deployment checks. Omit the field to keep system trust. A configured file
 requires `wss://`. If it is missing or invalid the connection fails.
-Certificate hostname checks still apply.
+Certificate hostname checks still apply. When the trust roots change,
+a new Ask using the same broker mailbox waits for earlier replies before
+taking over that subscription. The wait counts toward the Ask timeout.
 
 Set `cluster_fabric.nodes[].deploy.tls_ca_cert` to a file already installed
 on that node. Local workers inherit the Host path unless overridden. SSH

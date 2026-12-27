@@ -443,3 +443,86 @@ async fn self_signed_mcp_manifest_over_supervised_wss() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn overlapping_ca_rotation_keeps_the_authorized_reply_mailbox() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some((cert, key)) = gen_self_signed(dir.path()) else {
+        return;
+    };
+    let next = tempfile::tempdir().unwrap();
+    let (other, _) = gen_self_signed(next.path()).unwrap();
+    let (endpoint, _mail, server) = start_tls_broker(&cert, &key).await;
+    let broker = BrokerTarget::new(&endpoint, cert.to_str());
+    let mut worker = broker.connect(agent("worker"), TOKEN).await.unwrap();
+    worker.subscribe().await.unwrap();
+    let limit = Duration::from_secs(8);
+    let ask = |question| {
+        broker.ask_agent(
+            agent("caller"),
+            TOKEN,
+            "worker",
+            question,
+            AskMode::Query,
+            limit,
+        )
+    };
+    let (rotate, ready) = tokio::sync::oneshot::channel();
+    let mut rotate = Some(rotate);
+    let responder = async {
+        for question in ["old", "new"] {
+            let msg = recv(&mut worker).await;
+            assert_eq!(msg.from.session_id, "caller");
+            assert_eq!(msg.body["question"], question);
+            if question == "old" {
+                let mut roots = std::fs::read(&cert).unwrap();
+                roots.extend(std::fs::read(other.as_path()).unwrap());
+                std::fs::write(&cert, roots).unwrap();
+                rotate.take().unwrap().send(()).unwrap();
+                // A valid handshake with the expanded roots must not take over
+                // the old Ask's reply subscription while its answer is pending.
+                tokio::time::timeout(Duration::from_secs(4), async {
+                    while server.active_connections() < 3 {
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .unwrap();
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(250), worker.next_message())
+                        .await
+                        .is_err(),
+                    "replacement Ask was sent before the first reply"
+                );
+            }
+            worker.ack(msg.id.clone()).await.unwrap();
+            worker
+                .deliver(
+                    "caller",
+                    InboxMessage {
+                        id: MsgId::new(),
+                        from: agent("worker"),
+                        kind: InboxKind::Reply,
+                        body: serde_json::to_value(ReplyBody {
+                            answer: question.to_owned(),
+                        })
+                        .unwrap(),
+                        created_at: Utc::now(),
+                        correlation_id: Some(msg.id),
+                    },
+                )
+                .await
+                .unwrap();
+        }
+    };
+    let (old, new, ()) = tokio::join!(
+        ask("old"),
+        async {
+            ready.await.unwrap();
+            ask("new").await
+        },
+        responder
+    );
+    assert_eq!(old.unwrap(), "old");
+    assert_eq!(new.unwrap(), "new");
+}
