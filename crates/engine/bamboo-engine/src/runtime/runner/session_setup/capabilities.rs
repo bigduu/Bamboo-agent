@@ -346,6 +346,12 @@ impl<'a> RequestRoutes<'a> {
             }
         }
         if role == SessionRole::Supervisor {
+            // The personal agenda has its own read path even when delegation
+            // is disabled. The Host checks each requested change separately.
+            let ledger = self.exposure("personal_ledger", None);
+            if matches!(ledger, Callable | Discoverable) {
+                facts["personal_ledger"] = json!(ledger);
+            }
             facts["main_execution"] = json!({
                 "spawn_session": self.route("spawn_session", None),
                 "session_control.create": self.route("session_control", Some("create")),
@@ -487,7 +493,7 @@ pub(crate) fn guidance(
     let facts = routes.observation();
     let (title, mut content) = if supervisor {
         (
-            "Supervisor Delegation Routes",
+            "Personal Bot and delegation routes",
             format!("Current delegation route observation: {facts}"),
         )
     } else {
@@ -540,7 +546,7 @@ pub(crate) fn guidance(
     }
     let board_end = content.len();
     let needs_discovery = if supervisor {
-        facts["team_board"] == "discoverable"
+        facts["team_board"] == "discoverable" || facts["personal_ledger"] == "discoverable"
     } else {
         facts
             .as_object()

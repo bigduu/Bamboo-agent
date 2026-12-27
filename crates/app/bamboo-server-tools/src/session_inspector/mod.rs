@@ -628,7 +628,7 @@ impl Tool for SessionInspectorTool {
                         if ctx.executing_supervisor_for(caller_session_id).is_none() {
                             return Err(ToolError::Execution("session_discovery_bounded_scope: use inspect for another Session's metadata".into()));
                         }
-                        host_discovery::require_absent_host_for_legacy_history(
+                        host_discovery::require_current_user_supervisor(
                             self.storage.as_ref(),
                             &ctx,
                         )
@@ -724,7 +724,7 @@ impl Tool for SessionInspectorTool {
                 _ => unreachable!("scoped action checked before the physical read"),
             };
             if routed {
-                host_discovery::require_absent_host_for_legacy_history(self.storage.as_ref(), &ctx)
+                host_discovery::require_current_user_supervisor(self.storage.as_ref(), &ctx)
                     .await?;
             }
             return Ok(ToolOutcome::Completed(result));

@@ -47,6 +47,7 @@ const CAPABILITIES: &[&str] = &[
     // This describes implemented transport support, never owner authority.
     "http.single_chat_turn.v1",
     "ledger.todos.v1",
+    "supervisor.personal_ledger.v1",
     "http.session_message_fork.v1",
     "sessions.manual_categories.v1",
     "sessions.create_category.v1",
@@ -235,6 +236,7 @@ mod tests {
                     "realtime.stop_control.v1",
                     "http.single_chat_turn.v1",
                     "ledger.todos.v1",
+                    "supervisor.personal_ledger.v1",
                     "http.session_message_fork.v1",
                     "sessions.manual_categories.v1",
                     "sessions.create_category.v1",

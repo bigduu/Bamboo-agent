@@ -67,7 +67,11 @@ Automatic prompt fields `memory.project_prompt_injection`, `memory.relevant_reca
 `memory.relevant_recall_rerank` and `memory.project_first_dream` are deprecated.
 Bamboo ignores them and their legacy environment variables.
 
-When the task needs upcoming events, reminders, or due commitments, call
+For the default Supervisor's personal agenda and one-off to-dos, use the
+[Personal Bot instructions](work.md#personal-requests). The Supervisor has
+no direct access to general `memory` or `ledger` tools.
+
+In other Sessions with Ledger access, for upcoming events, reminders or due commitments, call
 `ledger` with `{"action":"agenda"}`. If the tool is deferred, look up `ledger`
 with tool discovery. For the fallback discovery tool, call
 `discover_capabilities` by itself with `{"query":"ledger","limit":1}`, then call

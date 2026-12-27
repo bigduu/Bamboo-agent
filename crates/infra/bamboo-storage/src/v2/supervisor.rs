@@ -576,7 +576,7 @@ impl SessionStoreV2 {
         let mut session = Session::new(DEFAULT_SUPERVISOR_SESSION_ID, initial_model.trim());
         session.created_at = self.fresh_root_birth(DEFAULT_SUPERVISOR_SESSION_ID).await?;
         session.updated_at = session.created_at;
-        session.title = "Supervisor".to_string();
+        session.title = "Personal Bot".to_string();
         session.title_generated = true;
         session.authority_identity = SessionAuthorityIdentity::Supervisor { incarnation_id };
         let main_bytes = compact_main::serialize_main(&session)?;
