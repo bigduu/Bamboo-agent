@@ -684,7 +684,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // The four feature contexts and 22 additive cases are unchanged.
 // #5056 exercises conditional SkillStore reads in default Server Tools.
 // The test-utils gate and additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "a2979e44b64d76cd1b8f5004f58c1ffeefa33a1fc90a98611edaa1f8cf35d064";
+// #5126 keeps revocation tests in default Tickets (packages-0) and
+// Orchestration (packages-3). The test-utils gates and additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "f5d212b9bc1e94ffb2276fff6d7aafaddde1f3c708e3ccd910f6176647157aa4";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
