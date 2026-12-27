@@ -48,6 +48,8 @@ impl<T> RetryAttempt<T> {
 /// worth retrying.
 pub(super) fn is_retryable_status(status: StatusCode) -> bool {
     status == StatusCode::TOO_MANY_REQUESTS
+        // Some providers report temporary overload as HTTP 529.
+        || status.as_u16() == 529
         || matches!(
             status,
             StatusCode::INTERNAL_SERVER_ERROR
