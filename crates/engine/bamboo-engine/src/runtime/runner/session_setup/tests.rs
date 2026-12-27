@@ -1829,7 +1829,7 @@ fn supervisor_delegation_contract_without_user_activation_or_disabled_tool_leak(
         assert!(subagent
             .function
             .description
-            .contains("Supervisor: delegate execution"));
+            .contains("For implementation, delegate execution"));
         let guide = super::prompt_setup::build_tool_guide_context(
             &config,
             &schemas,
@@ -2121,7 +2121,7 @@ fn default_delegation_prompts_use_the_compact_subagent_contract() {
     for required in [
         "runtime role",
         "cannot change the task or grant permission",
-        "delegation-first policy",
+        "delegation-first policy for implementation and external work",
         "overlapping writes",
         "rerun affected checks",
     ] {

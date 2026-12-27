@@ -1,6 +1,6 @@
 # Bamboo
 
-**A high-performance AI agent harness in Rust.** Start in a terminal. Coordinate sessions with Supervisor.
+**A high-performance AI agent harness in Rust.** Use Personal Bot for everyday tasks and coordinate project work across sessions.
 
 [Quickstart](#try-it) · [Supervisor demo](#supervisor) · [Features](#features) · [Benchmarks](#benchmarks) · [Contribute](#contribute) · [简体中文](./README.zh-CN.md)
 
@@ -19,6 +19,14 @@
 CLI medians cover 12 paired runs with DeepSeek V4.1 Flash and fresh profiles. Both local release-mode builds from `dev` passed 12/12. Startup ends at the local gateway, before the first token.
 
 ## Supervisor
+
+**Personal Bot** is the default Supervisor conversation. Reopen it to pick up your history, write a draft or check your [personal agenda](./docs/supervisor-identity.md#personal-bot). Try a request like this one.
+
+> I’m waiting for Lin’s quote. Remind me tomorrow at 10 am Shanghai time to follow up. Draft a short message here.
+
+Personal Bot can save the task in your personal Ledger and schedule a reminder. You can ask to move the reminder, mark the task done or cancel it. Recording who owes you a reply does not start inbox monitoring or send the draft.
+
+For project work, you can ask the same conversation to coordinate separate sessions.
 
 > Check [project] at [commit]. Ask me if the target is unclear. Have one session build it and another follow the installation guide. Bring me the log and any missing steps. I’ll decide whether to release.
 

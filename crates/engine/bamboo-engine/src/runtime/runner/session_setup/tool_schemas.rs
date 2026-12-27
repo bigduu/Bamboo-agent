@@ -314,7 +314,7 @@ pub(crate) fn authorized_catalog(
             match schema.function.name.as_str() {
                 "SubAgent" => {
                     *description = format!(
-                        "Supervisor: delegate execution to an authorized independent Session. Use SubAgent only for auxiliary planning, review or verification. {description}"
+                        "Keep personal requests in the Supervisor conversation. For implementation, delegate execution to an authorized independent Session. Use SubAgent only for auxiliary planning, review or verification. {description}"
                     );
                 }
                 "spawn_session" if has_project_create => {

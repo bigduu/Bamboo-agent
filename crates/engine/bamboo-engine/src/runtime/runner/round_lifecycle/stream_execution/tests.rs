@@ -4785,6 +4785,10 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
     });
     let policy = policies.next().expect("refreshed Supervisor policy");
     assert!(policies.next().is_none());
+    assert!(policy.content.contains("Personal Bot"));
+    assert!(policy
+        .content
+        .contains("Keep personal requests here by default"));
     assert!(policy
         .content
         .contains("Do not poll the same assignment across tool rounds or turns"));
@@ -4804,6 +4808,7 @@ fn supervisor_delegation_first_refreshes_a_saved_prompt_once() {
     assert!(anthropic["messages"]
         .to_string()
         .contains("Prefer Tickets for authorized deliverables"));
+    assert!(anthropic["messages"].to_string().contains("Personal Bot"));
     let user = anthropic["messages"].as_array().unwrap().last().unwrap();
     let blocks = user["content"].as_array().unwrap();
     let last = blocks.last().unwrap();
