@@ -66,26 +66,14 @@ impl ClientIpKeyExtractor {
     }
 
     fn client_ip_from_xff(&self, req: &ServiceRequest) -> Option<IpAddr> {
-        let hops = self.trusted_hops.max(1);
-        // Consider EVERY `X-Forwarded-For` header line, in order, not just the
-        // first: some proxies append a second header line rather than extending
-        // the comma-joined value, and reading only the first could let an
-        // attacker-supplied line win. Flatten all lines into one ordered list of
-        // entries (client-first ... nearest-proxy-last).
-        let entries: Vec<&str> = req
-            .headers()
+        req.headers()
             .get_all("x-forwarded-for")
-            .filter_map(|v| v.to_str().ok())
+            .filter_map(|value| value.to_str().ok())
             .flat_map(|line| line.split(','))
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
-        // Fail closed: a header with fewer entries than the trusted hop count is
-        // not the shape a trusted proxy chain produces, so don't trust it.
-        if entries.len() < hops {
-            return None;
-        }
-        parse_forwarded_ip(entries[entries.len() - hops])
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .nth_back(self.trusted_hops.max(1) - 1)
+            .and_then(parse_forwarded_ip)
     }
 }
 
