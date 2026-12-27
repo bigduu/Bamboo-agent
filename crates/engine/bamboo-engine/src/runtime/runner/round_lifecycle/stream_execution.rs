@@ -1712,7 +1712,7 @@ fn build_request_envelope_with_context_hashes<'a>(
                     (bamboo_domain::SessionKind::Child, "Read")
                         | (bamboo_domain::SessionKind::Root, "SubAgent"))));
     if compact_read {
-        cache_scope["read_orientation_version"] = 2.into();
+        cache_scope["read_orientation_version"] = 3.into();
     }
     let scope_digest = |scope: &serde_json::Value| {
         hex::encode(Sha256::digest(

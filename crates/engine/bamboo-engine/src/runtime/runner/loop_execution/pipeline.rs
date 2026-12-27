@@ -5894,9 +5894,13 @@ async fn run_pipeline_inner(
                         stream_output.reasoning_signature = None;
                     }
                     let mut proof = proof;
-                    if matches!(&report_retry, Some(super::team_check::Retry::Parent(state)) if state.final_pass())
-                        && proof.get("team_delivery").is_some() {
-                        proof["team_delivery"]["late_correction"] = serde_json::json!(true);
+                    if let (Some(super::team_check::Retry::Parent(state)), Some(delivery)) =
+                        (&report_retry, proof.get_mut("team_delivery"))
+                    {
+                        delivery["first_retry_reason"] = serde_json::json!(state.first_reason());
+                        if state.final_pass() {
+                            delivery["late_correction"] = serde_json::json!(true);
+                        }
                     }
                     team_proof = Some(proof);
                 }

@@ -344,6 +344,9 @@ pub(super) struct ProofCache(Arc<arc_swap::ArcSwapOption<CheckedMain>>);
 pub(super) enum ProofView {
     Snapshot,
     Fields,
+    /// A Child writer never reconciles a transcript from its fence check.
+    /// Retain the exact physical evidence, without a duplicate hydrated copy.
+    CheckOnly,
 }
 
 impl CheckedMain {
@@ -423,7 +426,7 @@ impl ProofCache {
         if let Some(entry) = self.0.load_full().filter(|e| e.path == path) {
             if entry.matches(&raw) {
                 let bytes = match view {
-                    ProofView::Fields => Some(&entry.fields),
+                    ProofView::Fields | ProofView::CheckOnly => Some(&entry.fields),
                     ProofView::Snapshot => entry.hydrated.as_ref(),
                 };
                 if let Some(bytes) = bytes {
@@ -468,7 +471,11 @@ impl ProofCache {
         let Some(fields) = typed_projection(&session) else {
             return Ok(session);
         };
-        let hydrated = if framed { hydrated } else { None };
+        let hydrated = if framed && !matches!(view, ProofView::CheckOnly) {
+            hydrated
+        } else {
+            None
+        };
         let weight = logs.iter().fold(
             raw.capacity()
                 .saturating_add(fields.capacity())

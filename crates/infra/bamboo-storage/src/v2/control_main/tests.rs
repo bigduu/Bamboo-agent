@@ -583,6 +583,52 @@ fn proof_cache_is_writer_local_and_never_waits_for_capacity() -> io::Result<()> 
 }
 
 #[test]
+fn child_check_retains_physical_evidence_without_a_second_transcript() -> io::Result<()> {
+    use crate::v2::{checkpoint_log, durable_atomic_write_blocking, history_log};
+    static BUDGET: Semaphore = Semaphore::const_new(4 * 1024 * 1024);
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("session.json");
+    let mut session = Session::new("check-only", "model");
+    session.add_message(Message::user("x".repeat(512 * 1024)));
+    durable_atomic_write_blocking(&path, &compact_main::serialize_main(&session)?, |_| Ok(()))?;
+    session.add_message(Message::assistant("new", None));
+    let bytes = compact_main::serialize_main(&session)?;
+    let (history, append) = checkpoint_log::prepare(&path, &bytes, None)?;
+    append.unwrap().commit(history, |_| Ok(()))?;
+
+    let cache = ProofCache::default();
+    let read = |view| cache.read(&path, fs::read(&path)?, &BUDGET, view);
+    assert_eq!(read(ProofView::CheckOnly)?.messages.len(), 2);
+    let proof = cache.0.load_full().expect("checked framed Main");
+    assert!(proof.hydrated.is_none());
+    assert!(!proof.logs.is_empty());
+    assert!(read(ProofView::CheckOnly)?.messages.is_empty());
+    // A check-only hit must never authorize linked projections, nor become
+    // an empty transcript when asked for an actual snapshot.
+    assert!(cache
+        .linked_fields(&path, &fs::read(&path)?, usize::MAX)
+        .is_none());
+    let log = fs::read_dir(dir.path())?
+        .filter_map(Result::ok)
+        .find(|e| history_log::is_log(&e.file_name().to_string_lossy()))
+        .unwrap()
+        .path();
+    let mut physical = fs::read(&log)?;
+    physical[0] ^= 1;
+    fs::write(&log, &physical)?;
+    assert!(read(ProofView::CheckOnly).is_err());
+    physical[0] ^= 1;
+    fs::write(&log, physical)?;
+    drop(proof);
+    assert_eq!(read(ProofView::CheckOnly)?.messages.len(), 2);
+    let saved = read(ProofView::Snapshot)?;
+    assert_eq!(saved.messages.len(), 2);
+    assert_eq!(saved.messages[0].content, session.messages[0].content);
+    assert_eq!(saved.messages[1].content, "new");
+    Ok(())
+}
+
+#[test]
 fn framed_proof_rechecks_main_and_jsonl_before_reusing_small_projections() -> io::Result<()> {
     use crate::v2::{checkpoint_log, durable_atomic_write_blocking, history_log};
     static BUDGET: Semaphore = Semaphore::const_new(1024 * 1024);

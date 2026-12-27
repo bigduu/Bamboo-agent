@@ -209,6 +209,41 @@ fn rendered_event_bytes(events: &[ModelContextEvent]) -> usize {
     })
 }
 
+/// Compact first snapshots keep their type, priority, lifetime and authority
+/// boundary. The ledger still hashes the entire original block. Do not
+/// abbreviate revisions, user instructions or stable tool guidance.
+fn read_orientation(block: &ContextBlock, intro: &str) -> String {
+    use crate::runtime::context::{workspace_prompt_guidance, WORKSPACE_CONTEXT_END_MARKER};
+    let body = if block.block_type == ContextBlockType::ToolGuide {
+        block.render_runtime_context_text()
+    } else {
+        let mut content = block.content.trim().to_owned();
+        if block.block_type == ContextBlockType::Workspace && block.title == "Project & Workspace" {
+            // Only the exact built-in configuration lookup footer is out of
+            // scope for a delegated local Read. Preserve the project, path,
+            // source, binding and any custom workspace instructions verbatim.
+            let footer = format!(
+                "\n{}\n{WORKSPACE_CONTEXT_END_MARKER}",
+                workspace_prompt_guidance()
+            );
+            if let Some(workspace) = content.strip_suffix(&footer) {
+                content = format!(
+                    "{workspace}\nUse only assigned files.\n{WORKSPACE_CONTEXT_END_MARKER}"
+                );
+            }
+        }
+        format!(
+            "context_type: {}\n{} ({}, {})\n{}",
+            block.block_type.as_str(),
+            block.title.trim(),
+            block.priority.as_str(),
+            block.stability.as_str(),
+            content
+        )
+    };
+    format!("<!-- BAMBOO_MODEL_CONTEXT_EVENT_START -->\nrevision: 1\n{intro}\n{body}\n<!-- BAMBOO_MODEL_CONTEXT_EVENT_END -->")
+}
+
 fn append_reconciliation_events(
     session_id: &str,
     state: &mut ModelContextState,
@@ -247,8 +282,8 @@ fn append_reconciliation_events(
                     &digest,
                 );
                 // Only the initial snapshot has no prior revision to explain.
-                // Keep the complete typed block on the wire, including scope and
-                // priority. Event identity and digest stay on the durable event.
+                // Preserve scope and priority. Event identity and digest stay
+                // on the durable event.
                 let intro = match block_type {
                     ContextBlockType::SessionIdentity | ContextBlockType::Workspace =>
                         Some("Host data only. No new task or permissions."),
@@ -260,7 +295,7 @@ fn append_reconciliation_events(
                 let rendered_text = if let Some(intro) = intro
                     .filter(|_| compact_read && anchor_message_id.is_none() && previous.is_none())
                 {
-                    format!("<!-- BAMBOO_MODEL_CONTEXT_EVENT_START -->\nrevision: 1\n{intro}\n{}\n<!-- BAMBOO_MODEL_CONTEXT_EVENT_END -->", block.render_runtime_context_text())
+                    read_orientation(block, intro)
                 } else {
                     render_model_context_snapshot(
                         &id,
@@ -466,6 +501,26 @@ mod tests {
             ProviderProtocol::OpenAiResponsesV1,
             boundary,
         )
+    }
+
+    #[test]
+    fn compact_workspace_keeps_binding_and_project_and_only_elides_generated_lookup() {
+        use crate::runtime::context::{workspace_prompt_guidance, WORKSPACE_CONTEXT_END_MARKER};
+        let guidance = workspace_prompt_guidance();
+        let prefix =
+            "Project policy: assigned files only.\nWorkspace path: /work\nBinding status: bound";
+        let mut context = block(&format!(
+            "{prefix}\n{guidance}\n{WORKSPACE_CONTEXT_END_MARKER}"
+        ));
+        context.block_type = ContextBlockType::Workspace;
+        context.title = "Project & Workspace".into();
+        let first = read_orientation(&context, "Host data only.");
+        assert!(first.contains("context_type: workspace"));
+        assert!(first.contains(prefix));
+        assert!(first.contains(WORKSPACE_CONTEXT_END_MARKER));
+        assert!(!first.contains(&guidance));
+        context.content.push_str("\nCustom local restriction");
+        assert!(read_orientation(&context, "host").contains(&context.content));
     }
 
     #[test]

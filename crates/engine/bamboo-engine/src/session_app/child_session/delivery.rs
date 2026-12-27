@@ -915,10 +915,15 @@ pub(crate) struct Recheck {
     frames: Vec<Frame>,
     hint: Option<String>,
     wrong: Option<Vec<usize>>,
+    first_reason: &'static str,
     final_pass: bool,
 }
 
 impl Recheck {
+    pub(crate) fn first_reason(&self) -> &'static str {
+        self.first_reason
+    }
+
     pub(crate) fn final_pass(&self) -> bool {
         self.final_pass
     }
@@ -1017,6 +1022,24 @@ impl Delivery {
     }
 
     pub(crate) fn hint(&self) -> String {
+        if let Some(check) = &self.answer {
+            // Ask for the exact, validated layout on the first pass. Never put
+            // the expected numbers or receipt codes in the instruction.
+            let source = if self.replayed {
+                "Use complete originals and redeliveries once. Ignore fragments."
+            } else {
+                "Use complete results only."
+            };
+            let math = if self.frames.len() == 3 {
+                " Match keys and apply the same exclusions before and after."
+            } else {
+                ""
+            };
+            return format!(
+                "Host transport protocol (first line removed before display): two plain lines, no tools.\nLine 1: ACK then {} distinct six-digit RECEIPT codes, space-separated. Keep leading zeros. {source} Missing any? Send only ACK with visible codes for redelivery. Never guess.\n{}{}",
+                self.frames.len(), check.retry_layout(), math
+            );
+        }
         let recovery = if self.replayed {
             "Start a fresh ACK from all full results including intact originals and Host redeliveries. Keep leading zeros. Count each code once. Ignore fragments. Do not omit line 2 when all codes are present."
         } else {
@@ -1051,11 +1074,24 @@ impl Delivery {
     }
 
     /// A missing ACK is transport work, distinct from an answer error.
-    pub(crate) fn receipt_retry(&self) -> Recheck {
+    pub(crate) fn receipt_retry(&self, draft: &str) -> Recheck {
+        let first_reason = match self.confirmed(draft) {
+            None if draft.trim().is_empty() => "empty_output",
+            None if draft.trim_start().starts_with("ACK") => "invalid_ack",
+            None => "missing_ack",
+            Some((seen, _)) if seen.len() < self.frames.len() => "partial_ack",
+            Some((_, "")) => "missing_answer",
+            Some(_) => "invalid_answer",
+        };
+        self.retry_for(first_reason)
+    }
+
+    fn retry_for(&self, first_reason: &'static str) -> Recheck {
         Recheck {
             frames: self.frames.clone(),
             hint: None,
             wrong: None,
+            first_reason,
             final_pass: false,
         }
     }
@@ -1068,10 +1104,19 @@ impl Delivery {
         if seen.len() != self.frames.len() {
             return None;
         }
+        let hint = check.correction(answer)?;
+        let wrong = check.wrong_fields(answer);
+        let first_reason = if answer.is_empty() {
+            "missing_answer"
+        } else if wrong.is_some() {
+            "answer_value"
+        } else {
+            "answer_layout"
+        };
         Some(Recheck {
-            hint: Some(check.correction(answer)?),
-            wrong: check.wrong_fields(answer),
-            ..self.receipt_retry()
+            hint: Some(hint),
+            wrong,
+            ..self.retry_for(first_reason)
         })
     }
 
@@ -1088,8 +1133,9 @@ impl Delivery {
             }
             let mut next = self.recheck(draft).unwrap_or_else(|| Recheck {
                 hint: Some("Confirmation incomplete. Copy each code once from complete original or redelivered results. Preserve leading zeros. Ignore fragments. Never guess.".into()),
-                ..self.receipt_retry()
+                ..self.retry_for(prior.first_reason)
             });
+            next.first_reason = prior.first_reason;
             next.final_pass = true;
             return Some(next);
         }
@@ -1102,6 +1148,7 @@ impl Delivery {
         {
             return None;
         }
+        next.first_reason = prior.first_reason;
         next.final_pass = true;
         Some(next)
     }
@@ -1495,6 +1542,15 @@ mod tests {
             frames,
             replayed: false,
         };
+        for (draft, reason) in [
+            ("", "empty_output"),
+            ("ok", "missing_ack"),
+            ("ACK 009231\nok", "partial_ack"),
+            ("ACK 009231 009231\nok", "invalid_ack"),
+            ("ACK 123456 009231", "missing_answer"),
+        ] {
+            assert_eq!(delivery.receipt_retry(draft).first_reason(), reason);
+        }
         for reply in [
             "ok",
             "ACK 009231\nok",

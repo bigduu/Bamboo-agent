@@ -355,6 +355,16 @@ mod tests {
             replayed: false,
             answer: Answer::layout(task),
         };
+        let hint = delivery.hint();
+        assert!(hint.contains("NET_1=") && hint.contains("exactly 3"));
+        assert!(!hint.contains("987001") && !hint.contains("446622"));
+        assert_eq!(
+            delivery
+                .recheck("ACK 987001 446622\nNET_1=3")
+                .unwrap()
+                .first_reason(),
+            "answer_layout"
+        );
         let ok = "ACK 446622 987001\nNET_1=1,-2,3";
         let proof = delivery.validate(ok).unwrap().1;
         assert_eq!(proof["integer_layout_checked"], true);
@@ -434,6 +444,7 @@ mod tests {
         let proof = delivery.validate(good).unwrap().1;
         assert_eq!(proof["totals_checked"], true);
         let recheck = delivery.recheck(bad).unwrap();
+        assert_eq!(recheck.first_reason(), "answer_value");
         let hint = delivery.correction(&recheck).unwrap();
         assert!(!recheck.final_pass());
         // Correct the earlier field, then damage a different one.
@@ -458,7 +469,7 @@ mod tests {
                 "{invalid}"
             );
         }
-        let replay = delivery.receipt_retry();
+        let replay = delivery.receipt_retry("ACK");
         assert!(delivery.correction(&replay).is_none());
         assert!(delivery.late_correction(&replay, bad).is_some());
         assert!(delivery

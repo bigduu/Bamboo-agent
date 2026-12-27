@@ -343,7 +343,7 @@ impl TeamCheck {
                 if matches!(self, Self::Parent(_)) {
                     reissue(check, session, config, draft).await?;
                 }
-                *retry = Some(Retry::Parent(check.receipt_retry()));
+                *retry = Some(Retry::Parent(check.receipt_retry(draft)));
                 return Some(());
             }
         }
@@ -876,7 +876,7 @@ mod tests {
         let mut parent = Session::new("parent", "model");
         let mut config = AgentLoopConfig::default();
         let delivery = Delivery::example_product();
-        let mut state = Some(Retry::Parent(delivery.receipt_retry()));
+        let mut state = Some(Retry::Parent(delivery.receipt_retry("")));
         let check = TeamCheck::Parent(delivery);
         let bad = "ACK 655123 431129\nUSE=16,8,-6,20";
         assert!(check
