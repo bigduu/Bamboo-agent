@@ -5,6 +5,72 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 
+fn normalize_criterion(value: &str) -> Option<String> {
+    let normalized = value
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
+    (!normalized.is_empty()).then_some(normalized)
+}
+
+fn parse_criterion_ref(value: &str) -> Option<usize> {
+    let trimmed = value.trim().to_ascii_lowercase();
+    trimmed
+        .strip_prefix("criterion_")
+        .or_else(|| trimmed.strip_prefix("criterion-"))
+        .or_else(|| trimmed.strip_prefix('c'))?
+        .parse::<usize>()
+        .ok()
+        .filter(|index| *index > 0)
+}
+
+/// Result of matching a task's reported completions against its criteria.
+pub struct CompletionCoverage {
+    /// One-based criterion IDs, in their original order.
+    pub missing: Vec<usize>,
+    /// Zero-based positions in the submitted values.
+    pub unmatched: Vec<usize>,
+}
+
+/// Resolve explicit IDs before text. Among equivalent criteria, the last
+/// occurrence owns the normalized text; earlier entries still need their IDs.
+pub fn completion_coverage(required: &[String], submitted: &[String]) -> CompletionCoverage {
+    let mut required_lookup = std::collections::HashMap::new();
+    for (index, criterion) in required.iter().enumerate() {
+        if let Some(normalized) = normalize_criterion(criterion) {
+            required_lookup.insert(normalized, index + 1);
+        }
+    }
+
+    let mut met = HashSet::new();
+    let mut unmatched = Vec::new();
+    for (position, value) in submitted.iter().enumerate() {
+        let index = parse_criterion_ref(value).or_else(|| {
+            normalize_criterion(value).and_then(|text| required_lookup.get(&text).copied())
+        });
+        if let Some(index) = index.filter(|index| *index <= required.len()) {
+            met.insert(index);
+        } else {
+            unmatched.push(position);
+        }
+    }
+
+    let missing: Vec<_> = (1..=required.len())
+        .filter(|index| !met.contains(index))
+        .collect();
+    CompletionCoverage { missing, unmatched }
+}
+
+/// Preserve the original criterion order and trimmed wording for progress notes.
+pub fn missing_completion_criteria(required: &[String], submitted: &[String]) -> Vec<String> {
+    completion_coverage(required, submitted)
+        .missing
+        .into_iter()
+        .map(|id| required[id - 1].trim().to_string())
+        .collect()
+}
+
 /// Task item status.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub enum TaskItemStatus {
@@ -531,4 +597,22 @@ fn truncate_for_prompt(value: &str, max_chars: usize) -> String {
 
     let truncated: String = trimmed.chars().take(max_chars).collect();
     format!("{}…", truncated.trim_end())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{completion_coverage, missing_completion_criteria};
+
+    #[test]
+    fn duplicate_criteria_and_explicit_ids_preserve_both_index_conventions() {
+        let required = ["  Check  A ", "check a", "c99", "Done"].map(String::from);
+        let submitted = ["c99", " CHECK\tA ", "other", "criterion-4"].map(String::from);
+        let coverage = completion_coverage(&required, &submitted);
+        assert_eq!(coverage.missing, [1, 3]);
+        assert_eq!(coverage.unmatched, [0, 2]);
+        assert_eq!(
+            missing_completion_criteria(&required, &submitted),
+            ["Check  A", "c99"]
+        );
+    }
 }

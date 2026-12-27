@@ -1553,68 +1553,7 @@ impl Session {
         notes: Option<&str>,
         criteria_met: Option<&[String]>,
     ) -> Result<String, String> {
-        fn normalize_criterion(value: &str) -> Option<String> {
-            let normalized = value
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ")
-                .trim()
-                .to_lowercase();
-            if normalized.is_empty() {
-                None
-            } else {
-                Some(normalized)
-            }
-        }
-
-        fn parse_criterion_ref(value: &str) -> Option<usize> {
-            let trimmed = value.trim().to_ascii_lowercase();
-            let as_c_ref = trimmed
-                .strip_prefix("criterion_")
-                .or_else(|| trimmed.strip_prefix("criterion-"))
-                .or_else(|| trimmed.strip_prefix('c'));
-            if let Some(raw_index) = as_c_ref {
-                return raw_index.parse::<usize>().ok().filter(|index| *index > 0);
-            }
-            None
-        }
-
-        fn missing_completion_criteria(
-            required: &[String],
-            criteria_met: &[String],
-        ) -> Vec<String> {
-            let mut required_lookup: std::collections::HashMap<String, usize> =
-                std::collections::HashMap::new();
-            for (index, criterion) in required.iter().enumerate() {
-                if let Some(normalized) = normalize_criterion(criterion) {
-                    required_lookup.insert(normalized, index + 1);
-                }
-            }
-
-            let mut met_refs: HashSet<usize> = HashSet::new();
-            for criterion in criteria_met {
-                if let Some(index) = parse_criterion_ref(criterion) {
-                    met_refs.insert(index);
-                    continue;
-                }
-                if let Some(normalized) = normalize_criterion(criterion) {
-                    if let Some(index) = required_lookup.get(&normalized).copied() {
-                        met_refs.insert(index);
-                    }
-                }
-            }
-
-            required
-                .iter()
-                .enumerate()
-                .filter_map(|(index, criterion)| {
-                    if met_refs.contains(&(index + 1)) {
-                        return None;
-                    }
-                    Some(criterion.trim().to_string())
-                })
-                .collect()
-        }
+        use super::task::missing_completion_criteria;
 
         if let Some(ref mut task_list) = self.task_list {
             if let Some(item) = task_list.items.iter_mut().find(|i| i.id == item_id) {
