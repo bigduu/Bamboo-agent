@@ -23793,18 +23793,7 @@ mod question_tests {
         );
     }
 
-    #[tokio::test]
-    async fn custom_draft_survives_session_switch_and_reconnect() {
-        let mut app = app_with_question(vec!["A", "B"]);
-        app.handle_question_key(key(KeyCode::Char('c')))
-            .await
-            .unwrap();
-        for ch in "keep me".chars() {
-            app.handle_question_key(key(KeyCode::Char(ch)))
-                .await
-                .unwrap();
-        }
-
+    async fn reopen_question(app: &mut App, second_option: &str, tool_call_id: &str) {
         app.opening_session_id = Some("sess-2".to_string());
         app.handle_event(AppEvent::SessionOpened {
             session_id: "sess-2".to_string(),
@@ -23847,9 +23836,9 @@ mod question_tests {
                 pending: Some(PendingQuestion {
                     has_pending_question: true,
                     question: "Run this command?".to_string(),
-                    options: Some(vec!["A".to_string(), "B".to_string()]),
+                    options: Some(vec!["A".to_string(), second_option.to_string()]),
                     allow_custom: true,
-                    tool_call_id: Some("tool-1".to_string()),
+                    tool_call_id: Some(tool_call_id.to_string()),
                     tool_name: Some("ConclusionWithOptions".to_string()),
                     source: Some("pause_tool".to_string()),
                     interaction_kind: Some(PendingInteractionKind::Clarification),
@@ -23861,6 +23850,21 @@ mod question_tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn custom_draft_survives_session_switch_and_reconnect() {
+        let mut app = app_with_question(vec!["A", "B"]);
+        app.handle_question_key(key(KeyCode::Char('c')))
+            .await
+            .unwrap();
+        for ch in "keep me".chars() {
+            app.handle_question_key(key(KeyCode::Char(ch)))
+                .await
+                .unwrap();
+        }
+
+        reopen_question(&mut app, "B", "tool-1").await;
 
         assert_eq!(
             app.pending_question.as_ref().unwrap().custom_draft,
@@ -23890,63 +23894,7 @@ mod question_tests {
                 .unwrap();
         }
 
-        app.opening_session_id = Some("sess-2".to_string());
-        app.handle_event(AppEvent::SessionOpened {
-            session_id: "sess-2".to_string(),
-            epoch: 0,
-            result: Ok(OpenedSession {
-                parent_session_id: None,
-                messages: Vec::new(),
-                model: "model".to_string(),
-                provider: None,
-                reasoning_effort: None,
-                project_id: None,
-                permission_mode: SessionPermissionMode::Default,
-                bypass_permissions: false,
-                is_running: false,
-                running_child_count: 0,
-                last_run_status: None,
-                pending: None,
-                truncated: false,
-                total_message_count: 0,
-            }),
-        })
-        .await
-        .unwrap();
-
-        app.opening_session_id = Some("sess-1".to_string());
-        app.handle_event(AppEvent::SessionOpened {
-            session_id: "sess-1".to_string(),
-            epoch: 0,
-            result: Ok(OpenedSession {
-                parent_session_id: None,
-                messages: Vec::new(),
-                model: "model".to_string(),
-                provider: None,
-                reasoning_effort: None,
-                project_id: None,
-                permission_mode: SessionPermissionMode::Default,
-                bypass_permissions: false,
-                is_running: false,
-                running_child_count: 0,
-                last_run_status: None,
-                pending: Some(PendingQuestion {
-                    has_pending_question: true,
-                    question: "Run this command?".to_string(),
-                    options: Some(vec!["A".to_string(), "B".to_string()]),
-                    allow_custom: true,
-                    tool_call_id: Some("tool-1".to_string()),
-                    tool_name: Some("ConclusionWithOptions".to_string()),
-                    source: Some("pause_tool".to_string()),
-                    interaction_kind: Some(PendingInteractionKind::Clarification),
-                    ..PendingQuestion::default()
-                }),
-                truncated: false,
-                total_message_count: 0,
-            }),
-        })
-        .await
-        .unwrap();
+        reopen_question(&mut app, "B", "tool-1").await;
 
         let restored = app.pending_question.as_ref().unwrap();
         assert_eq!(restored.tool_call_id.as_deref(), Some("tool-1"));
@@ -23961,63 +23909,7 @@ mod question_tests {
         legacy.identity_syncing = true;
         legacy.custom_draft = "must stay with the old choices".to_string();
 
-        app.opening_session_id = Some("sess-2".to_string());
-        app.handle_event(AppEvent::SessionOpened {
-            session_id: "sess-2".to_string(),
-            epoch: 0,
-            result: Ok(OpenedSession {
-                parent_session_id: None,
-                messages: Vec::new(),
-                model: "model".to_string(),
-                provider: None,
-                reasoning_effort: None,
-                project_id: None,
-                permission_mode: SessionPermissionMode::Default,
-                bypass_permissions: false,
-                is_running: false,
-                running_child_count: 0,
-                last_run_status: None,
-                pending: None,
-                truncated: false,
-                total_message_count: 0,
-            }),
-        })
-        .await
-        .unwrap();
-
-        app.opening_session_id = Some("sess-1".to_string());
-        app.handle_event(AppEvent::SessionOpened {
-            session_id: "sess-1".to_string(),
-            epoch: 0,
-            result: Ok(OpenedSession {
-                parent_session_id: None,
-                messages: Vec::new(),
-                model: "model".to_string(),
-                provider: None,
-                reasoning_effort: None,
-                project_id: None,
-                permission_mode: SessionPermissionMode::Default,
-                bypass_permissions: false,
-                is_running: false,
-                running_child_count: 0,
-                last_run_status: None,
-                pending: Some(PendingQuestion {
-                    has_pending_question: true,
-                    question: "Run this command?".to_string(),
-                    options: Some(vec!["A".to_string(), "different".to_string()]),
-                    allow_custom: true,
-                    tool_call_id: Some("tool-new".to_string()),
-                    tool_name: Some("ConclusionWithOptions".to_string()),
-                    source: Some("pause_tool".to_string()),
-                    interaction_kind: Some(PendingInteractionKind::Clarification),
-                    ..PendingQuestion::default()
-                }),
-                truncated: false,
-                total_message_count: 0,
-            }),
-        })
-        .await
-        .unwrap();
+        reopen_question(&mut app, "different", "tool-new").await;
 
         assert!(app
             .pending_question

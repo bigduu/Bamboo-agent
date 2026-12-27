@@ -387,6 +387,43 @@ async fn read_bounded_body(
     Ok(body)
 }
 
+async fn schedule_edit_body(
+    response: reqwest::Response,
+    label: &str,
+    subject: &str,
+) -> Result<Vec<u8>> {
+    read_bounded_body(response, MAX_SCHEDULE_RESPONSE_BYTES)
+        .await
+        .map_err(|error| match error {
+            BoundedBodyError::TooLarge => {
+                anyhow::anyhow!("{label} response is too large (2 MiB limit)")
+            }
+            BoundedBodyError::Read(error) if error.is_timeout() => {
+                anyhow::anyhow!("Timed out waiting for the {subject} response")
+            }
+            BoundedBodyError::Read(_) => anyhow::anyhow!("Invalid {subject} response"),
+        })
+}
+
+async fn schedule_time_receipt(response: reqwest::Response, label: &str) -> Result<ScheduleView> {
+    let subject = format!("{label} time");
+    let body = schedule_edit_body(response, &subject, &subject).await?;
+    let receipt: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|_| anyhow::anyhow!("Invalid {label} time response"))?;
+    // Save acknowledgements carry the state and run configuration. Keep
+    // their presence check separate from compatibility decoding of lists.
+    anyhow::ensure!(
+        receipt
+            .get("state")
+            .is_some_and(serde_json::Value::is_object)
+            && receipt
+                .get("run_config")
+                .is_some_and(serde_json::Value::is_object),
+        "Invalid {label} time response"
+    );
+    serde_json::from_value(receipt).map_err(|_| anyhow::anyhow!("Invalid {label} time response"))
+}
+
 async fn schedule_response_code(response: reqwest::Response) -> Option<String> {
     const MAX_ERROR_BYTES: usize = 8 * 1024;
     let body = read_bounded_body(response, MAX_ERROR_BYTES).await.ok()?;
@@ -1406,17 +1443,7 @@ impl BambooClient {
             status.as_u16()
         );
 
-        let body = read_bounded_body(response, MAX_SCHEDULE_RESPONSE_BYTES)
-            .await
-            .map_err(|error| match error {
-                BoundedBodyError::TooLarge => {
-                    anyhow::anyhow!("Schedule rename response is too large (2 MiB limit)")
-                }
-                BoundedBodyError::Read(error) if error.is_timeout() => {
-                    anyhow::anyhow!("Timed out waiting for the schedule rename response")
-                }
-                BoundedBodyError::Read(_) => anyhow::anyhow!("Invalid schedule rename response"),
-            })?;
+        let body = schedule_edit_body(response, "Schedule rename", "schedule rename").await?;
         let reply: RenameReply = serde_json::from_slice(&body)
             .map_err(|_| anyhow::anyhow!("Invalid schedule rename response"))?;
         anyhow::ensure!(
@@ -1497,17 +1524,7 @@ impl BambooClient {
             anyhow::bail!("{message}");
         }
 
-        let body = read_bounded_body(response, MAX_SCHEDULE_RESPONSE_BYTES)
-            .await
-            .map_err(|error| match error {
-                BoundedBodyError::TooLarge => {
-                    anyhow::anyhow!("Schedule interval response is too large (2 MiB limit)")
-                }
-                BoundedBodyError::Read(error) if error.is_timeout() => {
-                    anyhow::anyhow!("Timed out waiting for the schedule interval response")
-                }
-                BoundedBodyError::Read(_) => anyhow::anyhow!("Invalid schedule interval response"),
-            })?;
+        let body = schedule_edit_body(response, "Schedule interval", "schedule interval").await?;
         let view: ScheduleView = serde_json::from_slice(&body)
             .map_err(|_| anyhow::anyhow!("Invalid schedule interval response"))?;
         let schedule = Schedule::from_view(view);
@@ -1592,32 +1609,7 @@ impl BambooClient {
             }
         }
 
-        let body = read_bounded_body(response, MAX_SCHEDULE_RESPONSE_BYTES)
-            .await
-            .map_err(|error| match error {
-                BoundedBodyError::TooLarge => {
-                    anyhow::anyhow!("{label} time response is too large (2 MiB limit)")
-                }
-                BoundedBodyError::Read(error) if error.is_timeout() => {
-                    anyhow::anyhow!("Timed out waiting for the {label} time response")
-                }
-                BoundedBodyError::Read(_) => anyhow::anyhow!("Invalid {label} time response"),
-            })?;
-        let receipt: serde_json::Value = serde_json::from_slice(&body)
-            .map_err(|_| anyhow::anyhow!("Invalid {label} time response"))?;
-        // Save acknowledgements carry the state and run configuration. Keep
-        // their presence check separate from compatibility decoding of lists.
-        anyhow::ensure!(
-            receipt
-                .get("state")
-                .is_some_and(serde_json::Value::is_object)
-                && receipt
-                    .get("run_config")
-                    .is_some_and(serde_json::Value::is_object),
-            "Invalid {label} time response"
-        );
-        let view: ScheduleView = serde_json::from_value(receipt)
-            .map_err(|_| anyhow::anyhow!("Invalid {label} time response"))?;
+        let view = schedule_time_receipt(response, label).await?;
         // Canonical mutation replies include seconds. Older list rows may omit them.
         let exact_time = <ScheduleClockTime as serde::Deserialize>::deserialize(&view.trigger).ok()
             == Some(time);
@@ -1705,17 +1697,7 @@ impl BambooClient {
             }
         }
 
-        let body = read_bounded_body(response, MAX_SCHEDULE_RESPONSE_BYTES)
-            .await
-            .map_err(|error| match error {
-                BoundedBodyError::TooLarge => {
-                    anyhow::anyhow!("Cron expression response is too large (2 MiB limit)")
-                }
-                BoundedBodyError::Read(error) if error.is_timeout() => {
-                    anyhow::anyhow!("Timed out waiting for the Cron expression response")
-                }
-                BoundedBodyError::Read(_) => anyhow::anyhow!("Invalid Cron expression response"),
-            })?;
+        let body = schedule_edit_body(response, "Cron expression", "Cron expression").await?;
         let shape: serde_json::Value = serde_json::from_slice(&body)
             .map_err(|_| anyhow::anyhow!("Invalid Cron expression response"))?;
         // Keep list-row defaults separate from a receipt that will replace the
@@ -1815,30 +1797,7 @@ impl BambooClient {
             }
         }
 
-        let body = read_bounded_body(response, MAX_SCHEDULE_RESPONSE_BYTES)
-            .await
-            .map_err(|error| match error {
-                BoundedBodyError::TooLarge => {
-                    anyhow::anyhow!("Once time response is too large (2 MiB limit)")
-                }
-                BoundedBodyError::Read(error) if error.is_timeout() => {
-                    anyhow::anyhow!("Timed out waiting for the Once time response")
-                }
-                BoundedBodyError::Read(_) => anyhow::anyhow!("Invalid Once time response"),
-            })?;
-        let receipt: serde_json::Value = serde_json::from_slice(&body)
-            .map_err(|_| anyhow::anyhow!("Invalid Once time response"))?;
-        anyhow::ensure!(
-            receipt
-                .get("state")
-                .is_some_and(serde_json::Value::is_object)
-                && receipt
-                    .get("run_config")
-                    .is_some_and(serde_json::Value::is_object),
-            "Invalid Once time response"
-        );
-        let view: ScheduleView = serde_json::from_value(receipt)
-            .map_err(|_| anyhow::anyhow!("Invalid Once time response"))?;
+        let view = schedule_time_receipt(response, "Once").await?;
         let schedule = Schedule::from_view(view);
         anyhow::ensure!(
             schedule.id == schedule_id
