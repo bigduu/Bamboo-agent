@@ -2,24 +2,20 @@
 //! Projection and dispatch both use this path. The caller owns the session
 //! draft and decides when to checkpoint, retry or publish the result.
 
+mod guidance;
+mod route;
+
 use super::super::{context_ledger, continuity, uses_sticky_fallback};
 use super::{
-    build_exec_session_continuation_context_block, build_trimmed_history_reference,
-    comparison_available, completed_mcp_batch, derive_system_remainder_message,
+    build_trimmed_history_reference, derive_system_remainder_message,
     hash_projection_context_blocks, hash_projection_part, headless_receipts,
-    history_actions_callable, session_previous_response_id, team_outcome, PreparedRequestEnvelope,
-    ProjectionContextHashes, MCP_RESULT_GUIDANCE,
+    session_previous_response_id, team_outcome, PreparedRequestEnvelope, ProjectionContextHashes,
 };
 use crate::runtime::config::AgentLoopConfig;
 use crate::runtime::runner::session_setup::prompt_envelope::{
-    build_active_workflow_context_block, build_agent_hook_context_block, build_child_tool_guidance,
-    build_conversation_summary_context_block, build_external_memory_context_block,
-    build_goal_context_block, build_history_boundary_context_block,
-    build_instruction_overlay_context_block, build_memory_usage_context_block,
-    build_plan_mode_context_block, build_plan_runtime_context_block,
-    build_project_resources_context_block, build_root_orchestration_context_block,
-    build_session_coordination_context_block, build_session_identity_context_block,
-    build_task_list_context_block, build_workspace_context_block,
+    build_external_memory_context_block, build_instruction_overlay_context_block,
+    build_memory_usage_context_block, build_session_coordination_context_block,
+    build_workspace_context_block,
 };
 use crate::runtime::runner::session_setup::prompt_setup::build_stable_prompt_frame;
 use bamboo_agent_core::{
@@ -28,14 +24,13 @@ use bamboo_agent_core::{
 };
 use bamboo_compression::{preparation::is_protected_history_omission_notice, PreparedContext};
 use bamboo_domain::{
-    provider_transcript_boundary_sha256, CapabilityLoadingMode, CompressionEventKind,
-    ModelContextEventKind, ModelContextResetReason, ProviderFamily, ProviderProtocol,
+    CapabilityLoadingMode, CompressionEventKind, ModelContextEventKind, ModelContextResetReason,
+    ProviderFamily, ProviderProtocol,
 };
 use bamboo_llm::{cache::AnthropicHistoryCache, PromptIR, Segment, SegmentRole};
-use bamboo_tools::exposure::activated_discoverable_tools;
+use guidance::HostContext;
+use route::TranscriptRoute;
 use sha2::{Digest, Sha256};
-
-const SESSION_LOOP_CONTROL_GUIDANCE: &str = "Use session_loop when the current user explicitly asks to set a fixed recurring task for this chat or to manage its loop. If the task or interval is unclear, ask the user. Require the current user's own request or confirmation before changing the loop, and confirm a change only after the tool succeeds.";
 
 pub(super) struct Inputs<'a> {
     pub(super) prepared_context: &'a PreparedContext,
@@ -272,6 +267,55 @@ fn initial_task_span(
     (transcript.get(start + 1..=end)? == &history[..=current]).then_some(start..end)
 }
 
+impl Inputs<'_> {
+    fn project_history(
+        &self,
+        session: &Session,
+        context_hashes: Option<&mut ProjectionContextHashes>,
+    ) -> headless_receipts::TranscriptProjection {
+        let Self {
+            prepared_context,
+            wire_tool_schemas,
+            native_protocol,
+            standalone_discovery,
+            config,
+            ..
+        } = *self;
+        let mut history = headless_receipts::for_request(
+            session,
+            &prepared_context.messages,
+            wire_tool_schemas,
+            native_protocol,
+            standalone_discovery,
+            config.context_management.strategy,
+        );
+        if !standalone_discovery
+            && native_protocol.is_none()
+            && session.provider_transcript.groups().is_empty()
+            && session_previous_response_id(session).is_none()
+        {
+            project_child_notices(&mut history, session, config, &prepared_context.messages);
+        }
+        if let Some(hashes) = context_hashes {
+            for (id, (_, projected)) in &history.child_notices {
+                hash_projection_part(&mut hashes.live, b"child-read-notice");
+                hash_projection_part(&mut hashes.live, id.as_bytes());
+                hash_projection_part(&mut hashes.live, projected.as_bytes());
+            }
+            for (call, preview) in &history.arguments {
+                hash_projection_part(&mut hashes.live, b"archived-arguments");
+                hash_projection_part(&mut hashes.live, call.as_bytes());
+                hash_projection_part(&mut hashes.live, preview.marker.as_bytes());
+            }
+            for (id, (_, projected)) in &history.results {
+                hash_projection_part(&mut hashes.live, id.as_bytes());
+                hash_projection_part(&mut hashes.live, projected.as_bytes());
+            }
+        }
+        history
+    }
+}
+
 pub(super) fn build<'a>(
     session: &mut Session,
     inputs: Inputs<'_>,
@@ -292,78 +336,14 @@ pub(super) fn build<'a>(
         client_search,
         standalone_discovery,
     } = inputs;
-    let mut history = headless_receipts::for_request(
-        session,
-        &prepared_context.messages,
-        wire_tool_schemas,
-        native_protocol,
-        standalone_discovery,
-        config.context_management.strategy,
-    );
-    if !standalone_discovery
-        && native_protocol.is_none()
-        && session.provider_transcript.groups().is_empty()
-        && session_previous_response_id(session).is_none()
-    {
-        project_child_notices(&mut history, session, config, &prepared_context.messages);
-    }
-    if let Some(hashes) = context_hashes.as_deref_mut() {
-        for (id, (_, projected)) in &history.child_notices {
-            hash_projection_part(&mut hashes.live, b"child-read-notice");
-            hash_projection_part(&mut hashes.live, id.as_bytes());
-            hash_projection_part(&mut hashes.live, projected.as_bytes());
-        }
-        for (call, preview) in &history.arguments {
-            hash_projection_part(&mut hashes.live, b"archived-arguments");
-            hash_projection_part(&mut hashes.live, call.as_bytes());
-            hash_projection_part(&mut hashes.live, preview.marker.as_bytes());
-        }
-        for (id, (_, projected)) in &history.results {
-            hash_projection_part(&mut hashes.live, id.as_bytes());
-            hash_projection_part(&mut hashes.live, projected.as_bytes());
-        }
-    }
-    let gemini_native = native_protocol == Some(ProviderProtocol::GeminiGenerateContentV1Beta);
-    let requested_family = if gemini_native {
-        Some(ProviderFamily::Gemini)
-    } else {
-        ProviderFamily::from_provider_type(config.provider_type.as_deref())
-            .filter(|family| *family != ProviderFamily::Gemini)
-    };
-    let requested_protocol = requested_family.map(|family| match family {
-        ProviderFamily::OpenAi | ProviderFamily::Copilot => ProviderProtocol::OpenAiResponsesV1,
-        ProviderFamily::Anthropic => ProviderProtocol::AnthropicMessages2023_06_01,
-        ProviderFamily::Gemini => ProviderProtocol::GeminiGenerateContentV1Beta,
-    });
-    let requested_provider_boundary_sha256 = provider_transcript_boundary_sha256(
+    let mut history = inputs.project_history(session, context_hashes.as_deref_mut());
+    let route = TranscriptRoute::resolve(
         config.provider_name.as_deref(),
-        if gemini_native {
-            Some("gemini")
-        } else {
-            config.provider_type.as_deref()
-        },
+        config.provider_type.as_deref(),
+        native_protocol,
     );
-    let had_prior_provider_route = session.provider_transcript.active_family().is_some()
-        || session.provider_transcript.active_protocol().is_some()
-        || session
-            .provider_transcript
-            .active_provider_boundary_sha256()
-            .is_some()
-        || !session.provider_transcript.groups().is_empty();
-    let provider_route_changed = match (
-        requested_family,
-        requested_protocol,
-        requested_provider_boundary_sha256.as_deref(),
-    ) {
-        (Some(family), Some(protocol), Some(boundary)) => session
-            .activate_provider_transcript_route(family, protocol, boundary)
-            .expect("canonical provider family/protocol/boundary must be valid"),
-        _ => session.deactivate_provider_transcript_route(),
-    };
-    let provider_changed = provider_route_changed && had_prior_provider_route;
-    if provider_changed {
-        session.reset_model_context_epoch(ModelContextResetReason::ProviderSwitch);
-    }
+    let requested_family = route.family;
+    let provider_changed = route.reconcile(session);
     let activated = crate::runtime::runner::session_setup::tool_schemas::effective_guide_activation(
         config, session,
     );
@@ -391,146 +371,13 @@ pub(super) fn build<'a>(
     );
     let stable_instructions = stable_frame.instructions();
 
-    // Host-owned context (task list, plan state, summary) is
-    // reconciled into durable typed events. Initial snapshots lead the real
-    // transcript; later changes append after the prior request boundary.
-    // Session identity leads this run so a newly seeded ledger places it
-    // immediately after the invariant tool-guide prefix. It deliberately does
-    // not participate in `build_compression_context_blocks`: a fork/copy must
-    // never inherit a stale Session ID through generated summary text.
-    let mut sticky_root_policy = None;
-    let mut plain_root_task = false;
-    let mut context_blocks = vec![build_session_identity_context_block(session)];
-    let mut orchestration = build_root_orchestration_context_block(session);
-    let supervisor_policy_digest = orchestration
-        .as_ref()
-        .filter(|_| session.supervisor_incarnation_id().is_some())
-        .map(bamboo_domain::model_context_block_sha256);
-    // Work creation receipts cover the first input. Attach review guidance to
-    // the model context of the bound Worker without rewriting that input.
-    let handoff = if config.ticket_worker_plan.is_some() {
-        Some(ContextBlock::new(
-            ContextBlockType::RootOrchestration,
-            ContextBlockPriority::High,
-            ContextBlockStability::RoundDynamic,
-            "Work Delivery Evidence",
-            bamboo_orchestration::managed_work::WORK_HANDOFF_GUIDANCE,
-        ))
-    } else {
-        bamboo_orchestration::managed_session::worker_handoff_context(
-            session,
-            config.guidance_active_run_id.as_deref(),
-        )
-    };
-    if let Some(handoff) = handoff {
-        if let Some(block) = orchestration.as_mut() {
-            block.content.push_str("\n\n");
-            block.content.push_str(&handoff.content);
-        } else {
-            orchestration = Some(handoff);
-        }
-    } else if requested_family == Some(ProviderFamily::OpenAi)
-        && native_protocol.is_none()
-        && uses_sticky_fallback(loading_mode)
-        && (session.root_orchestration_prompt_enabled()
-            || (orchestration.is_none()
-                && session
-                    .task_list
-                    .as_ref()
-                    .is_some_and(|list| list.session_id == session.id && !list.items.is_empty())))
-        && ordinary_projection_root(session, config)
-    {
-        // OpenAI sticky fallback without an explicit native protocol can use
-        // Chat or Responses. Project only the selected Root policy, never a
-        // Worker handoff. Native replay is still resolved at its own anchors.
-        if session.root_orchestration_prompt_enabled() {
-            sticky_root_policy = orchestration.clone();
-        } else {
-            plain_root_task = true;
-        }
-    }
-    context_blocks.extend(orchestration);
-    let newly_activated = activated_discoverable_tools(session)
-        .difference(&activated)
-        .cloned()
-        .collect::<std::collections::BTreeSet<_>>();
-    if !newly_activated.is_empty() {
-        let schemas = tool_schemas
-            .iter()
-            .filter(|schema| {
-                newly_activated.contains(&bamboo_domain::canonical_tool_name(&schema.function.name))
-            })
-            .cloned()
-            .collect::<Vec<_>>();
-        let guide_context = bamboo_tools::guide::context::GuideBuildContext {
-            activated_discoverable_tools: newly_activated,
-            include_best_practices: false,
-            max_examples_per_tool: 1,
-            ..bamboo_tools::guide::context::GuideBuildContext::from_system_prompt(
-                &stable_instructions,
-            )
-        };
-        let content = bamboo_tools::guide::EnhancedPromptBuilder::build(
-            Some(config.tool_registry.as_ref()),
-            &schemas,
-            &guide_context,
-        );
-        if !content.is_empty() {
-            context_blocks.push(ContextBlock::new(
-                ContextBlockType::ToolGuide,
-                ContextBlockPriority::High,
-                ContextBlockStability::RoundDynamic,
-                "Activated Tool Guidance",
-                content,
-            ));
-        }
-    }
-    let active_workflow = build_active_workflow_context_block(session);
-    let workflow_is_active = active_workflow.is_some();
-    context_blocks.extend(active_workflow);
-    if let Some(block) = build_project_resources_context_block(session) {
-        context_blocks.push(block);
-    }
-    if let Some(block) = build_task_list_context_block(session) {
-        context_blocks.push(block);
-    }
-    // Session goal rides the volatile tail (built directly from the active goal),
-    // NOT injected into the system message — so a goal change never invalidates
-    // the cached system prefix (goal-leak fix).
-    if let Some(block) = build_goal_context_block(config.active_goal()) {
-        context_blocks.push(block);
-    }
-    if let Some(block) = build_agent_hook_context_block(session) {
-        context_blocks.push(block);
-    }
-    // Plan runtime + plan mode blocks are built DIRECTLY from session state (the
-    // active PlanModeState + persisted plan artifacts), not reparsed from markers
-    // injected into the system message — so the system prefix stays cache-stable
-    // across plan transitions.
-    if let Some(block) = build_plan_runtime_context_block(session, config.app_data_dir.as_deref()) {
-        context_blocks.push(block);
-    }
-    if let Some(block) = build_plan_mode_context_block(session) {
-        context_blocks.push(block);
-    }
-    if let Some(block) = continuity::user_sources(
-        session,
-        config.context_management.strategy,
-        history_actions_callable(
-            session,
-            wire_tool_schemas,
-            &["read_around", "search_current"],
-        ),
-        &prepared_context.messages,
-    ) {
-        context_blocks.push(block);
-    }
-    if let Some(block) = build_conversation_summary_context_block(session) {
-        context_blocks.push(block);
-    }
-    if let Some(block) = build_history_boundary_context_block(session) {
-        context_blocks.push(block);
-    }
+    let HostContext {
+        mut context_blocks,
+        sticky_root_policy,
+        plain_root_task,
+        supervisor_policy_digest,
+        workflow_is_active,
+    } = inputs.host_context(session, requested_family, &activated, &stable_instructions);
 
     let mut system_remainder_messages = Vec::new();
     let mut conversation_messages = Vec::new();
@@ -552,12 +399,10 @@ pub(super) fn build<'a>(
     }
     // Reuse only the compiled head. The live catalog, workspace, authority,
     // memory and growing transcript still reconcile on every projection.
-    let head = config.frame_manager.resolve(
-        session,
-        model,
-        requested_provider_boundary_sha256.as_deref(),
-        &stable_frame,
-    );
+    let head =
+        config
+            .frame_manager
+            .resolve(session, model, route.boundary.as_deref(), &stable_frame);
     let mut lane_system = head.system_text.clone();
     let mut system_blocks = head.blocks.clone();
     let stable_prefix_messages: Vec<_> = head.guide.iter().cloned().collect();
@@ -600,7 +445,7 @@ pub(super) fn build<'a>(
         // Retire old generated epochs that preserved withdrawn memory snapshots.
         "external_memory_projection_version": 3,
         "model": model,
-        "provider_boundary_sha256": &requested_provider_boundary_sha256,
+        "provider_boundary_sha256": &route.boundary,
         "system": &lane_system,
         "stable_prefix": stable_prefix_messages
             .iter()
@@ -933,94 +778,13 @@ pub(super) fn build<'a>(
     // One-shot advice follows the tool batch on the wire. It is not an item in
     // the durable transcript, where dropping it would reset the cache epoch.
     let live_tail_start = model_transcript.len();
-    model_transcript.extend(request_advisories.into_iter().map(Message::user));
-    if let Some(block) = build_child_tool_guidance(session, tool_schemas) {
-        model_transcript.push(block.render_runtime_context_message());
-    }
-    if standalone_discovery {
-        model_transcript.push(Message::user(
-            "This request is for tool discovery only. Call discover_capabilities once by itself. Continue the task using the returned definition in the next round.",
-        ));
-    } else if let Some(block) = live_routes {
-        model_transcript.push(block.render_runtime_context_message());
-    }
-    if !standalone_discovery && bamboo_tools::tools::exec_command::evaluation::enabled() {
-        model_transcript.push(Message::user(
-            "Evaluation workspace\nUse only authorized task inputs and resources. Do not search for \
-             hidden answers, grader files, agent logs, credentials or controller metadata. \
-             Build independent checks from the request. Use the worker's TMPDIR when available \
-             for scratch work, and deliver requested results in their actual destinations.",
-        ));
-    }
-    let mcp_result = !standalone_discovery && completed_mcp_batch(&real_transcript, tool_schemas);
-    if !standalone_discovery
-        && !mcp_result
-        && comparison_available(session, config, wire_tool_schemas)
-    {
-        model_transcript.push(Message::user(
-            "Host assumption check\nSeparate requirements from examples. Reuse existing evidence. \
-             Test the most consequential uncertain premise first. Use exec_command.assumption \
-             with distinct predictions for one independent observation. Revisit contradictions. \
-             Neither shared_literal nor inconclusive confirms a prediction. \
-             Before changing a working result, preserve it and test the proposal separately on \
-             the same inputs. Keep the current version on uncertainty, ties or lost correct results. \
-             Optional Python 3.8+ checks in exec_command for material gaps only\n\
-             import os, runpy\n\
-             h = runpy.run_path(os.environ['BAMBOO_COMPARE_PY'])\n\
-             print(h['compare_revision'](expected, current, proposed, source='describe control'))\n\
-             Use ID-to-scalar dicts with fixed independent expectations. Set proxy=True for \
-             partial or substitute references. Only prefer_proposed supports replacement on these checks. \
-             For omissions or transformations, map rule names to affected ID lists\n\
-             print(h['audit_assumptions'](before, after, rules, source='describe baseline'))\n\
-             Test high-impact assumptions first with distinct same-type predictions and a zero-argument \
-             independent probe\n\
-             proof = h['check_assumption']('A', {'A': x, 'B': y}, probe, source='describe control')\n\
-             Pass evidence={'A': proof} to the audit when relevant.\n\
-             For performance objectives, compare repeat-safe functions on the same inputs. \
-             Check each full result against an independent expectation before comparing medians.\n\
-             print(h['compare']({'a': run_a, 'b': run_b}, lambda result: result == expected))\n\
-             Verify the selected delivery and disclose remaining gaps.",
-        ));
-    }
-    if bamboo_tools::tools::exec_command::ExecCommandScope::current()
-        .and_then(|scope| scope.input_copy(&session.id))
-        .is_some()
-    {
-        model_transcript.push(Message::user(
-            "Host input protection\nA private pre-run backup is retained locally. Ordinary exec_command \
-             has a separate temporary working copy under the BAMBOO_INPUT_COPY environment variable. \
-             Before opening fragile inputs, use this copy, including related files, for probes and repairs. \
-             Even inspection can change or discard data. Check the variable and files first: hidden, \
-             sensitive and linked entries may be absent. Restore damaged inputs only where authorized. \
-             Verify and save requested outputs in the actual workspace before finishing. The copy is \
-             temporary. Existing permissions and task constraints still apply.",
-        ));
-    }
-    if let Some(deadline) = config.run_deadline {
-        // Sample only the caller's explicit clock. A fresh reading belongs to
-        // this request, outside the durable ledger and the cacheable prefix.
-        let remaining = deadline.remaining();
-        let advice = if remaining <= deadline.delivery_reserve() {
-            " Stop optional experiments. Save and verify the best valid result now where authorized. Report any unmet requirements."
-        } else {
-            " Reserve time to verify delivery. Keep any authorized output in place while refining it."
-        };
-        model_transcript.push(Message::user(format!(
-            "Host execution deadline\nTime remaining: {}s.{advice}",
-            remaining.as_secs()
-        )));
-    }
-    if let Some(block) =
-        build_exec_session_continuation_context_block(session, wire_tool_schemas, config)
-    {
-        // This snapshot is current request context, never a second durable
-        // handle inventory. Keeping it outside the ledger also removes every
-        // stale ID from the next request as soon as its terminal poll consumes it.
-        model_transcript.push(block.render_runtime_context_message());
-    }
-    if mcp_result {
-        model_transcript.push(Message::user(MCP_RESULT_GUIDANCE));
-    }
+    inputs.append_advisories(
+        session,
+        &real_transcript,
+        &mut model_transcript,
+        live_routes,
+        request_advisories,
+    );
     if let Some(hashes) = context_hashes.as_deref_mut() {
         let tail = &model_transcript[live_tail_start..];
         hashes.live.update((tail.len() as u64).to_be_bytes());
@@ -1034,10 +798,9 @@ pub(super) fn build<'a>(
     // The single canonical request: stable prefix followed by one chronological
     // model transcript. Legacy lanes remain supported by PromptIR for external
     // callers, but the normal engine path no longer rebuilds them per round.
-    let provider_transcript_groups = requested_family
-        .zip(requested_protocol)
-        .zip(requested_provider_boundary_sha256.as_deref())
-        .map(|((family, protocol), boundary)| {
+    let provider_transcript_groups = route
+        .replay_key()
+        .map(|(family, protocol, boundary)| {
             session
                 .provider_transcript
                 .replayable_groups(family, protocol, boundary)
@@ -1046,37 +809,7 @@ pub(super) fn build<'a>(
                 .collect()
         })
         .unwrap_or_default();
-    // Loop guidance is specific to this request and leaves the durable prompt
-    // and its cache prefix intact when the next turn uses a different surface.
-    let loop_guidance = config
-        .paced_loop_turn
-        .as_ref()
-        .and_then(|turn| turn.system_guidance.as_deref())
-        .or_else(|| {
-            tool_schemas
-                .iter()
-                .any(|schema| {
-                    schema.function.name
-                        == bamboo_agent_core::tools::context::SESSION_LOOP_TOOL_NAME
-                })
-                .then_some(SESSION_LOOP_CONTROL_GUIDANCE)
-        });
-    if let Some(guidance) = loop_guidance {
-        if !lane_system.is_empty() {
-            lane_system.push_str("\n\n");
-        }
-        lane_system.push_str(guidance);
-        if !system_blocks.is_empty() {
-            system_blocks.push(
-                bamboo_domain::PromptBlock::new(
-                    "paced_loop",
-                    ContextBlockType::CoreDirectives,
-                    guidance,
-                )
-                .with_stability(ContextBlockStability::RoundDynamic),
-            );
-        }
-    }
+    inputs.append_loop_guidance(&mut lane_system, &mut system_blocks);
     let mut ir = PromptIR {
         system_text: lane_system,
         system_blocks,
