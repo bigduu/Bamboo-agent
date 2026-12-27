@@ -997,7 +997,7 @@ impl Delivery {
 
     pub(crate) fn hint(&self) -> String {
         let recovery = if self.replayed {
-            "Use the full redeliveries. Count repeated codes once. Ignore fragments."
+            "Start a fresh ACK from all full results including intact originals and Host redeliveries. Keep leading zeros. Count each code once. Ignore fragments. Do not omit line 2 when all codes are present."
         } else {
             "Check codes first. If fewer, stop after ACK with the visible codes. Host retrieves missing results. Never guess."
         };
@@ -1054,12 +1054,23 @@ impl Delivery {
         })
     }
 
-    /// One last turn only for a newly provable arithmetic fault. Progress
-    /// means a missing receipt/layout was repaired, or all previously bad
-    /// columns are now correct. Never replay the same error.
+    /// One last turn after actual redelivery, or for a newly provable
+    /// arithmetic error. Never send frames twice, repeat a failed arithmetic
+    /// correction or carry a draft over to a different set of receipts.
     pub(crate) fn late_correction(&self, prior: &Recheck, draft: &str) -> Option<Recheck> {
         if prior.final_pass || prior.frames != self.frames {
             return None;
+        }
+        if self.replayed && prior.hint.is_none() && self.structured_answer() {
+            if self.validate(draft).is_some() {
+                return None;
+            }
+            let mut next = self.recheck(draft).unwrap_or_else(|| Recheck {
+                hint: Some("Confirmation incomplete. Copy each code once from complete original or redelivered results. Preserve leading zeros. Ignore fragments. Never guess.".into()),
+                ..self.receipt_retry()
+            });
+            next.final_pass = true;
+            return Some(next);
         }
         let mut next = self.recheck(draft)?;
         let wrong = next.wrong.as_ref()?;
@@ -1079,9 +1090,8 @@ impl Delivery {
         if self.frames != recheck.frames {
             return None;
         }
-        // This correction follows an authenticated, complete ACK. The first
-        // attempt's missing-receipt fallback would invite an ACK-only reply.
-        // Still require fresh confirmation without quoting codes or draft text.
+        // Frames were already confirmed or reissued. Require a fresh
+        // confirmation without quoting codes or draft text.
         Some(format!(
             "{} Host transport protocol (first line removed before display): reply again with exactly two plain lines. Line 1 must repeat ACK followed by all {} distinct six-digit RECEIPT codes separated by spaces. {} No tools or commentary.",
             recheck.hint.as_deref()?,

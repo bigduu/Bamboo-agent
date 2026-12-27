@@ -924,6 +924,34 @@ fn failed_followup_needs_one_queued_retry_of_the_same_input_and_a_fresh_frame() 
     dispatch(&mut root, "owner", "author", false);
     dispatch(&mut root, "review", "critic", false);
     let a = notify(&mut root, "author", 'a', None, None);
+    let mut partial = root.clone();
+    let partial_review = Review::current(&partial).unwrap().unwrap();
+    assert_eq!(partial_review.pending_peer(&partial, None), None);
+    partial.messages[0].content.push_str("你自己不要读文件。");
+    let partial_review = Review::current(&partial).unwrap().unwrap();
+    assert_eq!(partial_review.pending_peer(&partial, None), Some("critic"));
+    let mut wait = WaitingForChildrenState::for_children(
+        vec!["critic".into()],
+        ChildWaitPolicy::All,
+        chrono::Utc::now(),
+    );
+    assert_eq!(
+        partial_review.pending_peer(&partial, Some(&wait)),
+        Some("critic")
+    );
+    wait.wait_for = ChildWaitPolicy::Any;
+    assert_eq!(partial_review.pending_peer(&partial, Some(&wait)), None);
+    wait.wait_for = ChildWaitPolicy::All;
+    wait.registered_by_tool_call_id = Some("wait".into());
+    assert_eq!(partial_review.pending_peer(&partial, Some(&wait)), None);
+    wait.registered_by_tool_call_id = None;
+    wait.child_session_ids.push("unrelated".into());
+    assert_eq!(partial_review.pending_peer(&partial, Some(&wait)), None);
+    partial.messages.last_mut().unwrap().id.push('x');
+    assert_eq!(partial_review.pending_peer(&partial, None), None);
+    partial.messages.last_mut().unwrap().id.pop();
+    partial.add_message(Message::user("Stop and answer now."));
+    assert_eq!(partial_review.pending_peer(&partial, None), None);
     let b = notify(&mut root, "critic", 'b', None, None);
     assert!(!Review::current(&root).unwrap().unwrap().finished());
     dispatch(&mut root, "followup", "author", true);

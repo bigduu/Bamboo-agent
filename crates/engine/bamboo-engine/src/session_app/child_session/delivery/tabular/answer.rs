@@ -464,6 +464,21 @@ mod tests {
         assert!(delivery
             .late_correction(&replay, "ACK 123456 424242\nCHECK=8,24,0")
             .is_none());
+        delivery.replayed = true;
+        for incomplete in [
+            "ACK 123456 424242\nCHECK=8,24,0",
+            "ACK 123456 424242 2211",
+            "ACK 123456 424242 002211\nCHECK=8",
+        ] {
+            assert!(delivery.validate(incomplete).is_none());
+            let last = delivery.late_correction(&replay, incomplete).unwrap();
+            let prompt = delivery.correction(&last).unwrap();
+            assert!(last.final_pass && prompt.contains("ACK") && !prompt.contains("123456"));
+            assert!(delivery.late_correction(&last, incomplete).is_none());
+            assert!(delivery.late_correction(&recheck, incomplete).is_none());
+        }
+        assert!(delivery.late_correction(&replay, good).is_none());
+        delivery.replayed = false;
         let layout = delivery
             .recheck("ACK 123456 424242 002211\nCHECK=8")
             .unwrap();

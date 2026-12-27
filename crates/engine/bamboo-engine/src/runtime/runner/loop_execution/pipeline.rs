@@ -4723,6 +4723,42 @@ async fn run_pipeline_inner(
             && session.pending_question.is_none()
             && config.paced_loop_turn.is_none()
             && acceptance_stage != AcceptanceStage::Review;
+        // A fast first member can wake the parent during the second chat.
+        // Rejoin through the same serialized gate as the initial dispatch,
+        // before an implicit model wait can consume the peer's completion.
+        if check_team
+            && !fresh_human_input
+            && !resumed_progress_question
+            && !cancel_token.is_cancelled()
+            && config.persistence.is_some()
+            && config.ticket_worker_plan.is_none()
+            && config.effective_counted_loop().is_none()
+            && !config.goal_loop_active()
+            && bamboo_agent_core::tools::suspension_allowed()
+            && !crate::runtime::loop_control::suspension::active(config)
+            && !state.runtime_state.has_background_wait()
+            && !config
+                .hook_runner
+                .has_hooks_for(AgentHookPoint::BeforeRound)
+        {
+            if let Some(peer) = pending_review.as_ref().and_then(|review| {
+                review.pending_peer(session, state.runtime_state.waiting_for_children.as_ref())
+            }) {
+                receipt.settle().await?;
+                let targets = [peer.to_owned()];
+                if maybe_suspend_for_children(
+                    session,
+                    config,
+                    &mut state.runtime_state,
+                    Some(&targets),
+                )
+                .await?
+                .is_some()
+                {
+                    break;
+                }
+            }
+        }
         let team_check =
             if check_team && pending_review.is_none() && (!ordinary_root || delivery_eligible) {
                 TeamCheck::prepare(session, config, ordinary_root).await

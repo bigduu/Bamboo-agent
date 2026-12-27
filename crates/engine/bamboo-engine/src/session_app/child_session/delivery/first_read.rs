@@ -12,7 +12,16 @@ static PATH_TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[A-Za-z0-9_./
 static FILE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,95}\.[A-Za-z0-9]{1,12}$").unwrap());
 static UNCERTAIN: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)禁(?:止|用)(?:访问|使用|读)|不可读|(?:不应|不得|不能|不要|不许|拒绝|无需|不必|别|不用|暂勿|不)(?:再|去|直接|实际)?(?:访问|读|看|打开)|勿读|除非|如果|假如|若|举例|示例|例如|可选|任选|可能|按需|部分|前几|分段|抽样|行号|截取|指定行|(?:前|后|末|头|第)\s*[0-9一二两三四五六七八九十百千几]+\s*(?:个)?(?:字节|字符|行|页|段)|(?-u:\b(?:except|unless|if|example|instead|optional|skip|avoid|never|without|or|forbid|don't|not|ignore|bytes|characters|lines)\b)").unwrap()
+    Regex::new(concat!(
+        r"(?i)(?:禁止|不要|不许|不得|不能|不准|请勿|不可|勿让|不允许|不需要|别让|不让|无需)",
+        r"[^。；，、,\n]{0,18}(?:访问|读取|只读|查阅|打开|查看)|",
+        r"(?:不应|不得|不能|不要|不许|拒绝|无需|不必|别|不用|暂勿|不)(?:再|去|直接|实际)?(?:访问|读|看|打开)|",
+        r"禁(?:止|用)(?:访问|使用|读)|不可读|勿读|仅当|如需|视情况|确认后|批准后|选读|暂缓|不得|",
+        r"除非|如果|假如|若|举例|示例|例如|可选|任选|可能|按需|部分|前几|分段|抽样|行号|截取|指定行|",
+        r"(?:前|后|末|头|第)\s*[0-9一二两三四五六七八九十百千几]+\s*(?:个)?(?:字节|字符|行|页|段)|",
+        r"(?-u:\b(?:except|unless|if|example|instead|optional|skip|avoid|never|without|or|forbid|",
+        r"don't|not|ignore|bytes|characters|lines|cannot|can't|approval|denied|pending|forbidden)\b)"
+    )).unwrap()
 });
 
 fn uncertain(text: &str) -> bool {
@@ -25,12 +34,10 @@ fn uncertain(text: &str) -> bool {
 }
 
 fn valid_boundary(text: &str, start: usize, end: usize) -> bool {
-    let edge = |c: char| {
-        c.is_whitespace()
-            || "`\"'()（）,，。;；:：、".contains(c)
-            || ('\u{4e00}'..='\u{9fff}').contains(&c)
-    };
-    text[..start].chars().next_back().is_none_or(edge)
+    let edge = |c: char| c.is_whitespace() || "`\"'()（）,，。;；:：、".contains(c);
+    (text[..start].chars().next_back().is_none_or(edge)
+        || text[..start].ends_with("读取")
+        || text[..start].ends_with("只读"))
         && text[end..].chars().next().is_none_or(edge)
 }
 
@@ -192,6 +199,17 @@ pub(crate) async fn plan(parent: &Session, child: &Session) -> Option<ToolCall> 
     {
         return None;
     }
+    let user = &parent.messages[team_review::intent::request(parent)?];
+    if user.compressed
+        || user.compression_level != 0
+        || user.compressed_by_event_id.is_some()
+        || user
+            .content_parts
+            .as_ref()
+            .is_some_and(|parts| !parts.is_empty())
+    {
+        return None;
+    }
     let task = assignment(parent, child, true)?.message;
     let follow = child
         .session_inbox_admission()
@@ -282,6 +300,10 @@ mod tests {
             "前两行 x-2.log",
             "x-2.log 首先读前十个字节",
             "不要直接读取 x-2.log",
+            "请勿让成员读取 x-2.log",
+            "只读 x-2.log副本",
+            "读取 中文x-2.log",
+            "read x-2.log only after approval",
             "if authorized read x-2.log",
             "不要读 x-2.log",
             "do not read x-2.log",
@@ -336,6 +358,11 @@ mod tests {
             "举例 只读 z.txt",
             "不要读取 z.txt",
             "一人只读 z.txt2",
+            "一人只读 z.txt副本",
+            "禁止成员读取 z.txt",
+            "请勿让成员只读 z.txt",
+            "得到批准后读取 z.txt",
+            "中文z.txt 和 w.txt 是清单，每人只读一份",
             "一人只读 Z.txt",
             "只读 c/z.txt",
             "一人只读 x.txt",

@@ -8,6 +8,7 @@ use super::{
 };
 use crate::runtime::execution::ChildCompletionSource;
 use crate::session_app::child_completion_coordinator::{admitted_outcome, team_continuity};
+use bamboo_domain::session::runtime_state::{ChildWaitPolicy, WaitingForChildrenState};
 use bamboo_domain::{Role, Session, SessionCallerReference, SessionMessageBody};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -317,6 +318,55 @@ impl Review {
         })
     }
 
+    /// A partial wake can race the second dispatch. Only join the other
+    /// bound chat on a newly admitted, validated result. A tool's inline
+    /// wait text is never a substitute for the other child's own receipt.
+    pub(crate) fn pending_peer<'a>(
+        &'a self,
+        parent: &Session,
+        wait: Option<&WaitingForChildrenState>,
+    ) -> Option<&'a str> {
+        let [owner, reviewer, follow] = &self.steps;
+        if !self.compact_reports
+            || self.inconsistent
+            || self.failed_followup
+            || follow.actor.is_some()
+            || !super::delivery::dispatch_only(parent)
+        {
+            return None;
+        }
+        let (done, pending) = match (&owner.source, &reviewer.source) {
+            (Some(_), None) => (owner, reviewer),
+            (None, Some(_)) => (reviewer, owner),
+            _ => return None,
+        };
+        let actor = done.actor.as_deref()?;
+        let peer = pending.actor.as_deref()?;
+        if actor == peer
+            || wait.is_some_and(|w| {
+                w.wait_for != ChildWaitPolicy::All
+                    || w.registered_by_tool_call_id.is_some()
+                    || !w.provisional_deliveries.is_empty()
+                    || !(1..=2).contains(&w.child_session_ids.len())
+                    || !w.child_session_ids.iter().any(|id| id == peer)
+                    || w.child_session_ids
+                        .iter()
+                        .any(|id| id != peer && id != actor)
+            })
+        {
+            return None;
+        }
+        let last = parent.messages.last()?;
+        let meta = last.metadata.as_ref()?;
+        (!last.compressed
+            && meta["runtime_kind"] == "child_completion_resume"
+            && meta["child_report_validated"] == true
+            && meta["child_session_id"] == actor
+            && admitted_outcome(parent, last).is_some()
+            && completion_key(meta, actor, &parent.id) == done.source)
+            .then_some(peer)
+    }
+
     pub(crate) fn supplies_report_hint(&self) -> bool {
         self.compact_reports
     }
@@ -338,8 +388,18 @@ impl Review {
         } else if owner.actor.is_none() && review.actor.is_none() {
             if let Some(names) = super::delivery::dispatch_files(session, false) {
                 return format!(
-                    "Team review status — first round only. Call SubAgent twice in parallel now. Start messages with [{}] and [{}] respectively for primary and independent review. Assign one file each ({}, {}). Only message unless a profile is required. {READ_TASK}",
-                    self.plan.owner, self.plan.review, names[0], names[1]);
+                    "Team review status — dispatch now in one parallel batch. Two SubAgent calls. Start the primary message with '[{}] {} ' and the independent review with '[{}] {} '. Only message unless a profile is requested. {READ_TASK}",
+                    self.plan.owner, names[0], self.plan.review, names[1]);
+            }
+        } else if owner.actor.is_none() || review.actor.is_none() {
+            if let Some(names) = super::delivery::dispatch_files(session, false) {
+                let (tag, name) = if owner.actor.is_none() {
+                    (&self.plan.owner, names[0])
+                } else {
+                    (&self.plan.review, names[1])
+                };
+                return format!(
+                    "Team review status — one chat missing. Call SubAgent once now. Start message with '[{tag}] {name} '. Omit target. Only message unless a profile is required. {READ_TASK}");
             }
         }
         self.hint()
@@ -597,7 +657,7 @@ pub(crate) fn join_read_pair(
     seen == [true, true]
 }
 
-const READ_TASK: &str = "Write just the required tag if any, one literal filename, then the user's short extraction rule. No plan, path expansion, other files, example or reply template. Host supplies format and waits.";
+const READ_TASK: &str = "Append only the short extraction rule in the user's language. Host supplies the exact reply format and waits. No plan, path expansion, other files or examples. Defer synthesis.";
 
 pub(crate) fn dispatch_hint(session: &Session) -> Option<String> {
     let hint = report_hint(session)?;
@@ -607,7 +667,7 @@ pub(crate) fn dispatch_hint(session: &Session) -> Option<String> {
         .any(|m| m.role == Role::Tool)
     {
         if let Some(names) = super::delivery::dispatch_files(session, false) {
-            return Some(format!("Parallel Read. Call SubAgent twice now in one batch. One message for {} and one for {}. Only message unless a profile is requested. {READ_TASK}", names[0],names[1]));
+            return Some(format!("Parallel Read. Call SubAgent twice now in one batch. Start messages with '{} ' and '{} ' respectively. Only message unless a profile is requested. {READ_TASK}", names[0],names[1]));
         }
     }
     Some(hint.to_owned())
