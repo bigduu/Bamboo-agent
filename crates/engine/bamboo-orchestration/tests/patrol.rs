@@ -394,6 +394,22 @@ fn start_diagnosis(patrol: &Patrol, host: &mut FakeHost, provider: &mut Controll
     assert_eq!(provider.submits.len(), 1);
 }
 
+fn deadline_check(program_only: bool, host: &mut FakeHost, now: u64) -> Report {
+    if program_only {
+        let mut observations = FakeHost::new();
+        observations.observation = host.observation.clone();
+        return bamboo_orchestration::patrol::program::ProgramPatrol::new(policy())
+            .unwrap()
+            .tick(&scope(), &FakeClock(now), host, &mut observations)
+            .unwrap();
+    }
+    let mut provider = ControlledProvider::new(host);
+    let report = tick(&configured(), host, &mut provider, now);
+    assert!(provider.submits.is_empty());
+    assert!(provider.polls.is_empty());
+    report
+}
+
 #[test]
 fn measured_timeout_limits_healthy_checks_and_opens_an_incident_at_expiry() {
     for program_only in [false, true] {
@@ -404,31 +420,60 @@ fn measured_timeout_limits_healthy_checks_and_opens_an_incident_at_expiry() {
             let mut host = FakeHost::new();
             host.observation.heartbeat_at_ms = Some(heartbeat);
             host.observation.progress.as_mut().unwrap().at_ms = progress;
-            let mut observations = FakeHost::new();
-            observations.observation = host.observation.clone();
-            let mut provider = ControlledProvider::new(&host);
-            let patrol = configured();
-            let program =
-                bamboo_orchestration::patrol::program::ProgramPatrol::new(policy()).unwrap();
-            let mut check = |host: &mut FakeHost, now| {
-                if program_only {
-                    program
-                        .tick(&scope(), &FakeClock(now), host, &mut observations)
-                        .unwrap()
-                } else {
-                    tick(&patrol, host, &mut provider, now)
-                }
-            };
             for now in [100, deadline - 1] {
-                let report = check(&mut host, now);
+                let report = deadline_check(program_only, &mut host, now);
                 assert_eq!(report.status, Status::Healthy);
                 assert_eq!(report.next_check_ms, deadline);
                 assert_eq!(host.checkpoint().next_check_ms, deadline);
             }
-            assert_eq!(check(&mut host, deadline).status, Status::Incident);
+            assert_eq!(
+                deadline_check(program_only, &mut host, deadline).status,
+                Status::Incident
+            );
             assert_eq!(host.incident().reason, reason);
-            assert!(provider.submits.is_empty());
-            assert!(provider.polls.is_empty());
+        }
+    }
+}
+
+#[test]
+fn recovery_keeps_the_current_wait_deadline_for_the_next_progress_sequence() {
+    for program_only in [true, false] {
+        for (until_ms, next_check) in [(104, 104), (120, 111)] {
+            let mut host = FakeHost::new();
+            assert_eq!(
+                deadline_check(program_only, &mut host, 100).status,
+                Status::Incident
+            );
+            let original = host.incident().id;
+            host.fresh_heartbeat(101);
+            host.observation.progress = Some(Progress {
+                sequence: 2,
+                at_ms: 101,
+            });
+            host.observation.expected_wait = Some(ExpectedWait {
+                kind: WaitKind::Dependency,
+                issued_at_ms: 101,
+                until_ms,
+                progress_sequence: 2,
+                evidence_ref: "dependency".into(),
+            });
+
+            let recovered = deadline_check(program_only, &mut host, 101);
+            assert_eq!(recovered.status, Status::Resolved);
+            assert_eq!(recovered.incident, Some(original));
+            assert_eq!(recovered.next_check_ms, next_check);
+            assert_eq!(host.checkpoint().next_check_ms, next_check);
+            if next_check < until_ms {
+                let waiting = deadline_check(program_only, &mut host, next_check);
+                assert_eq!(waiting.status, Status::ExpectedWait);
+                assert_eq!(waiting.next_check_ms, until_ms);
+            }
+            assert_eq!(
+                deadline_check(program_only, &mut host, until_ms).status,
+                Status::Incident
+            );
+            assert_eq!(host.incident().id.progress_sequence, 2);
+            assert_eq!(host.incident().reason, Reason::WaitExpired);
         }
     }
 }
@@ -453,7 +498,7 @@ fn measured_timeout_preserves_earlier_checks_and_excludes_terminal_and_waiting_w
     let waiting = tick(&patrol, &mut host, &mut provider, 129);
     assert_eq!(waiting.status, Status::ExpectedWait);
     assert_eq!(waiting.next_check_ms, 135);
-    host.observation.expected_wait = None;
+    // A terminal observation supersedes the pending wait.
     host.observation.terminal = true;
     assert_eq!(
         tick(&patrol, &mut host, &mut provider, 129).next_check_ms,
@@ -587,6 +632,7 @@ fn expired_or_unverifiable_wait_is_a_program_diagnostic_without_llm() {
     for (until_ms, progress_sequence, expected) in [
         (100, 1, Reason::WaitExpired),
         (2000, 1, Reason::EvidenceUnknown),
+        (104, 99, Reason::EvidenceUnknown),
         (500, 99, Reason::EvidenceUnknown),
     ] {
         let patrol = configured();
@@ -599,7 +645,8 @@ fn expired_or_unverifiable_wait_is_a_program_diagnostic_without_llm() {
             progress_sequence,
             evidence_ref: "live-receipt".into(),
         });
-        tick(&patrol, &mut host, &mut provider, 100);
+        let opened = tick(&patrol, &mut host, &mut provider, 100);
+        assert_eq!(opened.next_check_ms, 110);
         tick(&patrol, &mut host, &mut provider, 100);
         assert_eq!(host.incident().reason, expected);
         assert_eq!(host.durable.borrow().queue.len(), 1);
