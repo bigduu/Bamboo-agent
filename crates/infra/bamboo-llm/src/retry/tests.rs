@@ -239,6 +239,80 @@ async fn retries_429_then_succeeds() {
 }
 
 #[tokio::test]
+async fn http_529_retries_the_same_initial_request_on_both_transports() {
+    for messages in [true, false] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(529).set_body_string("overloaded"))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("original response"))
+            .mount(&server)
+            .await;
+        let client = reqwest::Client::new();
+        let config = fast_config(2);
+        let observer = Arc::new(InitialHttpRetryObserver::default());
+        let build = || {
+            client
+                .post(server.uri())
+                .json(&serde_json::json!({"model":"test"}))
+        };
+        let response = observe_initial_http_retries(observer.clone(), async {
+            if messages {
+                let budget = InitialRequestBudget::new(&config);
+                send_anthropic_with_retry(&config, &budget, build)
+                    .await
+                    .map(InitialResponse::into_response)
+            } else {
+                send_provider_request(&config, "test", build).await
+            }
+        })
+        .await
+        .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(
+            (response.status().as_u16(), requests.len()),
+            (200, 2),
+            "messages={messages}"
+        );
+        assert_eq!(response.text().await.unwrap(), "original response");
+        assert_eq!(requests[0].body, requests[1].body);
+        assert_eq!(observer.last().unwrap().status, 529);
+        assert_eq!(observer.retry_counts(), (1, false));
+    }
+}
+
+#[tokio::test]
+async fn http_529_keeps_server_delay_and_attempt_limits() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(529).insert_header("Retry-After", "60"))
+        .mount(&server)
+        .await;
+    let client = reqwest::Client::new();
+    let config = fast_config(3);
+    let limits = InitialRequestLimits {
+        total_budget: Duration::from_secs(5),
+        attempt_timeout: Duration::from_secs(5),
+    };
+    let (response, _) =
+        send_managed_request(&config, "test", limits, || client.post(server.uri())).await;
+    assert_eq!(response.unwrap().status(), 529);
+    let mut budget = InitialRequestBudget::new(&config);
+    budget.deadline = Instant::now() + limits.total_budget;
+    assert!(matches!(
+        send_anthropic_with_retry(&config, &budget, || client.post(server.uri())).await,
+        Err(LLMError::RequestFailed(_))
+    ));
+    assert_eq!(server.received_requests().await.unwrap().len(), 2);
+    assert_eq!(run_flaky(529, 3, 1).await, (529, 1));
+    assert_eq!(run_flaky(529, 3, 3).await, (529, 3));
+}
+
+#[tokio::test]
 async fn initial_retry_observer_records_only_status_and_delay() {
     let server = MockServer::start().await;
     let hits = Arc::new(AtomicUsize::new(0));
@@ -411,13 +485,13 @@ fn from_env_defaults_and_overrides() {
 
 #[test]
 fn status_classification() {
-    for s in [429u16, 500, 502, 503, 504] {
+    for s in [429u16, 500, 502, 503, 504, 529] {
         assert!(
             is_retryable_status(StatusCode::from_u16(s).unwrap()),
             "{s} retryable"
         );
     }
-    for s in [400u16, 401, 403, 404, 422, 200] {
+    for s in [400u16, 401, 403, 404, 422, 501, 505, 200] {
         assert!(
             !is_retryable_status(StatusCode::from_u16(s).unwrap()),
             "{s} not retryable"

@@ -1112,6 +1112,28 @@ creating a run. The parent can retry with a new launch generation.
 | `remote_placements` / `schedulable_placements` | Pin a role to a remote route or select an eligible worker from a scoped pool. A fixed route takes precedence. |
 | `mcp_role_allowlist` | Restrict which MCP servers a sub-agent role may see. |
 
+### Private broker certificates
+
+For an external WSS broker, set `tls_ca_cert` beside `endpoint` in the
+external broker settings (`broker.json` on a legacy installation). Use an
+absolute path to a PEM file on the Host, for example `/etc/bamboo/root.pem`.
+The Host uses those roots for Ask, MCP, Child links, receipt recovery and
+deployment checks. Omit the field to keep system trust. A configured file
+requires `wss://`. If it is missing or invalid the connection fails.
+Certificate hostname checks still apply. When the trust roots change,
+a new Ask using the same broker mailbox waits for earlier replies before
+taking over that subscription. The wait counts toward the Ask timeout.
+
+Set `cluster_fabric.nodes[].deploy.tls_ca_cert` to a file already installed
+on that node. Local workers inherit the Host path unless overridden. SSH
+workers use their own path or system trust. Bamboo sends the node path in
+`bus.tls_ca_cert` and `broker-agent serve --tls-ca-cert`. It never copies the
+file. For a reverse tunnel the certificate must cover `127.0.0.1`. With
+no explicit port, system SSH uses the original WSS address directly.
+Stored-key and password SSH require an explicit port for forwarding. An MCP
+proxy with a different endpoint uses its own system trust. On-demand Docker
+and SSH deployments outside the fabric continue to use their system roots.
+
 ### Scheduled Child placement
 
 Upgrade the broker before the Host. The Host asks for connected workers that

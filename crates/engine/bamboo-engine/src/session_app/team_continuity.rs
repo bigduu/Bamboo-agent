@@ -6,6 +6,7 @@ use super::parent_work::{
 use crate::runtime::execution::ChildCompletionSource;
 use crate::session_app::child_session::{named_profile, ChildSessionPort};
 use bamboo_domain::{Message, Role, Session, SessionCallerReference, SessionMessageBody};
+use bamboo_orchestration::parent_work::{TeamReview, TeamSchedule};
 use bamboo_orchestration::worker_matching::{assess, Route};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -35,11 +36,20 @@ pub(crate) fn starts_request(parent: &Session) -> bool {
     request_input(parent, &parent.messages).is_some_and(|msg| confirmed_input(parent, msg))
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PlanReceipt<'a> {
+    pub id: &'a str,
+    pub targets_only: bool,
+}
+
 /// A planning-only first batch is a new point at which the parent can
 /// choose an owner. Never carry a previous alias over a tool call. Issue
 /// a fresh offer only for this receipt, with all the usual membership and
 /// delivery checks on both preview and dispatch.
-fn first_plan<'a>(parent: &Session, messages: &'a [Message]) -> Option<(&'a [Message], &'a str)> {
+fn first_plan<'a>(
+    parent: &Session,
+    messages: &'a [Message],
+) -> Option<(&'a [Message], PlanReceipt<'a>)> {
     let [history @ .., assistant, receipt] = messages else {
         return None;
     };
@@ -72,16 +82,31 @@ fn first_plan<'a>(parent: &Session, messages: &'a [Message]) -> Option<(&'a [Mes
         .filter(|list| list.session_id == parent.id)?;
     let selected =
         parent.root_orchestration_prompt_enabled() || parent.root_orchestration_only_enabled();
-    bamboo_orchestration::parent_work::TeamSchedule::default().opportunity(
-        &list.items,
-        selected,
-        None,
-    )?;
-    Some((history, &receipt.id))
+    let id = receipt.id.as_str();
+    let review = TeamSchedule::default().review_plan(&list.items, selected, id)?;
+    let targets_only = matches!(review, TeamReview::PriorTargets { .. });
+    if targets_only {
+        // A status edit to inherited work is not a new plan. Use the
+        // successful call's shape, never the rendered receipt or Task text.
+        let args: serde_json::Value = serde_json::from_str(&call.function.arguments).ok()?;
+        let rows = args["tasks"].as_array()?;
+        if crate::ticket_runtime::is_managed_work_root(parent)
+            || !args["updates"].is_null()
+            || !args["replan"].is_null()
+            || rows.len() != list.items.len()
+            || rows
+                .iter()
+                .zip(&list.items)
+                .any(|(row, item)| row["status"] != bamboo_domain::task_status_label(&item.status))
+        {
+            return None;
+        }
+    }
+    Some((history, PlanReceipt { id, targets_only }))
 }
 
 /// A new decision-local route is available only at the matching receipt.
-pub(crate) fn first_plan_receipt(parent: &Session) -> Option<&str> {
+pub(crate) fn first_plan_receipt(parent: &Session) -> Option<PlanReceipt<'_>> {
     let (history, receipt) = first_plan(parent, &parent.messages)?;
     confirmed_input(parent, request_input(parent, history)?).then_some(receipt)
 }
@@ -222,7 +247,7 @@ fn matching_role(parent: &Session, child: &Session, msg: &Message) -> Option<&'s
 fn route(
     parent: &Session,
     input: &Message,
-    plan_receipt: Option<&str>,
+    plan_receipt: Option<PlanReceipt<'_>>,
     child: &Session,
     outcome: &Message,
     role: &'static str,
@@ -240,7 +265,16 @@ fn route(
     );
     // Keep existing first-decision addresses unchanged, including on resume.
     let bytes = match plan_receipt {
-        Some(receipt) => serde_json::to_vec(&("after-plan", binding, receipt)),
+        // A change from active work to a pending opportunity (or vice versa)
+        // invalidates the former offer even if the tool receipt is unchanged.
+        Some(receipt) => {
+            let scope = if receipt.targets_only {
+                "active-plan"
+            } else {
+                "after-plan"
+            };
+            serde_json::to_vec(&(scope, binding, receipt.id))
+        }
         None => serde_json::to_vec(&binding),
     }
     .ok()?;
@@ -718,6 +752,101 @@ mod tests {
         );
         plan(&mut parent);
         assert!(reusable_team(&port, &parent).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn active_plan_targets_require_a_fresh_independent_plan_at_dispatch() {
+        use bamboo_domain::TaskItemStatus::InProgress;
+        let (mut parent, child) = fixture();
+        let mut port = Port {
+            parent: None,
+            child,
+            busy: false,
+            unavailable: false,
+            deliveries: Default::default(),
+        };
+        parent.set_root_orchestration_prompt_enabled(true);
+        let initial = reusable_team(&port, &parent).await.pop().unwrap().target;
+        plan(&mut parent);
+        let index = parent.messages.len() - 2;
+        let task = &mut parent.messages[index].tool_calls.as_mut().unwrap()[0];
+        task.function.arguments = task.function.arguments.replace("pending", "in_progress");
+        for item in &mut parent.task_list.as_mut().unwrap().items {
+            item.status = InProgress;
+        }
+        let renewed = reusable_team(&port, &parent)
+            .await
+            .pop()
+            .expect("matches only");
+        assert_ne!(initial, renewed.target);
+        for case in [
+            "current",
+            "old",
+            "disabled",
+            "changed",
+            "dependent",
+            "group",
+            "held",
+            "invalid",
+            "updates",
+            "replan",
+            "stale",
+            "managed",
+            "mixed",
+            "later",
+            "busy",
+        ] {
+            let mut p = parent.clone();
+            let items = &mut p.task_list.as_mut().unwrap().items;
+            let calls = p.messages[index].tool_calls.as_mut().unwrap();
+            match case {
+                "disabled" => p.set_root_orchestration_prompt_enabled(false),
+                "changed" => items[0].status = bamboo_domain::TaskItemStatus::Pending,
+                "dependent" => items[1].depends_on.push("a".into()),
+                "group" => items[1].parent_id = Some("a".into()),
+                "held" => items[0].blockers.push(Default::default()),
+                "invalid" => items.push(bamboo_domain::TaskItem {
+                    id: "cycle".into(),
+                    depends_on: vec!["cycle".into()],
+                    ..Default::default()
+                }),
+                "updates" => {
+                    calls[0].function.arguments =
+                        json!({"updates":[{"id":"b","status":"in_progress"}]}).to_string()
+                }
+                "replan" => calls[0].function.arguments = json!({"replan":{}}).to_string(),
+                "stale" => {
+                    calls[0].function.arguments = calls[0]
+                        .function
+                        .arguments
+                        .replace("in_progress", "completed")
+                }
+                "managed" => {
+                    p.metadata.insert(
+                        crate::ticket_runtime::TICKET_DISPATCH_KEY.into(),
+                        "bound".into(),
+                    );
+                }
+                "mixed" => calls.push(call("other", "worker")),
+                "later" => p.add_message(Message::user("another request")),
+                _ => {}
+            }
+            let target = if case == "old" {
+                &initial
+            } else {
+                &renewed.target
+            };
+            p.add_message(Message::assistant("", Some(vec![call("chat", target)])));
+            port.busy = case == "busy";
+            port.parent = Some(p);
+            assert_eq!(
+                resolve_prior_chat(&port, &parent, target, "next", "chat")
+                    .await
+                    .is_some(),
+                case == "current",
+                "{case}"
+            );
+        }
     }
 
     #[tokio::test]

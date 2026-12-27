@@ -14,7 +14,7 @@ const digest = data => createHash("sha256").update(JSON.stringify(data)).digest(
 const branchFor = batch => prefix + digest(batch);
 const separate = new Set([
   ".github/dev-queue.ruleset.json", "scripts/ci-change-scope.cjs", "scripts/run-feature-tests.cjs",
-  "scripts/dev-queue.cjs", "scripts/dev-batch.cjs", "scripts/dev-source.cjs", "scripts/release-source.cjs",
+  "scripts/dev-queue.cjs", "scripts/dev-schedule.cjs", "scripts/dev-merge-file.cjs", "scripts/dev-batch.cjs", "scripts/dev-source.cjs", "scripts/release-source.cjs",
 ]);
 
 function parse(branch, message) {
@@ -27,9 +27,11 @@ function parse(branch, message) {
     return null;
   }
   if (branch !== branchFor(batch) || message.trimEnd() !== title + JSON.stringify(batch)) return null;
-  const { dev, members } = batch ?? {};
+  const { dev, members, requests } = batch ?? {};
   if (typeof dev !== "string" || !sha.test(dev) || !Array.isArray(members) ||
-      members.length < 2 || members.length > 5) return null;
+      members.length < (requests ? 1 : 2) || members.length > 5) return null;
+  if (requests !== undefined && (!Array.isArray(requests) || requests.length !== members.length ||
+      !requests.every(positive) || new Set(requests).size !== members.length)) return null;
   const numbers = new Set(), heads = new Set([dev]);
   for (const m of members) {
     if (!positive(m?.number) || typeof m.head !== "string" || !sha.test(m.head) ||
@@ -44,7 +46,9 @@ function parse(branch, message) {
 function matches(dev, rows, batch, reserved = false) {
   return batch.dev === dev && batch.members.every(({ number, head, checks }, i) => {
     const row = reserved ? rows.find(p => p.number === number) : rows[i];
-    return row?.number === number && row.head === head && row.missingGate && row.fullChecks &&
+    return row?.number === number && row.head === head && row.fullChecks &&
+      (row.missingGate || (row.integrationOnly && row.action === "sync" && row.requestId)) &&
+      (!batch.requests || row.requestId === batch.requests[i]) &&
       (!checks || row.fullChecks === checks) && ["admit", "sync"].includes(row.action);
   });
 }
@@ -104,7 +108,7 @@ function memberRuns(read, rows, members) {
   });
 }
 
-function union(read, { dev, members }) {
+function union(read, { dev, members }, scheduled = false) {
   const trees = new Map();
   function files(head) {
     if (trees.has(head)) return trees.get(head);
@@ -149,9 +153,16 @@ function union(read, { dev, members }) {
       assert.match(file.sha, sha);
       assert.ok(!owned.has(path), "Multiple batch members edit " + path);
       owned.add(path);
-      assert.deepEqual(expected.get(path), old, "Overlapping dev and batch edits to " + path);
-      expected.set(path, file);
-      changes.push(file);
+      const current = expected.get(path);
+      if (isDeepStrictEqual(current, old)) {
+        expected.set(path, file);
+        changes.push(file);
+      } else {
+        assert.ok(scheduled && old && current, "Overlapping dev and batch edits to " + path);
+        const merged = require("./dev-merge-file.cjs").reconcileFile(read, old, current, file);
+        expected.set(path, { ...file, sha: merged.sha });
+        changes.push({ path, type: file.type, mode: file.mode, content: merged.content });
+      }
     }
     assert.ok(changes.length > count, "A batch member contributed no changes");
   }
@@ -169,12 +180,18 @@ function verify(read, row, proof, rows) {
   assert.ok(!proof.documentationOnly, "A batch requires full acceptance");
   const batch = sourceCommit(read, row.head, row.branch, row.batch.dev, proof.tree);
   assert.deepEqual(batch, row.batch);
-  union(read, batch).check(row.head);
+  union(read, batch, !!batch.requests).check(row.head);
   assert.deepEqual(memberRuns(read, rows, batch.members), batch.members, "Member CI changed");
 }
 
-function create(selectors, api, selectQueue) {
-  assert.ok(selectors.length >= 2 && selectors.length <= 5, "A batch needs two to five PRs");
+function availableRefresh(read, dev, row, prs, members) {
+  const branch = branchFor({ dev, members, requests: [row.requestId] });
+  const existing = read("pulls?state=all&head=" + encodeURIComponent("bigduu:" + branch));
+  return !existing.length || prs.some(r => r.branch === branch && r.batch?.requests);
+}
+
+function create(selectors, api, selectQueue, automatic = false) {
+  assert.ok(selectors.length >= (automatic ? 1 : 2) && selectors.length <= 5, "A batch needs two to five PRs");
   const requested = selectors.map(value => {
     const fields = /^([1-9]\d*):([a-f0-9]{40})$/.exec(value);
     assert.ok(fields && positive(Number(fields[1])), "Expected PR_NUMBER:FULL_SHA");
@@ -192,13 +209,19 @@ function create(selectors, api, selectQueue) {
     assert.ok(matches(dev, rows, { dev, members: requested }), "Expected the first reviewed green PRs in queue order");
   }
   const batch = { dev, members: memberRuns(api.get, rows, requested) };
+  if (requested.length === 1) assert.equal(front.action, "sync");
+  if (automatic) {
+    batch.requests = requested.map(m => rows.find(r => r.number === m.number).requestId);
+    assert.ok(batch.requests.every(positive), "Missing queue request");
+  }
   const branch = branchFor(batch);
   if (front?.batch) {
     assert.equal(front.branch, branch, "Batch CI changed, inspect the existing integration");
     return "Existing batch #" + front.number + " at " + front.head;
   }
-  const { changes, check } = union(api.get, batch);
+  const { changes, check } = union(api.get, batch, automatic);
   const pulls = api.get("pulls?state=all&head=" + encodeURIComponent("bigduu:" + branch));
+  if (automatic && pulls.length) return null;
   assert.equal(pulls.length, 0, "Inspect the existing batch before retrying");
   const ref = "refs/heads/" + branch;
   const refs = api.get("git/matching-refs/heads/" + branch).filter(r => r.ref === ref);
@@ -224,9 +247,12 @@ function create(selectors, api, selectQueue) {
   const pr = api.post("pulls", { head: branch, base: "dev", title: "ci(dev): validate " + names + " together",
     body: "## Why\nRun one full acceptance for the reviewed changes.\n\n## Scope\nBase " + dev + "\n" +
       batch.members.map(m => "- #" + m.number + " at " + m.head + " (CI " + m.runId + ", attempt " + m.attempt + ")").join("\n") +
-      "\n\n## Verification\nReview the combined diff and require full PR CI before landing through the dev queue." });
+      "\n\n## Verification\n" + (automatic
+        ? "The dev queue verifies the exact union of reviewed changes and requires full integration CI."
+        : "Review the combined diff and require full PR CI before landing through the dev queue.") });
   assert.ok(positive(pr.number) && pr.head.sha === head && pr.base.sha === dev && pr.base.ref === "dev");
-  return "Opened batch #" + pr.number + " at " + head + " for " + names + ". Review before using --land.";
+  return "Opened batch #" + pr.number + " at " + head + " for " + names +
+    (automatic ? ". Waiting for full CI." : ". Review before using --land.");
 }
 
-module.exports = { prefix, digest, parse, prioritize, create, verify, sourceCommit };
+module.exports = { prefix, digest, parse, prioritize, create, verify, sourceCommit, union, availableRefresh, memberRuns };

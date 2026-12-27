@@ -45,6 +45,7 @@ async fn runner_style_child_run_over_the_bus_with_a_real_subprocess() {
         dir.path().join("fabric").to_string_lossy().into_owned(),
     );
     spec.bus = Some(BusEndpoint {
+        tls_ca_cert: None,
         endpoint: endpoint.clone(),
         token: token.into(),
     });
@@ -183,6 +184,7 @@ async fn one_warm_worker_serves_two_sequential_runs() {
         dir.path().join("fabric").to_string_lossy().into_owned(),
     );
     spec.bus = Some(BusEndpoint {
+        tls_ca_cert: None,
         endpoint: endpoint.clone(),
         token: token.into(),
     });
@@ -303,6 +305,7 @@ async fn one_cluster_worker_multiplexes_200_concurrent_runs_end_to_end() {
         dir.path().join("fabric").to_string_lossy().into_owned(),
     );
     provision.bus = Some(BusEndpoint {
+        tls_ca_cert: None,
         endpoint: endpoint.clone(),
         token: token.into(),
     });

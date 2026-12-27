@@ -711,12 +711,16 @@ fn presented_access_cookie(req: &HttpRequest) -> Option<Cookie<'_>> {
 /// Cookie transport is independent of permission to bypass authentication.
 /// The standalone password listener deliberately disables local bypass, but
 /// still supports intentional local HTTP. Headers never establish native TLS.
-fn build_access_verified_cookie(
-    config: &Config,
-    req: &HttpRequest,
-) -> Result<Cookie<'static>, AppError> {
-    let secure = req.app_config().secure() || crate::server::tailscale::is_ingress(req);
-    if !secure {
+enum AccessCookieTransport {
+    Secure,
+    LocalHttp,
+}
+
+impl AccessCookieTransport {
+    fn from_request(req: &HttpRequest) -> Result<Self, AppError> {
+        if req.app_config().secure() || crate::server::tailscale::is_ingress(req) {
+            return Ok(Self::Secure);
+        }
         // Preserve the existing loopback/private-network locality policy, but
         // require a real local socket peer. Host labels can only restrict this
         // permission, never upgrade a known remote or missing peer.
@@ -733,16 +737,20 @@ fn build_access_verified_cookie(
                     .to_string(),
             ));
         }
+        Ok(Self::LocalHttp)
     }
-    let value = access_verification_cookie_value(config)
-        .ok_or_else(|| AppError::Unauthorized("access password is not enabled".to_string()))?;
-    Ok(Cookie::build((ACCESS_VERIFIED_COOKIE_NAME, value))
-        .path("/")
-        .http_only(true)
-        .same_site(SameSite::Lax)
-        .secure(secure)
-        .max_age(CookieDuration::seconds(ACCESS_VERIFIED_COOKIE_MAX_AGE_SECS))
-        .build())
+
+    fn issue(self, config: &Config) -> Result<Cookie<'static>, AppError> {
+        let value = access_verification_cookie_value(config)
+            .ok_or_else(|| AppError::Unauthorized("access password is not enabled".to_string()))?;
+        Ok(Cookie::build((ACCESS_VERIFIED_COOKIE_NAME, value))
+            .path("/")
+            .http_only(true)
+            .same_site(SameSite::Lax)
+            .secure(matches!(self, Self::Secure))
+            .max_age(CookieDuration::seconds(ACCESS_VERIFIED_COOKIE_MAX_AGE_SECS))
+            .build())
+    }
 }
 
 /// Public route suffixes reachable under BOTH of bamboo's native-API version
@@ -1133,6 +1141,8 @@ pub async fn verify_access_password(
         }
     }
 
+    // A transport denial must not depend on the password or change the failure count.
+    let transport = AccessCookieTransport::from_request(&req)?;
     let config = app_state.config.read().await.clone();
     if !verify_password(&config, password) {
         if let Some(key) = throttle_key.as_deref() {
@@ -1141,9 +1151,7 @@ pub async fn verify_access_password(
         return Err(AppError::Unauthorized("invalid password".to_string()));
     }
 
-    // Do not issue a cookie or clear failed-attempt evidence on an unsupported
-    // plaintext transport, even if a client labels it HTTPS.
-    let cookie = build_access_verified_cookie(&config, &req)?;
+    let cookie = transport.issue(&config)?;
 
     // Correct password on a supported transport resets this key's counter.
     if let Some(key) = throttle_key.as_deref() {
@@ -2612,7 +2620,8 @@ mod tests {
                 !is_local_request(&req),
                 "password listener still requires auth"
             );
-            let cookie = build_access_verified_cookie(&config, &req)
+            let cookie = AccessCookieTransport::from_request(&req)
+                .and_then(|transport| transport.issue(&config))
                 .unwrap_or_else(|error| panic!("local HTTP peer={peer} host={host}: {error}"));
             assert!(!cookie.secure().unwrap_or(false));
             assert_eq!(cookie.http_only(), Some(true));
@@ -2626,7 +2635,6 @@ mod tests {
 
     #[test]
     fn access_cookie_plaintext_needs_proven_local_peer_and_local_authorities() {
-        let config = config_with_password();
         for (peer, host, forwarded_host) in [
             (Some("203.0.113.9:1234"), "localhost", "localhost"),
             (Some("127.0.0.1:1234"), "bamboo.example.com", "localhost"),
@@ -2642,7 +2650,7 @@ mod tests {
                 req = req.peer_addr(peer.parse().unwrap());
             }
             assert!(matches!(
-                build_access_verified_cookie(&config, &req.to_http_request()),
+                AccessCookieTransport::from_request(&req.to_http_request()),
                 Err(AppError::Forbidden(_))
             ));
         }
@@ -2650,7 +2658,7 @@ mod tests {
             .uri("https://bamboo.example.com/api/v1/bamboo/access/verify")
             .peer_addr("203.0.113.9:1234".parse().unwrap())
             .to_http_request();
-        assert!(build_access_verified_cookie(&config, &uri_only).is_err());
+        assert!(AccessCookieTransport::from_request(&uri_only).is_err());
     }
 
     #[test]

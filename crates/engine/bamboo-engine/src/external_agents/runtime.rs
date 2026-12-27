@@ -831,6 +831,7 @@ fn build_local_actor_runner(
         &config.cluster_fabric.nodes,
     ))
     .with_bus(sub.broker.as_ref().map(|b| bamboo_subagent::BusEndpoint {
+        tls_ca_cert: b.tls_ca_cert.clone(),
         endpoint: b.endpoint.clone(),
         token: b.token.clone(),
     }))

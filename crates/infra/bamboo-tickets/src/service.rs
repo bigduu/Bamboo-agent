@@ -845,15 +845,10 @@ fn invalidate_parent_goals(snapshot: &mut Snapshot, ticket_id: &str) {
 
 fn invalidate_dependents(snapshot: &mut Snapshot, work_id: &str) {
     let mut affected = BTreeSet::new();
-    let mut frontier = vec![work_id.to_string()];
+    let mut frontier = vec![work_id];
     while let Some(id) = frontier.pop() {
-        for consumer in snapshot
-            .assignments
-            .values()
-            .filter(|a| a.dependency_inputs.iter().any(|i| i.work_id == id))
-            .map(|a| a.work_id.clone())
-        {
-            if affected.insert(consumer.clone()) {
+        for consumer in snapshot.dependency_consumers(id) {
+            if affected.insert(consumer.to_owned()) {
                 frontier.push(consumer);
             }
         }

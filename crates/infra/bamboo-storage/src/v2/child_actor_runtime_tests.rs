@@ -956,11 +956,7 @@ fn nested_outcome(child_id: &str, text: String) -> SessionMessageEnvelope {
             result: Some(text.clone()),
             error: None,
             provider_message: Some(SessionProviderMessage {
-                content: SessionMessageContent {
-                    text,
-                    parts: Vec::new(),
-                    skill_request: None,
-                },
+                content: SessionMessageContent::text(text),
                 metadata: Default::default(),
                 never_compress: false,
             }),

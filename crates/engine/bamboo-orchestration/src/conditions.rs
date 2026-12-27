@@ -1,7 +1,8 @@
 //! Only live observations by the Host may satisfy a condition. A successful
 //! tool call, text in a handoff and a child exiting are never interchangeable.
 use bamboo_domain::{
-    ConditionKind as Kind, ConditionWait, Observation, Session, WaitMode, WaitReceipt,
+    ConditionKind as Kind, ConditionWait, Observation, Session, WaitCondition, WaitMode,
+    WaitReceipt,
 };
 use chrono::{DateTime, Utc};
 use std::collections::HashSet;
@@ -24,7 +25,28 @@ pub fn validate_model_wait(wait: &ConditionWait) -> Result<usize, &'static str> 
             "For commands, use write_stdin with the session_id from exec_command to check output, wait or stop.",
         );
     }
-    validate(wait)
+    let threshold = validate(wait)?;
+    if wait.mode == WaitMode::Quorum {
+        // Conditions are distinct. Each paired task can contribute at most
+        // one match to a single observation, even if its state changes later.
+        let pairs = wait
+            .conditions
+            .iter()
+            .filter(|c| paired_task_ready(wait, c))
+            .count();
+        if threshold > wait.conditions.len() - pairs {
+            return Err("Unreachable quorum: a task cannot be both ready and completed");
+        }
+    }
+    Ok(threshold)
+}
+
+fn paired_task_ready(wait: &ConditionWait, condition: &WaitCondition) -> bool {
+    condition.kind == Kind::TaskReady
+        && wait
+            .conditions
+            .iter()
+            .any(|other| other.kind == Kind::TaskCompleted && other.target == condition.target)
 }
 
 pub fn validate(w: &ConditionWait) -> Result<usize, &'static str> {
@@ -95,12 +117,7 @@ pub fn validate(w: &ConditionWait) -> Result<usize, &'static str> {
                 return Err("Only one PR per revision");
             }
         }
-        if w.mode == WaitMode::All
-            && matches!(c.kind, Kind::TaskReady)
-            && w.conditions
-                .iter()
-                .any(|x| x.kind == Kind::TaskCompleted && x.target == *id)
-        {
+        if w.mode == WaitMode::All && paired_task_ready(w, c) {
             return Err("A task cannot be both ready and completed");
         }
     }
@@ -240,6 +257,51 @@ mod tests {
         w.mode = WaitMode::Any;
         assert!(validate(&w).is_err());
     }
+    #[test]
+    fn task_quorum_cannot_require_ready_and_completed_in_one_observation() {
+        let mut wait: ConditionWait = serde_json::from_value(json!({
+            "mode": "quorum", "quorum": 2, "deadline_ms": 1000,
+            "conditions": [
+                {"kind": "task_ready", "target": "a"},
+                {"kind": "task_completed", "target": "a"}
+            ]
+        }))
+        .unwrap();
+        let reason = "Unreachable quorum: a task cannot be both ready and completed";
+        assert_eq!(validate_model_wait(&wait), Err(reason));
+
+        // Persisted requests from an older Host must still be able to time out.
+        let expired = decision(&wait, vec![Satisfied, Pending], Utc::now(), true).unwrap();
+        assert!(expired.timed_out);
+        assert!(!expired.satisfied);
+
+        wait.conditions[1].target = "b".into();
+        assert_eq!(validate_model_wait(&wait), Ok(2));
+        wait.conditions.extend([
+            WaitCondition {
+                kind: Kind::TaskReady,
+                target: "b".into(),
+            },
+            WaitCondition {
+                kind: Kind::TaskCompleted,
+                target: "a".into(),
+            },
+        ]);
+        // Two independent pairs allow at most two matches, regardless of order.
+        wait.quorum = Some(3);
+        assert_eq!(validate_model_wait(&wait), Err(reason));
+        wait.quorum = Some(2);
+        assert_eq!(validate_model_wait(&wait), Ok(2));
+        wait.mode = WaitMode::Any;
+        wait.quorum = None;
+        assert_eq!(validate_model_wait(&wait), Ok(1));
+        wait.mode = WaitMode::All;
+        assert_eq!(
+            validate_model_wait(&wait),
+            Err("A task cannot be both ready and completed")
+        );
+    }
+
     #[test]
     fn quorum_is_current_not_cumulative_and_rejects_duplicates() {
         let mut w:ConditionWait=serde_json::from_value(json!({"mode":"quorum","quorum":2,"deadline_ms":1000,

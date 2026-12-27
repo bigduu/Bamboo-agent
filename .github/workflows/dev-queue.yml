@@ -42,6 +42,7 @@ jobs:
       - name: Verify the queue leader and accepted tree
         env:
           GH_TOKEN: ${{ github.token }}
+          BAMBOO_QUEUE_CLIENT_ID: ${{ vars.BAMBOO_QUEUE_CLIENT_ID }}
           NUMBER: ${{ inputs.number }}
           HEAD_SHA: ${{ inputs.head }}
           DEV_SHA: ${{ inputs.dev }}

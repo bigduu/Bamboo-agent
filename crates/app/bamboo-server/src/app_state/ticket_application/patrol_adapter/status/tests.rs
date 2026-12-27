@@ -360,3 +360,27 @@ fn earlier_escalation_keeps_its_source_after_later_checks() {
         assert!(saved.get("resolution").is_none());
     }
 }
+
+#[test]
+fn current_diagnostic_limit_does_not_rewrite_recorded_attempts() {
+    let limit = Policy::default().max_diagnostic_attempts;
+    for (facts, state) in [(4, "available"), (5, "stale")] {
+        for attempts in [1, limit, 8] {
+            let mut sample = stored();
+            sample.checkpoint.incident.as_mut().unwrap().attempts = attempts;
+            let (actual, saved) = summary(sample, 4, facts).unwrap();
+            assert_eq!(actual, state);
+            let incident = &saved["incident"];
+            assert_eq!(incident["diagnostic_attempt_limit"], limit);
+            assert_eq!(incident["attempts"], attempts);
+            assert!(incident["escalation"].is_null());
+            assert!(!saved.to_string().contains("PRIVATE_"));
+        }
+    }
+
+    let mut empty = stored();
+    empty.checkpoint.incident = None;
+    let (_, saved) = summary(empty, 4, 4).unwrap();
+    assert!(saved["incident"].is_null());
+    assert!(saved.get("diagnostic_attempt_limit").is_none());
+}

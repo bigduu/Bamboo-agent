@@ -8,22 +8,24 @@ use bamboo_domain::{
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
+pub(crate) mod failed_turn;
 pub(crate) mod review;
 
 pub(super) fn admitted_user(session: &Session, row: &Message) -> bool {
+    admitted_envelope(session, row).is_some()
+}
+
+fn admitted_envelope(session: &Session, row: &Message) -> Option<SessionMessageEnvelope> {
     if row.role != Role::User || bamboo_domain::session::history::is_hidden_from_ui(row) {
-        return false;
+        return None;
     }
-    let Some(proof) = row.metadata.as_ref().and_then(|m| m.get("session_message")) else {
-        return false;
-    };
-    let Ok(envelope) = SessionMessageEnvelope::deserialize(proof) else {
-        return false;
-    };
-    envelope.target_session_id == session.id
+    let proof = row.metadata.as_ref()?.get("session_message")?;
+    let envelope = SessionMessageEnvelope::deserialize(proof).ok()?;
+    (envelope.target_session_id == session.id
         && envelope.created_at == row.created_at
         && envelope.is_human_interactive_input()
-        && is_matching_session_message(row, &envelope)
+        && is_matching_session_message(row, &envelope))
+    .then_some(envelope)
 }
 
 /// Metadata contains only opaque references. A fork, reset or changed

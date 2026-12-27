@@ -518,6 +518,15 @@ pub fn build_server_config(
 /// provider to match the rest of the workspace. For CA-signed worker certs use
 /// [`ChildClient::connect_with_auth`] (default webpki roots) instead.
 pub fn client_config_trusting_cert(cert_file: &Path) -> Result<rustls::ClientConfig, String> {
+    client_config_and_trust_id(cert_file).map(|(config, _)| config)
+}
+
+/// Identify the exact roots used to build a client, even when a CA file
+/// changes at the same path between requests to a pooled connection.
+pub fn client_config_and_trust_id(
+    cert_file: &Path,
+) -> Result<(rustls::ClientConfig, [u8; 32]), String> {
+    use sha2::{Digest, Sha256};
     use std::fs::File;
 
     let cert_path = cert_file.display();
@@ -532,13 +541,16 @@ pub fn client_config_trusting_cert(cert_file: &Path) -> Result<rustls::ClientCon
     }
 
     let mut roots = rustls::RootCertStore::empty();
+    let mut trust_id = Sha256::new();
     for cert in certs {
+        trust_id.update((cert.len() as u64).to_be_bytes());
+        trust_id.update(cert.as_ref());
         roots
             .add(cert)
             .map_err(|e| format!("add trust anchor from '{cert_path}': {e}"))?;
     }
 
-    client_config_with_roots(roots)
+    Ok((client_config_with_roots(roots)?, trust_id.finalize().into()))
 }
 
 fn standard_webpki_roots() -> rustls::RootCertStore {

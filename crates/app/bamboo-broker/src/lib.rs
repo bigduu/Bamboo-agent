@@ -33,6 +33,8 @@ pub mod serve;
 pub mod server;
 
 mod error;
+mod target;
+pub use target::BrokerTarget;
 
 /// The orchestrator's broker mailbox id — where workers send MCP proxy requests
 /// and where `serve_mcp_proxy` listens. A fixed well-known id (single MCP host).
@@ -53,16 +55,17 @@ pub use crate::deploy::{
 pub use crate::deploy_russh::{RusshAuth, RusshDeployer};
 pub use crate::error::{BrokerError, BrokerResult};
 pub use crate::mcp::{
-    serve_mcp_proxy, serve_mcp_proxy_supervised, McpProxyExecutor, McpReply, McpRequest,
-    ProxiedResult, RoleToolAllowlist,
+    serve_mcp_proxy, serve_mcp_proxy_on, serve_mcp_proxy_supervised, serve_mcp_proxy_supervised_on,
+    McpProxyExecutor, McpReply, McpRequest, ProxiedResult, RoleToolAllowlist,
 };
 pub use crate::mux::MultiplexedClient;
 pub use crate::peer_auth::{PeerPolicy, MAX_PEER_POLICY_BYTES};
 pub use crate::proto::{BrokerFrame, ClientFrame};
 pub use crate::serve::{
-    serve_executor, serve_executor_full, serve_executor_with_lifecycle,
-    serve_executor_with_shutdown, serve_loop, serve_loop_with_idle_timeout, serve_mailbox,
-    serve_mailbox_full, serve_mailbox_with_shutdown, serve_with, Handled, ServeExitReason,
+    serve_executor, serve_executor_full, serve_executor_full_with_lifecycle,
+    serve_executor_with_lifecycle, serve_executor_with_shutdown, serve_loop,
+    serve_loop_with_idle_timeout, serve_mailbox, serve_mailbox_full, serve_mailbox_with_shutdown,
+    serve_with, Handled, ServeExitReason,
 };
 pub use crate::server::{BrokerLimits, BrokerServer};
 pub use bamboo_subagent::AgentRef;

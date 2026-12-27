@@ -1,14 +1,55 @@
 # 班布 Bamboo
 
-[快速开始](#开始使用) · [Supervisor](#supervisor) · [HTTP 和 SDK](#接入应用) · [评测](#评测) · [English](./README.md)
+**班布是用 Rust 编写的高性能 AI 智能体运行时。** 在终端交办任务，让 Supervisor 跨会话跟进。
 
-**在终端完成一项任务，或让 Supervisor 协调多个会话。** 班布是用 Rust 编写的智能体运行时。你选择模型和权限，班布负责调用文件、命令和 MCP 工具，在本机保存会话，并实时返回执行进度。
+[快速开始](#开始使用) · [Supervisor 演示](#supervisor) · [功能介绍](#功能介绍) · [评测](#评测) · [参与贡献](#参与贡献) · [English](./README.md)
 
-[何时值得分工？](#评测) · [用自己的模型复测](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
+- **分工与验收。** 在会话里用 Agent Team 分头检查，让 Supervisor 汇总多个会话的结果。
+- **接续工作。** 恢复对话、查回历史原文，或用简牍保存项目决定，供后续会话检索。
+- **自选模型与权限。** 接入 MCP 服务，使用浏览器，或连接 Nova 操作桌面。
 
-![班布启动会话、读取 README.md，返回测试命令。](docs/demos/cli-zh.svg)
+## 性能一览
 
-*动画回放了班布 CLI 2026.12.21 的部分事件。本地测试接口请求读取示例文件，班布实际读取了文件，接口再按预设返回答案。*
+| 本地评测 | 实测结果 |
+| --- | --- |
+| [CLI 冷启动](#cli-启动) | 发出首个任务请求 **13.44 → 3.51 秒**，缩短 **73.9%** |
+| [CLI 完整任务](#cli-启动) | 进程退出 **19.80 → 9.79 秒**，缩短 **50.6%** |
+| [Terminal-Bench 2.1](./docs/benchmarks/terminal-bench-2.1-2026-11-15/README.md) | 本地子集通过 **60/78**，含超时后通过验证的 9 题 |
+
+CLI 数据为在 `dev` 上用 DeepSeek V4.1 Flash 跑 12 组配对任务的中位数。每次使用全新数据目录，两个本地 release 构建各通过 12/12。冷启动计时到本地网关收到任务为止，不含等待首个 token 的时间。
+
+## Supervisor
+
+> 检查「项目名」的候选版本「提交号」。目标不明确时先问我。一个会话跑构建，另一个照着安装指南走一遍。把日志和遗漏的步骤交给我，由我决定是否发布。
+
+![流程示意。Supervisor 分派两项检查，汇总构建日志和遗漏的配置步骤，交给用户复核。](docs/demos/supervisor-zh.svg)
+
+默认 Supervisor 可以协调当前用户在本实例中的项目和会话。执行会话各自使用自己的工具和权限。你可以查看待审批项，追问缺失的证据，再决定是否验收。
+
+**[动手体验分工与审批](https://bigduu.github.io/Pavilion/tour/?lang=zh)** · 在浏览器模拟环境中分派两个子代理，补上缺失的封面，再决定是否允许执行 `npm test`。
+
+[打开默认 Supervisor](./docs/guides/API.md#open-the-default-supervisor) · [查看会话历史](./docs/guides/supervisor-current-user-history.md) · [双项目恢复测试](./docs/testing/test-groups.md#two-project-recovery)
+
+<details>
+<summary>用本地 Supervisor 试试这个任务</summary>
+
+选一个你已在班布中登记的项目，把上面的项目名和提交号换成实际值。同名项目请补上登记的工作区路径。将提示词保存为班布源码目录下的 `task.txt`。脚本不会根据当前目录选择目标项目。
+
+在班布源码目录使用 Node.js 22 或更高版本，检查运行在 `127.0.0.1:9562` 的班布或菩提服务。服务需已配置模型，并允许该客户端以本地所有者身份访问。脚本不会登录或使用浏览器的 Cookie。
+
+```sh
+node scripts/bamboo-task.cjs inspect
+```
+
+只有输出中 `mutations_supported` 为 `true` 时才继续。这项检查仅确认兼容性。若为 `false`，请使用[兼容的服务](./docs/guides/SUPERVISOR_TASK_CLI.md#compatibility-and-access)。下一步将提交真实任务，可能产生模型费用。
+
+```sh
+node scripts/bamboo-task.cjs submit --supervisor --prompt-file task.txt --watch --include-output
+```
+
+回执表示提交已被接收。请回到会话检查结果。若[监听超时](./docs/guides/SUPERVISOR_TASK_CLI.md#status-visible-output-and-events)，先确认进度，避免重复提交。
+
+</details>
 
 ## 开始使用
 
@@ -24,9 +65,11 @@
 
 将文件重命名为 `bamboo`（Windows 上用 `bamboo.exe`），放入 `PATH` 中的目录。在 macOS 或 Linux 上，用 `chmod +x bamboo` 赋予执行权限。
 
-已有 Rust 环境也可以用 Cargo 安装已发布的包。
+使用 Node.js 22.14 或更高版本时，可通过 [npm](./npm/README.md) 安装。已有 Rust 工具链时，也可以用 Cargo。任选一种方式即可。
 
-```bash
+```sh
+npm install --global @bigduu/bamboo-agent
+# 或
 cargo install bamboo-agent --locked
 ```
 
@@ -44,32 +87,60 @@ bamboo init
 bamboo -p "读 README.md，只返回测试命令。"
 ```
 
+![班布启动会话、读取 README.md，返回测试命令。](docs/demos/cli-zh.svg)
+
+*动画回放了班布 CLI 2026.12.21 的部分事件。本地测试接口请求读取示例文件，班布实际读取了文件，接口再按预设返回答案。*
+
 示例项目返回了 `python3 -m unittest discover -s tests`。想在脚本里跟踪工具调用和最终结果，给命令加上 `--stream-json`。只需要一个结果对象时，用 `--json`。
 
 在配置模型之前，也可以用 `bamboo -p "ping" --echo` 检查本地通信。这条命令不会调用模型。[CLI 指南](./docs/guides/GETTING_STARTED.md#a-headless-one-shot-fastest-way-to-see-it-work) · [自定义模型配置](./docs/config-reference.md#choosing-a-provider-and-model)
 
-## Supervisor
+### 在终端继续工作
 
-需要几个会话协作时，把目标交给 Supervisor。例如，发布前让一个会话检查构建，另一个核对安装指南。你可以分别查看它们提交的证据，再决定是否验收。
+在交互终端运行 `bamboo tui`。默认本地服务不可用时，班布会询问是否启动。按 `Ctrl+P` 查找会话，按 `Ctrl+O` 选择模型和推理强度，按 `F1` 查看[快捷键](./docs/tui-keybindings.md)。
 
-![流程示意。Supervisor 分派两项检查，汇总构建日志和文档中遗漏的配置步骤，交给用户复核。](docs/demos/supervisor-zh.svg)
+## 功能介绍
 
-*流程示例。每个执行会话有各自的权限，提交的结果仍需复核。*
+### 怎样分工
 
-[动手试试](https://bigduu.github.io/Pavilion/tour/?lang=zh) · 分派两个子代理，补上缺失的封面，再决定是否允许执行 `npm test`。交互示例在浏览器本地运行。
+| 你需要什么 | 怎么做 |
+| --- | --- |
+| 在同一次对话中交叉核对 | 用 [Agent Team](./docs/guides/API.md#多批任务如何使用-agent-team) 把独立检查分给子代理。下一批任务可以继续交给原来负责的成员。 |
+| 持续跟进多个独立会话 | 把目标交给 [Supervisor](#supervisor)。它可以跟进当前用户的工作，各会话保留自己的历史。 |
+| 管理有先后依赖的交付 | 把[项目工作](./docs/guides/PROJECT_WORK_BOARD.md)拆成工单，设置依赖，检查产物并[验收提交](./docs/guides/TICKET_CONTROLS.md)。派发受宿主策略和可用执行容量限制。 |
 
-[Supervisor 的职责](./docs/supervisor-identity.md#model-role-and-thinking-mode) · [Work 操作](./docs/guides/TICKET_CONTROLS.md) · [子代理配置](./docs/config-reference.md#sub-agents--external-cli-executors)
+需要在其他环境执行时，可以配置[远端执行节点](./docs/README.md#remote-sub-agents)，也可以选用 Claude Code 或 Codex 等[外部执行器](./docs/config-reference.md#sub-agents--external-cli-executors)。
+
+### 让任务持续推进
+
+- **继续对话，随时补充要求。** 用 `bamboo -s SESSION_ID -p "再查一下失败的测试。"` 接续已保存的会话。运行中可[追加指令](./docs/session-guidance.md)，在下一次模型调用前或本次运行结束后处理。长对话中，默认上下文策略允许智能体从[本地历史](./docs/architecture.zh-CN.md#会话保存与恢复)查回早先的原文。
+- **管理待办和重复任务。** 在 [Ledger](./docs/guides/API.md#ledger-todos) 确认建议的待办、修改到期时间、推迟提醒或标记完成。用[定时任务](./docs/config-reference.md#schedules-schedulesjson)安排周期性工作，用[工作流](./docs/guides/WORKFLOW-DEFINITION-AUTHORING.md)复用操作步骤。
+- **记住项目决定。** 让[简牍](#本地记忆)保存项目约定，以后换个会话也能检索。项目记忆需要绑定项目，自动召回可按需开启。
+
+### 工具与权限
+
+- **工作区。** 读写文件、搜索代码、查看图片、执行命令。通过[权限模式](./docs/config-reference.md#permissions)控制哪些操作可以自动执行。模型提供方和远程工具可能收到任务上下文。
+- **网页和桌面。** 处理网页时可用浏览器工具。后端支持时，每次调用传入 `"instance":"isolated"` 即可使用[独立的无头浏览器](./browser-runtime/README.md#isolated-browser)。操作原生窗口时，明确请求连接 [Nova 桌面服务](#使用-nova-启动桌面应用)。macOS 还需单独准备 Nova.app 并授予相应系统权限。
+- **扩展。** 接入 [MCP 服务](./docs/config-reference.md#mcp-servers)，把团队规范写成 [Skills](./docs/skills-and-project-instructions.md)，用[钩子](./docs/lifecycle-hooks.md)自动执行指定步骤。
+
+`dev` 分支默认在启动后检查官方插件版本。在支持的平台上，首次主动读写记忆或连接 Nova 时，班布会按需安装对应的签名插件。手动卸载后不会自动重装。[选择按需、预装、后台安装或离线模式](./docs/guides/PLUGINS.md#choose-a-startup-policy)
+
+<details>
+<summary>服务运行期间如何处理审批</summary>
+
+使用 `bamboo serve` 时，打开等待审批的会话即可答复。新工具审批等待 15 分钟后，班布会按通知设置提醒一次。满 30 分钟仍未答复，班布只拒绝本次调用并恢复会话。重启不会重置计时。升级前已经在等待的审批仍由你处理。
+
+</details>
 
 ## 接入应用
 
-| 需求 | 从哪里开始 |
+| 需求 | 入口 |
 | --- | --- |
-| 通过 HTTP 提供智能体服务 | 运行 `bamboo serve`，查看 [curl 示例](./docs/guides/GETTING_STARTED.md#b-http-server--curl)或 [API 参考](./docs/guides/API.md)。 |
-| 把变更实时推送给客户端 | 通过账号事件流订阅 [Ledger 变更通知](./docs/guides/API.md#ledger-change-notifications)。 |
-| 在 Rust 进程里运行智能体 | 参考 [Rust SDK 示例](./examples/sdk_quickstart.rs)。 |
-| 用其他语言编写客户端 | 查看 [Python、JavaScript、TypeScript、Go 和 Java SDK](./sdk/)。 |
-
-带前端的版本还可以在 [localhost:9562](http://127.0.0.1:9562) 打开网页对话。你使用的模型服务和远程工具可能收到任务上下文。
+| 通过 HTTP 发起对话并接收事件 | 运行 `bamboo serve`，参考 [curl 示例](./docs/guides/GETTING_STARTED.md#b-http-server--curl)和 [API 与 SSE 事件流](./docs/guides/API.md)。带前端的构建还可在 [localhost:9562](http://127.0.0.1:9562) 打开网页对话。 |
+| 接入支持 ACP 的编辑器或评测工具 | 用 `bamboo acp` 通过标准输入输出提供 [ACP v1](./docs/guides/GETTING_STARTED.md#evaluate-bamboo-with-harbor)。 |
+| 在 Rust 进程中嵌入运行时 | 从 [Rust SDK 示例](./examples/sdk_quickstart.rs)开始。 |
+| 连接已有服务 | 使用 [Python、JavaScript、TypeScript、Go 或 Java 客户端](./sdk/)。可通过账号事件流订阅 [Ledger 变更通知](./docs/guides/API.md#ledger-change-notifications)。 |
+| 接收消息和追踪请求 | 用 [Magpie](./docs/guides/CONNECT.md) 连接 Telegram 或飞书，用 [OpenTelemetry](./docs/guides/OPENTELEMETRY.md) 追踪请求。 |
 
 ## 菩提桌面应用
 
@@ -85,6 +156,23 @@ curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://bigduu.g
 
 ## 评测
 
+### CLI 启动
+
+在一台高负载 M1 Pro 上，我们用 DeepSeek V4.1 Flash 对比了两个本地 release 优化构建。两版处理相同的 12 组模拟账本，轮流先跑，每次都使用全新数据目录。任务只需处理文件。按需安装版启动后在后台检查插件版本，整轮没有安装简牍或 Nova。
+
+| 全新目录 · release 构建 | 发出任务的中位耗时 | CLI 退出的中位耗时 | 严格通过 |
+| --- | ---: | ---: | ---: |
+| 改动前 · `40433745e` | 13.44 秒 | 19.80 秒 | 12/12 |
+| 按需安装 · `875653f07` | **3.51 秒** | **9.79 秒** | 12/12 |
+
+按需安装版在 12 组中都更早发出首个任务请求，每组节省时间的中位数为 **9.46 秒**。计时到本地网关收到任务为止。两版分别发出 36 和 24 次模型请求，60 次均有对应的 OpenCode Go 回执。进程总耗时的变化也包含模型调用差异。
+
+**首次使用插件仍需安装时间。** 在另外两次空缓存测试中，首次写入记忆耗时 33.86 秒，首次连接 Nova 耗时 39.20 秒（Nova.app 已就绪）。预装和离线运行方式见[插件设置](./docs/guides/PLUGINS.md#choose-a-startup-policy)。
+
+[全部 24 次实测](./docs/benchmarks/deepseek-2026-12-27/comparison.csv) · [计时口径和复测步骤](./docs/testing/test-groups.md#default-cli-startup-comparison) · [插件首次使用验证](./docs/testing/test-groups.md#first-use-of-each-plugin)
+
+### 何时值得分工
+
 在相同的 10 组账单和跨表输入上，双成员团队多答对了 1 组，耗时也更长。对于这种小任务，建议先用单会话。
 
 | DeepSeek V4.1 Flash · 本地实测 | 答对 | CLI 耗时中位数 | 总请求数 |
@@ -96,7 +184,7 @@ Bamboo 2026.12.33，每组只跑一次。只看双方用量完整的 9 对，团
 
 公开题库本地抽测中，[Terminal-Bench 4.1 的两题和 FrontierHarness v1.1 的四题](./docs/benchmarks/deepseek-2026-12-24/public.csv)均通过了独立验证。每题只跑一次，WAL 题缩短了时限。结果仅适用于列出的题目。
 
-[逐次数据、公开题目与限制](./docs/testing/test-groups.md#interpret-the-deepseek-results) · [冷启动实测](./docs/testing/test-groups.md#cold-start-results) · [双项目恢复流程](./docs/testing/test-groups.md#two-project-recovery) · [复测命令](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
+[逐次数据、公开题目与限制](./docs/testing/test-groups.md#interpret-the-deepseek-results) · [双项目恢复流程](./docs/testing/test-groups.md#two-project-recovery) · [复测命令](./docs/testing/test-groups.md#reproduce-the-cli-benchmarks)
 
 ### 历史结果与组件性能
 
@@ -110,6 +198,8 @@ Bamboo 2026.12.33，每组只跑一次。只看双方用量完整的 9 对，团
 [用 Harbor 评测班布](./docs/guides/GETTING_STARTED.md#evaluate-bamboo-with-harbor)
 
 ### 使用 Nova 启动桌面应用
+
+连接 [Nova](./docs/guides/PLUGINS.md#jiandu-and-nova-on-demand) 后，班布会将桌面操作指引提供给模型。例如“先点开始，再点完成”，模型可以按按钮名称提前规划，每次操作后重新读取界面，核对结果再继续。在需要逐步确认的终端会话中，Nova Live 可以用本地 MiniLM 匹配简单请求，并接收班布流式返回的多步计划。
 
 当用户明确要求打开某个应用时，班布可以在 DeepSeek Flash 规划后续步骤的同时启动应用。[12 次实测](https://github.com/bigduu/Nova/blob/e308dc8c7f1598ef90a68bef8fae7024ebbadd84/docs/demos/desktop-task-macos.csv)中，请求准备的中位耗时从 1.41 秒降至 0.70 秒。模型首段输出仍需约 1.7 秒，六次并行启动都早于首段输出。
 
@@ -126,9 +216,7 @@ Bamboo 2026.12.33，每组只跑一次。只看双方用量完整的 9 对，团
 | LongMemEval-S · 前三条找齐所有标注会话 | 51.7%（243/470） | **73.4%（345/470）** |
 | LoCoMo · 前三条找齐所有标注发言 | 39.5%（606/1,533） | 39.5%（606/1,533） |
 
-这些分数衡量简牍的来源检索。班布在支持的平台上自动从 npm 安装已签名的[简牍和 Nova 插件](./docs/guides/PLUGINS.md)。[查看评测方法、排除项和复现脚本](https://github.com/bigduu/Jiandu/blob/main/README.zh-CN.md#记忆检索评测)。
-
-连接 [Nova](./docs/guides/PLUGINS.md#automatic-installation-of-jiandu-and-nova) 后，班布会将桌面操作指引提供给模型。例如“先点开始，再点完成”，模型可以按按钮名称提前规划，每次操作后重新读取界面，核对结果再继续。在需要逐步确认的终端会话中，Nova Live 可以用本地 MiniLM 匹配简单请求，并接收班布流式返回的多步计划。
+这些分数衡量简牍的来源检索。[查看评测方法、排除项和复现脚本](https://github.com/bigduu/Jiandu/blob/main/README.zh-CN.md#记忆检索评测)。
 
 班布内置的 `memory` 工具支持通过 `aliases` 为单次 `query` 添加检索词。例如，搜索“极光”时，宿主可以传入 `"aliases": ["aurora"]`。班布会同时检索这两个词，不保存别名，也不自动翻译后续查询。升级后，可在已授权的范围内调用 `rebuild` 刷新旧索引。
 
@@ -154,6 +242,12 @@ flowchart LR
 ```
 
 [班布架构详解](./docs/architecture.zh-CN.md)
+
+### 工具发现
+
+延迟加载的工具一旦变更，模型需要重新发现它才能调用。班布会检查完整定义，包括 OpenAI Responses 可能省略的约束。旧的搜索结果仍可能出现在会话历史中。带有范围限制的 Skill 或工作流结果无法解锁范围更广的工具。
+
+班布在同一条本地会话记录中保存 OpenAI 客户端发现工具的依据，仅向模型发送提供方所需的内容。旧版在校验记录 ID 时可能拒绝新记录，降级前请先备份会话。
 
 ## 文档
 

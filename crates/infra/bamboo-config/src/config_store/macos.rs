@@ -117,6 +117,7 @@ impl Drop for NativeWatch {
 #[derive(PartialEq, Eq)]
 enum Stamp {
     Missing,
+    Directory,
     File {
         identity: (u64, u64),
         length: u64,
@@ -133,6 +134,9 @@ fn stamp(path: &Path) -> Option<Stamp> {
             modified: (m.mtime(), m.mtime_nsec()),
             changed: (m.ctime(), m.ctime_nsec()),
         }),
+        // A directory replacing a JSON section must invalidate its health,
+        // even when native registration has not completed.
+        Ok(m) if m.is_dir() => Some(Stamp::Directory),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Stamp::Missing),
         // Never open or follow a special file on the periodic path.
         _ => None,
@@ -272,6 +276,32 @@ mod tests {
         std::fs::write(&path, "{}").unwrap();
         check.next = Instant::now();
         assert_eq!(check.wait(&rx), Some(BTreeSet::from([path])));
+    }
+
+    #[test]
+    fn reconciliation_reports_a_section_replaced_by_a_directory_and_repaired() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let path = root.join("providers.json");
+        std::fs::write(&path, b"{}").unwrap();
+        let mut check = Reconciliation::new(&root);
+        // With no native events, a clean scan must return on disconnect.
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        let mut scan = || {
+            check.next = Instant::now();
+            let paths = check.wait(&rx).unwrap_or_default();
+            check.record(&paths);
+            paths
+        };
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert_eq!(scan(), BTreeSet::from([path.clone()]));
+        assert!(scan().is_empty());
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::write(&path, b"{}").unwrap();
+        assert_eq!(scan(), BTreeSet::from([path]));
+        assert!(scan().is_empty());
     }
 
     #[test]

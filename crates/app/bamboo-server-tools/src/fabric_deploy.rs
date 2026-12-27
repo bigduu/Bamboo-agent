@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, RwLock};
 
 use bamboo_broker::{
-    ask_agent, AgentDeployment, BrokerClient, Deployer, LocalProcessDeployer, RusshAuth,
-    RusshDeployer, SshDeployer, UploadSpec, ORCHESTRATOR_ID,
+    AgentDeployment, BrokerTarget, Deployer, LocalProcessDeployer, RusshAuth, RusshDeployer,
+    SshDeployer, UploadSpec, ORCHESTRATOR_ID,
 };
 use bamboo_config::cluster_fabric::{
     Node, NodePlacement, NodeState, NodeStatus, SshAuth, SshTarget,
@@ -775,6 +775,28 @@ impl FabricDeployer {
                 )
             })?;
 
+        // Validate Host trust before replacing any worker. Only the worker
+        // itself can open a path on an SSH node.
+        BrokerTarget::new(&broker.endpoint, broker.tls_ca_cert.as_deref())
+            .tls_config()
+            .await
+            .map_err(|_| FabricError::BadRequest("invalid broker TLS configuration".into()))?;
+        if worker_ca_cert(&node, &broker)
+            .is_some_and(|path| path.trim().is_empty() || !broker.endpoint.starts_with("wss://"))
+        {
+            return Err(FabricError::BadRequest(
+                "node TLS trust requires a CA path and a wss:// broker".into(),
+            ));
+        }
+
+        if matches!(&node.placement, NodePlacement::Ssh(target) if !matches!(target.auth, SshAuth::SystemSshConfig))
+            && bamboo_broker::deploy::broker_tunnel(&broker.endpoint).is_none()
+        {
+            return Err(FabricError::BadRequest(
+                "russh reverse tunnel requires an explicit broker port".into(),
+            ));
+        }
+
         // Zero-config default: if the operator didn't pin an artifact, ship our OWN
         // `bamboo` binary so a fresh remote node needs no manual install — but only
         // when the remote arch matches (a cross-arch binary can't run there). We
@@ -811,16 +833,8 @@ impl FabricDeployer {
         // + bus) so a remote node needs no bamboo config of its own. Deployers that
         // deliver it (local stdin / russh file-upload) ship it; others fall back to
         // the legacy argv+env self-resolve (spec_json is then ignored, harmless).
-        let spec_json = {
-            build_resident_spec(
-                &node,
-                &broker.endpoint,
-                &broker.token,
-                &action_snapshot.config,
-                echo,
-                &worker_id,
-            )
-        };
+        let spec_json =
+            { build_resident_spec(&node, &broker, &action_snapshot.config, echo, &worker_id) };
 
         let deployment = AgentDeployment {
             id: worker_id.clone(),
@@ -833,11 +847,7 @@ impl FabricDeployer {
             mcp_proxy: Some(ORCHESTRATOR_ID.to_string()),
             log_path: Some(log_path.clone()),
             spec_json,
-            // Fabric config doesn't yet expose a per-node CA-cert path (#48
-            // wires the capability into `AgentDeployment`/the CLI; a fast-follow
-            // can add `node.deploy.tls_ca_cert` if fabric nodes need self-signed
-            // `wss://` brokers without an OS-trust-store install).
-            tls_ca_cert: None,
+            tls_ca_cert: worker_ca_cert(&node, &broker).map(str::to_owned),
         };
 
         // Publish a durable deployment intent before replacing any live worker.
@@ -1690,6 +1700,15 @@ pub fn worker_id_for(node: &Node) -> String {
     format!("node-{short}")
 }
 
+/// Only local workers share the Host filesystem. SSH workers use their
+/// own configured file or the node's system roots.
+fn worker_ca_cert<'a>(node: &'a Node, broker: &'a BrokerClientConfig) -> Option<&'a str> {
+    node.deploy.tls_ca_cert.as_deref().or(match node.placement {
+        NodePlacement::Local => broker.tls_ca_cert.as_deref(),
+        NodePlacement::Ssh(_) => None,
+    })
+}
+
 /// Resolve a deployed worker's FULL `ProvisionSpec` parent-side (model + creds +
 /// MCP-proxy + bus + identity) — the orchestrator counterpart to the self-resolve
 /// `broker-agent` does from local config. Returned as JSON to ship to the worker
@@ -1698,12 +1717,22 @@ pub fn worker_id_for(node: &Node) -> String {
 /// fallback), so we never deploy a real worker with no model/creds.
 fn build_resident_spec(
     node: &Node,
-    broker_endpoint: &str,
-    broker_token: &str,
+    broker: &BrokerClientConfig,
     config: &Config,
     echo: bool,
     worker_id: &str,
 ) -> Option<String> {
+    let ca = worker_ca_cert(node, broker);
+    let tunnel = match &node.placement {
+        NodePlacement::Ssh(target)
+            if ca.is_some()
+                && (!matches!(target.auth, SshAuth::SystemSshConfig)
+                    || SshDeployer::uses_reverse_tunnel(&target.host)) =>
+        {
+            bamboo_broker::deploy::broker_tunnel(&broker.endpoint).map(|(_, address)| address)
+        }
+        _ => None,
+    };
     build_ondemand_provision_spec(
         worker_id,
         node.deploy.default_role.as_deref(),
@@ -1712,8 +1741,9 @@ fn build_resident_spec(
         std::env::temp_dir()
             .join("bamboo-fabric-agents")
             .join(worker_id),
-        broker_endpoint,
-        broker_token,
+        tunnel.as_deref().unwrap_or(&broker.endpoint),
+        &broker.token,
+        ca,
         config,
         echo,
     )
@@ -1749,6 +1779,7 @@ pub(crate) fn build_ondemand_provision_spec(
     storage_dir: PathBuf,
     broker_endpoint: &str,
     broker_token: &str,
+    tls_ca_cert: Option<&str>,
     config: &Config,
     echo: bool,
 ) -> Option<String> {
@@ -1781,6 +1812,7 @@ pub(crate) fn build_ondemand_provision_spec(
         storage_dir.to_string_lossy().into_owned(),
     );
     spec.bus = Some(BusEndpoint {
+        tls_ca_cert: tls_ca_cert.map(str::to_owned),
         endpoint: broker_endpoint.to_string(),
         token: broker_token.to_string(),
     });
@@ -1923,18 +1955,18 @@ async fn verify_echo_worker(broker: &BrokerClientConfig, worker_id: &str) -> Res
         session_id: format!("{ORCHESTRATOR_ID}-deploy-verify"),
         role: Some("orchestrator".to_string()),
     };
-    ask_agent(
-        &broker.endpoint,
-        me,
-        &broker.token,
-        worker_id,
-        "ping",
-        AskMode::Query,
-        Duration::from_secs(30),
-    )
-    .await
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    BrokerTarget::new(&broker.endpoint, broker.tls_ca_cert.as_deref())
+        .ask_agent(
+            me,
+            &broker.token,
+            worker_id,
+            "ping",
+            AskMode::Query,
+            Duration::from_secs(30),
+        )
+        .await
+        .map(|_| ())
+        .map_err(|e| e.to_string())
 }
 
 /// Presence probe for a freshly-deployed **non-echo** worker. Unlike the echo
@@ -1955,7 +1987,8 @@ async fn verify_worker_connected(
         session_id: format!("{ORCHESTRATOR_ID}-deploy-presence"),
         role: Some("orchestrator".to_string()),
     };
-    let mut client = BrokerClient::connect(&broker.endpoint, me, &broker.token)
+    let mut client = BrokerTarget::new(&broker.endpoint, broker.tls_ca_cert.as_deref())
+        .connect(me, &broker.token)
         .await
         .map_err(|e| e.to_string())?;
     let deadline = Instant::now() + timeout;
@@ -2135,6 +2168,7 @@ mod lifecycle_persistence_tests {
             .hydrate_cluster_credentials_from_store(data_dir.path())
             .unwrap();
         runtime.subagents_mut().broker = Some(BrokerClientConfig {
+            tls_ca_cert: None,
             endpoint: "ws://127.0.0.1:9".to_string(),
             token: "test-token".to_string(),
             token_encrypted: None,
@@ -2486,6 +2520,7 @@ mod lifecycle_persistence_tests {
         endpoint: &str,
     ) -> bamboo_broker::BrokerClient {
         fixture.config.write().await.subagents_mut().broker = Some(BrokerClientConfig {
+            tls_ca_cert: None,
             endpoint: endpoint.to_string(),
             token: "test-token".to_string(),
             token_encrypted: None,
@@ -3950,6 +3985,7 @@ mod resident_spec_tests {
             std::env::temp_dir().join("bamboo-test-agents").join("w1"),
             "ws://broker:9600",
             "tok",
+            None,
             &cfg,
             false,
         );
@@ -3969,6 +4005,7 @@ mod resident_spec_tests {
             std::env::temp_dir().join("bamboo-test-agents").join("w1"),
             "ws://broker:9600",
             "tok",
+            None,
             &cfg,
             true,
         );
@@ -3990,6 +4027,7 @@ mod resident_spec_tests {
             std::env::temp_dir().join("bamboo-test-agents").join("w1"),
             "ws://broker:9600",
             "tok",
+            None,
             &cfg,
             false,
         )
@@ -4029,6 +4067,7 @@ mod resident_spec_tests {
             std::env::temp_dir().join("bamboo-test-agents").join("w1"),
             "ws://broker:9600",
             "tok",
+            None,
             &cfg,
             false,
         )
@@ -4054,6 +4093,7 @@ mod resident_spec_tests {
             std::env::temp_dir().join("bamboo-test-agents").join("w2"),
             "ws://broker:9600",
             "tok",
+            None,
             &cfg,
             false,
         )
@@ -4085,6 +4125,7 @@ mod resident_spec_tests {
             std::env::temp_dir().join("bamboo-test-agents").join("w1"),
             "ws://broker:9600",
             "tok",
+            None,
             &cfg,
             false,
         )
@@ -4155,6 +4196,7 @@ mod presence_verify_tests {
 
     fn cfg(endpoint: &str) -> BrokerClientConfig {
         BrokerClientConfig {
+            tls_ca_cert: None,
             endpoint: endpoint.to_string(),
             token: "t".into(),
             token_encrypted: None,
@@ -4308,10 +4350,62 @@ mod health_check_tests {
         }
     }
 
+    #[test]
+    fn broker_ca_is_local_to_the_dialing_machine() {
+        let mut node = running_node("n", "w", "worker");
+        let broker = BrokerClientConfig {
+            endpoint: "wss://broker.test:9600".to_owned(),
+            tls_ca_cert: Some("/host/root.pem".to_owned()),
+            ..Default::default()
+        };
+        let spec = |node: &Node| {
+            let json = build_resident_spec(node, &broker, &Config::default(), true, "w").unwrap();
+            serde_json::from_str::<bamboo_subagent::ProvisionSpec>(&json).unwrap()
+        };
+        assert_eq!(spec(&node).bus.unwrap().tls_ca_cert, broker.tls_ca_cert);
+        node.placement = NodePlacement::Ssh(SshTarget {
+            host: "worker.test".into(),
+            port: 22,
+            username: "worker".into(),
+            auth: SshAuth::SystemSshConfig,
+            host_key_fingerprint: None,
+        });
+        assert!(spec(&node).bus.unwrap().tls_ca_cert.is_none());
+        node.deploy =
+            serde_json::from_value(serde_json::json!({"tls_ca_cert":"/node/root.pem"})).unwrap();
+        let worker = spec(&node);
+        let bus = worker.bus.unwrap();
+        assert_eq!(bus.tls_ca_cert.as_deref(), Some("/node/root.pem"));
+        assert_eq!(bus.endpoint, "wss://127.0.0.1:9600");
+        assert_eq!(
+            worker.capabilities.mcp_proxy.unwrap().endpoint,
+            bus.endpoint
+        );
+        assert_eq!(broker.endpoint, "wss://broker.test:9600");
+
+        for (endpoint, expected) in [
+            ("wss://broker.test/ws", "wss://broker.test/ws"),
+            ("wss://broker.test:9600/ws", "wss://127.0.0.1:9600/ws"),
+        ] {
+            let broker = BrokerClientConfig {
+                endpoint: endpoint.into(),
+                ..broker.clone()
+            };
+            let json = build_resident_spec(&node, &broker, &Config::default(), true, "w")
+                .expect("address selection must preserve the parent spec");
+            let spec: bamboo_subagent::ProvisionSpec = serde_json::from_str(&json).unwrap();
+            let bus = spec.bus.unwrap();
+            assert_eq!(bus.endpoint, expected);
+            assert_eq!(bus.tls_ca_cert.as_deref(), Some("/node/root.pem"));
+            assert_eq!(spec.capabilities.mcp_proxy.unwrap().endpoint, expected);
+        }
+    }
+
     fn deployer_with(nodes: Vec<Node>, endpoint: &str) -> Arc<FabricDeployer> {
         let mut cfg = Config::default();
         cfg.cluster_fabric.nodes = nodes;
         cfg.subagents_mut().broker = Some(BrokerClientConfig {
+            tls_ca_cert: None,
             endpoint: endpoint.into(),
             token: "t".into(),
             token_encrypted: None,
@@ -4354,6 +4448,7 @@ mod health_check_tests {
 
         let mut runtime = facade.effective_config();
         runtime.subagents_mut().broker = Some(BrokerClientConfig {
+            tls_ca_cert: None,
             endpoint: endpoint.into(),
             token: "t".into(),
             token_encrypted: None,

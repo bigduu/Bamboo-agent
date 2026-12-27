@@ -17,6 +17,7 @@ use bamboo_agent_core::{AgentEvent, Message, Role, Session, SessionKind, TokenUs
 use bamboo_engine::config::RunDeadline;
 use bamboo_server::app_state::AppState;
 use bamboo_server::handlers::agent::execute::{handle_execute, ExecuteRequest, ExecuteResponse};
+use bamboo_server::handlers::agent::plugin::HeadlessDiscovery;
 use bamboo_server::handlers::agent::respond::{submit_response, RespondRequest};
 use bamboo_tools::permission::PermissionMode;
 use tokio::sync::mpsc;
@@ -389,19 +390,20 @@ async fn execute(
             terminal.termination = Some(RunStatus::Cancelled);
             return Err("run cancelled before execution".into());
         }
-        let owns_host = state.is_none();
-        let state = match state {
-            Some(state) => state,
-            None => web::Data::new(
-                AppState::new(args.data_dir.clone())
+        let (state, discovery) = match state {
+            Some(state) => (state, None),
+            None => {
+                let (state, discovery) = AppState::new_for_headless(args.data_dir.clone())
                     .await
-                    .map_err(|error| format!("boot app state: {error}"))?,
-            ),
+                    .map_err(|error| format!("boot app state: {error}"))?;
+                (web::Data::new(state), Some(discovery))
+            }
         };
+        let owns_host = discovery.is_some();
         let result = Box::pin(run_session(
             args,
             state.clone(),
-            owns_host,
+            discovery,
             output,
             &mut terminal,
             control,
@@ -470,7 +472,7 @@ async fn before_stop<T>(
 async fn run_session(
     args: HeadlessArgs,
     state: web::Data<AppState>,
-    owns_host: bool,
+    discovery: Option<HeadlessDiscovery>,
     output: OutputMode,
     terminal: &mut StreamResult,
     control: &RunControl,
@@ -849,13 +851,6 @@ async fn run_session(
         }
     }
 
-    if owns_host {
-        let budget = admission_deadline.map_or(Duration::from_secs(10), |d| {
-            d.remaining().min(Duration::from_secs(10))
-        });
-        bamboo_server::handlers::agent::plugin::start_headless_plugins(&state, budget).await;
-    }
-
     match output {
         OutputMode::StreamJson => println!(
             "{}",
@@ -868,6 +863,14 @@ async fn run_session(
         OutputMode::Text => eprintln!("▶ session {session_id}"),
         OutputMode::Json | OutputMode::Protocol => {}
     }
+    // Only an admitted, started session can initiate the default metadata check.
+    if let Some(discovery) = discovery {
+        let budget = admission_deadline.map_or(Duration::from_secs(10), |d| {
+            d.remaining().min(Duration::from_secs(10))
+        });
+        discovery.start_plugins(&state, budget).await;
+    }
+
     // Without input protection keep the ordinary execution-admission clock.
     let (run_deadline, _deadline_binding) = admission_clock.or_else(bind_clock).unzip();
     let invocation = state

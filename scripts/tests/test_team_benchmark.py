@@ -9,6 +9,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -99,6 +100,103 @@ emit(type="result",status="finished",result="RESULT=271,237,508",usage={"total_t
 
 
 class TeamBenchmark(unittest.TestCase):
+    def test_shared_archives_do_not_change_installation_timing(self):
+        with patch.dict(os.environ, {
+            "BAMBOO_PLUGIN_NPM_MIRROR": "npmmirror",
+            "BAMBOO_PLUGIN_CACHE_DIR": "/shared",
+            "BAMBOO_PLUGIN_STARTUP": "eager",
+            "BAMBOO_PLUGIN_OFFLINE": "1",
+        }, clear=True):
+            transport = {"BAMBOO_PLUGIN_CACHE_DIR": "/shared",
+                         "BAMBOO_PLUGIN_NPM_MIRROR": "npmmirror"}
+            self.assertEqual(bench.plugin_environment(), {"BAMBOO_PLUGIN_OFFLINE": "1"})
+            self.assertEqual(bench.plugin_environment(plugins=True), transport)
+            self.assertEqual(bench.plugin_environment(plugins=True, cache_dir="/explicit"),
+                             {**transport, "BAMBOO_PLUGIN_CACHE_DIR": "/explicit"})
+            self.assertEqual(bench.plugin_environment(plugins=True, background=True),
+                             {**transport, "BAMBOO_PLUGIN_STARTUP": "background"})
+            self.assertEqual(bench.plugin_environment(plugins=True, eager=True),
+                             {**transport, "BAMBOO_PLUGIN_STARTUP": "eager"})
+            self.assertEqual(bench.plugin_metadata(False),
+                             {"shared_plugin_cache": False, "plugin_mirror": None})
+
+    def test_cache_uses_runner_home_and_preserves_automatic_sources(self):
+        for platform, xdg, expected in (
+            ("darwin", "/other", "/parent/Library/Caches"),
+            ("linux", "/other", "/other"),
+            ("linux", "relative", "/parent/.cache"),
+        ):
+            with (
+                self.subTest(platform=platform, xdg=xdg),
+                patch.object(sys, "platform", platform),
+                patch.dict(os.environ, {"HOME": "/parent", "XDG_CACHE_HOME": xdg}, clear=True),
+            ):
+                self.assertEqual(bench.plugin_environment(plugins=True),
+                                 {"BAMBOO_PLUGIN_CACHE_DIR": expected + "/bamboo/benchmarks"})
+                self.assertEqual(bench.plugin_metadata(True),
+                                 {"shared_plugin_cache": True, "plugin_mirror": None})
+
+    def test_missing_absolute_cache_root_disables_reuse(self):
+        for platform in ("darwin", "linux"):
+            for home in ("", "relative"):
+                with (
+                    self.subTest(platform=platform, home=home),
+                    patch.object(sys, "platform", platform),
+                    patch.dict(os.environ, {"HOME": home}, clear=True),
+                ):
+                    self.assertEqual(bench.plugin_cache_dir(), "")
+                    self.assertEqual(bench.plugin_cache_dir("/explicit"), "/explicit")
+
+    def test_cache_opt_out_and_mirror_allowlist(self):
+        for root in ("", "relative"):
+            with patch.dict(os.environ, {"BAMBOO_PLUGIN_CACHE_DIR": root,
+                                         "BAMBOO_PLUGIN_NPM_MIRROR": "https://example.invalid"}):
+                self.assertEqual(bench.plugin_environment(plugins=True), {"BAMBOO_PLUGIN_CACHE_DIR": ""})
+                self.assertFalse(bench.plugin_metadata(True)["shared_plugin_cache"])
+        with patch.dict(os.environ, BAMBOO_PLUGIN_NPM_MIRROR="tencent"):
+            self.assertEqual(bench.plugin_metadata(True)["plugin_mirror"], "tencent")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX CLI")
+    def test_team_reuses_archives_between_runners_but_never_trial_homes(self):
+        with tempfile.TemporaryDirectory() as tmp, ThreadingHTTPServer(
+            ("127.0.0.1", 0), LocalProvider
+        ) as provider:
+            parent = Path(tmp).resolve()
+            cache = parent / ("Library/Caches" if sys.platform == "darwin" else ".cache")
+            marker = cache / "bamboo/benchmarks/observer"
+            cli = parent / "bamboo"
+            cli.write_text("#!" + sys.executable + "\n" + FAKE + f"""
+assert os.environ["BAMBOO_PLUGIN_STARTUP"] == "eager"
+assert "BAMBOO_PLUGIN_NPM_MIRROR" not in os.environ
+assert "BAMBOO_PLUGIN_OFFLINE" not in os.environ
+marker = Path(os.environ["BAMBOO_PLUGIN_CACHE_DIR"]) / "observer"
+assert marker == Path({str(marker)!r})
+marker.parent.mkdir(parents=True, exist_ok=True)
+with marker.open("a") as stream:
+    print(Path.home(), file=stream)
+""")
+            cli.chmod(0o700)
+            thread = threading.Thread(target=provider.serve_forever, daemon=True)
+            thread.start()
+            try:
+                for run in ("first", "second"):
+                    result = subprocess.run(
+                        [sys.executable, "-B", SCRIPTS / "team_benchmark.py", "--live",
+                         "--with-plugins", "--old", cli, "--new", cli, "--cases", "sum",
+                         "--output", parent / run],
+                        env=dict(HOME=str(parent), BAMBOO_OPENAI_MODEL="test",
+                                 BAMBOO_OPENAI_API_KEY="upstream-only",
+                                 BAMBOO_OPENAI_BASE_URL=f"http://127.0.0.1:{provider.server_port}/v1"),
+                        capture_output=True, text=True, timeout=30,
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                homes = set(marker.read_text().splitlines())
+                self.assertEqual(len(homes), 4)
+                self.assertFalse(any(Path(home).exists() for home in homes))
+            finally:
+                provider.shutdown()
+                thread.join()
+
     def test_launch_order_and_overlap_are_distinct(self):
         a, b = [dict(type="sub_agent_started", child_session_id=c) for c in "ab"]
         x, y = [dict(type="sub_agent_completed", child_session_id=c, status="completed") for c in "ab"]
@@ -415,6 +513,7 @@ class TeamBenchmark(unittest.TestCase):
                         if cli == old
                         else FAKE.replace("tool_success=True", "tool_success=False")
                     )
+                    src += '\nassert os.getenv("BAMBOO_PLUGIN_OFFLINE") == "1"\n'
                     cli.write_text("#!" + sys.executable + "\n" + src)
                     cli.chmod(0o700)
                 output = path / "metrics"
@@ -449,6 +548,9 @@ class TeamBenchmark(unittest.TestCase):
                 raw = output.read_text()
                 self.assertNotIn("upstream-only", raw + run.stderr + run.stdout)
                 header, left, right, summary = map(json.loads, raw.splitlines())
+                self.assertFalse(header["plugins"])
+                self.assertFalse(header["shared_plugin_cache"])
+                self.assertIsNone(header["plugin_mirror"])
                 self.assertNotEqual(header["binaries"]["old"], header["binaries"]["new"])
                 self.assertEqual((left["tokens"], left["matched"], left["members"]), (12, 2, 2))
                 self.assertEqual(left["routes"], ["test"])
@@ -471,6 +573,15 @@ class TeamBenchmark(unittest.TestCase):
 
                 verified = strict(FAKE)
                 self.assertTrue(verified["passed"] and verified["reports_verified"])
+                listing = strict(FAKE + """
+fn = dict(name="Read", arguments=dict(file_path="."))
+store(root/"session.json", messages=[
+    dict(role="assistant", tool_calls=[dict(id="r", function=fn)]),
+    dict(role="tool", tool_success=True, tool_call_id="r", created_at="2026-01-01T00:00:00Z")])
+""")
+                self.assertTrue(listing["delivered"] and listing["root_read"])
+                self.assertEqual(listing["root_inputs"], [])
+                self.assertFalse(listing["passed"])
                 missing = strict(FAKE.replace("EVIDENCE=", "unable to report"))
                 self.assertTrue(missing["correct"] and missing["delivered"])
                 self.assertFalse(missing["passed"] or missing["reports_verified"])
@@ -505,9 +616,13 @@ class TeamBenchmark(unittest.TestCase):
                 forward.join()
 
     @unittest.skipUnless(os.name == "posix", "POSIX CLI")
+    @patch.dict(os.environ, BAMBOO_PLUGIN_CACHE_DIR="/shared", BAMBOO_PLUGIN_NPM_MIRROR="npmmirror")
     def test_solo_requires_both_reads_and_scopes_background_to_the_child(self):
         source = FAKE.split("if not serial:")[0] + r'''
 assert os.getenv("BAMBOO_PLUGIN_STARTUP") == "background"
+assert os.getenv("BAMBOO_PLUGIN_CACHE_DIR") == "/shared"
+assert os.getenv("BAMBOO_PLUGIN_NPM_MIRROR") == "npmmirror"
+assert "BAMBOO_PLUGIN_OFFLINE" not in os.environ
 assert "禁止派出成员" in sys.argv[sys.argv.index("-p")+1]
 messages = []
 for name in ("east", "west"):
@@ -572,6 +687,10 @@ emit(type="result",status="finished",result="RESULT=271,237,508")
                 ]
                 return bench.evidence(workspace, messages, workspace=workspace)[0]
 
+            with self.assertRaisesRegex(ValueError, "Missing Read path"):
+                reads("")
+            self.assertEqual(reads("."), {})
+            self.assertEqual(reads(workspace), {})
             self.assertEqual(reads("east.txt"), reads(workspace / "east.txt"))
             for path in ("other/east.txt", workspace.parent / "east.txt"):
                 with self.assertRaisesRegex(ValueError, "outside"):

@@ -1,4 +1,4 @@
-mod read_adoption {
+pub(super) mod read_adoption {
     use super::*;
     use bamboo_domain::{FunctionCall, ToolCall};
     use serde_json::json;
@@ -36,6 +36,46 @@ mod read_adoption {
         child.set_last_run_status("completed");
         ChildCompletionSource::prepare(&mut child, "current-run", &Default::default());
         child
+    }
+
+    pub(crate) fn read_notice_parent(
+        answer: &str,
+        successful_read: bool,
+        remaining: usize,
+    ) -> Session {
+        let mut parent = Session::new("parent", "test-model");
+        parent.add_message(Message::user("combine independent replies"));
+        let mut child = read_child(&parent, "explorer");
+        child.messages.last_mut().unwrap().content = answer.into();
+        let receipt = child.messages.len() - 2;
+        child.messages[receipt].tool_success = Some(successful_read);
+        ChildCompletionSource::prepare(&mut child, "current-run", &Default::default());
+        let completion = typed_test_completion(&child);
+        let result = completion.source.as_ref().unwrap().result(&child, &parent);
+        let mut projection = sealed_child_report(&completion, &child, &parent).unwrap();
+        let mut message = completed_child_notice(
+            &parent,
+            Some(&child),
+            &completion,
+            remaining,
+            result.as_deref(),
+            Some(&projection),
+        );
+        let mut envelope =
+            child_completion_envelope(&completion, child.created_at, result, &message);
+        assert!(bound_typed_child_delivery(
+            &mut envelope,
+            &mut message,
+            &mut projection,
+            &completion,
+            remaining,
+        ));
+        if remaining > 0 {
+            add_unfinished_targets(&mut envelope, &["sibling"], usize::MAX);
+        }
+        parent.add_message(envelope.to_provider_message().unwrap());
+        parent.session_inbox_admission_mut().record(envelope.id, 1);
+        parent
     }
 
     #[tokio::test]

@@ -70,3 +70,17 @@ acceptance against a different result. Session links require the existing
 permission-checked Session path. Claim timestamps, heartbeat and meaningful
 progress are still unsupported where canonical history has no such facts; do
 not synthesize them from update sequence or elapsed browser time.
+
+## Revoking an input after replanning
+
+If a rejected delivery used A and its replacement uses only B, reopening,
+cancelling or editing A leaves the replacement and its dependents intact. The
+ledger keeps the old Assignment and its inputs for audit. Adding A back to the
+plan still requires an accepted A before the next start.
+
+Revocation follows the inputs recorded for the current Work generation and
+contract revision. An attached Assignment remains covered while awaiting stop
+confirmation. Revoking B therefore still blocks affected deliveries, cancels
+active follow-up work and returns accepted parent Goals for review. Project
+Managers use the same check and still need Supervisor review when an accepted
+ancestor would be affected.

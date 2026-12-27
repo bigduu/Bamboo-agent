@@ -146,6 +146,44 @@ pub struct ModelContextEvent {
 }
 
 impl ModelContextEvent {
+    /// An optional presentation of the exact initial Root policy. The caller
+    /// selects the applicable policy and route. Persisted events, including
+    /// earlier renderings, remain authoritative and are never rewritten.
+    pub fn initial_root_snapshot_text(
+        &self,
+        session_id: &str,
+        block: &ContextBlock,
+    ) -> Option<String> {
+        if self.block_type != ContextBlockType::RootOrchestration
+            || block.block_type != self.block_type
+            || self.kind != ModelContextEventKind::Snapshot
+            || self.anchor_message_id.is_some()
+            || self.revision != 1
+            || self.supersedes_revision.is_some()
+            || self.content_sha256 != model_context_block_sha256(block)
+            || self.id
+                != deterministic_model_context_event_id(
+                    session_id,
+                    self.epoch,
+                    self.block_type,
+                    self.revision,
+                    &self.content_sha256,
+                )
+            || self.rendered_text
+                != render_model_context_snapshot(
+                    &self.id,
+                    self.epoch,
+                    self.sequence,
+                    block,
+                    1,
+                    None,
+                )
+        {
+            return None;
+        }
+        Some(snapshot_text("", self.sequence, block, 1, None))
+    }
+
     /// Project a durable event into the provider-visible transcript without
     /// exposing it through the user-visible Session message collection.
     pub fn render_message(&self) -> Message {
@@ -255,9 +293,6 @@ pub fn render_model_context_snapshot(
     revision: u64,
     supersedes_revision: Option<u64>,
 ) -> String {
-    let supersedes = supersedes_revision
-        .map(|value| value.to_string())
-        .unwrap_or_else(|| "none".to_string());
     // Rebuilding a scope (e.g. when a Child wakes its parent) must still
     // invalidate native replay. Keep the new ID and epoch in message metadata
     // so identical initial session facts can share their model-visible prefix.
@@ -273,6 +308,19 @@ pub fn render_model_context_snapshot(
     } else {
         format!("event_id: {event_id}\nprefix_epoch: {epoch}\n")
     };
+    snapshot_text(&provenance, sequence, block, revision, supersedes_revision)
+}
+
+fn snapshot_text(
+    provenance: &str,
+    sequence: u64,
+    block: &ContextBlock,
+    revision: u64,
+    supersedes_revision: Option<u64>,
+) -> String {
+    let supersedes = supersedes_revision
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "none".to_string());
     format!(
         "<!-- BAMBOO_MODEL_CONTEXT_EVENT_START -->\n\
 {provenance}sequence: {sequence}\n\

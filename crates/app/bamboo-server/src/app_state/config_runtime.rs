@@ -4136,6 +4136,7 @@ impl AppState {
 /// A narrow handle shared by the HTTP and agent entry points. Keep the tool
 /// graph out of the handle so a Root executor cannot retain its own AppState.
 pub(crate) struct McpEditor {
+    official_plugins: Arc<crate::handlers::agent::plugin::OfficialPlugins>,
     config_io_lock: Arc<tokio::sync::Mutex<()>>,
     app_data_dir: PathBuf,
     config_facade: Option<Arc<bamboo_config::ConfigFacade>>,
@@ -4149,6 +4150,7 @@ pub(crate) struct McpEditor {
 impl From<&AppState> for McpEditor {
     fn from(state: &AppState) -> Self {
         Self {
+            official_plugins: state.official_plugins.clone(),
             config_io_lock: state.config_io_lock.clone(),
             app_data_dir: state.app_data_dir.clone(),
             config_facade: state.config_facade.clone(),
@@ -4162,6 +4164,59 @@ impl From<&AppState> for McpEditor {
 }
 
 impl McpEditor {
+    /// Both the Root tool and the HTTP route enter here on an explicit connect.
+    /// A missing Nova connector can register itself through the signed plugin
+    /// transaction. Never hold config locks during that work or restart a
+    /// newly registered server. Existing servers retain normal reconnect rules.
+    pub(crate) async fn connect(&self, id: &str) -> Result<(), AppError> {
+        let missing = || AppError::NotFound(format!("Server '{id}'"));
+        let needs_nova = id == "nova"
+            && !self
+                .config
+                .read()
+                .await
+                .mcp
+                .servers
+                .iter()
+                .any(|s| s.id == id);
+        if needs_nova {
+            let installed = self.official_plugins.ensure_nova().await.map_err(|_| {
+                AppError::InternalError(anyhow::anyhow!(
+                    "Nova connector unavailable. Check Settings → Plugins"
+                ))
+            })?;
+            // Another operation could add a custom server while the installer
+            // is resolving a release. Never enable that server as a fallback.
+            // An installed bundle can outlive a manually removed MCP entry.
+            return if installed
+                && self
+                    .config
+                    .read()
+                    .await
+                    .mcp
+                    .servers
+                    .iter()
+                    .any(|s| s.id == id && s.enabled)
+            {
+                Ok(())
+            } else {
+                Err(missing())
+            };
+        }
+
+        self.update(BTreeSet::from([id.to_owned()]), |mcp| {
+            let server = mcp
+                .servers
+                .iter_mut()
+                .find(|s| s.id == id)
+                .ok_or_else(missing)?;
+            server.enabled = true;
+            Ok(())
+        })
+        .await?;
+        Ok(())
+    }
+
     /// Apply one legacy MCP mutation through the typed MCP section's exact
     /// credential/runtime transaction.
     ///
@@ -8026,6 +8081,7 @@ for line in sys.stdin:
     #[test]
     fn preserve_runtime_broker_keeps_legacy_injected_broker() {
         let broker = bamboo_config::BrokerClientConfig {
+            tls_ca_cert: None,
             endpoint: "ws://127.0.0.1:41001".to_string(),
             token: "legacy-fixture".to_string(),
             token_encrypted: None,
@@ -8045,6 +8101,7 @@ for line in sys.stdin:
     #[test]
     fn preserve_runtime_broker_keeps_explicit_broker() {
         let previous_broker = bamboo_config::BrokerClientConfig {
+            tls_ca_cert: None,
             endpoint: "ws://127.0.0.1:41001".to_string(),
             token: "previous".to_string(),
             token_encrypted: None,
@@ -8052,6 +8109,7 @@ for line in sys.stdin:
             configured: false,
         };
         let explicit_broker = bamboo_config::BrokerClientConfig {
+            tls_ca_cert: None,
             endpoint: "wss://broker.example.test".to_string(),
             token: "explicit".to_string(),
             token_encrypted: None,

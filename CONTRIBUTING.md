@@ -219,87 +219,75 @@ Record the actual source and results, and resolve review findings before merging
 
 #### Coordinate dev updates
 
-Keep experiments on feature branches and finish focused tests before opening
-a PR. Run the queue from a trusted checkout of current `dev`. Authenticate
-the GitHub CLI with permission to dispatch Actions and merge a pull request.
-An independent review must cover the exact head. Use the existing
-`review:agent` label and remove `review:needed` after review. A label alone
-does not authorize a merge. Remove `review:agent` when a new head awaits review.
-After a sync, the queue reserves the turn for up to 30 minutes while waiting
-for review. Once reviewed, the same head keeps its turn through CI and
-admission, even if runners take longer. Existing grants take precedence.
-The reservation applies only while the sync commit is the head and its
-second parent is current dev. A failed check or request for changes frees
-the turn. If another PR then syncs to the same dev, retrying the earlier PR
-does not displace the newer sync. The latest eligible sync commit holds the
-turn. Equal sync times fall back to PR creation time and number. To park a
-PR immediately, mark it as a draft and remove `review:agent`.
+Use a trusted checkout of current `dev` and authenticate the GitHub CLI
+with permission to dispatch Actions. Finish focused tests before opening
+a PR. Get independent review and explicit permission to merge the exact
+head, add `review:agent` and remove `review:needed`. A label alone gives
+the queue no authority. Keep the branch stable after submission.
 
 ```sh
 node scripts/dev-queue.cjs
-node scripts/dev-queue.cjs --sync PR_NUMBER HEAD_SHA
 node scripts/dev-queue.cjs --land PR_NUMBER HEAD_SHA
 ```
 
-The first command is read-only. Choose **one** of the remaining commands
-for your own PR using its full reviewed SHA.
+The first command shows the queue. Run the second once with the full SHA.
+It returns the [request](.github/workflows/dev-request.yml) run. A successful
+run registers that head for 24 hours. You can submit while CI is running.
+Check the run if the command loses its reply. GitHub handles scheduling,
+admission and merge after registration. Only a merged PR and matching
+[Dev source](.github/workflows/dev-source.yml) receipt confirm delivery.
 
-- `--sync` requests one refresh only if your PR is first and behind dev.
-- `--land` requires explicit permission to merge the named head. It waits
-  locally for the queue and CI, with up to 120 waits capped at 60 seconds.
-  A refresh ends the command with a nonzero exit. Check the new diff,
-  review the new head and run again with that SHA. Never follow an unseen
-  head automatically. If a write loses its reply, inspect GitHub before retrying.
-- When only `Dev queue` is missing, run `--land`. Waiting for all required
-  checks before running the command will wait forever. Only the first eligible
-  PR can request admission. The command waits for the admission workflow and
-  verifies eligibility again before requesting a merge pinned to the head.
-  It compares the resulting parents and tree with the tested merge.
+All agents use this entry point. Never push directly to dev, use the merge
+button or `gh pr merge`, or run a parallel update loop. Remove `review:agent`
+and mark the PR as a draft to park it. A new SHA needs fresh review and a new
+request. After a failure, inspect CI or the admission run before resubmitting.
+If the queue asks for a fresh dev sync, use
+`node scripts/dev-queue.cjs --sync PR_NUMBER HEAD_SHA` and review the new
+head. A changed CI attempt after a grant needs a fresh head. If dev moved
+after admission, an unchanged, authorized head can enter a new integration.
+Only that integration can earn a fresh grant against the new base.
 
-The [dev ruleset](.github/dev-queue.ruleset.json) requires a merge PR, resolved
-threads, and four strict GitHub Actions checks. It has no bypass actors.
-The [admission workflow](.github/workflows/dev-queue.yml) runs on protected
-`dev` and checks the review, queue order, and original CI evidence. Its only
-write permission is for checks. A successful check stays on that head.
-After an interruption, check whether the PR merged. If it remains open,
-confirm the reviewed SHA and use `--land` again. If someone reran CI after
-admission, the old check no longer matches the CI attempt. Remove
-`review:agent` to free the queue, then review a fresh head before rejoining.
-
-All agents must use this entry point. Do not use direct pushes, the merge
-button, `gh pr merge`, or a second update loop. Do not refresh a waiting PR.
-Keep its branch stable until the queue gives it a turn. When a check fails,
-fix the problem and review any new head before rejoining.
+The [scheduler](.github/workflows/dev-schedule.yml) runs when a request, CI
+or Dev source finishes. A five-minute schedule recovers missed events.
+Waiting for individual checks or review never reserves a turn. Eligible
+requests run in registration order. An integration can hold the queue for
+up to 30 minutes while CI runs. After that, unrelated requests may proceed
+while those members finish testing. A grant waits up to two minutes for
+GitHub to report a clean merge. After ten minutes it loses priority.
+An interrupted clean merge still needs every authorization and CI check
+when the scheduler resumes.
 
 #### Combine reviewed changes
 
-To test two to five reviewed PRs together, select consecutive PRs from the
-front of the queue. Get permission for each exact head. The members must have
-all feature checks green. They may be behind dev. For example, substitute the
-numbers and full SHAs from the queue in this command.
+The scheduler collects up to five compatible green heads for 90 seconds
+after the first becomes eligible. It creates one integration PR with
+the current dev and reviewed heads as parents. A single eligible change
+behind dev can use the same path without changing the reviewed branch.
+The queue reconstructs the exact changes from Git objects. Members must
+edit separate regular files. For a file changed on dev, a clean text merge
+must also preserve the reviewed changes and surrounding context. Deletions,
+renames, workflow changes and queue controls land separately. Failed groups
+yield to smaller groups or individual acceptance.
 
-```sh
-node scripts/dev-queue.cjs --batch FIRST:SHA1 SECOND:SHA2 THIRD:SHA3
-```
+Each member and the integration PR must pass full feature CI. A changed
+head, request, review, CI attempt or base invalidates the integration.
+The [admission workflow](.github/workflows/dev-queue.yml) alone writes
+the required queue check. The [dev ruleset](.github/dev-queue.ruleset.json)
+requires a merge PR, resolved threads and four strict GitHub Actions checks
+with no bypass actors. The scheduler verifies the resulting parents and
+tested tree. `node scripts/dev-source.cjs latest` reports the source and
+each member's original CI run.
 
-The operator needs permission to create a branch and PR. The command builds
-one integration PR from disjoint regular file additions and edits. If two
-changes touch the same path, or a member deletes or renames a file, land
-those PRs separately. Changes to the workflows, test selection, queue and
-release verification scripts also land separately. Retrying the same command reuses the integration PR.
+#### Operate the scheduler
 
-Review the combined diff independently. Apply the normal review labels to
-the integration PR, then run `--land` for its number and full SHA. It holds
-the queue during CI and for up to 30 minutes while awaiting review.
-The queue checks the order when creating a batch. Later changes in rank
-keep the same members, but an issued grant takes priority. A failed check,
-changed member, or new dev base invalidates the batch. To split it, close the
-integration PR before rejoining with a smaller group. Keep member branches
-unchanged through the merge.
-
-The integration PR runs full feature CI and supplies the single tested dev
-merge for publication. `node scripts/dev-source.cjs latest` also reports its
-members, their SHAs, and their original CI runs.
+Install the private Bamboo Dev Queue bigduu App only on this repository
+with Contents and Pull requests write access. Store `BAMBOO_QUEUE_PRIVATE_KEY`
+in the `bamboo-dev-queue` environment restricted to branch `dev`. Set repository
+variable `BAMBOO_QUEUE_CLIENT_ID` to its client ID after the workflows land.
+The scheduler runs code from protected dev. The App writes integration
+branches, opens PRs and merges through normal branch protection so both PR
+CI and dev push verification run. To roll back, stop active scheduling and
+unset the variable. This restores the original local queue for new commands.
 
 ### Freeze the release scope
 
@@ -362,10 +350,10 @@ jobs or replace an immutable published artifact.
 - Bamboo Review runs the agent in read-only headless mode over a PR diff and
   posts one comment naming the reviewed base and head commits. The review
   itself lives in the reusable workflow
-  `bigduu/reusables/.github/workflows/review.yml`, called with `workflow_call`. This
-  repository only keeps the trigger. It is opt-in: add the `review:needed`
-  label, comment `@bamboo review` as a collaborator with write access, or dispatch
-  the workflow with a PR number. The endpoint, model and token are the
+  `bigduu/reusables/.github/workflows/review.yml`, called with `workflow_call`.
+  Collaborators with write access can comment `@bamboo review` on a PR or
+  dispatch the workflow with a PR number. The `review:needed` label blocks
+  queue admission without starting a review. The endpoint, model and token are the
   `BAMBOO_REVIEW_BASE_URL`, `BAMBOO_REVIEW_MODEL` repository variables and the
   `BAMBOO_REVIEW_API_KEY` secret, so any OpenAI-compatible provider can be
   used. Each run is bounded by rounds and tokens, and the diff is fetched for

@@ -37,6 +37,9 @@ pub(crate) fn extension_mutation(name: &str, args: &Value) -> bool {
 /// schema-valid request can eventually complete.
 pub const MAX_PROACTIVE_PERMISSION_BATCH: usize = 64;
 
+/// Safe to show even when the exact page URL, script and grant are redacted.
+pub const BROWSER_PAGE_TRAFFIC_NOTICE: &str = "Domain rules cover direct tool targets only. Pages can send data to other sites even after this action.";
+
 /// Keep selector-bound `fill` grants tied to exact bytes without putting
 /// potentially sensitive browser input into permission resources or logs.
 /// Those remembered grants are process-local, so this salt can be too.
@@ -651,10 +654,14 @@ pub fn check_permissions(
                 ("manage_mcp", _) => PermissionType::ExecuteCommand,
                 _ => PermissionType::WriteFile,
             };
+            let description = match (tool_name, action, id) {
+                ("manage_mcp", "connect", "nova") => "Connect to the nova MCP server. If it is missing, Bamboo may download and install the signed official Nova connector from npm.".to_owned(),
+                _ => format!("Bamboo Host {tool_name} {action} {id}"),
+            };
             Ok(Some(vec![PermissionContext::new(
                 kind,
                 format!("{tool_name}:{action}:{id}:{digest:x}"),
-                format!("Bamboo Host {tool_name} {action} {id}"),
+                description,
             )]))
         }
         "request_permissions" => {
@@ -971,7 +978,7 @@ pub fn check_permissions(
             Ok(Some(vec![PermissionContext::new(
                 PermissionType::BrowserInteraction,
                 format!("browser_eval:{epoch}:{fingerprint}"),
-                format!("Execute browser page JavaScript on {display_origin}; can send page data and requests to other websites"),
+                format!("Execute browser page JavaScript on {display_origin}. {BROWSER_PAGE_TRAFFIC_NOTICE}"),
             )]))
         }
         "browser" => {
@@ -1014,7 +1021,10 @@ pub fn check_permissions(
                     Ok(Some(vec![PermissionContext::new(
                         PermissionType::HttpRequest,
                         url.as_str(),
-                        format!("Navigate browser to {}", url.origin().ascii_serialization()),
+                        format!(
+                            "Navigate browser to {}. {BROWSER_PAGE_TRAFFIC_NOTICE}",
+                            url.origin().ascii_serialization()
+                        ),
                     )]))
                 }
                 "hover" | "drag" => {
@@ -1915,6 +1925,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nova_connect_approval_discloses_possible_install_and_preserves_scope() {
+        let args = json!({"action":"connect","id":"nova"});
+        let config = crate::PermissionConfig::default();
+        assert!(config.requires_forced_confirmation("manage_mcp", &args));
+        let approval = check_permissions("manage_mcp", &args).unwrap().unwrap();
+        let digest = Sha256::digest(args.to_string().as_bytes());
+        assert_eq!(approval.len(), 1);
+        assert_eq!(approval[0].permission_type, PermissionType::ExecuteCommand);
+        assert_eq!(
+            approval[0].resource,
+            format!("manage_mcp:connect:nova:{digest:x}")
+        );
+        assert!(approval[0]
+            .format_request_message()
+            .contains("download and install the signed official Nova connector from npm"));
+
+        for (tool, action, id) in [
+            ("manage_mcp", "connect", "other"),
+            ("manage_mcp", "disconnect", "nova"),
+            ("manage_skills", "connect", "nova"),
+        ] {
+            let args = json!({"action":action,"id":id});
+            let approval = check_permissions(tool, &args).unwrap().unwrap();
+            assert_eq!(
+                approval[0].operation_description,
+                format!("Bamboo Host {tool} {action} {id}")
+            );
+        }
+    }
+
+    #[test]
     fn versioned_root_spawn_retains_the_existing_scoped_permission_ceiling() {
         let args = serde_json::json!({"project_id":"explicit-project", "workspace_path":"/explicit/worker"});
         let new = framework_root_spawn_permissions(&args).unwrap().unwrap();
@@ -2032,7 +2073,7 @@ mod tests {
         assert_eq!(base, restarted);
         assert_eq!(
             base["description"],
-            "Execute browser page JavaScript on https://example.com; can send page data and requests to other websites"
+            "Execute browser page JavaScript on https://example.com. Domain rules cover direct tool targets only. Pages can send data to other sites even after this action."
         );
         for secret in ["#password", "secret-value", "private-query"] {
             assert!(!base.to_string().contains(secret));
@@ -2170,6 +2211,9 @@ mod tests {
         .unwrap();
         assert_eq!(navigation[0].permission_type, PermissionType::HttpRequest);
         assert_eq!(navigation[0].resource, "http://127.0.0.1:53495/");
+        assert!(navigation[0]
+            .operation_description
+            .contains("direct tool targets only"));
 
         let click = check_permissions(
             "browser",

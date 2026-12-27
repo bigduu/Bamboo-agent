@@ -119,6 +119,25 @@ impl Snapshot {
             .all(|id| self.accepted_input(id).is_some())
     }
 
+    /// Work that consumed this input in its current attempt. Revocation can
+    /// run after the upstream acceptance was cleared, so use frozen inputs.
+    /// Submission clears the active pointer, while a contract edit can leave
+    /// an older attempt attached until the runtime confirms it stopped.
+    pub fn dependency_consumers<'a>(&'a self, input_id: &'a str) -> impl Iterator<Item = &'a str> {
+        self.assignments
+            .values()
+            .filter(move |a| a.dependency_inputs.iter().any(|i| i.work_id == input_id))
+            .filter(|a| {
+                // Keep supervisor review if the consumer cannot be resolved.
+                self.tickets.get(&a.work_id).is_none_or(|work| {
+                    work.active_assignment.as_ref() == Some(&a.id)
+                        || (work.generation == a.generation
+                            && work.contract_revision == a.contract_revision)
+                })
+            })
+            .map(|a| a.work_id.as_str())
+    }
+
     pub fn outcome(&self, work_id: &str) -> Option<Outcome<'_>> {
         let work = self.tickets.get(work_id)?;
         if work.kind != TicketKind::Work

@@ -1637,6 +1637,23 @@ mod tests {
     }
 
     #[test]
+    fn unreachable_task_quorum_explains_the_conflict_before_waiting() {
+        let mut request = json!({"intent": "wait", "until": {
+            "deadline_ms": 5000, "mode": "quorum", "quorum": 2,
+            "conditions": [
+                {"kind":"task_completed", "target":"proof"},
+                {"kind":"task_ready", "target":"proof"}
+            ]
+        }});
+        let error = normalize(request.clone()).err().expect("impossible quorum");
+        assert!(error
+            .to_string()
+            .contains("a task cannot be both ready and completed"));
+        request["until"]["quorum"] = json!(1);
+        assert!(normalize(request).is_ok());
+    }
+
+    #[test]
     fn condition_waits_and_write_declarations_require_distinct_routes() {
         let wait =
             json!({"deadline_ms":5000,"conditions":[{"kind":"task_completed","target":"proof"}]});

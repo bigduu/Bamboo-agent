@@ -7,6 +7,7 @@ use super::init::{
 };
 use super::tools::{build_base_tools, build_root_tools};
 use super::*;
+use crate::handlers::agent::plugin::HeadlessDiscovery;
 use crate::tool_event_router::{CombinedToolEventPublisher, ToolEventRouter};
 use crate::tools::OptionalSubagentModelResolver;
 use bamboo_agent_core::storage::Storage;
@@ -195,12 +196,30 @@ impl AppState {
         Self::new_with_memory_store(bamboo_home_dir, memory_store).await
     }
 
+    /// Only the owner of a one-shot CLI may overlap read-only npm discovery
+    /// with local startup. Dropping the returned work cancels pending lookups.
+    pub async fn new_for_headless(
+        bamboo_home_dir: PathBuf,
+    ) -> Result<(Self, HeadlessDiscovery), AppError> {
+        let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
+        let mut discovery = HeadlessDiscovery::default();
+        let state = Self::new_with_memory_store_and_startup(
+            bamboo_home_dir,
+            memory_store,
+            HostStartup::Normal,
+            Some(&mut discovery),
+        )
+        .await?;
+        Ok((state, discovery))
+    }
+
     pub(crate) async fn new_for_managed_update(bamboo_home_dir: PathBuf) -> Result<Self, AppError> {
         let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
         Self::new_with_memory_store_and_startup(
             bamboo_home_dir,
             memory_store,
             HostStartup::ManagedUpdate,
+            None,
         )
         .await
     }
@@ -211,8 +230,13 @@ impl AppState {
         bamboo_home_dir: PathBuf,
         memory_store: bamboo_memory::memory_store::MemoryStore,
     ) -> Result<Self, AppError> {
-        Self::new_with_memory_store_and_startup(bamboo_home_dir, memory_store, HostStartup::Normal)
-            .await
+        Self::new_with_memory_store_and_startup(
+            bamboo_home_dir,
+            memory_store,
+            HostStartup::Normal,
+            None,
+        )
+        .await
     }
 
     /// Exercise real Chromium across HTTP and Root tools using disposable
@@ -224,6 +248,7 @@ impl AppState {
             bamboo_home_dir,
             memory_store,
             HostStartup::BrowserPages,
+            None,
         )
         .await
     }
@@ -239,6 +264,7 @@ impl AppState {
             bamboo_home_dir,
             memory_store,
             HostStartup::LegacyIngress,
+            None,
         )
         .await
     }
@@ -247,6 +273,7 @@ impl AppState {
         bamboo_home_dir: PathBuf,
         memory_store: bamboo_memory::memory_store::MemoryStore,
         startup: HostStartup,
+        discovery: Option<&mut HeadlessDiscovery>,
     ) -> Result<Self, AppError> {
         // Plugin receipts and managed commands must have stable absolute paths
         // even when --data-dir is relative to the launch directory.
@@ -290,6 +317,9 @@ impl AppState {
             }
         };
         config.publish_env_vars();
+        if let (Some(discovery), Some(facade)) = (discovery, &config_facade) {
+            *discovery = HeadlessDiscovery::begin(&bamboo_home_dir, &config.plugin_trust, facade);
+        }
 
         // Loud, unmissable startup signal: `plugin_trust.enforcement: off`
         // silently affects EVERY future `bamboo plugin install`/`update`
@@ -924,6 +954,7 @@ impl AppState {
             session_inbox.clone(),
             session_activation_router.clone(),
         );
+        let official_plugins = Arc::new(crate::handlers::agent::plugin::OfficialPlugins::default());
         let (base_tools, native_tool_ceiling) = build_base_tools(
             config.clone(),
             permission_checker.clone(),
@@ -941,7 +972,9 @@ impl AppState {
             account_sink.clone(),
             workspace_resolver.clone(),
             tool_event_publisher.clone(),
-            memory_store.clone(),
+            memory_store
+                .clone()
+                .with_interactive_activation(official_plugins.clone()),
             session_messenger.clone(),
             agent_runners.clone(),
             session_activation_router.clone(),
@@ -1801,6 +1834,7 @@ impl AppState {
             child_adapter,
             app_data_dir: bamboo_home_dir,
             discussions,
+            official_plugins,
             memory_store,
             tool_event_publisher,
             tool_event_router,
@@ -1952,6 +1986,7 @@ pub(super) async fn maybe_embed_broker(
     // Set the endpoint IN MEMORY ONLY — `subagents.broker` is `#[serde(skip)]`, so
     // this ephemeral loopback port is regenerated every boot and never touches disk.
     config.subagents_mut().broker = Some(bamboo_config::BrokerClientConfig {
+        tls_ca_cert: None,
         endpoint: format!("ws://127.0.0.1:{port}"),
         token,
         token_encrypted: None,
@@ -2175,11 +2210,12 @@ mod broker_embed_tests {
         // A well-formed broker.json ⇒ parsed external broker.
         std::fs::write(
             dir.path().join("broker.json"),
-            r#"{ "endpoint": "wss://broker.example:9600", "token": "t" }"#,
+            r#"{ "endpoint": "wss://broker.example:9600", "token": "t", "tls_ca_cert": "/host/root.pem" }"#,
         )
         .unwrap();
         let got = load_external_broker(dir.path()).expect("parsed");
         assert_eq!(got.endpoint, "wss://broker.example:9600");
+        assert_eq!(got.tls_ca_cert.as_deref(), Some("/host/root.pem"));
         assert_eq!(got.token, "t");
         assert_eq!(
             got.credential_ref.as_ref().unwrap().as_str(),
@@ -2337,6 +2373,7 @@ mod broker_embed_tests {
         let mut config = Config::default();
         config.subagents_mut().fabric_dir = Some("stale-discovery".into());
         config.subagents_mut().broker = Some(bamboo_config::BrokerClientConfig {
+            tls_ca_cert: None,
             endpoint: "ws://127.0.0.1:1".into(),
             token: "stale-runtime-token".into(),
             token_encrypted: None,

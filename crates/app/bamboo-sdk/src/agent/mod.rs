@@ -3647,11 +3647,7 @@ mod constructor_parity_tests {
                 result: Some(result.clone()),
                 error: None,
                 provider_message: Some(SessionProviderMessage {
-                    content: SessionMessageContent {
-                        text: result,
-                        parts: Vec::new(),
-                        skill_request: None,
-                    },
+                    content: SessionMessageContent::text(result),
                     metadata: Default::default(),
                     never_compress: false,
                 }),

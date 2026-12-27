@@ -15,6 +15,7 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Remind the owner once at 15 minutes and deny only the unanswered invocation at 30 minutes for new server tool approvals (#4874).
 - Let the browser tool run a separate temporary Chromium process with its own tabs and login state (#4498).
 
 - Validate up to five reviewed, non-overlapping dev PRs in one integration PR and show the member commits in the release source.
@@ -27,6 +28,7 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Changed
 
+- Overlap missing Jiandu and Nova version checks with local setup in the default one-shot CLI. Downloads and installation still wait for session admission and local service reconciliation.
 - New OpenAI setups and the Docker example use `gpt-6.3-astra`. Unpinned
   OpenAI accounts use Responses for this model so agent tools work on the
   first request (#3918).
@@ -34,6 +36,9 @@ the SemVer sections below are retained for the historical `0.x` releases.
   locked dependency graph, with an explicit MSRV CI lane and graph audit.
 
 ### Fixed
+
+- Preserve running and accepted Work when a replaced dependency changes. Project
+  Managers now use the same dependency check for Supervisor review.
 
 - Keep a synchronized dev PR at the front during review and through long CI runs once reviewed.
 
