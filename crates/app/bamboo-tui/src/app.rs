@@ -5295,6 +5295,13 @@ impl SessionUiContext {
     }
 }
 
+struct TerminalToolDisplay {
+    activity_name: String,
+    private_download: bool,
+    unresolved_browser: bool,
+    typed_known: bool,
+}
+
 pub struct App {
     pub running: bool,
     pub tab: Tab,
@@ -13203,6 +13210,42 @@ impl App {
             .filter(|name| *name != "unknown")
     }
 
+    fn terminal_tool_display(&mut self, tool_call_id: &str) -> TerminalToolDisplay {
+        let activity_name = self
+            .terminal_tool_name(tool_call_id)
+            .unwrap_or(tool_call_id)
+            .to_owned();
+        let (private_download, action_known) = self
+            .find_tool_mut(tool_call_id, false)
+            .and_then(|tool| {
+                let args = serde_json::from_str::<serde_json::Value>(&tool.arguments).ok()?;
+                Some((
+                    is_browser_download_args(&tool.tool_name, &args),
+                    args.get("action").is_some_and(serde_json::Value::is_string),
+                ))
+            })
+            .unwrap_or_default();
+        TerminalToolDisplay {
+            private_download,
+            unresolved_browser: is_browser_display_tool_name(&activity_name) && !action_known,
+            typed_known: self
+                .chat
+                .run_status
+                .tools
+                .iter()
+                .any(|tool| tool.id == tool_call_id),
+            activity_name,
+        }
+    }
+
+    fn retire_terminal_tool(&mut self, tool_call_id: &str) {
+        // Replay identity applies only to the unfinished call. A provider may reuse the ID.
+        self.chat.replay_tool_ids.remove(tool_call_id);
+        self.chat.live_tool_names.remove(tool_call_id);
+        self.chat.child_start_intents.remove(tool_call_id);
+        self.chat.note_update();
+    }
+
     fn find_tool_mut(
         &mut self,
         tool_call_id: &str,
@@ -13962,33 +14005,12 @@ impl App {
             } => {
                 self.chat.unclassified_tool_tokens.remove(&tool_call_id);
                 let success = result.success;
-                let private_download =
-                    self.find_tool_mut(&tool_call_id, false)
-                        .is_some_and(|tool| {
-                            is_browser_download_display_call(&tool.tool_name, &tool.arguments)
-                        });
-                let activity_name = self
-                    .terminal_tool_name(&tool_call_id)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| tool_call_id.clone());
-                let unresolved_browser = is_browser_display_tool_name(&activity_name)
-                    && self
-                        .find_tool_mut(&tool_call_id, false)
-                        .and_then(|tool| {
-                            serde_json::from_str::<serde_json::Value>(&tool.arguments).ok()
-                        })
-                        .and_then(|args| {
-                            args.get("action")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_string)
-                        })
-                        .is_none();
-                let typed_known = self
-                    .chat
-                    .run_status
-                    .tools
-                    .iter()
-                    .any(|tool| tool.id == tool_call_id);
+                let TerminalToolDisplay {
+                    activity_name,
+                    private_download,
+                    unresolved_browser,
+                    typed_known,
+                } = self.terminal_tool_display(&tool_call_id);
                 let result = if private_download {
                     browser_download_result_for_display(&result.result, success)
                 } else if unresolved_browser {
@@ -14079,46 +14101,19 @@ impl App {
                             .register_block(tool_block_id(&turn_id, &tool_call_id));
                     }
                 }
-                // A replay identity is single-use for the unfinished call it
-                // represents. Providers may reuse the same id in a later LLM
-                // round, which must create a distinct current-turn block.
-                self.chat.replay_tool_ids.remove(&tool_call_id);
-                self.chat.live_tool_names.remove(&tool_call_id);
-                self.chat.child_start_intents.remove(&tool_call_id);
-                self.chat.note_update();
+                self.retire_terminal_tool(&tool_call_id);
             }
             AgentEvent::ToolError {
                 tool_call_id,
                 error,
             } => {
                 self.chat.unclassified_tool_tokens.remove(&tool_call_id);
-                let private_download =
-                    self.find_tool_mut(&tool_call_id, false)
-                        .is_some_and(|tool| {
-                            is_browser_download_display_call(&tool.tool_name, &tool.arguments)
-                        });
-                let activity_name = self
-                    .terminal_tool_name(&tool_call_id)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| tool_call_id.clone());
-                let unresolved_browser = is_browser_display_tool_name(&activity_name)
-                    && self
-                        .find_tool_mut(&tool_call_id, false)
-                        .and_then(|tool| {
-                            serde_json::from_str::<serde_json::Value>(&tool.arguments).ok()
-                        })
-                        .and_then(|args| {
-                            args.get("action")
-                                .and_then(serde_json::Value::as_str)
-                                .map(str::to_string)
-                        })
-                        .is_none();
-                let typed_known = self
-                    .chat
-                    .run_status
-                    .tools
-                    .iter()
-                    .any(|tool| tool.id == tool_call_id);
+                let TerminalToolDisplay {
+                    activity_name,
+                    private_download,
+                    unresolved_browser,
+                    typed_known,
+                } = self.terminal_tool_display(&tool_call_id);
                 if self.chat.run_status.phase.is_terminal() && !typed_known {
                     return Ok(());
                 }
@@ -14166,10 +14161,7 @@ impl App {
                             .register_block(tool_block_id(&turn_id, &tool_call_id));
                     }
                 }
-                self.chat.replay_tool_ids.remove(&tool_call_id);
-                self.chat.live_tool_names.remove(&tool_call_id);
-                self.chat.child_start_intents.remove(&tool_call_id);
-                self.chat.note_update();
+                self.retire_terminal_tool(&tool_call_id);
             }
             AgentEvent::ToolLifecycle {
                 tool_call_id,
