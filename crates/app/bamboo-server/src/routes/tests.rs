@@ -550,18 +550,7 @@ async fn browser_routes_require_access_and_an_existing_chat_session() {
     let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
     {
         let mut config = app_state.config.write().await;
-        config.access_control = Some(AccessControlConfig {
-            password_enabled: true,
-            repair_required: false,
-            password_hash: Some(
-                "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".into(),
-            ),
-            password_salt: Some("01010101010101010101010101010101".into()),
-            password_credential_ref: None,
-            password_configured: false,
-            updated_at: None,
-            devices: Vec::new(),
-        });
+        config.access_control = Some(password_access_control());
     }
     let app = test::init_service(
         App::new()
@@ -1579,18 +1568,7 @@ async fn remote_unverified_request_is_blocked_by_access_middleware() {
     let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
     {
         let mut config = app_state.config.write().await;
-        config.access_control = Some(AccessControlConfig {
-            password_enabled: true,
-            repair_required: false,
-            password_hash: Some(
-                "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".to_string(),
-            ),
-            password_salt: Some("01010101010101010101010101010101".to_string()),
-            password_credential_ref: None,
-            password_configured: false,
-            updated_at: None,
-            devices: Vec::new(),
-        });
+        config.access_control = Some(password_access_control());
     }
     let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
 
@@ -1608,18 +1586,7 @@ async fn lifecycle_hook_dry_run_is_blocked_by_access_middleware() {
     let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
     {
         let mut config = app_state.config.write().await;
-        config.access_control = Some(AccessControlConfig {
-            password_enabled: true,
-            repair_required: false,
-            password_hash: Some(
-                "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".to_string(),
-            ),
-            password_salt: Some("01010101010101010101010101010101".to_string()),
-            password_credential_ref: None,
-            password_configured: false,
-            updated_at: None,
-            devices: Vec::new(),
-        });
+        config.access_control = Some(password_access_control());
     }
     let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
 
@@ -1646,18 +1613,7 @@ async fn workflow_run_routes_are_blocked_by_the_same_access_middleware() {
     let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
     {
         let mut config = app_state.config.write().await;
-        config.access_control = Some(AccessControlConfig {
-            password_enabled: true,
-            repair_required: false,
-            password_hash: Some(
-                "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".to_string(),
-            ),
-            password_salt: Some("01010101010101010101010101010101".to_string()),
-            password_credential_ref: None,
-            password_configured: false,
-            updated_at: None,
-            devices: Vec::new(),
-        });
+        config.access_control = Some(password_access_control());
     }
     let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
     for (method, uri) in [
@@ -1699,18 +1655,7 @@ async fn plugin_routes_are_blocked_by_the_same_access_middleware() {
     let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
     {
         let mut config = app_state.config.write().await;
-        config.access_control = Some(AccessControlConfig {
-            password_enabled: true,
-            repair_required: false,
-            password_hash: Some(
-                "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".to_string(),
-            ),
-            password_salt: Some("01010101010101010101010101010101".to_string()),
-            password_credential_ref: None,
-            password_configured: false,
-            updated_at: None,
-            devices: Vec::new(),
-        });
+        config.access_control = Some(password_access_control());
     }
     let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
 
@@ -1728,18 +1673,7 @@ async fn access_bootstrap_endpoints_remain_public() {
     let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
     {
         let mut config = app_state.config.write().await;
-        config.access_control = Some(AccessControlConfig {
-            password_enabled: true,
-            repair_required: false,
-            password_hash: Some(
-                "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".to_string(),
-            ),
-            password_salt: Some("01010101010101010101010101010101".to_string()),
-            password_credential_ref: None,
-            password_configured: false,
-            updated_at: None,
-            devices: Vec::new(),
-        });
+        config.access_control = Some(password_access_control());
     }
     let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
 
@@ -1924,18 +1858,7 @@ async fn verified_cookie_allows_remote_request_through_middleware() {
     let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
     {
         let mut config = app_state.config.write().await;
-        config.access_control = Some(AccessControlConfig {
-            password_enabled: true,
-            repair_required: false,
-            password_hash: Some(
-                "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".to_string(),
-            ),
-            password_salt: Some("01010101010101010101010101010101".to_string()),
-            password_credential_ref: None,
-            password_configured: false,
-            updated_at: None,
-            devices: Vec::new(),
-        });
+        config.access_control = Some(password_access_control());
     }
     let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
 
@@ -2023,18 +1946,7 @@ async fn local_request_bypasses_access_middleware() {
     let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
     {
         let mut config = app_state.config.write().await;
-        config.access_control = Some(AccessControlConfig {
-            password_enabled: true,
-            repair_required: false,
-            password_hash: Some(
-                "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".to_string(),
-            ),
-            password_salt: Some("01010101010101010101010101010101".to_string()),
-            password_credential_ref: None,
-            password_configured: false,
-            updated_at: None,
-            devices: Vec::new(),
-        });
+        config.access_control = Some(password_access_control());
     }
     let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
 
@@ -2109,18 +2021,7 @@ async fn v2_stream_upgrade_is_open_but_siblings_stay_gated() {
     let app_state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
     {
         let mut config = app_state.config.write().await;
-        config.access_control = Some(AccessControlConfig {
-            password_enabled: true,
-            repair_required: false,
-            password_hash: Some(
-                "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d".to_string(),
-            ),
-            password_salt: Some("01010101010101010101010101010101".to_string()),
-            password_credential_ref: None,
-            password_configured: false,
-            updated_at: None,
-            devices: Vec::new(),
-        });
+        config.access_control = Some(password_access_control());
     }
     let app = test::init_service(App::new().app_data(app_state).configure(configure_routes)).await;
 
@@ -2170,7 +2071,7 @@ async fn v2_stream_upgrade_is_open_but_siblings_stay_gated() {
 
 // --- v2-P2 (#181): per-device token pairing + enforcement -----------------
 
-/// The hash of password "secret" with salt `01..01` (matches the literals above).
+/// The hash of password "secret" with salt `01..01`.
 const SECRET_HASH: &str = "a65192f8d645bc4d19765b8ea61bfbb896dc999cb88a4be419518c5493f92c9d";
 const SECRET_SALT: &str = "01010101010101010101010101010101";
 
