@@ -220,6 +220,22 @@ class TeamContext(unittest.TestCase):
         history[1]["tool_success"] = False
         self.assertIsNone(read_context(history, "base.txt", "x"))
 
+    def test_host_origin_requires_a_matching_executed_read(self):
+        request = dict(id="call_host", function=dict(name="Read", arguments='{"file_path":"/work/x.log"}'))
+        call = dict(role="assistant", tool_calls=[request])
+        result = dict(role="tool", tool_call_id="call_host", tool_success=True,
+                      metadata=dict(tool_name="Read", success=True, direct_read_activation="live"))
+        def selected():
+            return read_context([call, result], "x.log", "")["host_first_read"]
+        self.assertFalse(selected())
+        call["metadata"] = dict(tool_origin="host_first_read")
+        self.assertTrue(selected())
+        request["function"]["arguments"] = '{"file_path":"/work/x.log","limit":1}'
+        self.assertFalse(selected())
+        request["function"]["arguments"] = '{"file_path":"/work/x.log"}'
+        result["metadata"].clear()
+        self.assertFalse(selected())
+
     def test_incomplete_review_is_not_hidden_by_the_other_worker(self):
         context = request_context({"tools": [dict(function=dict(name="Read"))]})
         trial = dict(case="skip_review", kind="reuse", row=dict(

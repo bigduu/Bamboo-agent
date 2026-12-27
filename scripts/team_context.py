@@ -158,7 +158,13 @@ def read_context(history, name, expected):
                      and reply.get("phase") != "commentary")
             metadata = reply.get("metadata") or {}
             marker = metadata.get("team_report")
-            selected = dict(attempts=attempts, ranged=ranged,
+            origin = (history[i - 1].get("metadata") or {}).get("tool_origin")
+            receipt = message.get("metadata") or {}
+            host = (origin == "host_first_read" and history[i - 1].get("role") == "assistant"
+                    and len(calls) == 1 and set(args) == {"file_path"} and path.startswith("/")
+                    and receipt.get("tool_name") == "Read" and receipt.get("success") is True
+                    and bool(receipt.get("direct_read_activation")))
+            selected = dict(attempts=attempts, ranged=ranged, host_first_read=host,
                             single_call=len(calls) == 1, explicit_limit=args.get("limit") is not None,
                             offset=args.get("offset") not in (None, 0), relative=not path.startswith("/"),
                             canonical_parameter="file_path" in args, plain=plain,
