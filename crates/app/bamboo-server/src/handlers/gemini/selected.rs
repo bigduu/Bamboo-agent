@@ -3,10 +3,7 @@
 use std::time::Duration;
 
 use actix_web::{
-    body::{EitherBody, MessageBody},
-    dev::{ServiceRequest, ServiceResponse},
-    http::{header, Method, StatusCode},
-    middleware::Next,
+    http::{header, StatusCode},
     web, Error, HttpRequest, HttpResponse,
 };
 use bamboo_domain::TokenUsage;
@@ -50,7 +47,7 @@ fn response_body(run_id: &str, text: &str, finished: bool, usage: Option<TokenUs
     body
 }
 
-fn error_body(status: StatusCode, code: Option<&str>, message: &str) -> Value {
+pub(crate) fn error_body(status: StatusCode, code: Option<&str>, message: &str) -> Value {
     let name = match status {
         StatusCode::UNAUTHORIZED => "UNAUTHENTICATED",
         StatusCode::FORBIDDEN => "PERMISSION_DENIED",
@@ -86,18 +83,6 @@ pub(super) fn invalid_body() -> HttpResponse {
             Some("unsupported_bamboo_activation_body"),
             "Selected Gemini completion requires URL model=bamboo-agent, empty contents or one user content with empty parts, and optional empty tools",
         ))
-}
-
-pub(crate) async fn selected_access_errors<B: MessageBody + 'static>(
-    request: ServiceRequest,
-    next: Next<B>,
-) -> Result<ServiceResponse<EitherBody<B>>, Error> {
-    let path = request.path();
-    let selected = request.method() == Method::POST
-        && path.starts_with("/gemini/v1beta/models/")
-        && (path.ends_with(":generateContent") || path.ends_with(":streamGenerateContent"))
-        && activation::completion_requested(request.request());
-    activation::format_selected_access_errors(request, next, selected, error_body).await
 }
 
 fn frame(body: Value) -> Bytes {

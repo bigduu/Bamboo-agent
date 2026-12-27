@@ -2,13 +2,7 @@
 
 use std::time::Duration;
 
-use actix_web::{
-    body::{EitherBody, MessageBody},
-    dev::{ServiceRequest, ServiceResponse},
-    http::{Method, StatusCode},
-    middleware::Next,
-    web, Error, HttpRequest, HttpResponse,
-};
+use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse};
 use bamboo_domain::TokenUsage;
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
@@ -48,7 +42,7 @@ fn message(
     })
 }
 
-fn error_body(status: StatusCode, code: Option<&str>, message: &str) -> Value {
+pub(crate) fn error_body(status: StatusCode, code: Option<&str>, message: &str) -> Value {
     let error_type = match status {
         StatusCode::UNAUTHORIZED => "authentication_error",
         StatusCode::FORBIDDEN => "permission_error",
@@ -66,17 +60,6 @@ fn error_body(status: StatusCode, code: Option<&str>, message: &str) -> Value {
 
 fn output_error(error: OutputError) -> Value {
     error_body(error.status, Some(error.code), error.message)
-}
-
-/// Render an access decision that arrives before the selected Messages handler.
-pub(crate) async fn selected_access_errors<B: MessageBody + 'static>(
-    request: ServiceRequest,
-    next: Next<B>,
-) -> Result<ServiceResponse<EitherBody<B>>, Error> {
-    let selected = request.method() == Method::POST
-        && request.path() == "/anthropic/v1/messages"
-        && activation::completion_requested(request.request());
-    activation::format_selected_access_errors(request, next, selected, error_body).await
 }
 
 pub(super) fn invalid_body() -> HttpResponse {
