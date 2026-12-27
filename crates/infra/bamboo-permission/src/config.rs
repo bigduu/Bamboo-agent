@@ -1622,76 +1622,61 @@ impl PermissionConfig {
             }
         }
 
-        for session_entry in self.scoped_session_grants.iter() {
-            for permission_entry in session_entry.value().iter() {
-                for grant in permission_entry.value().values() {
-                    if grant.expires_at < now_instant {
-                        continue;
+        for (entries, effect) in [
+            (
+                &self.scoped_session_grants,
+                TemporaryPermissionGrantEffect::Allow,
+            ),
+            (
+                &self.scoped_session_denies,
+                TemporaryPermissionGrantEffect::Deny,
+            ),
+        ] {
+            for session_entry in entries.iter() {
+                for permission_entry in session_entry.value().iter() {
+                    for grant in permission_entry.value().values() {
+                        if grant.expires_at < now_instant {
+                            continue;
+                        }
+                        result.push(temporary_session_grant(
+                            TemporaryPermissionGrantScope::Session,
+                            effect,
+                            Some(session_entry.key().clone()),
+                            *permission_entry.key(),
+                            grant,
+                            now_instant,
+                            now_utc,
+                        ));
                     }
-                    result.push(temporary_session_grant(
-                        TemporaryPermissionGrantScope::Session,
-                        TemporaryPermissionGrantEffect::Allow,
-                        Some(session_entry.key().clone()),
-                        *permission_entry.key(),
-                        grant,
-                        now_instant,
-                        now_utc,
-                    ));
                 }
             }
         }
 
-        for session_entry in self.scoped_session_denies.iter() {
-            for permission_entry in session_entry.value().iter() {
-                for grant in permission_entry.value().values() {
-                    if grant.expires_at < now_instant {
-                        continue;
+        for (entries, effect) in [
+            (
+                &self.typed_scoped_session_grants,
+                TemporaryPermissionGrantEffect::Allow,
+            ),
+            (
+                &self.typed_scoped_session_denies,
+                TemporaryPermissionGrantEffect::Deny,
+            ),
+        ] {
+            for session_entry in entries.iter() {
+                for permission_entry in session_entry.value().iter() {
+                    for grant in permission_entry.value().values() {
+                        if grant.expires_at < now_instant {
+                            continue;
+                        }
+                        result.push(temporary_typed_session_grant(
+                            effect,
+                            session_entry.key().clone(),
+                            *permission_entry.key(),
+                            grant,
+                            now_instant,
+                            now_utc,
+                        ));
                     }
-                    result.push(temporary_session_grant(
-                        TemporaryPermissionGrantScope::Session,
-                        TemporaryPermissionGrantEffect::Deny,
-                        Some(session_entry.key().clone()),
-                        *permission_entry.key(),
-                        grant,
-                        now_instant,
-                        now_utc,
-                    ));
-                }
-            }
-        }
-
-        for session_entry in self.typed_scoped_session_grants.iter() {
-            for permission_entry in session_entry.value().iter() {
-                for grant in permission_entry.value().values() {
-                    if grant.expires_at < now_instant {
-                        continue;
-                    }
-                    result.push(temporary_typed_session_grant(
-                        TemporaryPermissionGrantEffect::Allow,
-                        session_entry.key().clone(),
-                        *permission_entry.key(),
-                        grant,
-                        now_instant,
-                        now_utc,
-                    ));
-                }
-            }
-        }
-
-        for session_entry in self.typed_scoped_session_denies.iter() {
-            for permission_entry in session_entry.value().iter() {
-                for grant in permission_entry.value().values() {
-                    if grant.expires_at < now_instant {
-                        continue;
-                    }
-                    result.push(temporary_typed_session_grant(
-                        TemporaryPermissionGrantEffect::Deny,
-                        session_entry.key().clone(),
-                        *permission_entry.key(),
-                        grant,
-                        now_instant,
-                        now_utc,
-                    ));
                 }
             }
         }
