@@ -266,7 +266,7 @@ impl SessionDiscoveryPort for SessionDiscoveryRouter {
                 let page = self.supervisor.list(ctx, request).await?;
                 // Publication may have narrowed/revoked the legacy route while
                 // its canonical reader was waiting. Do not return its old view.
-                require_absent_host_for_legacy_history(self.storage.as_ref(), ctx).await?;
+                require_current_user_supervisor(self.storage.as_ref(), ctx).await?;
                 Ok(page)
             }
         }
@@ -304,7 +304,7 @@ impl SessionDiscoveryPort for SessionDiscoveryRouter {
             None => {
                 require_legacy_supervisor(ctx)?;
                 let observation = self.supervisor.inspect(ctx, request).await?;
-                require_absent_host_for_legacy_history(self.storage.as_ref(), ctx).await?;
+                require_current_user_supervisor(self.storage.as_ref(), ctx).await?;
                 Ok(observation)
             }
         }
@@ -343,7 +343,7 @@ pub(super) async fn validate_original_caller(
     Ok(())
 }
 
-pub(super) async fn require_absent_host_for_legacy_history(
+pub(crate) async fn require_current_user_supervisor(
     storage: &dyn Storage,
     ctx: &ToolCtx,
 ) -> Result<(), ToolError> {
@@ -354,8 +354,7 @@ pub(super) async fn require_absent_host_for_legacy_history(
         .executing_supervisor_for(&caller.session_id)
         .ok_or_else(authority_required)?
         .supervisor_reference();
-    // The old private helper name is retained for its existing call sites;
-    // current Supervisor authority no longer borrows a finite Host scope.
+    // The current Supervisor never borrows a finite Host scope.
     storage
         .inspect_supervisor_current_user_scope(&reference)
         .await

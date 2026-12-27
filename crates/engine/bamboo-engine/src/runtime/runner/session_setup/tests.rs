@@ -1741,6 +1741,9 @@ fn supervisor_delegation_first_catalog_matches_provider_and_discovery_in_standar
             "vendor::Read",
             "default::Read",
             "vendor::session_control",
+            "vendor::personal_ledger",
+            "ledger",
+            "scheduler",
         ])
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
@@ -1776,6 +1779,20 @@ fn supervisor_delegation_first_catalog_matches_provider_and_discovery_in_standar
                 .collect();
         assert_eq!(names, provider);
         assert_eq!(names, discovery);
+        assert!(names.contains("personal_ledger"));
+        for disabled in ["personal_ledger", "ledger"] {
+            let config = crate::runtime::config::AgentLoopConfig {
+                disabled_tools: std::collections::BTreeSet::from([disabled.to_owned()]),
+                ..Default::default()
+            };
+            let allowed =
+                resolve_classified_tool_catalog_for_session(&config, tools.as_ref(), &supervisor);
+            assert!(!allowed
+                .iter()
+                .any(|tool| tool.execution_name() == "personal_ledger"));
+        }
+        let child = Session::new_child_of("child", &supervisor, "model", "worker");
+        assert!(!child.allows_model_tool_execution("personal_ledger"));
         assert!(
             super::tool_schemas::effective_guide_activation(&config, &supervisor)
                 .contains("SubAgent")
@@ -1812,7 +1829,7 @@ fn supervisor_delegation_contract_without_user_activation_or_disabled_tool_leak(
         assert!(subagent
             .function
             .description
-            .contains("Supervisor: delegate execution"));
+            .contains("For implementation, delegate execution"));
         let guide = super::prompt_setup::build_tool_guide_context(
             &config,
             &schemas,
@@ -2104,7 +2121,7 @@ fn default_delegation_prompts_use_the_compact_subagent_contract() {
     for required in [
         "runtime role",
         "cannot change the task or grant permission",
-        "delegation-first policy",
+        "delegation-first policy for implementation and external work",
         "overlapping writes",
         "rerun affected checks",
     ] {

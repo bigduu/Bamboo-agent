@@ -24,6 +24,9 @@ use bamboo_engine::project_context::{ProjectContextResolver, SessionProjectIdent
 use bamboo_memory::ledger_store::store::new_record_id;
 use bamboo_memory::ledger_store::{LedgerRecordDocument, LedgerStore, RecordFilter};
 
+mod personal;
+pub use personal::PersonalLedgerTool;
+
 #[cfg(test)]
 mod tests;
 

@@ -539,9 +539,16 @@ impl LLMProvider for Probe {
                                 Ok(LLMChunk::Done),
                             ])));
                         }
-                        let name = crate::schedule_app::log_monitor::TOOL_NAME;
-                        if calls.iter().any(|call| call.function.name == name) {
-                            assert!(tools.iter().any(|tool| tool.function.name == name));
+                        for name in [
+                            crate::schedule_app::log_monitor::TOOL_NAME,
+                            "personal_ledger",
+                        ] {
+                            if calls.iter().any(|call| call.function.name == name) {
+                                assert!(
+                                    tools.iter().any(|tool| tool.function.name == name),
+                                    "{name} must be callable"
+                                );
+                            }
                         }
                         if self.summary.is_some() {
                             return Ok(Box::pin(futures::stream::iter([
@@ -855,6 +862,121 @@ async fn load(state: &AppState, id: &str) -> Session {
     state.storage.load_session(id).await.unwrap().unwrap()
 }
 
+async fn supervisor_dispatch(f: &Fixture, call: ToolCall, input: &str) -> Message {
+    let id = call.id.clone();
+    *f.probe.parent_dispatch.lock().unwrap() = Some(vec![call]);
+    f.state
+        .session_messenger
+        .send(bamboo_domain::SessionMessageEnvelope::user_input(
+            &f.reference.session_id,
+            input,
+        ))
+        .await
+        .unwrap();
+    let message = tokio::time::timeout(WAIT, async {
+        loop {
+            let supervisor = load(&f.state, &f.reference.session_id).await;
+            if let Some(message) = supervisor
+                .messages
+                .into_iter()
+                .find(|message| message.tool_call_id.as_deref() == Some(id.as_str()))
+            {
+                break message;
+            }
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .expect("the canonical Supervisor must run and receive its tool result");
+    settled(&f.state, &f.reference.session_id).await;
+    message
+}
+
+fn supervisor_receipt(message: Message) -> Value {
+    assert_eq!(message.tool_success, Some(true), "{}", message.content);
+    serde_json::from_str(&message.content).unwrap()
+}
+
+#[tokio::test]
+async fn personal_ledger_supervisor_manages_a_followup_via_the_installed_scheduler() {
+    async fn run(f: &Fixture, id: &str, args: Value) -> Value {
+        let call = ToolCall {
+            id: id.into(),
+            tool_type: "function".into(),
+            function: FunctionCall {
+                name: "personal_ledger".into(),
+                arguments: args.to_string(),
+            },
+        };
+        supervisor_receipt(
+            supervisor_dispatch(f, call, "Help me track a personal follow-up.").await,
+        )
+    }
+
+    let f = Fixture::new_with_native_source(true).await;
+    let at = Utc::now() + chrono::Duration::hours(3);
+    let saved = run(
+        &f,
+        "remember",
+        json!({
+            "action":"create","title":"Confirm the reservation",
+            "waiting_for":"Hotel","remind_at":at,"due_at": at + chrono::Duration::hours(1)
+        }),
+    )
+    .await;
+    assert_eq!(saved["reminder_scheduled"], true, "{saved}");
+    let parent = load(&f.state, &f.reference.session_id).await;
+    let assistant = parent
+        .messages
+        .iter()
+        .find(|message| {
+            message
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| calls.iter().any(|call| call.id == "remember"))
+        })
+        .unwrap();
+    use sha2::{Digest, Sha256};
+    let key = json!(["assistant", assistant.id, "remember"]);
+    assert_eq!(
+        saved["item"]["id"],
+        format!("rec_{}", hex::encode(Sha256::digest(key.to_string())))
+    );
+    let schedule_id = saved["schedule_ids"][0].as_str().unwrap();
+    let schedule = f
+        .state
+        .schedule_store
+        .get_schedule(schedule_id)
+        .await
+        .unwrap();
+    assert!(schedule.enabled);
+    let task = schedule.run_config.task_message.unwrap();
+    assert!(task.contains(saved["item"]["id"].as_str().unwrap()));
+    assert!(!task.contains("Confirm the reservation"));
+
+    let list = run(&f, "check", json!({"action":"agenda","waiting_only":true})).await;
+    assert_eq!(list["items"][0], saved["item"]);
+    let done = run(
+        &f,
+        "finish",
+        json!({
+            "action":"complete","id":list["items"][0]["id"],
+            "expected_updated_at":list["items"][0]["updated_at"]
+        }),
+    )
+    .await;
+    assert_eq!(done["item"]["status"], "done");
+    assert_eq!(done["warnings"], json!([]));
+    assert!(f
+        .state
+        .schedule_store
+        .get_schedule(schedule_id)
+        .await
+        .is_none());
+    let remaining = run(&f, "after", json!({"action":"agenda"})).await;
+    assert_eq!(remaining["items"], json!([]));
+}
+
 pub(in crate::app_state) async fn exercise_supervisor_log_monitor() {
     use crate::tools::ToolSurface;
     use bamboo_agent_core::ToolExecutionContext;
@@ -872,38 +994,14 @@ pub(in crate::app_state) async fn exercise_supervisor_log_monitor() {
     }
 
     async fn from_model(f: &Fixture, id: &str, args: &Value) -> Message {
-        *f.probe.parent_dispatch.lock().unwrap() = Some(vec![tool_call(id, args)]);
-        f.state
-            .session_messenger
-            .send(bamboo_domain::SessionMessageEnvelope::user_input(
-                &f.reference.session_id,
-                "Manage the periodic service log check for this Project.",
-            ))
-            .await
-            .unwrap();
-        let message = tokio::time::timeout(WAIT, async {
-            loop {
-                let supervisor = load(&f.state, &f.reference.session_id).await;
-                if let Some(message) = supervisor
-                    .messages
-                    .into_iter()
-                    .find(|message| message.tool_call_id.as_deref() == Some(id))
-                {
-                    break message;
-                }
-                tokio::time::sleep(Duration::from_millis(40)).await;
-            }
-        })
+        supervisor_dispatch(
+            f,
+            tool_call(id, args),
+            "Manage the periodic service log check for this Project.",
+        )
         .await
-        .expect("the canonical Supervisor must run and receive its monitor result");
-        settled(&f.state, &f.reference.session_id).await;
-        message
     }
-
-    fn receipt(message: Message) -> Value {
-        assert_eq!(message.tool_success, Some(true), "{}", message.content);
-        serde_json::from_str(&message.content).unwrap()
-    }
+    let receipt = supervisor_receipt;
 
     let f = Fixture::new_with_native_source(true).await;
     let workspace = f.home.path().join("service");

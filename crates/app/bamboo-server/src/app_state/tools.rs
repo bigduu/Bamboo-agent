@@ -166,7 +166,11 @@ pub(super) fn build_base_tools(
     );
     let with_ledger: Arc<dyn ToolExecutor> = Arc::new(crate::tools::OverlayToolExecutor::new(
         with_memory,
-        ledger_tool,
+        ledger_tool.clone(),
+    ));
+    let with_ledger: Arc<dyn ToolExecutor> = Arc::new(crate::tools::OverlayToolExecutor::new(
+        with_ledger,
+        Arc::new(bamboo_server_tools::ledger::PersonalLedgerTool(ledger_tool)),
     ));
 
     let with_skills = crate::tools::assemble_legacy_skill_tools(
