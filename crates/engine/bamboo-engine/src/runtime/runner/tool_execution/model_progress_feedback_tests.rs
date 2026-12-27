@@ -25,6 +25,8 @@ struct ModelProgressProvider {
     calls: AtomicUsize,
     advisory_rounds: Mutex<Vec<usize>>,
     delivery_rounds: Mutex<Vec<usize>>,
+    commands: &'static [&'static str],
+    command_replies: Mutex<Vec<String>>,
     tool_name: &'static str,
     finish_after: usize,
     mixed_batch: bool,
@@ -40,6 +42,21 @@ impl LLMProvider for ModelProgressProvider {
         _: &str,
     ) -> Result<LLMStream, LLMError> {
         let round = self.calls.fetch_add(1, Ordering::SeqCst);
+        if !self.commands.is_empty() && round > 0 {
+            let result = messages
+                .iter()
+                .rev()
+                .find(|message| message.role == Role::Tool)
+                .unwrap();
+            assert_eq!(
+                result.tool_call_id.as_deref(),
+                Some(format!("model-progress-{}", round - 1).as_str())
+            );
+            self.command_replies
+                .lock()
+                .unwrap()
+                .push(result.content.clone());
+        }
         for (index, message) in messages.iter().enumerate() {
             if message.content.starts_with("[Runtime delivery checkpoint]") {
                 assert_eq!(messages[index - 1].role, Role::Tool);
@@ -74,7 +91,11 @@ impl LLMProvider for ModelProgressProvider {
             vec![Ok(LLMChunk::Token(FINAL_ANSWER.into())), Ok(LLMChunk::Done)]
         } else {
             let arguments = if self.tool_name == "exec_command" {
-                json!({"cmd":format!("check-{round}")})
+                let cmd = self
+                    .commands
+                    .get(round)
+                    .map_or_else(|| format!("check-{round}"), |cmd| (*cmd).to_owned());
+                json!({"cmd":cmd})
             } else if self.tool_name == "browser_eval" {
                 json!({
                     "code":"document.title",
@@ -126,7 +147,11 @@ impl ToolExecutor for UnchangedToolExecutor {
         if call.function.name == "exec_command" {
             return Ok(ToolResult::text(
                 true,
-                r#"{"status":"completed","exit_code":0,"output":""}"#,
+                if call.function.arguments.contains("gh pr view") {
+                    r#"{"status":"completed","exit_code":0,"output":"OPEN"}"#
+                } else {
+                    r#"{"status":"completed","exit_code":0,"output":""}"#
+                },
             ));
         }
         Ok(ToolResult::text(true, "unchanged raw evidence"))
@@ -152,9 +177,20 @@ async fn run_model_feedback(
     finish_after: usize,
     mixed_batch: bool,
 ) -> (Session, Arc<ModelProgressProvider>, usize, Vec<AgentEvent>) {
+    run_scripted_feedback(tool_name, finish_after, mixed_batch, &[]).await
+}
+
+async fn run_scripted_feedback(
+    tool_name: &'static str,
+    finish_after: usize,
+    mixed_batch: bool,
+    commands: &'static [&'static str],
+) -> (Session, Arc<ModelProgressProvider>, usize, Vec<AgentEvent>) {
     let mut session = Session::new("model-progress-contract", "model");
     let provider = Arc::new(ModelProgressProvider {
         calls: AtomicUsize::new(0),
+        commands,
+        command_replies: Mutex::new(Vec::new()),
         advisory_rounds: Mutex::new(Vec::new()),
         delivery_rounds: Mutex::new(Vec::new()),
         tool_name,
@@ -245,6 +281,31 @@ fn assert_tool_results(session: &Session, accepted: usize) {
         total += 1;
     }
     assert!(total >= accepted);
+}
+
+#[tokio::test]
+async fn request_after_interleaved_status_checks_includes_the_target_delta() {
+    const A: &str = "gh pr view 7 --json state";
+    const B: &str = "gh pr view 8 --json state";
+    let commands = &[A, B, A, B, A];
+    let (session, provider, tools, events) =
+        run_scripted_feedback("exec_command", commands.len(), false, commands).await;
+    assert_no_new_progress_question(&session, &events);
+    assert_eq!(tools, commands.len());
+    let replies = provider.command_replies.lock().unwrap();
+    assert_eq!(replies.len(), commands.len());
+    for (round, reply) in replies.iter().enumerate() {
+        let result: serde_json::Value = serde_json::from_str(reply).unwrap();
+        assert_eq!(result["output"], "OPEN");
+        assert!(result.get("stalled").is_none());
+        if round < 2 {
+            assert!(result.get("unchanged").is_none());
+        } else {
+            assert_eq!(result["unchanged"], true);
+            chrono::DateTime::parse_from_rfc3339(result["observed_at"].as_str().unwrap()).unwrap();
+        }
+    }
+    assert_eq!(session.messages.last().unwrap().content, FINAL_ANSWER);
 }
 
 #[tokio::test]

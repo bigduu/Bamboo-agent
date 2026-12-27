@@ -5,11 +5,17 @@ use bamboo_agent_core::tools::{parse_tool_args, ToolCall};
 use bamboo_domain::Session;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
 
 type Fingerprint = [u8; 32];
+const RECENT_COMMANDS: usize = 32;
+const RESULT_FIELDS: [&str; 3] = ["exit_code", "output", "error"];
+type CommandResult = [Fingerprint; RESULT_FIELDS.len()];
+
 #[derive(Debug, Default, Clone)]
 pub(super) struct Guard {
     last: Option<(Fingerprint, Fingerprint)>,
+    commands: VecDeque<(Fingerprint, CommandResult)>,
     repetitions: u32,
     polls: u32,
     empty: u32,
@@ -73,6 +79,37 @@ impl Guard {
         };
         self.last = Some(pair)
     }
+
+    /// A previous result for this target can inform the next request even if
+    /// other checks intervened. Only consecutive samples count toward a stall.
+    fn command_changes(
+        &mut self,
+        target: Fingerprint,
+        response: &Value,
+    ) -> Option<Vec<&'static str>> {
+        let fields: CommandResult =
+            RESULT_FIELDS.map(|name| Sha256::digest(response[name].to_string()).into());
+        self.sample(target, fields.as_flattened());
+
+        let prior = self
+            .commands
+            .iter()
+            .position(|(key, _)| *key == target)
+            .and_then(|index| self.commands.remove(index));
+        if self.commands.len() == RECENT_COMMANDS {
+            self.commands.pop_front();
+        }
+        self.commands.push_back((target, fields));
+        let (_, previous) = prior?;
+        Some(
+            RESULT_FIELDS
+                .into_iter()
+                .enumerate()
+                .filter_map(|(index, name)| (fields[index] != previous[index]).then_some(name))
+                .collect(),
+        )
+    }
+
     pub(super) fn observe(
         &mut self,
         session: &mut Session,
@@ -95,6 +132,7 @@ impl Guard {
             self.polls = self.polls.saturating_add(1);
             self.empty = self.empty.saturating_add(u32::from(empty));
         }
+        let observed_at = chrono::Utc::now();
         let before = self.repetitions;
         let mut observed = false;
         if let (Some(k), Ok(result)) = (key(call, name), &mut outcome.result) {
@@ -106,21 +144,19 @@ impl Guard {
                             && response["status"] != "running"
                             && response.get("output_omitted_bytes").is_none_or(|v| v == 0)
                         {
-                            let data = json!([
-                                response["exit_code"],
-                                response["output"],
-                                response["error"]
-                            ]);
-                            self.sample(k, data.to_string().as_bytes());
-                            observed = true;
-                            if self.repetitions >= 2 {
-                                response["unchanged"] = json!(true);
+                            if let Some(changed) = self.command_changes(k, &response) {
+                                response["observed_at"] = json!(observed_at);
+                                response["unchanged"] = json!(changed.is_empty());
+                                if !changed.is_empty() {
+                                    response["changed_fields"] = json!(changed);
+                                }
                                 if self.repetitions >= 3 {
                                     response["stalled"] = json!(true);
-                                    response["next_action"]=json!("Change strategy, wait for a condition, or report the blocker before retrying.");
+                                    response["next_action"] = json!("Change strategy, wait for a condition, or report the blocker before retrying.");
                                 }
                                 result.result = response.to_string();
                             }
+                            observed = true;
                         }
                     }
                 } else {
@@ -142,7 +178,7 @@ impl Guard {
                     "empty_poll_ratio":f64::from(self.empty)/f64::from(self.polls.max(1)),
                     "polls":self.polls,
                     "empty_polls":self.empty,
-                    "observed_at":chrono::Utc::now()
+                    "observed_at": observed_at
                 })
                 .to_string(),
             );
@@ -155,29 +191,133 @@ mod tests {
     fn command(cmd: &str) -> ToolCall {
         serde_json::from_value(json!({"id":"1","type":"function","function":{"name":"exec_command","arguments":json!({"cmd":cmd}).to_string()}})).unwrap()
     }
+    fn observe(
+        history: &mut Guard,
+        session: &mut Session,
+        cmd: &ToolCall,
+        response: Value,
+    ) -> Value {
+        let mut outcome = ToolExecutionOutcome {
+            output_cap: Some(None),
+            permission_replay_origin: None,
+            portable_tool: None,
+            post_tool_hook_eligible: true,
+            needs_human: None,
+            managed_running_violation: false,
+            rejected_before_dispatch: false,
+            tool_duration: std::time::Duration::ZERO,
+            result: Ok(bamboo_agent_core::ToolResult::text(
+                true,
+                response.to_string(),
+            )),
+        };
+        history.observe(session, cmd, Some("exec_command"), &mut outcome);
+        serde_json::from_str(&outcome.result.unwrap().result).unwrap()
+    }
+
+    #[test]
+    fn interleaved_results_compare_with_the_previous_complete_read_of_each_target() {
+        let mut history = Guard::default();
+        let mut session = Session::new("caller", "m");
+        let a = command("gh pr view 7 --json state");
+        let b = command("gh pr view 8 --json state");
+        let first = json!({"status":"exited","exit_code":0,"output":"OPEN","wall_time_seconds":1});
+        let mut read =
+            |call: &ToolCall, response: Value| observe(&mut history, &mut session, call, response);
+        assert_eq!(read(&a, first.clone()), first);
+        assert_eq!(read(&b, first.clone()), first);
+
+        let mut later = first.clone();
+        later["wall_time_seconds"] = json!(2);
+        let same = read(&a, later);
+        assert_eq!(same["unchanged"], true);
+        assert_eq!(same["wall_time_seconds"], 2);
+        assert_eq!(same["output"], "OPEN");
+        assert!(same.get("stalled").is_none());
+        assert!(same.get("changed_fields").is_none());
+        chrono::DateTime::parse_from_rfc3339(same["observed_at"].as_str().unwrap()).unwrap();
+
+        let changed = read(
+            &b,
+            json!({"status":"exited","exit_code":0,"output":"MERGED"}),
+        );
+        assert_eq!(changed["unchanged"], false);
+        assert_eq!(changed["changed_fields"], json!(["output"]));
+        assert_eq!(changed["output"], "MERGED");
+        let unchanged = read(&a, first.clone());
+        assert_eq!(unchanged["unchanged"], true);
+        assert!(unchanged.get("stalled").is_none());
+        let error = read(
+            &b,
+            json!({"status":"exited","exit_code":1,"output":"MERGED","error":"failed"}),
+        );
+        assert_eq!(error["changed_fields"], json!(["exit_code", "error"]));
+        assert_eq!(history.repetitions, 1);
+        assert_eq!(
+            observe(&mut Guard::default(), &mut session, &a, first.clone()),
+            first
+        );
+    }
+
+    #[test]
+    fn running_and_incomplete_results_cannot_replace_a_complete_observation() {
+        let mut history = Guard::default();
+        let mut session = Session::new("caller", "m");
+        let cmd = command("gh pr checks 7");
+        let finished = json!({"status":"exited","exit_code":0,"output":"green"});
+        assert_eq!(
+            observe(&mut history, &mut session, &cmd, finished.clone()),
+            finished
+        );
+        for partial in [
+            json!({"status":"running","exit_code":0,"output":"green"}),
+            json!({"status":"exited","exit_code":0,"output":"gr","output_omitted_bytes":3}),
+            json!({"status":"exited","output":"green"}),
+        ] {
+            assert_eq!(
+                observe(&mut history, &mut session, &cmd, partial.clone()),
+                partial
+            );
+        }
+        let next = observe(&mut history, &mut session, &cmd, finished);
+        assert_eq!(next["unchanged"], true);
+        assert!(next.get("stalled").is_none());
+    }
+
+    #[test]
+    fn recent_command_results_evict_the_least_recently_observed_target() {
+        let mut history = Guard::default();
+        let mut session = Session::new("caller", "m");
+        let mut check = |id| {
+            let cmd = command(&format!("gh pr view {id} --json state"));
+            observe(
+                &mut history,
+                &mut session,
+                &cmd,
+                json!({"status":"exited","exit_code":0,"output":"OPEN"}),
+            )
+        };
+        for i in 1..=32 {
+            assert!(check(i).get("unchanged").is_none());
+        }
+        assert_eq!(check(1)["unchanged"], true);
+        assert!(check(33).get("unchanged").is_none());
+        assert_eq!(check(1)["unchanged"], true);
+        assert!(check(2).get("unchanged").is_none());
+    }
+
     #[test]
     fn three_identical_finished_reads_stall_but_a_new_target_is_allowed() {
         let mut guard = Guard::default();
         let mut session = Session::new("caller", "m");
         let cmd = command("gh pr view 7 --json state");
         for i in 1..=3 {
-            let mut outcome = ToolExecutionOutcome {
-                output_cap: Some(None),
-                permission_replay_origin: None,
-                portable_tool: None,
-                post_tool_hook_eligible: true,
-                needs_human: None,
-                managed_running_violation: false,
-                rejected_before_dispatch: false,
-                tool_duration: std::time::Duration::ZERO,
-                result: Ok(bamboo_agent_core::ToolResult::text(
-                    true,
-                    json!({"status":"exited","exit_code":0,"output":"OPEN","wall_time_seconds":i})
-                        .to_string(),
-                )),
-            };
-            guard.observe(&mut session, &cmd, Some("exec_command"), &mut outcome);
-            let result: Value = serde_json::from_str(&outcome.result.unwrap().result).unwrap();
+            let result = observe(
+                &mut guard,
+                &mut session,
+                &cmd,
+                json!({"status":"exited","exit_code":0,"output":"OPEN","wall_time_seconds":i}),
+            );
             assert_eq!(result["unchanged"] == true, i >= 2);
             assert_eq!(result["stalled"] == true, i >= 3);
         }
