@@ -630,11 +630,6 @@ impl Patrol {
                 return Ok(report(&cp, Status::Resolved));
             }
         }
-        if let Some(wait) = &observation.expected_wait {
-            if wait.until_ms > now {
-                cp.next_check_ms = cp.next_check_ms.min(wait.until_ms);
-            }
-        }
         if retried_settlement
             && cp
                 .incident
@@ -909,6 +904,9 @@ impl Patrol {
                 return Some(Reason::EvidenceUnknown);
             }
             if now < wait.until_ms {
+                // The same observation may resolve a previous incident. Keep
+                // the new wait's deadline even when recovery returns early.
+                cp.next_check_ms = cp.next_check_ms.min(wait.until_ms);
                 return None;
             }
             return Some(Reason::WaitExpired);

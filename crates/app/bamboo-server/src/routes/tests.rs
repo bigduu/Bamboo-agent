@@ -2968,7 +2968,16 @@ async fn access_verify_unsupported_plaintext_never_issues_cookie_or_resets_count
     let data_dir = tempdir().unwrap();
     let state = web::Data::new(AppState::new(data_dir.path().to_path_buf()).await.unwrap());
     state.config.write().await.access_control = Some(password_access_control());
-    let app = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
+    // Both listeners share the same per-IP guard.
+    let https = test::init_service(map_config(
+        App::new()
+            .app_data(state.clone())
+            .configure(configure_routes)
+            .into_factory(),
+        password_test_https_config,
+    ))
+    .await;
+    let http = test::init_service(App::new().app_data(state).configure(configure_routes)).await;
     let request = |password: &str| {
         test::TestRequest::post()
             .uri("/api/v1/bamboo/access/verify")
@@ -2981,21 +2990,32 @@ async fn access_verify_unsupported_plaintext_never_issues_cookie_or_resets_count
     };
     for _ in 0..3 {
         assert_eq!(
-            test::call_service(&app, request("wrong")).await.status(),
+            test::call_service(&https, request("wrong")).await.status(),
             StatusCode::UNAUTHORIZED
         );
     }
-    let denied = test::call_service(&app, request("secret")).await;
-    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
-    assert!(!denied.headers().contains_key(header::SET_COOKIE));
+
+    let wrong = test::call_service(&http, request("wrong")).await;
+    let correct = test::call_service(&http, request("secret")).await;
+    for denied in [&wrong, &correct] {
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert!(!denied.headers().contains_key(header::SET_COOKIE));
+    }
+    assert_eq!(test::read_body(wrong).await, test::read_body(correct).await);
+
+    // Neither plaintext request may increment or reset the three failures.
     for _ in 0..2 {
         assert_eq!(
-            test::call_service(&app, request("wrong")).await.status(),
+            test::call_service(&https, request("wrong")).await.status(),
             StatusCode::UNAUTHORIZED
         );
     }
+    let blocked = test::call_service(&http, request("secret")).await;
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!(blocked.headers().contains_key(header::RETRY_AFTER));
+    assert!(!blocked.headers().contains_key(header::SET_COOKIE));
     assert_eq!(
-        test::call_service(&app, request("wrong")).await.status(),
+        test::call_service(&https, request("secret")).await.status(),
         StatusCode::TOO_MANY_REQUESTS
     );
 }

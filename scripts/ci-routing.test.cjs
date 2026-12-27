@@ -775,3 +775,24 @@ test("Bamboo Review accepts PR comment requests and manual dispatches only", () 
   assert.equal(route("issue_comment", { number: 42 }), null);
   assert.equal(route("issue_comment", pr, { body: "Looks good" }), null);
 });
+
+test("runner sharing expires stale PRs and ignores unrelated workflow activity", () => {
+  const { shardLimit } = require("./ci-shard-limit.cjs");
+  const now = Date.parse("2026-09-01T00:00:00Z");
+  const repo = "owner/project";
+  const active = {
+    repository: { full_name: repo }, event: "pull_request", status: "queued",
+    created_at: new Date(now - 120_000).toISOString(),
+    pull_requests: [{ number: 2, base: { ref: "dev" } }],
+  };
+  const noise = [
+    { ...active, created_at: new Date(now - 120_001).toISOString() },
+    { ...active, created_at: new Date(now + 1).toISOString() },
+    { ...active, event: "workflow_dispatch" },
+    { ...active, repository: { full_name: "another/project" } },
+    { ...active, pull_requests: [{ number: 3, base: { ref: "main" } }] },
+    { ...active, pull_requests: [{ number: 4, state: "closed", base: { ref: "dev" } }] },
+  ];
+  assert.equal(shardLimit(noise, 1, repo, now), 19);
+  assert.equal(shardLimit([...noise, active, active], 1, repo, now), 14);
+});
