@@ -851,13 +851,6 @@ async fn run_session(
         }
     }
 
-    if let Some(discovery) = discovery {
-        let budget = admission_deadline.map_or(Duration::from_secs(10), |d| {
-            d.remaining().min(Duration::from_secs(10))
-        });
-        discovery.start_plugins(&state, budget).await;
-    }
-
     match output {
         OutputMode::StreamJson => println!(
             "{}",
@@ -870,6 +863,14 @@ async fn run_session(
         OutputMode::Text => eprintln!("▶ session {session_id}"),
         OutputMode::Json | OutputMode::Protocol => {}
     }
+    // Only an admitted, started session can initiate the default metadata check.
+    if let Some(discovery) = discovery {
+        let budget = admission_deadline.map_or(Duration::from_secs(10), |d| {
+            d.remaining().min(Duration::from_secs(10))
+        });
+        discovery.start_plugins(&state, budget).await;
+    }
+
     // Without input protection keep the ordinary execution-admission clock.
     let (run_deadline, _deadline_binding) = admission_clock.or_else(bind_clock).unzip();
     let invocation = state

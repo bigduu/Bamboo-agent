@@ -1,0 +1,90 @@
+{
+  "bamboo_sha256": "793b1cf1c8a071807bf2cca38e32c2b387c2548d3c672ce512326a7669752ba1",
+  "initial_nova_probe": {
+    "connect_result": "ready",
+    "error": "AssertionError: Nova MCP registration incomplete",
+    "first_request_ms": 36848
+  },
+  "tests": {
+    "jiandu": {
+      "after_startup": {
+        "bundles": 0,
+        "cached_bundles": 0,
+        "passive_setup_and_list": true,
+        "registrations": 0
+      },
+      "checked": {
+        "jiandu": "0.10.2",
+        "nova": "0.3.9"
+      },
+      "checks_completed_at_health": [],
+      "default_root_untouched": true,
+      "first_request_ms": 33861,
+      "health_ms": 2295,
+      "installation": {
+        "files_match_receipt": true,
+        "package": "@bigduu/jiandu-plugin",
+        "registered_mcp": [],
+        "registry": "tencent",
+        "setup_state": "ready",
+        "sha256": "9cdb8fcac6db12415f37cbe5aeaa667aed7f433bd651fdc197da215f7a444d92",
+        "signed_by": "jiandu (bigduu official)",
+        "version": "0.10.2"
+      },
+      "installs": 1,
+      "marker_persisted": true,
+      "pass": true,
+      "post_remove": {
+        "http_status": 400,
+        "still_removed": true
+      },
+      "post_restart": {
+        "http_status": 400,
+        "still_removed": true
+      },
+      "session_reads": 2
+    },
+    "nova": {
+      "after_startup": {
+        "bundles": 0,
+        "cached_bundles": 0,
+        "passive_setup_and_list": true,
+        "registrations": 0
+      },
+      "aliases": 37,
+      "checked": {
+        "jiandu": "0.10.2",
+        "nova": "0.3.9"
+      },
+      "checks_completed_at_health": [],
+      "connect_result": "ready",
+      "development_app": "0.3.9",
+      "first_request_ms": 39198,
+      "health_ms": 2242,
+      "installation": {
+        "files_match_receipt": true,
+        "package": "@bigduu/nova",
+        "registered_mcp": [
+          "nova"
+        ],
+        "registry": "tencent",
+        "setup_state": "verified",
+        "sha256": "b984c996cee42389d6ac155e5f0978f3026c4bf97f620608737f34363986a64d",
+        "signed_by": "nova (bigduu official)",
+        "version": "0.3.9"
+      },
+      "installs": 1,
+      "pass": true,
+      "post_remove": {
+        "http_status": 404,
+        "still_removed": true
+      },
+      "post_restart": {
+        "http_status": 404,
+        "still_removed": true
+      },
+      "reconnect": true,
+      "timer_calls": 2
+    }
+  }
+}

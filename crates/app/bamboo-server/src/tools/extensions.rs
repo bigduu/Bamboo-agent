@@ -86,7 +86,7 @@ impl Tool for ManageMcp {
         "manage_mcp"
     }
     fn description(&self) -> &str {
-        "Manage this Bamboo Host's MCP servers on explicit user request. Add/import one server by id with command and args (stdio) or url (streamable HTTP). Check status for published tools. Never pass secrets. For 添加 MCP, npm, GitHub, JSON or authentication see bamboo-manual references/extensions.md."
+        "Manage this Bamboo Host's MCP servers on explicit user request. For Nova desktop (nova_desktop), connect id=nova to install the missing official connector on demand, then use published aliases. Add/import one server by id with command and args (stdio) or url (streamable HTTP). Check status for published tools. Never pass secrets. For 添加 MCP, npm, GitHub, JSON or authentication see bamboo-manual references/extensions.md."
     }
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","additionalProperties":false,"required":["action"],"properties":{
@@ -171,7 +171,14 @@ impl Tool for ManageMcp {
                 .refresh_tools(id)
                 .await
                 .map_err(|_| failed("Tool refresh failed. Check connection status"))?,
-            "add" | "update" | "remove" | "connect" | "disconnect" => {
+            "connect" => editor.connect(id).await.map_err(|error| match error {
+                AppError::NotFound(_) if id == "nova" => {
+                    failed("Nova is not configured. Check Settings → Plugins before retrying")
+                }
+                AppError::NotFound(_) => invalid("Check server id"),
+                _ => failed("MCP connection failed. Check status and Settings before retrying"),
+            })?,
+            "add" | "update" | "remove" | "disconnect" => {
                 let force = [id.to_owned()].into_iter().collect();
                 let set_enabled = args.get("enabled").is_some();
                 editor
@@ -246,7 +253,6 @@ fn change_server(
                 current.enabled = next.enabled;
             }
         }
-        "connect" => current.enabled = true,
         "disconnect" => current.enabled = false,
         "remove" => {
             mcp.servers.remove(index);

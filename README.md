@@ -91,24 +91,18 @@ The [native Bamboo desktop preview](https://github.com/bigduu/Bodhi-AI/tree/dev/
 
 ### CLI startup
 
-**Keep your Bamboo data directory between runs.** In a [separate release test](./docs/testing/test-groups.md#release-cli-startup), reusing an initialized profile cut the median time to send a task from 34.28 s to 7.88 s. Preparing a profile just for one command took 42.01 s including setup.
+**Median time to send the first task fell 73.9%, from 13.44 s to 3.51 s**, in a local test with DeepSeek V4.1 Flash and fresh profiles. Bamboo now checks plugin versions in the background after startup. A file task can run without installing Jiandu or Nova.
 
-On a fresh profile, the default CLI now checks for missing plugin versions while it initializes local state. We compared two local release builds with DeepSeek V4.1 Flash on a busy M1 Pro.
-
-| Fresh profile · default settings | Median time to send the task | Median time to exit | Strict passes |
+| Fresh profile · release builds | Median time to send the task | Median time to exit | Strict passes |
 | --- | ---: | ---: | ---: |
-| Before · `a406e4d16` | 19.82 s | 33.12 s | 10/12 |
-| Parallel checks · `c00b55200` | 23.22 s | 39.23 s | 10/12 |
+| Before · `40433745e` | 13.44 s | 19.80 s | 12/12 |
+| On demand · `875653f07` | **3.51 s** | **9.79 s** | 12/12 |
 
-Both builds timed out on the same two inputs. The medians cover the ten completed pairs. The task clock stops when the local gateway receives the task, before the model answers. Comparing each input separately, parallel checks sent the task sooner in 6/10 pairs, with a median saving of 0.15 s. **We found no consistent speedup.**
+On a busy M1 Pro, we ran both builds on the same 12 inputs and alternated which build ran first. The new default sent the task earlier in 12/12 pairs, with a median paired saving of 9.46 s. This clock stops when the local gateway receives the task, before the model answers.
 
-If your first turn needs neither Jiandu nor Nova, you can let both install in the background. A short process can exit before installation finishes.
+**First use still includes installation.** In separate tests with empty caches, the first memory write took 33.86 s and the first Nova connection took 39.20 s with Nova.app already available. For preinstallation or offline use, see [plugin settings](./docs/guides/PLUGINS.md#choose-a-startup-policy).
 
-```sh
-BAMBOO_PLUGIN_STARTUP=background bamboo -p "Read README.md and list the test commands."
-```
-
-[All 24 launches](./docs/benchmarks/deepseek-2026-12-26/comparison.csv) · [Timing, timeouts and reproduction](./docs/testing/test-groups.md#default-cli-startup-comparison)
+[All 24 launches](./docs/benchmarks/deepseek-2026-12-27/comparison.csv) · [Method and reproduction](./docs/testing/test-groups.md#default-cli-startup-comparison) · [First-use checks](./docs/testing/test-groups.md#first-use-of-each-plugin)
 
 ### When to delegate
 
@@ -153,9 +147,9 @@ Can Bamboo find a project decision from a previous session? Bamboo uses [Jiandu]
 | LongMemEval-S · All labeled sessions in top 3 | 51.7% (243/470) | **73.4% (345/470)** |
 | LoCoMo · All labeled turns in top 3 | 39.5% (606/1,533) | 39.5% (606/1,533) |
 
-These scores measure Jiandu’s ability to find sources. Bamboo automatically installs the signed Jiandu and Nova [plugins](./docs/guides/PLUGINS.md) from npm on supported systems. See [Jiandu’s benchmark](https://github.com/bigduu/Jiandu#memory-benchmarks) for exclusions and reproduction steps.
+These scores measure Jiandu’s ability to find sources. On supported hosts, the first explicit memory request installs the signed [Jiandu plugin](./docs/guides/PLUGINS.md#jiandu-and-nova-on-demand) from npm if needed. See [Jiandu’s benchmark](https://github.com/bigduu/Jiandu#memory-benchmarks) for exclusions and reproduction steps.
 
-When [Nova](./docs/guides/PLUGINS.md#automatic-installation-of-jiandu-and-nova) is connected, Bamboo gives the model its desktop guidance. For “click Start, then Finish”, the model can plan by label and verify each screen before acting again. In supervised terminal sessions, Nova Live can use local MiniLM for simple requests and stream multi-step plans from Bamboo.
+When [Nova](./docs/guides/PLUGINS.md#jiandu-and-nova-on-demand) is connected, Bamboo gives the model its desktop guidance. For “click Start, then Finish”, the model can plan by label and verify each screen before acting again. In supervised terminal sessions, Nova Live can use local MiniLM for simple requests and stream multi-step plans from Bamboo.
 
 The native `memory` tool accepts optional `aliases` on a single `query` call. For example, a host searching for `极光` can include `"aliases": ["aurora"]`. Bamboo searches both terms without saving the alias or translating future queries. To refresh a pre-0.7 index, run `rebuild` in the authorized scope.
 

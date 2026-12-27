@@ -1,6 +1,6 @@
 use super::*;
 
-fn release(id: &'static str) -> Release {
+pub(super) fn release(id: &'static str) -> Release {
     Release {
         distribution: None,
         id,
@@ -75,7 +75,7 @@ fn desktop_legacy_defaults_allow_only_the_selected_signed_mirror() {
     }
 }
 
-async fn isolated_state(root: &std::path::Path) -> web::Data<AppState> {
+pub(super) async fn isolated_state(root: &std::path::Path) -> web::Data<AppState> {
     let mut state = AppState::new(root.join("home")).await.unwrap();
     state.wait_for_boot_reconcile_services().await;
     state.stop_config_watcher_for_test();
@@ -242,11 +242,19 @@ async fn disabled_mcp_untracked_directory_and_shutdown_skip_before_download() {
 }
 
 #[test]
-fn skipping_headless_first_install_wait_requires_an_explicit_opt_in() {
-    assert!(headless_readiness(None).is_some());
-    assert!(headless_readiness(Some("")).is_some());
-    assert!(headless_readiness(Some("unknown")).is_some());
-    assert!(headless_readiness(Some("background")).is_none());
+fn automatic_installation_requires_an_explicit_opt_in() {
+    for mode in [None, Some(""), Some("unknown"), Some("on-demand")] {
+        assert_eq!(Startup::parse(mode, None), Startup::OnDemand);
+    }
+    assert_eq!(Startup::parse(Some("eager"), None), Startup::Eager);
+    assert_eq!(
+        Startup::parse(Some("BACKGROUND"), None),
+        Startup::Background
+    );
+    assert_eq!(Startup::parse(Some("offline"), None), Startup::Offline);
+    for mode in [None, Some("background"), Some("eager")] {
+        assert_eq!(Startup::parse(mode, Some("YES")), Startup::Offline);
+    }
 }
 
 #[tokio::test]
@@ -367,7 +375,7 @@ async fn headless_waits_for_first_install_but_not_a_siblings_refresh() {
         .unwrap();
 
     assert_skips_early_lookup(&state.app_data_dir).await;
-    let ready = headless_readiness(None).unwrap();
+    let ready = TaskTracker::new();
     let jiandu = ready.token();
     let nova = ready.token();
     ready.close();

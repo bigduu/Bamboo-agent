@@ -1,6 +1,6 @@
 use actix_web::{web, HttpResponse, Responder};
 
-use crate::app_state::AppState;
+use crate::app_state::{AppState, McpEditor};
 
 use super::super::mutation_error_response;
 
@@ -11,27 +11,23 @@ use super::super::mutation_error_response;
 pub async fn connect_server(state: web::Data<AppState>, path: web::Path<String>) -> impl Responder {
     let server_id = path.into_inner();
 
-    let response_server_id = server_id.clone();
-    let force_restart = std::collections::BTreeSet::from([server_id.clone()]);
-    if let Err(error) = state
-        .update_legacy_mcp_config(force_restart, move |mcp| {
-            let Some(cfg) = mcp.servers.iter_mut().find(|server| server.id == server_id) else {
-                return Err(crate::error::AppError::NotFound(format!(
-                    "Server '{}'",
-                    server_id
-                )));
-            };
-            cfg.enabled = true;
-            Ok(())
-        })
-        .await
-    {
+    let editor = McpEditor::from(state.get_ref());
+    if let Err(error) = editor.connect(&server_id).await {
         return mutation_error_response(error);
     }
 
+    let snapshot = editor.mcp_manager.snapshot();
+    let info = snapshot.server_info(&server_id).unwrap_or_default();
+    let message = if info.status == bamboo_mcp::ServerStatus::Ready {
+        "Server connected"
+    } else {
+        "Server configured but not ready. Check MCP status"
+    };
     HttpResponse::Ok().json(serde_json::json!({
-        "message": "Server connected",
-        "server_id": response_server_id
+        "message": message,
+        "server_id": server_id,
+        "status": info.status,
+        "tool_count": info.tool_count
     }))
 }
 
