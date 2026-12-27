@@ -469,6 +469,20 @@ async fn overlapping_ca_rotation_keeps_the_authorized_reply_mailbox() {
     };
     let (rotate, ready) = tokio::sync::oneshot::channel();
     let mut rotate = Some(rotate);
+    let (retry, retry_ready) = tokio::sync::oneshot::channel();
+    let mut retry_ready = Some(retry_ready);
+    let wait_connections = |count| {
+        let server = Arc::clone(&server);
+        async move {
+            tokio::time::timeout(Duration::from_secs(4), async {
+                while server.active_connections() != count {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    };
     let responder = async {
         for question in ["old", "new"] {
             let msg = recv(&mut worker).await;
@@ -481,13 +495,8 @@ async fn overlapping_ca_rotation_keeps_the_authorized_reply_mailbox() {
                 rotate.take().unwrap().send(()).unwrap();
                 // A valid handshake with the expanded roots must not take over
                 // the old Ask's reply subscription while its answer is pending.
-                tokio::time::timeout(Duration::from_secs(4), async {
-                    while server.active_connections() < 3 {
-                        tokio::task::yield_now().await;
-                    }
-                })
-                .await
-                .unwrap();
+                retry_ready.take().unwrap().await.unwrap();
+                wait_connections(3).await;
                 assert!(
                     tokio::time::timeout(Duration::from_millis(250), worker.next_message())
                         .await
@@ -519,6 +528,14 @@ async fn overlapping_ca_rotation_keeps_the_authorized_reply_mailbox() {
         ask("old"),
         async {
             ready.await.unwrap();
+            // Cancel one rotation while the first reply is still pending.
+            // The next attempt must be able to acquire the same mailbox.
+            tokio::select! {
+                result = ask("cancelled") => panic!("unexpected completion: {result:?}"),
+                _ = wait_connections(3) => {}
+            }
+            wait_connections(2).await;
+            retry.send(()).unwrap();
             ask("new").await
         },
         responder
