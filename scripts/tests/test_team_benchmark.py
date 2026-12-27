@@ -100,17 +100,50 @@ emit(type="result",status="finished",result="RESULT=271,237,508",usage={"total_t
 
 
 class TeamBenchmark(unittest.TestCase):
-    def test_plugin_downloads_are_opt_in_and_first_launch_stays_cold(self):
-        with patch.dict(os.environ, BAMBOO_PLUGIN_NPM_MIRROR="tencent",
-                        BAMBOO_PLUGIN_CACHE_DIR="/ignored", BAMBOO_PLUGIN_OFFLINE="0"):
+    def test_shared_archives_do_not_change_installation_timing(self):
+        with patch.dict(os.environ, {
+            "BAMBOO_PLUGIN_NPM_MIRROR": "npmmirror",
+            "BAMBOO_PLUGIN_CACHE_DIR": "/shared",
+            "BAMBOO_PLUGIN_STARTUP": "eager",
+            "BAMBOO_PLUGIN_OFFLINE": "1",
+        }, clear=True):
+            transport = {"BAMBOO_PLUGIN_CACHE_DIR": "/shared",
+                         "BAMBOO_PLUGIN_NPM_MIRROR": "npmmirror"}
             self.assertEqual(bench.plugin_environment(), {"BAMBOO_PLUGIN_OFFLINE": "1"})
-            self.assertEqual(bench.plugin_environment(plugins=True), {})
+            self.assertEqual(bench.plugin_environment(plugins=True), transport)
+            self.assertEqual(bench.plugin_environment(plugins=True, cache_dir="/explicit"),
+                             {**transport, "BAMBOO_PLUGIN_CACHE_DIR": "/explicit"})
             self.assertEqual(bench.plugin_environment(plugins=True, background=True),
-                             {"BAMBOO_PLUGIN_STARTUP": "background"})
-            self.assertEqual(bench.plugin_environment(plugins=True, cache_dir="/shared"),
-                             {"BAMBOO_PLUGIN_CACHE_DIR": "/shared",
-                              "BAMBOO_PLUGIN_STARTUP": "eager",
-                              "BAMBOO_PLUGIN_NPM_MIRROR": "tencent"})
+                             {**transport, "BAMBOO_PLUGIN_STARTUP": "background"})
+            self.assertEqual(bench.plugin_environment(plugins=True, eager=True),
+                             {**transport, "BAMBOO_PLUGIN_STARTUP": "eager"})
+            self.assertEqual(bench.plugin_metadata(False),
+                             {"shared_plugin_cache": False, "plugin_mirror": None})
+
+    def test_cache_uses_runner_home_and_preserves_automatic_sources(self):
+        for platform, xdg, expected in (
+            ("darwin", "/other", "/parent/Library/Caches"),
+            ("linux", "/other", "/other"),
+            ("linux", "relative", "/parent/.cache"),
+        ):
+            with (
+                self.subTest(platform=platform, xdg=xdg),
+                patch.object(sys, "platform", platform),
+                patch.dict(os.environ, {"HOME": "/parent", "XDG_CACHE_HOME": xdg}, clear=True),
+            ):
+                self.assertEqual(bench.plugin_environment(plugins=True),
+                                 {"BAMBOO_PLUGIN_CACHE_DIR": expected + "/bamboo/benchmarks"})
+                self.assertEqual(bench.plugin_metadata(True),
+                                 {"shared_plugin_cache": True, "plugin_mirror": None})
+
+    def test_cache_opt_out_and_mirror_allowlist(self):
+        for root in ("", "relative"):
+            with patch.dict(os.environ, {"BAMBOO_PLUGIN_CACHE_DIR": root,
+                                         "BAMBOO_PLUGIN_NPM_MIRROR": "https://example.invalid"}):
+                self.assertEqual(bench.plugin_environment(plugins=True), {"BAMBOO_PLUGIN_CACHE_DIR": ""})
+                self.assertFalse(bench.plugin_metadata(True)["shared_plugin_cache"])
+        with patch.dict(os.environ, BAMBOO_PLUGIN_NPM_MIRROR="tencent"):
+            self.assertEqual(bench.plugin_metadata(True)["plugin_mirror"], "tencent")
 
     def test_launch_order_and_overlap_are_distinct(self):
         a, b = [dict(type="sub_agent_started", child_session_id=c) for c in "ab"]
@@ -464,6 +497,8 @@ class TeamBenchmark(unittest.TestCase):
                 self.assertNotIn("upstream-only", raw + run.stderr + run.stdout)
                 header, left, right, summary = map(json.loads, raw.splitlines())
                 self.assertFalse(header["plugins"])
+                self.assertFalse(header["shared_plugin_cache"])
+                self.assertIsNone(header["plugin_mirror"])
                 self.assertNotEqual(header["binaries"]["old"], header["binaries"]["new"])
                 self.assertEqual((left["tokens"], left["matched"], left["members"]), (12, 2, 2))
                 self.assertEqual(left["routes"], ["test"])
@@ -529,9 +564,12 @@ store(root/"session.json", messages=[
                 forward.join()
 
     @unittest.skipUnless(os.name == "posix", "POSIX CLI")
+    @patch.dict(os.environ, BAMBOO_PLUGIN_CACHE_DIR="/shared", BAMBOO_PLUGIN_NPM_MIRROR="npmmirror")
     def test_solo_requires_both_reads_and_scopes_background_to_the_child(self):
         source = FAKE.split("if not serial:")[0] + r'''
 assert os.getenv("BAMBOO_PLUGIN_STARTUP") == "background"
+assert os.getenv("BAMBOO_PLUGIN_CACHE_DIR") == "/shared"
+assert os.getenv("BAMBOO_PLUGIN_NPM_MIRROR") == "npmmirror"
 assert "BAMBOO_PLUGIN_OFFLINE" not in os.environ
 assert "禁止派出成员" in sys.argv[sys.argv.index("-p")+1]
 messages = []
