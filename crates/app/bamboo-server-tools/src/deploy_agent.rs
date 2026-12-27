@@ -48,6 +48,7 @@ pub struct Deployed {
 
 pub struct DeployAgentTool {
     broker_endpoint: String,
+    tls_ca_cert: Option<String>,
     broker_token: String,
     /// Path to the `bamboo` binary used for local subprocess deploys.
     bamboo_bin: PathBuf,
@@ -70,6 +71,7 @@ impl DeployAgentTool {
     ) -> Self {
         Self {
             broker_endpoint: broker_endpoint.into(),
+            tls_ca_cert: None,
             broker_token: broker_token.into(),
             bamboo_bin: bamboo_bin.into(),
             registry,
@@ -78,6 +80,11 @@ impl DeployAgentTool {
             child_port: None,
         }
     }
+    pub fn with_tls_ca_cert(mut self, path: Option<String>) -> Self {
+        self.tls_ca_cert = path;
+        self
+    }
+
     /// Production uses the actual Host store, never a worker-local Session.
     pub fn with_actor_store(mut self, store: Arc<SessionStoreV2>) -> Self {
         self.actor_store = Some(store);
@@ -650,6 +657,7 @@ impl DeployAgentTool {
                         std::env::temp_dir().join("bamboo-docker-agents").join(&id),
                         &broker_endpoint,
                         &self.broker_token,
+                        None,
                         &cfg,
                         echo,
                     );
@@ -686,11 +694,8 @@ impl DeployAgentTool {
             mcp_proxy: Some(bamboo_broker::ORCHESTRATOR_ID.to_string()),
             log_path: None,
             spec_json,
-            // No self-signed CA to trust: on-demand-deploy targets (local/docker/
-            // ssh via this tool) don't yet expose a per-deploy `--tls-ca-cert`
-            // param; `wss://` still works here against a CA-signed broker cert
-            // (or a self-signed one whose CA is already in the OS trust store).
-            tls_ca_cert: None,
+            // Never send a Host path to another machine or container.
+            tls_ca_cert: (env == "local").then(|| self.tls_ca_cert.clone()).flatten(),
         };
         let (actor, activation) = if let Some(store) = &self.actor_store {
             let caller = caller.ok_or_else(|| {

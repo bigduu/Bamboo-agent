@@ -1,0 +1,632 @@
+//! FSEvents can block in both watch and unwatch while fseventsd is busy.
+//! Cover registration with a snapshot, then check a bounded slice per tick.
+//! Only the registration worker touches native handles. Neither worker owns
+//! the store or event sink.
+
+use super::{project_for_resource_path, Events};
+use notify::{Event, EventHandler, EventKind};
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use walkdir::WalkDir;
+
+const INTERVAL: Duration = Duration::from_millis(500);
+
+type Stamp = (u64, u64, i64, i64, u64);
+
+fn stamp(meta: &std::fs::Metadata) -> Stamp {
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+        meta.len(),
+    )
+}
+
+// Native callbacks can start before watch() returns, or arrive long after
+// the last scan. Merge both sources until handoff. Suppress a delayed echo
+// only if the observed file identity still matches that exact scan.
+#[derive(Default)]
+struct Handoff {
+    live: bool,
+    observations: Live,
+    pending: BTreeSet<PathBuf>,
+    scanned: BTreeMap<PathBuf, Option<Stamp>>,
+}
+
+#[derive(Clone)]
+pub(super) struct Native {
+    root: PathBuf,
+    events: Events,
+    handoff: Arc<Mutex<Handoff>>,
+}
+
+impl Native {
+    fn new(root: &Path, events: Events) -> Self {
+        Self {
+            root: root.to_owned(),
+            events,
+            handoff: Arc::default(),
+        }
+    }
+
+    fn publish(
+        &self,
+        mut changed: BTreeSet<PathBuf>,
+        current: &mut BTreeMap<PathBuf, Stamp>,
+        bound: bool,
+    ) {
+        let mut state = self.handoff.lock().unwrap();
+        for path in &changed {
+            state
+                .scanned
+                .insert(path.clone(), current.get(path).copied());
+        }
+        // A callback for a path already reported by an earlier scan may
+        // arrive in this batch. A newer edit always survives this check.
+        for path in std::mem::take(&mut state.pending) {
+            if !state.echo(&path) {
+                changed.insert(path);
+            }
+        }
+        if bound {
+            state.scanned.clear();
+            let mut live = Live {
+                remaining: std::mem::take(current),
+                ..Default::default()
+            };
+            for path in &changed {
+                if project_for_resource_path(&self.root, path).is_some() {
+                    live.observe(path);
+                }
+            }
+            state.observations = live;
+            state.live = true;
+        }
+        if !changed.is_empty() {
+            let mut event = Event::new(EventKind::Any);
+            event.paths.extend(changed);
+            let _ = self.events.send(Ok(event));
+        }
+    }
+}
+
+impl Handoff {
+    fn echo(&mut self, path: &Path) -> bool {
+        let Some(previous) = self.scanned.remove(path) else {
+            return false;
+        };
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => previous == Some(stamp(&meta)),
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound && previous.is_none(),
+        }
+    }
+}
+
+// Share one observation per resource between FSEvents and a paced walk.
+// Moving entries between generations leaves only possible removals to check
+// at the end of the walk. No full snapshot copy or unbounded set difference.
+#[derive(Default)]
+struct Live {
+    remaining: BTreeMap<PathBuf, Stamp>,
+    visited: BTreeMap<PathBuf, Stamp>,
+}
+
+impl Live {
+    // Only a sweep advances its cursor. In particular, a delayed echo must
+    // not defer discovery of a subsequent deletion until the next pass.
+    fn visit(&mut self, path: &Path) -> bool {
+        let changed = self.observe(path);
+        if let Some((path, stamp)) = self.remaining.remove_entry(path) {
+            self.visited.insert(path, stamp);
+        }
+        changed
+    }
+
+    fn observe(&mut self, path: &Path) -> bool {
+        let entries = if self.visited.contains_key(path) {
+            &mut self.visited
+        } else {
+            &mut self.remaining
+        };
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return entries.remove(path).is_some();
+            }
+            // Preserve the previous observation across transient errors.
+            Err(_) => return false,
+        };
+        let now = stamp(&meta);
+        let old = entries.insert(path.to_owned(), now);
+        // Creating a file also changes its directory's ctime. Count the
+        // child once, while still noticing directory replacement/removal.
+        if meta.is_dir() {
+            old.map(|s| (s.0, s.1)) != Some((now.0, now.1))
+        } else {
+            old != Some(now)
+        }
+    }
+}
+
+// Bound work even for large artifact directories and unrelated files.
+// Resume the same iterator on the next tick, including during deletion checks.
+const STEPS_PER_TICK: usize = 64;
+
+struct Sweep {
+    entries: walkdir::IntoIter,
+    finished_walk: bool,
+}
+
+impl Sweep {
+    fn new(root: &Path) -> Self {
+        Self {
+            entries: WalkDir::new(root).follow_root_links(false).into_iter(),
+            finished_walk: false,
+        }
+    }
+
+    fn tick(&mut self, source: &Native) {
+        let mut event = Event::new(EventKind::Any);
+        for _ in 0..STEPS_PER_TICK {
+            let path = if self.finished_walk {
+                let mut state = source.handoff.lock().unwrap();
+                let live = &mut state.observations;
+                let Some(path) = live.remaining.keys().next().cloned() else {
+                    live.remaining = std::mem::take(&mut live.visited);
+                    *self = Self::new(&source.root);
+                    break;
+                };
+                path
+            } else {
+                let Some(entry) = self.entries.next() else {
+                    self.finished_walk = true;
+                    continue;
+                };
+                let Ok(entry) = entry else { continue };
+                if entry.depth() < 2 {
+                    continue;
+                }
+                if project_for_resource_path(&source.root, entry.path()).is_none() {
+                    if entry.file_type().is_dir() {
+                        self.entries.skip_current_dir();
+                    }
+                    continue;
+                }
+                entry.into_path()
+            };
+            // Re-read under the same lock as the callback, so an older
+            // directory entry can never overwrite a newer observation.
+            if source.handoff.lock().unwrap().observations.visit(&path) {
+                event.paths.push(path);
+            }
+        }
+        if !event.paths.is_empty() {
+            let _ = source.events.send(Ok(event));
+        }
+    }
+}
+
+impl EventHandler for Native {
+    fn handle_event(&mut self, mut event: notify::Result<Event>) {
+        if let Ok(event) = &mut event {
+            let mut state = self.handoff.lock().unwrap();
+            if !state.live {
+                state.pending.extend(event.paths.drain(..));
+                return;
+            }
+            event.paths.retain(|path| {
+                let live = &mut state.observations;
+                if project_for_resource_path(&self.root, path).is_none() || !live.observe(path) {
+                    return false;
+                }
+                // FSEvents can report only the child of a newly created
+                // namespace. Its parents are part of this same notification.
+                for parent in path.ancestors().skip(1) {
+                    if live.remaining.contains_key(parent)
+                        || live.visited.contains_key(parent)
+                        || project_for_resource_path(&self.root, parent).is_none()
+                    {
+                        break;
+                    }
+                    live.observe(parent);
+                }
+                true
+            });
+            if event.paths.is_empty() {
+                return;
+            }
+        }
+        let _ = self.events.send(event);
+    }
+}
+
+pub struct Registration {
+    _stop: mpsc::Sender<()>,
+}
+
+impl Registration {
+    pub(super) fn start<W: 'static>(
+        root: &Path,
+        events: Events,
+        register: impl Fn(&Path, Native) -> Result<W, String> + Send + 'static,
+    ) -> Result<Self, String> {
+        // Remember namespace names so removing a whole namespace before
+        // the first background scan is observable too. Never traverse the
+        // contents of a project on the startup thread.
+        let since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let namespaces = resources(root, 2).map(|(path, _)| path).collect();
+        let (stop, stopped) = mpsc::channel();
+        let (ready, pending) = mpsc::channel();
+        let dir = root.to_owned();
+        let source = Native::new(root, events);
+        let tx = source.clone();
+        std::thread::Builder::new()
+            .name("bamboo-project-watch".into())
+            .spawn(move || loop {
+                match register(&dir, tx.clone()) {
+                    Ok(_watcher) => {
+                        if ready.send(()).is_ok() {
+                            let _ = stopped.recv();
+                        }
+                        return;
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "Project watch unavailable, reconciling resources");
+                        if stopped.recv_timeout(Duration::from_secs(30))
+                            != Err(mpsc::RecvTimeoutError::Timeout)
+                        {
+                            return;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+
+        let dir = root.to_owned();
+        std::thread::Builder::new()
+            .name("bamboo-project-catch-up".into())
+            .spawn(move || {
+                reconcile(&dir, &source, &pending, since, namespaces);
+                let mut sweep = Sweep::new(&dir);
+                while pending.recv_timeout(INTERVAL) == Err(mpsc::RecvTimeoutError::Timeout)
+                    && !source.events.is_closed()
+                {
+                    sweep.tick(&source);
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(Self { _stop: stop })
+    }
+}
+
+fn resources(root: &Path, depth: usize) -> impl Iterator<Item = (PathBuf, std::fs::Metadata)> + '_ {
+    WalkDir::new(root)
+        .follow_root_links(false)
+        .max_depth(depth)
+        .into_iter()
+        .filter_entry(move |entry| {
+            entry.depth() < 2 || project_for_resource_path(root, entry.path()).is_some()
+        })
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            if entry.depth() < 2 {
+                return None;
+            }
+            let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
+            Some((entry.into_path(), metadata))
+        })
+}
+
+fn reconcile(
+    root: &Path,
+    source: &Native,
+    ready: &mpsc::Receiver<()>,
+    since: Duration,
+    mut namespaces: BTreeSet<PathBuf>,
+) {
+    let mut previous = None::<BTreeMap<_, _>>;
+    loop {
+        // Always compare once *after* registration so an edit between the
+        // last scan and the native subscription cannot fall into a gap.
+        let bound = match ready.recv_timeout(INTERVAL) {
+            Ok(()) => true,
+            Err(mpsc::RecvTimeoutError::Timeout) => false,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        };
+        if source.events.is_closed() {
+            return;
+        }
+        let mut changed = BTreeSet::new();
+        let mut current = BTreeMap::new();
+        for (path, meta) in resources(root, usize::MAX) {
+            if source.events.is_closed() {
+                return;
+            }
+            let ctime = (meta.ctime(), meta.ctime_nsec());
+            let stamp = stamp(&meta);
+            // ctime includes atomic replacements, including files whose
+            // mtime was preserved. A deletion changes its parent directory.
+            let updated = match &previous {
+                Some(old) => old.get(&path) != Some(&stamp),
+                None => ctime >= (since.as_secs() as i64, since.subsec_nanos() as i64),
+            };
+            if updated {
+                changed.insert(path.clone());
+            }
+            current.insert(path, stamp);
+        }
+        if let Some(old) = previous {
+            changed.extend(old.into_keys().filter(|p| !current.contains_key(p)));
+        } else {
+            changed.extend(
+                std::mem::take(&mut namespaces)
+                    .into_iter()
+                    .filter(|p| !current.contains_key(p)),
+            );
+        }
+        source.publish(changed, &mut current, bound);
+        if bound {
+            return;
+        }
+        previous = Some(current);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_state::project_watcher::ProjectResourceWatcher;
+    use bamboo_engine::events::AccountEventSink;
+    use bamboo_projects::ProjectStore;
+    use std::sync::Arc;
+
+    const DEADLINE: Duration = Duration::from_secs(5);
+
+    struct Handle(mpsc::Sender<()>);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    #[tokio::test]
+    async fn registered_watcher_recovers_without_a_callback_and_ignores_late_echoes() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(ProjectStore::open(temp.path()).unwrap());
+        let project = store.create("Project", None).unwrap();
+        let home = store.paths().project_home(&project.id);
+        let settings = home.join("settings.json");
+        std::fs::write(&settings, "{}").unwrap();
+        let sink = AccountEventSink::new(temp.path().join("events")).unwrap();
+        let mut updates = sink.subscribe();
+        let (started, entered) = mpsc::channel();
+        let _watcher = ProjectResourceWatcher::with_source(
+            store.clone(),
+            sink,
+            Duration::from_millis(120),
+            |root, events| {
+                Registration::start(root, events, move |_, native| {
+                    started.send(native).unwrap();
+                    Ok(())
+                })
+            },
+        )
+        .unwrap();
+        let mut native = entered.recv_timeout(DEADLINE).unwrap();
+        tokio::time::timeout(DEADLINE, async {
+            while !native.handoff.lock().unwrap().live {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        std::fs::write(&settings, "updated").unwrap();
+        tokio::time::timeout(Duration::from_secs(3), updates.recv())
+            .await
+            .expect("missing post-registration update")
+            .unwrap();
+        let echo = || Ok(Event::new(EventKind::Any).add_path(settings.clone()));
+        native.handle_event(echo());
+        native.handle_event(echo());
+        assert!(tokio::time::timeout(INTERVAL * 2, updates.recv())
+            .await
+            .is_err());
+        assert_eq!(
+            store.get(&project.id).unwrap().resource_revision,
+            project.resource_revision + 1
+        );
+
+        std::fs::write(&settings, "another edit").unwrap();
+        native.handle_event(echo());
+        tokio::time::timeout(Duration::from_secs(3), updates.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(tokio::time::timeout(INTERVAL * 2, updates.recv())
+            .await
+            .is_err());
+        assert_eq!(
+            store.get(&project.id).unwrap().resource_revision,
+            project.resource_revision + 2
+        );
+    }
+
+    #[tokio::test]
+    async fn stalled_registration_allows_resource_updates_and_shutdown() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(ProjectStore::open(temp.path()).unwrap());
+        let project = store.create("Project", None).unwrap();
+        let home = store.paths().project_home(&project.id);
+        let settings = home.join("settings.json");
+        std::fs::write(&settings, "{}").unwrap();
+        let sink = AccountEventSink::new(temp.path().join("events")).unwrap();
+        let mut updates = sink.subscribe();
+        let (started, entered) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let (closed, dropped) = mpsc::channel();
+        let watcher = ProjectResourceWatcher::with_source(
+            store.clone(),
+            sink,
+            Duration::from_millis(20),
+            |root, events| {
+                Registration::start(root, events, move |_, _| {
+                    started.send(()).unwrap();
+                    gate.recv_timeout(DEADLINE * 3).unwrap();
+                    Ok(Handle(closed.clone()))
+                })
+            },
+        )
+        .unwrap();
+        entered.recv_timeout(DEADLINE).unwrap();
+        // Entire namespace removed before the first fallback scan.
+        std::fs::remove_file(settings).unwrap();
+        tokio::time::timeout(DEADLINE, updates.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.get(&project.id).unwrap().resource_revision,
+            project.resource_revision + 1
+        );
+        let commands = home.join("commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        std::fs::write(commands.join("example.md"), "one").unwrap();
+        tokio::time::timeout(DEADLINE, updates.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            store.get(&project.id).unwrap().resource_revision,
+            project.resource_revision + 2
+        );
+
+        drop(watcher);
+        release.send(()).unwrap();
+        dropped.recv_timeout(DEADLINE).unwrap();
+    }
+
+    #[test]
+    fn overlapping_native_events_and_scans_publish_once_without_hiding_a_later_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("project-1");
+        std::fs::create_dir_all(&home).unwrap();
+        let path = home.join("settings.json");
+        std::fs::write(&path, "first").unwrap();
+        let current = BTreeMap::from([(path.clone(), stamp(&path.metadata().unwrap()))]);
+        let event = || Ok(Event::new(EventKind::Any).add_path(path.clone()));
+        for early in [true, false] {
+            let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let mut source = Native::new(dir.path(), events);
+            if early {
+                source.handle_event(event());
+            }
+            source.publish(BTreeSet::from([path.clone()]), &mut current.clone(), true);
+            if !early {
+                source.handle_event(event());
+            }
+            assert_eq!(rx.try_recv().unwrap().unwrap().paths, vec![path.clone()]);
+            assert!(rx.try_recv().is_err());
+        }
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut source = Native::new(dir.path(), events);
+        source.publish(BTreeSet::from([path.clone()]), &mut current.clone(), true);
+        rx.try_recv().unwrap().unwrap();
+        std::fs::write(&path, "second").unwrap();
+        source.handle_event(event());
+        assert_eq!(rx.try_recv().unwrap().unwrap().paths, vec![path]);
+    }
+
+    #[test]
+    fn native_child_then_sweep_reports_only_later_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("project-1");
+        let commands = home.join("commands");
+        let path = commands.join("independent.md");
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut source = Native::new(dir.path(), events);
+        source.publish(BTreeSet::new(), &mut BTreeMap::new(), true);
+        let mut sweep = Sweep::new(dir.path());
+        std::fs::create_dir_all(&commands).unwrap();
+        std::fs::write(&path, "first").unwrap();
+        let event = || Ok(Event::new(EventKind::Any).add_path(path.clone()));
+        source.handle_event(event());
+        assert_eq!(rx.try_recv().unwrap().unwrap().paths, vec![path.clone()]);
+        std::fs::write(home.join("project.json"), "ignore").unwrap();
+        std::fs::write(commands.join("edit.tmp"), "ignore").unwrap();
+        sweep.tick(&source);
+        assert!(rx.try_recv().is_err());
+
+        std::fs::write(&path, "replaced").unwrap();
+        sweep.tick(&source);
+        assert_eq!(rx.try_recv().unwrap().unwrap().paths, vec![path.clone()]);
+        source.handle_event(event());
+        std::fs::remove_file(&path).unwrap();
+        sweep.tick(&source);
+        assert_eq!(rx.try_recv().unwrap().unwrap().paths, vec![path.clone()]);
+        source.handle_event(event());
+        sweep.tick(&source);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn sweep_bounds_discovery_and_removals_and_resumes_across_ticks() {
+        let dir = tempfile::tempdir().unwrap();
+        let commands = dir.path().join("project-1/commands");
+        std::fs::create_dir_all(&commands).unwrap();
+        let count = STEPS_PER_TICK * 3;
+        for i in 0..count {
+            std::fs::write(commands.join(format!("{i}.md")), "test").unwrap();
+        }
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let source = Native::new(dir.path(), events);
+        source.publish(BTreeSet::new(), &mut BTreeMap::new(), true);
+        let mut sweep = Sweep::new(dir.path());
+        for deleting in [false, true] {
+            if deleting {
+                std::fs::remove_dir_all(&commands).unwrap();
+            }
+            let mut all = BTreeSet::new();
+            for _ in 0..4 {
+                sweep.tick(&source);
+                if let Ok(event) = rx.try_recv() {
+                    let paths = event.unwrap().paths;
+                    assert!(paths.len() <= STEPS_PER_TICK);
+                    for path in paths {
+                        assert!(all.insert(path));
+                    }
+                }
+                assert!(rx.try_recv().is_err());
+            }
+            assert_eq!(all.len(), count + 1);
+        }
+    }
+
+    #[test]
+    fn handoff_compares_the_last_gap_and_ignores_unrelated_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let home = root.join("project-1");
+        let path = home.join("settings.json");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(&path, "old").unwrap();
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (send, ready) = mpsc::channel();
+        let namespaces = resources(root, 2).map(|(p, _)| p).collect();
+        let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(home.join("project.json"), "ignore").unwrap();
+        std::fs::create_dir_all(home.join("state")).unwrap();
+        std::fs::write(home.join("state/cache"), "ignore").unwrap();
+        send.send(()).unwrap();
+        reconcile(root, &Native::new(root, events), &ready, since, namespaces);
+        assert_eq!(rx.try_recv().unwrap().unwrap().paths, vec![path]);
+        assert!(rx.try_recv().is_err());
+    }
+}

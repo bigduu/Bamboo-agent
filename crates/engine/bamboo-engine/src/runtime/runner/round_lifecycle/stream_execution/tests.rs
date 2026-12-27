@@ -30,6 +30,7 @@ use chrono::Utc;
 
 use super::super::PromptMemoryExposureFrame;
 
+mod child_notice;
 mod lesson_exposure;
 mod selected_root_prefix;
 mod task_snapshot_position;
@@ -1363,7 +1364,14 @@ async fn observation_progress_over_budget_advice_is_dropped_before_dispatch() {
 #[tokio::test]
 async fn team_reassessment_is_optional_and_never_persisted() {
     let _env_lock = isolate_prompt_safe_env_cache().await;
-    for (reserve, direct) in [(0, false), (0, true), (4096, true)] {
+    for (reserve, direct, batch_wait) in [
+        (0, false, false),
+        (0, true, false),
+        (4096, true, false),
+        (0, false, true),
+        (0, true, true),
+        (4096, true, true),
+    ] {
         let mut session = Session::new("team-budget", "test-model");
         session.add_message(Message::user("original request"));
         let original_messages = session.messages.clone();
@@ -1392,6 +1400,7 @@ async fn team_reassessment_is_optional_and_never_persisted() {
         config.team_recheck = crate::runtime::runner::session_setup::capabilities::reconsider_team(
             &session,
             &mut Default::default(),
+            &[],
         );
         let prepared_context = PreparedContext {
             messages: vec![Message::system("system"), session.messages[0].clone()],
@@ -1410,6 +1419,12 @@ async fn team_reassessment_is_optional_and_never_persisted() {
             &tools,
             "test-model",
         );
+        let marker = if batch_wait {
+            config.team_recheck = None;
+            "all unfinished children"
+        } else {
+            "[Team scheduling]"
+        };
         let llm = mock_llm(vec![LLMChunk::Done]);
         let llm_dyn: Arc<dyn LLMProvider> = llm.clone();
         let footprint = llm_dyn
@@ -1433,7 +1448,10 @@ async fn team_reassessment_is_optional_and_never_persisted() {
                 provider_name: None,
                 provider_type: None,
                 reasoning_effort: None,
-                output_limit_recovery: None,
+                output_limit_recovery: batch_wait.then_some(super::RoundRecoveryPolicy {
+                    child_batch_wait: true,
+                    ..Default::default()
+                }),
                 // Make the dispatch-fit and final-window limits identical.
                 budget: &TokenBudget::with_safety_margin(
                     baseline_usage.input_tokens + 128 + reserve,
@@ -1457,7 +1475,7 @@ async fn team_reassessment_is_optional_and_never_persisted() {
                 .lock()
                 .unwrap()
                 .iter()
-                .any(|message| message.content.contains("[Team scheduling]")),
+                .any(|message| message.content.contains(marker)),
             reserve > 0
         );
         assert_eq!(session.model_context_state, expected.model_context_state);
@@ -6909,6 +6927,99 @@ impl bamboo_agent_core::ToolExecutor for ScopedGuidance {
     fn tool_guidance_for(&self, exposed: &[&str]) -> Option<String> {
         exposed.contains(&"browser").then(|| self.0.to_owned())
     }
+}
+
+#[test]
+fn task_capabilities_only_move_for_a_current_root_plan_on_sticky_openai() {
+    use bamboo_domain::CapabilityLoadingMode::{LegacyFullCatalog, Progressive, StickyFallback};
+
+    let _env_lock = isolate_prompt_safe_env_cache_blocking();
+    let root = Session::new("plan-owner", "test-model");
+    let catalog = [provider_visible_schema(
+        "Task",
+        "task",
+        serde_json::json!({}),
+    )];
+    let discovery = [bamboo_domain::discovery_control_fallback_schema()];
+    let placement =
+        |mut session: Session, provider: &str, permission, mode, wire: &[ToolSchema]| {
+            let now = chrono::Utc::now();
+            session.set_task_list(TaskList {
+                session_id: session.id.clone(),
+                created_at: now,
+                updated_at: now,
+                title: "Plan".into(),
+                items: vec![TaskItem {
+                    id: "step".into(),
+                    ..Default::default()
+                }],
+            });
+            session.add_message(Message::user("visible request"));
+            let prepared = prefix_context(session.messages.clone());
+            let mut config = test_config("system");
+            config.provider_type = Some(provider.into());
+            config.permission_mode = permission;
+            config.capability_observations.max_spawn_depth = Some(2);
+            let envelope = super::build_request_envelope_reconciled_for_loading_mode(
+                &mut session,
+                &prepared,
+                &config,
+                &catalog,
+                wire,
+                "test-model",
+                mode,
+                None,
+                false,
+                Some("[Team scheduling] current suggestion"),
+            );
+            let messages = envelope.ir.flatten();
+            let index = |needle: &str| {
+                messages
+                    .iter()
+                    .position(|m| m.content.contains(needle))
+                    .unwrap()
+            };
+            let guide = index("Current Session capabilities: ");
+            let user = index("visible request");
+            let advice = index("[Team scheduling] current suggestion");
+            assert!(advice > user);
+            (
+                guide > advice,
+                messages[guide].content.contains("expected_version"),
+            )
+        };
+    assert_eq!(
+        placement(root.clone(), "openai", None, StickyFallback, &catalog),
+        (true, true)
+    );
+    assert_eq!(
+        placement(root.clone(), "openai", None, StickyFallback, &discovery),
+        (false, false)
+    );
+    assert_eq!(
+        placement(
+            root.clone(),
+            "openai",
+            Some(bamboo_domain::PermissionMode::Plan),
+            StickyFallback,
+            &catalog
+        ),
+        (false, false)
+    );
+    assert!(!placement(root.clone(), "openai", None, Progressive, &catalog).0);
+    assert_eq!(
+        placement(root.clone(), "openai", None, LegacyFullCatalog, &catalog),
+        (false, true)
+    );
+    assert_eq!(
+        placement(root.clone(), "copilot", None, StickyFallback, &catalog),
+        (false, true)
+    );
+    let child = Session::new_child_of("child", &root, "test-model", "Worker");
+    assert_eq!(
+        placement(child, "openai", None, StickyFallback, &catalog),
+        (false, true)
+    );
 }
 
 #[test]

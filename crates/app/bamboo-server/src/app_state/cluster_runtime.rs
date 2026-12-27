@@ -174,8 +174,8 @@ fn start_proxy(
             session_id: bamboo_broker::ORCHESTRATOR_ID.to_string(),
             role: Some("orchestrator".into()),
         };
-        bamboo_broker::serve_mcp_proxy_supervised(
-            &broker.endpoint,
+        bamboo_broker::serve_mcp_proxy_supervised_on(
+            bamboo_broker::BrokerTarget::new(&broker.endpoint, broker.tls_ca_cert.as_deref()),
             me,
             &broker.token,
             backend,

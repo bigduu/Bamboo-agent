@@ -1154,6 +1154,9 @@ impl RemoteBrokerPeer {
 /// How to reach the central sub-agent message broker (`bamboo broker serve`).
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct BrokerClientConfig {
+    /// PEM trust roots on this Host for its external WSS broker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ca_cert: Option<String>,
     /// Broker WebSocket endpoint, e.g. `ws://broker-host:9600`.
     pub endpoint: String,
     /// Bearer token presented in the broker handshake.
@@ -10736,6 +10739,7 @@ mod tests {
     fn broker_token_round_trips_encrypt_sanitize_hydrate() {
         let mut config = Config::default();
         config.subagents.broker = Some(BrokerClientConfig {
+            tls_ca_cert: None,
             endpoint: "ws://127.0.0.1:9600".to_string(),
             token: "super-secret-token".to_string(),
             token_encrypted: None,
@@ -10767,6 +10771,7 @@ mod tests {
         // A redacted round-trip (token empty) must not wipe the stored ciphertext.
         let mut config = Config::default();
         config.subagents.broker = Some(BrokerClientConfig {
+            tls_ca_cert: None,
             endpoint: "ws://h:9600".to_string(),
             token: String::new(),
             token_encrypted: Some("existing-cipher".to_string()),

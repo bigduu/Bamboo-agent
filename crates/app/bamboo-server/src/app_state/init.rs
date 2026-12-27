@@ -464,6 +464,15 @@ pub(crate) fn evict_idle_session_entries(
         keep
     });
 
+    // Cold storage reads can populate the cache without ever creating a
+    // runner or channel. Both maps stay write-locked against new reservations.
+    let released = sessions
+        .evict_read_backfills(Duration::from_secs(ttl_secs.max(0) as u64), |id| {
+            runners.contains_key(id) || senders.contains_key(id)
+        });
+    if released > 0 {
+        tracing::debug!(released, "Released unclaimed Session read snapshots");
+    }
     evicted.len()
 }
 
@@ -840,6 +849,45 @@ mod eviction_tests {
     use chrono::Duration as ChronoDuration;
 
     const TTL: i64 = SESSION_MAP_IDLE_TTL_SECS;
+
+    #[tokio::test]
+    async fn sweep_releases_cold_reads_without_runners_or_channels_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage: Arc<dyn Storage> =
+            Arc::new(SessionStoreV2::new(dir.path().into()).await.unwrap());
+        let cache = bamboo_engine::SessionCache::default();
+        let repo = bamboo_engine::SessionRepository::new(
+            cache.clone(),
+            storage.clone(),
+            Arc::new(LockedSessionStore::new(storage.clone())),
+        );
+        for id in ["cold", "active", "subscribed"] {
+            storage
+                .save_session(&bamboo_agent_core::Session::new(id, "model"))
+                .await
+                .unwrap();
+            repo.load(id).await.unwrap();
+        }
+        let mut active = AgentRunner::new();
+        active.status = AgentStatus::Running;
+        let mut runners = HashMap::from([("active".to_owned(), active)]);
+        let (sender, _subscriber) = broadcast::channel(16);
+        let mut senders = HashMap::from([("subscribed".to_owned(), sender)]);
+        let watchers = super::super::watchers::SessionWatchers::default();
+        evict_idle_session_entries(
+            &mut runners,
+            &mut senders,
+            &watchers,
+            &cache,
+            0,
+            Utc::now(),
+            None,
+        );
+        assert!(!cache.contains_key("cold"));
+        assert!(cache.contains_key("active"));
+        assert!(cache.contains_key("subscribed"));
+        assert!(repo.load("cold").await.is_some());
+    }
 
     #[tokio::test]
     async fn sleeping_cleanup_does_not_retain_released_worker_maps_or_transcripts() {

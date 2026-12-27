@@ -21,6 +21,13 @@ fn error(status: StatusCode, reason: impl ToString) -> HttpResponse {
     crate::error::json_error(status, reason.to_string())
 }
 
+pub(super) fn has_input_references(request: &ChatRequest) -> bool {
+    request.message_id.is_some()
+        || request.thread_id.is_some()
+        || request.in_reply_to.is_some()
+        || request.correlation_id.is_some()
+}
+
 pub(super) fn root_chat_mode_conflict(session_id: &str) -> HttpResponse {
     HttpResponse::Conflict().json(serde_json::json!({
         "error": {
@@ -147,6 +154,7 @@ pub(super) async fn construct_user_envelope(
     session: &Session,
     request: &ChatRequest,
     effective_message: &str,
+    queued_delegation: Option<bool>,
 ) -> ResponseResult<SessionMessageEnvelope> {
     let skill_request = skill_request(request)?;
     let mut envelope = SessionMessageEnvelope::user_input(&session.id, effective_message);
@@ -192,10 +200,12 @@ pub(super) async fn construct_user_envelope(
                 text: effective_message.into(),
                 parts,
                 skill_request: None,
+                root_orchestration_prompt: None,
             });
     }
     if let bamboo_domain::SessionMessageBody::Content(content) = &mut envelope.body {
         content.skill_request = skill_request;
+        content.root_orchestration_prompt = queued_delegation;
     }
     envelope
         .validate()
@@ -223,7 +233,8 @@ pub(super) async fn queue_task_retry(
     tickets::user(state, http)
         .await
         .map_err(|e| tickets::TicketHttpError::from(e).error_response())?;
-    let envelope = construct_user_envelope(state, session, request, effective_message).await?;
+    let envelope =
+        construct_user_envelope(state, session, request, effective_message, None).await?;
     match state
         .session_messenger
         .admit_task_retry(envelope, retry)
@@ -248,6 +259,7 @@ pub(super) async fn queue(
     effective_message: &str,
     http: &HttpRequest,
     first_chat: Option<&mut SessionCreateOperationRecord>,
+    queued_delegation: Option<bool>,
 ) -> ResponseResult<Option<SessionInboxReceipt>> {
     let bound_work_scope = state.config.read().await.features.ticket_mutation
         && state.tickets.service().ok().is_some_and(|s| {
@@ -319,17 +331,7 @@ pub(super) async fn queue(
         )
         .into());
     }
-    if !ticket
-        && !plain_standard
-        && [
-            &request.message_id,
-            &request.thread_id,
-            &request.in_reply_to,
-            &request.correlation_id,
-        ]
-        .into_iter()
-        .all(Option::is_none)
-    {
+    if !ticket && !plain_standard && !has_input_references(request) {
         return Ok(None);
     }
     let principal = tickets::user(state, http)
@@ -361,7 +363,19 @@ pub(super) async fn queue(
         )
         .into());
     }
-    let mut envelope = construct_user_envelope(state, session, request, effective_message).await?;
+    if queued_delegation.is_some()
+        && (bound_work_scope || !session.accepts_queued_root_delegation())
+    {
+        return Err(root_chat_mode_conflict(&session.id).into());
+    }
+    let mut envelope = construct_user_envelope(
+        state,
+        session,
+        request,
+        effective_message,
+        queued_delegation,
+    )
+    .await?;
     if let Some(admission) = first_chat.as_ref().and_then(|op| op.first_chat.as_ref()) {
         envelope.id = admission.input_id.clone();
     }
@@ -1199,7 +1213,7 @@ mod skill_request_tests {
             });
             assert!(serde_json::to_vec(&args).unwrap().len() < 8192);
             request.workflow_selection.as_mut().unwrap().args = args;
-            let response = construct_user_envelope(&state, &session, &request, "ordinary")
+            let response = construct_user_envelope(&state, &session, &request, "ordinary", None)
                 .await
                 .unwrap_err();
             assert_eq!(response.status(), StatusCode::BAD_REQUEST);

@@ -24,9 +24,9 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::client::BrokerClient;
 use crate::error::{BrokerError, BrokerResult};
 use crate::mux::MultiplexedClient;
+use crate::BrokerTarget;
 
 // --- supervised-reconnect tuning (issue #47) ----------------------------------
 
@@ -288,7 +288,25 @@ pub async fn serve_mcp_proxy(
     backend: Arc<dyn ToolExecutor>,
     allowlist: Arc<RoleToolAllowlist>,
 ) -> BrokerResult<()> {
-    let mut client = BrokerClient::connect(endpoint, me.clone(), token).await?;
+    serve_mcp_proxy_on(
+        BrokerTarget::new(endpoint, None),
+        me,
+        token,
+        backend,
+        allowlist,
+    )
+    .await
+}
+
+/// Like [serve_mcp_proxy], using the configured broker trust on every connection.
+pub async fn serve_mcp_proxy_on(
+    broker: BrokerTarget<'_>,
+    me: AgentRef,
+    token: &str,
+    backend: Arc<dyn ToolExecutor>,
+    allowlist: Arc<RoleToolAllowlist>,
+) -> BrokerResult<()> {
+    let mut client = broker.connect(me.clone(), token).await?;
     client.subscribe().await?;
 
     // Run each request's (potentially slow) backend call CONCURRENTLY in a spawned
@@ -368,10 +386,30 @@ pub async fn serve_mcp_proxy_supervised(
     allowlist: Arc<RoleToolAllowlist>,
     shutdown: CancellationToken,
 ) {
+    serve_mcp_proxy_supervised_on(
+        BrokerTarget::new(endpoint, None),
+        me,
+        token,
+        backend,
+        allowlist,
+        shutdown,
+    )
+    .await
+}
+
+/// Like [serve_mcp_proxy_supervised], using the configured broker trust on every connection.
+pub async fn serve_mcp_proxy_supervised_on(
+    broker: BrokerTarget<'_>,
+    me: AgentRef,
+    token: &str,
+    backend: Arc<dyn ToolExecutor>,
+    allowlist: Arc<RoleToolAllowlist>,
+    shutdown: CancellationToken,
+) {
     supervise_reconnect(
         || {
-            serve_mcp_proxy(
-                endpoint,
+            serve_mcp_proxy_on(
+                broker,
                 me.clone(),
                 token,
                 backend.clone(),
@@ -520,6 +558,7 @@ async fn handle_mcp_request(
 pub struct McpProxyExecutor {
     me: AgentRef,
     endpoint: String,
+    tls_ca_cert: Option<String>,
     token: String,
     orchestrator: String,
     timeout: Duration,
@@ -571,12 +610,32 @@ impl McpProxyExecutor {
         orchestrator: impl Into<String>,
         timeout: Duration,
     ) -> Self {
+        Self::deferred_on(
+            BrokerTarget::new(endpoint, None),
+            proxy_id,
+            role,
+            token,
+            orchestrator,
+            timeout,
+        )
+    }
+
+    /// Like [Self::deferred], using the configured broker trust on every connection.
+    pub fn deferred_on(
+        broker: BrokerTarget<'_>,
+        proxy_id: impl Into<String>,
+        role: Option<String>,
+        token: &str,
+        orchestrator: impl Into<String>,
+        timeout: Duration,
+    ) -> Self {
         Self {
             me: AgentRef {
                 session_id: proxy_id.into(),
                 role,
             },
-            endpoint: endpoint.to_string(),
+            endpoint: broker.endpoint.to_owned(),
+            tls_ca_cert: broker.ca_cert.map(str::to_owned),
             token: token.to_string(),
             orchestrator: orchestrator.into(),
             timeout,
@@ -639,8 +698,9 @@ impl McpProxyExecutor {
         let client = if let Some(client) = current.filter(|client| client.reader_alive()) {
             client
         } else {
-            let mut client =
-                BrokerClient::connect(&self.endpoint, self.me.clone(), &self.token).await?;
+            let mut client = BrokerTarget::new(&self.endpoint, self.tls_ca_cert.as_deref())
+                .connect(self.me.clone(), &self.token)
+                .await?;
             client.subscribe().await?;
             let mux = client.into_multiplexed(self.me.clone());
             Arc::new(mux)
