@@ -1911,6 +1911,55 @@ mod process_tests {
     }
 
     #[tokio::test]
+    async fn interactive_stdin_replay_after_a_lost_reply_duplicates_the_write() {
+        let _environment = environment();
+        let owner = "stdin-lost-reply";
+        // Collect a single line so no output can be consumed by the lost reply.
+        let first = start(
+            r#"IFS= read -r line && printf '%s' "$line""#.into(),
+            owner,
+            true,
+        )
+        .await;
+        let tool = WriteStdinTool::new();
+        let send = |chars: &str| {
+            let mut ctx = context(owner);
+            ctx.tool_call_id = Arc::from("same-write");
+            tool.invoke(
+                json!({
+                    "session_id": first["session_id"],
+                    "command_id": first["command_id"],
+                    "chars": chars,
+                    "yield_time_ms": 250,
+                }),
+                ctx,
+            )
+        };
+
+        // Lose a successful response, then repeat the identical call. Neither
+        // the command nor the call ID provides a receipt for an individual write.
+        drop(payload(send("one").await.unwrap()));
+        assert_eq!(payload(send("one").await.unwrap())["status"], "running");
+        assert_eq!(payload(send("two").await.unwrap())["status"], "running");
+
+        let last = payload(
+            tool.invoke(
+                json!({
+                    "session_id": first["session_id"],
+                    "command_id": first["command_id"],
+                    "chars": "\n",
+                    "eof": true,
+                }),
+                context(owner),
+            )
+            .await
+            .unwrap(),
+        );
+        assert_eq!(last["exit_code"], 0);
+        assert_eq!(last["output"], "oneonetwo");
+    }
+
+    #[tokio::test]
     async fn interactive_bytes_and_eof_finish_without_implicit_newline() {
         let _environment = environment();
         let first = start("cat".into(), "interactive-exec", true).await;
