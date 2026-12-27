@@ -1443,7 +1443,6 @@ dependencies = [
  "bamboo-config",
  "bamboo-domain",
  "bamboo-engine",
- "bamboo-infrastructure",
  "bamboo-llm",
  "bamboo-mcp",
  "bamboo-memory",
@@ -1566,14 +1565,12 @@ name = "bamboo-server-tools"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "bamboo-a2a",
  "bamboo-agent-core",
  "bamboo-broker",
  "bamboo-compression",
  "bamboo-config",
  "bamboo-domain",
  "bamboo-engine",
- "bamboo-infrastructure",
  "bamboo-llm",
  "bamboo-memory",
  "bamboo-metrics",
