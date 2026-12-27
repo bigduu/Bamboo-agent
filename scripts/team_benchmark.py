@@ -404,7 +404,7 @@ def plugin_environment(*, background=False, plugins=False, cache_dir=None):
     if cache_dir is None:
         # Startup comparisons use the CLI defaults in an isolated home.
         return {}
-    env = {"BAMBOO_PLUGIN_CACHE_DIR": cache_dir}
+    env = {"BAMBOO_PLUGIN_CACHE_DIR": cache_dir, "BAMBOO_PLUGIN_STARTUP": "eager"}
     mirror = os.getenv("BAMBOO_PLUGIN_NPM_MIRROR")
     if mirror in ("tencent", "npmmirror"):
         env["BAMBOO_PLUGIN_NPM_MIRROR"] = mirror

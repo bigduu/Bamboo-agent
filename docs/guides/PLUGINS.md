@@ -8,29 +8,55 @@ control) is the reference first-party plugin.
 All `bamboo plugin` verbs are a thin CLI over `/api/v1/plugins` on a **running
 server** — start `bamboo serve` first.
 
-## Automatic installation of Jiandu and Nova
+## Jiandu and Nova on demand
 
-On supported hosts Bamboo checks the plugin registry at startup. It installs
-missing official plugins in the background and upgrades verified older
-Jiandu and Nova connectors. Nova requires its original registration,
-unchanged MCP settings and the original desktop preset. When a verified
-Nova installation upgrades from two servers to the desktop server alone,
-Bamboo removes the previous disabled `nova-chrome-devtools` entry and
-updates the default preset in place. Use automatic updates or the official
-`@bigduu/nova` npm source for this migration. URL and local bundle installs
-cannot perform it. If you enabled or edited the legacy
-entry, automatic upgrade skips it and explicit upgrade leaves it intact.
-To migrate, first configure any browser debugging you still need as a
-separate MCP server and restore the original disabled entry. Independent
-servers outside Nova's registered IDs stay under user control.
-Bamboo also preserves user-managed installations,
-untracked directories and publisher revocations. Startup does
-not grant OS permissions or install Nova.app. The rest of Bamboo can run
-while a download is pending. Failed downloads are retried on the next start.
-If Nova.app is unavailable, Jiandu installation can still proceed when the
-validated MCP file matches the retained configuration. Dream and periodic
-memory maintenance wait for the Jiandu registration.
-Interactive memory requests can report unavailability until activation completes.
+On supported systems, Bamboo starts with local plugins and checks signed
+release metadata in the background once the Host is ready. A short CLI run
+can finish before that check completes. With the default settings, startup
+never downloads bundles, installs plugins or upgrades existing versions.
+
+- **Jiandu** installs when the Host first needs it for an explicit `memory`
+  operation or a manual Dream run. Prompt assembly, status checks and
+  scheduled maintenance do not trigger installation. Standalone workers
+  cannot install plugins on the Host's behalf.
+- **Nova** installs on an explicit connection to the missing `nova` server.
+  In a Root session, request Nova desktop access and approve
+  `manage_mcp` with `{"action":"connect","id":"nova"}`. API clients can use
+  `POST /api/v1/mcp/servers/nova/connect`. Check for `status: ready` and
+  published tools before acting. On macOS, setup of Nova.app and OS
+  permissions are separate steps. If the connector is installed but the
+  service is unavailable, finish app setup and reconnect.
+
+First use of each connector can take longer while Bamboo fetches and
+verifies the package. Concurrent first requests for the same connector
+share the installation. If a caller times out, check **Settings → Plugins**
+before retrying. Bamboo preserves user-managed installations, untracked
+directories, publisher revocations and existing MCP configuration. Removing
+a plugin records the opt-out across restarts. Reinstall it explicitly to
+clear that choice.
+
+### Choose a startup policy
+
+| `BAMBOO_PLUGIN_STARTUP` | Behavior |
+| --- | --- |
+| `on-demand` (default) | Check versions after startup and install only the requested missing plugin. Use Settings for updates. |
+| `eager` | Automatically install and update. The one-shot CLI can query npm during local initialization, before session admission. Local services and missing installations share up to 10 seconds of waiting. |
+| `background` | Automatically install and update in the background. The first turn may run before a plugin is ready. |
+| `offline` | Skip automatic discovery and installation, including on first use. |
+
+`BAMBOO_PLUGIN_OFFLINE=1` takes precedence over the startup policy.
+Explicit plugin management remains available. On shutdown, Bamboo cancels
+pending downloads and drains active installation transactions. The two
+automatic modes retry missing plugins at the next startup.
+
+Automatic upgrades require verified earlier versions. For Nova, the
+original registration, MCP settings and desktop preset must be intact.
+When moving to a desktop-only release, Bamboo removes the original disabled
+`nova-chrome-devtools` entry and updates the preset in place. Use automatic
+updates or the official `@bigduu/nova` npm source for this migration. URL
+and local installs cannot perform it. If you changed that legacy entry,
+configure any browser debugging you need separately and restore the original
+disabled entry first. Other MCP servers stay under user control.
 
 Nova 0.3.6 and later support Linux GNU x86_64 and ARM64 desktops. Run
 Bamboo within the X11 or Wayland session with GTK 4.14+ installed. Discovery
@@ -57,25 +83,6 @@ requires an explicit request.
 Nova registers the `nova` desktop MCP server. Bamboo's managed host declines a non-immediate
 planned update while MCP servers are configured, including Nova. The immediate
 update path retains its own readiness checks.
-
-By default, a one-shot `bamboo -p` can query npm for missing official
-plugin versions while it initializes local state. These read-only queries
-can reach npm even if the CLI exits before accepting the session. Bamboo
-checks the plugin registry and trust policy again before downloading.
-Local services and first installs still share a wait of up to 10 seconds
-before the first task request. Installed plugins refresh in the background.
-
-For jobs that do not need plugins on the first turn, set
-`BAMBOO_PLUGIN_STARTUP=background` to skip early queries and run even
-first installs in the background. A short run can exit before a download
-finishes. Bamboo
-cancels pending downloads on exit, drains active installation transactions,
-and retries missing plugins on the next startup. Leave the variable unset
-if you need Jiandu or Nova on the first turn.
-
-Set `BAMBOO_PLUGIN_OFFLINE=1` to skip automatic installation. Removing an
-official plugin records that choice across restarts. An explicit successful
-reinstallation clears it. Older servers did not record removals.
 
 ### Check for updates
 
@@ -114,7 +121,7 @@ offline checks.
 ### Choose an npm source
 
 In **Settings → Plugins → Plugin download source**, choose a source and save.
-The setting applies to future automatic installs, manual installs and updates
+The setting applies to on-demand and automatic installs, manual installs and updates
 of Nova and Jiandu on this Bamboo server. It leaves installed plugins in place.
 
 On a cache miss, automatic mode compares the first 8 KiB of the same pinned archive across

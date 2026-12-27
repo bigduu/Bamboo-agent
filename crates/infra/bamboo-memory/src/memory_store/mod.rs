@@ -109,6 +109,13 @@ pub fn resolve_jiandu_data_root(explicit: Option<OsString>) -> Result<JianduData
     Ok(JianduDataRoot::Explicit(root))
 }
 
+/// Host-owned installation policy for an explicit request to use Jiandu.
+/// The host must recheck trust, removal and registration before installing.
+#[async_trait::async_trait]
+pub trait InteractiveActivation: Send + Sync {
+    async fn ensure_jiandu(&self) -> io::Result<()>;
+}
+
 /// Bamboo-facing memory handle. Jiandu remains private so Bamboo callers cannot
 /// bypass the facade's Project identity and inspection extensions.
 #[derive(Debug, Clone)]
@@ -200,6 +207,17 @@ impl MemoryStore {
         self
     }
 
+    /// Allow this view and its Project and Section views to request a missing
+    /// plugin. Give this only to explicit operations after binding the home.
+    /// Keep the original store for background work and prompt construction.
+    pub fn with_interactive_activation(
+        mut self,
+        activation: std::sync::Arc<dyn InteractiveActivation>,
+    ) -> Self {
+        self.store.activation = Some(activation);
+        self
+    }
+
     /// Check the current registration and policy without starting the plugin.
     /// The next operation independently authenticates its connection.
     pub async fn plugin_registered(&self) -> bool {
@@ -207,8 +225,8 @@ impl MemoryStore {
     }
 
     /// Wait for the trusted Jiandu registration before starting periodic
-    /// maintenance. The host must cancel this wait on shutdown. Interactive
-    /// operations return errors immediately and never wait on an installation.
+    /// maintenance. Waiting never installs a plugin. The host must cancel
+    /// this wait on shutdown.
     pub async fn wait_for_plugin_registration(&self) {
         // Installation may complete in a separate process.
         use std::time::Duration;

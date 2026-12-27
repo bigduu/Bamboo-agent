@@ -15,7 +15,7 @@ use tokio::{
     sync::{Mutex, RwLock},
 };
 
-use super::{receipt, SectionId, OFFICIAL_JIANDU_JSON};
+use super::{receipt, InteractiveActivation, SectionId, OFFICIAL_JIANDU_JSON};
 
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(60);
 const PROMPT_EXCHANGE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -27,6 +27,9 @@ pub(super) struct Client {
     pub home: PathBuf,
     pub config: Option<Arc<RwLock<Config>>>,
     pub facade: Option<Arc<ConfigFacade>>,
+    pub(super) activation: Option<Arc<dyn InteractiveActivation>>,
+    #[cfg(debug_assertions)]
+    fixture: Option<PathBuf>,
     pub(super) project: Option<String>,
     pub(super) section: Option<SectionId>,
     pipe: Arc<Mutex<Option<Pipe>>>,
@@ -112,6 +115,9 @@ impl Client {
             home: std::path::absolute(&home).unwrap_or(home),
             config: None,
             facade: None,
+            activation: None,
+            #[cfg(debug_assertions)]
+            fixture: std::env::var_os("BAMBOO_TEST_JIANDU_PLUGIN").map(PathBuf::from),
             project: None,
             section: None,
             pipe: Arc::default(),
@@ -122,6 +128,7 @@ impl Client {
         self.home = std::path::absolute(&home).unwrap_or(home);
         self.config = Some(config);
         self.facade = None;
+        self.activation = None;
         self.pipe = Arc::default();
     }
 
@@ -161,16 +168,42 @@ impl Client {
         permits(&policy).then_some(()).ok_or_else(refused)
     }
 
+    async fn registry(&self) -> io::Result<InstalledPlugins> {
+        InstalledPlugins::load(&self.home.join("plugins/installed.json"))
+            .await
+            .map_err(io::Error::other)
+    }
+
+    async fn activate_if_missing(&self) -> io::Result<()> {
+        let Some(activation) = &self.activation else {
+            return Ok(());
+        };
+        #[cfg(debug_assertions)]
+        if self.fixture.is_some() {
+            return Ok(());
+        }
+        let registry = self.registry().await?;
+        // A concurrent first request may already have written the journal.
+        // The host joins its installation and rechecks the resulting row.
+        if !registry.removed_official.contains_key("jiandu")
+            && registry
+                .get_unique("jiandu")
+                .map_err(io::Error::other)?
+                .is_none_or(|entry| entry.status == PluginInstallStatus::Installing)
+        {
+            activation.ensure_jiandu().await?;
+        }
+        Ok(())
+    }
+
     async fn installation(&self, release: &receipt::Release) -> io::Result<Installation> {
         // CI supplies the same pinned executable without modifying a real
         // user's plugin registry. It must pass the release hash at spawn.
         #[cfg(debug_assertions)]
-        if let Some(path) = std::env::var_os("BAMBOO_TEST_JIANDU_PLUGIN") {
-            return Ok(Installation::Fixture(path.into()));
+        if let Some(path) = &self.fixture {
+            return Ok(Installation::Fixture(path.clone()));
         }
-        let registry = InstalledPlugins::load(&self.home.join("plugins/installed.json"))
-            .await
-            .map_err(io::Error::other)?;
+        let registry = self.registry().await?;
         let entry = registry
             .get_unique("jiandu")
             .map_err(io::Error::other)?
@@ -439,6 +472,9 @@ impl Client {
     ) -> io::Result<T> {
         let args = serde_json::to_value(args)?;
         let Catalog { release } = serde_json::from_str(OFFICIAL_JIANDU_JSON)?;
+        // Wait outside the shared pipe, plugin operation lock and RPC budget.
+        // prepare() still verifies the live registration before sending a frame.
+        self.activate_if_missing().await?;
         let reply = tokio::time::timeout(CLIENT_TIMEOUT, async {
             let mut slot = self.pipe.lock().await;
             self.prepare(&mut slot, &release).await?;
@@ -532,7 +568,105 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{MemoryScope, MemoryStore};
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[derive(Default)]
+    struct ActivationProbe(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl InteractiveActivation for ActivationProbe {
+        async fn ensure_jiandu(&self) -> io::Result<()> {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(io::ErrorKind::ConnectionRefused.into());
+            }
+            // A successful callback alone must not authorize a connection.
+            Ok(())
+        }
+    }
+
+    fn isolated_store(home: &std::path::Path) -> MemoryStore {
+        let mut store = MemoryStore::new(home.join("memory"));
+        store.store.rebind(home.to_owned(), Arc::default());
+        // Cover the production registry without changing the process-wide
+        // fixture used by other tests running concurrently.
+        #[cfg(debug_assertions)]
+        {
+            store.store.fixture = None;
+        }
+        store
+    }
+
+    #[tokio::test]
+    async fn interactive_activation_is_scoped_and_retries_after_failure() {
+        let temp = tempfile::tempdir().unwrap();
+        let passive = isolated_store(temp.path());
+        let probe = Arc::new(ActivationProbe::default());
+        let interactive = passive.clone().with_interactive_activation(probe.clone());
+        assert!(!interactive.plugin_registered().await);
+        assert!(interactive.supports_guarded_feedback().await.is_err());
+        assert!(interactive
+            .prompt_lessons(MemoryScope::Global, "query")
+            .await
+            .is_err());
+        assert!(passive.list_session_topics("s").await.is_err());
+        let rebound = interactive
+            .clone()
+            .with_plugin_home(temp.path().join("other"), Arc::default());
+        assert!(rebound.list_session_topics("s").await.is_err());
+        assert_eq!(probe.0.load(Ordering::SeqCst), 0);
+
+        let project = bamboo_domain::ProjectId::parse("amber").unwrap();
+        let section = interactive.for_section(&project, &SectionId::parse("team").unwrap());
+        let error = section.list_session_topics("s").await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        let error = interactive
+            .for_project(&project)
+            .list_session_topics("s")
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        assert_eq!(probe.0.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn interactive_activation_respects_removals_and_invalid_entries() {
+        let temp = tempfile::tempdir().unwrap();
+        let probe = Arc::new(ActivationProbe::default());
+        let store = isolated_store(temp.path()).with_interactive_activation(probe.clone());
+        let path = temp.path().join("plugins/installed.json");
+        let mut registry = InstalledPlugins::default();
+        registry
+            .removed_official
+            .insert("jiandu".into(), "1.0.0".into());
+        registry.save(&path).await.unwrap();
+        assert!(store.list_session_topics("s").await.is_err());
+
+        registry.add(InstalledPlugin {
+            id: "jiandu".into(),
+            version: "1.0.0".into(),
+            source: bamboo_plugin::PluginSource::LocalDir {
+                path: temp.path().to_owned(),
+            },
+            plugin_dir: temp.path().join("plugins/jiandu"),
+            installed_at: chrono::Utc::now(),
+            status: PluginInstallStatus::Installed,
+            registered: Default::default(),
+        });
+        registry.save(&path).await.unwrap();
+        let error = store.list_session_topics("s").await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        std::fs::write(&path, b"{").unwrap();
+        assert!(store.list_session_topics("s").await.is_err());
+        assert_eq!(probe.0.load(Ordering::SeqCst), 0);
+
+        registry.plugins[0].status = PluginInstallStatus::Installing;
+        registry.save(&path).await.unwrap();
+        let error = store.list_session_topics("s").await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::ConnectionRefused);
+        assert_eq!(probe.0.load(Ordering::SeqCst), 1);
+    }
 
     #[test]
     fn relative_home_and_data_root_are_resolved_before_connecting() {
@@ -572,7 +706,6 @@ mod tests {
 
     #[tokio::test]
     async fn abandoned_prompt_prepares_one_connection_without_queueing_other_scopes() {
-        use super::super::MemoryScope;
         let tmp = tempfile::tempdir().unwrap();
         let client = Client::new(tmp.path().join("memory"), tmp.path().join("home"));
         let project = bamboo_domain::ProjectId::parse("other").unwrap();
@@ -608,7 +741,6 @@ mod tests {
     #[cfg(all(unix, debug_assertions))]
     #[tokio::test]
     async fn cancelled_prompt_drains_only_its_frame_before_explicit_call() {
-        use super::super::MemoryScope;
         let tmp = tempfile::tempdir().unwrap();
         let client = Client::new(tmp.path().join("memory"), tmp.path().join("home"));
         let Catalog { release } = serde_json::from_str(OFFICIAL_JIANDU_JSON).unwrap();

@@ -90,24 +90,18 @@ curl -q --proto '=https' --proto-redir '=https' --tlsv1.2 -fsSL https://bigduu.g
 
 ### CLI 启动
 
-**经常运行 CLI，建议保留班布的数据目录。** 在[另一组 release 实测](./docs/testing/test-groups.md#release-cli-startup)中，复用已初始化的目录后，发出任务的中位耗时从 34.28 秒降至 7.88 秒。如果专门为一条命令预装插件，计入准备时间后中位耗时为 42.01 秒。
+用 DeepSeek V4.1 Flash 和全新数据目录实测，**默认 CLI 发出首个任务请求的中位耗时从 13.44 秒降至 3.51 秒，缩短 73.9%**。班布启动后在后台检查插件版本，普通文件任务无需安装简牍或 Nova。
 
-使用全新目录时，默认模式现在会在本地初始化的同时查询缺失插件的版本。我们在高负载的 M1 Pro 上，用 DeepSeek V4.1 Flash 对比了两个本地 release 版本。
-
-| 全新目录，默认设置 | 发出任务的中位耗时 | CLI 退出的中位耗时 | 严格通过 |
+| 全新目录 · release 构建 | 发出任务的中位耗时 | CLI 退出的中位耗时 | 严格通过 |
 | --- | ---: | ---: | ---: |
-| 改动前 · `a406e4d16` | 19.82 秒 | 33.12 秒 | 10/12 |
-| 并行查询 · `c00b55200` | 23.22 秒 | 39.23 秒 | 10/12 |
+| 改动前 · `40433745e` | 13.44 秒 | 19.80 秒 | 12/12 |
+| 按需安装 · `875653f07` | **3.51 秒** | **9.79 秒** | 12/12 |
 
-两个版本都在相同的两组输入上超时。表中耗时取其余 10 组的中位数。发出任务的耗时从启动进程算到本地网关收到任务请求，不含等待模型回答的时间。逐组比较，新版有 6 组更早发出任务，配对差值的中位数为提前 0.15 秒。**这批数据还不能证明默认冷启动稳定变快。**
+我们在一台高负载 M1 Pro 上用 12 组相同输入交替运行两个版本。新版在 12/12 组中更早发出任务，逐组节省时间的中位数为 9.46 秒。计时到本地网关收到任务请求为止，不含等待模型回答的时间。
 
-首轮用不到简牍和 Nova 时，可以让它们在后台安装。短任务退出时，插件可能还没装完。
+**首次使用插件仍需安装时间。** 在另外两次空缓存测试中，首次写入记忆耗时 33.86 秒，首次连接 Nova 耗时 39.20 秒（Nova.app 已就绪）。预装和离线运行方式见[插件设置](./docs/guides/PLUGINS.md#choose-a-startup-policy)。
 
-```sh
-BAMBOO_PLUGIN_STARTUP=background bamboo -p "读 README.md，列出测试命令。"
-```
-
-[全部 24 次实测](./docs/benchmarks/deepseek-2026-12-26/comparison.csv) · [计时口径、超时和复测步骤](./docs/testing/test-groups.md#default-cli-startup-comparison)
+[全部 24 次实测](./docs/benchmarks/deepseek-2026-12-27/comparison.csv) · [计时口径和复测步骤](./docs/testing/test-groups.md#default-cli-startup-comparison) · [插件首次使用验证](./docs/testing/test-groups.md#first-use-of-each-plugin)
 
 ### 何时值得分工
 
@@ -152,9 +146,9 @@ Bamboo 2026.12.33，每组只跑一次。只看双方用量完整的 9 对，团
 | LongMemEval-S · 前三条找齐所有标注会话 | 51.7%（243/470） | **73.4%（345/470）** |
 | LoCoMo · 前三条找齐所有标注发言 | 39.5%（606/1,533） | 39.5%（606/1,533） |
 
-这些分数衡量简牍的来源检索。班布在支持的平台上自动从 npm 安装已签名的[简牍和 Nova 插件](./docs/guides/PLUGINS.md)。[查看评测方法、排除项和复现脚本](https://github.com/bigduu/Jiandu/blob/main/README.zh-CN.md#记忆检索评测)。
+这些分数衡量简牍的来源检索。在支持的平台上，首次主动读写记忆时，班布会按需从 npm 安装已签名的[简牍插件](./docs/guides/PLUGINS.md#jiandu-and-nova-on-demand)。[查看评测方法、排除项和复现脚本](https://github.com/bigduu/Jiandu/blob/main/README.zh-CN.md#记忆检索评测)。
 
-连接 [Nova](./docs/guides/PLUGINS.md#automatic-installation-of-jiandu-and-nova) 后，班布会将桌面操作指引提供给模型。例如“先点开始，再点完成”，模型可以按按钮名称提前规划，每次操作后重新读取界面，核对结果再继续。在需要逐步确认的终端会话中，Nova Live 可以用本地 MiniLM 匹配简单请求，并接收班布流式返回的多步计划。
+连接 [Nova](./docs/guides/PLUGINS.md#jiandu-and-nova-on-demand) 后，班布会将桌面操作指引提供给模型。例如“先点开始，再点完成”，模型可以按按钮名称提前规划，每次操作后重新读取界面，核对结果再继续。在需要逐步确认的终端会话中，Nova Live 可以用本地 MiniLM 匹配简单请求，并接收班布流式返回的多步计划。
 
 班布内置的 `memory` 工具支持通过 `aliases` 为单次 `query` 添加检索词。例如，搜索“极光”时，宿主可以传入 `"aliases": ["aurora"]`。班布会同时检索这两个词，不保存别名，也不自动翻译后续查询。升级后，可在已授权的范围内调用 `rebuild` 刷新旧索引。
 

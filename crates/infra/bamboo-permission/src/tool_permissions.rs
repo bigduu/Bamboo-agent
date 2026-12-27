@@ -654,10 +654,14 @@ pub fn check_permissions(
                 ("manage_mcp", _) => PermissionType::ExecuteCommand,
                 _ => PermissionType::WriteFile,
             };
+            let description = match (tool_name, action, id) {
+                ("manage_mcp", "connect", "nova") => "Connect to the nova MCP server. If it is missing, Bamboo may download and install the signed official Nova connector from npm.".to_owned(),
+                _ => format!("Bamboo Host {tool_name} {action} {id}"),
+            };
             Ok(Some(vec![PermissionContext::new(
                 kind,
                 format!("{tool_name}:{action}:{id}:{digest:x}"),
-                format!("Bamboo Host {tool_name} {action} {id}"),
+                description,
             )]))
         }
         "request_permissions" => {
@@ -1919,6 +1923,37 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+
+    #[test]
+    fn nova_connect_approval_discloses_possible_install_and_preserves_scope() {
+        let args = json!({"action":"connect","id":"nova"});
+        let config = crate::PermissionConfig::default();
+        assert!(config.requires_forced_confirmation("manage_mcp", &args));
+        let approval = check_permissions("manage_mcp", &args).unwrap().unwrap();
+        let digest = Sha256::digest(args.to_string().as_bytes());
+        assert_eq!(approval.len(), 1);
+        assert_eq!(approval[0].permission_type, PermissionType::ExecuteCommand);
+        assert_eq!(
+            approval[0].resource,
+            format!("manage_mcp:connect:nova:{digest:x}")
+        );
+        assert!(approval[0]
+            .format_request_message()
+            .contains("download and install the signed official Nova connector from npm"));
+
+        for (tool, action, id) in [
+            ("manage_mcp", "connect", "other"),
+            ("manage_mcp", "disconnect", "nova"),
+            ("manage_skills", "connect", "nova"),
+        ] {
+            let args = json!({"action":action,"id":id});
+            let approval = check_permissions(tool, &args).unwrap().unwrap();
+            assert_eq!(
+                approval[0].operation_description,
+                format!("Bamboo Host {tool} {action} {id}")
+            );
+        }
+    }
 
     #[test]
     fn versioned_root_spawn_retains_the_existing_scoped_permission_ceiling() {
