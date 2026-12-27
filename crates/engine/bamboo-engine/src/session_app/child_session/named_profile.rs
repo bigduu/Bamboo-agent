@@ -375,6 +375,50 @@ pub(super) fn bound_read_reviewer(session: &Session) -> bool {
         })
 }
 
+/// A free-form role on an ordinary compact chat is a label. It must not
+/// disable host report checks, confer a profile, or replace a named profile.
+/// The caller still verifies the live parent, Read-only contract, launch
+/// receipt and assignment. Keep private and special-purpose roles out.
+pub(super) fn supports_member_report(parent: &Session, child: &Session) -> bool {
+    let Some(role) = child.subagent_type() else {
+        return false;
+    };
+    match role.as_str() {
+        "worker" | "explorer" => read_binding(child).is_ok_and(|binding| {
+            binding.is_none_or(|b| b.name == role && b.tools.iter().any(|t| t == "Read"))
+        }),
+        "reviewer" | "independent-reviewer" => {
+            bound_read_reviewer(child) && super::delivery::requires_full_read(parent)
+        }
+        ""
+        | "guardian"
+        | "planner"
+        | TICKET_CREATOR_ROLE
+        | crate::execution::child_completion::LOCAL_CHAT_DELEGATION_ROLE => false,
+        _ => {
+            if child.metadata.get("spawned_by").map(String::as_str) != Some("SubAgent")
+                || role.len() > 128
+                || role.trim() != role
+                || !super::delivery::dispatch_only(parent)
+            {
+                return false;
+            }
+            match read_binding(child) {
+                Ok(None) => role != "implementer",
+                Ok(Some(b)) => {
+                    b.name == role
+                        && b.tools.iter().any(|t| t == "Read")
+                        && ((role == "implementer" && b.source == "builtin")
+                            || b.tools
+                                .iter()
+                                .all(|t| INSPECTION_TOOLS.contains(&t.as_str())))
+                }
+                Err(_) => false,
+            }
+        }
+    }
+}
+
 pub(crate) fn is_ticket_creator(session: &Session) -> bool {
     read_binding(session).is_ok_and(|binding| {
         binding.is_some_and(|binding| {
@@ -440,6 +484,80 @@ mod tests {
         child.add_message(Message::system(prompt));
         profile.bind(&mut child, parent).unwrap();
         child
+    }
+
+    #[test]
+    fn compact_labels_require_an_ordinary_dispatch_and_keep_reserved_roles_bound() {
+        let mut parent = Session::new("parent", "model");
+        let mut child = Session::new_child_of("member", &parent, "model", "Member");
+        child.set_subagent_type("analyst");
+        child
+            .metadata
+            .insert("spawned_by".into(), "SubAgent".into());
+        assert!(!supports_member_report(&parent, &child));
+        parent.add_message(Message::user(
+            "Use two agents in parallel via SubAgent, use only Read on local files, then wait. Do not read files yourself. Reply in one line DATA=<filename>.log:<result> with one integer.",
+        ));
+        for label in ["analyst", "auditor", "数据提取"] {
+            child.set_subagent_type(label);
+            assert!(supports_member_report(&parent, &child));
+        }
+        child.metadata.remove("spawned_by");
+        assert!(!supports_member_report(&parent, &child));
+        child
+            .metadata
+            .insert("spawned_by".into(), "SubAgent".into());
+        for name in [
+            "reviewer",
+            "independent-reviewer",
+            "implementer",
+            "guardian",
+            "planner",
+            TICKET_CREATOR_ROLE,
+            crate::execution::child_completion::LOCAL_CHAT_DELEGATION_ROLE,
+        ] {
+            child.set_subagent_type(name);
+            assert!(!supports_member_report(&parent, &child));
+        }
+        child.set_subagent_type("analyst");
+        child
+            .metadata
+            .insert(NAMED_PROFILE_BINDING_KEY.into(), "{}".into());
+        assert!(!supports_member_report(&parent, &child));
+
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().canonicalize().unwrap();
+        let catalog = ScopedNamedAgentCatalog::discover_with_builtins(
+            &home,
+            None,
+            NamedAgentLimits::default(),
+        )
+        .unwrap();
+        let id = catalog
+            .metadata()
+            .entries
+            .iter()
+            .find_map(|row| row.identity.as_ref().filter(|id| id.name == "implementer"))
+            .unwrap()
+            .clone();
+        let profile = ResolvedChildProfile::from_catalog(
+            id.clone(),
+            catalog.get(&id).unwrap(),
+            &parent,
+            "openai",
+        )
+        .unwrap();
+        let mut child = bound(profile, &parent);
+        child
+            .metadata
+            .insert("spawned_by".into(), "SubAgent".into());
+        child.set_subagent_type("implementer");
+        assert!(supports_member_report(&parent, &child));
+        child.set_subagent_type("analyst");
+        assert!(!supports_member_report(&parent, &child));
+        child.set_subagent_type("implementer");
+        child.model = "changed".into();
+        assert!(!supports_member_report(&parent, &child));
     }
 
     #[test]

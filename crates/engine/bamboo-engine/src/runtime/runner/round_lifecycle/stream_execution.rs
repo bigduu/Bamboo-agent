@@ -1701,7 +1701,7 @@ fn build_request_envelope_with_context_hashes<'a>(
         && !standalone_discovery
         && (matches!(
             (session.kind, tool_schemas, wire_tool_schemas),
-            (bamboo_domain::SessionKind::Root, [], [])
+            (bamboo_domain::SessionKind::Root | bamboo_domain::SessionKind::Child, [], [])
         ) || matches!((session.kind, tool_schemas, wire_tool_schemas),
             (kind, [tool], [wire]) if tool.function.name == wire.function.name
                 && matches!((kind, tool.function.name.as_str()),

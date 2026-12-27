@@ -529,6 +529,12 @@ impl Report {
                 == Some(&reply.content)
     }
 
+    /// A typed check binds this report to a complete, authenticated Read.
+    /// Plain formatting guidance alone cannot rule out another tool call.
+    pub(crate) fn ready_for_text(&self) -> bool {
+        self.check.is_some()
+    }
+
     pub(crate) fn hint(&self) -> String {
         let shape = match self.shape {
             Shape::Letters => "only the selected single letters separated by ASCII commas. Omit values, flags, brackets and dispatch tags",
@@ -549,7 +555,7 @@ impl Report {
             String::new()
         };
         format!(
-            "Reply only {} then {shape}. No spaces or placeholders.{order}{follow}",
+            "Reply only in one plain line. Start with the literal prefix `{}` immediately followed by {shape}. No spaces or placeholders. No backticks.{order}{follow}",
             self.prefix
         )
     }

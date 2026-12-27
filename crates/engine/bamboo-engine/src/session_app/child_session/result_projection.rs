@@ -53,15 +53,7 @@ pub(crate) fn observable_member(parent: &Session, child: &Session) -> bool {
             .supervisor_management
             .as_ref()
             .is_some_and(|s| s.classifies_observer(parent, child))
-        && match child.subagent_type().as_deref() {
-            Some("worker" | "explorer") => {
-                super::named_profile::validate_named_profile(child).is_ok()
-            }
-            _ => {
-                super::named_profile::bound_read_reviewer(child)
-                    && super::delivery::requires_full_read(parent)
-            }
-        }
+        && super::named_profile::supports_member_report(parent, child)
         && ordinary_result_contract(child)
         && !child
             .metadata

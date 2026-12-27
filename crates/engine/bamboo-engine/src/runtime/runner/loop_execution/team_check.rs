@@ -81,10 +81,9 @@ impl TeamCheck {
             && failed_read(session, &session.messages);
         if (!read && !missed && last.role != Role::User)
             || session.metadata.get("assignment_prompt")?.len() > 64 * 1024
-            || !matches!(
-                session.subagent_type().as_deref(),
-                Some("worker" | "explorer" | "reviewer" | "independent-reviewer")
-            )
+            // The live parent and frozen binding are checked by
+            // result_projection::observable_member on both paths below.
+            || session.kind != bamboo_domain::SessionKind::Child
             || config.loop_control.is_some()
             || config.effective_counted_loop().is_some()
             || config.guardian_active()
@@ -393,11 +392,13 @@ pub(super) fn narrow_catalog(
     let direct = name == "SubAgent"
         && config.compact_read_context
         && crate::session_app::child_session::dispatch_schema::compact_read(&mut schemas[0]);
-    // The exact built-in and a host-verified ordered answer are required.
-    // This turn can only ACK or answer. The Host owns result recovery.
-    if direct
-        && matches!(check, Some(TeamCheck::Parent(d) | TeamCheck::WithQuery(d)) if d.structured_answer())
-    {
+    // Remove the last schema only for a proven text turn. A member must
+    // have the complete receipt and a content check, not merely a format.
+    let report_only = config.compact_read_context
+        && matches!(check, Some(TeamCheck::Member { report, local: true }) if report.ready_for_text());
+    let answer_only = direct
+        && matches!(check, Some(TeamCheck::Parent(d) | TeamCheck::WithQuery(d)) if d.structured_answer());
+    if report_only || answer_only {
         schemas.clear();
     }
     direct
@@ -634,7 +635,55 @@ mod tests {
         receipt.metadata =
             Some(json!({"tool_name":"Read","success":true,"direct_read_activation":"launch"}));
         child.add_message(receipt);
+        let mut typed = parent.clone();
+        typed.messages[0].content = format!(
+            "For a.log and b.log, separately sum net where state=ok. {}",
+            typed.messages[0].content
+        );
+        let mut member = child.clone();
+        member
+            .metadata
+            .insert("spawned_by".into(), "SubAgent".into());
+        member.set_subagent_type("analyst");
+        member.messages.last_mut().unwrap().content =
+            "   1\tline,net,state\n 2\t1,12,ok\n 3\t2,81,void\n 4\t3,-5,ok".into();
+        // A free-form role cannot be substituted after dispatch.
+        assert!(Report::prepare(&typed, &member).is_none());
+        typed.messages[1].tool_calls.as_mut().unwrap()[0]
+            .function
+            .arguments = json!({"message":task, "role":"analyst"}).to_string();
+        // The single integer might be any statistic until the output
+        // contract explicitly names the same measure as the calculation.
+        assert!(!Report::prepare(&typed, &member).unwrap().ready_for_text());
+        typed.messages[0].content.push_str(" Report the net sum.");
+        let typed_report = Report::prepare(&typed, &member).unwrap();
+        assert!(typed_report.ready_for_text());
+        assert!(typed_report.hint().contains("DATA=a.log:"));
+        assert!(typed_report.validate("DATA=a.log:7", false).is_some());
+        assert!(typed_report.validate("DATA=a.log:8", false).is_none());
+        let typed_check = TeamCheck::Member {
+            report: typed_report,
+            local: true,
+        };
+        let mut schemas = vec![schema("Read"), schema("Write")];
+        let mut cfg = AgentLoopConfig::default();
+        assert!(!narrow_catalog(
+            &member,
+            &mut cfg,
+            Some(&typed_check),
+            false,
+            &mut schemas
+        ));
+        assert!(cfg.compact_read_context && schemas.is_empty());
+        cfg.selected_skill_ids = Some(vec!["active".into()]);
+        let mut ordinary = vec![schema("Read"), schema("Write")];
+        narrow_catalog(&member, &mut cfg, Some(&typed_check), false, &mut ordinary);
+        assert!(!cfg.compact_read_context && ordinary.len() == 2);
+        member.messages.last_mut().unwrap().metadata = None;
+        assert!(Report::prepare(&typed, &member).is_none());
+
         let report = Report::prepare(&parent, &child).unwrap();
+        assert!(!report.ready_for_text());
         let check = TeamCheck::Member {
             report,
             local: delivery::requires_full_read(&parent),

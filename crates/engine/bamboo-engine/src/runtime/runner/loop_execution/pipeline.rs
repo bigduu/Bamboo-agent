@@ -5608,7 +5608,8 @@ async fn run_pipeline_inner(
                     let replay = disconnect.get().is_some() && matches!(check, TeamCheck::Member { local: true, .. });
                     // An unadvertised call on the answer-only path cannot execute,
                     // even if a provider emits it despite the empty catalog.
-                    let answer_only = direct_dispatch && tool_schemas.is_empty();
+                    let answer_only = config.compact_read_context && tool_schemas.is_empty()
+                        && (direct_dispatch || matches!(check, TeamCheck::Member { local: true, .. }));
                     if answer_only || replay || check.invalid_correction(session, &stream_output.tool_calls)
                         || (stream_output.tool_calls.len() > 1
                         && check.redundant_reads(session, config, &stream_output.tool_calls).await) {
