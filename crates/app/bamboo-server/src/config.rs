@@ -501,17 +501,20 @@ fn is_allowed_by_allowlist(origin: &str, allow: &CorsAllowlist) -> bool {
         && allow.exact_origins.contains(&origin_key(&url, &host)))
 }
 
-fn is_local_dev_origin(o: &str) -> bool {
-    o.starts_with("http://localhost:")
-        || o.starts_with("http://127.0.0.1:")
-        || o.starts_with("https://localhost:")
-        || o.starts_with("https://127.0.0.1:")
-        || o.starts_with("http://mac.local:")
-        || o.starts_with("https://mac.local:")
-        || o.starts_with("http://bodhi.bigduu.com:")
-        || o.starts_with("https://bodhi.bigduu.com:")
-        || o.starts_with("http://[::1]:")
-        || o.starts_with("https://[::1]:")
+fn is_local_dev_origin(origin: &str) -> bool {
+    let Some(("http" | "https", authority)) = origin.split_once("://") else {
+        return origin == "tauri://localhost";
+    };
+    authority == "tauri.localhost"
+        || [
+            "localhost:",
+            "127.0.0.1:",
+            "mac.local:",
+            "bodhi.bigduu.com:",
+            "[::1]:",
+        ]
+        .iter()
+        .any(|prefix| authority.starts_with(prefix))
 }
 
 pub(crate) fn configure_body_limits(cfg: &mut web::ServiceConfig) {
@@ -612,12 +615,7 @@ pub fn build_cors(bind_addr: &str, _port: u16) -> Cors {
             let Ok(origin) = origin.to_str() else {
                 return false;
             };
-            (allow_local
-                && (is_local_dev_origin(origin)
-                    || matches!(
-                        origin,
-                        "tauri://localhost" | "https://tauri.localhost" | "http://tauri.localhost"
-                    )))
+            (allow_local && is_local_dev_origin(origin))
                 || is_allowed_by_allowlist(origin, &allowlist)
         })
         .allow_any_method()
