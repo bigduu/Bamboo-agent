@@ -75,6 +75,24 @@ impl Native {
         }
     }
 
+    // A callback or a path left over at the end of a sweep need not be
+    // reachable by our non-link-following walk anymore. In particular,
+    // symlink_metadata alone follows links in the parent components.
+    fn recheck(&self, path: &Path) -> std::io::Result<std::fs::Metadata> {
+        use std::io::ErrorKind::NotFound;
+        let relative = path.strip_prefix(&self.root).map_err(|_| NotFound)?;
+        let mut parent = self.root.clone();
+        for component in relative.components() {
+            if !matches!(component, std::path::Component::Normal(_))
+                || !std::fs::symlink_metadata(&parent)?.is_dir()
+            {
+                return Err(NotFound.into());
+            }
+            parent.push(component);
+        }
+        std::fs::symlink_metadata(path)
+    }
+
     fn publish(
         &self,
         mut changed: BTreeSet<PathBuf>,
@@ -90,7 +108,7 @@ impl Native {
         // A callback for a path already reported by an earlier scan may
         // arrive in this batch. A newer edit always survives this check.
         for path in std::mem::take(&mut state.pending) {
-            if !state.echo(&path) {
+            if !state.echo(self, &path) {
                 changed.insert(path);
             }
         }
@@ -102,7 +120,7 @@ impl Native {
             };
             for path in &changed {
                 if project_for_resource_path(&self.root, path).is_some() {
-                    live.observe(path);
+                    live.observe(path, self.recheck(path));
                 }
             }
             state.observations = live;
@@ -117,11 +135,11 @@ impl Native {
 }
 
 impl Handoff {
-    fn echo(&mut self, path: &Path) -> bool {
+    fn echo(&mut self, source: &Native, path: &Path) -> bool {
         let Some(previous) = self.scanned.remove(path) else {
             return false;
         };
-        match std::fs::symlink_metadata(path) {
+        match source.recheck(path) {
             Ok(meta) => previous == Some(stamp(&meta)),
             Err(e) => e.kind() == std::io::ErrorKind::NotFound && previous.is_none(),
         }
@@ -140,21 +158,21 @@ struct Live {
 impl Live {
     // Only a sweep advances its cursor. In particular, a delayed echo must
     // not defer discovery of a subsequent deletion until the next pass.
-    fn visit(&mut self, path: &Path) -> bool {
-        let changed = self.observe(path);
+    fn visit(&mut self, path: &Path, meta: std::io::Result<std::fs::Metadata>) -> bool {
+        let changed = self.observe(path, meta);
         if let Some((path, stamp)) = self.remaining.remove_entry(path) {
             self.visited.insert(path, stamp);
         }
         changed
     }
 
-    fn observe(&mut self, path: &Path) -> bool {
+    fn observe(&mut self, path: &Path, meta: std::io::Result<std::fs::Metadata>) -> bool {
         let entries = if self.visited.contains_key(path) {
             &mut self.visited
         } else {
             &mut self.remaining
         };
-        let meta = match std::fs::symlink_metadata(path) {
+        let meta = match meta {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return entries.remove(path).is_some();
@@ -218,7 +236,13 @@ impl Sweep {
             };
             // Re-read under the same lock as the callback, so an older
             // directory entry can never overwrite a newer observation.
-            if source.handoff.lock().unwrap().observations.visit(&path) {
+            let mut state = source.handoff.lock().unwrap();
+            let meta = if self.finished_walk {
+                source.recheck(&path)
+            } else {
+                std::fs::symlink_metadata(&path)
+            };
+            if state.observations.visit(&path, meta) {
                 event.paths.push(path);
             }
         }
@@ -238,7 +262,9 @@ impl EventHandler for Native {
             }
             event.paths.retain(|path| {
                 let live = &mut state.observations;
-                if project_for_resource_path(&self.root, path).is_none() || !live.observe(path) {
+                if project_for_resource_path(&self.root, path).is_none()
+                    || !live.observe(path, self.recheck(path))
+                {
                     return false;
                 }
                 // FSEvents can report only the child of a newly created
@@ -250,7 +276,7 @@ impl EventHandler for Native {
                     {
                         break;
                     }
-                    live.observe(parent);
+                    live.observe(parent, self.recheck(parent));
                 }
                 true
             });
@@ -707,6 +733,31 @@ mod tests {
             sweep.tick(&source);
             assert!(rx.try_recv().is_err());
         }
+    }
+
+    #[test]
+    fn sweep_drops_a_namespace_when_its_project_becomes_a_symlink() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("projects");
+        let home = root.join("project-1");
+        let external = temp.path().join("external");
+        let path = home.join("settings.json");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(&path, "{}").unwrap();
+        let (events, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut source = Native::new(&root, events);
+        let mut pending = BTreeMap::from([(path.clone(), Stamp::Namespace((0, 0)))]);
+        source.publish(BTreeSet::new(), &mut pending, true);
+
+        std::fs::rename(&home, &external).unwrap();
+        std::os::unix::fs::symlink(&external, &home).unwrap();
+        let mut sweep = Sweep::new(&root);
+        sweep.tick(&source);
+        assert_eq!(rx.try_recv().unwrap().unwrap().paths, vec![path.clone()]);
+        std::fs::write(external.join("settings.json"), "outside edit").unwrap();
+        source.handle_event(Ok(Event::new(EventKind::Any).add_path(path)));
+        sweep.tick(&source);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]
