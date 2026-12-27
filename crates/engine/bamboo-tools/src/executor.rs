@@ -63,6 +63,7 @@ pub fn private_tool_arguments(name: &str) -> bool {
             | "spawn_session"
             | "spawnsession"
             | "personal_ledger"
+            | "personal_followup"
             | "ledger"
             | "work_overview"
             | "work_search"
@@ -112,7 +113,12 @@ fn approval_permission_description(
     args: &serde_json::Value,
     permission_type: crate::permission::PermissionType,
 ) -> &'static str {
-    if canonical_tool_name(tool_name).eq_ignore_ascii_case("session_control")
+    if canonical_tool_name(tool_name) == "personal_followup"
+        && args["action"] == "propose"
+        && permission_type == crate::permission::PermissionType::WriteFile
+    {
+        "save a follow-up proposal for the user to review"
+    } else if canonical_tool_name(tool_name).eq_ignore_ascii_case("session_control")
         && args.get("action").and_then(serde_json::Value::as_str) == Some("cancel")
         && permission_type == crate::permission::PermissionType::ExecuteCommand
     {
@@ -125,6 +131,9 @@ fn approval_permission_description(
 }
 
 fn approval_parameters_for_display(tool_name: &str, args: &serde_json::Value) -> serde_json::Value {
+    if canonical_tool_name(tool_name) == "personal_followup" {
+        return bamboo_agent_core::tools::tool_start_arguments_for_display(tool_name, args);
+    }
     if ["session_message", "session_coordination", "session_loop"]
         .iter()
         .any(|name| canonical_tool_name(tool_name).eq_ignore_ascii_case(name))
@@ -770,6 +779,7 @@ impl BuiltinToolExecutor {
             && (!crate::orchestrator::plan_mode_allows_tool(&tool_name)
                 || (tool_name == "session_message" && action != Some("list_targets"))
                 || (tool_name == "personal_ledger" && action != Some("agenda"))
+                || (tool_name == "personal_followup" && action != Some("list"))
                 || (tool_name == "session_coordination" && action != Some("list_running")))
         {
             return Err(ToolError::Execution(format!(
@@ -1817,10 +1827,29 @@ mod tests {
     }
 
     #[test]
+    fn personal_followup_approval_describes_only_a_proposal_and_omits_the_goal() {
+        let args = serde_json::json!({
+            "action":"propose", "goal":"private", "source":{"kind":"ticket","ticket_id":"private"}
+        });
+        assert_eq!(
+            approval_parameters_for_display("personal_followup", &args),
+            serde_json::json!({"action":"propose"})
+        );
+        assert!(approval_permission_description(
+            "personal_followup",
+            &args,
+            crate::permission::PermissionType::WriteFile
+        )
+        .contains("proposal"));
+        assert_eq!(args["goal"], "private");
+    }
+
+    #[test]
     fn malformed_private_arguments_redact_both_log_previews() {
         for (tool_name, raw) in [
             ("default::spawn_session", r#"{"message":"private dispatch"#),
             ("host::PERSONAL_LEDGER", r#"{"title":"private follow-up"#),
+            ("host::PERSONAL_FOLLOWUP", r#"{"goal":"private errand"#),
             (
                 "browser",
                 r#"{"action":"type","text":"private browser input"#,

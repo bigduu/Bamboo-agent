@@ -90,11 +90,23 @@ pub const SERVER_TOOL_NAMES: [&str; 12] = [
 /// Native personal ledger commands and their approval/replay semantics.
 pub const PERSONAL_LEDGER_CONTRACT: &str = "bamboo.personal_ledger.v1";
 
+/// Propose or list follow-ups. Starting a proposal is an owner-only UI action.
+pub const PERSONAL_FOLLOWUP_CONTRACT: &str = "bamboo.personal_followup.v1";
+
+/// Native contracts reserved to the current user's default Supervisor.
+pub fn personal_tool_contract(name: &str) -> Option<&'static str> {
+    match name {
+        "personal_ledger" => Some(PERSONAL_LEDGER_CONTRACT),
+        "personal_followup" => Some(PERSONAL_FOLLOWUP_CONTRACT),
+        _ => None,
+    }
+}
+
 /// Canonical capability names supplied by Bamboo's server-side overlays.
 ///
 /// This superset is used by catalogs and discovery without broadening the
 /// legacy `normalize_tool_ref`/`is_builtin_tool` acceptance surface above.
-pub const SERVER_CAPABILITY_NAMES: [&str; 36] = [
+pub const SERVER_CAPABILITY_NAMES: [&str; 37] = [
     "SubAgent",
     "Project",
     "archive_context",
@@ -106,6 +118,7 @@ pub const SERVER_CAPABILITY_NAMES: [&str; 36] = [
     "deploy_agent",
     "ledger",
     "personal_ledger",
+    "personal_followup",
     "load_skill",
     "manage_mcp",
     "manage_skills",

@@ -56,6 +56,59 @@ the `supervisor.personal_ledger.v1` bootstrap capability. This signals server
 support for the conversation tool. Current session policy and permissions
 still apply. Older hosts can continue to open the same conversation.
 
+### Personal follow-ups
+
+Require `supervisor.personal_followups.v1` and an existing default Supervisor.
+Local bypass or authenticated owner access is required for all three routes.
+Worker credentials and finite Host scopes are denied. These private responses
+must never be cached. Older servers can still serve the normal conversation.
+
+| Method and path | Result |
+| --- | --- |
+| `GET /api/v1/personal/followups/status` | Counts `unread`, `proposed`, `active`, and a `paused` flag. No personal text. |
+| `GET /api/v1/personal/followups` | Owner snapshot with `revision`, `paused`, nullable `settings` and `next_brief_at`, `watches` and `reports`. |
+| `POST /api/v1/personal/followups/actions` | Apply one owner decision and return the new snapshot. |
+
+Pass the snapshot's `expected_revision` as a string on every POST. For example,
+to follow a single existing Work ticket, replace both identifiers with the
+values for this owner.
+
+```json
+{
+  "action": "start",
+  "expected_revision": "1ab498fb-e029-4f69-a74c-29849a7e3976",
+  "goal": "Tell me when the Windows build is ready for review.",
+  "source": { "kind": "ticket", "ticket_id": "work-17" },
+  "timezone": "Asia/Shanghai",
+  "language": "en"
+}
+```
+
+- `configure` accepts `settings` with IANA `timezone`, `language`, and local
+  `morning`, `evening`, `quiet_from` and `quiet_until` in `HH:MM` or null.
+  Enable one or both briefs outside quiet hours. Use null for both quiet
+  bounds to disable the quiet period. Both briefing times may also be null.
+- `start` accepts a goal of 1–500 characters and exactly one source. Use
+  `{"kind":"agenda"}`, `{"kind":"ticket","ticket_id":"…"}` or
+  `{"kind":"inbox"}`. On the first start or resume, supply the device time
+  zone and language if settings are absent. Defaults are UTC and `auto`.
+- `pause`, `resume` and `remove` take a watch `id`. Resume starts a reviewed
+  proposal or renews an expired watch for seven days. Removing a watch deletes
+  its reports too. No action edits the original task. `pause_all` and
+  `resume_all` only affect global admission. Relaunch requires explicit resume.
+- `signal` takes the `id` of an active inbox watch, an `event_id` of 1–128
+  characters and `text` of 1–2000 characters supplied by the owner. The
+  latest 128 event IDs are deduplicated per watch. There is no public webhook.
+  Raw updates are process-local. The model can summarize them in saved reports.
+- `ack` takes an array of report `ids` to mark as read. Watch times are UTC
+  RFC 3339 or null. A watch can be `proposed`, `active`, `paused`, `failed`,
+  `expired` or `completed`. The global pause overrides individual states.
+
+On 409 reload and review the new state. A 403 may deny a specific source
+while owner reads, pause and removal remain available. On uncertain delivery
+refresh the snapshot before deciding whether to act again. Never automatically
+retry a write. See [check scope, limits and lifetime](../supervisor-identity.md#briefs-and-follow-ups).
+
 ### Ledger todos
 
 Check bootstrap for `ledger.todos.v1`. With verified owner access,

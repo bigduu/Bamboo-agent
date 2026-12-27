@@ -187,6 +187,9 @@ impl WebService {
     /// Stop the web service
     pub async fn stop(&mut self) -> Result<(), String> {
         if let Some(shutdown_tx) = self.shutdown_tx.take() {
+            if let Some(state) = &self.app_state {
+                state.personal_followups.stop();
+            }
             if shutdown_tx.send(()).is_err() {
                 error!("Failed to send shutdown signal");
                 return Err("Error sending shutdown signal".to_string());

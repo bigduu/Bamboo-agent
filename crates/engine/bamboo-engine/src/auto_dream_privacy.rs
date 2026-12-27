@@ -2412,7 +2412,7 @@ fn structured_sources_contain_secret(sources: &[&str], label_fields: &[(usize, &
 /// credential labels before testing every remaining field as the value. The
 /// hard label-fragment cap keeps this conservative check bounded without
 /// rejecting ordinary records merely because they contain many fields.
-pub(crate) fn extraction_sources_are_secret_safe(sources: &[&str]) -> bool {
+pub fn extraction_sources_are_secret_safe(sources: &[&str]) -> bool {
     // A technical hash label exempts a token only when both occur in the same
     // field. Candidate-wide exemptions let an unrelated tag such as `commit`
     // launder an opaque credential stored in another field.

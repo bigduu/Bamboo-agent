@@ -270,7 +270,7 @@ fn hash_field(fingerprint: &mut Sha256, bytes: &[u8]) {
     fingerprint.update(bytes);
 }
 
-const STRICT_ARGUMENT_TOOL_NAMES: [&str; 11] = [
+const STRICT_ARGUMENT_TOOL_NAMES: [&str; 12] = [
     "Write",
     "Edit",
     "NotebookEdit",
@@ -282,6 +282,7 @@ const STRICT_ARGUMENT_TOOL_NAMES: [&str; 11] = [
     "sub_session_manager",
     "memory",
     "personal_ledger",
+    "personal_followup",
 ];
 
 fn normalize_tool_for_policy(raw_tool_name: &str, admitted_execution_name: Option<&str>) -> String {
@@ -358,13 +359,14 @@ pub(super) fn validate_tool_call_arguments_for_execution(
     tool_call: &ToolCall,
     execution_name: &str,
 ) -> Result<(), String> {
-    let exact_shell = matches!(execution_name, "exec_command" | "write_stdin");
-    let normalized_tool_name = if exact_shell {
+    let strict_owner = matches!(execution_name, "exec_command" | "write_stdin")
+        || bamboo_domain::tool_names::personal_tool_contract(execution_name).is_some();
+    let normalized_tool_name = if strict_owner {
         execution_name.to_owned()
     } else {
         normalize_tool_for_policy(&tool_call.function.name, None)
     };
-    if !exact_shell
+    if !strict_owner
         && !STRICT_ARGUMENT_TOOL_NAMES
             .iter()
             .any(|name| name.eq_ignore_ascii_case(&normalized_tool_name))
@@ -939,6 +941,16 @@ mod tests {
         let error =
             validate_tool_call_arguments_for_execution(&call, "personal_ledger").unwrap_err();
         assert!(!error.contains("private errand"));
+    }
+
+    #[test]
+    fn personal_followup_rejects_truncated_proposals_without_logging_the_goal() {
+        for reference in ["personal_followup", "default::PERSONAL_FOLLOWUP"] {
+            let call = tool_call(reference, r#"{"action":"propose","goal":"private errand""#);
+            let error =
+                validate_tool_call_arguments_for_execution(&call, "personal_followup").unwrap_err();
+            assert!(!error.contains("private errand"));
+        }
     }
 
     #[test]

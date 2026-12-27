@@ -169,7 +169,10 @@ impl OverlayToolExecutor {
     ) -> Result<ToolOutcome, ToolError> {
         check_raw_tool_input(self.overlay.name(), &call.function.arguments)?;
         // A direct invocation or a restored approval may bypass round parsing.
-        let args = if self.overlay.name() == "personal_ledger" && ctx.pre_parsed_args.is_none() {
+        let args = if bamboo_domain::tool_names::personal_tool_contract(self.overlay.name())
+            .is_some()
+            && ctx.pre_parsed_args.is_none()
+        {
             bamboo_agent_core::tools::parse_tool_args(&call.function.arguments)?
         } else {
             self.resolve_args(call, &ctx)

@@ -50,16 +50,15 @@ impl Tool for Concrete {
         }
     }
     fn requires_executing_supervisor(&self) -> bool {
-        self.name == "personal_ledger"
+        bamboo_domain::tool_names::personal_tool_contract(&self.name).is_some()
     }
     fn execution_contract(&self) -> Option<&'static str> {
         match self.name.as_str() {
-            "personal_ledger" => Some(bamboo_domain::tool_names::PERSONAL_LEDGER_CONTRACT),
             "spawn_session" => Some(FRAMEWORK_ROOT_SPAWN_CONTRACT_V1),
             bamboo_domain::SESSION_COORDINATION_TOOL_NAME => Some(
                 bamboo_tools::scoped_session_send_permission::SESSION_COORDINATION_EXECUTION_CONTRACT,
             ),
-            _ => None,
+            name => bamboo_domain::tool_names::personal_tool_contract(name),
         }
     }
     fn classify(&self, _: &Value) -> ToolClass {

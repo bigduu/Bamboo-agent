@@ -412,16 +412,14 @@ pub async fn execute_approved_tool<'a>(
             let config = current_config.await?;
             return dispatch_mcp_skill(command, tools, call, &config, session, tool_ctx).await;
         }
-    } else if name == "personal_ledger" {
+    } else if bamboo_domain::tool_names::personal_tool_contract(name).is_some() {
         let catalog = super::super::session_setup::tool_schemas::authorized_catalog(
             &current_config.await?,
             tools,
             session,
         );
         if !catalog.iter().any(|entry| entry.execution_name() == name) {
-            return Err(ToolError::Execution(
-                "Personal ledger no longer available".into(),
-            ));
+            return Err(ToolError::Execution(format!("{name} no longer available")));
         }
     }
     tools
@@ -654,11 +652,14 @@ async fn execute_tool_call_only_with_execution_name_inner(
             .is_some_and(|proof| Some(proof.kind()) == session_kind && proof.is_current());
     let work_unavailable =
         bamboo_domain::supervisor_work_tool(execution_name) && !executing_supervisor;
-    let personal_unavailable = execution_name == "personal_ledger"
+    let personal_unavailable = bamboo_domain::tool_names::personal_tool_contract(execution_name)
+        .is_some()
         && (!executing_supervisor
-            || !super::super::session_setup::tool_schemas::registered_personal_ledger(
+            || super::super::session_setup::tool_schemas::registered_personal_tool(
                 ctx.tools.as_ref(),
-            ));
+                execution_name,
+            )
+            .is_none());
     let evaluation_history = bamboo_tools::tools::exec_command::evaluation::enabled()
         && execution_name == "session_history_current";
     let outside_evaluation = bamboo_tools::tools::exec_command::evaluation::enabled()
@@ -707,7 +708,7 @@ async fn execute_tool_call_only_with_execution_name_inner(
                 };
                 format!("{code}: {execution_name} requires an installed concrete Host instance; names/contracts grant no capability and no operation was started")
             } else if personal_unavailable {
-                "Personal ledger requires the current Supervisor and its native Ledger tool".into()
+                format!("{execution_name} requires the current Supervisor and its native Host tool")
             } else if work_unavailable {
                 "Work tools require a trusted Supervisor session".into()
             } else {
@@ -4286,21 +4287,38 @@ mod hook_tests {
 
         let tools = crate::session_app::approval_replay::framework_fixture::FixtureTools::new(&[
             "personal_ledger",
+            "personal_followup",
             "ledger",
         ]);
         let mut session = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
         session.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
             incarnation_id: uuid::Uuid::new_v4(),
         };
-        let call = ToolCall {
-            id: "personal-approved".into(),
-            tool_type: "function".into(),
-            function: FunctionCall {
-                name: "personal_ledger".into(),
-                arguments: json!({"action":"create","title":"Booked"}).to_string(),
-            },
-        };
-        for disabled in ["ledger", "personal_ledger"] {
+        for (name, disabled, args) in [
+            (
+                "personal_ledger",
+                "ledger",
+                json!({"action":"create","title":"Booked"}),
+            ),
+            (
+                "personal_ledger",
+                "personal_ledger",
+                json!({"action":"create","title":"Booked"}),
+            ),
+            (
+                "personal_followup",
+                "personal_followup",
+                json!({"action":"propose","goal":"Check","source":{"kind":"agenda"}}),
+            ),
+        ] {
+            let call = ToolCall {
+                id: "personal-approved".into(),
+                tool_type: "function".into(),
+                function: FunctionCall {
+                    name: name.into(),
+                    arguments: args.to_string(),
+                },
+            };
             session
                 .metadata
                 .insert("disabled_tools".into(), json!([disabled]).to_string());
@@ -4310,7 +4328,7 @@ mod hook_tests {
                 None,
                 [],
                 &call,
-                "personal_ledger",
+                name,
                 bamboo_agent_core::tools::ToolExecutionContext::none(&call.id),
             )
             .await;
@@ -6207,6 +6225,8 @@ mod hook_tests {
             "SPAWN_SESSION",
             "personal_ledger",
             "host::PERSONAL_LEDGER",
+            "personal_followup",
+            "host::PERSONAL_FOLLOWUP",
         ] {
             let (preview, warning) = parse_warning_log_details(execution_name, raw, &warning);
             assert_eq!(preview, "[redacted]");

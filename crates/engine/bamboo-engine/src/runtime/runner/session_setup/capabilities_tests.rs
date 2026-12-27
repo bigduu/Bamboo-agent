@@ -244,7 +244,10 @@ fn supervisor_personal_ledger_follows_live_tool_exposure_in_both_modes() {
         incarnation_id: uuid::Uuid::new_v4(),
     };
     let config = config(2);
-    let tools = [schema("personal_ledger", &["agenda", "create"])];
+    let tools = [
+        schema("personal_ledger", &["agenda", "create"]),
+        schema("personal_followup", &["list", "propose"]),
+    ];
     for ultra in [false, true] {
         session.set_root_orchestration_only(ultra).unwrap();
         for (mode, expected) in [
@@ -258,8 +261,10 @@ fn supervisor_personal_ledger_follows_live_tool_exposure_in_both_modes() {
                 );
             let view = guidance(&session, &config, &tools, &wire, mode);
             let observed = facts(&view);
-            assert_eq!(observed["personal_ledger"], expected);
-            assert!(observed["main_execution"].get("personal_ledger").is_none());
+            for name in ["personal_ledger", "personal_followup"] {
+                assert_eq!(observed[name], expected);
+                assert!(observed["main_execution"].get(name).is_none());
+            }
             assert_eq!(
                 view.routes
                     .unwrap()
@@ -269,6 +274,7 @@ fn supervisor_personal_ledger_follows_live_tool_exposure_in_both_modes() {
             );
             let disabled = guidance(&session, &config, &[], &wire, mode);
             assert!(facts(&disabled).get("personal_ledger").is_none());
+            assert!(facts(&disabled).get("personal_followup").is_none());
         }
     }
     let child = Session::new_child_of("child", &session, "model", "worker");
@@ -282,6 +288,7 @@ fn supervisor_personal_ledger_follows_live_tool_exposure_in_both_modes() {
             CapabilityLoadingMode::LegacyFullCatalog,
         );
         assert!(facts(&view).get("personal_ledger").is_none());
+        assert!(facts(&view).get("personal_followup").is_none());
     }
 }
 

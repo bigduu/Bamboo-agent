@@ -1530,6 +1530,23 @@ impl AppState {
                 tools,
                 Arc::new(crate::tools::BrowserEvalTool::new(browser.clone())),
             ));
+        let personal_followups = super::personal_followups::PersonalFollowups::new(
+            &data_dir,
+            storage.clone(),
+            config.clone(),
+            provider_registry.clone(),
+            session_activation_router.clone(),
+            &account_sink,
+            tickets.clone(),
+            mcp_proxy_shutdown.clone(),
+        );
+        let tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> =
+            Arc::new(crate::tools::OverlayToolExecutor::new(
+                tools,
+                Arc::new(super::personal_followups::PersonalFollowupTool(
+                    Arc::downgrade(&personal_followups),
+                )),
+            ));
         let paced_loops = Arc::new(super::paced_loop::PacedLoops::new(
             session_store.clone(),
             persistence.clone(),
@@ -1634,6 +1651,7 @@ impl AppState {
         );
         if startup.start_inbox_reconciler() {
             discussions.start_polling(mcp_proxy_shutdown.clone());
+            personal_followups.listen(&account_sink);
             tickets.spawn_project_scans(mcp_proxy_shutdown.clone());
             tickets.spawn_worker_observations(&account_sink, mcp_proxy_shutdown.clone());
             observer_subscriptions.spawn_material_notifications(mcp_proxy_shutdown.clone());
@@ -1875,6 +1893,7 @@ impl AppState {
             tickets,
             child_completion_coordinator,
             paced_loops,
+            personal_followups,
             guardian_spawner,
             bash_resume_hook,
             schedule_store,

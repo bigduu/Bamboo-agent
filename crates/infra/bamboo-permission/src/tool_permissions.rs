@@ -1513,6 +1513,18 @@ pub fn check_permissions(
                 "unsupported personal ledger action".into(),
             )),
         },
+        "personal_followup" => match required_string_arg(args, "action")? {
+            "list" => Ok(None),
+            "propose" => Ok(Some(vec![PermissionContext::new(
+                PermissionType::WriteFile,
+                "personal_followup propose".to_owned(),
+                "Save a follow-up proposal. Only the user can start it in the assistant panel."
+                    .to_owned(),
+            )])),
+            _ => Err(PermissionError::InvalidArguments(
+                "unsupported personal follow-up action".into(),
+            )),
+        },
         "supervisor_log_monitor" => match required_string_arg(args, "action")? {
             "list" => Ok(None),
             action @ ("start" | "stop" | "resume") => Ok(Some(vec![PermissionContext::new(
@@ -4257,6 +4269,23 @@ mod tests {
             assert_eq!(checks[0].permission_type, PermissionType::WriteFile);
         }
         assert!(check_permissions("personal_ledger", &json!({"action":"upsert"})).is_err());
+    }
+
+    #[test]
+    fn personal_followup_only_permits_listing_and_saving_proposals() {
+        let name = "personal_followup";
+        assert!(check_permissions(name, &json!({"action":"list"}))
+            .unwrap()
+            .is_none());
+        let proposal = check_permissions(name, &json!({"action":"propose","goal":"private"}))
+            .unwrap()
+            .unwrap();
+        assert_eq!(proposal[0].permission_type, PermissionType::WriteFile);
+        assert_eq!(proposal[0].resource, "personal_followup propose");
+        for action in ["resume", "start", "signal", "configure", "pause", "remove"] {
+            assert!(check_permissions(name, &json!({"action":action})).is_err());
+        }
+        assert!(check_permissions(name, &json!({})).is_err());
     }
 
     #[test]
