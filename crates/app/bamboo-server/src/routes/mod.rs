@@ -3,7 +3,9 @@
 //! This module provides explicit route registration for all API endpoints,
 //! with no macro-based routing for consistency and clarity.
 
-use actix_web::web;
+use actix_web::{dev::HttpServiceFactory, middleware::from_fn, web};
+
+use crate::handlers::settings::enforce_access_password_middleware;
 
 mod agent;
 mod bamboo_v1;
@@ -14,6 +16,12 @@ pub use agent::agent_routes;
 pub(crate) use agent::plugin_scope;
 pub use bamboo_v1::bamboo_v1_routes;
 pub use provider::{anthropic_routes, gemini_routes, openai_prefixed_routes};
+
+fn native_scope(prefix: &str, routes: fn(&mut web::ServiceConfig)) -> impl HttpServiceFactory {
+    web::scope(prefix)
+        .wrap(from_fn(enforce_access_password_middleware))
+        .configure(routes)
+}
 
 /// Register the shared API routes. The server applies rate limiting at the App level.
 pub fn configure_routes(cfg: &mut web::ServiceConfig) {
