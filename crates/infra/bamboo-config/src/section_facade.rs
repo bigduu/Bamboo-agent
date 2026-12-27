@@ -136,27 +136,6 @@ mod observed_credential_hydration_tests {
     }
 }
 
-/// Stable logical identity for every section in the accepted #597 ADR.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum SectionId {
-    Core,
-    Providers,
-    Mcp,
-    ToolsSkills,
-    Memory,
-    Subagents,
-    Notifications,
-    Connect,
-    ClusterFabric,
-    Env,
-    AccessControl,
-    Hooks,
-    ModelPolicy,
-    ModelLimits,
-    Credentials,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SectionDescriptor {
     pub id: SectionId,
@@ -165,98 +144,46 @@ pub struct SectionDescriptor {
     pub sensitive: bool,
 }
 
-pub const SECTION_DESCRIPTORS: [SectionDescriptor; 15] = [
-    SectionDescriptor {
-        id: SectionId::Core,
-        name: "core",
-        file_name: "core.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::Providers,
-        name: "providers",
-        file_name: "providers.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::Mcp,
-        name: "mcp",
-        file_name: "mcp.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::ToolsSkills,
-        name: "tools-skills",
-        file_name: "tools-skills.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::Memory,
-        name: "memory",
-        file_name: "memory.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::Subagents,
-        name: "subagents",
-        file_name: "subagents.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::Notifications,
-        name: "notifications",
-        file_name: "notifications.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::Connect,
-        name: "connect",
-        file_name: "connect.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::ClusterFabric,
-        name: "cluster-fabric",
-        file_name: "cluster-fabric.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::Env,
-        name: "env",
-        file_name: "env.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::AccessControl,
-        name: "access-control",
-        file_name: "access-control.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::Hooks,
-        name: "hooks",
-        file_name: "hooks.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::ModelPolicy,
-        name: "model-policy",
-        file_name: "model-policy.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::ModelLimits,
-        name: "model-limits",
-        file_name: "model_limits.json",
-        sensitive: false,
-    },
-    SectionDescriptor {
-        id: SectionId::Credentials,
-        name: "credentials",
-        file_name: "credentials.json",
-        sensitive: true,
-    },
-];
+// Keep the serialized identity and its file metadata in declaration order.
+macro_rules! sections {
+    ($( $id:ident => ($name:literal, $file:literal, $sensitive:literal) ),+ $(,)?) => {
+        /// Stable logical identity for every section in the accepted #597 ADR.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        pub enum SectionId {
+            $(
+                #[serde(rename = $name)]
+                $id,
+            )+
+        }
+
+        pub const SECTION_DESCRIPTORS: [SectionDescriptor; 15] = [
+            $(SectionDescriptor {
+                id: SectionId::$id,
+                name: $name,
+                file_name: $file,
+                sensitive: $sensitive,
+            },)+
+        ];
+    };
+}
+
+sections! {
+    Core => ("core", "core.json", false),
+    Providers => ("providers", "providers.json", false),
+    Mcp => ("mcp", "mcp.json", false),
+    ToolsSkills => ("tools-skills", "tools-skills.json", false),
+    Memory => ("memory", "memory.json", false),
+    Subagents => ("subagents", "subagents.json", false),
+    Notifications => ("notifications", "notifications.json", false),
+    Connect => ("connect", "connect.json", false),
+    ClusterFabric => ("cluster-fabric", "cluster-fabric.json", false),
+    Env => ("env", "env.json", false),
+    AccessControl => ("access-control", "access-control.json", false),
+    Hooks => ("hooks", "hooks.json", false),
+    ModelPolicy => ("model-policy", "model-policy.json", false),
+    ModelLimits => ("model-limits", "model_limits.json", false),
+    Credentials => ("credentials", "credentials.json", true),
+}
 
 impl SectionId {
     /// Every public section has a plain file. A domain transaction may still
