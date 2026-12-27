@@ -1462,20 +1462,13 @@ async fn configure_routes_with_rate_limiting_registers_expected_api_prefixes() {
     assert_expected_api_prefixes(configure_routes_with_rate_limiting).await;
 }
 
-/// #251 (finding 1): every route that used to live ONLY under bare `/v1/*`
-/// (commands/settings/skills/tools/workspace/cluster) must now ALSO
-/// resolve under the canonical `/api/v1/*` prefix — proving the alias in
-/// `routes::bamboo_v1::bamboo_v1_routes` actually mounts both prefixes, not
-/// just the legacy one.
 #[actix_web::test]
 async fn bamboo_v1_routes_resolve_under_both_canonical_and_legacy_prefix() {
     let app = test::init_service(App::new().configure(configure_routes)).await;
 
-    // A representative sample spanning every route group registered by
-    // `bamboo_routes_scope` (commands / settings / skills / tools / workspace /
-    // provider-catalog / provider-instances / cluster nodes).
     let relative_paths = [
         "/commands",
+        "/commands/example/item",
         "/bamboo/workflows",
         "/bamboo/workflow-definitions/example?target=user",
         "/sessions/session/workflow-runs",
@@ -1504,12 +1497,26 @@ async fn bamboo_v1_routes_resolve_under_both_canonical_and_legacy_prefix() {
                 .insert_header((header::HOST, "localhost:9562"))
                 .to_request();
             let resp = test::call_service(&app, req).await;
-            assert_ne!(
-                resp.status(),
-                StatusCode::NOT_FOUND,
-                "expected {uri} to be registered (alias parity, #251 finding 1)"
+            assert!(
+                !matches!(
+                    resp.status(),
+                    StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+                ),
+                "GET {uri} returned {}",
+                resp.status()
             );
         }
+    }
+
+    for uri in [
+        "/v1/bootstrap",
+        "/v1/sessions",
+        "/api/v1/commands/example/a/b",
+        "/v1/commands/example/a/b",
+    ] {
+        let req = test::TestRequest::get().uri(uri).to_request();
+        let resp = test::call_service(&app, req).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "GET {uri}");
     }
 }
 

@@ -903,25 +903,7 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
         scope = scope.route("/dev/reset", web::post().to(agent::dev::reset));
     }
 
-    // Bamboo internal routes (commands/settings/skills/tools/workspace/
-    // provider-catalog/provider-instances/cluster-fabric) — nested
-    // into this SAME `/api/v1` scope (not a second competing
-    // `Scope("/api/v1")`) so they become reachable at the canonical prefix
-    // while a separate `/v1` scope (`routes::bamboo_v1::bamboo_v1_routes`)
-    // keeps mounting the identical routes as a legacy alias. #251 (finding 1)
-    // — see `bamboo_v1::bamboo_relative_routes`'s doc comment for why this
-    // must be a nested `.service()` call rather than its own top-level scope.
-    // MUST be registered LAST in this scope: its own path prefix is empty
-    // (`""`), which matches as a prefix of every remaining path — actix hands
-    // a matched scope the whole request and does not fall through to
-    // resources registered after it, so anything registered later here would
-    // be silently shadowed (caught by
-    // `dev_reset_route_registered_when_dev_endpoints_enabled` during
-    // development, when `/dev/reset` 404'd after being registered before
-    // this line).
-    scope = scope.service(super::bamboo_v1::bamboo_relative_routes());
-
-    cfg.service(scope);
+    cfg.service(scope.configure(super::bamboo_v1::shared_v1_routes));
 
     // Unversioned liveness/readiness probes (#251 finding 6). Registered at the
     // root — OUTSIDE the `/api/v1` scope and its access-password middleware — so
