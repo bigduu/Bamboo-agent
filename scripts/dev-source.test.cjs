@@ -305,7 +305,15 @@ test('the Actions merge reader needs no administration fields and still checks p
     return x
   }
   assert.deepEqual(verifyCandidate(candidate, setup().api), proof)
+  const rulesOnly = setup()
+  rulesOnly.routes['branches/dev'].protection = {}
+  assert.deepEqual(verifyCandidate(candidate, rulesOnly.api), proof)
   for (const change of [
+    x => delete x.routes['branches/dev'].protection,
+    x => x.routes['branches/dev'].protection = [],
+    x => x.routes['branches/dev'].protection.enabled = false,
+    x => x.routes['branches/dev'].protection.required_status_checks = null,
+    x => x.routes['branches/dev'].protection.required_status_checks = false,
     x => x.routes['branches/dev'].protected = false,
     x => x.routes['branches/dev'].commit.sha = tip,
     x => x.routes['branches/dev'].protection.required_status_checks.checks[0].app_id = 99,

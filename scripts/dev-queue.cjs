@@ -130,7 +130,7 @@ function github(request = gh, write = request) {
       console.error(message);
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, seconds * 1000);
     },
-    verify: (candidate) => require("./dev-source.cjs").verifyCandidate(candidate),
+    verify: (candidate, options) => require("./dev-source.cjs").verifyCandidate(candidate, options),
     get: request === gh ? githubRead : route => JSON.parse(request(`repos/${repo}/${route}`)),
     post: (route, payload) => JSON.parse(write("--method", "POST", `repos/${repo}/${route}`, "--input", "-", payload)),
     dispatch: ({ number, head, dev }) => JSON.parse(request("--method", "POST",
@@ -326,7 +326,7 @@ function applyTurn(api, dev, pr, runId) {
   }
   const candidate = { number, head, dev };
   if (action === "admit") candidate.admission = true;
-  const proof = action === "sync" ? null : api.verify(candidate);
+  const proof = action === "sync" ? null : api.verify(candidate, { actions: api.scheduled === true });
   if (action !== "sync" && (!sha.test(proof?.tree) || !sha.test(proof?.tested) ||
       !Number.isSafeInteger(proof?.runId) || proof.runId < 1 ||
       !Number.isSafeInteger(proof.attempt) || proof.attempt < 1)) throw new Error("Missing CI proof.");
