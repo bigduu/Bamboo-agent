@@ -5,6 +5,8 @@
 //! record per line. It is designed for append-only, fire-and-forget writes so
 //! that it never blocks or fails the main agent loop.
 
+mod signature;
+
 use chrono::Utc;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -38,6 +40,8 @@ pub(crate) struct ToolErrorRecord {
     pub args_preview: String,
     /// Hard error vs soft failure
     pub error_kind: ToolErrorKind,
+    /// Static grouping label for offline analysis alongside tool_name and error_kind.
+    pub error_signature: &'static str,
     /// The error / failure message
     pub error_message: String,
     /// First 512 chars of the tool result (only for soft failures)
@@ -57,13 +61,14 @@ fn truncate(s: &str, max: usize) -> String {
     }
 }
 
-fn error_preview(tool_name: &str, value: &str) -> String {
-    let canonical = bamboo_domain::canonical_tool_name(tool_name);
-    if canonical.eq_ignore_ascii_case("browser")
-        || canonical.eq_ignore_ascii_case("browser_eval")
-        || canonical.eq_ignore_ascii_case("session_message")
-        || canonical.eq_ignore_ascii_case(bamboo_domain::SESSION_COORDINATION_TOOL_NAME)
-    {
+fn error_preview(canonical: &str, value: &str) -> String {
+    if matches!(
+        canonical,
+        "browser"
+            | "browser_eval"
+            | "session_message"
+            | bamboo_domain::SESSION_COORDINATION_TOOL_NAME
+    ) {
         // Browser and peer arguments, results and failure text can contain
         // private content. Keep correlation metadata, not those payloads.
         "[redacted]".to_string()
@@ -147,15 +152,17 @@ pub(crate) fn hard_error_record(
     arguments: &str,
     error_message: &str,
 ) -> ToolErrorRecord {
+    let canonical = bamboo_domain::canonical_tool_name(tool_name).to_ascii_lowercase();
     ToolErrorRecord {
         ts: Utc::now().to_rfc3339(),
         session_id: session_id.to_string(),
         round,
         tool_name: tool_name.to_string(),
         tool_call_id: tool_call_id.to_string(),
-        args_preview: error_preview(tool_name, arguments),
+        args_preview: error_preview(&canonical, arguments),
         error_kind: ToolErrorKind::Hard,
-        error_message: error_preview(tool_name, error_message),
+        error_signature: signature::classify(&canonical, ToolErrorKind::Hard, error_message),
+        error_message: error_preview(&canonical, error_message),
         result_snippet: None,
     }
 }
@@ -169,22 +176,180 @@ pub(crate) fn soft_failure_record(
     arguments: &str,
     result_text: &str,
 ) -> ToolErrorRecord {
+    let canonical = bamboo_domain::canonical_tool_name(tool_name).to_ascii_lowercase();
     ToolErrorRecord {
         ts: Utc::now().to_rfc3339(),
         session_id: session_id.to_string(),
         round,
         tool_name: tool_name.to_string(),
         tool_call_id: tool_call_id.to_string(),
-        args_preview: error_preview(tool_name, arguments),
+        args_preview: error_preview(&canonical, arguments),
         error_kind: ToolErrorKind::Soft,
-        error_message: error_preview(tool_name, result_text),
-        result_snippet: Some(error_preview(tool_name, result_text)),
+        error_signature: signature::classify(&canonical, ToolErrorKind::Soft, result_text),
+        error_message: error_preview(&canonical, result_text),
+        result_snippet: Some(error_preview(&canonical, result_text)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signatures_are_scoped_to_tools_and_bounded_receipts() {
+        for (tool, message, label) in [
+            (
+                "default::Edit",
+                "Execution failed: old_string not found in target file",
+                "edit_no_match",
+            ),
+            (
+                "Write",
+                "Execution failed: Target file changed after last Read; PRIVATE",
+                "snapshot_changed",
+            ),
+            (
+                "write_stdin",
+                "Execution failed: Exec session not found or not owned: PRIVATE",
+                "exec_session_unavailable",
+            ),
+            (
+                "Bash",
+                "Execution failed: browser runtime busy",
+                "execution",
+            ),
+            ("Bash", "Tool not found: PRIVATE", "tool_not_found"),
+        ] {
+            let record = hard_error_record("session", 2, tool, "call", "{}", message);
+            assert_eq!(record.error_signature, label);
+            assert_eq!(record.error_message, message);
+        }
+
+        let conflict = r#"{"accepted":false,"reason":"target_run_changed"}"#;
+        let oversized = format!("{conflict}{}", " ".repeat(8192));
+        for (tool, result, label) in [
+            (
+                "default::SESSION_COORDINATION",
+                conflict,
+                "peer_run_conflict",
+            ),
+            ("session_coordination", oversized.as_str(), "soft_failure"),
+            ("session_message", conflict, "soft_failure"),
+            (
+                "Task",
+                "Invalid arguments: Cannot revise Task plan: PRIVATE",
+                "task_replan_rejected",
+            ),
+        ] {
+            let record = soft_failure_record("session", 2, tool, "call", "{}", result);
+            assert_eq!(record.error_signature, label);
+        }
+    }
+
+    #[tokio::test]
+    async fn signatures_separate_private_failures_without_exporting_dynamic_values() {
+        let home = tempfile::tempdir().unwrap();
+        let path = home.path().join("tool_errors.jsonl");
+        let cases = [
+            (
+                "session_message",
+                "Execution failed: peer target is unavailable",
+                "peer_unavailable",
+            ),
+            (
+                "default::SESSION_MESSAGE",
+                "Execution failed: scoped_session_send_read_only: PRIVATE",
+                "peer_read_only",
+            ),
+            (
+                "session_coordination",
+                "Invalid arguments: scoped_session_send_target_reference_required: PRIVATE",
+                "peer_target_reference_required",
+            ),
+            (
+                "session_message",
+                "Execution failed: scoped_session_send_PRIVATE: detail",
+                "execution",
+            ),
+            (
+                "browser",
+                "Execution failed: browser runtime unavailable: PRIVATE",
+                "browser_unavailable",
+            ),
+            (
+                "default::BROWSER_EVAL",
+                "Execution failed: browser page changed; refresh state and retry",
+                "browser_page_changed",
+            ),
+            (
+                "BROWSER",
+                "Invalid arguments: browser requires nonempty PRIVATE",
+                "invalid_arguments",
+            ),
+            (
+                "browser",
+                "Execution failed: PRIVATE browser runtime busy",
+                "execution",
+            ),
+            ("browser", "PRIVATE: browser runtime busy", "hard_failure"),
+        ];
+        let soft = [
+            (
+                r#"{"accepted":false,"action":"steer","conflict":{"reason":"run_changed","expected_run_id":"PRIVATE"}}"#,
+                "peer_run_conflict",
+            ),
+            (
+                r#"{"accepted":true,"activation_error":"receiver_activation_ineligible","message_id":"PRIVATE"}"#,
+                "peer_activation_ineligible",
+            ),
+            (
+                r#"{"activation_error":"PRIVATE","code":"PRIVATE"}"#,
+                "soft_failure",
+            ),
+            (
+                r#"{"accepted":false,"action":"steer","conflict":{"reason":"PRIVATE"}}"#,
+                "soft_failure",
+            ),
+            ("{PRIVATE", "soft_failure"),
+        ];
+        for (tool, error, _) in cases {
+            append_tool_error_to_path(
+                hard_error_record("session", 1, tool, "call", "PRIVATE", error),
+                path.clone(),
+            )
+            .await;
+        }
+        for (result, _) in soft {
+            append_tool_error_to_path(
+                soft_failure_record(
+                    "session",
+                    1,
+                    "default::session_message",
+                    "call",
+                    "PRIVATE",
+                    result,
+                ),
+                path.clone(),
+            )
+            .await;
+        }
+        let log = tokio::fs::read_to_string(path).await.unwrap();
+        assert!(!log.contains("PRIVATE"));
+        let actual: Vec<_> = log
+            .lines()
+            .map(|line| {
+                let record: serde_json::Value = serde_json::from_str(line).unwrap();
+                assert_eq!(record["error_message"], "[redacted]");
+                record["error_signature"].clone()
+            })
+            .collect();
+        let expected: Vec<_> = cases
+            .iter()
+            .map(|(_, _, label)| *label)
+            .chain(soft.iter().map(|(_, label)| *label))
+            .collect();
+        assert_eq!(actual, expected);
+    }
 
     #[tokio::test]
     async fn peer_hard_and_soft_error_jsonl_redacts_message_and_routing() {
