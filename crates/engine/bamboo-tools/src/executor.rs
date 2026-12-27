@@ -50,14 +50,18 @@ fn preview_for_log(value: &str, max_chars: usize) -> String {
 /// Repaired JSON warnings contain the input twice, in the raw preview and
 /// in the repair detail. Keep both out of every executor's logs.
 pub fn private_tool_arguments(name: &str) -> bool {
+    // The legacy alias table maps spawn_session to SubAgent. Preserve the
+    // actual executor spelling even when it carries a provider namespace.
+    let name = name.rsplit("::").next().unwrap_or(name).trim();
     matches!(
-        canonical_tool_name(name).to_ascii_lowercase().as_str(),
+        name.to_ascii_lowercase().as_str(),
         "browser"
             | "browser_eval"
             | "session_message"
             | "session_coordination"
             | "session_loop"
             | "spawn_session"
+            | "spawnsession"
             | "personal_ledger"
             | "ledger"
             | "work_overview"
@@ -1815,6 +1819,8 @@ mod tests {
     #[test]
     fn malformed_private_arguments_redact_both_log_previews() {
         for (tool_name, raw) in [
+            ("default::spawn_session", r#"{"message":"private dispatch"#),
+            ("host::PERSONAL_LEDGER", r#"{"title":"private follow-up"#),
             (
                 "browser",
                 r#"{"action":"type","text":"private browser input"#,
