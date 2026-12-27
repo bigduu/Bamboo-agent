@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use super::image_fallback::resolve_image_fallback;
 use super::{ExecuteRequest, ExecuteSyncInfo, ExecuteSyncReason};
 use crate::app_state::{AgentStatus, AppState};
-use crate::handlers::agent::chat::{ChatResponse, HttpExecuteAdmission};
+use crate::handlers::agent::chat::{ChatAdmission, ChatResponse, HttpExecuteAdmission};
 use bamboo_domain::session::runtime_metadata_access::QUEUED_CHAT_INGRESS_KEY;
 use bamboo_domain::{SessionActivationPort, SessionMessageId};
 use bamboo_engine::execution::SessionExecutionReservation;
@@ -214,6 +214,7 @@ pub(super) enum ExecuteOrigin<'a> {
     InProcess,
     Chat {
         input: &'a ChatResponse,
+        failed_turn: Option<&'a bamboo_engine::config::FailedTurn>,
         admitted_birth: Option<DateTime<Utc>>,
     },
 }
@@ -228,13 +229,13 @@ impl ExecuteOrigin<'_> {
 /// input may select that exact pending receipt only, never the latest turn.
 pub(crate) async fn start_chat_turn(
     state: web::Data<AppState>,
-    chat: &ChatResponse,
+    admission: &mut ChatAdmission,
     execution: ExecuteRequest,
-    replay: bool,
     birth: Option<DateTime<Utc>>,
-    admitted_birth: Option<DateTime<Utc>>,
-    mut owner: Option<SessionExecutionReservation>,
 ) -> HttpResponse {
+    let chat = &admission.chat;
+    let replay = admission.replay;
+    let mut owner = admission.owner.take();
     let selected = if replay || birth.is_some() {
         let Some((id, generation)) = chat
             .message_id
@@ -279,7 +280,8 @@ pub(crate) async fn start_chat_turn(
     };
     let origin = ExecuteOrigin::Chat {
         input: chat,
-        admitted_birth: admitted_birth.filter(|_| selected.is_none()),
+        admitted_birth: admission.admitted_birth.filter(|_| selected.is_none()),
+        failed_turn: admission.failed_turn.as_ref(),
     };
     let response = Box::pin(handle_execute_inner(
         state.clone(),
@@ -360,6 +362,7 @@ async fn root_reservation_changed(
     let ExecuteOrigin::Chat {
         input,
         admitted_birth: Some(admitted_birth),
+        ..
     } = origin
     else {
         return root_reservation_retry_response();
@@ -815,7 +818,20 @@ async fn handle_reserved_execute(
         } else if interrupted_expected.is_some() {
             (None, None, false, true)
         } else {
-            let admission = admission.expect("new admission exists");
+            let mut admission = admission.expect("new admission exists");
+            if let (
+                ExecuteOrigin::Chat {
+                    input,
+                    failed_turn: Some(previous),
+                    ..
+                },
+                Some(inputs),
+            ) = (origin, admission.inputs.as_mut())
+            {
+                if let Some((id, generation)) = input.message_id.as_deref().zip(input.ingress_seq) {
+                    inputs.bind_failed_turn(previous, id, generation);
+                }
+            }
             (
                 admission.inputs,
                 admission.fresh_sync,

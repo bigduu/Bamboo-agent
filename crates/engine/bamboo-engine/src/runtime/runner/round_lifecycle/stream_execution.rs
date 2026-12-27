@@ -2347,7 +2347,10 @@ fn build_request_envelope_with_context_hashes<'a>(
         cache: cache_plan,
         continuation: None,
     };
-    if let Some(hash) = context_hashes.and_then(|hashes| hashes.fixed.as_mut()) {
+    if let Some(hash) = context_hashes
+        .as_deref_mut()
+        .and_then(|hashes| hashes.fixed.as_mut())
+    {
         hash.update([
             loading_mode as u8,
             native_protocol.map_or(u8::MAX, |protocol| protocol as u8),
@@ -2394,6 +2397,23 @@ fn build_request_envelope_with_context_hashes<'a>(
             transcript
                 .messages
                 .insert(index, guide.render_runtime_context_message());
+        }
+        // The live turn boundary must not enter the archive or the ledger.
+        if let Some((anchor, guide)) =
+            super::continuity::failed_turn::boundary(config, session, &real_transcript)
+        {
+            if let Some(index) =
+                super::continuity::failed_turn::unique_index(&transcript.messages, anchor)
+            {
+                if let Some(hashes) = context_hashes {
+                    hash_projection_part(&mut hashes.live, b"failed-turn");
+                    hash_projection_part(&mut hashes.live, anchor.id.as_bytes());
+                    hash_projection_context_blocks(&mut hashes.live, [&guide]);
+                }
+                transcript
+                    .messages
+                    .insert(index, guide.render_runtime_context_message());
+            }
         }
     }
 
