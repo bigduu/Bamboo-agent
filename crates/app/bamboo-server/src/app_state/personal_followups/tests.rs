@@ -36,11 +36,15 @@ fn edit(book: &mut Book, mut raw: Value, at: DateTime<Utc>) -> Result<(), Error>
 }
 
 fn start(source: Value) -> Book {
+    start_at(source, now())
+}
+
+fn start_at(source: Value, at: DateTime<Utc>) -> Book {
     let mut book = Book::empty(owner());
     edit(
         &mut book,
         json!({"action":"start","goal":"Wait for acceptance","source":source}),
-        now(),
+        at,
     )
     .unwrap();
     book
@@ -470,7 +474,9 @@ async fn a_failed_silent_write_stops_admission_and_interrupts_the_worker() {
 async fn second_host_cannot_claim_the_same_watch_and_restart_cannot_run_it() {
     let home = tempfile::tempdir().unwrap();
     let first = Store::new(home.path());
-    let book = start(json!({"kind":"agenda"}));
+    // Store::load reopens using the Host clock. Give it a live grant,
+    // independently of the fixed dates used in the pure scheduling tests.
+    let book = start_at(json!({"kind":"agenda"}), Utc::now());
     let owner = book.owner.clone();
     let mut guard = first.access().await;
     first.load(&mut guard, owner.clone()).await.unwrap();
@@ -487,6 +493,8 @@ async fn second_host_cannot_claim_the_same_watch_and_restart_cannot_run_it() {
     assert!(!saved.running());
     assert!(saved.paused);
     assert_eq!(saved.watches.len(), 1);
+    assert_eq!(saved.watches[0].status, Status::Active);
+    assert!(saved.snapshot()["watches"][0]["next_check_at"].is_null());
     let new_owner = Owner {
         supervisor: SupervisorReference {
             incarnation_id: Uuid::new_v4(),
