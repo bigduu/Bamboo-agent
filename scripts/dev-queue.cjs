@@ -64,9 +64,9 @@ function queueCheck(rollup) {
     if (outcome !== "SUCCESS") return {};
   }
   const gate = result("Dev queue");
-  if (gate?.conclusion === "SUCCESS") return { grant: gate.externalId, grantedAt: Date.parse(gate.completedAt) };
   const full = FEATURE_CHECKS.map(result);
   const fullChecks = full.every(c => c.id && c.conclusion === "SUCCESS") ? batches.digest(full.map(c => c.id)) : undefined;
+  if (gate?.conclusion === "SUCCESS") return { grant: gate.externalId, grantedAt: Date.parse(gate.completedAt), fullChecks };
   return { fullChecks, greenAt: Math.max(...full.map(c => Date.parse(c.completedAt))),
     missingGate: !checks.some(c => c.name === "Dev queue" || c.context === "Dev queue") };
 }

@@ -243,7 +243,9 @@ and mark the PR as a draft to park it. A new SHA needs fresh review and a new
 request. After a failure, inspect CI or the admission run before resubmitting.
 If the queue asks for a fresh dev sync, use
 `node scripts/dev-queue.cjs --sync PR_NUMBER HEAD_SHA` and review the new
-head. A changed CI attempt after a grant needs a fresh head.
+head. A changed CI attempt after a grant needs a fresh head. If dev moved
+after admission, an unchanged, authorized head can enter a new integration.
+Only that integration can earn a fresh grant against the new base.
 
 The [scheduler](.github/workflows/dev-schedule.yml) runs when a request, CI
 or Dev source finishes. A five-minute schedule recovers missed events.
