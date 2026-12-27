@@ -630,8 +630,11 @@ mod tests {
             );
             for request in requests {
                 let body: serde_json::Value = request.body_json().unwrap();
-                assert!(body.get("tools").is_none());
-                assert!(body.get("tool_choice").is_none());
+                // OpenAI-compatible chat serializes an empty tools array.
+                assert!(
+                    body["tools"].is_null() || body["tools"].as_array().is_some_and(Vec::is_empty)
+                );
+                assert!(body["tool_choice"].is_null());
             }
         }
     }
