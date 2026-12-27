@@ -302,51 +302,26 @@ fn validate_external_archive_path(
     Ok(path.to_string())
 }
 
-fn portable_archive_key(path: &str) -> String {
-    path.to_lowercase()
-}
-
 fn register_external_archive_path(
     path: &str,
     kind: ExternalArchiveEntryKind,
     entries: &mut HashMap<String, (String, ExternalArchiveEntryKind)>,
-    required_directories: &mut HashMap<String, String>,
 ) -> Result<(), FrontendPackageError> {
-    for (index, _) in path.match_indices('/') {
-        let parent = &path[..index];
-        let key = portable_archive_key(parent);
+    use ExternalArchiveEntryKind::Directory;
+
+    let parents = path
+        .match_indices('/')
+        .map(|(end, _)| (&path[..end], Directory));
+    for (name, kind) in parents.chain([(path, kind)]) {
+        let key = name.to_lowercase();
         if let Some((existing, existing_kind)) = entries.get(&key) {
-            if *existing_kind == ExternalArchiveEntryKind::File || existing != parent {
-                return Err(FrontendPackageError::InvalidArchivePath(path.to_string()));
-            }
-        }
-        if let Some(existing) = required_directories.get(&key) {
-            if existing != parent {
+            if existing != name || *existing_kind != Directory || kind != Directory {
                 return Err(FrontendPackageError::InvalidArchivePath(path.to_string()));
             }
         } else {
-            required_directories.insert(key, parent.to_string());
+            entries.insert(key, (name.to_string(), kind));
         }
     }
-
-    let key = portable_archive_key(path);
-    if kind == ExternalArchiveEntryKind::File && required_directories.contains_key(&key) {
-        return Err(FrontendPackageError::InvalidArchivePath(path.to_string()));
-    } else if kind == ExternalArchiveEntryKind::Directory {
-        if let Some(required) = required_directories.get(&key) {
-            if required != path {
-                return Err(FrontendPackageError::InvalidArchivePath(path.to_string()));
-            }
-        }
-    }
-    if let Some((existing, existing_kind)) = entries.get(&key) {
-        if existing != path || *existing_kind != kind || kind == ExternalArchiveEntryKind::File {
-            return Err(FrontendPackageError::InvalidArchivePath(path.to_string()));
-        }
-        return Ok(());
-    }
-
-    entries.insert(key, (path.to_string(), kind));
     Ok(())
 }
 
@@ -358,7 +333,6 @@ fn validate_external_frontend_archive(
     let mut archive = ZipArchive::new(file).map_err(FrontendPackageError::Zip)?;
     let mut contains_entry = false;
     let mut entries = HashMap::new();
-    let mut required_directories = HashMap::new();
     let mut content_files = Vec::new();
 
     for index in 0..archive.len() {
@@ -385,7 +359,7 @@ fn validate_external_frontend_archive(
         if enclosed_portable != normalized {
             return Err(FrontendPackageError::InvalidArchivePath(raw_name));
         }
-        register_external_archive_path(&normalized, kind, &mut entries, &mut required_directories)?;
+        register_external_archive_path(&normalized, kind, &mut entries)?;
 
         if kind == ExternalArchiveEntryKind::File && normalized == manifest.entry {
             contains_entry = true;
@@ -977,22 +951,30 @@ mod tests {
             assert!(validate_external_archive_path(path, ExternalArchiveEntryKind::File).is_err());
         }
 
+        use ExternalArchiveEntryKind::{Directory, File};
+
+        for ((first, first_kind), (second, second_kind)) in [
+            (("Assets/app.js", File), ("assets/other.js", File)),
+            (("assets/app.js", File), ("Assets", Directory)),
+            (("assets/app.js", File), ("assets", File)),
+            (("assets", File), ("assets/app.js", File)),
+            (("app.js", File), ("app.js", File)),
+        ] {
+            let mut entries = HashMap::new();
+            register_external_archive_path(first, first_kind, &mut entries).unwrap();
+            let error =
+                register_external_archive_path(second, second_kind, &mut entries).unwrap_err();
+            assert!(matches!(error, FrontendPackageError::InvalidArchivePath(p) if p == second));
+        }
+
         let mut entries = HashMap::new();
-        let mut required_directories = HashMap::new();
-        register_external_archive_path(
-            "Assets/app.js",
-            ExternalArchiveEntryKind::File,
-            &mut entries,
-            &mut required_directories,
-        )
-        .expect("the first portable path should register");
-        assert!(register_external_archive_path(
-            "assets/other.js",
-            ExternalArchiveEntryKind::File,
-            &mut entries,
-            &mut required_directories,
-        )
-        .is_err());
+        for (path, kind) in [
+            ("assets", Directory),
+            ("assets/app.js", File),
+            ("assets", Directory),
+        ] {
+            register_external_archive_path(path, kind, &mut entries).unwrap();
+        }
     }
 
     #[test]
