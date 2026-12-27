@@ -1,5 +1,6 @@
 use actix_web::{dev::HttpServiceFactory, web};
 
+use super::{bamboo_v1::shared_v1_routes, native_scope};
 use crate::handlers::{agent, settings};
 
 fn mcp_scope() -> impl HttpServiceFactory {
@@ -32,12 +33,6 @@ fn mcp_scope() -> impl HttpServiceFactory {
         .route("/tools", web::get().to(agent::mcp::list_tools))
 }
 
-/// `/api/v1/plugins` — install / update / list / remove (Wave 2 § HTTP
-/// agent, `PLUGIN_PLAN.md`). See `handlers::agent::plugin`'s module docs for
-/// the full request/response contract and the auth-gate note (this scope is
-/// registered inside `agent_routes`'s `/api/v1` scope below, so it inherits
-/// the same `enforce_access_password_middleware` wrap as every other
-/// mutating route here — no new auth was added).
 pub(crate) fn plugin_scope() -> impl HttpServiceFactory {
     web::scope("/plugins")
         .route("", web::get().to(agent::plugin::list_plugins))
@@ -101,12 +96,6 @@ pub(crate) fn plugin_scope() -> impl HttpServiceFactory {
         .route("/{id}", web::delete().to(agent::plugin::remove_plugin))
 }
 
-/// `/api/v1/ledger` exposes record reads, updates, cancellation and the
-/// time-bucketed agenda using the same store as the `ledger` agent tool.
-/// Registered inside `agent_routes`'s `/api/v1` scope below, so it inherits
-/// the same `enforce_access_password_middleware` wrap as every other route
-/// here. DELETE is a cancel transition — ledger records are never
-/// hard-deleted.
 fn ledger_scope() -> impl HttpServiceFactory {
     web::scope("/ledger")
         .route("/todos", web::get().to(agent::ledger::todos))
@@ -123,22 +112,16 @@ fn ledger_scope() -> impl HttpServiceFactory {
         .route("/agenda", web::get().to(agent::ledger::agenda))
 }
 
-/// Configure agent API routes (core agent functionality)
-///
-/// Routes for chat, execute, events, stop, history, task, respond, delete, health, metrics, mcp.
-///
-/// Per-session actions (execute/events/stop/history/task/respond/child-approval)
-/// are registered TWICE: once under the canonical nested
-/// `/sessions/{session_id}/…` form, and once more under their original flat
-/// `/…/{session_id}` form as a legacy alias to the identical handler — see the
-/// "canonical nested form" / "legacy flat aliases" comment blocks below.
-/// #251 (finding 4).
+/// Register the canonical API, public health probes and device endpoints.
 pub fn agent_routes(cfg: &mut web::ServiceConfig) {
-    let mut scope = web::scope("/api/v1")
-        .wrap(actix_web::middleware::from_fn(
-            settings::enforce_access_password_middleware,
-        ))
-        .service(crate::handlers::minilm::resource())
+    cfg.service(native_scope("/api/v1", agent_v1_routes))
+        .route("/healthz", web::get().to(agent::health::healthz))
+        .route("/readyz", web::get().to(agent::health::readyz))
+        .service(native_scope("/v2", device_routes));
+}
+
+fn agent_v1_routes(cfg: &mut web::ServiceConfig) {
+    cfg.service(crate::handlers::minilm::resource())
         .route("/bootstrap", web::get().to(agent::bootstrap::handler))
         .route(
             "/supervisor/default",
@@ -869,67 +852,25 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             "/metrics/v2/timeline",
             web::get().to(agent::metrics::v2_unified_timeline),
         )
-        // MCP routes
-        .service(mcp_scope());
+        .service(mcp_scope())
+        .service(plugin_scope())
+        .service(ledger_scope())
+        .service(crate::discussions::http::local_scope())
+        .service(
+            web::resource("/sessions/{session_id}/loop")
+                .route(web::get().to(agent::paced_loop::status))
+                .route(web::post().to(agent::paced_loop::mutate)),
+        );
 
-    // Plugin routes (Wave 2 § HTTP agent, PLUGIN_PLAN.md): install/update/
-    // list/remove over /api/v1/plugins. Appended after the existing service
-    // registrations above (not folded into the same builder chain) per
-    // PLUGIN_PLAN.md's append-only convention for this file, to minimize
-    // cross-branch conflicts with the other Wave-2 branches touching this
-    // same builder. Sits behind the SAME `enforce_access_password_middleware`
-    // wrap as everything else in this scope — see `plugin_scope`'s doc
-    // comment.
-    scope = scope.service(plugin_scope());
-
-    // Ledger routes (personal-assistant ledger, Phase 7): appended after the
-    // existing registrations per this file's append-only convention. Same
-    // access-password middleware as everything else in this scope — see
-    // `ledger_scope`'s doc comment.
-    scope = scope.service(ledger_scope());
-    scope = scope.service(crate::discussions::http::local_scope());
-
-    scope = scope.service(
-        web::resource("/sessions/{session_id}/loop")
-            .route(web::get().to(agent::paced_loop::status))
-            .route(web::post().to(agent::paced_loop::mutate)),
-    );
-
-    // Dev-only endpoints are a greenfield wipe of ALL sessions (`dev_reset`) with
-    // no auth. Register them ONLY when explicitly enabled, so a production/Docker
-    // deployment (release build, no env) never exposes an unauthenticated
-    // data-wipe POST. #11.
     if dev_endpoints_enabled() {
-        scope = scope.route("/dev/reset", web::post().to(agent::dev::reset));
+        cfg.route("/dev/reset", web::post().to(agent::dev::reset));
     }
 
-    cfg.service(scope.configure(super::bamboo_v1::shared_v1_routes));
+    cfg.configure(shared_v1_routes);
+}
 
-    // Unversioned liveness/readiness probes (#251 finding 6). Registered at the
-    // root — OUTSIDE the `/api/v1` scope and its access-password middleware — so
-    // load balancers / Kubernetes can probe a stable, unauthenticated path. Both
-    // are on the public allow-list in `is_public_access_route`; registering them
-    // before the SPA static fallback means the fallback never shadows them.
-    cfg.route("/healthz", web::get().to(agent::health::healthz));
-    cfg.route("/readyz", web::get().to(agent::health::readyz));
-
-    // v2-P1 (#181): the unified WebSocket multiplex. A single `GET /v2/stream`
-    // WS replaces the two v1 SSE streams plus a `stop` control uplink. Behind
-    // the SAME access-password middleware as `/api/v1`, so `local_bypass` keeps
-    // desktop loopback frictionless and public access still requires the
-    // password. The v1 SSE/REST endpoints above stay unchanged (dual-track).
-    // v2-P2 (#181): `/v2/pair` is on the public whitelist (a new device has no
-    // credential yet) and self-gates via the owner root password in its body.
-    // `/v2/stream` stays GATED by the same middleware.
-    // v2-P2 (#181, slice 2): `/v2/pair/code` (request a one-time code) and the
-    // `/v2/devices` management endpoints (list / revoke / rotate) are all GATED
-    // by the same middleware — only `/v2/pair` itself is on the public whitelist,
-    // because a brand-new device redeeming a code has no credential yet.
-    let v2_scope = web::scope("/v2")
-        .wrap(actix_web::middleware::from_fn(
-            settings::enforce_access_password_middleware,
-        ))
-        .route("/pair", web::post().to(settings::pair_device))
+fn device_routes(cfg: &mut web::ServiceConfig) {
+    cfg.route("/pair", web::post().to(settings::pair_device))
         .route("/pair/code", web::post().to(settings::create_pairing_code))
         .route("/devices", web::get().to(settings::list_devices))
         .route(
@@ -941,11 +882,6 @@ pub fn agent_routes(cfg: &mut web::ServiceConfig) {
             web::post().to(settings::rotate_device),
         )
         .route("/stream", web::get().to(agent::ws_v2::handler));
-    cfg.service(v2_scope);
-
-    // (The `/v1/agents` HTTP control-plane registry was retired in Phase 3 — the
-    // mailbox bus's connection table is the live-actor registry now; schedulable
-    // selection queries it via `ListConnected`.)
 }
 
 /// Whether the dev-only HTTP endpoints (e.g. `POST /api/v1/dev/reset`) should be

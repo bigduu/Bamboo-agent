@@ -464,11 +464,5 @@ pub(super) fn shared_v1_routes(cfg: &mut web::ServiceConfig) {
 
 /// Register the permanent `/v1` alias for the shared subset of `/api/v1`.
 pub fn bamboo_v1_routes(cfg: &mut web::ServiceConfig) {
-    cfg.service(
-        web::scope("/v1")
-            .wrap(actix_web::middleware::from_fn(
-                settings::enforce_access_password_middleware,
-            ))
-            .configure(shared_v1_routes),
-    );
+    cfg.service(super::native_scope("/v1", shared_v1_routes));
 }
