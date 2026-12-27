@@ -682,6 +682,13 @@ The JSONL header records the requested `shared_plugin_cache` and
 consistent when comparing timings. The historical measurements below
 predate shared startup caches.
 
+An empty shared directory can make the first arm pay for downloads that
+the second arm reuses. For a warm comparison, populate the cache for
+both versions before collecting samples. For cold downloads on every
+launch, prefix the startup command with `BAMBOO_PLUGIN_CACHE_DIR=''`.
+This keeps other experiments' cached files intact. An on-demand CLI
+can still complete a file task without installing either plugin.
+
 Startup uses ledger seeds starting at 11. Use identical build profiles.
 Without `--baseline` or `--with-installed`, the runner alternates between
 the default and [background installation](../guides/PLUGINS.md). Adding a previous
