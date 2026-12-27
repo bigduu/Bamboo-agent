@@ -536,6 +536,8 @@ impl UntrustedInputObservation {
     }
 }
 
+pub use crate::runtime::runner::round_lifecycle::continuity::failed_turn::FailedTurn;
+
 /// Execution-owned transport, with at most one existing Inbox admission batch
 /// (128 records), each retaining only an ID and an I-W-bounded request. There
 /// is no whole-batch Clone/Arc or body/config/Source snapshot. This is not Q-B's
@@ -543,6 +545,7 @@ impl UntrustedInputObservation {
 pub struct UntrustedExecutionInputs {
     observations: Box<[UntrustedInputObservation]>,
     startup: std::sync::Mutex<Option<StartupInputObservation>>,
+    pub(crate) failed_turn: Option<FailedTurn>,
     sdk_execution_id: Option<String>,
     sdk_hook_runner: Option<Arc<HookRunner>>,
     sdk_pending: std::sync::Mutex<Option<SdkPendingInput>>,
@@ -606,6 +609,7 @@ impl UntrustedExecutionInputs {
         Some(Self {
             observations: observations.into_boxed_slice(),
             startup: std::sync::Mutex::new(None),
+            failed_turn: None,
             sdk_execution_id: None,
             sdk_hook_runner: None,
             sdk_pending: std::sync::Mutex::new(None),
