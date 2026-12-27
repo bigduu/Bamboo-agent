@@ -897,8 +897,7 @@ fn supervisor_receipt(message: Message) -> Value {
     serde_json::from_str(&message.content).unwrap()
 }
 
-#[tokio::test]
-async fn personal_ledger_supervisor_manages_a_followup_via_the_installed_scheduler() {
+pub(in crate::app_state) async fn exercise_supervisor_personal_ledger() {
     async fn run(f: &Fixture, id: &str, args: Value) -> Value {
         let call = ToolCall {
             id: id.into(),
