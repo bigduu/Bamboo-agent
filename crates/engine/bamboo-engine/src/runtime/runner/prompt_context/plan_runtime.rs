@@ -1,5 +1,5 @@
 use bamboo_agent_core::Session;
-use bamboo_domain::{PlanModeStatus, TaskItem, TaskItemStatus};
+use bamboo_domain::{task_status_label, PlanModeStatus, TaskItem, TaskItemStatus};
 use bamboo_memory::plan_store::{
     PlanCursorArtifact, PlanSection, PlanSectionArtifact, PlanStateArtifact, PlanStore,
 };
@@ -45,15 +45,6 @@ struct PlanInjection {
     anchor_terms: Vec<String>,
     matched_anchor_terms: Vec<String>,
     matched_section_ids: Vec<String>,
-}
-
-fn task_status_label(status: &TaskItemStatus) -> &'static str {
-    match status {
-        TaskItemStatus::Pending => "pending",
-        TaskItemStatus::InProgress => "in_progress",
-        TaskItemStatus::Completed => "completed",
-        TaskItemStatus::Blocked => "blocked",
-    }
 }
 
 fn plan_status_label(status: PlanModeStatus) -> &'static str {
