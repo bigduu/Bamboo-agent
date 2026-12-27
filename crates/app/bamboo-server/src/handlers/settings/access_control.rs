@@ -955,67 +955,48 @@ pub async fn enforce_access_password_middleware<B: MessageBody + 'static>(
     req: ServiceRequest,
     next: Next<B>,
 ) -> Result<ServiceResponse<EitherBody<B>>, actix_web::Error> {
-    let path = req.path().to_string();
-    if is_public_access_route(&path) {
-        return next
-            .call(req)
-            .await
-            .map(ServiceResponse::map_into_left_body);
+    if let Err(error) = authorize_access(req.request()).await {
+        return Ok(req.into_response(error.error_response().map_into_right_body()));
     }
+    next.call(req)
+        .await
+        .map(ServiceResponse::map_into_left_body)
+}
 
-    let app_state = match req.app_data::<web::Data<AppState>>() {
-        Some(state) => state.clone(),
-        None => {
-            return next
-                .call(req)
-                .await
-                .map(ServiceResponse::map_into_left_body)
-        }
+async fn authorize_access(req: &HttpRequest) -> Result<(), AppError> {
+    let path = req.path();
+    if is_public_access_route(path) {
+        return Ok(());
+    }
+    let Some(app_state) = req.app_data::<web::Data<AppState>>() else {
+        return Ok(());
     };
 
-    // A `bcx1_` bearer opts into the narrower Codex run-token contract. It is
-    // validated even on loopback (where ordinary requests retain the existing
-    // desktop bypass), is accepted only for the OpenAI Responses surface, and
-    // never falls back to cookie/device auth if expired or revoked.
-    if let Some(token) = presented_bearer_token(req.request()) {
-        if token.starts_with(crate::codex_run_tokens::CODEX_RUN_TOKEN_PREFIX) {
-            let scoped_path = matches!(path.as_str(), "/openai/v1/responses" | "/openai/v1/models");
-            if scoped_path {
-                if let Some(context) = app_state.codex_run_tokens.verify(token) {
-                    req.extensions_mut().insert(context);
-                    return next
-                        .call(req)
-                        .await
-                        .map(ServiceResponse::map_into_left_body);
-                }
+    if let Some(token) = presented_bearer_token(req)
+        .filter(|token| token.starts_with(crate::codex_run_tokens::CODEX_RUN_TOKEN_PREFIX))
+    {
+        let context = match path {
+            "/openai/v1/responses" | "/openai/v1/models" => {
+                app_state.codex_run_tokens.verify(token)
             }
-            let response = AppError::Unauthorized(
+            _ => None,
+        }
+        .ok_or_else(|| {
+            AppError::Unauthorized(
                 "invalid, expired, or out-of-scope Codex run credential".to_string(),
             )
-            .error_response()
-            .map_into_right_body();
-            return Ok(req.into_response(response));
-        }
+        })?;
+        req.extensions_mut().insert(context);
+        return Ok(());
     }
 
     let config = app_state.config.read().await.clone();
-    // Auth is required when a credential mechanism is configured (a root password
-    // OR at least one active device) AND the request is not a local bypass. An
-    // instance with NO devices + NO password behaves EXACTLY as before — zero
-    // regression. When required, accept EITHER a verified password cookie OR a
-    // valid per-device token (#181). The allow-decision is centralized in
-    // `request_is_authorized` so the ws_v2 handler enforces the SAME rule (#189).
-    if request_is_authorized(req.request(), &config) {
-        return next
-            .call(req)
-            .await
-            .map(ServiceResponse::map_into_left_body);
+    if request_is_authorized(req, &config) {
+        return Ok(());
     }
-
-    let response = AppError::Unauthorized("access credential verification required".to_string())
-        .error_response()
-        .map_into_right_body();
-    Ok(req.into_response(response))
+    Err(AppError::Unauthorized(
+        "access credential verification required".to_string(),
+    ))
 }
 
 fn build_access_status(config: &Config, req: &HttpRequest) -> AccessStatusResponse {
