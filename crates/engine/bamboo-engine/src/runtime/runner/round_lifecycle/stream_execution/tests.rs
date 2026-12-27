@@ -7157,17 +7157,19 @@ fn only_client_deferred_definition_changes_can_reuse_the_prefix() {
     config.provider_name = Some("fixture".into());
     let project = |session: &mut Session, tools: &[ToolSchema], client| {
         let prepared = browser_history_prepared(session);
-        super::build_request_envelope_with_context_hashes(
+        super::request_envelope::build(
             session,
-            &prepared,
-            &config,
-            tools,
-            tools,
-            "test-model",
-            Progressive,
-            Some(ProviderProtocol::OpenAiResponsesV1),
-            client,
-            false,
+            super::request_envelope::Inputs {
+                prepared_context: &prepared,
+                config: &config,
+                tool_schemas: tools,
+                wire_tool_schemas: tools,
+                model: "test-model",
+                loading_mode: Progressive,
+                native_protocol: Some(ProviderProtocol::OpenAiResponsesV1),
+                client_search: client,
+                standalone_discovery: false,
+            },
             None,
             None,
         )
@@ -7217,17 +7219,19 @@ fn client_search_guidance_requires_a_usable_lookup_on_the_current_route() {
                    tools: &[ToolSchema],
                    client| {
         let prepared = browser_history_prepared(session);
-        let (envelope, _) = super::build_request_envelope_with_context_hashes(
+        let (envelope, _) = super::request_envelope::build(
             session,
-            &prepared,
-            config,
-            tools,
-            tools,
-            "test-model",
-            CapabilityLoadingMode::Progressive,
-            Some(ProviderProtocol::OpenAiResponsesV1),
-            client,
-            false,
+            super::request_envelope::Inputs {
+                prepared_context: &prepared,
+                config,
+                tool_schemas: tools,
+                wire_tool_schemas: tools,
+                model: "test-model",
+                loading_mode: CapabilityLoadingMode::Progressive,
+                native_protocol: Some(ProviderProtocol::OpenAiResponsesV1),
+                client_search: client,
+                standalone_discovery: false,
+            },
             None,
             None,
         );
@@ -8730,7 +8734,7 @@ async fn responses_input_contains_only_the_current_external_memory_projection() 
         "tools": [],
     });
     session.metadata.insert(memory_key.into(), legacy.into());
-    let legacy_block = super::build_external_memory_context_block(&session).unwrap();
+    let legacy_block = crate::runtime::runner::session_setup::prompt_envelope::build_external_memory_context_block(&session).unwrap();
     super::super::context_ledger::reconcile_model_context(
         &mut session,
         vec![legacy_block],
