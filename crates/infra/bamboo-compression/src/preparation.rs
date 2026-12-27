@@ -1957,8 +1957,15 @@ mod tests {
         );
     }
 
-    #[test]
-    fn prompt_cache_prioritizes_highest_token_savings_first() {
+    struct CacheCandidates {
+        session: Session,
+        budget: TokenBudget,
+        counter: DeterministicCounter,
+        small_tool_output: String,
+        large_tool_output: String,
+    }
+
+    fn competing_cache_candidates() -> CacheCandidates {
         let small_tool_output = "small-output ".repeat(120);
         let large_tool_output = "large-output ".repeat(240);
 
@@ -2014,6 +2021,23 @@ mod tests {
         ];
 
         let session = make_session_with_messages(messages);
+        CacheCandidates {
+            session,
+            budget,
+            counter,
+            small_tool_output,
+            large_tool_output,
+        }
+    }
+
+    #[test]
+    fn prompt_cache_prioritizes_highest_token_savings_first() {
+        let CacheCandidates {
+            session,
+            budget,
+            counter,
+            ..
+        } = competing_cache_candidates();
         let prepared = prepare_hybrid_context(&session, &budget, &counter).unwrap();
 
         let small_tool = prepared
@@ -2255,61 +2279,13 @@ mod tests {
         // drops the context back under the trigger. The estimate must reflect the
         // same early stop as the apply pass (i.e. only the larger candidate),
         // otherwise microcompact-first would skip a required summarization.
-        let small_tool_output = "small-output ".repeat(120);
-        let large_tool_output = "large-output ".repeat(240);
-
-        let counter = DeterministicCounter::new(6)
-            .with_message_token("System", 20)
-            .with_message_token("Turn one", 15)
-            .with_message_token("Read smaller file", 10)
-            .with_message_token(small_tool_output.clone(), 120)
-            .with_message_token("Read larger file", 10)
-            .with_message_token(large_tool_output.clone(), 280)
-            .with_message_token("Early analysis", 10)
-            .with_message_token("Turn two", 15)
-            .with_message_token("Read recent files 1", 10)
-            .with_message_token("recent-output-1", 8)
-            .with_message_token("Second turn analysis", 10)
-            .with_message_token("Turn three", 15)
-            .with_message_token("Read recent files 2", 10)
-            .with_message_token("recent-output-2", 8)
-            .with_message_token("Current conclusion", 10);
-
-        let mut budget =
-            TokenBudget::with_safety_margin(650, 100, BudgetStrategy::Window { size: 60 }, 0);
-        budget.compression_trigger_percent = 80;
-
-        let messages = vec![
-            Message::system("System"),
-            Message::user("Turn one"),
-            Message::assistant(
-                "Read smaller file",
-                Some(vec![create_named_tool_call("call_small", "Read")]),
-            ),
-            Message::tool_result("call_small", small_tool_output.clone()),
-            Message::assistant(
-                "Read larger file",
-                Some(vec![create_named_tool_call("call_large", "Read")]),
-            ),
-            Message::tool_result("call_large", large_tool_output.clone()),
-            Message::assistant("Early analysis", None),
-            Message::user("Turn two"),
-            Message::assistant(
-                "Read recent files 1",
-                Some(vec![create_named_tool_call("call_recent_one", "Read")]),
-            ),
-            Message::tool_result("call_recent_one", "recent-output-1"),
-            Message::assistant("Second turn analysis", None),
-            Message::user("Turn three"),
-            Message::assistant(
-                "Read recent files 2",
-                Some(vec![create_named_tool_call("call_recent_two", "Read")]),
-            ),
-            Message::tool_result("call_recent_two", "recent-output-2"),
-            Message::assistant("Current conclusion", None),
-        ];
-
-        let session = make_session_with_messages(messages);
+        let CacheCandidates {
+            session,
+            budget,
+            counter,
+            small_tool_output,
+            large_tool_output,
+        } = competing_cache_candidates();
 
         let estimated = estimate_prompt_cache_savings(&session, &budget, &counter, 0);
         let prepared = prepare_hybrid_context(&session, &budget, &counter).unwrap();
