@@ -44,25 +44,6 @@ pub(super) fn convert_complete_response(
         .map_err(map_conversion_error)
 }
 
-pub(super) fn map_stop_reason(reason: Option<&str>) -> String {
-    match reason {
-        Some("stop") => "end_turn".to_string(),
-        Some("length") => "max_tokens".to_string(),
-        Some("tool_calls") => "tool_use".to_string(),
-        Some(value) => value.to_string(),
-        None => "end_turn".to_string(),
-    }
-}
-
-pub(super) fn map_stop_reason_complete(reason: Option<&str>) -> String {
-    match reason {
-        Some("length") => "max_tokens".to_string(),
-        Some("stop") => "stop_sequence".to_string(),
-        Some(value) => value.to_string(),
-        None => "stop_sequence".to_string(),
-    }
-}
-
 /// Convert OpenAI chat messages to internal messages.
 pub(super) fn convert_messages(
     chat_messages: Vec<bamboo_llm::api::models::ChatMessage>,

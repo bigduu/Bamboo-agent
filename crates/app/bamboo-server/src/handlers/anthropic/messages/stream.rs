@@ -157,7 +157,7 @@ pub(super) async fn handle_streaming_messages(
             None,
         );
 
-        state.final_usage = Some(message_delta_usage(provider_usage));
+        state.set_final_usage(message_delta_usage(provider_usage));
         let payload = match terminal_chunk {
             Some(chunk) => state.handle_chunk(&chunk),
             None => state.finish(None),

@@ -1,5 +1,6 @@
 //! Streaming response handling for Anthropic API format.
 
+use super::conversion::{map_stop_reason, map_stop_reason_complete};
 use crate::api::models::{ChatCompletionStreamChunk, StreamToolCall};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -26,6 +27,7 @@ struct ToolStreamState {
 pub struct AnthropicStreamAdapter {
     message_started: bool,
     sent_message_stop: bool,
+    final_usage: Option<Value>,
     next_block_index: usize,
     text_block_index: Option<usize>,
     tool_blocks: HashMap<u32, ToolStreamState>,
@@ -39,6 +41,7 @@ impl AnthropicStreamAdapter {
         Self {
             message_started: false,
             sent_message_stop: false,
+            final_usage: None,
             next_block_index: 0,
             text_block_index: None,
             tool_blocks: HashMap::new(),
@@ -190,6 +193,11 @@ impl AnthropicStreamAdapter {
         output
     }
 
+    /// Supply the provider's final usage before a terminal chunk or explicit finish.
+    pub fn set_final_usage(&mut self, usage: Value) {
+        self.final_usage = Some(usage);
+    }
+
     /// Finish the stream and return final events
     pub fn finish(&mut self, reason: Option<&str>) -> String {
         if self.sent_message_stop {
@@ -220,9 +228,7 @@ impl AnthropicStreamAdapter {
                 "stop_reason": map_stop_reason(reason),
                 "stop_sequence": null
             },
-            "usage": {
-                "output_tokens": 0
-            }
+            "usage": self.final_usage.take().unwrap_or_else(|| json!({"output_tokens": 0}))
         });
         output.push_str(&format_sse_event("message_delta", delta));
 
@@ -270,25 +276,6 @@ pub fn map_completion_stream_chunk(chunk: &ChatCompletionStreamChunk, model: &st
     }
 
     output
-}
-
-fn map_stop_reason(reason: Option<&str>) -> String {
-    match reason {
-        Some("stop") => "end_turn".to_string(),
-        Some("length") => "max_tokens".to_string(),
-        Some("tool_calls") => "tool_use".to_string(),
-        Some(value) => value.to_string(),
-        None => "end_turn".to_string(),
-    }
-}
-
-fn map_stop_reason_complete(reason: Option<&str>) -> String {
-    match reason {
-        Some("length") => "max_tokens".to_string(),
-        Some("stop") => "stop_sequence".to_string(),
-        Some(value) => value.to_string(),
-        None => "stop_sequence".to_string(),
-    }
 }
 
 #[cfg(test)]
@@ -445,6 +432,26 @@ mod tests {
         assert!(output.contains("\"stop_reason\":\"end_turn\""));
         assert!(output.contains("event: message_stop"));
         assert!(adapter.sent_message_stop);
+    }
+
+    #[test]
+    fn final_usage_is_emitted_once_before_message_stop() {
+        let mut adapter = AnthropicStreamAdapter::new("model".into());
+        let usage =
+            json!({"output_tokens":17,"cache_read_input_tokens":4,"cache_creation_input_tokens":2});
+        adapter.set_final_usage(usage.clone());
+        let output = adapter.finish(Some("length"));
+        let events: Vec<Value> = output
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["type"], "message_delta");
+        assert_eq!(events[0]["delta"]["stop_reason"], "max_tokens");
+        assert_eq!(events[0]["usage"], usage);
+        assert_eq!(events[1]["type"], "message_stop");
+        assert!(adapter.finish(None).is_empty());
     }
 
     #[test]

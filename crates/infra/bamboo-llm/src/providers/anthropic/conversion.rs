@@ -585,7 +585,7 @@ pub fn convert_complete_response(
     })
 }
 
-fn map_stop_reason(reason: Option<&str>) -> String {
+pub(super) fn map_stop_reason(reason: Option<&str>) -> String {
     match reason {
         Some("stop") => "end_turn".to_string(),
         Some("length") => "max_tokens".to_string(),
@@ -595,7 +595,7 @@ fn map_stop_reason(reason: Option<&str>) -> String {
     }
 }
 
-fn map_stop_reason_complete(reason: Option<&str>) -> String {
+pub(super) fn map_stop_reason_complete(reason: Option<&str>) -> String {
     match reason {
         Some("length") => "max_tokens".to_string(),
         Some("stop") => "stop_sequence".to_string(),
