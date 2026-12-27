@@ -1487,6 +1487,18 @@ keeps the first 64 tokens including special tokens. At most four batches
 may be running or queued. Additional requests return HTTP 429. Loading or
 encoding failures return HTTP 503.
 
+### Patrol attempt limits
+
+The owner-only `POST /api/v1/tickets/patrol/status` read returns a saved
+incident under `checkpoint.incident` when one exists. Its `attempts` count
+tracks diagnostic attempts. The current Host policy supplies
+`diagnostic_attempt_limit`. The separate `escalation.deliveries` count has its
+own `escalation.delivery_limit`.
+
+Treat missing limits on older Hosts as unknown. Saved counts can exceed
+today's limits. A count alone cannot establish that another attempt will run,
+that an escalation arrived, or that the Work recovered.
+
 ## Typical Workflow
 
 ### 1. Create a Chat Session

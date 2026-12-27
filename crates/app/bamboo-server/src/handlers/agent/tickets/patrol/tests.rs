@@ -440,6 +440,11 @@ async fn exercise(
     assert_eq!(first["checkpoint"]["version"], 1);
     let saved = &first["checkpoint"];
     let incident = &saved["incident"];
+    assert_eq!(incident["attempts"], 0);
+    assert_eq!(
+        incident["diagnostic_attempt_limit"],
+        Policy::default().max_diagnostic_attempts
+    );
     assert_eq!(incident["opened"]["at_ms"], saved["last_check_ms"]);
     assert_eq!(incident["opened"]["cursor"], saved["cursor"]);
     assert_eq!(
