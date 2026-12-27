@@ -373,6 +373,57 @@ fn unchanged_checks_are_quiet_and_completion_is_terminal() {
 }
 
 #[test]
+fn history_keeps_the_last_goal_to_finish_or_expire_regardless_of_creation_order() {
+    for expire in [false, true] {
+        let mut book = start(json!({"kind":"agenda"}));
+        let long = book.watches[0].id;
+        let mut short = Vec::new();
+        for ordinal in 1..=book::MAX_HISTORY {
+            let at = now() + Duration::minutes(ordinal as i64);
+            edit(
+                &mut book,
+                json!({
+                    "action":"start", "source":{"kind":"agenda"},
+                    "goal":format!("Item {ordinal}")
+                }),
+                at,
+            )
+            .unwrap();
+            let id = book.watches[0].id;
+            short.push(id);
+            book.accept(
+                Due::Watch(id),
+                ordinal.to_string(),
+                decision(Action::Complete, "Done"),
+                at,
+            );
+        }
+        if expire {
+            let end = now() + Duration::days(7);
+            assert!(book.expire(end));
+            assert_eq!(book.watch_mut(long).unwrap().status, Status::Expired);
+            edit(&mut book, json!({"action":"resume","id":long}), end).unwrap();
+            assert_eq!(book.watch_mut(long).unwrap().status, Status::Active);
+        } else {
+            book.accept(
+                Due::Watch(long),
+                "final".into(),
+                decision(Action::Complete, "Long review accepted"),
+                now() + Duration::days(6),
+            );
+            assert_eq!(book.watch_mut(long).unwrap().status, Status::Completed);
+            assert_eq!(book.reports[0].watch_id, Some(long));
+            assert_eq!(book.reports[0].text, "Long review accepted");
+            assert!(!book.reports[0].read);
+        }
+        assert_eq!(book.watches.len(), book::MAX_HISTORY);
+        assert!(book.watch_mut(short[0]).is_err());
+        assert!(book.reports.iter().all(|r| r.watch_id != Some(short[0])));
+        assert!(book.watch_mut(*short.last().unwrap()).is_ok());
+    }
+}
+
+#[test]
 fn one_deadline_escalation_can_break_silence_without_new_source_data() {
     let mut book = start(json!({"kind":"agenda"}));
     let due = Due::Watch(book.watches[0].id);

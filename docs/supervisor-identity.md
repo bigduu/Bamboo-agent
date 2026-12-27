@@ -144,7 +144,9 @@ After relaunch the owner must choose **Resume checks**. Missed briefings
 are skipped. Individually paused goals and unconfirmed proposals stay idle.
 Existing Ledger reminders and ordinary Schedules keep their own behavior.
 
-The local data directory keeps settings, goals and the latest 32 reports.
+The local data directory keeps settings, current goals, up to 16 recently
+completed or expired goals and up to 32 reports. History follows the time
+monitoring ended. When an old goal leaves history its reports leave too.
 Raw progress updates are held in process memory. A report may summarize
 an update. Removing a goal deletes its reports without changing the original
 task. See the [owner API](guides/API.md#personal-follow-ups).

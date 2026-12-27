@@ -2,6 +2,7 @@
 //! one-shot reminders and the agent's durable execution queue.
 use super::timing::{Brief, Settings};
 use super::{Error, Owner, Source};
+use bamboo_engine::auto_dream::extraction_sources_are_secret_safe;
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -9,7 +10,7 @@ use uuid::Uuid;
 
 pub(super) const MAX_WATCHES: usize = 8;
 pub(super) const LIFETIME: Duration = Duration::days(7);
-const MAX_HISTORY: usize = 16;
+pub(super) const MAX_HISTORY: usize = 16;
 const MAX_REPORTS: usize = 32;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -89,7 +90,7 @@ impl Watch {
         source.validate()?;
         if goal.is_empty()
             || goal.chars().count() > 500
-            || !bamboo_engine::extraction_sources_are_secret_safe(&[&goal])
+            || !extraction_sources_are_secret_safe(&[&goal])
         {
             return Err(Error::Invalid);
         }
@@ -270,6 +271,16 @@ impl Book {
     }
 
     pub fn trim(&mut self) {
+        // Open goals retain their display order. Keep history by when
+        // monitoring ended, even if a long-running goal was created first.
+        self.watches.sort_by_key(|watch| {
+            match watch.status {
+                Status::Completed => watch.last_check_at,
+                Status::Expired => watch.expires_at,
+                _ => None,
+            }
+            .map(std::cmp::Reverse)
+        });
         let mut history = 0;
         self.watches.retain(|w| {
             if w.status.ongoing() || w.status == Status::Proposed {
@@ -474,7 +485,7 @@ impl Book {
                 }
                 let mut fields = vec![watch.goal.as_str(), text.as_str()];
                 fields.extend(watch.signals.iter().map(String::as_str));
-                if !bamboo_engine::extraction_sources_are_secret_safe(&fields) {
+                if !extraction_sources_are_secret_safe(&fields) {
                     return Err(Error::Invalid);
                 }
                 watch.event_ids.insert(0, event);

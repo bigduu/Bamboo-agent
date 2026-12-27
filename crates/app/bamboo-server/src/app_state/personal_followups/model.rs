@@ -4,6 +4,7 @@ use super::{PersonalFollowups, ReportKind};
 use bamboo_agent_core::Message;
 use bamboo_domain::Session;
 use bamboo_engine::{
+    auto_dream::extraction_sources_are_secret_safe,
     model_config_helper::{try_resolve_primary_model, ResolvedPrimaryModel},
     resolved_defaults::default_chat_model_ref,
     session_app::provider_model::session_effective_model_ref,
@@ -60,7 +61,7 @@ impl Decision {
                 .text
                 .chars()
                 .any(|c| c.is_control() && c != '\n' && c != '\t')
-            || !bamboo_engine::extraction_sources_are_secret_safe(&[&output.text])
+            || !extraction_sources_are_secret_safe(&[&output.text])
         {
             return Err(());
         }

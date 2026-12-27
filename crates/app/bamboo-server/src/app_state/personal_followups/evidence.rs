@@ -8,7 +8,7 @@ use bamboo_domain::{
     session::task::TaskPriority, LedgerRecord, LedgerScope, RecordKind,
     DEFAULT_SUPERVISOR_SESSION_ID,
 };
-use bamboo_engine::{events::ChangeEvent, extraction_sources_are_secret_safe};
+use bamboo_engine::{auto_dream::extraction_sources_are_secret_safe, events::ChangeEvent};
 use bamboo_memory::ledger_store::{LedgerStore, RecordFilter};
 use bamboo_tickets::{Health, Principal, RequestKind, RequestStatus, Snapshot, WorkState};
 use chrono::{DateTime, Duration, Utc};
