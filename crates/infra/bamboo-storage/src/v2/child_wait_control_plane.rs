@@ -466,14 +466,34 @@ impl SessionStoreV2 {
         }))
     }
 
-    async fn child_wait_terminal_status(
+    // Check identity, observer policy and terminality against one fresh
+    // control plane while holding the parent writer. Never reuse this result
+    // for transcript delivery or for a later wait registration.
+    async fn observe_wait_target(
         &self,
         parent: &Session,
         id: &str,
+        check_terminal: bool,
+        delivery: Option<&bamboo_domain::ChildDeliveryWaitAttempt>,
     ) -> io::Result<Option<String>> {
-        Ok(self
-            .load_child_wait_session(parent, id, false)
-            .await?
+        if !check_terminal && delivery.is_none() && parent.supervisor_management.is_none() {
+            return Ok(None);
+        }
+        let child = self.load_child_wait_session(parent, id, false).await?;
+        if let Some(attempt) = delivery {
+            validate_delivery_child(parent, child.as_ref(), attempt)?;
+        }
+        if let (Some(state), Some(child)) = (&parent.supervisor_management, child.as_ref()) {
+            if state.classifies_observer(parent, child) {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "an Observer cannot become a foreground child wait",
+                ));
+            }
+        }
+        // At pre-enqueue registration the preceding run is irrelevant.
+        Ok(child
+            .filter(|_| check_terminal)
             .and_then(|child| child.last_run_status())
             .filter(|status| terminal(status)))
     }
@@ -531,39 +551,35 @@ impl SessionStoreV2 {
         validate_incarnation(expected, &latest)?;
         let mut pending = Vec::new();
         let mut satisfied = false;
-        for entry in batch {
-            if let Some(attempt) = delivery {
-                let child = self
-                    .load_child_wait_session(&latest, &entry.0, false)
-                    .await?;
-                validate_delivery_child(&latest, child.as_ref(), attempt)?;
-            }
-            if let Some(state) = latest.supervisor_management.as_ref() {
-                if let Some(child) = self
-                    .load_child_wait_session(&latest, &entry.0, false)
-                    .await?
+        // Paired readers have independent sidecars. Bound concurrency to two,
+        // keep input order, and preserve sequential observations of repeats.
+        for pair in batch.chunks(2) {
+            let observe = |index: usize| {
+                self.observe_wait_target(&latest, &pair[index].0, check_terminal, delivery)
+            };
+            let states = match pair {
+                [a, b]
+                    if a.0 != b.0
+                        && check_terminal
+                        && delivery.is_none()
+                        && latest.supervisor_management.is_none() =>
                 {
-                    if state.classifies_observer(&latest, &child) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "an Observer cannot become a foreground child wait",
-                        ));
+                    let (first, second) = tokio::join!(observe(0), observe(1));
+                    [first?, second?]
+                }
+                [_, _] => [observe(0).await?, observe(1).await?],
+                [_] => [observe(0).await?, None],
+                _ => unreachable!("chunks are nonempty"),
+            };
+            for (entry, status) in pair.iter().zip(states) {
+                match status {
+                    Some(status) => {
+                        satisfied |= policy == ChildWaitPolicy::Any
+                            || (policy == ChildWaitPolicy::FirstError
+                                && matches!(status.as_str(), "error" | "timeout" | "cancelled"));
                     }
+                    None => pending.push(entry.clone()),
                 }
-            }
-            if !check_terminal {
-                // A synchronous launch owns a new run that has not reached
-                // enqueue yet. Its predecessor's terminal status is irrelevant.
-                pending.push(entry.clone());
-                continue;
-            }
-            match self.child_wait_terminal_status(&latest, &entry.0).await? {
-                Some(status) => {
-                    satisfied |= policy == ChildWaitPolicy::Any
-                        || (policy == ChildWaitPolicy::FirstError
-                            && matches!(status.as_str(), "error" | "timeout" | "cancelled"));
-                }
-                None => pending.push(entry.clone()),
             }
         }
         #[cfg(any(test, feature = "test-utils"))]

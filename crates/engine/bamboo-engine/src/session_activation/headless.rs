@@ -12,6 +12,7 @@ use super::SessionActivationRouter;
 pub struct HeadlessRun {
     root: String,
     runners: Mutex<Vec<Weak<HeadlessRunner>>>,
+    retired: tokio::sync::Notify,
     stopped: CancellationToken,
     commands: Arc<ExecCommandScope>,
 }
@@ -21,6 +22,15 @@ pub(crate) struct HeadlessRunner {
     run: Arc<HeadlessRun>,
     session_id: String,
     token: CancellationToken,
+}
+
+impl Drop for HeadlessRunner {
+    fn drop(&mut self) {
+        // No runner lock here: the last strong reference can be dropped
+        // while walking the weak entries during cancellation. One invocation
+        // has one waiter. Keep one permit even if it hasn't begun waiting.
+        self.run.retired.notify_one();
+    }
 }
 
 impl HeadlessRunner {
@@ -50,6 +60,7 @@ impl SessionActivationRouter {
             commands: Arc::new(ExecCommandScope::headless(&root)),
             root,
             runners: Mutex::default(),
+            retired: tokio::sync::Notify::new(),
             stopped: CancellationToken::new(),
         });
         if std::env::var_os("BAMBOO_SHELL_SANDBOX").as_deref()
@@ -167,6 +178,12 @@ impl HeadlessRun {
         self.commands.cancel();
     }
 
+    /// Wake the CLI to recheck active runners and the persisted result.
+    /// Retirements may coalesce. A wake alone never proves completion.
+    pub async fn runner_retired(&self) {
+        self.retired.notified().await;
+    }
+
     pub fn active(&self) -> bool {
         self.runners
             .lock()
@@ -186,6 +203,29 @@ impl HeadlessRun {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn retirement_is_local_and_remembered_until_the_cli_checks() {
+        use futures::FutureExt;
+        let router = SessionActivationRouter::new();
+        let run = router.bind_headless_run("root".into());
+        let active = CancellationToken::new();
+        let root = router
+            .register_headless_runner("root", "root", &active)
+            .unwrap();
+        let child = router.register_headless_launch("root", "child").unwrap();
+        let pending = child.clone();
+        drop(child);
+        assert!(run.runner_retired().now_or_never().is_none());
+        drop(root);
+        assert!(run.runner_retired().now_or_never().is_some());
+        assert!(run.active());
+        let newer = router.bind_headless_run("root".into());
+        drop(pending);
+        assert!(run.runner_retired().now_or_never().is_some());
+        assert!(newer.runner_retired().now_or_never().is_none());
+        assert!(!run.active());
+    }
 
     #[test]
     fn headless_child_cancel_follows_original_launch_and_never_crosses_roots() {

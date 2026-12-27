@@ -10374,15 +10374,40 @@ impl SessionStoreV2 {
                 self.write_default_bytes(&runtime_path, runtime_bytes, guards)
                     .await
             };
+            use default_actor_context::StageMode;
+            // Only an existing, fenced and running Child may retain its short
+            // append inside Main. Finalization, input admission and ordinary
+            // full saves materialize the suffix in the physical stream.
+            let normal = if incremental {
+                StageMode::ActiveRoot
+            } else {
+                StageMode::Replace
+            };
+            let main_mode = if guards.child_actor.is_some()
+                && guards.child_input.is_none()
+                && session.kind == SessionKind::Child
+                && session.authority_identity.is_ordinary()
+                && session.pending_question.is_none()
+                && previous_main.is_some()
+                && mutation.is_none()
+                && session
+                    .agent_runtime_state
+                    .as_ref()
+                    .is_some_and(|s| s.status == bamboo_domain::AgentStatusState::Running)
+            {
+                StageMode::ActiveChild
+            } else {
+                normal
+            };
             let (sidecar, main, search) = tokio::join!(
                 write_runtime,
-                Self::stage_default_write(&path, session_bytes, rows, guards, incremental),
+                Self::stage_default_write(&path, session_bytes, rows, guards, main_mode),
                 Self::stage_default_write(
                     &revision_path,
                     revision.as_bytes().to_vec(),
                     None,
                     guards,
-                    incremental
+                    normal
                 ),
             );
             sidecar?;

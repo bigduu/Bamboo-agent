@@ -481,6 +481,13 @@ async fn before_stop<T>(
     }
 }
 
+// Production exposes the same SessionStoreV2 as both the typed store
+// and the Storage trait object. Its full commit already maintains the
+// index. Keep the mirror write for hosts with genuinely distinct stores.
+fn separate_session_index(state: &AppState) -> bool {
+    !std::ptr::addr_eq(state.storage.as_ref(), state.session_store.as_ref())
+}
+
 async fn run_session(
     args: HeadlessArgs,
     state: web::Data<AppState>,
@@ -669,11 +676,13 @@ async fn run_session(
                 .save_session(&session)
                 .await
                 .map_err(|e| format!("save session: {e}"))?;
-            state
-                .session_store
-                .save_session(&session)
-                .await
-                .map_err(|e| format!("index session: {e}"))?;
+            if separate_session_index(&state) {
+                state
+                    .session_store
+                    .save_session(&session)
+                    .await
+                    .map_err(|e| format!("index session: {e}"))?;
+            }
             id
         }
     };
@@ -816,7 +825,9 @@ async fn run_session(
                 .save_session(&session)
                 .await
                 .map_err(|e| format!("save session: {e}"))?;
-            let _ = state.session_store.save_session(&session).await;
+            if separate_session_index(&state) {
+                let _ = state.session_store.save_session(&session).await;
+            }
         }
         if let Some(artifacts) = terminal.artifacts.as_mut() {
             let permission_mode = state
@@ -1027,7 +1038,22 @@ async fn run_session(
         let started = Instant::now();
 
         loop {
+            // The terminal event and the last runner's release can arrive
+            // in either order. Recheck after both, without a polling delay.
+            if builtin_team
+                && saw_terminal
+                && stopping_since.is_none()
+                && last_event.elapsed() <= Duration::from_millis(1200)
+                && !invocation.active()
+                && events.is_empty()
+                && settled_team_reply(&data, &session_id).await
+                && events.is_empty()
+                && !invocation.active()
+            {
+                break;
+            }
             tokio::select! {
+                _ = invocation.runner_retired(), if builtin_team && saw_terminal && stopping_since.is_none() => {}
                 expired = &mut stop, if stopping_since.is_none() => {
                     timed_out = expired;
                     cancelled = true;
@@ -1107,20 +1133,6 @@ async fn run_session(
                             }
                             break;
                         }
-                    }
-                    // An idle period is only a fallback. A completed runner,
-                    // saved final answer and two terminal children let a new
-                    // built-in team invocation finish at this poll instead.
-                    if builtin_team
-                        && saw_terminal
-                        && last_event.elapsed() <= Duration::from_millis(1200)
-                        && !invocation.active()
-                        && events.is_empty()
-                        && settled_team_reply(&data, &session_id).await
-                        && events.is_empty()
-                        && !invocation.active()
-                    {
-                        break;
                     }
                     if saw_terminal
                         && last_event.elapsed() > Duration::from_millis(1200)

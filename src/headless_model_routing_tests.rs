@@ -535,6 +535,33 @@ async fn entrypoint_routing_headless_invalid_saved_ref_refuses_before_prompt_or_
 }
 
 #[tokio::test]
+async fn headless_skips_only_the_same_store_mirror() {
+    let (_dir, mut state, _, _, _) = fixture(true, "missing-model").await;
+    assert!(!separate_session_index(&state));
+    let mut fresh = Session::new(uuid::Uuid::new_v4().to_string(), String::new());
+    fresh.add_message(Message::user("one commit"));
+    state.storage.save_session(&fresh).await.unwrap();
+    let saved = state
+        .session_store
+        .load_session(&fresh.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(saved.messages.last().unwrap().content, "one commit");
+    let (_other, second, _, _, _) = fixture(true, "missing-model").await;
+    state.storage = second.storage.clone();
+    assert!(separate_session_index(&state));
+    assert!(state
+        .storage
+        .load_session(&fresh.id)
+        .await
+        .unwrap()
+        .is_none());
+    second.shutdown().await;
+    state.shutdown().await;
+}
+
+#[tokio::test]
 async fn headless_new_root_preserves_the_validated_skill_workspace() {
     let (dir, state, _, _, _) = fixture(true, "missing-model").await;
     let workspace = dir.path().canonicalize().unwrap().join("skill-workspace");
