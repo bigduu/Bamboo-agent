@@ -2452,46 +2452,51 @@ mod tests {
             App::new()
                 .app_data(web::Data::new(state))
                 .wrap(from_fn(enforce_access_password_middleware))
+                .route("/healthz", web::get().to(probe))
                 .route("/openai/v1/responses", web::post().to(probe))
+                .route("/openai/v1/models", web::get().to(probe))
                 .route("/openai/v1/chat/completions", web::post().to(probe)),
         )
         .await;
 
-        let valid = TestRequest::post()
-            .uri("/openai/v1/responses")
-            .peer_addr("127.0.0.1:5700".parse().unwrap())
-            .insert_header((header::HOST, "localhost:9562"))
-            .insert_header((header::AUTHORIZATION, format!("Bearer {}", issued.token)))
-            .to_request();
-        let valid = test::call_service(&app, valid).await;
-        assert_eq!(valid.status(), StatusCode::OK);
-        assert_eq!(
-            to_bytes(valid.into_body()).await.unwrap(),
-            "codex-child-570".as_bytes()
-        );
+        let on_loopback = |req: TestRequest| {
+            req.peer_addr("127.0.0.1:5700".parse().unwrap())
+                .insert_header((header::HOST, "localhost:9562"))
+                .insert_header((header::AUTHORIZATION, format!("Bearer {}", issued.token)))
+                .to_request()
+        };
+        for req in [
+            TestRequest::post().uri("/openai/v1/responses"),
+            TestRequest::get().uri("/openai/v1/models"),
+        ] {
+            let valid = test::call_service(&app, on_loopback(req)).await;
+            assert_eq!(valid.status(), StatusCode::OK);
+            assert_eq!(
+                to_bytes(valid.into_body()).await.unwrap(),
+                "codex-child-570".as_bytes()
+            );
+        }
 
-        let out_of_scope = TestRequest::post()
-            .uri("/openai/v1/chat/completions")
-            .peer_addr("127.0.0.1:5700".parse().unwrap())
-            .insert_header((header::HOST, "localhost:9562"))
-            .insert_header((header::AUTHORIZATION, format!("Bearer {}", issued.token)))
-            .to_request();
+        let out_of_scope = on_loopback(TestRequest::post().uri("/openai/v1/chat/completions"));
+        let denied = test::call_service(&app, out_of_scope).await;
+        assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+        let body: serde_json::Value = test::read_body_json(denied).await;
         assert_eq!(
-            test::call_service(&app, out_of_scope).await.status(),
-            StatusCode::UNAUTHORIZED
+            body["error"]["message"],
+            "Unauthorized: invalid, expired, or out-of-scope Codex run credential"
         );
 
         tokens.revoke(&issued.token_id);
-        let revoked_on_loopback = TestRequest::post()
-            .uri("/openai/v1/responses")
-            .peer_addr("127.0.0.1:5700".parse().unwrap())
-            .insert_header((header::HOST, "localhost:9562"))
-            .insert_header((header::AUTHORIZATION, format!("Bearer {}", issued.token)))
-            .to_request();
+        let revoked_on_loopback = on_loopback(TestRequest::post().uri("/openai/v1/responses"));
         assert_eq!(
             test::call_service(&app, revoked_on_loopback).await.status(),
             StatusCode::UNAUTHORIZED,
             "revoked bcx1_ credentials must never fall through to loopback bypass"
+        );
+        let public = on_loopback(TestRequest::get().uri("/healthz"));
+        assert_eq!(
+            test::call_service(&app, public).await.status(),
+            StatusCode::OK
         );
     }
 
