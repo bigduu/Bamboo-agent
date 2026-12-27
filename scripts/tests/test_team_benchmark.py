@@ -109,6 +109,7 @@ class TeamBenchmark(unittest.TestCase):
                              {"BAMBOO_PLUGIN_STARTUP": "background"})
             self.assertEqual(bench.plugin_environment(plugins=True, cache_dir="/shared"),
                              {"BAMBOO_PLUGIN_CACHE_DIR": "/shared",
+                              "BAMBOO_PLUGIN_STARTUP": "eager",
                               "BAMBOO_PLUGIN_NPM_MIRROR": "tencent"})
 
     def test_launch_order_and_overlap_are_distinct(self):
