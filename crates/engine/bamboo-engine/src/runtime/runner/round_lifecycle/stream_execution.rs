@@ -1314,8 +1314,11 @@ fn team_outcome(msg: &Message) -> bool {
 /// a target. Read the same bounded source window as the roster, including
 /// compressed messages that a budget refit can omit from the provider view.
 fn has_team_history(session: &Session) -> bool {
-    session
-        .messages
+    has_recent_team_turn(&session.messages)
+}
+
+fn has_recent_team_turn(messages: &[Message]) -> bool {
+    messages
         .iter()
         .rev()
         .take(bamboo_domain::session::inbox::SESSION_INBOX_ADMITTED_CAPACITY + 1)
@@ -1330,10 +1333,9 @@ fn has_team_history(session: &Session) -> bool {
         })
 }
 
-fn selected_root_policy(session: &Session, config: &AgentLoopConfig) -> bool {
+fn ordinary_projection_root(session: &Session, config: &AgentLoopConfig) -> bool {
     use bamboo_orchestration::session_capabilities::{SessionCapabilities, SessionRole};
-    if !session.root_orchestration_prompt_enabled()
-        || session.root_orchestration_only_enabled()
+    if session.root_orchestration_only_enabled()
         || session.is_project_manager_session()
         || crate::ticket_runtime::is_managed_work_root(session)
         || !bamboo_domain::SessionCallerReference::from(session).is_ordinary_root()
@@ -1400,8 +1402,23 @@ fn initial_task_span(
     session: &Session,
     history: &[Message],
     transcript: &[Message],
+    plain_team: bool,
 ) -> Option<std::ops::Range<usize>> {
     let state = session.model_context_state.as_ref()?;
+    // A scope reset can include tool changes. Use the durable reason for this
+    // epoch so an anchored update does not undo the placement mid-turn.
+    if plain_team
+        && (state.last_reset_reason != Some(ModelContextResetReason::CacheScopeChanged)
+            || state
+                .baselines
+                .contains_key(&ContextBlockType::RootOrchestration)
+            || state
+                .events
+                .iter()
+                .any(|e| e.block_type == ContextBlockType::RootOrchestration))
+    {
+        return None;
+    }
     let (start, event) = state
         .events
         .iter()
@@ -1432,6 +1449,7 @@ fn initial_task_span(
     let input = &history[current];
     let previous = history.get(current.checked_sub(1)?)?;
     if !bamboo_domain::is_new_user_request(input)
+        || (plain_team && !has_recent_team_turn(&history[..current]))
         || session.messages.iter().rfind(visible_user)?.id != input.id
         || previous.role != Role::Assistant
         || previous.phase == Some(MessagePhase::Commentary)
@@ -1561,6 +1579,7 @@ fn build_request_envelope_with_context_hashes<'a>(
     // not participate in `build_compression_context_blocks`: a fork/copy must
     // never inherit a stale Session ID through generated summary text.
     let mut sticky_root_policy = None;
+    let mut plain_root_task = false;
     let mut context_blocks = vec![build_session_identity_context_block(session)];
     let mut orchestration = build_root_orchestration_context_block(session);
     let supervisor_policy_digest = orchestration
@@ -1593,12 +1612,22 @@ fn build_request_envelope_with_context_hashes<'a>(
     } else if requested_family == Some(ProviderFamily::OpenAi)
         && native_protocol.is_none()
         && super::uses_sticky_fallback(loading_mode)
-        && selected_root_policy(session, config)
+        && (session.root_orchestration_prompt_enabled()
+            || (orchestration.is_none()
+                && session
+                    .task_list
+                    .as_ref()
+                    .is_some_and(|list| list.session_id == session.id && !list.items.is_empty())))
+        && ordinary_projection_root(session, config)
     {
         // OpenAI sticky fallback without an explicit native protocol can use
         // Chat or Responses. Project only the selected Root policy, never a
         // Worker handoff. Native replay is still resolved at its own anchors.
-        sticky_root_policy = orchestration.clone();
+        if session.root_orchestration_prompt_enabled() {
+            sticky_root_policy = orchestration.clone();
+        } else {
+            plain_root_task = true;
+        }
     }
     context_blocks.extend(orchestration);
     let newly_activated = activated_discoverable_tools(session)
@@ -1855,31 +1884,17 @@ fn build_request_envelope_with_context_hashes<'a>(
         prepared_context.truncation_occurred,
     );
     let mut model_transcript = ledger.transcript;
-    if let Some(text) = sticky_root_policy
+    let projected_policy = if let Some(text) = sticky_root_policy
         .as_ref()
         .and_then(|policy| project_initial_root_policy(session, policy, &mut model_transcript))
     {
         if let Some(hashes) = context_hashes.as_deref_mut() {
             hash_projection_part(&mut hashes.live, text.as_bytes());
         }
-        if !standalone_discovery
-            && !prepared_context.truncation_occurred
-            && prepared_context.compressed_message_ids.is_empty()
-            && protected_history_notice.is_none()
-            && session.provider_transcript.groups().is_empty()
-        {
-            if let Some(span) = initial_task_span(session, &real_transcript, &model_transcript) {
-                if let Some(hashes) = context_hashes.as_deref_mut() {
-                    let task = &model_transcript[span.start];
-                    let input = &model_transcript[span.end];
-                    hash_projection_part(&mut hashes.live, b"task-before-input");
-                    hash_projection_part(&mut hashes.live, task.content.as_bytes());
-                    hash_projection_part(&mut hashes.live, input.id.as_bytes());
-                }
-                model_transcript[span].rotate_left(1);
-            }
-        }
-    }
+        true
+    } else {
+        false
+    };
     let ledger_context = build_external_memory_context_block(session);
     let has_ledger_context = ledger_context.is_some();
     let mut current_context = ledger_context.into_iter().collect::<Vec<_>>();
@@ -1927,6 +1942,31 @@ fn build_request_envelope_with_context_hashes<'a>(
             }
         } else {
             tool_guidance.extend(guidance.routes);
+        }
+        let plain_team = plain_root_task
+            && guidance.team_chat_callable
+            && session.allows_model_tool_execution("Task")
+            && wire_tool_schemas
+                .iter()
+                .any(|schema| schema.function.name == "Task");
+        if (projected_policy || plain_team)
+            && !prepared_context.truncation_occurred
+            && prepared_context.compressed_message_ids.is_empty()
+            && protected_history_notice.is_none()
+            && session.provider_transcript.groups().is_empty()
+        {
+            if let Some(span) =
+                initial_task_span(session, &real_transcript, &model_transcript, plain_team)
+            {
+                if let Some(hashes) = context_hashes.as_deref_mut() {
+                    let task = &model_transcript[span.start];
+                    let input = &model_transcript[span.end];
+                    hash_projection_part(&mut hashes.live, b"task-before-input");
+                    hash_projection_part(&mut hashes.live, task.content.as_bytes());
+                    hash_projection_part(&mut hashes.live, input.id.as_bytes());
+                }
+                model_transcript[span].rotate_left(1);
+            }
         }
         trimmed_history_reference =
             build_trimmed_history_reference(session, prepared_context, wire_tool_schemas);
