@@ -315,37 +315,24 @@ fn append_connect_src_sources(base_csp: &str, extra_sources: &[String]) -> Strin
         return base_csp.to_string();
     }
 
-    let connect_src_marker = "connect-src ";
-    if let Some(start) = base_csp.find(connect_src_marker) {
-        let value_start = start + connect_src_marker.len();
-        if let Some(relative_end) = base_csp[value_start..].find(';') {
-            let value_end = value_start + relative_end;
-            let existing_value = base_csp[value_start..value_end].trim();
-            let mut merged = if existing_value.is_empty() {
-                String::new()
-            } else {
-                existing_value.to_string()
-            };
+    let Some((prefix, directive)) = base_csp.split_once("connect-src ") else {
+        return base_csp.to_owned();
+    };
+    let Some((sources, suffix)) = directive.split_once(';') else {
+        return base_csp.to_owned();
+    };
 
-            for source in extra_sources {
-                if merged.split_whitespace().any(|token| token == source) {
-                    continue;
-                }
-                if !merged.is_empty() {
-                    merged.push(' ');
-                }
-                merged.push_str(source);
-            }
-
-            let mut result = String::with_capacity(base_csp.len() + merged.len() + 1);
-            result.push_str(&base_csp[..value_start]);
-            result.push_str(&merged);
-            result.push_str(&base_csp[value_end..]);
-            return result;
+    let mut merged = sources.trim().to_owned();
+    for source in extra_sources {
+        if merged.split_whitespace().any(|token| token == source) {
+            continue;
         }
+        if !merged.is_empty() {
+            merged.push(' ');
+        }
+        merged.push_str(source);
     }
-
-    base_csp.to_string()
+    format!("{prefix}connect-src {merged};{suffix}")
 }
 
 fn resolve_default_csp() -> String {
