@@ -395,6 +395,74 @@ fn start_diagnosis(patrol: &Patrol, host: &mut FakeHost, provider: &mut Controll
 }
 
 #[test]
+fn measured_timeout_limits_healthy_checks_and_opens_an_incident_at_expiry() {
+    for program_only in [false, true] {
+        for (heartbeat, progress, deadline, reason) in [
+            (74, 7, 104, Reason::MissingHeartbeat),
+            (90, 6, 106, Reason::NoProgress),
+        ] {
+            let mut host = FakeHost::new();
+            host.observation.heartbeat_at_ms = Some(heartbeat);
+            host.observation.progress.as_mut().unwrap().at_ms = progress;
+            let mut observations = FakeHost::new();
+            observations.observation = host.observation.clone();
+            let mut provider = ControlledProvider::new(&host);
+            let patrol = configured();
+            let program =
+                bamboo_orchestration::patrol::program::ProgramPatrol::new(policy()).unwrap();
+            let mut check = |host: &mut FakeHost, now| {
+                if program_only {
+                    program
+                        .tick(&scope(), &FakeClock(now), host, &mut observations)
+                        .unwrap()
+                } else {
+                    tick(&patrol, host, &mut provider, now)
+                }
+            };
+            for now in [100, deadline - 1] {
+                let report = check(&mut host, now);
+                assert_eq!(report.status, Status::Healthy);
+                assert_eq!(report.next_check_ms, deadline);
+                assert_eq!(host.checkpoint().next_check_ms, deadline);
+            }
+            assert_eq!(check(&mut host, deadline).status, Status::Incident);
+            assert_eq!(host.incident().reason, reason);
+            assert!(provider.submits.is_empty());
+            assert!(provider.polls.is_empty());
+        }
+    }
+}
+
+#[test]
+fn measured_timeout_preserves_earlier_checks_and_excludes_terminal_and_waiting_work() {
+    let patrol = configured();
+    let mut host = FakeHost::new();
+    let mut provider = ControlledProvider::new(&host);
+    host.observation.progress.as_mut().unwrap().at_ms = 100;
+    assert_eq!(
+        tick(&patrol, &mut host, &mut provider, 100).next_check_ms,
+        110
+    );
+    host.observation.expected_wait = Some(ExpectedWait {
+        kind: WaitKind::Dependency,
+        issued_at_ms: 100,
+        until_ms: 135,
+        progress_sequence: 1,
+        evidence_ref: "dependency".into(),
+    });
+    let waiting = tick(&patrol, &mut host, &mut provider, 129);
+    assert_eq!(waiting.status, Status::ExpectedWait);
+    assert_eq!(waiting.next_check_ms, 135);
+    host.observation.expected_wait = None;
+    host.observation.terminal = true;
+    assert_eq!(
+        tick(&patrol, &mut host, &mut provider, 129).next_check_ms,
+        139
+    );
+    assert!(provider.submits.is_empty());
+}
+
+#[test]
 fn healthy_progress_and_empty_model_configuration_make_zero_provider_calls() {
     for configured_model in [None, Some(model())] {
         let patrol = Patrol::new(policy(), configured_model).unwrap();
