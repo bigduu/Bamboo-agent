@@ -113,6 +113,48 @@ def quoted_result(text):
     return payload.get("untrusted_text") if isinstance(payload, dict) else None
 
 
+def typed_source(meta, text, reply):
+    """Reproduce ChildCompletionSource's Rust field order for committed typed results."""
+    observation = meta.get("child_result_observation")
+    if (not isinstance(observation, dict) or observation.get("kind") != "committed_terminal_source"
+            or observation.get("source_contents_match") is not True
+            or "child_completion_source" in meta or not isinstance(text, str)):
+        return {}
+    source = observation.get("terminal_source")
+    fields = ("activation_run_id", "child_session_id", "child_created_at", "parent_session_id",
+              "assignment_sha256", "project_id", "runtime_run_id", "input_sha256", "status",
+              "error_sha256", "last_assistant", "result_message_id")
+    if (not isinstance(source, dict) or source.keys() != set(fields)
+            or any(source[k] != observation.get(k) for k in (
+                "child_session_id", "child_created_at", "parent_session_id", "assignment_sha256"))
+            or source["error_sha256"] is not None):
+        return {}
+    last = source["last_assistant"]
+    if (not isinstance(last, dict) or last.keys() != {"message_id", "message_sha256"}
+            or last["message_id"] != reply["id"]):
+        return {}
+    ordered = {k: source[k] for k in fields}
+    ordered["last_assistant"] = {k: last[k] for k in ("message_id", "message_sha256")}
+    serialized = json.dumps(ordered, ensure_ascii=False, separators=(",", ":"))
+    if digest(serialized).hex() != meta.get("child_completion_source_sha256"):
+        return {}
+    _, prefix, body = text.partition("\n\nChild typed result:\n")
+    if not prefix:
+        return {}
+    try:
+        payload, _ = json.JSONDecoder().raw_decode(body)
+    except ValueError:
+        return {}
+    content = reply.get("content")
+    if (not isinstance(content, str) or not isinstance(payload, dict)
+            or payload.get("view") != "typed_result" or payload.get("available") is not True
+            or payload.get("truncated", False) is not False
+            or payload.get("child_status") != "completed" or payload.get("child_text") != content
+            or payload.get("result_sha256") != digest(content).hex()):
+        return {}
+    return source
+
+
 def handoff(parent, child, reply, messages, wire):
     """Bind an exact completion to the original child lifetime and reply.
 
@@ -130,7 +172,9 @@ def handoff(parent, child, reply, messages, wire):
     matches = []
     for index, m in enumerate(messages):
         meta = m.get("metadata") or {}
-        source = meta.get("child_completion_source") or {}
+        source = (typed_source(meta, m.get("content"), reply)
+                  if meta.get("child_typed_result_included") is True
+                  else meta.get("child_completion_source") or {})
         envelope = meta.get("session_message") or {}
         body = envelope.get("body") or {}
         text = m.get("content")
@@ -163,7 +207,9 @@ def handoff(parent, child, reply, messages, wire):
         # Host Read observations quote the result as JSON. Plain notices put
         # the same reply immediately after a fixed header.
         _, marker, plain = text.partition("\n\nChild final response:\n")
-        if (marker and (plain == content or plain.startswith(content + "\n\n"))) or quoted_result(text) == content:
+        if (meta.get("child_typed_result_included") is True
+                or (marker and (plain == content or plain.startswith(content + "\n\n")))
+                or quoted_result(text) == content):
             projection = "full"
     warning = meta.get("child_output_truncated") is True
     return dict(
