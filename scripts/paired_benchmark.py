@@ -10,7 +10,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
-from team_benchmark import EFFORT, Meter, fingerprint, trial
+from team_benchmark import EFFORT, Meter, fingerprint, plugin_metadata, trial
 from team_tasks import paired_prompt
 
 
@@ -252,6 +252,7 @@ def main():
         record(
             scenario=args.scenario,
             plugins=args.scenario == "startup",
+            **plugin_metadata(args.scenario == "startup"),
             with_installed=args.with_installed,
             defaults_only=args.defaults_only,
             pairs=args.pairs,

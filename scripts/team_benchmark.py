@@ -4,7 +4,6 @@
 import argparse
 import csv
 from collections import Counter
-from contextlib import ExitStack
 from dataclasses import asdict
 from datetime import datetime
 import hashlib
@@ -15,6 +14,7 @@ from pathlib import Path
 import re
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -396,24 +396,50 @@ def score(root, events, kind, files, answer, normal, meter, expected_reports=Non
     return row
 
 
-def plugin_environment(*, background=False, plugins=False, cache_dir=None):
-    if background:
-        return {"BAMBOO_PLUGIN_STARTUP": "background"}
-    if not plugins:
+def plugin_cache_dir(override=None):
+    """Resolve the runner's cache before assigning a fresh HOME to the CLI."""
+    if override is None:
+        override = os.getenv("BAMBOO_PLUGIN_CACHE_DIR")
+    if override is not None:
+        return os.fspath(override) if os.path.isabs(override) else ""
+    base = os.getenv("XDG_CACHE_HOME", "")
+    if sys.platform == "darwin" or not os.path.isabs(base):
+        # expanduser("~/...") can turn an explicitly empty HOME into a root path.
+        home = os.getenv("HOME", os.path.expanduser("~"))
+        if not os.path.isabs(home):
+            return ""
+        suffix = "Library/Caches" if sys.platform == "darwin" else ".cache"
+        base = os.path.join(home, suffix)
+    return os.path.join(base, "bamboo", "benchmarks")
+
+
+def plugin_environment(*, background=False, plugins=False, cache_dir=None, eager=False):
+    if not (plugins or background):
         return {"BAMBOO_PLUGIN_OFFLINE": "1"}
-    if cache_dir is None:
-        # Startup comparisons use the CLI defaults in an isolated home.
-        return {}
-    env = {"BAMBOO_PLUGIN_CACHE_DIR": cache_dir, "BAMBOO_PLUGIN_STARTUP": "eager"}
+    # Reusing archives must not move an on-demand install onto the startup path.
+    env = {"BAMBOO_PLUGIN_CACHE_DIR": plugin_cache_dir(cache_dir)}
+    if background:
+        env["BAMBOO_PLUGIN_STARTUP"] = "background"
+    elif eager:
+        env["BAMBOO_PLUGIN_STARTUP"] = "eager"
     mirror = os.getenv("BAMBOO_PLUGIN_NPM_MIRROR")
     if mirror in ("tencent", "npmmirror"):
         env["BAMBOO_PLUGIN_NPM_MIRROR"] = mirror
     return env
 
 
+def plugin_metadata(plugins):
+    """Report requested transport settings without recording local paths."""
+    env = plugin_environment(plugins=plugins)
+    return {
+        "shared_plugin_cache": bool(env.get("BAMBOO_PLUGIN_CACHE_DIR")),
+        "plugin_mirror": env.get("BAMBOO_PLUGIN_NPM_MIRROR"),
+    }
+
+
 def trial(
     exe, kind, seed, model, meter, timeout, require_reports=False, *, mode=None,
-    background=False, plugins=False, cache_dir=None
+    background=False, plugins=False, cache_dir=None, eager=False
 ):
     docs, prompt, answer = fixture(kind, seed)
     expected = None
@@ -496,7 +522,9 @@ def trial(
             RUST_MIN_STACK="8388608",
             TOKIO_WORKER_THREADS="4",
         )
-        env.update(plugin_environment(background=background, plugins=plugins, cache_dir=cache_dir))
+        env.update(plugin_environment(
+            background=background, plugins=plugins, cache_dir=cache_dir, eager=eager
+        ))
         meter.prepare_trial(exe, work, data, env)
         with (home / "events").open("w+b") as out, (home / "log").open("w+b") as log:
             start = time.monotonic()
@@ -605,7 +633,7 @@ def main():
     cli.add_argument("--max-requests", type=int, default=22)
     cli.add_argument(
         "--with-plugins", action="store_true",
-        help="Allow automatic Jiandu and Nova installation in each fresh home",
+        help="Install Jiandu and Nova eagerly in fresh homes and reuse verified archives",
     )
     cli.add_argument(
         "--require-reports",
@@ -624,10 +652,7 @@ def main():
         cli.error("Both CLIs must be executable")
     cases = list(dict.fromkeys(args.cases))
     results = {k: [] for k in cases}
-    with args.output.open("x", encoding="utf8") as out, ExitStack() as stack:
-        cache_dir = os.getenv("BAMBOO_PLUGIN_CACHE_DIR") if args.with_plugins else None
-        if args.with_plugins and cache_dir is None:
-            cache_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="bamboo-packages-"))
+    with args.output.open("x", encoding="utf8") as out:
 
         def record(**record):
             print(json.dumps(record, sort_keys=True), file=out, flush=True)
@@ -638,7 +663,7 @@ def main():
             reasoning_effort=EFFORT,
             require_reports=args.require_reports,
             plugins=args.with_plugins,
-            shared_plugin_cache=bool(cache_dir and os.path.isabs(cache_dir)),
+            **plugin_metadata(args.with_plugins),
             timeout=args.timeout,
             max_requests=args.max_requests,
             cases=cases,
@@ -650,7 +675,7 @@ def main():
                 meter = Meter(url, model, key, args.max_requests)
                 row = trial(
                     binaries[arm], kind, seed, model, meter, args.timeout,
-                    args.require_reports, plugins=args.with_plugins, cache_dir=cache_dir,
+                    args.require_reports, plugins=args.with_plugins, eager=args.with_plugins,
                 )
                 record(kind=kind, seed=seed, arm=arm, **row)
                 print(kind, seed, arm, row["passed"], row["seconds"], row["tokens"], flush=True)

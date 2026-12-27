@@ -663,9 +663,32 @@ Each trial uses a fresh home, synthetic workspace and data directory, allows
 Solo reads both files directly. Team requires two workers and assigned reads.
 The [strict team runner](#paired-agent-team-runs) can also check worker answers.
 
-Delegation disables automatic plugin installation. Startup uses fresh plugin
-state and keeps the CLI's normal registry behavior. It deliberately ignores
-the parent process's plugin cache and mirror overrides.
+Delegation disables automatic plugin installation. Startup keeps each CLI's
+installation timing and fresh plugin state. Both binaries and the untimed
+setup process share verified archives across launches and separate runs.
+
+On macOS the runner uses `~/Library/Caches/bamboo/benchmarks`. On other
+POSIX systems it uses `$XDG_CACHE_HOME/bamboo/benchmarks` or
+`~/.cache/bamboo/benchmarks`. Set `BAMBOO_PLUGIN_CACHE_DIR` to a private
+absolute directory to override it. Set it to an empty string for a cold
+archive comparison. Relative values also disable caching.
+
+Automatic source selection is the default. Optionally set
+`BAMBOO_PLUGIN_NPM_MIRROR` to `tencent` or `npmmirror` for a download
+preference. Version discovery can still query npm on a cache hit. See
+[plugin downloads](../guides/PLUGINS.md#reuse-official-plugin-downloads).
+The JSONL header records the requested `shared_plugin_cache` and
+`plugin_mirror` settings. Older CLIs can ignore them. Keep cache conditions
+consistent when comparing timings. The historical measurements below
+predate shared startup caches.
+
+An empty shared directory can make the first arm pay for downloads that
+the second arm reuses. For a warm comparison, populate the cache for
+both versions before collecting samples. For cold downloads on every
+launch, prefix the startup command with `BAMBOO_PLUGIN_CACHE_DIR=''`.
+This keeps other experiments' cached files intact. An on-demand CLI
+can still complete a file task without installing either plugin.
+
 Startup uses ledger seeds starting at 11. Use identical build profiles.
 Without `--baseline` or `--with-installed`, the runner alternates between
 the default and [background installation](../guides/PLUGINS.md). Adding a previous
@@ -1036,13 +1059,10 @@ python3 -B scripts/team_benchmark.py --live --old /path/to/base/bamboo \
 ```
 
 The runner skips automatic plugin installation by default. To include it,
-add `--with-plugins` to select eager installation. Both arms then share a temporary archive cache for
-this run. To reuse verified packages across runs, set
-`BAMBOO_PLUGIN_CACHE_DIR` to a private absolute path. Set
-`BAMBOO_PLUGIN_NPM_MIRROR=tencent` or `npmmirror` to prefer an allowed
-mirror in automatic mode. Older CLIs can ignore these overrides.
-Use the [startup scenario](#delegation-and-cold-startup) for cold launch
-comparisons. Keep plugin settings identical when comparing results.
+add `--with-plugins` to select eager installation in each fresh home.
+Both arms reuse the same persistent archive cache and optional mirror
+preference as the [startup scenario](#delegation-and-cold-startup).
+Keep plugin settings identical when comparing results.
 
 The default is one pair per case. Four pairs across four cases run 32 sessions,
 up to 704 upstream completions. Each pair shares a generated Chinese prompt,
