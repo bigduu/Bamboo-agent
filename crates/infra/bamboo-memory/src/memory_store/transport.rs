@@ -570,11 +570,21 @@ mod tests {
         assert!(worker_policy(home).is_err());
     }
 
+    // Exercise the ordinary signed registry when the offline integration
+    // harness supplies one. The memory data and protocol peer stay private
+    // to each test. Keep the existing pinned debug fixture path for CI.
+    fn transport_client(tmp: &tempfile::TempDir) -> Client {
+        let home = std::env::var_os("BAMBOO_B3_SIGNED_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| tmp.path().join("home"));
+        Client::new(tmp.path().join("memory"), home)
+    }
+
     #[tokio::test]
     async fn abandoned_prompt_prepares_one_connection_without_queueing_other_scopes() {
         use super::super::MemoryScope;
         let tmp = tempfile::tempdir().unwrap();
-        let client = Client::new(tmp.path().join("memory"), tmp.path().join("home"));
+        let client = transport_client(&tmp);
         let project = bamboo_domain::ProjectId::parse("other").unwrap();
         let other = client.bind(&project, None);
 
@@ -610,7 +620,7 @@ mod tests {
     async fn cancelled_prompt_drains_only_its_frame_before_explicit_call() {
         use super::super::MemoryScope;
         let tmp = tempfile::tempdir().unwrap();
-        let client = Client::new(tmp.path().join("memory"), tmp.path().join("home"));
+        let client = transport_client(&tmp);
         let Catalog { release } = serde_json::from_str(OFFICIAL_JIANDU_JSON).unwrap();
         let installation = client.installation(&release).await.unwrap();
         // Private protocol peer. Signal once the request is on the wire,
