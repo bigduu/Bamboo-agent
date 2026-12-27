@@ -298,16 +298,7 @@ async fn host_gold_config_changes_reject_stale_registry_without_dispatch() {
     let baseline = state.config.read().await.clone();
     let old_handle = state.provider_registry.get("relay").expect("managed relay");
     let session_id = "host-gold-stale-managed-route";
-    let mut session = build_pending_session(
-        session_id,
-        "synthetic-call",
-        "conclusion_with_options",
-        "Continue the synthetic task?",
-        &["OK", "Need changes"],
-        true,
-        json!({"summary": "synthetic fixture"}),
-    );
-    session.model_ref = Some(bamboo_domain::ProviderModelRef::new("relay", "test-model"));
+    let mut session = relay_pending_session(session_id);
     state.save_and_cache_session(&mut session).await;
     let resume_port = AppStateResumeRef(state.clone());
     let mut expected_requests = 0usize;
@@ -341,15 +332,7 @@ async fn host_gold_config_changes_reject_stale_registry_without_dispatch() {
             );
             expected_requests += 2;
             let requests = mock.received_requests().await.unwrap();
-            assert_eq!(requests.len(), expected_requests);
-            for (request, tool) in requests[expected_requests - 2..]
-                .iter()
-                .zip(["report_gold_evaluation", "report_gold_auto_answer"])
-            {
-                let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-                assert_eq!(body["model"], "test-model");
-                assert_eq!(body["tools"][0]["function"]["name"], tool);
-            }
+            assert_latest_gold_requests(&requests, expected_requests);
 
             {
                 let mut current = state.config.write().await;
