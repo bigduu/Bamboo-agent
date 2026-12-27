@@ -387,34 +387,8 @@ pub(crate) fn bamboo_relative_routes() -> impl HttpServiceFactory {
             web::get().to(skill::get_available_workflows),
         )
         .route("/skills/{id}", web::get().to(skill::get_skill))
-        // Tools routes
-        .route("/tools/execute", web::post().to(tools::execute_tool))
-        // Workspace routes
-        .route(
-            "/workspace/validate",
-            web::post().to(workspace::validate_workspace),
-        )
-        .route(
-            "/workspace/recent",
-            web::get().to(workspace::get_recent_workspaces),
-        )
-        .route(
-            "/workspace/recent",
-            web::post().to(workspace::add_recent_workspace),
-        )
-        .route(
-            "/workspace/suggestions",
-            web::get().to(workspace::get_workspace_suggestions),
-        )
-        .route(
-            "/workspace/browse-folder",
-            web::post().to(workspace::browse_folder),
-        )
-        .route(
-            "/workspace/files",
-            web::post().to(workspace::list_workspace_files),
-        )
-        // Copilot auth routes
+        .configure(tools::config)
+        .configure(workspace::config)
         // Provider catalog routes
         .route(
             "/bamboo/provider-catalog",
