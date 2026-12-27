@@ -55,7 +55,8 @@ def prime_plugins(exe, work, data, env):
             data,
         ],
         cwd=work,
-        env=env,
+        # Preinstall only in the separate, untimed setup process.
+        env={**env, "BAMBOO_PLUGIN_STARTUP": "background"},
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

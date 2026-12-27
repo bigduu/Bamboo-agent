@@ -682,12 +682,12 @@ An initialization failure records the input and arm with `phase=setup`,
 
 ### Default CLI startup comparison
 
-This experiment changes the binary and keeps the default plugin settings
-on both sides. A new `bamboo -p` can start read-only npm version queries
-for missing Jiandu and Nova while local initialization runs. It still
-checks the registry and trust policy before installation. The shared
-[10-second wait](../guides/PLUGINS.md#automatic-installation-of-jiandu-and-nova)
-starts later, so it does not bound the full startup time.
+This experiment changes the executable and leaves plugin settings at
+each revision’s defaults. A fresh profile starts with neither connector.
+The [current default](../guides/PLUGINS.md#jiandu-and-nova-on-demand)
+checks versions after startup and installs on first use. The file task
+exercises neither connector. It measures the cost of starting an ordinary
+task and excludes the cost of first using a plugin.
 
 Build each revision in its own checkout. Save each executable before
 building the next. Use the provider environment above and the runner
@@ -698,6 +698,77 @@ BAMBOO_FRONTEND_BUILD_MODE=embedded cargo build --locked --release --bin bamboo 
 python3 -B scripts/paired_benchmark.py --live --scenario startup --defaults-only \
   --baseline ./previous-bamboo --binary ./candidate-bamboo --pairs 12 --output defaults.jsonl
 ```
+
+On 2026-12-27, we ran 12 paired inputs on a busy M1 Pro with 32 GB of
+memory, macOS 26.6.2 and Rust 1.99.1. Both local release builds ran
+from the same external SSD. Each launch used a new home, data directory,
+workspace and process. The runner used four Tokio workers, automatic
+permissions and a restricted tool set. Seeds 11–22 used two synthetic
+ledgers each. We alternated launch order and started with the previous
+build. Other workloads ran on the machine throughout.
+
+| Build | Bamboo commit | Executable SHA-256 |
+| --- | --- | --- |
+| Previous | [`40433745e`](https://github.com/bigduu/Bamboo-agent/commit/40433745ea6b16a470fc0cfa6374e1b2737d7f1c) | `fb89cf92e49678bdd14a0fe0ea6b74f55eb6fc074a56be6cd1985673c5f7937c` |
+| On demand | [`875653f07`](https://github.com/bigduu/Bamboo-agent/commit/875653f07e54854183e9640af8b1002874b26b64) | `793b1cf1c8a071807bf2cca38e32c2b387c2548d3c672ce512326a7669752ba1` |
+
+| Default settings | Median task request (range) | Median CLI exit | Exact answers | Strict passes | Requests |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous | 13.44 s (10.685–14.932) | 19.80 s | 12/12 | 12/12 | 36 |
+| On demand | 3.51 s (2.492–4.695) | 9.79 s | 12/12 | 12/12 | 24 |
+
+The time from process launch to the first local meter reservation containing
+the task prompt and the `Read` tool fell by 73.9% at the median. This
+excludes time waiting for a response token. Subtracting the new time from
+the old time within each pair gave a median saving of 9.46 s (12/12 wins).
+That saving was 8.60 s when the previous build ran first and 11.37 s
+with the opposite order. The median paired saving through CLI exit was
+9.34 s (12/12 wins), including inference, tools and shutdown.
+
+All 60 calls matched successful OpenCode Go receipts for DeepSeek V4.1
+Flash at low reasoning effort, with matching token counts and no model
+swap. All 24 launches are included. The previous build had registered at least one
+connector at the first task request in 11/12 launches. The candidate
+registered zero connectors at that point and at exit in all 12 launches.
+The two arms made different numbers of requests, so the 50.6% reduction
+in median time to exit includes differences in model activity. These local samples
+measure fresh application state. Disk and network caches can stay warm.
+
+[Per-launch results](../benchmarks/deepseek-2026-12-27/comparison.csv) ·
+[Recompute from the CSV](../benchmarks/deepseek-2026-12-27/check.py)
+
+#### First use of each plugin
+
+We ran the candidate release separately with two disposable macOS
+profiles, empty package caches and no test executable overrides. After
+`bamboo serve` became healthy we waited for both background version
+checks. Setup and list requests left each profile with **zero** plugin
+registrations, bundles and cached archives.
+
+| First request | Signed npm package | Time through first response | Follow-up |
+| --- | --- | ---: | --- |
+| `memory` with `session_replace` | `@bigduu/jiandu-plugin@0.10.2` | 33.86 s | Read back a synthetic marker twice from the isolated store |
+| `POST /api/v1/mcp/servers/nova/connect` | `@bigduu/nova@0.3.9` | 39.20 s | Verified 37 tools and called `wait(0.1)` before and after reconnecting |
+
+Each profile installed just its requested plugin once. We checked the
+installed manifest and executable against the signed receipt. Both
+packages came from the Tencent mirror. After uninstalling each plugin,
+the same request left it removed, including after a server restart.
+
+Nova used a separately prepared Nova.app 0.3.9 development service on a
+private socket. This exercised the MCP connection without taking screenshots
+or sending desktop input. An earlier connection also returned `ready` in
+36.85 s, but our test incorrectly required the retired Chrome server. We
+repeated the check against the signed manifest, which declares only
+`nova`. The table shows one complete run per plugin. These times include
+network and installation work and are separate from the ledger benchmark.
+
+[First-use observations and receipt digests](../benchmarks/deepseek-2026-12-27/first-use.json)
+
+### Earlier comparison of parallel version checks
+
+The December 26 builds both installed missing connectors at startup.
+Only the candidate overlapped npm version discovery with local initialization.
 
 | Local release build | Bamboo commit | Executable SHA-256 |
 | --- | --- | --- |
@@ -807,7 +878,8 @@ and a restricted tool set. Each launch uses a new process. Default and
 background runs start with a fresh profile and identical provider and tool
 settings. The only override is `BAMBOO_PLUGIN_STARTUP=background`
 for the background arm. For the initialized default, the
-runner first starts `bamboo serve` on loopback, waits for both plugin
+runner first starts `bamboo serve` on loopback with background installation
+enabled only for setup, waits for both plugin
 registrations and manifests, and stops the server. The CLI reuses that
 profile. Setup also initializes local state. This comparison cannot isolate
 the cost of installing plugins alone.
@@ -830,8 +902,8 @@ Creating one just for a single command did not save time at the median.
 Both alternatives sent the task sooner on five of six inputs. The median
 of the paired savings relative to fresh defaults was 23.21 s with an
 initialized profile and 20.33 s with background installation. Neither
-difference measures a change between releases. The [10-second budget](../guides/PLUGINS.md#automatic-installation-of-jiandu-and-nova)
-covers local services and initial plugin installation within startup.
+difference measures a change between releases. The [10-second budget](../guides/PLUGINS.md#jiandu-and-nova-on-demand)
+covered local services and initial plugin installation in these builds.
 At the first task request, all six fresh defaults had registered Jiandu
 only. None of the six background starts had registered either plugin.
 All six initialized profiles showed Jiandu 0.10.2 and Nova 0.3.9 before
@@ -880,9 +952,8 @@ of the workspace root. Both remain in the timings and retain their scores. The r
 requests matched OpenCode Go receipts with no model swap.
 
 The first local request can be an auxiliary call. We did not measure time
-to first token. The default still waits for missing plugins. Choose
-`BAMBOO_PLUGIN_STARTUP=background` only when the first turn can run without
-them. A short process can exit before they are ready. These small samples
+to first token. These earlier defaults waited for missing plugins.
+With background installation a short process can exit before they are ready. These small samples
 do not establish release performance or latency with installed plugins.
 
 ### Two-project recovery
@@ -965,7 +1036,7 @@ python3 -B scripts/team_benchmark.py --live --old /path/to/base/bamboo \
 ```
 
 The runner skips automatic plugin installation by default. To include it,
-add `--with-plugins`. Both arms then share a temporary archive cache for
+add `--with-plugins` to select eager installation. Both arms then share a temporary archive cache for
 this run. To reuse verified packages across runs, set
 `BAMBOO_PLUGIN_CACHE_DIR` to a private absolute path. Set
 `BAMBOO_PLUGIN_NPM_MIRROR=tencent` or `npmmirror` to prefer an allowed

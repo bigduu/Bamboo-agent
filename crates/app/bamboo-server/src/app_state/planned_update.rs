@@ -71,6 +71,7 @@ pub(crate) struct HostUpdatePreparation {
     tickets: Arc<super::ticket_application::TicketApplication>,
     fabric: bamboo_server_tools::DeployedRegistry,
     phase: HostUpdatePhase,
+    plugin_activation: TrackedUpdateHold,
     side_chat: TrackedUpdateHold,
     workflow: WorkflowUpdateHold,
     // Abort reopens Workflow access before a waiting Schedule can dispatch.
@@ -131,6 +132,13 @@ impl AppState {
         // An admitted Schedule may still own Workflow startup or its status
         // watcher. Keep the existing Schedule hold before pausing Workflows.
         let schedule = self.schedule_manager.try_hold_for_planned_update()?;
+        // First use may be staging outside PLUGIN_OPERATION_LOCK. A committed
+        // handoff holds that lock through HTTP drain, so pause before waiting.
+        let plugin_activation = self
+            .official_plugins
+            .update_admission
+            .pause_for_update()
+            .ok_or_else(|| busy("Plugin activation is already paused for a planned update"))?;
         let side_chat = self
             .side_chats
             .update_admission
@@ -154,6 +162,7 @@ impl AppState {
             tickets: self.tickets.clone(),
             fabric: self.fabric_deployer.registry(),
             phase: HostUpdatePhase::Preparing(None),
+            plugin_activation,
             side_chat,
             workflow,
             schedule: Some(schedule),
@@ -206,6 +215,9 @@ impl HostUpdatePreparation {
             return Err(busy(
                 "Waiting for active Workflows and their journal work to finish",
             ));
+        }
+        if !self.plugin_activation.is_idle() {
+            return Err(busy("Waiting for official plugin activation to finish"));
         }
         if !self.side_chat.is_idle() {
             return Err(busy("Waiting for active Side Chats to finish"));
@@ -297,6 +309,7 @@ impl HostUpdatePreparation {
             .expect("managed update owns Schedule admission")
             .close();
         self.workflow.close();
+        self.plugin_activation.close();
         self.side_chat.close();
         lifecycle_hooks.close();
         ticket.commit();
@@ -479,6 +492,7 @@ mod tests {
         wait_until_ready(&mut preparation, true).await;
         drop(preparation);
         assert!(state.begin_planned_update().await.is_err());
+        assert!(state.official_plugins.update_admission.enter().is_err());
         assert!(state.side_chats.update_admission.enter().is_err());
         assert!(state
             .managed_lifecycle_hook_admission()
@@ -486,6 +500,24 @@ mod tests {
             .record_dispatch()
             .await
             .is_err());
+        state.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn update_waits_for_plugin_staging_and_reopens_on_abort() {
+        let profile = tempfile::tempdir().unwrap();
+        let state = start_managed_host(&profile).await;
+        let gate = &state.official_plugins.update_admission;
+        let active = gate.enter().unwrap();
+        let mut preparation = state.begin_planned_update().await.unwrap();
+        assert!(gate.enter().is_err());
+        assert!(matches!(
+            preparation.observe().await.unwrap(),
+            HostUpdateReadiness::Busy { .. }
+        ));
+        drop(active);
+        drop(preparation);
+        assert!(gate.enter().is_ok());
         state.shutdown().await;
     }
 

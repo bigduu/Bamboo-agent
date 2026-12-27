@@ -16,6 +16,7 @@ from paired_benchmark import (
     installed_plugins,
     is_task_request,
     main,
+    prime_plugins,
     schedule,
 )
 from team_tasks import paired_prompt
@@ -199,6 +200,18 @@ class PairedTests(unittest.TestCase):
                 meter.finish(index)
                 self.assertFalse(meter.pending)
                 self.assertIsNone(meter.task_at)
+
+    def test_only_untimed_setup_requests_installation(self):
+        env = {"HOME": "/temporary"}
+        with (
+            patch("paired_benchmark.subprocess.Popen") as start,
+            patch("paired_benchmark.installed_plugins", return_value={"jiandu": "1", "nova": "2"}),
+        ):
+            start.return_value.returncode = 0
+            prime_plugins("bamboo", "workspace", "data", env)
+        self.assertEqual(start.call_args.kwargs["env"],
+                         {**env, "BAMBOO_PLUGIN_STARTUP": "background"})
+        self.assertEqual(env, {"HOME": "/temporary"})
 
     def test_count_only_committed_local_plugins(self):
         with tempfile.TemporaryDirectory() as temp:

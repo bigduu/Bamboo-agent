@@ -109,6 +109,14 @@ discover `browser` by name. If unavailable, report the blocker. Launch an
 external browser or pair a page only on explicit request. Use Nova for
 desktop applications, window controls and native dialogs.
 
+For a user-requested Nova desktop task, check `manage_mcp` with
+`{"action":"status","id":"nova"}`. If the connector is missing, an approved
+`{"action":"connect","id":"nova"}` installs the official connector on demand
+and returns its live tool aliases. This requires a writable Root session.
+Respect disabled or explicitly removed plugins. If no tools are available,
+check **Settings → Plugins** and MCP status. Connecting the plugin does not
+install Nova.app, grant desktop permissions or authorize desktop actions.
+
 For “先点开始，再点下一页的完成” or “click Start, then Finish”, check the
 connected Nova tools. If tools are deferred, use `discover_capabilities`
 with `nova_desktop` and follow the returned aliases.
