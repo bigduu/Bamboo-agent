@@ -1035,6 +1035,24 @@ async fn handle_chat(
         WorkflowMetadataCheckpoint::capture(authoritative_session.as_ref());
     let root_tool_authority_checkpoint =
         RootToolAuthorityCheckpoint::capture(authoritative_session.as_ref());
+    // Only this fresh chat can use the failure seen under the persistence
+    // lock. Delivery to an already-running session may hand off much later.
+    let failed_turn = if matches!(
+        delivery,
+        super::turn::Delivery::Start {
+            task_retry: None,
+            ..
+        }
+    ) && root_input_messages.is_some()
+        && req.message_id.is_none()
+        && !loop_prompt
+    {
+        authoritative_session
+            .as_ref()
+            .and_then(bamboo_engine::config::FailedTurn::capture)
+    } else {
+        None
+    };
     let authoritative_workspace_present = authoritative_session.as_ref().is_some_and(|session| {
         session.workspace_path_meta().is_some()
             && session
@@ -1765,6 +1783,7 @@ async fn handle_chat(
         ingress_receipt.as_ref(),
         replay,
         Some(admitted_birth),
+        failed_turn,
     )
 }
 
@@ -1773,6 +1792,7 @@ fn created_chat_response(
     receipt: Option<&bamboo_domain::SessionInboxReceipt>,
     replay: bool,
     admitted_birth: Option<chrono::DateTime<chrono::Utc>>,
+    failed_turn: Option<bamboo_engine::config::FailedTurn>,
 ) -> HttpResponse {
     super::turn::Admission::ready(
         ChatResponse {
@@ -1785,6 +1805,7 @@ fn created_chat_response(
         },
         replay,
         admitted_birth,
+        failed_turn,
     )
 }
 
@@ -1958,7 +1979,7 @@ async fn handle_goal_command(
         }),
     };
     if should_resume {
-        super::turn::Admission::ready(chat, false, None)
+        super::turn::Admission::ready(chat, false, None, None)
     } else {
         HttpResponse::Ok().json(chat)
     }

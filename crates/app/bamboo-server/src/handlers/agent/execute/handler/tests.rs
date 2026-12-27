@@ -114,6 +114,7 @@ async fn single_chat_no_work_distinguishes_new_input_from_idle_resume_and_sync_m
     let mismatch = bamboo_engine::session_app::types::ExecuteSyncReason::MessageCountMismatch;
     let chat = ExecuteOrigin::Chat {
         input: &input,
+        failed_turn: None,
         admitted_birth: None,
     };
     for (response, origin, reason, expected, handoff) in [
