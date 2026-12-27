@@ -210,11 +210,6 @@ impl ProgramPatrol {
         cp.cursor = observation.cursor;
         cp.source_revision = observation.source_revision;
         let detected = self.patrol.assess_observation(&observation, &mut cp);
-        if let Some(wait) = &observation.expected_wait {
-            if wait.until_ms > now {
-                cp.next_check_ms = cp.next_check_ms.min(wait.until_ms);
-            }
-        }
 
         // Do not turn an unavailable budget/provider into a failed settlement,
         // a new operation, refunded credit, or a consumed escalation attempt.
