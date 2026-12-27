@@ -1087,3 +1087,109 @@ fn failed_followup_needs_one_queued_retry_of_the_same_input_and_a_fresh_frame() 
         }
     }
 }
+
+fn pending_read_update(reverse: bool) -> Session {
+    let mut parent = natural("请安排两名成员进行独立审核，追加任务交回原成员。用 SubAgent 并行派出两名独立成员，先派完再等待结果。每人只用 Read 查自己负责的工作区文件。你自己不要读文件。一人只读 books.csv 取各项库存，另一人只读 hold.csv 找出 exclude=Y 的项目。收到两人结果之后，再用 SubAgent 指定原 books 成员追加一次任务，让其读取 changes.csv，给出按项加上 change 后的库存。只回复一行 DATA=文件名.csv:结果，整数。");
+    let mut pair = [
+        ("owner", "alice", 'a', "[owner] books.csv 取各项库存"),
+        (
+            "review",
+            "critic",
+            'b',
+            "[review] hold.csv 找出 exclude=Y 的项目",
+        ),
+    ];
+    if reverse {
+        pair.reverse()
+    }
+    for (tag, actor, _, message) in pair {
+        dispatch(&mut parent, tag, actor, false);
+        let i = parent.messages.len() - 2;
+        parent.messages[i].tool_calls.as_mut().unwrap()[0]
+            .function
+            .arguments = json!({"message":message}).to_string();
+    }
+    for (_, actor, key, _) in pair {
+        notify(&mut parent, actor, key, None, None);
+    }
+    parent
+}
+
+fn only_update(parent: &Session) -> Option<ToolCall> {
+    use super::super::dispatch_schema;
+    use bamboo_agent_core::tools::{FunctionSchema, ToolSchema};
+    let mut schema = ToolSchema {
+        schema_type: "function".into(),
+        function: FunctionSchema {
+            name: "SubAgent".into(),
+            description: dispatch_schema::description().into(),
+            parameters: dispatch_schema::parameters(),
+        },
+    };
+    assert!(dispatch_schema::project_dispatch(parent, &mut schema));
+    host_update(parent, &schema)
+}
+
+#[test]
+fn native_update_binds_only_a_fresh_complete_pair_in_either_order() {
+    for reverse in [true, false] {
+        let p = pending_read_update(reverse);
+        let call = only_update(&p).expect("fresh pair");
+        let args: Value = serde_json::from_str(&call.function.arguments).unwrap();
+        assert_eq!(
+            args,
+            json!({"target":"alice","message":"[followup] changes.csv 给出按项加上 change 后的库存"})
+        );
+        assert!(!blocked(&p, args));
+        assert!(blocked(
+            &p,
+            json!({"message":"[followup] changes.csv 给出按项加上 change 后的库存"})
+        ));
+        let mut partial = p.clone();
+        partial.messages.pop();
+        assert!(only_update(&partial).is_none());
+        let mut corrupt = p.clone();
+        corrupt.messages.last_mut().unwrap().content.push('!');
+        assert!(only_update(&corrupt).is_none());
+        for change in [
+            "请原 hold 成员追加",
+            "得到我确认之后指定原 books 成员追加",
+            "请原 new 成员追加",
+        ] {
+            let mut other = p.clone();
+            other.messages[0].content = other.messages[0]
+                .content
+                .replace("指定原 books 成员追加", change);
+            assert!(only_update(&other).is_none());
+        }
+        let mut duplicate = p.clone();
+        dispatch(&mut duplicate, "followup", "alice", true);
+        assert!(only_update(&duplicate).is_none());
+        assert_eq!(review_delivery(&duplicate), Some(ReviewDelivery::Pending));
+    }
+}
+
+#[test]
+fn completed_update_needs_an_ack_for_the_exact_notice_ids() {
+    let mut p = pending_read_update(true);
+    dispatch(&mut p, "followup", "alice", true);
+    notify(&mut p, "alice", 'c', None, None);
+    assert_eq!(review_delivery(&p), Some(ReviewDelivery::Ready));
+    let ids: Vec<_> = p
+        .messages
+        .iter()
+        .filter(|m| {
+            m.metadata
+                .as_ref()
+                .is_some_and(|v| v["child_report_validated"] == true)
+        })
+        .map(|m| m.id.clone())
+        .collect();
+    let mut answer = Message::assistant("Summary", None);
+    answer.metadata = Some(json!({"team_delivery":{"confirmed":3,"notice_ids":ids}}));
+    p.add_message(answer);
+    assert_eq!(review_delivery(&p), Some(ReviewDelivery::Confirmed));
+    p.messages.last_mut().unwrap().metadata.as_mut().unwrap()["team_delivery"]["notice_ids"][2] =
+        json!(ids[0]);
+    assert_eq!(review_delivery(&p), Some(ReviewDelivery::Pending));
+}

@@ -13,6 +13,8 @@ use bamboo_domain::{Role, Session, SessionCallerReference, SessionMessageBody};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+mod continuation;
+pub(crate) use continuation::host_update;
 pub(super) mod intent;
 
 const PREFIX: &str = "Bamboo-Team-Review: ";
@@ -367,6 +369,10 @@ impl Review {
             .then_some(peer)
     }
 
+    fn expects_update(&self) -> bool {
+        self.compact_reports && !self.plan.followup.is_empty() && self.steps[2].actor.is_some()
+    }
+
     pub(crate) fn supplies_report_hint(&self) -> bool {
         self.compact_reports
     }
@@ -488,6 +494,40 @@ impl Review {
         }
         text
     }
+}
+
+/// Persisted state of an independent review that has actually launched
+/// an update. Never treat a second terminal event from the same child as
+/// proof that the parent has acknowledged its new result.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ReviewDelivery {
+    Pending,
+    Ready,
+    Confirmed,
+}
+
+pub fn review_delivery(session: &Session) -> Option<ReviewDelivery> {
+    let review = Review::current(session)?.ok()?;
+    if !review.expects_update() {
+        return None;
+    }
+    if review.finished() {
+        let last = session.messages.last()?;
+        let delivery = super::delivery::Delivery::current(session)?;
+        if delivery.confirmed_by(last) {
+            return Some(ReviewDelivery::Confirmed);
+        }
+        if last.role == Role::User
+            && last.metadata.as_ref().is_some_and(|m| {
+                m["runtime_kind"] == "child_completion_resume"
+                    && m["child_report_validated"] == true
+                    && m["child_session_id"].as_str() == review.steps[2].actor.as_deref()
+            })
+        {
+            return Some(ReviewDelivery::Ready);
+        }
+    }
+    Some(ReviewDelivery::Pending)
 }
 
 // The coordinator carries the full seal on plain completions and its digest

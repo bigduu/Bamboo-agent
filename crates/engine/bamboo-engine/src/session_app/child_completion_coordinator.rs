@@ -6360,6 +6360,61 @@ impl ChildCompletionCoordinator {
         }
     }
 
+    /// A headless run can become idle between releasing its child wait and
+    /// scheduling the final parent turn. Recover only a still-suspended
+    /// review with the original, complete, unacknowledged update. Never
+    /// republish a child message or retry an errored/cancelled execution.
+    pub async fn recover_headless_review(&self, session_id: &str) -> bool {
+        use super::child_session::{review_delivery, ReviewDelivery};
+        let Some(deadline) = self.headless_run_deadline_for(session_id) else {
+            return false;
+        };
+        let lock = session_resume_lock(session_id);
+        let _held = lock.lock().await;
+        let Some(parent) = self.load_session(session_id).await else {
+            return false;
+        };
+        if parent.last_run_status().as_deref() != Some("suspended")
+            || parent.last_run_error().is_some()
+            || parent.has_pending_question()
+            || parent.has_runtime_wait()
+            || !matches!(
+                parent
+                    .metadata
+                    .get("runtime.suspend_reason")
+                    .map(String::as_str),
+                None | Some("" | "waiting_for_children")
+            )
+            || review_delivery(&parent) != Some(ReviewDelivery::Ready)
+            || !self
+                .agent_runners
+                .read()
+                .await
+                .get(session_id)
+                .is_some_and(|r| {
+                    matches!(r.status, AgentStatus::Completed)
+                        && !r.cancel_token.is_cancelled()
+                        && parent.host_run_id() == Some(r.run_id.as_str())
+                })
+            || deadline.remaining().is_zero()
+        {
+            return false;
+        }
+        let snapshot = self.config.read().await.clone();
+        let outcome =
+            crate::session_app::resume::resume_session_execution_with_configured_fallback(
+                self,
+                session_id,
+                self.build_resume_config(&parent, &snapshot),
+            )
+            .await;
+        tracing::info!(%session_id, outcome = outcome.as_str(), "Rechecked suspended review delivery");
+        matches!(
+            outcome,
+            ResumeOutcome::Started { .. } | ResumeOutcome::AlreadyRunning { .. }
+        )
+    }
+
     async fn sweep_one_suspended_session(
         &self,
         session_id: &str,

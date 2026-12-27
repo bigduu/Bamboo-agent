@@ -995,6 +995,27 @@ impl Delivery {
         })
     }
 
+    pub(super) fn confirmed_by(&self, message: &Message) -> bool {
+        let Some(proof) = message
+            .metadata
+            .as_ref()
+            .and_then(|m| m.get("team_delivery"))
+        else {
+            return false;
+        };
+        message.role == Role::Assistant
+            && message.tool_calls.as_ref().is_none_or(Vec::is_empty)
+            && !message.content.trim().is_empty()
+            && proof["confirmed"] == self.frames.len()
+            && proof["notice_ids"].as_array().is_some_and(|ids| {
+                ids.len() == self.frames.len()
+                    && ids
+                        .iter()
+                        .zip(&self.frames)
+                        .all(|(id, frame)| id.as_str() == Some(&frame.id))
+            })
+    }
+
     pub(crate) fn hint(&self) -> String {
         let recovery = if self.replayed {
             "Start a fresh ACK from all full results including intact originals and Host redeliveries. Keep leading zeros. Count each code once. Ignore fragments. Do not omit line 2 when all codes are present."

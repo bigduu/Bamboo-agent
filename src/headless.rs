@@ -15,6 +15,7 @@ use actix_web::{body, web};
 use bamboo_agent_core::storage::Storage as _;
 use bamboo_agent_core::{AgentEvent, Message, Role, Session, SessionKind, TokenUsage};
 use bamboo_engine::config::RunDeadline;
+use bamboo_engine::session_app::child_session::{review_delivery, ReviewDelivery};
 use bamboo_server::app_state::AppState;
 use bamboo_server::handlers::agent::execute::{handle_execute, ExecuteRequest, ExecuteResponse};
 use bamboo_server::handlers::agent::respond::{submit_response, RespondRequest};
@@ -1031,6 +1032,7 @@ async fn run_session(
     let mut streamed_tokens = false;
     let mut reasoning_progress = ReasoningProgress::default();
 
+    let mut checked_stranded_review = false;
     'run: loop {
         let mut saw_terminal = false;
         let mut last_event = Instant::now();
@@ -1139,6 +1141,16 @@ async fn run_session(
                         && !invocation.active()
                         && tree_quiescent(&data, &session_id).await
                     {
+                        if builtin_team && !checked_stranded_review && events.is_empty() {
+                            checked_stranded_review = true;
+                            if data.child_completion_coordinator.recover_headless_review(&session_id).await {
+                                last_event = Instant::now();
+                                continue;
+                            }
+                        }
+                        if builtin_team && (!events.is_empty() || invocation.active()) {
+                            continue;
+                        }
                         break;
                     }
                 }
@@ -1230,6 +1242,14 @@ async fn run_session(
     let paused = !cancelled && exit.is_ok() && matches!(saved, Some(RunStatus::Paused));
     if paused {
         exit = Err("run paused for input or approval in the saved session".into());
+    }
+
+    if builtin_team && exit.is_ok() && !paused && !cancelled {
+        if let Some(ReviewDelivery::Pending | ReviewDelivery::Ready) =
+            final_session.as_ref().and_then(review_delivery)
+        {
+            exit = Err("team_delivery: original member update is not acknowledged".into());
+        }
     }
 
     // Finish once per invocation, after any in-process approval resumes.
@@ -1341,6 +1361,10 @@ mod quiet_exec_tests;
 
 fn team_reply_saved(session: &Session) -> bool {
     session.last_run_status().as_deref() == Some("completed")
+        && !matches!(
+            review_delivery(session),
+            Some(ReviewDelivery::Pending | ReviewDelivery::Ready)
+        )
         && !session.has_runtime_wait()
         && session.last_run_error().is_none()
         && session.messages.last().is_some_and(|m| {

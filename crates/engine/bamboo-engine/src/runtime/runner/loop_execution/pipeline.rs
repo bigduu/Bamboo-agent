@@ -3716,8 +3716,8 @@ async fn handle_tool_calls_path(
         .with_reasoning_signature(reasoning_signature),
         stream_output.visible_message,
     );
-    if tool_dispatch.host_read {
-        assistant.metadata = Some(serde_json::json!({"tool_origin":"host_first_read"}));
+    if let Some(origin) = tool_dispatch.host_tool_origin {
+        assistant.metadata = Some(serde_json::json!({"tool_origin":origin}));
     }
     let hosted_anchor = if native_items.iter().flatten().any(|item| {
         item.kind() == ProviderTranscriptItemKind::OpenAiToolSearchOutput
@@ -5063,9 +5063,11 @@ async fn run_pipeline_inner(
             let llm_output = match boxed_for_debug(|| super::session_model::execute(
                 session, state, config, &mut llm, event_tx, cancel_token,
                 request_tools,
-                (ordinary && turn_counter == 0 && pending_observation.is_none()
+                (ordinary && pending_observation.is_none()
                     && report_retry.is_none() && !cancel_token.is_cancelled()
-                    && matches!(&team_check, Some(TeamCheck::NeedRead { repeat: false })))
+                    && ((turn_counter == 0 && matches!(&team_check, Some(TeamCheck::NeedRead { repeat: false })))
+                        || (direct_dispatch && pending_review.is_some() && !fresh_human_input
+                            && !resumed_progress_question)))
                     .then_some(&tools),
                 observation_progress_hint.as_deref(),
                 Some(
@@ -17201,7 +17203,7 @@ mod tests {
             &CancellationToken::new(),
             false,
             &super::RoundToolDispatch {
-                host_read: false,
+                host_tool_origin: None,
                 desktop_error: None,
                 reads: early.completed,
                 mode: CapabilityLoadingMode::LegacyFullCatalog,
@@ -17263,7 +17265,7 @@ mod tests {
         let mut task = None;
         let cancel = CancellationToken::new();
         let dispatch = super::RoundToolDispatch {
-            host_read: false,
+            host_tool_origin: None,
             desktop_error: None,
             reads: Vec::new(),
             mode: CapabilityLoadingMode::LegacyFullCatalog,
@@ -17377,7 +17379,7 @@ mod tests {
                 &cancel_token,
                 false,
                 &super::RoundToolDispatch {
-                    host_read: false,
+                    host_tool_origin: None,
                     desktop_error: None,
                     reads: Vec::new(),
                     mode: CapabilityLoadingMode::LegacyFullCatalog,
@@ -17697,7 +17699,7 @@ mod tests {
                 &cancel_token,
                 false,
                 &super::RoundToolDispatch {
-                    host_read: false,
+                    host_tool_origin: None,
                     desktop_error: None,
                     reads: Vec::new(),
                     mode: CapabilityLoadingMode::LegacyFullCatalog,

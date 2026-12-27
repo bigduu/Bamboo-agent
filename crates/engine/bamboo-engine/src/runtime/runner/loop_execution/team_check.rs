@@ -352,10 +352,10 @@ impl TeamCheck {
     }
 }
 
-/// The model's only action would be to copy one literal file_path. Return
-/// a tool intent, never a tool result. Rejoin the ordinary checkpoint, hooks,
-/// permission, execution and receipt pipeline without opening a model span.
-pub(super) async fn host_read(
+/// Only replace a model turn that would copy a single, user-authorized
+/// intent. Rejoin the ordinary checkpoint, hooks, permission, execution
+/// and receipt pipeline without opening a model span.
+pub(super) async fn host_tool(
     session: &Session,
     config: &AgentLoopConfig,
     executor: &dyn bamboo_agent_core::tools::ToolExecutor,
@@ -368,25 +368,17 @@ pub(super) async fn host_read(
     let [schema] = schemas else {
         return None;
     };
+    let name = schema.function.name.as_str();
     if !config.compact_read_context
         || config.run_budget.max_total_tokens.is_some()
-        || session.kind != bamboo_domain::SessionKind::Child
-        || session.parent_session_id.as_deref()? != session.root_session_id
-        || !session.allows_model_tool_execution("Read")
+        || !matches!(name, "Read" | "SubAgent")
+        || !session.allows_model_tool_execution(name)
         || round::required_tool_for_session(session).is_some()
         || !executor
-            .exact_tool_owner("Read")?
-            .local_tool_is_native_builtin("Read")
+            .exact_tool_owner(name)?
+            .local_tool_is_native_builtin(name)
         || bamboo_tools::tools::exec_command::ExecCommandScope::current()
             .is_some_and(|scope| !scope.owns_live_root(&session.root_session_id))
-    {
-        return None;
-    }
-    let builtin = bamboo_tools::tools::read::ReadTool::new().to_schema();
-    if schema.schema_type != builtin.schema_type
-        || schema.function.name != builtin.function.name
-        || schema.function.description != builtin.function.description
-        || schema.function.parameters != builtin.function.parameters
     {
         return None;
     }
@@ -396,23 +388,40 @@ pub(super) async fn host_read(
     }
     let selected = round::select_request_tool_schemas(session, schemas, &selection, mode).ok()?;
     let wire = round::request_tool_schemas_for_loading_mode(session, &selected, mode, true);
-    if !matches!(&*wire, [s] if s.function.name == "Read") {
+    if !matches!(&*wire, [s] if s.function.name == name) {
         return None;
     }
-    let parent = config
-        .storage
-        .as_ref()?
-        .load_session(&session.root_session_id)
-        .await
-        .ok()??;
-    let call = delivery::first_read(&parent, session).await?;
+    let (call, origin) = if name == "Read" {
+        let builtin = bamboo_tools::tools::read::ReadTool::new().to_schema();
+        if session.kind != bamboo_domain::SessionKind::Child
+            || session.parent_session_id.as_deref()? != session.root_session_id
+            || schema.schema_type != builtin.schema_type
+            || schema.function.description != builtin.function.description
+            || schema.function.parameters != builtin.function.parameters
+        {
+            return None;
+        }
+        let parent = config
+            .storage
+            .as_ref()?
+            .load_session(&session.root_session_id)
+            .await
+            .ok()??;
+        (
+            delivery::first_read(&parent, session).await?,
+            "host_first_read",
+        )
+    } else {
+        let call = crate::session_app::child_session::team_review::host_update(session, schema)?;
+        (call, "host_review_update")
+    };
     Some(round::RoundLlmExecutionOutput {
         stream_output: crate::runtime::stream::handler::StreamHandlingOutput {
             tool_calls: vec![call],
             ..Default::default()
         },
         tool_dispatch: round::RoundToolDispatch {
-            host_read: true,
+            host_tool_origin: Some(origin),
             desktop_error: None,
             reads: Vec::new(),
             mode,
