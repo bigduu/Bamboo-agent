@@ -39,6 +39,12 @@ records the merge, original CI run and attempt, PR, head, ordered parents and
 tested tree. A missing or failed check requires investigation. It creates no
 release ref, reserves no version and publishes nothing.
 
+For an automatic integration, the release source is the tested integration
+merge. The queue pins each member's authorized request, head and CI attempt
+in the integration commit. Both commands below report the member PRs, heads,
+CI runs and attempts alongside the proof for the combined tree. Use the
+verified dev merge as the release cut.
+
 A Markdown-only PR can pass the queue after the controller checks the full
 file list, Quick Checks, both required summaries and the expected skip of
 the feature summary. The push summary marks this as documentation only.

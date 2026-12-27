@@ -249,12 +249,12 @@ test('only verified Markdown may follow the docs route and it never becomes a re
   }
 })
 
-test('release tracking follows the tested integration PR and its frozen batch members', () => {
+function checkBatchTracking(requests) {
   const { api, pr, run, routes } = fixture()
-  const members = [1, 2, 3, 4, 5].map(number => ({
+  const members = [1, 2, 3, 4, 5].slice(0, requests?.length).map(number => ({
     number, head: String(number).repeat(40), runId: number + 100, attempt: 1, checks: 'f'.repeat(64),
   }))
-  const batch = { dev, members }
+  const batch = requests ? { dev, members, requests } : { dev, members }
   const branch = 'bamboo/batch/' + require('./dev-batch.cjs').digest(batch)
   pr.head.ref = run.head_branch = branch
   const identity = routes['git/commits/' + head] = {
@@ -272,4 +272,13 @@ test('release tracking follows the tested integration PR and its frozen batch me
   merged[0].number = 1
   identity.parents.pop()
   assert.throws(() => verifyCut(source, api))
+}
+
+test('release tracking follows the tested integration PR and its frozen batch members', () => {
+  checkBatchTracking()
+})
+
+test('release tracking verifies all five scheduled members and a disjoint single replay', () => {
+  checkBatchTracking([41, 42, 43, 44, 45])
+  checkBatchTracking([41])
 })

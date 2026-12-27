@@ -862,3 +862,221 @@ test("a reviewed sync keeps its turn through runner congestion past the review d
   assert.equal(selectQueue(state()).front.number, 2);
   assert.deepEqual(writes, []);
 });
+
+require("./dev-merge-file.test.cjs");
+
+function automatedQueue() {
+  const x = batchFixture();
+  const { api, nodes, members } = x;
+  const admission = { ...dispatch, BAMBOO_QUEUE_CLIENT_ID: "client" };
+  const registering = { ...admission, GITHUB_ACTOR: "operator",
+    GITHUB_WORKFLOW_REF: dispatch.GITHUB_WORKFLOW_REF.replace("dev-queue", "dev-request") };
+  const scheduler = { ...admission, GITHUB_EVENT_NAME: "workflow_run", BAMBOO_QUEUE_TOKEN: "app",
+    GITHUB_WORKFLOW_REF: dispatch.GITHUB_WORKFLOW_REF.replace("dev-queue", "dev-schedule") };
+  const times = age => new Date(Date.now() - age * 60_000).toISOString();
+  const requests = members.map(({ number, head }) => ({
+    ...workflow, id: number + 100, path: ".github/workflows/dev-request.yml", actor: { type: "User", login: "operator" },
+    repository: { full_name: pr(1).repo }, head_repository: { full_name: pr(1).repo },
+    display_title: "Request dev PR " + number + " at " + head, created_at: times(5),
+  }));
+  const admissions = [];
+  const current = data => ({ total_count: data.length, workflow_runs: data });
+  const { get, post, grant } = api;
+  api.get = route => {
+    if (route.startsWith("actions/workflows/dev-request.yml/runs?")) return current(requests);
+    if (route.startsWith("actions/workflows/dev-queue.yml/runs?")) return current(admissions);
+    if (route === "collaborators/operator/permission") return { permission: "write" };
+    return get(route);
+  };
+  api.post = (route, payload) => {
+    const result = post(route, payload);
+    if (route === "pulls") {
+      const batch = nodes.at(-1);
+      batch.createdAt = times(0);
+      batch.author = { __typename: "Bot", login: "bamboo-dev-queue-bigduu[bot]" };
+      batch.labels.nodes = [];
+    }
+    return result;
+  };
+  api.serverEnabled = () => true;
+  api.wait = () => {};
+  api.grant = (sha, key) => {
+    const node = nodes.find(n => n.headRefOid === sha);
+    const result = grant(sha, key);
+    node.mergeStateStatus = "CLEAN";
+    node.commits.nodes[0].commit.statusCheckRollup.contexts.nodes.push({
+      name: "Dev queue", status: "COMPLETED", conclusion: "SUCCESS", checkSuite: { app: { databaseId: 15368 } },
+      externalId: key, completedAt: times(0),
+    });
+    return result;
+  };
+  api.dispatch = req => {
+    run(["--admit", String(req.number), req.head, req.dev], api, admission);
+    return { workflow_run_id: 123 };
+  };
+  return { ...x, times, requests, admissions, registering, scheduler, admission, wake: () => run(["--schedule"], api, scheduler) };
+}
+
+test("land only submits a reviewed head and registration on protected dev checks the writer even before CI", () => {
+  const { api, registering, nodes, requests } = automatedQueue();
+  const existing = requests.splice(0);
+  nodes[0].commits.nodes[0].commit.statusCheckRollup = { state: "PENDING" };
+  api.enqueue = (number, head) => {
+    assert.equal(number, 1);
+    assert.equal(head, pr(1).head);
+    return { workflow_run_id: 654 };
+  };
+  api.wait = () => assert.fail("client polled");
+  assert.match(run(land(pr(1)), api), /Submitted #1.*654/);
+  requests.push(...existing);
+  api.enqueue = () => assert.fail("duplicate submission");
+  assert.match(run(land(pr(1)), api), /Already registered/);
+  const register = ["--register", "1", pr(1).head];
+  assert.match(run(register, api, registering), /Registered #1/);
+  assert.throws(() => run(register, { ...api, get: () => ({ permission: "read" }) }, registering), /Write permission/);
+  for (const field of ["GITHUB_RUN_ATTEMPT", "GITHUB_WORKFLOW_REF", "GITHUB_SHA", "GITHUB_REF", "GITHUB_REF_PROTECTED"]) {
+    assert.throws(() => run(register, api, { ...registering, [field]: "wrong" }));
+  }
+  nodes[0].labels.nodes = [];
+  assert.throws(() => run(register, api, registering));
+  assert.throws(() => run(land(pr(1)), api));
+});
+
+test("five concurrent requests survive separate wakes and one app integration passes exact dev admission", () => {
+  const x = automatedQueue();
+  const { api, requests, writes, nodes, times } = x;
+  const recent = times(0);
+  for (const request of requests) request.created_at = recent;
+  const later = requests.splice(1);
+  let delays = 0;
+  api.wait = seconds => {
+    assert.ok(seconds > 0 && seconds <= 90);
+    if (!delays++) requests.push(...later);
+  };
+  assert.match(x.wake(), /Opened batch #6/);
+  assert.equal(delays, 1);
+  assert.deepEqual(writes[1].parents, [dev, ...x.members.map(m => m.head)]);
+  const checks = nodes[5].commits.nodes[0].commit.statusCheckRollup;
+  checks.state = "PENDING";
+  checks.contexts.nodes[0].status = "IN_PROGRESS";
+  assert.match(x.wake(), /Validating integration/);
+  checks.state = "SUCCESS";
+  checks.contexts.nodes[0].status = "COMPLETED";
+  assert.match(x.wake(), /Merged #6/);
+  assert.deepEqual(writes.map(w => w.route), ["git/trees", "git/commits", "git/refs", "pulls", "grant", "merge"]);
+  assert.equal(writes.at(-1).sha, x.head);
+});
+
+test("a single behind member gets a deterministic tested refresh without mutating its reviewed branch", () => {
+  const x = automatedQueue();
+  for (const group of [x.requests, x.members, x.files, x.nodes]) group.splice(1);
+  assert.match(x.wake(), /Opened batch #6/);
+  assert.deepEqual(x.writes[1].parents, [dev, pr(1).head]);
+  assert.match(x.wake(), /Merged #6/);
+});
+
+test("labels, foreign or failed request runs and stale heads cannot grant queue authority", () => {
+  for (const change of [
+    x => x.requests.splice(0),
+    x => x.requests[0].event = "push",
+    x => x.requests[0].head_branch = "feature",
+    x => x.requests[0].conclusion = "failure",
+    x => x.requests[0].run_attempt = 2,
+    x => x.requests[0].created_at = x.times(24 * 60 + 1),
+    x => x.requests[0].path = ".github/workflows/fake.yml",
+    x => x.requests[0].display_title += " ",
+    x => x.requests[0].actor.type = "Bot",
+    x => x.requests[0].repository.full_name = "fork/Bamboo-agent",
+    x => x.nodes[0].labels.nodes = [],
+    x => x.nodes[0].reviewThreads.nodes.push({ isResolved: false }),
+  ]) {
+    const x = automatedQueue();
+    x.requests.splice(1);
+    change(x);
+    assert.match(x.wake(), /No authorized/);
+    assert.deepEqual(x.writes, []);
+  }
+});
+
+test("a changed member, unverified integration or changed CI attempt invalidates admission on the server", () => {
+  for (const change of [
+    x => x.requests.pop(), x => x.nodes[2].labels.nodes = [],
+    x => x.nodes[5].author.login = "someone-else",
+    x => x.nodes[5].reviewThreads.nodes.push({ isResolved: false }),
+    x => x.nodes[5].labels.nodes.push({ name: "review:needed" }),
+    x => x.runs[2].run_attempt++,
+    x => x.api.commit(x.head).parents.pop(),
+    x => x.data["git/trees/" + proof.tree + "?recursive=1"].tree.pop(),
+  ]) {
+    const x = automatedQueue();
+    x.wake();
+    change(x);
+    assert.throws(() => run(x.admit, x.api, x.admission));
+    assert.equal(x.writes.length, 4);
+  }
+});
+
+test("an unrequested leader, slow CI, stale grant and failed admission give way to the next green request", () => {
+  const { api, requests, admissions, nodes, times, writes, wake } = automatedQueue();
+  nodes.forEach(node => node.mergeStateStatus = "BLOCKED");
+  requests.shift();
+  nodes[1].commits.nodes[0].commit.statusCheckRollup = { state: "PENDING" };
+  nodes[2].mergeStateStatus = "CLEAN";
+  nodes[2].commits.nodes[0].commit.statusCheckRollup.contexts.nodes.push({
+    name: "Dev queue", status: "COMPLETED", conclusion: "SUCCESS", checkSuite: { app: { databaseId: 15368 } },
+    externalId: "dev-queue/3/" + dev + "/123/77/1", completedAt: times(11),
+  });
+  admissions.push({ ...requests[2], path: ".github/workflows/dev-queue.yml", conclusion: "failure",
+    display_title: "Admit PR 4 at " + pr(4).head, created_at: times(1) });
+  api.commit = () => ({ ...commit, parents: [{ sha: dev }, { sha: pr(5).head }] });
+  assert.match(wake(), /Merged #5/);
+  assert.deepEqual(writes.map(w => w.route), ["grant", "merge"]);
+});
+
+test("a server integration with stalled CI releases its reservation without being admitted", () => {
+  const x = automatedQueue();
+  x.wake();
+  x.nodes[5].createdAt = x.times(31);
+  x.nodes[5].commits.nodes[0].commit.statusCheckRollup = { state: "PENDING" };
+  assert.match(run([], x.api), /#1 +skip +already testing/);
+  assert.match(x.wake(), /No authorized work ready/);
+  assert.throws(() => run(x.admit, x.api, x.admission), /Not the next/);
+  assert.equal(x.writes.length, 4);
+});
+
+test("only the dedicated protected dev scheduler can access the app and no PR source can execute there", () => {
+  const { readFileSync } = require("node:fs");
+  const yaml = readFileSync(".github/workflows/dev-schedule.yml", "utf8");
+  assert.match(yaml, /environment:\n +name: bamboo-dev-queue\n +deployment: false/);
+  assert.match(yaml, /ref: \$\{\{ github.sha \}\}\n +persist-credentials: false/);
+  assert.match(yaml, /actions\/create-github-app-token@[0-9a-f]{40}/);
+  assert.doesNotMatch(yaml, /pull_request_target|github\.event\.workflow_run\.head_sha|checks: write/);
+  for (const field of ["GITHUB_REPOSITORY", "GITHUB_SHA", "GITHUB_REF", "GITHUB_REF_PROTECTED",
+    "GITHUB_RUN_ATTEMPT", "GITHUB_EVENT_NAME", "GITHUB_WORKFLOW_REF", "BAMBOO_QUEUE_TOKEN"]) {
+    const x = automatedQueue();
+    x.scheduler[field] = "";
+    assert.throws(x.wake);
+    assert.deepEqual(x.writes, []);
+  }
+});
+
+test("failed and stalled single refreshes never reserve the next green PR", () => {
+  for (const state of ["FAILURE", "PENDING"]) {
+    const x = automatedQueue();
+    const later = x.requests.splice(1);
+    x.files.splice(1);
+    x.members.splice(1);
+    x.wake();
+    x.nodes[5].createdAt = x.times(31);
+    x.nodes[5].commits.nodes[0].commit.statusCheckRollup = { state };
+    x.requests.push(...later);
+    assert.match(run([], x.api), /#2 +sync/);
+    assert.match(run([], x.api), state === "PENDING" ? /#1 +skip +already testing/ : /#1 +skip +review a fresh dev sync/);
+    assert.throws(() => run(x.admit, x.api, x.admission));
+  }
+});
+
+const cases = require("node:path").join(__dirname, "dev-queue-cases");
+for (const file of require("node:fs").readdirSync(cases).sort()) {
+  if (file.endsWith(".cjs")) require("./dev-queue-cases/" + file)({ automatedQueue, run, dev });
+}
