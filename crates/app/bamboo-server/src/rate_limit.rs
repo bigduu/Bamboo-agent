@@ -239,24 +239,27 @@ impl<K: KeyExtractor> RateLimiterConfig<K> {
     /// `finish()` returning `None` did — callers clamp beforehand (see
     /// `config::rate_limiter_config`).
     pub fn new(period: Duration, burst_size: u32, key_extractor: K) -> Self {
-        let burst = NonZeroU32::new(burst_size).expect("burst_size must be non-zero");
-        let quota = Quota::with_period(period)
-            .expect("period must be non-zero")
-            .allow_burst(burst);
         Self {
-            limiter: Arc::new(ManagedKeyedLimiter::new(
-                GovernorRateLimiter::keyed(quota),
-                KEYED_STATE_CLEANUP_EVERY_REQUESTS,
-            )),
+            limiter: Self::shared_limiter(period, burst_size),
             frontend_asset_limiter: None,
             key_extractor,
         }
     }
 
     pub(crate) fn with_frontend_asset_quota(mut self, period: Duration, burst_size: u32) -> Self {
-        self.frontend_asset_limiter =
-            Some(Self::new(period, burst_size, self.key_extractor.clone()).limiter);
+        self.frontend_asset_limiter = Some(Self::shared_limiter(period, burst_size));
         self
+    }
+
+    fn shared_limiter(period: Duration, burst_size: u32) -> Arc<ManagedKeyedLimiter<K::Key>> {
+        let burst = NonZeroU32::new(burst_size).expect("burst_size must be non-zero");
+        let quota = Quota::with_period(period)
+            .expect("period must be non-zero")
+            .allow_burst(burst);
+        Arc::new(ManagedKeyedLimiter::new(
+            GovernorRateLimiter::keyed(quota),
+            KEYED_STATE_CLEANUP_EVERY_REQUESTS,
+        ))
     }
 }
 
