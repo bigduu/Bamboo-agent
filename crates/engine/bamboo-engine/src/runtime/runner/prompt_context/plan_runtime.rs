@@ -5,7 +5,7 @@ use bamboo_memory::plan_store::{
 };
 use std::path::Path;
 
-use super::system_sections::strip_existing_prompt_block;
+use crate::runtime::context::strip_wrapped_sections;
 
 const PLAN_RUNTIME_CONTEXT_START_MARKER: &str = "<!-- BAMBOO_PLAN_RUNTIME_CONTEXT_START -->";
 const PLAN_RUNTIME_CONTEXT_END_MARKER: &str = "<!-- BAMBOO_PLAN_RUNTIME_CONTEXT_END -->";
@@ -712,7 +712,7 @@ Current execution anchor from task list:\n{}\n",
 }
 
 pub(super) fn strip_existing_plan_runtime_context(prompt: &str) -> String {
-    strip_existing_prompt_block(
+    strip_wrapped_sections(
         prompt,
         PLAN_RUNTIME_CONTEXT_START_MARKER,
         PLAN_RUNTIME_CONTEXT_END_MARKER,

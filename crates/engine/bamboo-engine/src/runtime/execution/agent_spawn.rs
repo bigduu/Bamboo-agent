@@ -24,6 +24,10 @@ use crate::runtime::config::{
     AuxiliaryModelConfig, BashCompletionSink, BashResumeHook, DisabledFilterResolver, GoldConfig,
     GuardianConfig, GuardianSpawner, ImageFallbackConfig, RunDeadline,
 };
+use crate::runtime::context::{
+    EXTERNAL_MEMORY_START_MARKER, SKILL_CONTEXT_START_MARKER, TASK_LIST_START_MARKER,
+    TOOL_GUIDE_START_MARKER,
+};
 use crate::runtime::execution::child_completion::ChildCompletion;
 use crate::runtime::execution::event_forwarder::HistoryCommitBarrier;
 use crate::runtime::execution::runner_lifecycle::{
@@ -1207,11 +1211,6 @@ async fn reserve_session_execution_inner(
 pub fn read_cached_session(cache: &SessionCache, id: &str) -> Option<bamboo_agent_core::Session> {
     cache.read_owned(id)
 }
-
-const SKILL_CONTEXT_START_MARKER: &str = "<!-- BAMBOO_SKILL_CONTEXT_START -->";
-const TOOL_GUIDE_START_MARKER: &str = "<!-- BAMBOO_TOOL_GUIDE_START -->";
-const EXTERNAL_MEMORY_START_MARKER: &str = "<!-- BAMBOO_EXTERNAL_MEMORY_START -->";
-const TASK_LIST_START_MARKER: &str = "<!-- BAMBOO_TASK_LIST_START -->";
 
 /// Outcome of an agent execution, handed to an optional
 /// [`SessionCompletionHook`].

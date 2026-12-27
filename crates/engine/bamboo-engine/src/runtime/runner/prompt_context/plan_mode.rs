@@ -53,7 +53,7 @@ pub(super) fn render_plan_mode_section(session: &Session) -> Option<String> {
 
 /// Strip existing plan mode instructions from a prompt.
 pub(super) fn strip_existing_plan_mode_instructions(prompt: &str) -> String {
-    super::system_sections::strip_existing_prompt_block(
+    crate::runtime::context::strip_wrapped_sections(
         prompt,
         PLAN_MODE_START_MARKER,
         PLAN_MODE_END_MARKER,
