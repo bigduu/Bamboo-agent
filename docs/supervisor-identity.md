@@ -106,6 +106,51 @@ This tool does not expose the general scheduler, direct Jiandu memory access,
 shell commands or external messaging. See the [embedded manual](../crates/infra/bamboo-skills/assets/bamboo-manual/references/work.md)
 for the supported actions and how to interpret their receipts.
 
+### Briefs and follow-ups
+
+Open **Briefs & follow-ups** from Personal Bot or the menu beside its title.
+You can enable either daily briefing, choose the time zone, and set quiet
+hours. A briefing summarizes up to 16 open personal items, including due dates
+and people you are waiting for. It omits project records and note bodies.
+
+For a continuing goal, ask “Watch the Windows acceptance ticket. Tell me if
+it needs my input or when it's ready to review.” The assistant can use
+`personal_followup` to propose a goal. Review the source in the panel and
+choose **Allow and start**. You can also create it there directly.
+
+| Source | What the configured model can use |
+| --- | --- |
+| Personal agenda | A bounded summary of confirmed, open global Ledger items |
+| One Work ticket | Its title, status, blockers, open questions and approval counts, dependencies and acceptance evidence summary |
+| Updates you provide | Up to four recent updates for this goal, newest first, within the input size limit. No mailbox login or automatic email access |
+
+Each check includes the goal and its most recent report. The model has no
+tools for these checks. It can stay silent, report progress, identify a
+blocker or finish monitoring. Finishing leaves the underlying item unchanged.
+An update in the panel cannot approve work, send a message, start a worker
+or add a schedule. Reports stay in the panel. In other chats the interface
+can show counts without personal text.
+
+The model selects a delay of 5 minutes to 6 hours. A material change or an
+approaching deadline can bring a check forward. The host enforces quiet
+hours, a seven-day lifetime per goal, and a rolling 24-hour budget of 48
+model attempts, with two reserved for briefings. Repeated failures stop an
+individual check. You can review the cause and resume or remove the goal.
+
+**Quitting Bamboo stops checks.** No background service is installed.
+When using Bodhi's bundled Bamboo, quitting Bodhi stops its sidecar.
+Closing a tab connected to a separate server leaves that server running.
+After relaunch the owner must choose **Resume checks**. Missed briefings
+are skipped. Individually paused goals and unconfirmed proposals stay idle.
+Existing Ledger reminders and ordinary Schedules keep their own behavior.
+
+The local data directory keeps settings, current goals, up to 16 recently
+completed or expired goals and up to 32 reports. History follows the time
+monitoring ended. When an old goal leaves history its reports leave too.
+Raw progress updates are held in process memory. A report may summarize
+an update. Removing a goal deletes its reports without changing the original
+task. See the [owner API](guides/API.md#personal-follow-ups).
+
 ## Model role and thinking mode
 
 Supervisor identity and Ultra thinking mode

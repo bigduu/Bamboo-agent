@@ -1,7 +1,7 @@
 //! The personal assistant can work with confirmed global commitments. It
 //! never selects a project, reads document bodies, or supplies a run prompt.
 use super::*;
-use crate::session_inspector::host_discovery::require_current_user_supervisor;
+use crate::personal::{current_supervisor, request_id};
 use bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID;
 use serde_json::Value;
 
@@ -62,37 +62,6 @@ fn summary(record: &LedgerRecord, now: DateTime<Utc>) -> Value {
     })
 }
 
-// Retried dispatch of the same checkpointed call must not create a second
-// reminder. A reused provider call ID in a later message is a new request.
-fn create_id(ctx: &ToolCtx) -> Result<String, ToolError> {
-    use bamboo_agent_core::tools::context::assistant_tool_call_for_dispatch;
-    use bamboo_tools::permission::current_permission_replay_generation;
-    use sha2::{Digest, Sha256};
-
-    let call_id = ctx.tool_call_id.as_ref();
-    let key = if let Some(generation) =
-        current_permission_replay_generation(DEFAULT_SUPERVISOR_SESSION_ID, call_id)
-    {
-        // Approval resumes have no active assistant batch. The Host binds
-        // the parked call to the same request generation on each retry.
-        json!(["approval", generation, call_id])
-    } else {
-        let (message_id, _) = assistant_tool_call_for_dispatch(
-            DEFAULT_SUPERVISOR_SESSION_ID,
-            call_id,
-            "personal_ledger",
-        )
-        .ok_or_else(|| {
-            ToolError::Execution("Cannot identify the original personal request".into())
-        })?;
-        json!(["assistant", message_id.as_ref(), call_id])
-    };
-    Ok(format!(
-        "rec_{}",
-        hex::encode(Sha256::digest(key.to_string()))
-    ))
-}
-
 fn conflict() -> ToolError {
     ToolError::Execution(
         "Personal item missing or changed. Refresh the agenda before making changes.".into(),
@@ -110,15 +79,9 @@ fn validate_reminder(at: DateTime<Utc>) -> Result<(), ToolError> {
 
 impl PersonalLedgerTool {
     async fn authorize(&self, ctx: &ToolCtx) -> Result<(), ToolError> {
-        if ctx
-            .executing_supervisor_for(DEFAULT_SUPERVISOR_SESSION_ID)
-            .is_none()
-        {
-            return Err(ToolError::Execution(
-                "Personal ledger requires the current Supervisor".into(),
-            ));
-        }
-        require_current_user_supervisor(self.0.session_repo.storage().as_ref(), ctx).await
+        current_supervisor(self.0.session_repo.storage().as_ref(), ctx)
+            .await
+            .map(drop)
     }
 
     async fn agenda(
@@ -269,7 +232,8 @@ impl Tool for PersonalLedgerTool {
             } => {
                 let title = bamboo_memory::ledger_store::validate_record_title(&title)
                     .map_err(|err| ToolError::InvalidArguments(err.to_string()))?;
-                let mut record = LedgerRecord::new(create_id(&ctx)?, RecordKind::Todo, title);
+                let id = format!("rec_{}", request_id(&ctx, self.name())?);
+                let mut record = LedgerRecord::new(id, RecordKind::Todo, title);
                 record.source.session_id = Some(DEFAULT_SUPERVISOR_SESSION_ID.to_owned());
                 record.source.created_by = RecordActor::Agent;
                 record.time.due_at = due_at;

@@ -105,6 +105,11 @@ impl ManagedShutdown {
             result = &mut server => result,
             update = await_shutdown(&self.directory, state.as_ref().map(web::Data::get_ref)) => {
                 *committed = update;
+                if let Some(state) = &state {
+                    // Only a stop or an irreversible update commit reaches
+                    // this point. A cancelled preparation keeps checks active.
+                    state.personal_followups.stop();
+                }
                 tracing::info!("Managed Bamboo shutdown requested");
                 let ((), result) = tokio::join!(handle.stop(true), server);
                 result

@@ -327,7 +327,7 @@ fn require_legacy_supervisor(ctx: &ToolCtx) -> Result<(), ToolError> {
 pub(super) async fn validate_original_caller(
     storage: &dyn Storage,
     ctx: &ToolCtx,
-) -> Result<(), ToolError> {
+) -> Result<bamboo_domain::Session, ToolError> {
     let caller = original_caller(ctx)?;
     let current = storage
         .load_execution_admission_snapshot(&caller.session_id)
@@ -340,13 +340,13 @@ pub(super) async fn validate_original_caller(
     if !caller.matches_session(&current) {
         return Err(authority_required());
     }
-    Ok(())
+    Ok(current)
 }
 
 pub(crate) async fn require_current_user_supervisor(
     storage: &dyn Storage,
     ctx: &ToolCtx,
-) -> Result<(), ToolError> {
+) -> Result<bamboo_domain::Session, ToolError> {
     require_legacy_supervisor(ctx)?;
     validate_original_caller(storage, ctx).await?;
     let caller = original_caller(ctx)?;

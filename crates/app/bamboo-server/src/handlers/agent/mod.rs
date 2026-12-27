@@ -27,6 +27,7 @@ pub mod metrics;
 pub mod named_agent_catalog;
 pub mod notifications;
 pub(crate) mod paced_loop;
+pub(crate) mod personal_followups;
 pub mod plugin;
 pub mod projects;
 pub mod prompt_presets;

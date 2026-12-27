@@ -36,10 +36,10 @@ use bamboo_storage::{
     search_index::session_history_search_artifact_ids, SessionIndexEntry, SessionStoreV2,
 };
 
+pub use crate::auto_dream_privacy::extraction_sources_are_secret_safe;
 use crate::auto_dream_privacy::{
-    durable_candidate_is_secret_safe, extraction_sources_are_secret_safe,
-    ledger_candidate_is_secret_safe, sanitize_extraction_source, sanitize_extraction_source_pair,
-    REDACTED_EXTRACTION_SOURCE,
+    durable_candidate_is_secret_safe, ledger_candidate_is_secret_safe, sanitize_extraction_source,
+    sanitize_extraction_source_pair, REDACTED_EXTRACTION_SOURCE,
 };
 use crate::project_context::{ProjectContextResolver, SessionProjectIdentity};
 

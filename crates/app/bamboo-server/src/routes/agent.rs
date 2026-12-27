@@ -15,6 +15,13 @@ fn agent_v1_routes(cfg: &mut web::ServiceConfig) {
     cfg.service(crate::handlers::minilm::resource())
         .route("/bootstrap", web::get().to(agent::bootstrap::handler))
         .configure(supervisor_routes)
+        .service(
+            web::scope("/personal/followups")
+                .app_data(web::JsonConfig::default().limit(32 * 1024))
+                .route("", web::get().to(agent::personal_followups::snapshot))
+                .route("/status", web::get().to(agent::personal_followups::status))
+                .route("/actions", web::post().to(agent::personal_followups::edit)),
+        )
         .service(tickets_scope())
         .configure(browser_routes)
         .configure(chat_routes)
