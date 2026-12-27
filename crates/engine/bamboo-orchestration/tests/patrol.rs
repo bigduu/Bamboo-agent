@@ -985,6 +985,74 @@ fn event_gap_or_out_of_order_revision_requires_snapshot_without_new_model_calls(
 }
 
 #[test]
+fn only_a_remaining_delivery_attempt_can_shorten_the_next_check() {
+    for (fail_queue, limit, expected) in [(true, 2, 140), (true, 1, 1100), (false, 2, 1100)] {
+        let mut config = policy();
+        config.check_interval_ms = 1000;
+        config.max_escalation_deliveries = limit;
+        let patrol = Patrol::new(config, None).unwrap();
+        let mut host = FakeHost::new();
+        let mut provider = ControlledProvider::new(&host);
+        host.fail_queue = fail_queue;
+        tick(&patrol, &mut host, &mut provider, 100);
+        let report = tick(&patrol, &mut host, &mut provider, 100);
+        let escalation = host.incident().escalation.unwrap();
+        assert_eq!(escalation.deliveries, 1);
+        assert_eq!(escalation.queued, !fail_queue);
+        assert_eq!(escalation.next_delivery_ms, 140);
+        assert_eq!(
+            report.next_check_ms, expected,
+            "failure={fail_queue} limit={limit}"
+        );
+        assert_eq!(host.checkpoint().next_check_ms, expected);
+    }
+}
+
+#[test]
+fn program_rechecks_skip_spent_or_resolved_delivery_deadlines() {
+    for (limit, terminal, expected) in [(2, false, 140), (1, false, 1101), (2, true, 1101)] {
+        let mut config = policy();
+        config.check_interval_ms = 1000;
+        config.max_escalation_deliveries = limit;
+        let patrol = Patrol::new(config.clone(), None).unwrap();
+        let mut host = FakeHost::new();
+        let mut provider = ControlledProvider::new(&host);
+        host.fail_queue = true;
+        tick(&patrol, &mut host, &mut provider, 100);
+        tick(&patrol, &mut host, &mut provider, 100);
+        let saved = host.incident().escalation;
+        let mut observations = FakeHost::new();
+        observations.observation.terminal = terminal;
+        let program = bamboo_orchestration::patrol::program::ProgramPatrol::new(config).unwrap();
+        let report = program
+            .tick(&scope(), &FakeClock(101), &mut host, &mut observations)
+            .unwrap();
+        assert_eq!(
+            report.next_check_ms, expected,
+            "terminal={terminal} limit={limit}"
+        );
+        assert_eq!(host.checkpoint().next_check_ms, expected);
+        assert_eq!(host.incident().escalation, saved);
+
+        if !terminal {
+            observations.observation.expected_wait = Some(ExpectedWait {
+                kind: WaitKind::Dependency,
+                issued_at_ms: 101,
+                until_ms: 120,
+                progress_sequence: 1,
+                evidence_ref: "dependency".into(),
+            });
+            let during_wait = program
+                .tick(&scope(), &FakeClock(102), &mut host, &mut observations)
+                .unwrap();
+            assert_eq!(during_wait.next_check_ms, 120);
+            assert_eq!(host.checkpoint().next_check_ms, 120);
+            assert_eq!(host.incident().escalation, saved);
+        }
+    }
+}
+
+#[test]
 fn queue_delivery_is_bounded_and_blocked_patrol_keeps_checking_execution() {
     let patrol = Patrol::new(policy(), None).unwrap();
     let mut host = FakeHost::new();
