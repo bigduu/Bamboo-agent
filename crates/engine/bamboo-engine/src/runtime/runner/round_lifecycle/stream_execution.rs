@@ -29,6 +29,7 @@ use crate::runtime::runner::session_setup::prompt_setup::{
     build_stable_prompt_frame, StablePrefixSection,
 };
 use crate::runtime::stream::reasoning_repetition::stop_repeated_reasoning;
+use crate::runtime::token_estimation::{estimate_completion_tokens, estimate_prompt_tokens};
 use bamboo_agent_core::agent::events::{ProviderPromptUsage, TokenBudgetUsage};
 use bamboo_agent_core::tools::{ToolExecutionSessionFlags, ToolSchema};
 use bamboo_agent_core::{
@@ -4197,7 +4198,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                         partial.input_tokens,
                         partial.output_tokens,
                         u64::from(final_usage.input_tokens),
-                        super::token_estimation::estimate_completion_tokens(&partial.content, &[]),
+                        estimate_completion_tokens(&partial.content, &[]),
                     );
                     timeout.record_interrupted_attempt_tokens(
                         usage.prompt_tokens,
@@ -4543,7 +4544,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     let prompt_tokens = if response_rejected || recovery.is_some() {
         u64::from(final_usage.input_tokens)
     } else {
-        super::token_estimation::estimate_prompt_tokens(&prepared_context.messages)
+        estimate_prompt_tokens(&prepared_context.messages)
     };
 
     Ok((

@@ -25,7 +25,7 @@ use bamboo_llm::providers::gemini::{reasoning_control_for_model, GeminiReasoning
 use bamboo_llm::LLMProvider;
 use bamboo_metrics::TokenUsage as MetricsTokenUsage;
 
-use token_estimation::estimate_completion_tokens;
+use crate::runtime::token_estimation::estimate_completion_tokens;
 
 mod context_ledger;
 pub(crate) mod continuity;
@@ -43,6 +43,7 @@ pub(crate) use token_budget::{
     auxiliary_output_limits_for_input, configured_model_ceilings, resolve_auxiliary_token_budget,
     resolve_chat_model_limits, resolve_known_token_ceilings,
 };
+#[cfg(test)]
 mod token_estimation;
 #[cfg(test)]
 mod tool_loading_http_tests;

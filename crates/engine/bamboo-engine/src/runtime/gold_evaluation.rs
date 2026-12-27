@@ -5,10 +5,10 @@ use std::sync::{
     Arc,
 };
 
+use super::token_estimation::{estimate_completion_tokens, estimate_prompt_tokens};
 use bamboo_agent_core::tools::{FunctionSchema, ToolCall, ToolSchema};
 use bamboo_agent_core::{AgentError, AgentEvent, GoldCheckpoint, GoldConfidence, GoldDecision};
 use bamboo_agent_core::{Message, Role, Session};
-use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use bamboo_domain::ReasoningEffort;
 use bamboo_llm::{LLMProvider, LLMRequestOptions};
 use chrono::Utc;
@@ -100,27 +100,6 @@ impl GoldEvaluationError {
             Self::Routing(error) | Self::Evaluation(error) => error,
         }
     }
-}
-
-fn estimate_prompt_tokens(messages: &[Message]) -> u64 {
-    let counter = TiktokenTokenCounter::default();
-    u64::from(counter.count_messages(messages))
-}
-
-fn estimate_completion_tokens(content: &str, tool_calls: &[ToolCall]) -> u64 {
-    let counter = TiktokenTokenCounter::default();
-    let mut completion_surface = content.to_string();
-
-    for call in tool_calls {
-        if !completion_surface.is_empty() {
-            completion_surface.push('\n');
-        }
-        completion_surface.push_str(&call.function.name);
-        completion_surface.push('\n');
-        completion_surface.push_str(&call.function.arguments);
-    }
-
-    u64::from(counter.count_text(&completion_surface))
 }
 
 #[allow(clippy::too_many_arguments)]

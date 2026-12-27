@@ -3,9 +3,9 @@ use tokio::sync::mpsc;
 use crate::runtime::stream::handler::StreamHandlingOutput;
 use bamboo_agent_core::AgentEvent;
 
-use super::super::token_estimation::estimate_completion_tokens;
 use super::super::update_parsing::{parse_item_updates_from_tool_calls, summarize_updates};
 use super::super::TaskEvaluationResult;
+use crate::runtime::token_estimation::estimate_completion_tokens;
 
 pub(super) async fn build_success_result(
     stream_output: StreamHandlingOutput,

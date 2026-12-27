@@ -6,6 +6,7 @@ use bamboo_domain::TaskItemStatus;
 mod executor;
 mod message_builder;
 mod schema;
+#[cfg(test)]
 mod token_estimation;
 mod update_parsing;
 
