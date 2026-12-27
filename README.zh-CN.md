@@ -20,7 +20,7 @@ CLI 数据为在 `dev` 上用 DeepSeek V4.1 Flash 跑 12 组配对任务的中�
 
 ## Supervisor
 
-> 检查候选版本。一个会话跑构建，另一个照着安装指南走一遍。把日志和遗漏的步骤交给我，由我决定是否发布。
+> 检查「项目名」的候选版本「提交号」。目标不明确时先问我。一个会话跑构建，另一个照着安装指南走一遍。把日志和遗漏的步骤交给我，由我决定是否发布。
 
 ![流程示意。Supervisor 分派两项检查，汇总构建日志和遗漏的配置步骤，交给用户复核。](docs/demos/supervisor-zh.svg)
 
@@ -33,14 +33,21 @@ Supervisor 把检查交给已获授权的会话，每个会话使用各自的工
 <details>
 <summary>用本地 Supervisor 试试这个任务</summary>
 
-在班布源码目录里，把提示词写入 `task.txt`。需要 Node.js 22 或更高版本，以及在 `127.0.0.1:9562` 运行的班布或菩提服务。请确保你拥有本地所有者权限。先用第一条命令检查服务，确认后再提交。
+这个示例需要宿主已为默认 Supervisor [授权目标项目并关联两个执行会话](./docs/supervisor-identity.md#trusted-project-scope-and-links)。把上面的项目名和提交号换成实际值，将提示词保存为班布源码目录下的 `task.txt`。运行脚本的目录不会指定目标项目，也不会授予访问权限。
+
+在班布源码目录使用 Node.js 22 或更高版本，检查运行在 `127.0.0.1:9562` 的班布或菩提服务。服务需已配置模型，并允许该客户端以本地所有者身份访问。脚本不会登录或使用浏览器的 Cookie。
 
 ```sh
 node scripts/bamboo-task.cjs inspect
+```
+
+只有输出中 `mutations_supported` 为 `true` 时才继续。这项检查仅确认兼容性。若为 `false`，请使用[兼容的服务](./docs/guides/SUPERVISOR_TASK_CLI.md#compatibility-and-access)。下一步将提交真实任务，可能产生模型费用。
+
+```sh
 node scripts/bamboo-task.cjs submit --supervisor --prompt-file task.txt --watch --include-output
 ```
 
-真实提交可能产生模型费用。脚本沿用现有授权，不会自动关联其他会话。收到提交回执后，还需要检查任务结果。[查看访问条件和输出选项](./docs/guides/SUPERVISOR_TASK_CLI.md)
+回执表示提交已被接收。请回到会话检查结果。若[监听超时](./docs/guides/SUPERVISOR_TASK_CLI.md#status-visible-output-and-events)，先确认进度，避免重复提交。
 
 </details>
 

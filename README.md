@@ -20,7 +20,7 @@ CLI medians cover 12 paired runs with DeepSeek V4.1 Flash and fresh profiles. Bo
 
 ## Supervisor
 
-> Check the release candidate. Have one session build it and another follow the installation guide. Bring me the log and any missing steps. I’ll decide whether to release.
+> Check [project] at [commit]. Ask me if the target is unclear. Have one session build it and another follow the installation guide. Bring me the log and any missing steps. I’ll decide whether to release.
 
 ![Example workflow. Supervisor assigns two checks and brings back a build log and a missing setup step for review.](docs/demos/supervisor-en.svg)
 
@@ -33,14 +33,21 @@ Supervisor delegates the checks to authorized sessions. Each uses its own tools 
 <details>
 <summary>Try this with your local Supervisor</summary>
 
-Save the prompt as `task.txt` in a Bamboo source checkout. You need Node.js 22+ and a running Bamboo or Bodhi backend at `127.0.0.1:9562` with local owner access. Check the server with the first command before submitting the task.
+This example assumes your host has already [authorized the project and attached two sessions](./docs/supervisor-identity.md#trusted-project-scope-and-links) to the default Supervisor. Replace `[project]` and `[commit]` above and save the prompt as `task.txt` in the Bamboo source checkout. The script's working directory does not select the project or grant access.
+
+From a Bamboo source checkout, use Node.js 22+ to check a running Bamboo or Bodhi backend at `127.0.0.1:9562`. The backend must already allow local owner access from this client and have a model configured. The script cannot sign in or use your browser cookies.
 
 ```sh
 node scripts/bamboo-task.cjs inspect
+```
+
+Continue only if the output shows `mutations_supported` is `true`. This checks compatibility only. If the flag is false, use a [compatible backend](./docs/guides/SUPERVISOR_TASK_CLI.md#compatibility-and-access). The next command submits a real task and may incur model costs.
+
+```sh
 node scripts/bamboo-task.cjs submit --supervisor --prompt-file task.txt --watch --include-output
 ```
 
-Submitting requests real work and may incur model costs. A receipt confirms submission. Review the returned evidence separately. It uses existing permissions and does not attach other sessions. [Access requirements and output options](./docs/guides/SUPERVISOR_TASK_CLI.md)
+The receipt confirms submission. Check the session for results. If [observation times out](./docs/guides/SUPERVISOR_TASK_CLI.md#status-visible-output-and-events), check progress before resubmitting.
 
 </details>
 
