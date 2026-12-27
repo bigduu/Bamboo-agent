@@ -22,7 +22,6 @@ pub(crate) enum CatalogError {
 pub(crate) async fn discover(
     state: &AppState,
     session_id: &str,
-    limits: NamedAgentLimits,
 ) -> Result<ScopedNamedAgentCatalog, CatalogError> {
     let session = state
         .storage
@@ -37,7 +36,6 @@ pub(crate) async fn discover(
         &session,
         state.project_store.clone(),
         state.app_data_dir.clone(),
-        limits,
     )
     .await
 }
@@ -46,7 +44,6 @@ pub(crate) async fn discover_for_session(
     session: &bamboo_domain::Session,
     projects: std::sync::Arc<bamboo_projects::ProjectStore>,
     global: std::path::PathBuf,
-    limits: NamedAgentLimits,
 ) -> Result<ScopedNamedAgentCatalog, CatalogError> {
     let project_id = match ProjectContextResolver::session_project_identity(session) {
         SessionProjectIdentity::Unassigned => None,
@@ -69,7 +66,7 @@ pub(crate) async fn discover_for_session(
         ScopedNamedAgentCatalog::discover_with_builtins(
             &global,
             project.as_ref().map(|(id, home)| (id, home.as_path())),
-            limits,
+            NamedAgentLimits::default(),
         )
         .map_err(CatalogError::CatalogRejected)
     })

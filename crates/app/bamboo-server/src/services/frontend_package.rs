@@ -91,55 +91,40 @@ fn resolve_discovered_frontend_package_path() -> Option<PathBuf> {
 fn resolve_configured_frontend_package_path(
     explicit_path: Option<&Path>,
 ) -> Result<Option<PathBuf>, FrontendPackageError> {
-    if let Some(path) = explicit_path {
-        if path.is_file() {
-            return Ok(Some(path.to_path_buf()));
-        }
-        return Err(FrontendPackageError::ConfiguredPackageNotFound(
-            path.to_path_buf(),
-        ));
-    }
-
-    match std::env::var(FRONTEND_PACKAGE_ENV) {
-        Ok(raw) => {
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
+    let path = if let Some(path) = explicit_path {
+        path.to_path_buf()
+    } else {
+        let raw = match std::env::var(FRONTEND_PACKAGE_ENV) {
+            Ok(raw) => raw,
+            Err(std::env::VarError::NotPresent) => return Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
                 return Err(FrontendPackageError::InvalidConfiguredPackagePath(format!(
-                    "{FRONTEND_PACKAGE_ENV} is empty"
+                    "{FRONTEND_PACKAGE_ENV} must be valid UTF-8"
                 )));
             }
-            let path = PathBuf::from(trimmed);
-            if path.is_file() {
-                Ok(Some(path))
-            } else {
-                Err(FrontendPackageError::ConfiguredPackageNotFound(path))
-            }
+        };
+        let path = raw.trim();
+        if path.is_empty() {
+            return Err(FrontendPackageError::InvalidConfiguredPackagePath(format!(
+                "{FRONTEND_PACKAGE_ENV} is empty"
+            )));
         }
-        Err(std::env::VarError::NotPresent) => Ok(None),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            Err(FrontendPackageError::InvalidConfiguredPackagePath(format!(
-                "{FRONTEND_PACKAGE_ENV} must be valid UTF-8"
-            )))
-        }
+        PathBuf::from(path)
+    };
+
+    if path.is_file() {
+        Ok(Some(path))
+    } else {
+        Err(FrontendPackageError::ConfiguredPackageNotFound(path))
     }
 }
 
 pub fn resolve_frontend_package_path(explicit_path: Option<&Path>) -> Option<PathBuf> {
-    if let Some(path) = explicit_path {
-        return path.is_file().then(|| path.to_path_buf());
+    match resolve_configured_frontend_package_path(explicit_path) {
+        Ok(Some(path)) => Some(path),
+        Err(_) if explicit_path.is_some() => None,
+        _ => resolve_discovered_frontend_package_path(),
     }
-
-    if let Ok(raw) = std::env::var(FRONTEND_PACKAGE_ENV) {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            let candidate = PathBuf::from(trimmed);
-            if candidate.is_file() {
-                return Some(candidate);
-            }
-        }
-    }
-
-    resolve_discovered_frontend_package_path()
 }
 
 pub fn read_bundled_manifest(
@@ -302,51 +287,26 @@ fn validate_external_archive_path(
     Ok(path.to_string())
 }
 
-fn portable_archive_key(path: &str) -> String {
-    path.to_lowercase()
-}
-
 fn register_external_archive_path(
     path: &str,
     kind: ExternalArchiveEntryKind,
     entries: &mut HashMap<String, (String, ExternalArchiveEntryKind)>,
-    required_directories: &mut HashMap<String, String>,
 ) -> Result<(), FrontendPackageError> {
-    for (index, _) in path.match_indices('/') {
-        let parent = &path[..index];
-        let key = portable_archive_key(parent);
+    use ExternalArchiveEntryKind::Directory;
+
+    let parents = path
+        .match_indices('/')
+        .map(|(end, _)| (&path[..end], Directory));
+    for (name, kind) in parents.chain([(path, kind)]) {
+        let key = name.to_lowercase();
         if let Some((existing, existing_kind)) = entries.get(&key) {
-            if *existing_kind == ExternalArchiveEntryKind::File || existing != parent {
-                return Err(FrontendPackageError::InvalidArchivePath(path.to_string()));
-            }
-        }
-        if let Some(existing) = required_directories.get(&key) {
-            if existing != parent {
+            if existing != name || *existing_kind != Directory || kind != Directory {
                 return Err(FrontendPackageError::InvalidArchivePath(path.to_string()));
             }
         } else {
-            required_directories.insert(key, parent.to_string());
+            entries.insert(key, (name.to_string(), kind));
         }
     }
-
-    let key = portable_archive_key(path);
-    if kind == ExternalArchiveEntryKind::File && required_directories.contains_key(&key) {
-        return Err(FrontendPackageError::InvalidArchivePath(path.to_string()));
-    } else if kind == ExternalArchiveEntryKind::Directory {
-        if let Some(required) = required_directories.get(&key) {
-            if required != path {
-                return Err(FrontendPackageError::InvalidArchivePath(path.to_string()));
-            }
-        }
-    }
-    if let Some((existing, existing_kind)) = entries.get(&key) {
-        if existing != path || *existing_kind != kind || kind == ExternalArchiveEntryKind::File {
-            return Err(FrontendPackageError::InvalidArchivePath(path.to_string()));
-        }
-        return Ok(());
-    }
-
-    entries.insert(key, (path.to_string(), kind));
     Ok(())
 }
 
@@ -358,7 +318,6 @@ fn validate_external_frontend_archive(
     let mut archive = ZipArchive::new(file).map_err(FrontendPackageError::Zip)?;
     let mut contains_entry = false;
     let mut entries = HashMap::new();
-    let mut required_directories = HashMap::new();
     let mut content_files = Vec::new();
 
     for index in 0..archive.len() {
@@ -385,7 +344,7 @@ fn validate_external_frontend_archive(
         if enclosed_portable != normalized {
             return Err(FrontendPackageError::InvalidArchivePath(raw_name));
         }
-        register_external_archive_path(&normalized, kind, &mut entries, &mut required_directories)?;
+        register_external_archive_path(&normalized, kind, &mut entries)?;
 
         if kind == ExternalArchiveEntryKind::File && normalized == manifest.entry {
             contains_entry = true;
@@ -452,20 +411,10 @@ pub fn should_refresh_frontend(
         return true;
     };
 
-    if bundled.schema_version != local.schema_version {
-        return true;
-    }
-    if bundled.frontend_version != local.frontend_version {
-        return true;
-    }
-    if bundled.bundle_hash != local.bundle_hash {
-        return true;
-    }
-    if !frontend_dir.join(&bundled.entry).is_file() {
-        return true;
-    }
-
-    false
+    bundled.schema_version != local.schema_version
+        || bundled.frontend_version != local.frontend_version
+        || bundled.bundle_hash != local.bundle_hash
+        || !frontend_dir.join(&bundled.entry).is_file()
 }
 
 pub fn ensure_current_frontend_dir_in(
@@ -533,9 +482,10 @@ fn refresh_frontend_dir(
     std::fs::create_dir_all(&temp_dir).map_err(FrontendPackageError::Io)?;
 
     if let Some(package_path) = package_path {
-        extract_frontend_zip(package_path, &temp_dir)?;
+        let file = File::open(package_path).map_err(FrontendPackageError::Io)?;
+        extract_frontend_zip(file, &temp_dir)?;
     } else if let Some(bytes) = DUPLICATE_FRONTEND_PACKAGE_ZIP {
-        extract_frontend_zip_bytes(bytes, &temp_dir)?;
+        extract_frontend_zip(Cursor::new(bytes), &temp_dir)?;
     } else {
         return Err(FrontendPackageError::PackageNotFound);
     }
@@ -566,24 +516,10 @@ fn refresh_frontend_dir(
 }
 
 fn extract_frontend_zip(
-    package_path: &Path,
+    reader: impl Read + io::Seek,
     target_dir: &Path,
 ) -> Result<(), FrontendPackageError> {
-    let file = File::open(package_path).map_err(FrontendPackageError::Io)?;
-    let mut archive = ZipArchive::new(file).map_err(FrontendPackageError::Zip)?;
-    extract_archive_entries(&mut archive, target_dir)
-}
-
-fn extract_frontend_zip_bytes(bytes: &[u8], target_dir: &Path) -> Result<(), FrontendPackageError> {
-    let cursor = Cursor::new(bytes);
-    let mut archive = ZipArchive::new(cursor).map_err(FrontendPackageError::Zip)?;
-    extract_archive_entries(&mut archive, target_dir)
-}
-
-fn extract_archive_entries<R: io::Read + io::Seek>(
-    archive: &mut ZipArchive<R>,
-    target_dir: &Path,
-) -> Result<(), FrontendPackageError> {
+    let mut archive = ZipArchive::new(reader).map_err(FrontendPackageError::Zip)?;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(FrontendPackageError::Zip)?;
         let raw_name = entry
@@ -768,7 +704,7 @@ mod tests {
         write_test_zip(&path, &manifest_fixture());
         let bytes = zip_with_cp437_name(std::fs::read(path).unwrap(), "index.html");
         let target = tempdir().unwrap();
-        extract_frontend_zip_bytes(&bytes, target.path()).unwrap();
+        extract_frontend_zip(Cursor::new(bytes), target.path()).unwrap();
         assert_eq!(
             std::fs::read(target.path().join("éndex.html")).unwrap(),
             TEST_INDEX_HTML
@@ -795,7 +731,7 @@ mod tests {
             writer.write_all(b"payload").unwrap();
             let bytes = writer.finish().unwrap().into_inner();
             let target = tempdir().unwrap();
-            let error = extract_frontend_zip_bytes(&bytes, target.path()).unwrap_err();
+            let error = extract_frontend_zip(Cursor::new(bytes), target.path()).unwrap_err();
             assert!(
                 matches!(error, FrontendPackageError::InvalidArchivePath(_)),
                 "{name}: {error}"
@@ -853,9 +789,19 @@ mod tests {
         std::env::set_current_dir(temp.path()).unwrap();
 
         let resolved = resolve_frontend_package_path(None);
+        let missing = temp.path().join("missing.zip");
+        let _environment = ScopedFrontendPackageEnv::set(&missing);
+        let discovered = resolve_frontend_package_path(None);
+        let explicit = resolve_frontend_package_path(Some(&missing));
+        let configured = ensure_current_frontend_dir_in(temp.path(), None);
 
         std::env::set_current_dir(original_dir).unwrap();
 
+        assert_eq!(discovered, resolved);
+        assert_eq!(explicit, None);
+        assert!(
+            matches!(configured, Err(FrontendPackageError::ConfiguredPackageNotFound(p)) if p == missing)
+        );
         let resolved = resolved.expect("frontend package path should resolve");
         let resolved_canonical = resolved.canonicalize().unwrap();
         let expected_canonical = package_path.canonicalize().unwrap();
@@ -882,35 +828,27 @@ mod tests {
         write_test_zip(&package_path, &manifest);
 
         let data_temp = tempdir().unwrap();
-        let status = ensure_current_frontend_dir_in(data_temp.path(), Some(&package_path))
-            .expect("frontend extraction should succeed");
-
+        let install =
+            || ensure_current_frontend_dir_in(data_temp.path(), Some(&package_path)).unwrap();
+        let status = install();
+        let entry = status.frontend_dir.join(&manifest.entry);
         assert!(status.refreshed);
         assert_eq!(status.package_path.as_deref(), Some(package_path.as_path()));
         assert_eq!(status.bundled_manifest, manifest);
-        assert_eq!(
-            std::fs::read_to_string(status.frontend_dir.join("index.html")).unwrap(),
-            "<html><body>ok</body></html>"
-        );
-        assert!(status
-            .frontend_dir
-            .join(&status.bundled_manifest.entry)
-            .is_file());
+        assert_eq!(std::fs::read(&entry).unwrap(), TEST_INDEX_HTML);
         assert!(status
             .frontend_dir
             .join(DUPLICATE_FRONTEND_MANIFEST_NAME)
             .is_file());
-        let local_manifest = read_local_manifest(&status.local_manifest_path)
-            .expect("local manifest should read")
-            .expect("local manifest should exist");
         assert_eq!(
-            local_manifest.frontend_version,
-            status.bundled_manifest.frontend_version
+            read_local_manifest(&status.local_manifest_path).unwrap(),
+            Some(manifest)
         );
-        assert_eq!(
-            local_manifest.bundle_hash,
-            status.bundled_manifest.bundle_hash
-        );
+
+        assert!(!install().refreshed);
+        std::fs::remove_file(&entry).unwrap();
+        assert!(install().refreshed);
+        assert_eq!(std::fs::read(entry).unwrap(), TEST_INDEX_HTML);
     }
 
     #[test]
@@ -977,22 +915,30 @@ mod tests {
             assert!(validate_external_archive_path(path, ExternalArchiveEntryKind::File).is_err());
         }
 
+        use ExternalArchiveEntryKind::{Directory, File};
+
+        for ((first, first_kind), (second, second_kind)) in [
+            (("Assets/app.js", File), ("assets/other.js", File)),
+            (("assets/app.js", File), ("Assets", Directory)),
+            (("assets/app.js", File), ("assets", File)),
+            (("assets", File), ("assets/app.js", File)),
+            (("app.js", File), ("app.js", File)),
+        ] {
+            let mut entries = HashMap::new();
+            register_external_archive_path(first, first_kind, &mut entries).unwrap();
+            let error =
+                register_external_archive_path(second, second_kind, &mut entries).unwrap_err();
+            assert!(matches!(error, FrontendPackageError::InvalidArchivePath(p) if p == second));
+        }
+
         let mut entries = HashMap::new();
-        let mut required_directories = HashMap::new();
-        register_external_archive_path(
-            "Assets/app.js",
-            ExternalArchiveEntryKind::File,
-            &mut entries,
-            &mut required_directories,
-        )
-        .expect("the first portable path should register");
-        assert!(register_external_archive_path(
-            "assets/other.js",
-            ExternalArchiveEntryKind::File,
-            &mut entries,
-            &mut required_directories,
-        )
-        .is_err());
+        for (path, kind) in [
+            ("assets", Directory),
+            ("assets/app.js", File),
+            ("assets", Directory),
+        ] {
+            register_external_archive_path(path, kind, &mut entries).unwrap();
+        }
     }
 
     #[test]

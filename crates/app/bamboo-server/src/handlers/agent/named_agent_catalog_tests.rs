@@ -3,6 +3,7 @@ use actix_web::{test, App};
 use bamboo_config::AccessControlConfig;
 use bamboo_domain::{ProjectId, Session};
 use bamboo_engine::{external_agents::actor_adapter::CodexRunTokenAuthority, SessionSnapshot};
+use bamboo_skills::named_agents::NamedAgentLimits;
 use std::{fs, sync::Arc};
 
 fn local(uri: &str) -> test::TestRequest {
@@ -324,7 +325,7 @@ async fn app_state_homes_remain_distinct_and_anonymous_project_source_disables_h
         profile(&home, name, "PRIVATE_BODY");
         let session = Session::new("same-session", "model");
         state.storage.save_session(&session).await.unwrap();
-        let catalog = named_agent_catalog::discover(&state, &session.id, Default::default())
+        let catalog = named_agent_catalog::discover(&state, &session.id)
             .await
             .unwrap();
         let identity = catalog
