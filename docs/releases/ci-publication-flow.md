@@ -30,6 +30,31 @@ The canonical feature driver runs the nine retained Planner artifact and
 recovery cases serially from its compiled default engine test binary.
 Test runs the two original API-only Clippy configurations for relevant changes.
 
+### Feature runner allocation
+
+Validation Source looks at the 20 most recent PR runs. It counts distinct dev
+PRs with queued or running CI created in the last two minutes. The current
+PR counts once. The limit stays fixed during the run. All 19
+feature shards still run and report to the same required checks.
+
+| Recent dev PRs | Concurrent feature shards per PR |
+| --- | --- |
+| 1 | 19 |
+| 2 | 14 |
+| 3 or 4 | 12 |
+| 5 or more | 9 |
+
+Manual runs and failed lookups keep all 19 slots available. The matrix
+lists the longest shards first based on median execution time across
+[five concurrent PRs](https://github.com/bigduu/Bamboo-agent/pull/5099).
+GitHub assigns runners as they become available. Only the three Bash
+summaries use the single CPU runner.
+
+To evaluate a new order, measure from the end of Validation Source to
+each shard start. The queue time reported for a job can exclude the wait
+before the matrix creates it. Also compare the last CI completion across
+the same number of concurrent PRs.
+
 ## Check a dev cut before release
 
 Use the [dev queue](../../CONTRIBUTING.md#coordinate-dev-updates) to land an

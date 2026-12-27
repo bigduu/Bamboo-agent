@@ -56,7 +56,13 @@ function assertRouting(source) {
   assert.match(job(source, "native-feature-tests"), /os: \[windows-2025, macos-26-intel\]/);
   const shards = job(source, "feature-shards");
   assert.match(shards, /fail-fast: false\n      matrix:\n        shard:/);
-  assert.deepEqual([...shards.matchAll(/^          - ([a-z0-9-]+)$/gm)].map(match => match[1]), require("./run-feature-tests.cjs").FEATURE_SHARDS);
+  const order = [...shards.matchAll(/^          - ([a-z0-9-]+)$/gm)].map(match => match[1]);
+  assert.deepEqual([...order].sort(), [...require("./run-feature-tests.cjs").FEATURE_SHARDS].sort());
+  assert.deepEqual(order.slice(0, 4), ["server-other", "agent-tests-1", "server-app-state", "agent-tests-0"]);
+  assert.ok(shards.includes("max-parallel: ${{ fromJSON(needs.validation-source.outputs.shard_parallelism || '19') }}"));
+  for (const id of ["test", "feature-tests", "e2e-test"]) {
+    assert.match(job(source, id), /^    runs-on: ubuntu-slim$/m);
+  }
   assert.match(shards, /BAMBOO_FEATURE_SHARD: \$\{\{ matrix.shard \}\}/);
   const aggregate = job(source, "feature-tests");
   assert.match(aggregate, /needs: \[validation-source, feature-shards, arm64-feature\]/);
@@ -104,10 +110,46 @@ test("feature CI owns tests and quality once; main has only read-only promotion"
     ["needs.validation-source.outputs.feature == 'true'", "always()"],
     ["run: node scripts/run-feature-tests.cjs", "run: cargo test"],
     ["          - agent-tests-0\n", ""],
+    ["          - packages-1\n", "          - packages-0\n"],
+    ["          - server-other\n", "          - server-other\n          - server-other\n"],
     ["shard: [host, profile, shared, other]", "shard: [host, profile, shared]"],
     ["if: matrix.shard != 'other'", "if: matrix.shard == 'other'"],
     ["run: cargo fmt --all -- --check", "run: true"],
   ]) assert.throws(() => assertRouting(ci.replace(before, after)));
+});
+
+test("concurrent dev PRs share runners without limiting solo CI", t => {
+  const source = job(ci, "validation-source");
+  assert.ok(source.includes("shard_parallelism: ${{ steps.runners.outputs.limit }}"));
+  const step = source.split("      - name: Share feature runners across concurrent PRs\n")[1];
+  assert.match(step, /if: github.event_name == 'pull_request' && steps.scope.outputs.docs_only == 'false'/);
+  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "bamboo-runners-"));
+  t.after(() => fs.rmSync(directory, { recursive: true, force: true }));
+  const output = path.join(directory, "output");
+  const repository = "owner/repo";
+  const run = number => ({
+    event: "pull_request", repository: { full_name: repository }, status: "in_progress",
+    created_at: new Date().toISOString(), pull_requests: [{ number, base: { ref: "dev" } }],
+  });
+  const check = (runs, expected, status = 0) => {
+    fs.writeFileSync(output, "");
+    const result = spawnSync("bash", ["-c", [
+      'timeout() { test "$1" = 5s && test "$2" = gh && test "$3" = api || return 99; cat; return "$STATUS"; }',
+      script(step),
+    ].join("\n")], {
+      encoding: "utf8", input: JSON.stringify({ workflow_runs: runs }),
+      env: { ...process.env, PR_NUMBER: "1", GITHUB_REPOSITORY: repository, GITHUB_OUTPUT: output, STATUS: String(status) },
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(fs.readFileSync(output, "utf8"), "limit=" + expected + "\n");
+  };
+  check([run(1), run(1), { ...run(2), status: "completed" }, { ...run(3), created_at: "2020-01-01T00:00:00Z" }], 19);
+  check([{ ...run(2), status: "queued" }], 14);
+  check([run(1), run(2), run(3)], 12);
+  check([run(1), run(2), run(3), run(4)], 12);
+  check([run(1), run(2), run(3), run(4), run(5)], 9);
+  check([run(2)], 19, 1);
+  check(null, 19);
 });
 
 test("ARM64 frontend failure retains both output streams and fails the job", t => {
