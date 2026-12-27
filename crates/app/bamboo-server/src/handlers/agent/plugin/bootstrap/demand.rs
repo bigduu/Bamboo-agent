@@ -23,8 +23,14 @@ pub(crate) struct OfficialPlugins {
     host: parking_lot::Mutex<Option<Host>>,
     pub(crate) update_admission: TrackedUpdateAdmission,
     tasks: TaskTracker,
-    jiandu: tokio::sync::Mutex<Option<Hint>>,
-    nova: tokio::sync::Mutex<Option<Hint>>,
+    jiandu: Connector,
+    nova: Connector,
+}
+
+#[derive(Default)]
+struct Connector {
+    hint: tokio::sync::Mutex<Option<Hint>>,
+    failures: std::sync::atomic::AtomicUsize,
 }
 
 struct Hint {
@@ -126,11 +132,37 @@ impl OfficialPlugins {
     ) -> PluginResult<bool> {
         let id = base.id();
         let plugins = &state.official_plugins;
-        let mut hint = match id {
-            "jiandu" => plugins.jiandu.lock().await,
-            "nova" => plugins.nova.lock().await,
+        let connector = match id {
+            "jiandu" => &plugins.jiandu,
+            "nova" => &plugins.nova,
             _ => return Ok(false),
         };
+        // Requests queued behind a failed installation share that failure.
+        // A later request can retry immediately. A failed background check
+        // never counts as a failed attempt to install.
+        use std::sync::atomic::Ordering::Relaxed;
+        let failures = connector.failures.load(Relaxed);
+        let mut hint = connector.hint.lock().await;
+        if intent == Intent::Use && failures != connector.failures.load(Relaxed) {
+            return Err(PluginError::Registration(format!(
+                "Concurrent {id} installation failed"
+            )));
+        }
+        let result = Self::resolve_locked(state, base, intent, lookup, &mut hint).await;
+        if intent == Intent::Use && result.is_err() {
+            connector.failures.fetch_add(1, Relaxed);
+        }
+        result
+    }
+
+    async fn resolve_locked(
+        state: &web::Data<AppState>,
+        base: official_npm::Discovery,
+        intent: Intent,
+        lookup: impl AsyncFnOnce(official_npm::Discovery, &PluginTrustConfig) -> PluginResult<Release>,
+        hint: &mut Option<Hint>,
+    ) -> PluginResult<bool> {
+        let id = base.id();
         if state.mcp_proxy_shutdown.is_cancelled() {
             return Ok(false);
         }
@@ -226,6 +258,27 @@ mod tests {
             );
             assert!(!plugins.join("installed.json").exists());
         }
+        state.shutdown().await;
+    }
+
+    #[actix_web::test]
+    async fn concurrent_first_uses_share_a_failure_but_later_use_can_retry() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+        let dir = tempfile::tempdir().unwrap();
+        let state = isolated_state(dir.path()).await;
+        let attempts = AtomicUsize::new(0);
+        let request = || {
+            OfficialPlugins::resolve(&state, base("jiandu"), Intent::Use, async |_, _| {
+                attempts.fetch_add(1, Relaxed);
+                tokio::task::yield_now().await;
+                Err(PluginError::Npm("unavailable".into()))
+            })
+        };
+        let (a, b, c, d) = tokio::join!(request(), request(), request(), request());
+        assert!([a, b, c, d].iter().all(Result::is_err));
+        assert_eq!(attempts.load(Relaxed), 1);
+        assert!(request().await.is_err());
+        assert_eq!(attempts.load(Relaxed), 2);
         state.shutdown().await;
     }
 
