@@ -7,6 +7,7 @@
 pub mod app_context;
 pub mod auto_dream;
 mod auto_dream_privacy;
+pub use auto_dream_privacy::extraction_sources_are_secret_safe;
 pub mod capability_discovery;
 pub mod events;
 pub mod external_agents;

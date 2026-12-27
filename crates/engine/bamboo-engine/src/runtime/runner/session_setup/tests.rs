@@ -1742,6 +1742,7 @@ fn supervisor_delegation_first_catalog_matches_provider_and_discovery_in_standar
             "default::Read",
             "vendor::session_control",
             "vendor::personal_ledger",
+            "vendor::personal_followup",
             "ledger",
             "scheduler",
         ])
@@ -1780,19 +1781,30 @@ fn supervisor_delegation_first_catalog_matches_provider_and_discovery_in_standar
         assert_eq!(names, provider);
         assert_eq!(names, discovery);
         assert!(names.contains("personal_ledger"));
-        for disabled in ["personal_ledger", "ledger"] {
+        assert!(names.contains("personal_followup"));
+        for (disabled, hidden) in [
+            ("personal_ledger", "personal_ledger"),
+            ("ledger", "personal_ledger"),
+            ("personal_followup", "personal_followup"),
+            ("default::PERSONAL_FOLLOWUP", "personal_followup"),
+        ] {
             let config = crate::runtime::config::AgentLoopConfig {
                 disabled_tools: std::collections::BTreeSet::from([disabled.to_owned()]),
                 ..Default::default()
             };
             let allowed =
                 resolve_classified_tool_catalog_for_session(&config, tools.as_ref(), &supervisor);
-            assert!(!allowed
-                .iter()
-                .any(|tool| tool.execution_name() == "personal_ledger"));
+            for name in ["personal_ledger", "personal_followup"] {
+                assert_eq!(
+                    allowed.iter().any(|tool| tool.execution_name() == name),
+                    name != hidden,
+                    "{name} with {disabled} disabled",
+                );
+            }
         }
         let child = Session::new_child_of("child", &supervisor, "model", "worker");
         assert!(!child.allows_model_tool_execution("personal_ledger"));
+        assert!(!child.allows_model_tool_execution("personal_followup"));
         assert!(
             super::tool_schemas::effective_guide_activation(&config, &supervisor)
                 .contains("SubAgent")
@@ -1809,10 +1821,17 @@ fn supervisor_delegation_contract_without_user_activation_or_disabled_tool_leak(
         incarnation_id: uuid::Uuid::new_v4(),
     };
     let tools = StaticToolExecutor {
-        schemas: ["Read", "SubAgent", "exec_command"]
-            .into_iter()
-            .map(schema)
-            .collect(),
+        schemas: [
+            "Read",
+            "SubAgent",
+            "exec_command",
+            "personal_followup",
+            "vendor::personal_followup",
+            "personal_ledger",
+        ]
+        .into_iter()
+        .map(schema)
+        .collect(),
     };
     let config = crate::runtime::config::AgentLoopConfig {
         freeze_tool_exposure_for_cache: true,
@@ -1822,6 +1841,9 @@ fn supervisor_delegation_contract_without_user_activation_or_disabled_tool_leak(
         supervisor.set_root_orchestration_only(ultra).unwrap();
         let schemas = resolve_tool_schemas_for_round(&config, &tools, &mut supervisor);
         assert_eq!(supervisor.metadata["prompt_tool_exposure_activated"], "[]");
+        assert!(schemas
+            .iter()
+            .all(|schema| !schema.function.name.contains("personal_")));
         let subagent = schemas
             .iter()
             .find(|s| s.function.name == "SubAgent")

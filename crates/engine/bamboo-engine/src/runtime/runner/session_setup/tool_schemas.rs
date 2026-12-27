@@ -23,14 +23,20 @@ const EXPOSURE_SIGNATURE: &str = "prompt_tool_exposure_signature";
 const EXPOSURE_ACTIVATED: &str = "prompt_tool_exposure_activated";
 const PHYSICAL_SUBAGENT_TOOLS: [&str; 3] = ["ask_agent", "deploy_agent", "cluster"];
 
-pub(crate) fn registered_personal_ledger(tools: &dyn ToolExecutor) -> bool {
-    tools
-        .tool_instance_for_exact("personal_ledger")
-        .is_some_and(|tool| {
-            tool.requires_executing_supervisor()
-                && tool.execution_contract()
-                    == Some(bamboo_domain::tool_names::PERSONAL_LEDGER_CONTRACT)
-        })
+pub(crate) fn registered_personal_tool(
+    tools: &dyn ToolExecutor,
+    name: &str,
+) -> Option<std::sync::Arc<dyn Tool>> {
+    let contract = bamboo_domain::tool_names::personal_tool_contract(name)?;
+    let owner = tools.exact_tool_owner(name)?;
+    if owner.local_execution_contract(name) != Some(contract) {
+        return None;
+    }
+    owner.local_tool_instance(name).filter(|tool| {
+        tool.name() == name
+            && tool.requires_executing_supervisor()
+            && tool.execution_contract() == Some(contract)
+    })
 }
 
 pub(crate) fn registered_session_loop_tool(
@@ -261,9 +267,20 @@ pub(crate) fn authorized_catalog(
     }
     // A registry or MCP schema cannot supply these reserved Host identities.
     // Project the schema from the concrete local execution owner only.
-    tool_schemas.retain(|schema| {
+    tool_schemas.retain_mut(|schema| {
+        let name = bamboo_domain::canonical_tool_name(&schema.function.name);
+        if bamboo_domain::tool_names::personal_tool_contract(&name).is_some() {
+            if name != schema.function.name || session.supervisor_incarnation_id().is_none() {
+                return false;
+            }
+            let Some(tool) = registered_personal_tool(tools, &name) else {
+                return false;
+            };
+            *schema = tool.to_schema();
+            return schema.function.name == name;
+        }
         !matches!(
-            bamboo_domain::canonical_tool_name(&schema.function.name).as_str(),
+            name.as_str(),
             SESSION_LOOP_TOOL_NAME | PACED_LOOP_WAKEUP_TOOL_NAME
         )
     });
@@ -444,8 +461,7 @@ pub(crate) fn authorized_catalog(
     if disabled_tools.iter().any(|reference| {
         resolve_disabled_tool_reference_name(reference, |name| name == "ledger").as_deref()
             == Some("ledger")
-    }) || !registered_personal_ledger(tools)
-    {
+    }) {
         by_execution_name.remove("personal_ledger");
     }
     retain_legacy_plan_exit(session, &mut by_execution_name);
