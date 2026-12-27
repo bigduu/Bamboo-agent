@@ -214,12 +214,12 @@ pub(super) fn parameters_schema() -> Value {
                 "description":"Writable Root wait without target. Host tracks delegated Project Workers. Copy Manager list wait_condition or inspect ticket_changed/worker_changed. Mode any wakes on change or revocation. Check decisions including denial before rewaiting. Ticket/approval needs board authority. Only authorized Supervisors or Project Managers observe ticket_accepted, approval_resolved or question_answered (last two for Ticket requests only). Ticket delivery requires acceptance. Delivery claims need delivery=true and mode=all. PR/MR needs authorized checkout, exact head SHA, base and CI, reviews and approval for current revision.",
                 "properties":{"delivery_v3":delivery_schema(),"mode":{"type":"string","enum":["any","all","quorum"]},"quorum":{"type":"integer","minimum":1,"maximum":8},"delivery":{"type":"boolean"},"delivery_task":{"type":"string","description":"Existing task ID for delivery=true. Keep prior commitments until verified."},"checkout":{"type":"string","description":"Workspace-relative checkout for delivery_task."},"repository":{"type":"string","description":"Target path including GitLab subgroups."},"head":{"type":"string"},"base":{"type":"string"},
                     "deadline_ms":{"type":"integer","minimum":1000,"maximum":21600000},
-                    "conditions":{"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["kind","target"],
+                    "conditions":{"type":"array","description":"Use intent=wait alone, no polling. For ci_passed use target=PR number, repository=owner/repo, head=40 lowercase hex, base=branch.","minItems":1,"maxItems":8,"items":{"type":"object","additionalProperties":false,"required":["kind","target"],
                         "properties":{"target":{"type":"string","maxLength":256},"kind":{"type":"string","enum":condition_kinds}}}}}},
             "max_total_secs":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Shorten new local chat Worker runtime only. Idle timeout unchanged."},
             "write_paths":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","maxLength":512},"description":"New Worker workspace-relative paths. Overlap defers launch. No permission grant."},
-            "intent": {"type":"string", "enum":["chat","inspect","control","ask_parent","wait"], "description":"Default chat. Wait omits message, role, model and reply_to. Child ask_parent pauses for direct parent to answer a bounded question in message."},
-            "target": {"type":"string", "description":"Child ActorId. For related chat copy prior/... and omit role. Omit to create or wait for all. Control needs ID. Use write_stdin for exec_command session_id."},
+            "intent": {"type":"string", "enum":["chat","inspect","control","ask_parent","wait"], "description":"Default chat. Wait omits message/role/model/reply_to. Child ask_parent waits for its parent's reply to a short message."},
+            "target": {"type":"string", "description":"Child ActorId required for control. Omit to create/wait all. For prior/... chat omit role. exec_command IDs use write_stdin."},
             "role": {
                 "type": "string",
                 "description": concat!(
@@ -241,17 +241,17 @@ pub(super) fn parameters_schema() -> Value {
 pub(super) fn description() -> &'static str {
     concat!(
         "Delegate bounded parallel or context-heavy work to durable children. ",
-        "Prefer matching reusable_targets for follow-ups. ",
+        "Prefer matching reusable_targets. Follow-ups return receipts. ",
         "For new children use role=explorer for independent read-only investigation. Handoffs use default workers (omit role) and a fresh team_board key when authorized. Pass assigned paths directly without directory probes or board setup. ",
         "Ordinary Sessions do simple work directly. Trusted Supervisors delegate even simple execution, retaining orchestration and necessary read-only acquisition. ",
         "Supervisors lacking authorized workers report blockers without self-execution or unchanged retries. ",
         "Each child uses only tools and permissions exposed to it by the runtime. Explicitly authorize nested delegation within scope. ",
         "Shared worktree. Missing or policy-redirected workspaces block creation. ",
         "Other checkouts/Roots need separate Host authorization. Never pass host, physical worker or mailbox IDs. ",
-        "Follow-ups return receipts. Advance other work before intent=wait. Completions resume parent. ",
-        "Finished targets return immediately. Untargeted wait may signal work_available or results_available once per ready Task or new outcome, even without a plan. ",
+        "Work first. Wait only for unfinished work. Completion resumes parent. ",
+        "Untargeted waits can signal work_available/results_available once per ready Task/new result even without a plan. ",
         "Inspect failed_targets. Use assignments for distinct matches and another eligible Worker for null targets. ",
-        "Wait only for unfinished work. Use already_delivered without polling. Completion alone never proves delivery.",
+        "Finished targets return now. Don't poll already_delivered. Verify delivery separately.",
     )
 }
 
