@@ -184,12 +184,15 @@ networking; it does not grant local authentication bypass on a password-required
 listener. Such cookies intentionally omit `Secure`; use native TLS for
 confidentiality on a shared local network.
 
-A correct password on other plaintext transports is rejected with 403 before
-issuing a cookie or resetting failed-attempt evidence, even with an https
-forwarding label. In particular, a generic proxy forwarding a public Host over a
-plaintext Bamboo backend does not support Bamboo password-cookie login. Use
-native TLS to Bamboo or the managed Tailscale ingress for that login flow; do not
-rewrite public requests as localhost to obtain local treatment. Existing external
+On other plaintext transports, Bamboo rejects nonempty password submissions
+with 403 before comparing credentials, even with an HTTPS forwarding label.
+It issues no cookie and leaves the failed-attempt count unchanged. An active
+cooldown still returns 429 with `Retry-After`.
+
+A generic proxy forwarding a public Host over plaintext to Bamboo cannot
+support Bamboo password-cookie login. Use native TLS to Bamboo or the managed
+Tailscale ingress for that login flow. Do not rewrite public requests as
+localhost to obtain local treatment. Existing external
 proxy authentication and device-token/WS authentication are separate and unchanged.
 Cookie HttpOnly, SameSite=Lax, 12-hour lifetime and value verification are unchanged.
 
