@@ -9428,9 +9428,27 @@ fn stage_file(
     expected_revision: Option<u64>,
     staged: &mut Vec<StagedFile>,
 ) -> ConfigStoreResult<()> {
-    AtomicFileStore::new(stage_dir.join(name))
-        .sensitive(sensitive)
-        .write_bytes_without_backup(candidate)?;
+    if !sensitive && original.is_none() && install_mode == InstallMode::Migration {
+        // A private, new migration candidate has no readers or earlier
+        // contents. Create exclusively and sync the bytes. All staging paths
+        // sync the entire directory after the writers finish and before the
+        // journal can reference it. Never use this for live config installs.
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut output = options.open(stage_dir.join(name))?;
+        output.write_all(candidate)?;
+        output.sync_all()?;
+    } else {
+        AtomicFileStore::new(stage_dir.join(name))
+            .sensitive(sensitive)
+            .write_bytes_without_backup(candidate)?;
+    }
     if let Some(original) = original {
         let plaintext = std::str::from_utf8(original).map_err(|_| {
             ConfigStoreError::Validation("migration backup source is not valid UTF-8".to_string())
@@ -17932,8 +17950,10 @@ mod tests {
             );
         }
         let broken = tempfile::tempdir().unwrap();
-        std::fs::create_dir(broken.path().join(files[0].name)).unwrap();
+        let collision = broken.path().join(files[0].name);
+        std::fs::write(&collision, b"previous").unwrap();
         assert!(stage_sections(broken.path(), backup.path(), &files, &mut Vec::new()).is_err());
+        assert_eq!(std::fs::read(collision).unwrap(), b"previous");
         assert_eq!(std::fs::read_dir(backup.path()).unwrap().count(), 0);
         assert!(!dir.path().join(MANIFEST_FILE).exists());
     }

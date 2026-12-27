@@ -1701,14 +1701,18 @@ fn build_request_envelope_with_context_hashes<'a>(
         && !standalone_discovery
         && (matches!(
             (session.kind, tool_schemas, wire_tool_schemas),
-            (bamboo_domain::SessionKind::Root | bamboo_domain::SessionKind::Child, [], [])
+            (
+                bamboo_domain::SessionKind::Root | bamboo_domain::SessionKind::Child,
+                [],
+                []
+            )
         ) || matches!((session.kind, tool_schemas, wire_tool_schemas),
             (kind, [tool], [wire]) if tool.function.name == wire.function.name
                 && matches!((kind, tool.function.name.as_str()),
                     (bamboo_domain::SessionKind::Child, "Read")
                         | (bamboo_domain::SessionKind::Root, "SubAgent"))));
     if compact_read {
-        cache_scope["read_orientation_version"] = 1.into();
+        cache_scope["read_orientation_version"] = 2.into();
     }
     let scope_digest = |scope: &serde_json::Value| {
         hex::encode(Sha256::digest(

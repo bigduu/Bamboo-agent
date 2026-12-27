@@ -5,7 +5,6 @@ use super::*;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bamboo_config::{
@@ -377,7 +376,7 @@ pub struct ConfigLiveHealth {
 
 /// Owns the blocking filesystem watcher and async runtime-apply task.
 pub struct ConfigWatcherRuntime {
-    stop: Arc<AtomicBool>,
+    stop: bamboo_config::ConfigWatcherStop,
     watcher_task: Option<std::thread::JoinHandle<()>>,
     apply_task: Option<tokio::task::JoinHandle<()>>,
 }
@@ -760,7 +759,6 @@ impl ConfigWatcherRuntime {
         };
         let provider_health = Arc::new(std::sync::RwLock::new(providers));
         let mcp_health = Arc::new(std::sync::RwLock::new(mcp));
-        let stop = Arc::new(AtomicBool::new(false));
         let watcher = match ConfigDirectoryWatcher::watch(&data_dir, Duration::from_millis(120)) {
             Ok(watcher) => watcher,
             Err(error) => {
@@ -781,7 +779,7 @@ impl ConfigWatcherRuntime {
                 }
                 return (
                     Self {
-                        stop,
+                        stop: Default::default(),
                         watcher_task: None,
                         apply_task: None,
                     },
@@ -801,27 +799,25 @@ impl ConfigWatcherRuntime {
         let (changes_tx, mut changes_rx) =
             tokio::sync::mpsc::unbounded_channel::<ConfigPathChanges>();
         let initial_changes = changes_tx.clone();
-        let worker_stop = stop.clone();
-        let watcher_task = std::thread::spawn(move || {
-            while !worker_stop.load(Ordering::Relaxed) {
-                match watcher.recv_timeout(Duration::from_millis(250)) {
-                    Ok(paths) => {
-                        if changes_tx
-                            .send(ConfigPathChanges {
-                                paths,
-                                initial_mcp_revision: None,
-                                startup_legacy_root: None,
-                                startup_recoveries: BTreeMap::new(),
-                                legacy_root_retry_attempt: 0,
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
+        let stop = watcher.stop_handle();
+        let watcher_task = std::thread::spawn(move || loop {
+            match watcher.recv_timeout(Duration::from_millis(250)) {
+                Ok(paths) => {
+                    if changes_tx
+                        .send(ConfigPathChanges {
+                            paths,
+                            initial_mcp_revision: None,
+                            startup_legacy_root: None,
+                            startup_recoveries: BTreeMap::new(),
+                            legacy_root_retry_attempt: 0,
+                        })
+                        .is_err()
+                    {
+                        break;
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
             }
         });
 
@@ -2657,7 +2653,7 @@ fn initial_mcp_health(store: &AtomicJsonStore<McpConfig>) -> ConfigLiveHealth {
 
 impl Drop for ConfigWatcherRuntime {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        self.stop.stop();
         if let Some(task) = self.apply_task.take() {
             task.abort();
         }
@@ -3139,7 +3135,7 @@ impl AppState {
 
     #[cfg(test)]
     pub(crate) fn stop_config_watcher_for_test(&mut self) {
-        self.config_watcher.stop.store(true, Ordering::Relaxed);
+        self.config_watcher.stop.stop();
         if let Some(task) = self.config_watcher.apply_task.take() {
             task.abort();
         }
@@ -7851,7 +7847,7 @@ mod live_reload_tests {
     struct WorkingProvider;
 
     fn stop_config_watcher(state: &mut AppState) {
-        state.config_watcher.stop.store(true, Ordering::Relaxed);
+        state.config_watcher.stop.stop();
         if let Some(task) = state.config_watcher.apply_task.take() {
             task.abort();
         }

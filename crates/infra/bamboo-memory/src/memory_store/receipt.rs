@@ -1,7 +1,7 @@
 //! The installer and the runtime must accept exactly the same executable.
 use bamboo_plugin::InstalledPlugin;
+use ring::digest::{Context, SHA256};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -96,7 +96,9 @@ fn hash_file(path: &Path, expected: &str, max: u64) -> Result<(), InvalidInstall
     let mut reader = std::fs::File::open(path)
         .map_err(|_| InvalidInstallation)?
         .take(max + 1);
-    let mut hasher = Sha256::new();
+    // Verify the entire file on every cold connection. Use the same
+    // streaming SHA-256 backend as storage, including in unoptimized CLIs.
+    let mut hasher = Context::new(&SHA256);
     let mut buffer = [0u8; 16384];
     let mut total = 0;
     loop {
@@ -110,7 +112,8 @@ fn hash_file(path: &Path, expected: &str, max: u64) -> Result<(), InvalidInstall
         }
         hasher.update(&buffer[..read]);
     }
-    if total != metadata.len() || !format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected)
+    if total != metadata.len()
+        || !hex::encode(hasher.finish().as_ref()).eq_ignore_ascii_case(expected)
     {
         return Err(InvalidInstallation);
     }
@@ -292,6 +295,27 @@ fn directory_contains(directory: &Path, path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn receipt_stream_matches_pinned_sha256_and_rechecks_replacements() {
+        use sha2::{Digest, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("plugin");
+        for len in [1, 16_383, 16_384, 16_385, 65_537] {
+            let mut bytes = vec![0x82; len];
+            let expected = format!("{:x}", Sha256::digest(&bytes));
+            std::fs::write(&file, &bytes).unwrap();
+            let limit = len as u64;
+            hash_file(&file, &expected.to_uppercase(), limit).unwrap();
+            assert!(hash_file(&file, &expected, limit - 1).is_err());
+            bytes[len - 1] ^= 1;
+            std::fs::write(&file, bytes).unwrap();
+            assert!(hash_file(&file, &expected, limit).is_err());
+        }
+        std::fs::write(&file, []).unwrap();
+        assert!(hash_file(&file, &format!("{:x}", Sha256::digest([])), 1).is_err());
+    }
+
     #[tokio::test]
     async fn jiandu_memory_paths_allow_missing_siblings_and_ancestors_but_not_overlap() {
         let dir = tempfile::tempdir().unwrap();
