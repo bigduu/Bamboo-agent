@@ -398,6 +398,10 @@ async fn normal_tool_checkpoint_preserves_failure_and_executes_only_usable_sibli
                 .collect();
             assert_eq!(reported, errors);
             assert!(records.iter().all(|r| r["error_kind"] == "hard"));
+            assert_eq!(records[0]["error_signature"], "invalid_json", "{case}");
+            if one_call_budget {
+                assert_eq!(records[1]["error_signature"], "policy_blocked");
+            }
         }
         if !limited {
             let requests = server.received_requests().await.unwrap();
