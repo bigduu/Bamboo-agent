@@ -809,3 +809,87 @@ async fn filtered_tools_rejects_runner_marker_when_pinned_snapshot_is_missing() 
         matches!(mismatch_error, AppError::BadRequest(message) if message.contains("does not match"))
     );
 }
+
+#[cfg(unix)]
+#[actix_web::test]
+async fn linked_skill_reads_converge_without_watcher_events() {
+    use actix_web::test;
+    use bamboo_skills::{SkillManager, SkillStoreConfig};
+    use serde_json::Value;
+    use std::os::unix::fs::symlink;
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir().unwrap();
+    let home = root.path().canonicalize().unwrap();
+    let mut state = AppState::new(home.join("host")).await.unwrap();
+    let installed = home.join("profile/skills");
+    let library = home.join("library");
+    let bundle = library.join("linked-guide");
+    std::fs::create_dir_all(&installed).unwrap();
+    std::fs::create_dir_all(&bundle).unwrap();
+    let manager = SkillManager::with_linked_library_root(
+        SkillStoreConfig {
+            skills_dir: installed.clone(),
+            ..Default::default()
+        },
+        &library,
+    )
+    .unwrap();
+    // Load the initial publication without starting the native watcher.
+    manager.store().reload().await.unwrap();
+    state.skill_manager = Arc::new(manager);
+    let app = test::init_service(
+        actix_web::App::new()
+            .app_data(web::Data::new(state))
+            .configure(super::config),
+    )
+    .await;
+    let get = |uri: &str| {
+        let request = test::TestRequest::get().uri(uri).to_request();
+        let app = &app;
+        async move {
+            let response = test::call_service(app, request).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            test::read_body_json::<Value, _>(response).await
+        }
+    };
+    let write = |version: &str| {
+        std::fs::write(bundle.join("SKILL.md"),
+            format!("---\nname: linked-guide\ndescription: linked-guide {version}\n---\nBody {version}\n")).unwrap();
+    };
+    write("first");
+    let link = installed.join("linked-guide");
+    symlink(&bundle, &link).unwrap();
+    tokio::time::pause();
+    let list = get("/skills?search=linked-guide").await;
+    assert_eq!(list["skills"][0]["description"], "linked-guide first");
+
+    write("second");
+    // A burst of detail reads shares the completed scan, without resetting
+    // the deadline. The next eligible read observes the external edit.
+    tokio::time::advance(std::time::Duration::from_millis(500)).await;
+    assert_eq!(
+        get("/skills/linked-guide").await["description"],
+        "linked-guide first"
+    );
+    tokio::time::advance(std::time::Duration::from_millis(500)).await;
+    let detail = get("/skills/linked-guide").await;
+    assert_eq!(detail["description"], "linked-guide second");
+
+    write("third");
+    let forced = get("/skills?search=linked-guide&refresh=true").await;
+    assert_eq!(forced["skills"][0]["description"], "linked-guide third");
+    std::fs::remove_file(link).unwrap();
+    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    let list = get("/skills?include_management=true&search=linked-guide").await;
+    assert_eq!(list["total"], 0);
+    assert!(list["management"].is_object());
+    let req = test::TestRequest::get()
+        .uri("/skills/linked-guide")
+        .to_request();
+    assert_eq!(
+        test::call_service(&app, req).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    assert!(bundle.join("SKILL.md").is_file());
+}
