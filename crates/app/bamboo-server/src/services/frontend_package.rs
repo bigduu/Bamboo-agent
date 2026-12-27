@@ -507,9 +507,10 @@ fn refresh_frontend_dir(
     std::fs::create_dir_all(&temp_dir).map_err(FrontendPackageError::Io)?;
 
     if let Some(package_path) = package_path {
-        extract_frontend_zip(package_path, &temp_dir)?;
+        let file = File::open(package_path).map_err(FrontendPackageError::Io)?;
+        extract_frontend_zip(file, &temp_dir)?;
     } else if let Some(bytes) = DUPLICATE_FRONTEND_PACKAGE_ZIP {
-        extract_frontend_zip_bytes(bytes, &temp_dir)?;
+        extract_frontend_zip(Cursor::new(bytes), &temp_dir)?;
     } else {
         return Err(FrontendPackageError::PackageNotFound);
     }
@@ -540,24 +541,10 @@ fn refresh_frontend_dir(
 }
 
 fn extract_frontend_zip(
-    package_path: &Path,
+    reader: impl Read + io::Seek,
     target_dir: &Path,
 ) -> Result<(), FrontendPackageError> {
-    let file = File::open(package_path).map_err(FrontendPackageError::Io)?;
-    let mut archive = ZipArchive::new(file).map_err(FrontendPackageError::Zip)?;
-    extract_archive_entries(&mut archive, target_dir)
-}
-
-fn extract_frontend_zip_bytes(bytes: &[u8], target_dir: &Path) -> Result<(), FrontendPackageError> {
-    let cursor = Cursor::new(bytes);
-    let mut archive = ZipArchive::new(cursor).map_err(FrontendPackageError::Zip)?;
-    extract_archive_entries(&mut archive, target_dir)
-}
-
-fn extract_archive_entries<R: io::Read + io::Seek>(
-    archive: &mut ZipArchive<R>,
-    target_dir: &Path,
-) -> Result<(), FrontendPackageError> {
+    let mut archive = ZipArchive::new(reader).map_err(FrontendPackageError::Zip)?;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(FrontendPackageError::Zip)?;
         let raw_name = entry
@@ -742,7 +729,7 @@ mod tests {
         write_test_zip(&path, &manifest_fixture());
         let bytes = zip_with_cp437_name(std::fs::read(path).unwrap(), "index.html");
         let target = tempdir().unwrap();
-        extract_frontend_zip_bytes(&bytes, target.path()).unwrap();
+        extract_frontend_zip(Cursor::new(bytes), target.path()).unwrap();
         assert_eq!(
             std::fs::read(target.path().join("éndex.html")).unwrap(),
             TEST_INDEX_HTML
@@ -769,7 +756,7 @@ mod tests {
             writer.write_all(b"payload").unwrap();
             let bytes = writer.finish().unwrap().into_inner();
             let target = tempdir().unwrap();
-            let error = extract_frontend_zip_bytes(&bytes, target.path()).unwrap_err();
+            let error = extract_frontend_zip(Cursor::new(bytes), target.path()).unwrap_err();
             assert!(
                 matches!(error, FrontendPackageError::InvalidArchivePath(_)),
                 "{name}: {error}"
