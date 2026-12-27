@@ -365,15 +365,20 @@ enum HostPattern {
 
 fn normalize_origin(origin: &str) -> Option<String> {
     let url = url::Url::parse(origin).ok()?;
-    Some(origin_key(&url, &url.host_str()?.to_ascii_lowercase()))
+    origin_key(&url)
 }
 
-fn origin_key(url: &url::Url, host: &str) -> String {
+fn origin_key(url: &url::Url) -> Option<String> {
     let scheme = url.scheme();
-    match url.port() {
+    let host = match url.host()? {
+        url::Host::Domain(name) => name.to_ascii_lowercase(),
+        url::Host::Ipv4(ip) => ip.to_string(),
+        url::Host::Ipv6(ip) => format!("[{ip}]"),
+    };
+    Some(match url.port() {
         Some(port) => format!("{scheme}://{host}:{port}"),
         None => format!("{scheme}://{host}"),
-    }
+    })
 }
 
 fn parse_cors_allowlist(raw: &str) -> CorsAllowlist {
@@ -451,6 +456,11 @@ fn is_allowed_by_allowlist(origin: &str, allow: &CorsAllowlist) -> bool {
     let Ok(url) = url::Url::parse(origin) else {
         return false;
     };
+    if !allow.exact_origins.is_empty()
+        && origin_key(&url).is_some_and(|key| allow.exact_origins.contains(&key))
+    {
+        return true;
+    }
     let Some(host) = url.host_str() else {
         return false;
     };
@@ -458,8 +468,7 @@ fn is_allowed_by_allowlist(origin: &str, allow: &CorsAllowlist) -> bool {
     allow.hosts.iter().any(|pattern| match pattern {
         HostPattern::Exact(name) => host == *name,
         HostPattern::Suffix(suffix) => host.ends_with(suffix),
-    }) || (!allow.exact_origins.is_empty()
-        && allow.exact_origins.contains(&origin_key(&url, &host)))
+    })
 }
 
 fn is_local_dev_origin(origin: &str) -> bool {
@@ -1264,13 +1273,14 @@ mod tests {
     #[test]
     fn connect_src_append_normalizes_explicit_origins() {
         let sources = parse_csp_connect_src_append(
-            "https://bodhi.bigduu.com:9562, http://bodhi.bigduu.com:9562/",
+            "https://bodhi.bigduu.com:9562, http://bodhi.bigduu.com:9562/, https://[::ffff:7f00:1]:443",
         );
         assert_eq!(
             sources,
             vec![
                 "https://bodhi.bigduu.com:9562".to_string(),
                 "http://bodhi.bigduu.com:9562".to_string(),
+                "https://[::ffff:127.0.0.1]".to_string(),
             ]
         );
     }
