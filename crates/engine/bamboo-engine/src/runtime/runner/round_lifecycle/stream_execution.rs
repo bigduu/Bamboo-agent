@@ -2,6 +2,7 @@ mod headless_receipts;
 mod prompt_frame;
 mod request_draft;
 mod request_envelope;
+mod stream_recovery;
 
 use request_draft::{CheckpointFit, RequestChange, RequestDraft};
 
@@ -19,7 +20,7 @@ use crate::runtime::planned_update::{StreamInterruption, StreamUpdateControl};
 use crate::runtime::runner::session_setup::prompt_envelope::LESSON_HEADING;
 use crate::runtime::runner::session_setup::prompt_setup::StablePrefixSection;
 use crate::runtime::stream::reasoning_repetition::stop_repeated_reasoning;
-use crate::runtime::token_estimation::{estimate_completion_tokens, estimate_prompt_tokens};
+use crate::runtime::token_estimation::estimate_prompt_tokens;
 use bamboo_agent_core::agent::events::{ProviderPromptUsage, TokenBudgetUsage};
 use bamboo_agent_core::tools::{ToolExecutionSessionFlags, ToolSchema};
 use bamboo_agent_core::{
@@ -1987,16 +1988,11 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             request_input_limit =
                 request_input_limit.min(u64::from(prepared_context.token_usage.budget_limit));
         }
-        let retry_exceeds_run_budget = frame
-            .output_limit_recovery
-            .filter(|policy| policy.retry.is_some() || resuming)
-            .and_then(|policy| Some((policy.remaining_run_tokens?, policy.previous_prompt_tokens)))
-            .is_some_and(|(remaining, previous_input)| {
-                u64::from(final_usage.input_tokens)
-                    .max(previous_input)
-                    .saturating_add(output_limit.map_or(u64::MAX, u64::from))
-                    > remaining
-            });
+        let retry_exceeds_run_budget = output_plan.retry_exceeds_run_budget(
+            frame.output_limit_recovery,
+            resuming,
+            final_usage.input_tokens,
+        );
         let cannot_fit = u64::from(final_usage.input_tokens) > request_input_limit
             || window_limit == Some(0)
             || output_limit == Some(0);
@@ -3052,75 +3048,21 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     ),
                 });
             }
-            // A generic SSE/body error is no safer to replay than a watchdog
-            // expiry once text, reasoning or a tool-call delta was observed.
-            let replay_unsafe = provider_manages_retry_budget
-                || !failure.partial_output.content.is_empty()
-                || !failure.partial_output.reasoning_content.is_empty()
-                || !failure.partial_output.partial_tool_calls.is_empty();
-            failure.error = match failure.error {
-                AgentError::LLM(message) if replay_unsafe => AgentError::LLMNonRetryable(message),
-                other => other,
+            let interrupted = stream_recovery::InterruptedRequest {
+                partial: &failure.partial_output,
+                input_tokens: final_usage.input_tokens,
+                completion: &completion,
+                observer: &http_retry_observer,
             };
-            if failure.partial_output.plain_text_only {
-                if let AgentError::StreamTimeout(timeout) = &mut failure.error {
-                    let partial = &failure.partial_output;
-                    let usage = super::canonical_token_usage(
-                        partial.provider_usage,
-                        partial.input_tokens,
-                        partial.output_tokens,
-                        u64::from(final_usage.input_tokens),
-                        estimate_completion_tokens(&partial.content, &[]),
-                    );
-                    timeout.record_interrupted_attempt_tokens(
-                        usage.prompt_tokens,
-                        usage.completion_tokens,
-                    );
-                }
-            }
+            failure.error = interrupted.classify(failure.error, provider_manages_retry_budget);
             observation.finish(crate::runtime::runner::telemetry_error_outcome(
                 &failure.error,
             ));
-            // The wire frame, consumer and physical request policy must all
-            // agree. Keep the same bounded reasons for audit as for admission.
-            let retry = disconnect.ok_or("scope").and_then(|receipt| {
-                if resuming {
-                    return Err("replacement");
-                }
-                if cancel_token.is_cancelled() {
-                    return Err("cancelled");
-                }
-                if let Some(reason) = completion.private_stream_retry_block() {
-                    return Err(reason);
-                }
-                let permit = http_retry_observer.check_stream_retry()?;
-                failure.partial_output.private_stream_retry?;
-                Ok((receipt, permit))
-            });
-            if let Ok((receipt, permit)) = retry {
-                let partial = &failure.partial_output;
-                // A dropped stream may never send its usage trailer. Include
-                // discarded arguments in the estimate without finalizing calls.
-                let counter = TiktokenTokenCounter::default();
-                let mut estimate = counter.count_text(&partial.reasoning_content);
-                for call in &partial.partial_tool_calls {
-                    estimate = estimate
-                        .saturating_add(counter.count_text(&call.name))
-                        .saturating_add(counter.count_text(&call.arguments));
-                }
-                let usage = super::canonical_token_usage(
-                    completion.observed_provider_usage().or(usage),
-                    partial.input_tokens,
-                    partial.output_tokens,
-                    u64::from(final_usage.input_tokens),
-                    u64::from(estimate),
-                );
+            let retry = interrupted.prepare_retry(disconnect, resuming, cancel_token, usage);
+            if let Ok((receipt, next)) = retry {
                 // The provider error receipt has already committed. Keep the
                 // unissued reasoning out of history and every future request.
-                if receipt
-                    .set(super::DisconnectRetry { usage, permit })
-                    .is_ok()
-                {
+                if receipt.set(next).is_ok() {
                     return Err(failure.error);
                 }
             } else if let Err(reason) = retry {
