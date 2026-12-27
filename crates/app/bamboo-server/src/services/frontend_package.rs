@@ -411,20 +411,10 @@ pub fn should_refresh_frontend(
         return true;
     };
 
-    if bundled.schema_version != local.schema_version {
-        return true;
-    }
-    if bundled.frontend_version != local.frontend_version {
-        return true;
-    }
-    if bundled.bundle_hash != local.bundle_hash {
-        return true;
-    }
-    if !frontend_dir.join(&bundled.entry).is_file() {
-        return true;
-    }
-
-    false
+    bundled.schema_version != local.schema_version
+        || bundled.frontend_version != local.frontend_version
+        || bundled.bundle_hash != local.bundle_hash
+        || !frontend_dir.join(&bundled.entry).is_file()
 }
 
 pub fn ensure_current_frontend_dir_in(
