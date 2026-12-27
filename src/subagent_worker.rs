@@ -111,6 +111,113 @@ use futures::StreamExt;
 use crate::acp_worker::codex::CodexProfile;
 use crate::acp_worker::ClaudeProfile;
 
+/// Build a worker from its verified provisioning data, before transport setup.
+pub(crate) async fn build_provisioned_executor(
+    spec: &ProvisionSpec,
+    provisioned_permission: bamboo_domain::PermissionModeResolution,
+) -> Result<Arc<dyn ChildExecutor>, String> {
+    Ok(match &spec.executor {
+        ExecutorSpec::Echo => Arc::new(EchoExecutor),
+        ExecutorSpec::BambooRuntime => Arc::new(BambooRuntimeExecutor::build(spec).await?),
+        ExecutorSpec::ClaudeCode {
+            binary,
+            model,
+            permission_mode,
+            inherit_user_config,
+            forward_env,
+        } => Arc::new(
+            ClaudeProfile::new(
+                binary.clone(),
+                model.clone(),
+                permission_mode.clone(),
+                spec.workspace.clone(),
+                Some(crate::acp_worker::resolve_claude_code_state_dir(
+                    &spec.storage_dir,
+                    &spec.identity.child_id,
+                )),
+                inherit_user_config.unwrap_or(false),
+                forward_env.clone().unwrap_or_default(),
+            )
+            .with_provisioned_permission_resolution(provisioned_permission)
+            .with_provisioned_tool_policy(
+                spec.disabled_tools.clone().unwrap_or_default(),
+                spec.capabilities.read_only_enforced(),
+            ),
+        ),
+        ExecutorSpec::Codex {
+            binary,
+            model,
+            mode,
+            sandbox,
+            inherit_user_config,
+            auth_mode,
+            base_url,
+            wire_api,
+            provider_key_ref,
+            forward_env,
+            approval_policy,
+            network_access,
+            allow_danger_bypass,
+            permission_profile,
+            workspace_owned,
+        } => {
+            let forward_env = forward_env.clone().unwrap_or_default();
+            let auth = crate::acp_worker::codex::resolve_codex_auth_config(
+                auth_mode.as_deref(),
+                inherit_user_config.unwrap_or(false),
+                base_url.clone(),
+                wire_api.clone(),
+                provider_key_ref.as_deref(),
+                &spec.secrets.provider_credentials,
+                &forward_env,
+            )?;
+            let state_dir = Some(crate::acp_worker::codex::resolve_codex_state_dir(
+                &spec.storage_dir,
+                &spec.identity.child_id,
+            ));
+            let resolve = match mode.as_deref().unwrap_or("exec") {
+                "exec" => crate::acp_worker::codex::resolve_codex_permission_config,
+                "app_server" => {
+                    crate::acp_worker::codex::resolve_codex_app_server_permission_config
+                }
+                other => {
+                    return Err(format!(
+                        "unknown Codex mode '{other}'; expected exec or app_server"
+                    ))
+                }
+            };
+            let permissions = resolve(
+                sandbox.as_deref(),
+                approval_policy.as_deref(),
+                network_access.unwrap_or(false),
+                allow_danger_bypass.unwrap_or(false),
+                permission_profile.clone(),
+                provisioned_permission.bypass_permissions(),
+                workspace_owned.unwrap_or(false),
+            )?
+            .with_provisioned_permission_resolution(
+                provisioned_permission,
+                spec.identity.child_id.clone(),
+            );
+            Arc::new(
+                CodexProfile::new(
+                    binary.clone(),
+                    model.clone(),
+                    spec.workspace.clone(),
+                    state_dir,
+                    forward_env,
+                    auth,
+                    permissions,
+                )
+                .await?,
+            )
+        }
+        ExecutorSpec::CliAdapter { .. } => {
+            return Err("cli_adapter executor is not implemented yet".to_string());
+        }
+    })
+}
+
 /// How long a finished actor's isolated storage is retained for debugging
 /// before background GC removes it.
 const STORAGE_RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
@@ -199,132 +306,7 @@ pub async fn run() -> std::result::Result<(), String> {
     }
 
     // Stage 2: executor factory.
-    let executor: Arc<dyn ChildExecutor> = match &spec.executor {
-        ExecutorSpec::Echo => Arc::new(EchoExecutor),
-        ExecutorSpec::BambooRuntime => Arc::new(BambooRuntimeExecutor::build(&spec).await?),
-        ExecutorSpec::ClaudeCode {
-            binary,
-            model,
-            permission_mode,
-            inherit_user_config,
-            forward_env,
-        } => Arc::new(
-            ClaudeProfile::new(
-                binary.clone(),
-                model.clone(),
-                permission_mode.clone(),
-                spec.workspace.clone(),
-                Some(crate::acp_worker::resolve_claude_code_state_dir(
-                    &spec.storage_dir,
-                    &spec.identity.child_id,
-                )),
-                inherit_user_config.unwrap_or(false),
-                forward_env.clone().unwrap_or_default(),
-            )
-            .with_provisioned_permission_resolution(provisioned_permission)
-            .with_provisioned_tool_policy(
-                spec.disabled_tools.clone().unwrap_or_default(),
-                spec.capabilities.read_only_enforced(),
-            ),
-        ),
-        ExecutorSpec::Codex {
-            binary,
-            model,
-            mode,
-            sandbox,
-            inherit_user_config,
-            auth_mode,
-            base_url,
-            wire_api,
-            provider_key_ref,
-            forward_env,
-            approval_policy,
-            network_access,
-            allow_danger_bypass,
-            permission_profile,
-            workspace_owned,
-        } => {
-            let forward_env = forward_env.clone().unwrap_or_default();
-            let auth = crate::acp_worker::codex::resolve_codex_auth_config(
-                auth_mode.as_deref(),
-                inherit_user_config.unwrap_or(false),
-                base_url.clone(),
-                wire_api.clone(),
-                provider_key_ref.as_deref(),
-                &spec.secrets.provider_credentials,
-                &forward_env,
-            )?;
-            let state_dir = Some(crate::acp_worker::codex::resolve_codex_state_dir(
-                &spec.storage_dir,
-                &spec.identity.child_id,
-            ));
-            match mode.as_deref().unwrap_or("exec") {
-                "exec" => {
-                    let permissions = crate::acp_worker::codex::resolve_codex_permission_config(
-                        sandbox.as_deref(),
-                        approval_policy.as_deref(),
-                        network_access.unwrap_or(false),
-                        allow_danger_bypass.unwrap_or(false),
-                        permission_profile.clone(),
-                        provisioned_permission.bypass_permissions(),
-                        workspace_owned.unwrap_or(false),
-                    )?
-                    .with_provisioned_permission_resolution(
-                        provisioned_permission,
-                        spec.identity.child_id.clone(),
-                    );
-                    Arc::new(
-                        CodexProfile::new(
-                            binary.clone(),
-                            model.clone(),
-                            spec.workspace.clone(),
-                            state_dir,
-                            forward_env,
-                            auth,
-                            permissions,
-                        )
-                        .await?,
-                    )
-                }
-                "app_server" => {
-                    let permissions =
-                        crate::acp_worker::codex::resolve_codex_app_server_permission_config(
-                            sandbox.as_deref(),
-                            approval_policy.as_deref(),
-                            network_access.unwrap_or(false),
-                            allow_danger_bypass.unwrap_or(false),
-                            permission_profile.clone(),
-                            provisioned_permission.bypass_permissions(),
-                            workspace_owned.unwrap_or(false),
-                        )?
-                        .with_provisioned_permission_resolution(
-                            provisioned_permission,
-                            spec.identity.child_id.clone(),
-                        );
-                    Arc::new(
-                        CodexProfile::new(
-                            binary.clone(),
-                            model.clone(),
-                            spec.workspace.clone(),
-                            state_dir,
-                            forward_env,
-                            auth,
-                            permissions,
-                        )
-                        .await?,
-                    )
-                }
-                other => {
-                    return Err(format!(
-                        "unknown Codex mode '{other}'; expected exec or app_server"
-                    ))
-                }
-            }
-        }
-        ExecutorSpec::CliAdapter { .. } => {
-            return Err("cli_adapter executor is not implemented yet".to_string());
-        }
-    };
+    let executor = build_provisioned_executor(&spec, provisioned_permission).await?;
 
     // Stage 3a (unified transport): if a mailbox bus is provisioned, dial it and
     // serve the executor over it — the worker is addressed by mailbox id, no
@@ -5432,6 +5414,40 @@ mod tests {
             model: m.into(),
         });
         s
+    }
+
+    #[tokio::test]
+    async fn provisioned_executor_checks_codex_modes_and_rejects_local_cli_adapters() {
+        let mut spec = spec_with("openai", "fixture", None);
+        let permission = spec.capabilities.permission_resolution().unwrap();
+        for (mode, approval, expected) in [
+            (None, "on-request", "non-interactive exec"),
+            (Some("exec"), "on-request", "non-interactive exec"),
+            (Some("app_server"), "never", "incompatible"),
+            (Some("invalid"), "never", "unknown Codex mode"),
+        ] {
+            spec.executor = serde_json::from_value(serde_json::json!({
+                "kind": "codex", "auth_mode": "inherit",
+                "mode": mode, "approval_policy": approval,
+            }))
+            .unwrap();
+            let error = build_provisioned_executor(&spec, permission)
+                .await
+                .err()
+                .expect("invalid mode or policy must fail during setup");
+            assert!(error.contains(expected), "{error}");
+        }
+        spec.executor = ExecutorSpec::CliAdapter {
+            command: "unused".into(),
+            args: vec![],
+        };
+        assert_eq!(
+            build_provisioned_executor(&spec, permission)
+                .await
+                .err()
+                .as_deref(),
+            Some("cli_adapter executor is not implemented yet")
+        );
     }
 
     #[tokio::test]
