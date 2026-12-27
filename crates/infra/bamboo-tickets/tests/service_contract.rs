@@ -381,6 +381,27 @@ fn oversized_answers_leave_requests_open_and_allow_bounded_resume() {
     }
 }
 
+fn submit_stopped_work(service: &TicketService, work: &str, label: &str) -> String {
+    let (id, worker) = start(service, work, &format!("{label}-start"));
+    let submission = submit(service, &id, &worker, &format!("{label}-submit"));
+    confirm_submission_stopped(service, &submission);
+    submission
+}
+
+fn complete_work(service: &TicketService, work: &str, label: &str) {
+    let submission_id = submit_stopped_work(service, work, label);
+    execute(
+        service,
+        &user(),
+        &format!("{label}-accept"),
+        vec![Operation::Accept {
+            work_id: work.into(),
+            submission_id,
+            evidence: vec!["reviewed".into()],
+        }],
+    );
+}
+
 #[test]
 fn revoking_accepted_input_cancels_active_dependents_without_releasing_stop_proof() {
     for mode in ["reopen", "cancel", "steer"] {
@@ -388,19 +409,7 @@ fn revoking_accepted_input_cancels_active_dependents_without_releasing_stop_proo
         let service = TicketService::open(dir.path(), binding()).unwrap();
         let upstream = create(&service, "upstream", BTreeSet::new());
         let dependent = create(&service, "dependent", BTreeSet::from([upstream.clone()]));
-        let (id, worker) = start(&service, &upstream, "upstream-start");
-        let submission = submit(&service, &id, &worker, "upstream-submit");
-        confirm_submission_stopped(&service, &submission);
-        execute(
-            &service,
-            &user(),
-            "upstream-accept",
-            vec![Operation::Accept {
-                work_id: upstream.clone(),
-                submission_id: submission,
-                evidence: vec!["reviewed".into()],
-            }],
-        );
+        complete_work(&service, &upstream, "upstream");
         let (id, worker) = start(&service, &dependent, "dependent-start");
         let operation = match mode {
             "reopen" => Operation::Reopen {
@@ -430,6 +439,111 @@ fn revoking_accepted_input_cancels_active_dependents_without_releasing_stop_proo
         );
         assert!(service.authorize_tool(&worker, "Task").is_err());
     }
+}
+
+fn replace_rejected_input(service: &TicketService) -> (String, String, String) {
+    let old = create(service, "old", BTreeSet::new());
+    let new = create(service, "new", BTreeSet::new());
+    complete_work(service, &old, "old");
+    complete_work(service, &new, "new");
+    let work = create(service, "delivery", BTreeSet::from([old.clone()]));
+    let submission_id = submit_stopped_work(service, &work, "original");
+    execute(
+        service,
+        &user(),
+        "switch",
+        vec![
+            Operation::Reject {
+                work_id: work.clone(),
+                submission_id,
+                reason: "Use the replacement input".into(),
+            },
+            Operation::SetDependencies {
+                work_id: work.clone(),
+                depends_on: BTreeSet::from([new.clone()]),
+            },
+        ],
+    );
+    (old, new, work)
+}
+
+#[test]
+fn replanned_work_keeps_running_when_the_old_input_reopens() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = TicketService::open(dir.path(), binding()).unwrap();
+    let (old, new, work) = replace_rejected_input(&service);
+    let (id, worker) = start(&service, &work, "replacement");
+    execute(
+        &service,
+        &user(),
+        "reopen",
+        vec![Operation::Reopen { work_id: old }],
+    );
+    let board = service.published().unwrap().1;
+    assert_eq!(board.assignments[&id].state, AssignmentState::Running);
+    assert_eq!(board.assignments[&id].dependency_inputs[0].work_id, new);
+    service.authorize_tool(&worker, "Task").unwrap();
+}
+
+#[test]
+fn replanned_delivery_only_propagates_revocation_from_the_current_input_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = TicketService::open(dir.path(), binding()).unwrap();
+    let (old, new, work) = replace_rejected_input(&service);
+    complete_work(&service, &work, "replacement");
+    drop(service);
+    let service = TicketService::open(dir.path(), binding()).unwrap();
+    let downstream = create(&service, "downstream", BTreeSet::from([work.clone()]));
+    let (id, _) = start(&service, &downstream, "downstream");
+    execute(
+        &service,
+        &user(),
+        "cancel-old",
+        vec![Operation::Cancel { work_id: old }],
+    );
+    let board = service.published().unwrap().1;
+    assert!(board.objective_complete(&work));
+    assert_eq!(board.assignments[&id].state, AssignmentState::Running);
+
+    execute(
+        &service,
+        &user(),
+        "cancel-new",
+        vec![Operation::Cancel { work_id: new }],
+    );
+    let board = service.published().unwrap().1;
+    assert!(board.tickets[&work].accepted_submission.is_none());
+    assert_eq!(board.tickets[&work].state, WorkState::Blocked);
+    assert_eq!(board.tickets[&downstream].state, WorkState::Blocked);
+    assert_eq!(board.assignments[&id].state, AssignmentState::Cancelling);
+}
+
+#[test]
+fn replanned_work_must_consume_a_readded_input_before_revocation_can_block_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = TicketService::open(dir.path(), binding()).unwrap();
+    let (old, _, work) = replace_rejected_input(&service);
+    execute(
+        &service,
+        &user(),
+        "readd",
+        vec![Operation::SetDependencies {
+            work_id: work.clone(),
+            depends_on: BTreeSet::from([old.clone()]),
+        }],
+    );
+    execute(
+        &service,
+        &user(),
+        "update-old",
+        vec![Operation::UpdateContract {
+            work_id: old,
+            contract: contract("changed"),
+        }],
+    );
+    let board = service.published().unwrap().1;
+    assert_eq!(board.tickets[&work].state, WorkState::Ready);
+    assert!(!board.dependencies_ready(&board.tickets[&work]));
 }
 
 #[test]

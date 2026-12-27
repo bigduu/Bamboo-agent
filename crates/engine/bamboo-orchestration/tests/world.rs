@@ -39,6 +39,64 @@ fn board() -> Snapshot {
 }
 
 #[test]
+fn manager_review_follows_consumed_inputs_and_accepted_parents() {
+    use bamboo_orchestration::ticket_actions::{Action, Context};
+    use bamboo_tickets::{AssignmentState, WorkState};
+
+    let mut board = board();
+    board.tickets.get_mut("a").unwrap().state = WorkState::Cancelled;
+    let blocker = |board: &Snapshot| {
+        Context {
+            board,
+            ticket: &board.tickets["a"],
+            manager: true,
+            mutation: true,
+            dispatch: false,
+        }
+        .decision(Action::Reopen)
+        .blocker
+    };
+    let review = Some("supervisor_must_review_dependents");
+    assert_eq!(blocker(&board), None);
+    let b = board.tickets.get_mut("b").unwrap();
+    b.state = WorkState::Blocked;
+    b.generation = 1;
+    b.active_assignment = Some("attempt".into());
+    board.assignments.insert(
+        "attempt".into(),
+        serde_json::from_value(json!({
+            "id":"attempt", "work_id":"b", "generation":1, "contract_revision":1,
+            "authority_epoch":1, "record_revision":1, "state":"cancelling",
+            "dispatch_key":"key", "process_stopped":false, "updated_seq":1,
+            "dependency_inputs":[{"work_id":"a", "submission_id":"source",
+                "contract_revision":1, "artifact_hashes":[]}],
+            "plan":{"plan_revision":0,"steps":[]}, "allowed_tools":["Task"], "effects":{}
+        }))
+        .unwrap(),
+    );
+    assert_eq!(blocker(&board), review);
+    // Editing the contract does not release an attached process.
+    board.tickets.get_mut("b").unwrap().contract_revision += 1;
+    assert_eq!(blocker(&board), review);
+    let attempt = board.assignments.get_mut("attempt").unwrap();
+    attempt.process_stopped = true;
+    attempt.state = AssignmentState::Cancelled;
+    let b = board.tickets.get_mut("b").unwrap();
+    b.active_assignment = None;
+    b.state = WorkState::Ready;
+    b.depends_on.clear();
+    b.contract_revision += 1;
+    assert_eq!(blocker(&board), None);
+
+    let mut incomplete = board.clone();
+    incomplete.tickets.remove("b");
+    assert_eq!(blocker(&incomplete), review);
+    board.tickets.get_mut("a").unwrap().parent = Some("goal".into());
+    board.tickets.get_mut("goal").unwrap().state = WorkState::Accepted;
+    assert_eq!(blocker(&board), review);
+}
+
+#[test]
 fn global_objective_and_focus_keep_cross_project_dependencies_without_transcripts() {
     let board = board();
     let roots = project("head", &board, &WorldRequest::default()).unwrap();
