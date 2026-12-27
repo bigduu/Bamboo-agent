@@ -27,3 +27,16 @@ pub(super) fn resolve_model(mapping: &AnthropicModelMapping, model: &str) -> Mod
     }
     resolution
 }
+
+#[test]
+fn keyword_priority_precedes_mapping_availability_and_position() {
+    let mut mapping = AnthropicModelMapping::default();
+    mapping.mappings.insert("haiku".into(), "light".into());
+    mapping.mappings.insert("sonnet".into(), "standard".into());
+
+    for (name, expected) in [("haiku-SONNET", "standard"), ("sonnet-Opus", "")] {
+        let resolution = resolve_model(&mapping, name);
+        assert_eq!(resolution.response_model, name);
+        assert_eq!(resolution.mapped_model, expected);
+    }
+}
