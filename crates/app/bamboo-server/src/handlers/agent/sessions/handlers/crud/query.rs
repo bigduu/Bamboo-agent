@@ -7,7 +7,9 @@ use bamboo_storage::SessionIndexEntry;
 
 use crate::app_state::AppState;
 use crate::error::AppError;
-use crate::handlers::agent::{local_chat, running_session_ids, sessions::PROJECT_CATEGORY_LIST_FEATURE};
+use crate::handlers::agent::{
+    local_chat, running_session_ids, sessions::PROJECT_CATEGORY_LIST_FEATURE,
+};
 
 use super::super::super::types::{
     GetSessionResponse, ListSessionsQuery, ListSessionsResponse, SessionActiveWorkflow,
