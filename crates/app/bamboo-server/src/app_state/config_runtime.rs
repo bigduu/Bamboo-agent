@@ -8162,7 +8162,7 @@ for line in sys.stdin:
         let initial = bamboo_config::ConfigFacade::open_or_migrate(dir.path())
             .unwrap()
             .effective_config();
-        let port = initial.server.port;
+        let workers = initial.server.workers;
         let mut state =
             AppState::new_with_provider(dir.path().to_owned(), initial, Arc::new(WorkingProvider))
                 .await
@@ -8173,7 +8173,7 @@ for line in sys.stdin:
         let (published, revision, _, section) = state
             .update_notification_credentials(0, BTreeSet::new(), false, move |candidate| {
                 candidate.notifications.ntfy.topic = "committed".into();
-                candidate.server.port = port.wrapping_add(1);
+                candidate.server.workers = workers + 1;
                 Ok(())
             })
             .await
@@ -8181,10 +8181,10 @@ for line in sys.stdin:
         assert_eq!(revision, 1);
         assert!(section.is_none());
         assert_eq!(published.notifications.ntfy.topic, "committed");
-        assert_eq!(published.server.port, port);
+        assert_eq!(published.server.workers, workers);
         let live = state.config.read().await;
         assert_eq!(live.notifications.ntfy.topic, "committed");
-        assert_eq!(live.server.port, port);
+        assert_eq!(live.server.workers, workers);
     }
 
     #[tokio::test]
