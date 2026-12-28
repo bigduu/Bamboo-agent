@@ -3091,7 +3091,15 @@ impl AppState {
         &self,
         id: SectionId,
     ) -> Result<bamboo_config::SectionEnvelope<Value>, ConfigSectionMutationError> {
-        let _io = self.config_io_lock.lock().await;
+        let io = self.config_io_lock.clone().lock_owned().await;
+        self.refresh_for_edit_locked(id, &io).await
+    }
+
+    pub(crate) async fn refresh_for_edit_locked(
+        &self,
+        id: SectionId,
+        _io: &tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<bamboo_config::SectionEnvelope<Value>, ConfigSectionMutationError> {
         ensure_provider_mcp_migration_ready(&self.app_data_dir)
             .map_err(ConfigSectionMutationError::Store)?;
         let facade = self.config_facade.as_ref().ok_or_else(|| {
@@ -3160,17 +3168,6 @@ impl AppState {
         expected_revision: u64,
         candidate: Value,
     ) -> Result<bamboo_config::SectionEnvelope<Value>, ConfigSectionMutationError> {
-        if matches!(
-            id,
-            SectionId::Providers
-                | SectionId::Mcp
-                | SectionId::Credentials
-                | SectionId::ClusterFabric
-        ) {
-            return Err(ConfigSectionMutationError::Invalid(
-                "this section requires its dedicated endpoint".to_string(),
-            ));
-        }
         if matches!(id, SectionId::Core | SectionId::ModelPolicy) {
             return self
                 .put_dependent_ordinary_section(
@@ -3181,7 +3178,31 @@ impl AppState {
                 )
                 .await;
         }
-        let _io = self.config_io_lock.lock().await;
+        let io = self.config_io_lock.clone().lock_owned().await;
+        self.put_ordinary_section_locked(id, expected_revision, candidate, &io)
+            .await
+    }
+
+    pub(crate) async fn put_ordinary_section_locked(
+        &self,
+        id: SectionId,
+        expected_revision: u64,
+        candidate: Value,
+        _io: &tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<bamboo_config::SectionEnvelope<Value>, ConfigSectionMutationError> {
+        if matches!(
+            id,
+            SectionId::Core
+                | SectionId::ModelPolicy
+                | SectionId::Providers
+                | SectionId::Mcp
+                | SectionId::Credentials
+                | SectionId::ClusterFabric
+        ) {
+            return Err(ConfigSectionMutationError::Invalid(
+                "this section requires its dedicated endpoint".to_string(),
+            ));
+        }
         ensure_provider_mcp_migration_ready(&self.app_data_dir)
             .map_err(ConfigSectionMutationError::Store)?;
         let facade = self.config_facade.as_ref().ok_or_else(|| {
@@ -4069,7 +4090,7 @@ impl AppState {
 /// graph out of the handle so a Root executor cannot retain its own AppState.
 pub(crate) struct McpEditor {
     official_plugins: Arc<crate::handlers::agent::plugin::OfficialPlugins>,
-    config_io_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) config_io_lock: Arc<tokio::sync::Mutex<()>>,
     app_data_dir: PathBuf,
     config_facade: Option<Arc<bamboo_config::ConfigFacade>>,
     pub(crate) config: Arc<tokio::sync::RwLock<Config>>,
