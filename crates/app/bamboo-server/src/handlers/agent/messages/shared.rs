@@ -1,41 +1,73 @@
-use actix_web::{web, HttpResponse, Result};
+use actix_web::{HttpResponse, Result};
 use chrono::Utc;
 
-use crate::app_state::{AgentStatus, AppState};
 use bamboo_agent_core::Session;
 
-pub(super) async fn ensure_session_not_running(
-    state: &web::Data<AppState>,
+use crate::app_state::{AgentStatus, AppState};
+use crate::error::{error_value, json_internal_server_error, ResponseResult};
+
+// Storage failures propagate to Actix. Missing and busy sessions return
+// an ordinary HTTP response with the session id.
+pub(super) async fn editable_session(
+    state: &AppState,
     session_id: &str,
-) -> Option<HttpResponse> {
-    let runners = state.agent_runners.read().await;
-    if let Some(runner) = runners.get(session_id) {
-        if matches!(runner.status, AgentStatus::Running) {
-            return Some(HttpResponse::Conflict().json(serde_json::json!({
-                "error": crate::error::error_value("Session is currently running"),
+) -> Result<ResponseResult<Session>> {
+    let running = state
+        .agent_runners
+        .read()
+        .await
+        .get(session_id)
+        .is_some_and(|runner| matches!(runner.status, AgentStatus::Running));
+    if running {
+        return Ok(Err(HttpResponse::Conflict()
+            .json(serde_json::json!({
+                "error": error_value("Session is currently running"),
                 "session_id": session_id,
-            })));
-        }
+            }))
+            .into()));
     }
-
-    None
+    let session = state
+        .storage
+        .load_session(session_id)
+        .await
+        .map_err(|e| json_internal_server_error(format!("Failed to load session: {e}")))?;
+    Ok(session.ok_or_else(|| {
+        HttpResponse::NotFound()
+            .json(serde_json::json!({
+                "error": error_value("Session not found"),
+                "session_id": session_id,
+            }))
+            .into()
+    }))
 }
 
-pub(super) async fn load_session_or_404(
-    state: &web::Data<AppState>,
+pub(super) fn missing_message(session_id: &str, message_id: &str) -> HttpResponse {
+    HttpResponse::NotFound().json(serde_json::json!({
+        "error": error_value("Message not found"),
+        "session_id": session_id,
+        "message_id": message_id,
+    }))
+}
+
+pub(super) async fn commit_message_change(
+    state: &AppState,
     session_id: &str,
-) -> Result<Option<Session>> {
-    state.storage.load_session(session_id).await.map_err(|e| {
-        crate::error::json_internal_server_error(format!("Failed to load session: {e}"))
-    })
-}
-
-pub(super) fn clear_derived_context_state(session: &mut Session) {
+    message_id: &str,
+    mut session: Session,
+) -> Result<HttpResponse> {
     session.clear_derived_context_state();
+    let count = session.messages.len();
+    save_and_cache_session(state, session_id, session).await?;
+    Ok(HttpResponse::Ok().json(serde_json::json!({
+        "success": true,
+        "session_id": session_id,
+        "message_id": message_id,
+        "message_count": count,
+    })))
 }
 
 pub(super) async fn save_and_cache_session(
-    state: &web::Data<AppState>,
+    state: &AppState,
     session_id: &str,
     mut session: Session,
 ) -> Result<()> {
@@ -44,9 +76,7 @@ pub(super) async fn save_and_cache_session(
         .persistence
         .merge_save_runtime(&mut session)
         .await
-        .map_err(|e| {
-            crate::error::json_internal_server_error(format!("Failed to save session: {e}"))
-        })?;
+        .map_err(|e| json_internal_server_error(format!("Failed to save session: {e}")))?;
 
     state.sessions.insert(
         session_id.to_string(),
