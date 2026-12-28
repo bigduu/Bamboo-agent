@@ -164,11 +164,11 @@ impl BambooServer {
 
     /// Run the HTTP server until shutdown, using TLS when configured.
     /// Only `127.0.0.1` without an explicit static directory uses desktop mode.
-    pub async fn start(self) -> Result<()> {
+    pub async fn start(mut self) -> Result<()> {
         bamboo_config::paths::init_bamboo_dir(self.data_dir.clone());
 
-        let config = &self.config.server;
-        let tls = config.tls.clone();
+        let config = &mut self.config.server;
+        let tls = config.tls.take();
         let result = if config.static_dir.is_none() && config.bind == "127.0.0.1" {
             server::run_with_tls(self.data_dir, config.port, tls).await
         } else {
@@ -176,7 +176,7 @@ impl BambooServer {
                 self.data_dir,
                 config.port,
                 &config.bind,
-                config.static_dir.clone(),
+                config.static_dir.take(),
                 tls,
             )
             .await
