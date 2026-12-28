@@ -15,9 +15,6 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
-- Scoped worker pools support per-machine permission modes, atomic slot
-  selection across concurrent parents and bounded retries before reservation.
-
 - Use the default Supervisor conversation as Personal Bot to check a personal
   agenda, track replies you are waiting for and manage one-off to-dos and
   reminders. Existing conversations keep their history and title (#5129).
@@ -31,6 +28,9 @@ the SemVer sections below are retained for the historical `0.x` releases.
 - Queue a reviewed feature head for a normal dev merge and verify its release source on each dev push.
 
 - Publish scope-specific Ledger creation, update, and cancellation notices through the account stream (#3579).
+
+- Scoped worker pools support per-machine permission modes, atomic slot
+  selection across concurrent parents and bounded retries before reservation (#5253).
 
 ### Changed
 
