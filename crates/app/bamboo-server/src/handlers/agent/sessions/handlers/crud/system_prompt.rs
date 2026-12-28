@@ -4,12 +4,6 @@ use crate::app_state::AppState;
 
 use super::super::super::types::SessionSystemPromptResponse;
 
-fn project_snapshot_error(
-    error: bamboo_engine::project_context::ProjectContextError,
-) -> HttpResponse {
-    crate::project_context::project_context_error_response(error)
-}
-
 /// `GET /api/v1/sessions/{session_id}/system-prompt`
 pub async fn get_system_prompt_snapshot(
     state: web::Data<AppState>,
@@ -48,7 +42,9 @@ pub async fn get_system_prompt_snapshot(
         .refresh_session_prompt_read_only(&mut session)
         .await
     {
-        return Ok(project_snapshot_error(error));
+        return Ok(crate::project_context::project_context_error_response(
+            error,
+        ));
     }
 
     let default_prompt =
