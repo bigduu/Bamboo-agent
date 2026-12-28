@@ -11,6 +11,7 @@ use crate::handlers::agent::plugin::HeadlessDiscovery;
 use crate::tool_event_router::{CombinedToolEventPublisher, ToolEventRouter};
 use crate::tools::OptionalSubagentModelResolver;
 use bamboo_agent_core::storage::Storage;
+use bamboo_agent_core::workspace_state;
 use bamboo_llm::ProviderRegistry;
 #[cfg(not(test))]
 use bamboo_memory::memory_store::{resolve_jiandu_data_root, BAMBOO_JIANDU_DATA_DIR_ENV};
@@ -710,11 +711,10 @@ impl AppState {
         // resolver is called from sync code); on write-lock contention it
         // returns the last successful value rather than transiently falling
         // back to another source.
-        let live_default_workspace: Arc<dyn Fn() -> Option<PathBuf> + Send + Sync> = {
+        let live_default_workspace = {
             let config_for_workspace = config.clone();
-            let last_known: Arc<std::sync::Mutex<Option<PathBuf>>> =
-                Arc::new(std::sync::Mutex::new(None));
-            Arc::new(move || match config_for_workspace.try_read() {
+            let last_known = Arc::new(std::sync::Mutex::new(None));
+            move || match config_for_workspace.try_read() {
                 Ok(cfg) => {
                     let path = cfg.get_default_work_area_path();
                     if let Ok(mut cache) = last_known.lock() {
@@ -723,44 +723,28 @@ impl AppState {
                     path
                 }
                 Err(_) => last_known.lock().ok().and_then(|cache| cache.clone()),
-            })
+            }
         };
 
         // Issue #217: the root provider re-reads operator env policy on every
         // call. Its no-override fallback is this AppState's own data directory,
         // not the unrelated process-global bamboo_dir that another test state
         // may have registered first.
-        let live_workspace_root: Arc<
-            dyn Fn() -> bamboo_agent_core::workspace_state::WorkspaceRootConfig + Send + Sync,
-        > = {
+        let live_workspace_root = {
             let app_data_dir = data_dir.clone();
-            Arc::new(
-                move || bamboo_agent_core::workspace_state::WorkspaceRootConfig {
-                    root: bamboo_config::paths::resolve_workspace_root_in(&app_data_dir),
-                    confine: bamboo_config::paths::workspace_confinement_enforced(),
-                },
-            )
+            move || workspace_state::WorkspaceRootConfig {
+                root: bamboo_config::paths::resolve_workspace_root_in(&app_data_dir),
+                confine: bamboo_config::paths::workspace_confinement_enforced(),
+            }
         };
 
-        let workspace_resolver = bamboo_agent_core::workspace_state::WorkspaceResolver::new(
-            {
-                let provider = live_default_workspace.clone();
-                move || provider()
-            },
-            {
-                let provider = live_workspace_root.clone();
-                move || provider()
-            },
+        let workspace_resolver = workspace_state::WorkspaceResolver::new(
+            live_default_workspace.clone(),
+            live_workspace_root.clone(),
         );
 
-        bamboo_agent_core::workspace_state::set_default_workspace_provider(Box::new({
-            let provider = live_default_workspace;
-            move || provider()
-        }));
-        bamboo_agent_core::workspace_state::set_workspace_root_provider(Box::new({
-            let provider = live_workspace_root;
-            move || provider()
-        }));
+        workspace_state::set_default_workspace_provider(Box::new(live_default_workspace));
+        workspace_state::set_workspace_root_provider(Box::new(live_workspace_root));
 
         let (permission_checker, permission_section) =
             load_permission_checker(&bamboo_home_dir).await?;
