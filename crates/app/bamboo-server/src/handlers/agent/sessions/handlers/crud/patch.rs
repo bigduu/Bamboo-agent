@@ -1,17 +1,14 @@
 use actix_web::{web, HttpRequest, HttpResponse, Result};
 
-use crate::app_state::ticket_application::project_manager::manager_matches;
+use super::super::super::types::{PatchSessionRequest, SessionPatchBody};
+use super::query::get_session;
+use super::running::is_session_running;
 use crate::app_state::AppState;
 use bamboo_engine::model_config_helper::normalize_gold_config_json;
 use bamboo_engine::session_app::metadata::{MetadataChange, MetadataError, SessionMetadataService};
-use bamboo_engine::session_app::provider_model::{
-    derive_model_ref, persist_legacy_model_provider, persist_model_ref,
-};
 
-use super::super::super::types::SessionPatchBody;
-use super::query::get_session;
-use super::running::is_session_running;
-use crate::permission_audit::record_bamboo_runtime_permission_transition_metadata;
+mod profile;
+mod scope;
 
 #[cfg(test)]
 mod category_tests;
@@ -99,23 +96,6 @@ fn metadata_revision_exhausted(session_id: &str) -> HttpResponse {
     }))
 }
 
-enum ConfigPatchError {
-    StaleVersion(u64),
-    RevisionExhausted,
-    InvalidModel(String),
-    ActiveUltra,
-    PermissionScopeChanged,
-    PermissionAudit(bamboo_domain::PermissionAuditRevisionExhausted),
-}
-
-fn project_context_error_response(
-    error: bamboo_engine::project_context::ProjectContextError,
-) -> HttpResponse {
-    crate::project_context::project_context_error_with_log(error, |error| {
-        tracing::error!(%error, "failed to resolve Project context for reassignment");
-    })
-}
-
 // Carry the caller's revision through a mixed PATCH. Omitting If-Match stays
 // unconditional, and an idempotent edit must not consume another writer's revision.
 fn next_metadata_version<T>(expected: Option<u64>, change: MetadataChange<T>) -> Option<u64> {
@@ -136,12 +116,35 @@ fn published_metadata_error(session_id: &str, error: MetadataError) -> Result<Ht
     }
 }
 
+fn missing_session(id: &str) -> HttpResponse {
+    HttpResponse::NotFound().json(serde_json::json!({
+        "error": crate::error::error_value("Session not found"),
+        "session_id": id
+    }))
+}
+
+// Both writers must reload under their own lock. A previous field's
+// cached snapshot may already be out of date when the lock is acquired.
+async fn load_for_patch(
+    state: &AppState,
+    session_id: &str,
+    operation: &str,
+) -> Result<Option<bamboo_domain::Session>> {
+    state
+        .persistence
+        .storage()
+        .load_session(session_id)
+        .await
+        .map_err(|error| {
+            crate::error::json_internal_server_error(format!(
+                "Failed to load session for {operation} update: {error}"
+            ))
+        })
+}
+
 fn metadata_patch_error(session_id: &str, error: MetadataError) -> Result<HttpResponse> {
     match error {
-        MetadataError::NotFound(id) => Ok(HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Session not found"),
-            "session_id": id
-        }))),
+        MetadataError::NotFound(id) => Ok(missing_session(&id)),
         MetadataError::VersionConflict { current, .. } => {
             Ok(precondition_failed(session_id, current))
         }
@@ -245,7 +248,7 @@ pub async fn patch_session(
     // cache/index/prompt/event sequence is serialized by the session lock, so
     // a combined request cannot persist either half before both validate.
     if req.project_id.is_some() || req.workspace_path.is_some() {
-        let Some(expected_version) = precondition else {
+        let Some(expected_version) = precondition.as_mut() else {
             return Ok(HttpResponse::build(
                 actix_web::http::StatusCode::PRECONDITION_REQUIRED,
             )
@@ -256,281 +259,8 @@ pub async fn patch_session(
                 "session_id": session_id,
             })));
         };
-        let guard = state.persistence.acquire_lock(&session_id).await;
-        if is_session_running(&state, &session_id).await
-            || state.workflow_runs.scope_change_is_blocked(&session_id)
-            || crate::handlers::agent::events::execute_startup_is_in_flight(
-                state.as_ref(),
-                &session_id,
-            )
-        {
-            return Ok(HttpResponse::Conflict().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "session_project_running_conflict",
-                    "message": "A running or starting session cannot change Project or Workspace"
-                },
-                "session_id": session_id,
-            })));
-        }
-        let Some(mut session) = state
-            .persistence
-            .storage()
-            .load_session(&session_id)
-            .await
-            .map_err(|error| {
-                crate::error::json_internal_server_error(format!(
-                    "Failed to load session for Project/Workspace update: {error}"
-                ))
-            })?
-        else {
-            return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                "error": crate::error::error_value("Session not found"),
-                "session_id": session_id,
-            })));
-        };
-
-        if session.metadata_version != expected_version {
-            return Ok(precondition_failed(&session_id, session.metadata_version));
-        }
-
-        let current_raw = session.project_id_meta();
-        let current_project =
-            match bamboo_engine::project_context::ProjectContextResolver::session_project_identity(
-                &session,
-            ) {
-                bamboo_engine::project_context::SessionProjectIdentity::Assigned(project_id) => {
-                    Some(project_id)
-                }
-                bamboo_engine::project_context::SessionProjectIdentity::Unassigned => None,
-                bamboo_engine::project_context::SessionProjectIdentity::Invalid {
-                    raw,
-                    message,
-                } if req.project_id.is_none() => {
-                    let error =
-                        bamboo_engine::project_context::ProjectContextError::InvalidProjectIdentity {
-                        raw,
-                        message,
-                    };
-                    return Ok(project_context_error_response(error));
-                }
-                // An explicit reassignment (including `null`) is the recovery path
-                // for malformed legacy membership.
-                bamboo_engine::project_context::SessionProjectIdentity::Invalid { .. } => None,
-            };
-        let target = match req.project_id.as_ref() {
-            Some(Some(raw)) => {
-                let trimmed = raw.trim();
-                if trimmed.is_empty() {
-                    return Ok(crate::error::json_error(
-                        actix_web::http::StatusCode::BAD_REQUEST,
-                        "project_id must be a non-empty opaque Project id or null",
-                    ));
-                }
-                let project_id = match trimmed.parse::<bamboo_domain::ProjectId>() {
-                    Ok(project_id) => project_id,
-                    Err(_) => {
-                        return Ok(crate::error::json_error(
-                            actix_web::http::StatusCode::BAD_REQUEST,
-                            "invalid Project id",
-                        ));
-                    }
-                };
-                let project = match state.project_store.get(&project_id) {
-                    Ok(project) => project,
-                    Err(bamboo_projects::ProjectStoreError::NotFound(_)) => {
-                        return Ok(crate::error::json_error(
-                            actix_web::http::StatusCode::NOT_FOUND,
-                            "target Project not found",
-                        ));
-                    }
-                    Err(error) => {
-                        return Err(crate::error::json_internal_server_error(format!(
-                            "Failed to validate target Project: {error}"
-                        )));
-                    }
-                };
-                if project.status != bamboo_domain::ProjectStatus::Active {
-                    return Ok(HttpResponse::Conflict().json(serde_json::json!({
-                        "error": {
-                            "type": "api_error",
-                            "code": "project_archived",
-                            "message": "Sessions can only be assigned to an active Project"
-                        },
-                        "project_id": project_id,
-                    })));
-                }
-                Some(project_id)
-            }
-            Some(None) => None,
-            None => current_project.clone(),
-        };
-        let membership_changed = match target.as_ref() {
-            Some(target) => current_project.as_ref() != Some(target),
-            None => current_raw.is_some(),
-        };
-        if let Some(current_project) = current_project.as_ref().filter(|_| membership_changed) {
-            match state.project_store.get(current_project) {
-                Ok(project) if manager_matches(&project, &session) => {
-                    return Ok(HttpResponse::Conflict().json(serde_json::json!({
-                        "error": {
-                            "type": "api_error",
-                            "code": "project_manager_membership_fixed",
-                            "message": "A Project Manager must stay in its Project"
-                        },
-                        "session_id": session_id,
-                        "project_id": current_project,
-                    })));
-                }
-                Ok(_) | Err(bamboo_projects::ProjectStoreError::NotFound(_)) => {}
-                Err(error) => {
-                    return Err(crate::error::json_internal_server_error(format!(
-                        "Failed to validate current Project: {error}"
-                    )));
-                }
-            }
-        }
-
-        let current_workspace = session.workspace_path_meta();
-        let current_workspace_source = session
-            .metadata
-            .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
-            .cloned();
-        let mut selected_project_default = false;
-        let final_workspace = if let Some(requested_workspace) = req.workspace_path.as_deref() {
-            match crate::project_context::validate_explicit_session_workspace_with_resolver(
-                &state.project_store,
-                target.as_ref(),
-                requested_workspace,
-                &state.workspace_resolver,
-            ) {
-                Ok(workspace) => Some(workspace),
-                Err(error) => {
-                    return Ok(crate::project_context::session_workspace_error_response(
-                        error,
-                    ));
-                }
-            }
-        } else {
-            let workspace_for_validation = (current_workspace_source.as_deref()
-                != Some(bamboo_engine::project_context::WorkspaceSource::ProjectDefault.as_str()))
-            .then_some(current_workspace.as_deref())
-            .flatten();
-            selected_project_default = target.is_some() && workspace_for_validation.is_none();
-            match crate::project_context::validate_workspace_assignment_with_resolver(
-                &state.project_store,
-                target.as_ref(),
-                workspace_for_validation,
-                &state.workspace_resolver,
-            ) {
-                Ok(workspace) => workspace,
-                Err(error) => return error.into_session_response(),
-            }
-        };
-        let final_workspace_display = final_workspace
-            .as_deref()
-            .map(bamboo_config::paths::path_to_display_string);
-        let workspace_changed = req.workspace_path.is_some()
-            && (current_workspace.as_deref() != final_workspace_display.as_deref()
-                || (target.is_some()
-                    && current_workspace_source.as_deref()
-                        != Some(
-                            bamboo_engine::project_context::WorkspaceSource::Explicit.as_str(),
-                        )));
-        if membership_changed || workspace_changed {
-            let Some(next_version) = session.metadata_version.checked_add(1) else {
-                return Ok(metadata_revision_exhausted(&session_id));
-            };
-            match target.as_ref() {
-                Some(project_id) if membership_changed => {
-                    session.set_project_id_meta(project_id.to_string())
-                }
-                None if membership_changed => session.clear_project_id_meta(),
-                _ => {}
-            }
-            if let Some(workspace) = final_workspace_display.as_deref() {
-                session.set_workspace_path_meta(workspace);
-                if req.workspace_path.is_some() {
-                    session.metadata.insert(
-                        bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY.to_string(),
-                        bamboo_engine::project_context::WorkspaceSource::Explicit
-                            .as_str()
-                            .to_string(),
-                    );
-                } else if target.is_some() && selected_project_default {
-                    session.metadata.insert(
-                        bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY.to_string(),
-                        bamboo_engine::project_context::WorkspaceSource::ProjectDefault
-                            .as_str()
-                            .to_string(),
-                    );
-                }
-            }
-            session.metadata_version = next_version;
-            session.updated_at = chrono::Utc::now();
-            let workflow_scope_changed = membership_changed
-                || current_workspace.as_deref() != final_workspace_display.as_deref();
-            if workflow_scope_changed {
-                bamboo_engine::session_app::chat::clear_workflow_authority_for_resource_scope_change(
-                    &mut session,
-                );
-            }
-
-            // Resolve and replace the stable Project/Workspace markers through
-            // the single engine resolver seam. Validation never mutates Project
-            // workspace bindings.
-            if let Err(error) = state
-                .project_context_resolver
-                .refresh_session_prompt_read_only(&mut session)
-                .await
-            {
-                return Ok(project_context_error_response(error));
-            }
-
-            #[cfg(test)]
-            patch_test_hooks::pause_after_authoritative_fields(&format!(
-                "project-save:{session_id}"
-            ))
-            .await;
-
-            // Carry the actual committed version to later fields. A no-op
-            // leaves the already validated request precondition unchanged.
-            precondition = Some(
-                match tokio::spawn(publish_session_scope(
-                    state.clone(),
-                    session_id.clone(),
-                    session,
-                    workflow_scope_changed,
-                    guard,
-                ))
-                .await
-                {
-                    Ok(Ok(version)) => version,
-                    Ok(Err(error)) => {
-                        if error.get_ref().is_some_and(|cause| {
-                            cause.is::<bamboo_domain::SessionAuthorityConflict>()
-                        }) {
-                            return Ok(HttpResponse::Conflict().json(serde_json::json!({
-                        "error": {
-                            "type": "api_error",
-                            "code": "session_authority_conflict",
-                            "message": "Session context changed; reload before updating Project or Workspace"
-                        },
-                        "session_id": session_id,
-                    })));
-                        }
-                        return Err(crate::error::json_internal_server_error(format!(
-                            "Failed to save Project/Workspace update: {error}"
-                        )));
-                    }
-                    Err(error) => {
-                        tracing::error!(%error, "Project/Workspace commit task failed");
-                        return Err(crate::error::json_internal_server_error(
-                            "Failed to commit Project/Workspace update",
-                        ));
-                    }
-                },
-            );
+        if let Some(response) = scope::apply(&state, &session_id, &req, expected_version).await? {
+            return Ok(response);
         }
     }
 
@@ -552,14 +282,9 @@ pub async fn patch_session(
         }
     }
 
-    if req.gold_config.is_some() {
-        let gold_config_json = match req
-            .gold_config
-            .as_ref()
-            .map(normalize_gold_config_json)
-            .transpose()
-        {
-            Ok(value) => value,
+    if let Some(config) = req.gold_config.as_ref() {
+        let gold_config_json = match normalize_gold_config_json(config) {
+            Ok(value) => Some(value),
             Err(error) => {
                 return Ok(HttpResponse::BadRequest().json(serde_json::json!({
                     "error": crate::error::error_value("Invalid gold_config"),
@@ -580,357 +305,20 @@ pub async fn patch_session(
         }
     }
 
-    let selects_model = req.model_ref.is_some() || req.provider.is_some() || req.model.is_some();
-    let edits_reasoning =
-        req.reasoning_effort.is_some() || req.clear_reasoning_effort == Some(true);
-    let edits_model_profile = selects_model || edits_reasoning;
-    if edits_model_profile || requested_permission_mode.is_some() {
-        let request_model_ref = derive_model_ref(
-            req.model_ref.as_ref(),
-            req.provider.as_deref(),
-            req.model.as_deref(),
-        );
-
-        // Every execution-profile/permission write honors an optional
-        // `If-Match`. The expected revision is the exact value produced by any
-        // preceding operations in this request, never a lock-free reload of
-        // whatever a third party may have committed in the gap.
-        #[cfg(test)]
-        let earlier_authoritative_field = req.project_id.is_some()
-            || req.workspace_path.is_some()
-            || req.title.is_some()
-            || req.pinned.is_some()
-            || req.gold_config.is_some();
-        let config_expected_version = precondition;
-
-        #[cfg(test)]
-        if req.permission_mode.is_some() && earlier_authoritative_field {
-            patch_test_hooks::pause_after_authoritative_fields(&session_id).await;
-        }
-
-        // Serialize local commits and cache publication. Model edits also reload
-        // under the physical writer lock to preserve concurrent runtime writes.
-        let guard = state.persistence.acquire_lock(&session_id).await;
-        let Some(mut session) = state
-            .persistence
-            .storage()
-            .load_session(&session_id)
-            .await
-            .map_err(|error| {
-                crate::error::json_internal_server_error(format!(
-                    "Failed to load session for config update: {error}"
-                ))
-            })?
-        else {
-            return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                "error": crate::error::error_value("Session not found"),
-                "session_id": session_id
-            })));
-        };
-        #[cfg(test)]
-        patch_test_hooks::pause_after_authoritative_fields(
-            &patch_test_hooks::execution_profile_key(&state.app_data_dir, &session_id),
-        )
-        .await;
-        let active_profile = edits_model_profile && is_session_running(&state, &session_id).await;
-        let active_model_config = if active_profile {
-            if !bamboo_engine::session_app::provider_model::supports_live_model_selection(&session)
-            {
-                return Ok(HttpResponse::Conflict().json(serde_json::json!({
-                    "error": crate::error::error_value("This running execution has a fixed model assignment"),
-                    "session_id": session_id,
-                })));
-            }
-            if selects_model {
-                Some(state.config.read().await.clone())
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let supervisor = session.supervisor_incarnation_id().is_some();
-        let edit = |session: &mut bamboo_domain::Session| {
-            if let Some(expected) = config_expected_version {
-                if session.metadata_version != expected {
-                    return Err(ConfigPatchError::StaleVersion(session.metadata_version));
-                }
-            }
-            if requested_permission_mode.is_some()
-                && req
-                    .expected_supervisor_dispatch_inheritance
-                    .is_some_and(|expected| {
-                        expected != session.supervisor_incarnation_id().is_some()
-                    })
-            {
-                return Err(ConfigPatchError::PermissionScopeChanged);
-            }
-
-            if active_profile && session.root_orchestration_only_enabled() && edits_reasoning {
-                return Err(ConfigPatchError::ActiveUltra);
-            }
-            let prev_model = session.model.clone();
-            let prev_model_ref = session.model_ref.clone();
-            let prev_provider = session.provider_name();
-            let prev_reasoning = session.reasoning_effort;
-
-            if let Some(model_ref) = request_model_ref.as_ref() {
-                persist_model_ref(session, model_ref);
-            } else {
-                persist_legacy_model_provider(
-                    session,
-                    req.model.as_deref(),
-                    req.provider.as_deref(),
-                );
-            }
-            if req.clear_reasoning_effort.unwrap_or(false) {
-                session.reasoning_effort = None;
-            } else if let Some(reasoning_effort) = req.reasoning_effort {
-                session.reasoning_effort = Some(reasoning_effort);
-            }
-
-            // First-class per-session permission behavior. The typed mode and
-            // legacy mirror are updated together so old clients remain
-            // conservative without gaining a way to select Auto.
-            let permission_transition = requested_permission_mode
-                .and_then(|mode| {
-                    let runtime = session
-                        .agent_runtime_state
-                        .get_or_insert_with(bamboo_domain::AgentRuntimeState::default);
-                    let previous = runtime.effective_permission_mode();
-                    runtime.set_permission_mode(mode);
-                    (previous != mode).then_some((previous, mode))
-                })
-                .map(|(previous, effective)| {
-                    (previous, effective, chrono::Utc::now().to_rfc3339())
-                });
-            if let Some((_, effective, transitioned_at)) = permission_transition.as_ref() {
-                let audit = if let Some(config) = state.permission_checker.permission_config() {
-                    record_bamboo_runtime_permission_transition_metadata(
-                        session,
-                        config.as_ref(),
-                        transitioned_at,
-                    )
-                } else {
-                    let resolution = bamboo_domain::resolve_permission_mode(
-                        *effective,
-                        bamboo_domain::PermissionMode::Default,
-                    );
-                    bamboo_domain::record_permission_audit(
-                        &mut session.metadata,
-                        &bamboo_domain::PermissionAuditSeed::bamboo_runtime(0, resolution),
-                        Some(transitioned_at),
-                    )
-                    .map(|_| ())
-                };
-                audit.map_err(ConfigPatchError::PermissionAudit)?;
-            }
-
-            let model_changed = session.model != prev_model
-                || session.model_ref != prev_model_ref
-                || session.provider_name() != prev_provider;
-            if model_changed {
-                if let Some(live) = active_model_config.as_ref() {
-                    let target = session.model_ref.clone().unwrap_or_else(|| {
-                        bamboo_domain::ProviderModelRef::new(
-                            session
-                                .provider_name()
-                                .unwrap_or_else(|| live.effective_default_provider().into()),
-                            &session.model,
-                        )
-                    });
-                    bamboo_engine::model_config_helper::try_resolve_primary_model(
-                        live,
-                        &state.provider_registry,
-                        &target,
-                    )
-                    .map_err(|error| ConfigPatchError::InvalidModel(error.to_string()))?;
-                }
-                if session.model != prev_model || session.provider_name() != prev_provider {
-                    session.clear_responses_continuation();
-                }
-            }
-            let reasoning_changed = session.reasoning_effort != prev_reasoning;
-            let config_changed =
-                model_changed || reasoning_changed || permission_transition.is_some();
-            if config_changed {
-                session.metadata_version = match session.metadata_version.checked_add(1) {
-                    Some(version) => version,
-                    None if !supervisor && !model_changed && !reasoning_changed => u64::MAX,
-                    None => return Err(ConfigPatchError::RevisionExhausted),
-                };
-            }
-            if model_changed || reasoning_changed {
-                session
-                    .advance_model_selection_revision()
-                    .ok_or(ConfigPatchError::RevisionExhausted)?;
-            }
-            session.updated_at = chrono::Utc::now();
-            Ok((model_changed, reasoning_changed, permission_transition))
-        };
-
-        let outcome = if supervisor || edits_model_profile {
-            match state
-                .session_store
-                .update_session_execution_profile(&session, edit)
-                .await
-            {
-                Ok(result) => result.map(|(committed, changes)| {
-                    session = committed;
-                    changes
-                }),
-                Err(error)
-                    if error.get_ref().is_some_and(|cause| {
-                        cause.is::<bamboo_domain::SessionAuthorityConflict>()
-                    }) =>
-                {
-                    return Ok(HttpResponse::Conflict().json(serde_json::json!({
-                        "error": crate::error::error_value(error.to_string()),
-                        "session_id": session_id,
-                    })));
-                }
-                Err(error) => {
-                    return Err(crate::error::json_internal_server_error(format!(
-                        "Failed to save session: {error}"
-                    )))
-                }
-            }
-        } else {
-            let result = edit(&mut session);
-            if result.is_ok() {
-                state
-                    .persistence
-                    .storage()
-                    .save_session(&session)
-                    .await
-                    .map_err(|error| {
-                        crate::error::json_internal_server_error(format!(
-                            "Failed to save session: {error}"
-                        ))
-                    })?;
-            }
-            result
-        };
-        let (model_changed, reasoning_changed, permission_transition) = match outcome {
-            Ok(changes) => changes,
-            Err(ConfigPatchError::StaleVersion(current)) => {
-                return Ok(precondition_failed(&session_id, current));
-            }
-            Err(ConfigPatchError::RevisionExhausted) => {
-                return Ok(metadata_revision_exhausted(&session_id));
-            }
-            Err(ConfigPatchError::ActiveUltra) => {
-                return Ok(HttpResponse::Conflict().json(serde_json::json!({
-                    "error": crate::error::error_value("Ordinary reasoning effort is locked while Ultra is running"),
-                    "session_id": session_id,
-                })));
-            }
-            Err(ConfigPatchError::InvalidModel(detail)) => {
-                return Ok(HttpResponse::BadRequest().json(serde_json::json!({
-                    "error": crate::error::error_value(detail),
-                    "session_id": session_id,
-                })));
-            }
-            Err(ConfigPatchError::PermissionScopeChanged) => {
-                return Ok(HttpResponse::PreconditionFailed().json(serde_json::json!({
-                    "error": {
-                        "type": "api_error",
-                        "code": "session_permission_scope_changed",
-                        "message": "Refresh the session permission scope before changing its mode",
-                    },
-                    "session_id": session_id,
-                })));
-            }
-            Err(ConfigPatchError::PermissionAudit(error)) => {
-                return Err(crate::error::json_internal_server_error(format!(
-                    "Failed to record permission transition: {error}"
-                )));
-            }
-        };
-        let messages_preserved = session.messages.len();
-        state.sessions.insert(
-            session_id.clone(),
-            std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session)),
-        );
-        drop(guard);
-
-        // Only worth a line when something actually changed; a no-op config
-        // patch (the common case for repeated/echoed UI writes) stays quiet.
-        if model_changed || reasoning_changed {
-            tracing::debug!(
-                "[{}] patch_session config update saved under lock: messages preserved={}, model_changed={}, reasoning_changed={}",
-                session_id,
-                messages_preserved,
-                model_changed,
-                reasoning_changed,
-            );
-        }
-        if let Some((previous, effective, transitioned_at)) = permission_transition {
-            tracing::info!(
-                telemetry_event = "session.permission_mode.transition",
-                session_id = %session_id,
-                previous_mode = previous.as_str(),
-                requested_mode = requested_permission_mode
-                    .map(bamboo_domain::SessionPermissionMode::as_str)
-                    .unwrap_or("unchanged"),
-                effective_mode = effective.as_str(),
-                transitioned_at = %transitioned_at,
-                "session permission mode changed"
-            );
-        }
+    if let Some(response) = profile::apply(
+        &state,
+        &session_id,
+        &req,
+        precondition,
+        requested_permission_mode,
+    )
+    .await?
+    {
+        return Ok(response);
     }
 
     // Report the permission posture and its ETag from the same durable read.
     get_session(state, web::Path::from(session_id)).await
-}
-
-// The detached save keeps the session lock until pins, cache, workspace and
-// event describe the durable scope. The caller only needs the next revision.
-async fn publish_session_scope(
-    state: web::Data<AppState>,
-    session_id: String,
-    session: bamboo_domain::Session,
-    workflow_scope_changed: bool,
-    _guard: bamboo_storage::session_merge::SessionLockGuard,
-) -> std::io::Result<u64> {
-    state.persistence.storage().save_session(&session).await?;
-    #[cfg(test)]
-    patch_test_hooks::pause_after_authoritative_fields(&format!("scope-saved:{session_id}")).await;
-    if workflow_scope_changed {
-        state
-            .skill_manager
-            .store()
-            .release_activation_across_cached_scopes(&session_id)
-            .await;
-    }
-    let metadata_version = session.metadata_version;
-    let project_id = session.project_id_meta();
-    let workspace_path = session.workspace_path_meta();
-    let workspace = match workspace_path.as_deref().map(std::path::PathBuf::from) {
-        Some(path) => Some(tokio::fs::canonicalize(&path).await.unwrap_or(path)),
-        None => None,
-    };
-    state.sessions.insert(
-        session_id.clone(),
-        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session)),
-    );
-    if let Some(workspace) = workspace {
-        state.workspace_resolver.publish_resolved_workspace(
-            &session_id,
-            workspace,
-            "session_metadata_patch",
-        );
-    }
-    state.account_sink.record(
-        Some(&session_id),
-        &bamboo_agent_core::AgentEvent::SessionProjectUpdated {
-            session_id: session_id.clone(),
-            project_id,
-            workspace_path,
-            metadata_version,
-        },
-    );
-    Ok(metadata_version)
 }
 
 async fn patch_category(
