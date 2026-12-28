@@ -1361,17 +1361,23 @@ fn team_outcome(msg: &Message) -> bool {
 /// Project only the provider copy. Never mutate the durable receipt or
 /// apply recovery instructions to user-supplied lookalikes.
 fn clipped_child_result(message: &Message) -> Option<String> {
+    use crate::session_app::child_result_frame::{clipped_result_notice, BUDGET_EVIDENCE_KEY};
     if !team_outcome(message) || message.content_parts.is_some() {
         return None;
     }
     let meta = message.metadata.as_ref()?;
-    if meta["child_final_response_included"] != true || meta["child_output_truncated"] == true {
+    let evidence = meta[BUDGET_EVIDENCE_KEY] == true
+        && meta["child_typed_result_included"] == true
+        && meta["child_final_response_included"] == false
+        && meta["hidden_from_ui"] == true
+        && meta["child_status"] == "completed"
+        && meta["child_completion_source_sha256"].is_string();
+    if (!evidence && meta["child_final_response_included"] != true)
+        || meta["child_output_truncated"] == true
+    {
         return None;
     }
-    crate::session_app::child_result_frame::clipped_result_notice(
-        &message.content,
-        meta["child_session_id"].as_str()?,
-    )
+    clipped_result_notice(&message.content, meta["child_session_id"].as_str()?)
 }
 
 // Only existing, intact rows can shrink. Never restore content from an
