@@ -609,11 +609,12 @@ mod tests {
     #[actix_web::test]
     async fn standalone_reports_bound_ports_and_propagates_readiness_failure() {
         let home = tempdir().unwrap();
+        let frontend = tempdir().unwrap();
         let server = run_with_startup_access_password(
             home.path().to_owned(),
             0,
             "127.0.0.1",
-            None,
+            Some(frontend.path().to_owned()),
             None,
             StartupPassword::Initialize {
                 required: false,
