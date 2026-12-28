@@ -16,10 +16,10 @@ pub fn parameters() -> Value {
                 "type": "string",
                 "description": concat!(
                     "New untargeted chat only. Omit for worker (no builtin role is implicitly selected). ",
-                    "Exact name, in Project, Global, builtin order. Invalid or duplicate names fail. ",
+                    "Match exact name in Project, Global, builtin in order. Invalid or duplicate names fail closed. ",
                     "explorer reads without editing or delegating, implementer edits, reviewer reviews independently. ",
-                    "Shell use requires runtime permission. ",
-                    "Profiles set model, prompt and tool/read-only limits. Respect what the runtime exposes to the child.",
+                    "Roles can use shell tools when permitted by the runtime. ",
+                    "Profiles fix model, prompt and tool/read-only limits. Respect what the runtime exposes to the child.",
                 )
             },
             "model": {"type":"string", "maxLength":256, "description":"New built-in Worker only. Omit target, role, reply_to. Copy provider:model from inspect message=models. Unavailable or profile-managed routes fail before launch. Keep choice on rejection."},
