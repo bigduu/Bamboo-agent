@@ -1005,14 +1005,17 @@ async fn plaintext_server_is_http11_and_reports_insecure_context() {
     async fn transport(req: HttpRequest) -> HttpResponse {
         HttpResponse::Ok().json(json!({
             "scheme": req.connection_info().scheme(),
+            "host": req.app_config().host(),
+            "address": req.app_config().local_addr(),
             "version": format!("{:?}", req.version()),
         }))
     }
 
     let (listener, port) = test_listener();
+    let (other_listener, other_port) = test_listener();
     let server = build_h1_server(
         || App::new().route("/transport", web::get().to(transport)),
-        vec![listener],
+        vec![listener, other_listener],
         1,
         None,
     )
@@ -1020,14 +1023,19 @@ async fn plaintext_server_is_http11_and_reports_insecure_context() {
     let handle = server.handle();
     let join = tokio::spawn(server);
 
-    let response = reqwest::get(format!("http://127.0.0.1:{port}/transport"))
-        .await
-        .expect("plaintext request");
-    assert_eq!(response.status(), reqwest::StatusCode::OK);
-    assert_eq!(response.version(), reqwest::Version::HTTP_11);
-    let body: Value = response.json().await.expect("transport response JSON");
-    assert_eq!(body["scheme"], "http");
-    assert_eq!(body["version"], "HTTP/1.1");
+    for port in [port, other_port] {
+        let address = format!("127.0.0.1:{port}");
+        let response = reqwest::get(format!("http://{address}/transport"))
+            .await
+            .expect("plaintext request");
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert_eq!(response.version(), reqwest::Version::HTTP_11);
+        let body: Value = response.json().await.expect("transport response JSON");
+        assert_eq!(body["scheme"], "http");
+        assert_eq!(body["host"], address);
+        assert_eq!(body["address"], address);
+        assert_eq!(body["version"], "HTTP/1.1");
+    }
 
     stop_server(handle, join).await;
 }
