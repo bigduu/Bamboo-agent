@@ -62,14 +62,8 @@ fn valid_tab_id(tab_id: &str) -> bool {
 #[serde(deny_unknown_fields)]
 struct BrowserOpenRequest {
     // Missing means preserve/default. Explicit null is an invalid mode.
-    #[serde(default, deserialize_with = "explicit_profile_mode")]
+    #[serde(default, deserialize_with = "crate::handlers::deserialize_present")]
     profile_mode: Option<BrowserProfileMode>,
-}
-
-fn explicit_profile_mode<'de, D: serde::Deserializer<'de>>(
-    decoder: D,
-) -> Result<Option<BrowserProfileMode>, D::Error> {
-    BrowserProfileMode::deserialize(decoder).map(Some)
 }
 
 fn parse_open_request(body: &[u8]) -> Result<BrowserOpenRequest, BrowserError> {

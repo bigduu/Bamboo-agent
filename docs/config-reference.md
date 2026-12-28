@@ -1312,6 +1312,18 @@ the server's advertised tools are actually exposed (empty `allowed_tools` =
 all allowed). Run `bamboo mcp --help` for the management commands.
 For SDK integration, see the [MCP client example](../examples/mcp_client.rs).
 
+When Bamboo starts with saved MCP settings, an unreachable server stays
+enabled and reports a connection error. Other servers can still publish
+their tools. For example, if a remote document service is offline, you can
+keep using a local filesystem server. Reconnect the document service when
+it recovers, or disable it to keep its settings without starting it.
+
+Adding an enabled server, enabling a server, or replacing a live connection
+still requires successful initialization. If Bamboo returns
+`mcp_initialization_failed`, the previous settings and live tools remain in
+effect. Save a new server with `enabled: false` to configure it before it is
+reachable.
+
 Set `task_tools` on a server to list the exact original names of non-interactive
 tools that can use the [MCP Tasks extension](https://tasks.extensions.modelcontextprotocol.io/specification/2026-07-28/tasks).
 The list defaults to empty and the normal tool filters still apply. A compatible
