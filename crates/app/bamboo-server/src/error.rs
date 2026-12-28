@@ -465,49 +465,58 @@ mod tests {
         assert!(matches!(app_error, AppError::SerializationError(_)));
     }
 
-    /// The canonical envelope is a nested `{"error": {"message", "type"}}` —
-    /// `AppError::error_response` and [`error_value`] must agree on the same
-    /// shape (modulo the extra sibling fields `error_value` callers add
-    /// alongside `"error"`). #251 (finding 2).
     #[actix_web::test]
-    async fn app_error_and_error_value_agree_on_envelope_shape() {
-        let resp = AppError::NotFound("Session".to_string()).error_response();
-        let bytes = actix_web::body::to_bytes(resp.into_body()).await.unwrap();
-        let app_err_body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(app_err_body["error"]["type"], "api_error");
-        assert!(app_err_body["error"]["message"].is_string());
+    async fn shared_json_error_helpers_use_the_canonical_envelope() {
+        let message = "Session not found";
+        let expected = serde_json::json!({"message": message, "type": "api_error"});
+        assert_eq!(error_value(message), expected);
 
-        let helper_error = error_value("Session not found");
-        assert_eq!(helper_error["type"], "api_error");
-        assert_eq!(helper_error["message"], "Session not found");
+        let missing = request_error(StatusCode::NOT_FOUND, message);
+        let internal = json_internal_server_error(message);
+        assert_eq!(missing.to_string(), message);
+        assert_eq!(internal.to_string(), message);
 
-        // Same "type" tag on both shapes.
-        assert_eq!(
-            app_err_body["error"]["type"], helper_error["type"],
-            "AppError and error_value must use the same error \"type\" tag"
-        );
+        let uncached = no_store_error(StatusCode::GONE, message);
+        assert_eq!(uncached.headers().get("cache-control").unwrap(), "no-store");
+        let cases = [
+            (AppError::NotFound("Session".into()).error_response(), 404),
+            (json_error(StatusCode::TOO_MANY_REQUESTS, message), 429),
+            (missing.error_response(), 404),
+            (internal.error_response(), 500),
+            (uncached, 410),
+        ];
+        for (response, status) in cases {
+            assert_eq!(response.status().as_u16(), status);
+            assert_eq!(
+                response.headers().get("content-type").unwrap(),
+                "application/json"
+            );
+            let bytes = actix_web::body::to_bytes(response.into_body())
+                .await
+                .unwrap();
+            assert_eq!(
+                bytes.as_ref(),
+                br#"{"error":{"message":"Session not found","type":"api_error"}}"#
+            );
+        }
     }
 
     #[actix_web::test]
-    async fn shared_json_error_helpers_use_the_canonical_envelope() {
-        let response = json_error(StatusCode::TOO_MANY_REQUESTS, "slow down");
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    async fn coded_error_preserves_the_handler_message_and_code() {
+        let response =
+            json_error_with_code(StatusCode::BAD_REQUEST, "invalid_name", "Name is required");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            response.headers().get("content-type").unwrap(),
+            "application/json"
+        );
         let bytes = actix_web::body::to_bytes(response.into_body())
             .await
             .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["error"]["message"], "slow down");
-        assert_eq!(body["error"]["type"], "api_error");
-
-        let error = json_internal_server_error("storage failed");
-        let response = error.error_response();
-        assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
-        let bytes = actix_web::body::to_bytes(response.into_body())
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["error"]["message"], "storage failed");
-        assert_eq!(body["error"]["type"], "api_error");
+        assert_eq!(
+            bytes.as_ref(),
+            br#"{"error":{"message":"Name is required","type":"api_error","code":"invalid_name"}}"#
+        );
     }
 
     /// Source-level tripwire for Bamboo's native HTTP surface. Vendor-compat
