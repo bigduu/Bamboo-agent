@@ -1,84 +1,23 @@
-use actix_web::{web, HttpResponse};
+use super::super::stream::{format_sse_event, AnthropicStreamState};
+use super::Forward;
+use crate::error::AppError;
+use crate::handlers::llm_compat::usage::estimate_completion_tokens;
+use crate::handlers::openai::helpers::stream_utils::convert_chunk_to_openai;
+use actix_web::HttpResponse;
 use async_stream::stream;
+use bamboo_llm::types::{LLMChunk, ProviderUsageReplacement};
+use bamboo_llm::LLMStream;
+use bamboo_metrics::types::{ForwardStatus, ForwardTokenDetails, TokenUsage};
 use bytes::Bytes;
 use serde_json::{json, Value};
 
-use crate::{app_state::AppState, error::AppError};
-use bamboo_llm::api::models::ChatCompletionRequest;
-use bamboo_llm::types::{LLMChunk, ProviderUsageReplacement};
-use bamboo_llm::LLMRequestOptions;
-use bamboo_metrics::types::{ForwardStatus, ForwardTokenDetails, TokenUsage};
-
-use super::super::conversion::convert_llm_chunk_to_openai;
-use super::super::errors::{anthropic_error_response, AnthropicError};
-use super::super::stream::{format_sse_event, AnthropicStreamState};
-use super::shared::{map_prepare_error, prepare_internal_execution};
-use crate::handlers::llm_compat::usage::estimate_completion_tokens;
-
-pub(super) async fn handle_streaming_messages(
-    app_state: web::Data<AppState>,
-    openai_request: ChatCompletionRequest,
-    response_model: String,
-    forward_id: String,
-) -> Result<HttpResponse, AppError> {
-    let provider = app_state.get_provider_for_endpoint("anthropic").await?;
-    let model = response_model;
-
-    let prepared = match prepare_internal_execution(&app_state, &openai_request).await {
-        Ok(prepared) => prepared,
-        Err(err) => return map_prepare_error(err),
-    };
-
-    app_state.metrics_service.collector().forward_started(
-        forward_id.clone(),
-        "anthropic.messages",
-        openai_request.model.clone(),
-        true,
-        chrono::Utc::now(),
-    );
-
-    // Start streaming.
-    let stream_result = provider
-        .chat_stream_with_options(
-            &prepared.internal_messages,
-            &prepared.internal_tools,
-            prepared.max_tokens,
-            openai_request.model.as_str(),
-            Some(&LLMRequestOptions {
-                session_id: None,
-                reasoning_effort: prepared.reasoning_effort,
-                parallel_tool_calls: None,
-                required_tool: None,
-                responses: None,
-                request_purpose: Some("anthropic_compat".to_string()),
-                cache: None,
-            }),
-        )
-        .await;
-
-    let mut stream = match stream_result {
-        Ok(stream) => stream,
-        Err(error) => {
-            app_state.metrics_service.collector().forward_completed(
-                forward_id.clone(),
-                chrono::Utc::now(),
-                None,
-                ForwardStatus::Error,
-                None,
-                Some(format!("Upstream API error: {error}")),
-            );
-            return Ok(anthropic_error_response(AnthropicError::new(
-                actix_web::http::StatusCode::BAD_GATEWAY,
-                "api_error",
-                format!("Upstream API error: {error}"),
-            )));
-        }
-    };
-
-    let metrics = app_state.metrics_service.collector();
-    let forward_id_clone = forward_id.clone();
-    let estimated_prompt_tokens = prepared.estimated_prompt_tokens;
-
+pub(super) fn stream(forward: Forward, mut stream: LLMStream) -> HttpResponse {
+    let Forward {
+        metrics,
+        forward_id,
+        response_model: model,
+        estimated_prompt_tokens,
+    } = forward;
     let stream = stream! {
         let mut state = AnthropicStreamState::new(model.clone());
         let mut provider_usage = ProviderUsageReplacement::default();
@@ -89,7 +28,7 @@ pub(super) async fn handle_streaming_messages(
         while let Some(chunk_result) = stream.next().await {
             match chunk_result {
                 Ok(LLMChunk::Done) => {
-                    terminal_chunk = convert_llm_chunk_to_openai(LLMChunk::Done, &model);
+                    terminal_chunk = convert_chunk_to_openai(LLMChunk::Done, &model);
                     break;
                 }
                 Ok(chunk) => {
@@ -98,7 +37,7 @@ pub(super) async fn handle_streaming_messages(
                     }
                     capture_provider_usage(&mut provider_usage, &chunk);
                     // Convert LLMChunk to ChatCompletionStreamChunk.
-                    if let Some(openai_chunk) = convert_llm_chunk_to_openai(chunk, &model) {
+                    if let Some(openai_chunk) = convert_chunk_to_openai(chunk, &model) {
                         let payload = state.handle_chunk(&openai_chunk);
                         if !payload.is_empty() {
                             yield Ok::<Bytes, AppError>(Bytes::from(payload));
@@ -107,7 +46,7 @@ pub(super) async fn handle_streaming_messages(
                 }
                 Err(error) => {
                     metrics.forward_completed(
-                        forward_id_clone.clone(),
+                        forward_id.clone(),
                         chrono::Utc::now(),
                         None,
                         ForwardStatus::Error,
@@ -143,7 +82,7 @@ pub(super) async fn handle_streaming_messages(
         // Record before emitting the terminal event so closing the body after
         // message_stop does not leave the request pending in the metrics DB.
         metrics.forward_completed_with_details(
-            forward_id_clone,
+            forward_id,
             chrono::Utc::now(),
             Some(200),
             ForwardStatus::Success,
@@ -166,9 +105,9 @@ pub(super) async fn handle_streaming_messages(
         yield Ok::<Bytes, AppError>(Bytes::from("data: [DONE]\n\n"));
     };
 
-    Ok(HttpResponse::Ok()
+    HttpResponse::Ok()
         .content_type("text/event-stream")
-        .streaming(stream))
+        .streaming(stream)
 }
 
 fn capture_provider_usage(usage: &mut ProviderUsageReplacement, chunk: &LLMChunk) {
