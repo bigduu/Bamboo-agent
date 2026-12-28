@@ -164,16 +164,26 @@ impl LegacySecret {
     }
 }
 
-/// A durable entry wins even if it came from a previous migration. Process
-/// primaries together, then each backup generation from newest to oldest.
-/// Conflicts within a generation fail before it can become authoritative.
+/// A new primary can refresh a migrated value. Backups only fill gaps.
+/// Resolve each generation together so conflicting peers still fail.
 pub(super) fn resolve_compound(
     sources: &BTreeMap<CredentialRef, CredentialSource>,
     primary: Vec<ExtractedSecret>,
     backup_generations: Vec<Vec<ExtractedSecret>>,
 ) -> ConfigStoreResult<Vec<(CredentialRef, String, u64)>> {
     let mut selected = BTreeMap::new();
-    for generation in std::iter::once(primary).chain(backup_generations) {
+    let existing = ExistingCredentials::Snapshot(sources);
+    for secret in primary {
+        if existing.user_managed(&secret.credential_ref)? {
+            secret.check_user_replacement()?;
+        } else {
+            insert_precedence_secret(&mut selected, secret)?;
+        }
+    }
+
+    // Newest first. The store, the primary and newer backup generations
+    // have already claimed their references when this generation starts.
+    for generation in backup_generations {
         let mut current = BTreeMap::new();
         for secret in generation {
             if let Some(source) = sources.get(&secret.credential_ref) {
@@ -271,19 +281,24 @@ mod tests {
     }
 
     #[test]
-    fn compound_preserves_migrated_entries_while_section_migration_can_refresh_them() {
+    fn only_a_primary_can_refresh_an_existing_migrated_credential() {
         let key = CredentialRef::parse("sample").unwrap();
-        let sources = BTreeMap::from([(key, CredentialSource::Migrated)]);
+        let sources = BTreeMap::from([(key.clone(), CredentialSource::Migrated)]);
         let input = || vec![sample(ExtractedSecretKind::EnvVar("KEY".into()), "new", 2)];
-        assert!(resolve_compound(&sources, input(), Vec::new())
-            .unwrap()
-            .is_empty());
+
+        let primary = resolve_compound(&sources, input(), Vec::new()).unwrap();
+        assert_eq!(primary, [(key, "new".into(), 2)]);
         assert_eq!(
             ExistingCredentials::Snapshot(&sources)
                 .resolve(input())
-                .unwrap()
-                .len(),
-            1
+                .unwrap(),
+            primary
         );
+        assert!(resolve_compound(&sources, Vec::new(), vec![input()])
+            .unwrap()
+            .is_empty());
+        let mut conflicting = input();
+        conflicting.push(sample(ExtractedSecretKind::Other, "different", 3));
+        assert!(resolve_compound(&sources, conflicting, Vec::new()).is_err());
     }
 }
