@@ -472,15 +472,36 @@ async fn exercise(case: Case) {
     state.shutdown().await;
     server.stop(false).await;
     assert!(requests.try_recv().is_err(), "a single goal decision");
+    // Count actual Worker turns, not every HTTP request to the provider
+    // (which can also receive model discovery traffic).
     let sent = workers.received_requests().await.unwrap();
-    assert_eq!(
-        sent.len(),
-        if case == Case::Manage || case.accepted_before_start() {
-            2
-        } else {
-            0
+    let requests = sent
+        .iter()
+        .map(|r| (r.method.as_str(), r.url.path()))
+        .collect::<Vec<_>>();
+    let turns = sent
+        .iter()
+        .filter(|r| r.method.as_str() == "POST" && r.url.path() == "/chat/completions")
+        .map(|r| r.body_json::<Value>().unwrap())
+        .collect::<Vec<_>>();
+    if case == Case::Manage || case.accepted_before_start() {
+        assert_eq!(turns.len(), 2, "{requests:?}");
+        for body in &turns {
+            let tools = body["tools"].as_array().expect("Worker tools");
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0]["function"]["name"], "Task");
         }
-    );
+        assert!(turns[1]["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["role"] == "tool"
+                && m["tool_call_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("fixture-worker-task-"))));
+    } else {
+        assert!(sent.is_empty(), "{requests:?}");
+    }
 }
 
 #[actix_web::test]
