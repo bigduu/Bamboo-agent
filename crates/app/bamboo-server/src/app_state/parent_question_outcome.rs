@@ -4,11 +4,13 @@
 //! idempotent projections performed after this commit and recoverable at boot.
 
 use bamboo_domain::{
-    is_matching_session_message, ParentQuestion, ParentQuestionOutcome, ParentQuestionResolution,
-    PendingQuestionSource, Session, SessionMessageEnvelope, PARENT_QUESTION_RESOLUTION_KEY,
+    ParentQuestion, ParentQuestionOutcome, ParentQuestionResolution, PendingQuestionSource,
+    Session, SessionMessageEnvelope, PARENT_QUESTION_RESOLUTION_KEY,
 };
 
-use super::persistence::{mutate_existing_session, publish_saved_session};
+use super::persistence::{
+    is_canonical_session_message, mutate_existing_session, publish_saved_session,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum State {
@@ -176,7 +178,7 @@ pub(super) fn terminal_recorded(
     let mut terminal_found = false;
     for message in &parent.messages {
         if message.id == request.id.as_str() {
-            if request_found || !canonical(message, &request) {
+            if request_found || !is_canonical_session_message(message, &request) {
                 return Err(());
             }
             request_found = true;
@@ -192,7 +194,7 @@ pub(super) fn terminal_recorded(
                 .ok_or(())?;
             let envelope: SessionMessageEnvelope =
                 serde_json::from_value(marker.clone()).map_err(|_| ())?;
-            if !canonical(message, &envelope)
+            if !is_canonical_session_message(message, &envelope)
                 || ParentQuestionResolution::from_terminal(&request, &envelope)
                     != Some(resolution.clone())
             {
@@ -205,13 +207,6 @@ pub(super) fn terminal_recorded(
         return Err(());
     }
     Ok(terminal_found)
-}
-
-fn canonical(message: &bamboo_domain::Message, envelope: &SessionMessageEnvelope) -> bool {
-    is_matching_session_message(message, envelope)
-        && envelope.to_provider_message().ok().is_some_and(|expected| {
-            serde_json::to_value(message).ok() == serde_json::to_value(expected).ok()
-        })
 }
 
 pub(super) async fn append_terminal(

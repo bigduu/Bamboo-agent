@@ -1,14 +1,14 @@
 //! Immutable request and terminal proofs in the canonical Parent transcript.
 //! Neither record is a grant. The caller must still hold a current live scope.
 use bamboo_domain::{
-    is_matching_session_message, ParentRequest, ParentRequestActivation, ParentRequestActor,
-    ParentRequestDelegation, ParentRequestKind, ParentRequestOption, ParentResolution, Session,
-    SessionMessageBody, SessionMessageContent, SessionMessageEnvelope, SessionMessageId,
-    SessionProviderMessage, PARENT_REQUEST_VERSION,
+    ParentRequest, ParentRequestActivation, ParentRequestActor, ParentRequestDelegation,
+    ParentRequestKind, ParentRequestOption, ParentResolution, Session, SessionMessageBody,
+    SessionMessageContent, SessionMessageEnvelope, SessionMessageId, SessionProviderMessage,
+    PARENT_REQUEST_VERSION,
 };
 use serde::{Deserialize, Serialize};
 
-use super::persistence::mutate_existing_session;
+use super::persistence::{is_canonical_session_message, mutate_existing_session};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum State {
@@ -38,13 +38,6 @@ fn bounded(envelope: &SessionMessageEnvelope) -> Option<()> {
     (serde_json::to_vec(envelope).ok()?.len() <= 8192
         && serde_json::to_vec(&message).ok()?.len() <= 8192)
         .then_some(())
-}
-
-fn canonical(message: &bamboo_domain::Message, envelope: &SessionMessageEnvelope) -> bool {
-    is_matching_session_message(message, envelope)
-        && envelope.to_provider_message().ok().is_some_and(|expected| {
-            serde_json::to_value(message).ok() == serde_json::to_value(expected).ok()
-        })
 }
 
 pub(super) fn bind(
@@ -187,7 +180,7 @@ pub(super) fn state(session: &Session, request: &SessionMessageEnvelope) -> Resu
             }
         }
         if message.id == request.id.as_str() {
-            if found != State::Missing || !canonical(message, request) {
+            if found != State::Missing || !is_canonical_session_message(message, request) {
                 return Err(());
             }
             found = State::Pending;
@@ -210,7 +203,7 @@ pub(super) fn state(session: &Session, request: &SessionMessageEnvelope) -> Resu
                 return Err(());
             }
             let expected = terminal(request, value.approved, resolved_at).ok_or(())?;
-            if !canonical(message, &expected)
+            if !is_canonical_session_message(message, &expected)
                 || ParentResolution::from_forced_permission_terminal(request, &envelope).is_none()
             {
                 return Err(());
