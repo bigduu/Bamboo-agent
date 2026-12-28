@@ -10060,9 +10060,11 @@ fn rollback_exact_authority_member(
             Some(ExactTransactionScope::ProxyAuth) => {
                 rollback_proxy_config_member(data_dir, manifest)
             }
-            Some(ExactTransactionScope::EnvVars) => rollback_env_config_member(data_dir, manifest),
+            Some(ExactTransactionScope::EnvVars) => {
+                RootField::Environment.rollback(data_dir, manifest)
+            }
             Some(ExactTransactionScope::Notifications) => {
-                rollback_notification_config_member(data_dir, manifest)
+                RootField::Notifications.rollback(data_dir, manifest)
             }
             Some(ExactTransactionScope::Connect) => Err(ConfigStoreError::Validation(
                 "connect exact transaction has no active section authority".to_string(),
@@ -10071,7 +10073,7 @@ fn rollback_exact_authority_member(
                 "access-control exact transaction has no active section authority".to_string(),
             )),
             Some(ExactTransactionScope::ClusterFabric) => {
-                rollback_cluster_config_member(data_dir, manifest)
+                RootField::Cluster.rollback(data_dir, manifest)
             }
             None => Ok(()),
         },
@@ -10211,250 +10213,95 @@ fn rollback_exact_credentials_matching(
     ))
 }
 
-fn rollback_proxy_credential_member(
-    data_dir: &Path,
-    manifest: &MigrationManifest,
-) -> ConfigStoreResult<()> {
-    rollback_exact_credential_member(data_dir, manifest)
+/// The compatibility root stores each of these authorities in one JSON slot.
+/// A concurrent writer of that same slot wins over an abort. Edits to siblings
+/// are carried through unchanged. Proxy auth has a separate multi-field merge.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RootField {
+    Environment,
+    Notifications,
+    Cluster,
 }
 
-fn abort_proxy_exact_transaction(
-    data_dir: &Path,
-    manifest: &MigrationManifest,
-) -> ConfigStoreResult<()> {
-    if manifest.exact_scope != Some(ExactTransactionScope::ProxyAuth) {
-        return Ok(());
+impl RootField {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Environment => "env_vars",
+            Self::Notifications => "notifications",
+            Self::Cluster => "cluster_fabric",
+        }
     }
-    rollback_exact_authority_member(data_dir, manifest)?;
-    rollback_proxy_credential_member(data_dir, manifest)?;
-    let mut complete = manifest.clone();
-    complete.state = MigrationState::Complete;
-    write_manifest(data_dir.join(MANIFEST_FILE), &complete)?;
-    remove_file_if_exists(&data_dir.join(JOURNAL_FILE))?;
-    cleanup_transaction_dirs(data_dir, &complete)?;
-    remove_file_if_exists(&data_dir.join(MANIFEST_FILE))?;
-    sync_dir(data_dir)
-}
+    fn name(self) -> &'static str {
+        match self {
+            Self::Environment => "env",
+            Self::Notifications => "notification",
+            Self::Cluster => "cluster",
+        }
+    }
 
-fn rollback_env_config_member(
-    data_dir: &Path,
-    manifest: &MigrationManifest,
-) -> ConfigStoreResult<()> {
-    let (_initial_file, initial_staged) =
-        initial_exact_transaction_member(data_dir, manifest, CONFIG_FILE)?;
-    let staged = parse_config_root_object(
-        &initial_staged,
-        "staged env config transaction document is invalid",
-    )?;
-    let original =
-        read_encrypted_migration_backup(data_dir, &manifest.transaction_id, CONFIG_FILE)?;
-    let original = parse_config_root_object(
-        &original,
-        "config transaction backup is not a valid document",
-    )?;
-    let target = data_dir.join(CONFIG_FILE);
-    for _ in 0..16 {
-        let current = read_target_or_empty(&target)?;
-        let current_hash = sha256(&current);
-        let mut object = parse_config_root_object(
-            &current,
-            "config.json changed to an invalid document during env rollback",
+    fn replace(self, target: &mut Map<String, Value>, from: &Map<String, Value>) {
+        let key = self.key();
+        if let Some(value) = from.get(key) {
+            target.insert(key.into(), value.clone());
+        } else {
+            target.remove(key);
+        }
+    }
+
+    fn rollback(self, data_dir: &Path, manifest: &MigrationManifest) -> ConfigStoreResult<()> {
+        let name = self.name();
+        let (_, initial) = initial_exact_transaction_member(data_dir, manifest, CONFIG_FILE)?;
+        let staged = parse_config_root_object(
+            &initial,
+            &format!("staged {name} config transaction document is invalid"),
         )?;
-        if object.get("env_vars") != staged.get("env_vars") {
-            return Ok(());
-        }
-        match original.get("env_vars").cloned() {
-            Some(entries) => {
-                object.insert("env_vars".to_string(), entries);
+        let bytes =
+            read_encrypted_migration_backup(data_dir, &manifest.transaction_id, CONFIG_FILE)?;
+        let original =
+            parse_config_root_object(&bytes, "config transaction backup is not a valid document")?;
+        let target = data_dir.join(CONFIG_FILE);
+        for _ in 0..16 {
+            let current = read_target_or_empty(&target)?;
+            let current_hash = sha256(&current);
+            let mut object = parse_config_root_object(
+                &current,
+                &format!("config.json changed to an invalid document during {name} rollback"),
+            )?;
+            if object.get(self.key()) != staged.get(self.key()) {
+                return Ok(());
             }
-            None => {
-                object.remove("env_vars");
+            self.replace(&mut object, &original);
+            let rolled_back = Value::Object(object);
+            if self == Self::Cluster {
+                serde_json::from_value::<crate::Config>(rolled_back.clone()).map_err(|_| {
+                    ConfigStoreError::Validation(
+                        "config.json is invalid after cluster transaction rollback".to_string(),
+                    )
+                })?;
             }
-        }
-        let rolled_back = serde_json::to_vec_pretty(&Value::Object(object))?;
-        if AtomicFileStore::new(&target)
-            .write_bytes_if_hash_with_backup(&current_hash, &rolled_back)?
-        {
-            return Ok(());
-        }
-    }
-    Err(ConfigStoreError::Validation(
-        "env config transaction rollback could not obtain a stable document".to_string(),
-    ))
-}
-
-fn abort_env_exact_transaction(
-    data_dir: &Path,
-    manifest: &MigrationManifest,
-) -> ConfigStoreResult<()> {
-    if manifest.exact_scope != Some(ExactTransactionScope::EnvVars) {
-        return Ok(());
-    }
-    rollback_exact_authority_member(data_dir, manifest)?;
-    rollback_proxy_credential_member(data_dir, manifest)?;
-    let mut complete = manifest.clone();
-    complete.state = MigrationState::Complete;
-    write_manifest(data_dir.join(MANIFEST_FILE), &complete)?;
-    remove_file_if_exists(&data_dir.join(JOURNAL_FILE))?;
-    cleanup_transaction_dirs(data_dir, &complete)?;
-    remove_file_if_exists(&data_dir.join(MANIFEST_FILE))?;
-    sync_dir(data_dir)
-}
-
-fn rollback_notification_config_member(
-    data_dir: &Path,
-    manifest: &MigrationManifest,
-) -> ConfigStoreResult<()> {
-    let (_initial_file, initial_staged) =
-        initial_exact_transaction_member(data_dir, manifest, CONFIG_FILE)?;
-    let staged = parse_config_root_object(
-        &initial_staged,
-        "staged notification config transaction document is invalid",
-    )?;
-    let original =
-        read_encrypted_migration_backup(data_dir, &manifest.transaction_id, CONFIG_FILE)?;
-    let original = parse_config_root_object(
-        &original,
-        "config transaction backup is not a valid document",
-    )?;
-    let target = data_dir.join(CONFIG_FILE);
-    for _ in 0..16 {
-        let current = read_target_or_empty(&target)?;
-        let current_hash = sha256(&current);
-        let mut object = parse_config_root_object(
-            &current,
-            "config.json changed to an invalid document during notification rollback",
-        )?;
-        if object.get("notifications") != staged.get("notifications") {
-            return Ok(());
-        }
-        match original.get("notifications").cloned() {
-            Some(value) => {
-                object.insert("notifications".to_string(), value);
-            }
-            None => {
-                object.remove("notifications");
+            let rolled_back = serde_json::to_vec_pretty(&rolled_back)?;
+            if AtomicFileStore::new(&target)
+                .write_bytes_if_hash_with_backup(&current_hash, &rolled_back)?
+            {
+                return Ok(());
             }
         }
-        let rolled_back = serde_json::to_vec_pretty(&Value::Object(object))?;
-        if AtomicFileStore::new(&target)
-            .write_bytes_if_hash_with_backup(&current_hash, &rolled_back)?
-        {
-            return Ok(());
-        }
-    }
-    Err(ConfigStoreError::Validation(
-        "notification config rollback could not obtain a stable document".to_string(),
-    ))
-}
-
-fn abort_notification_exact_transaction(
-    data_dir: &Path,
-    manifest: &MigrationManifest,
-) -> ConfigStoreResult<()> {
-    if manifest.exact_scope != Some(ExactTransactionScope::Notifications) {
-        return Ok(());
-    }
-    rollback_exact_authority_member(data_dir, manifest)?;
-    rollback_proxy_credential_member(data_dir, manifest)?;
-    let mut complete = manifest.clone();
-    complete.state = MigrationState::Complete;
-    write_manifest(data_dir.join(MANIFEST_FILE), &complete)?;
-    remove_file_if_exists(&data_dir.join(JOURNAL_FILE))?;
-    cleanup_transaction_dirs(data_dir, &complete)?;
-    remove_file_if_exists(&data_dir.join(MANIFEST_FILE))?;
-    sync_dir(data_dir)
-}
-
-fn abort_connect_exact_transaction(
-    data_dir: &Path,
-    manifest: &MigrationManifest,
-) -> ConfigStoreResult<()> {
-    if manifest.exact_scope != Some(ExactTransactionScope::Connect) {
-        return Ok(());
-    }
-    rollback_exact_authority_member(data_dir, manifest)?;
-    rollback_exact_credential_member(data_dir, manifest)?;
-    let mut complete = manifest.clone();
-    complete.state = MigrationState::Complete;
-    write_manifest(data_dir.join(MANIFEST_FILE), &complete)?;
-    remove_file_if_exists(&data_dir.join(JOURNAL_FILE))?;
-    cleanup_transaction_dirs(data_dir, &complete)?;
-    remove_file_if_exists(&data_dir.join(MANIFEST_FILE))?;
-    sync_dir(data_dir)
-}
-
-fn abort_access_control_exact_transaction(
-    data_dir: &Path,
-    manifest: &MigrationManifest,
-) -> ConfigStoreResult<()> {
-    if manifest.exact_scope != Some(ExactTransactionScope::AccessControl) {
-        return Ok(());
-    }
-    rollback_exact_authority_member(data_dir, manifest)?;
-    rollback_exact_credential_member(data_dir, manifest)?;
-    let mut complete = manifest.clone();
-    complete.state = MigrationState::Complete;
-    write_manifest(data_dir.join(MANIFEST_FILE), &complete)?;
-    remove_file_if_exists(&data_dir.join(JOURNAL_FILE))?;
-    cleanup_transaction_dirs(data_dir, &complete)?;
-    remove_file_if_exists(&data_dir.join(MANIFEST_FILE))?;
-    sync_dir(data_dir)
-}
-
-fn rollback_cluster_config_member(
-    data_dir: &Path,
-    manifest: &MigrationManifest,
-) -> ConfigStoreResult<()> {
-    let (_initial_file, initial_staged) =
-        initial_exact_transaction_member(data_dir, manifest, CONFIG_FILE)?;
-    let staged = parse_config_root_object(
-        &initial_staged,
-        "staged cluster config transaction document is invalid",
-    )?;
-    let original =
-        read_encrypted_migration_backup(data_dir, &manifest.transaction_id, CONFIG_FILE)?;
-    let original = parse_config_root_object(
-        &original,
-        "config transaction backup is not a valid document",
-    )?;
-    let target = data_dir.join(CONFIG_FILE);
-    for _ in 0..16 {
-        let current = read_target_or_empty(&target)?;
-        let current_hash = sha256(&current);
-        let mut object = parse_config_root_object(
-            &current,
-            "config.json changed to an invalid document during cluster rollback",
-        )?;
-        if object.get("cluster_fabric") != staged.get("cluster_fabric") {
-            return Ok(());
-        }
-        match original.get("cluster_fabric").cloned() {
-            Some(value) => {
-                object.insert("cluster_fabric".to_string(), value);
+        Err(ConfigStoreError::Validation(
+            match self {
+                Self::Environment => {
+                    "env config transaction rollback could not obtain a stable document"
+                }
+                Self::Notifications => {
+                    "notification config rollback could not obtain a stable document"
+                }
+                Self::Cluster => {
+                    "cluster config transaction rollback could not obtain a stable document"
+                }
             }
-            None => {
-                object.remove("cluster_fabric");
-            }
-        }
-        let rolled_back = Value::Object(object);
-        serde_json::from_value::<crate::Config>(rolled_back.clone()).map_err(|_| {
-            ConfigStoreError::Validation(
-                "config.json is invalid after cluster transaction rollback".to_string(),
-            )
-        })?;
-        let rolled_back = serde_json::to_vec_pretty(&rolled_back)?;
-        if AtomicFileStore::new(&target)
-            .write_bytes_if_hash_with_backup(&current_hash, &rolled_back)?
-        {
-            return Ok(());
-        }
+            .into(),
+        ))
     }
-    Err(ConfigStoreError::Validation(
-        "cluster config transaction rollback could not obtain a stable document".to_string(),
-    ))
 }
-
 fn abort_cluster_exact_transaction(
     data_dir: &Path,
     manifest: &MigrationManifest,
@@ -10533,12 +10380,31 @@ fn abort_cluster_exact_transaction(
     }
     rollback_exact_authority_member(data_dir, &aborting)?;
     rollback_exact_credential_member(data_dir, &aborting)?;
-    let mut complete = aborting;
+
+    aborting.state = MigrationState::Complete;
+    write_manifest(data_dir.join(MANIFEST_FILE), &aborting)?;
+    remove_matching_cluster_abort_record(data_dir, &aborting)?;
+    clean_aborted_transaction(data_dir, &aborting)
+}
+
+/// The cluster abort marker may only be removed once Complete is durable.
+/// All paths keep the journal until this point, then remove the main manifest
+/// last so a crash in cleanup can be resumed.
+fn finish_aborted_transaction(
+    data_dir: &Path,
+    mut complete: MigrationManifest,
+) -> ConfigStoreResult<()> {
     complete.state = MigrationState::Complete;
     write_manifest(data_dir.join(MANIFEST_FILE), &complete)?;
-    remove_matching_cluster_abort_record(data_dir, &complete)?;
+    clean_aborted_transaction(data_dir, &complete)
+}
+
+fn clean_aborted_transaction(
+    data_dir: &Path,
+    complete: &MigrationManifest,
+) -> ConfigStoreResult<()> {
     remove_file_if_exists(&data_dir.join(JOURNAL_FILE))?;
-    cleanup_transaction_dirs(data_dir, &complete)?;
+    cleanup_transaction_dirs(data_dir, complete)?;
     remove_file_if_exists(&data_dir.join(MANIFEST_FILE))?;
     sync_dir(data_dir)
 }
@@ -10549,45 +10415,35 @@ fn abort_exact_transaction(
     install_tracker: Option<&ClusterInstallTracker>,
 ) -> ConfigStoreResult<()> {
     match manifest.exact_scope {
-        Some(ExactTransactionScope::Providers) => {
-            abort_active_exact_transaction(data_dir, manifest, ExactTransactionScope::Providers)
-        }
-        Some(ExactTransactionScope::Mcp) => {
-            abort_active_exact_transaction(data_dir, manifest, ExactTransactionScope::Mcp)
-        }
-        Some(ExactTransactionScope::ProxyAuth) => abort_proxy_exact_transaction(data_dir, manifest),
-        Some(ExactTransactionScope::EnvVars) => abort_env_exact_transaction(data_dir, manifest),
-        Some(ExactTransactionScope::Notifications) => {
-            abort_notification_exact_transaction(data_dir, manifest)
-        }
-        Some(ExactTransactionScope::Connect) => abort_connect_exact_transaction(data_dir, manifest),
-        Some(ExactTransactionScope::AccessControl) => {
-            abort_access_control_exact_transaction(data_dir, manifest)
-        }
         Some(ExactTransactionScope::ClusterFabric) => {
             abort_cluster_exact_transaction(data_dir, manifest, install_tracker)
+        }
+        Some(
+            ExactTransactionScope::Providers
+            | ExactTransactionScope::Mcp
+            | ExactTransactionScope::ProxyAuth
+            | ExactTransactionScope::EnvVars
+            | ExactTransactionScope::Notifications
+            | ExactTransactionScope::Connect
+            | ExactTransactionScope::AccessControl,
+        ) => {
+            rollback_exact_authority_member(data_dir, manifest)?;
+            rollback_exact_credential_member(data_dir, manifest)?;
+            finish_aborted_transaction(data_dir, manifest.clone())
         }
         None => Ok(()),
     }
 }
 
-fn abort_active_exact_transaction(
+fn abort_matching_scope(
     data_dir: &Path,
     manifest: &MigrationManifest,
-    scope: ExactTransactionScope,
+    expected: ExactTransactionScope,
 ) -> ConfigStoreResult<()> {
-    if manifest.exact_scope != Some(scope) {
+    if manifest.exact_scope != Some(expected) {
         return Ok(());
     }
-    rollback_exact_authority_member(data_dir, manifest)?;
-    rollback_exact_credential_member(data_dir, manifest)?;
-    let mut complete = manifest.clone();
-    complete.state = MigrationState::Complete;
-    write_manifest(data_dir.join(MANIFEST_FILE), &complete)?;
-    remove_file_if_exists(&data_dir.join(JOURNAL_FILE))?;
-    cleanup_transaction_dirs(data_dir, &complete)?;
-    remove_file_if_exists(&data_dir.join(MANIFEST_FILE))?;
-    sync_dir(data_dir)
+    abort_exact_transaction(data_dir, manifest, None)
 }
 
 fn abort_provider_instance_deletion(
@@ -10601,12 +10457,8 @@ fn abort_provider_instance_deletion(
     write_manifest(data_dir.join(MANIFEST_FILE), &aborting)?;
     // The winning Providers document can still consume the cleared key.
     rollback_exact_credentials_matching(data_dir, &aborting, |_| true)?;
-    aborting.state = MigrationState::Complete;
-    write_manifest(data_dir.join(MANIFEST_FILE), &aborting)?;
-    remove_file_if_exists(&data_dir.join(JOURNAL_FILE))?;
-    cleanup_transaction_dirs(data_dir, &aborting)?;
-    remove_file_if_exists(&data_dir.join(MANIFEST_FILE))?;
-    sync_dir(data_dir)
+
+    finish_aborted_transaction(data_dir, aborting)
 }
 
 /// Keep a newer primary that already includes the deletion. Otherwise abort
@@ -10693,7 +10545,7 @@ fn ensure_proxy_consumers_or_abort(
     manifest: &MigrationManifest,
 ) -> ConfigStoreResult<()> {
     if let Err(error) = ensure_proxy_ref_has_no_durable_non_proxy_consumers(data_dir, manifest) {
-        abort_proxy_exact_transaction(data_dir, manifest)?;
+        abort_matching_scope(data_dir, manifest, ExactTransactionScope::ProxyAuth)?;
         return Err(error);
     }
     Ok(())
@@ -10791,7 +10643,7 @@ fn ensure_notification_consumers_or_abort(
                 )
             })?;
         if let Err(error) = ensure_notification_ref_exclusive(data_dir, reference, channel) {
-            abort_notification_exact_transaction(data_dir, manifest)?;
+            abort_matching_scope(data_dir, manifest, ExactTransactionScope::Notifications)?;
             return Err(error);
         }
     }
@@ -10884,13 +10736,13 @@ fn ensure_connect_consumers_or_abort(
                 })
         });
         let Some((platform_id, field)) = owner else {
-            abort_connect_exact_transaction(data_dir, manifest)?;
+            abort_matching_scope(data_dir, manifest, ExactTransactionScope::Connect)?;
             return Err(ConfigStoreError::Validation(
                 "committed connect credential reference is invalid".to_string(),
             ));
         };
         if let Err(error) = ensure_connect_ref_exclusive(data_dir, reference, platform_id, field) {
-            abort_connect_exact_transaction(data_dir, manifest)?;
+            abort_matching_scope(data_dir, manifest, ExactTransactionScope::Connect)?;
             return Err(error);
         }
     }
@@ -10964,13 +10816,13 @@ fn ensure_access_consumers_or_abort(
                 .as_ref()
                 .is_none_or(|r| r.as_str() != raw)
         {
-            abort_access_control_exact_transaction(data_dir, manifest)?;
+            abort_matching_scope(data_dir, manifest, ExactTransactionScope::AccessControl)?;
             return Err(ConfigStoreError::Validation(
                 "committed access-control credential reference is invalid".to_string(),
             ));
         }
         if let Err(error) = ensure_access_ref_exclusive(data_dir, raw, owner) {
-            abort_access_control_exact_transaction(data_dir, manifest)?;
+            abort_matching_scope(data_dir, manifest, ExactTransactionScope::AccessControl)?;
             return Err(error);
         }
     }
@@ -11146,26 +10998,26 @@ fn persist_section_layout_completion_ledger(
     AtomicFileStore::new(path).write_bytes_without_backup(&bytes)
 }
 
-pub(crate) fn section_layout_completion_evidence_matches(
+fn validated_layout_completion(
     data_dir: &Path,
     marker: &[u8],
     completion: &crate::section_facade::SectionLayoutCompletion,
-) -> ConfigStoreResult<bool> {
+) -> ConfigStoreResult<Option<SectionLayoutCompletionLedger>> {
     let marker_sha256 = sha256(marker);
     let manifest_scope = if let Some(manifest_bytes) =
         read_optional_migration_file(&data_dir.join(MANIFEST_FILE))?
     {
         let manifest: MigrationManifest = match serde_json::from_slice(&manifest_bytes) {
             Ok(manifest) => manifest,
-            Err(_) => return Ok(false),
+            Err(_) => return Ok(None),
         };
         if validate_manifest(&manifest).is_err() || manifest.state != MigrationState::Complete {
-            return Ok(false);
+            return Ok(None);
         }
         if is_section_layout_scope(manifest.migration_scope)
             && !section_split_manifest_matches_completion(&manifest, &marker_sha256, completion)?
         {
-            return Ok(false);
+            return Ok(None);
         }
         // A later share commit has the same relationship to the immutable
         // initial-layout provenance as an ordinary exact transaction.
@@ -11178,11 +11030,11 @@ pub(crate) fn section_layout_completion_evidence_matches(
 
     let Some(bytes) = read_optional_migration_file(&data_dir.join(SECTION_LAYOUT_COMPLETION_FILE))?
     else {
-        return Ok(false);
+        return Ok(None);
     };
     let ledger: SectionLayoutCompletionLedger = match serde_json::from_slice(&bytes) {
         Ok(ledger) => ledger,
-        Err(_) => return Ok(false),
+        Err(_) => return Ok(None),
     };
     let durable_evidence_names = ledger
         .legacy_cleanup
@@ -11202,30 +11054,52 @@ pub(crate) fn section_layout_completion_evidence_matches(
         durable_evidence_names.is_empty()
             && manifest_scope.is_none_or(|scope| scope == MigrationScope::SectionSplit)
     };
-    Ok(ledger.version == SECTION_LAYOUT_COMPLETION_LEDGER_VERSION
+
+    let valid = ledger.version == SECTION_LAYOUT_COMPLETION_LEDGER_VERSION
         && ledger.state == MigrationState::Complete
         && ledger.marker_sha256 == marker_sha256
         && &ledger.completion == completion
-        && durable_evidence_shape_valid
-        && ledger.legacy_cleanup.iter().all(|(name, expected)| {
-            is_sha256_hex(expected)
-                && read_target_or_empty(&data_dir.join(name))
-                    .map(|bytes| sha256(&bytes) == *expected)
-                    .unwrap_or(false)
-        })
-        && ledger.legacy_source_guards.iter().all(|(name, expected)| {
-            let current = read_optional_target(&data_dir.join(name));
-            match (expected, current) {
-                (FacadeSourceBase::Missing, Ok(None)) => true,
-                (
-                    FacadeSourceBase::Regular {
-                        sha256: expected_hash,
-                    },
-                    Ok(Some(bytes)),
-                ) => is_sha256_hex(expected_hash) && sha256(&bytes) == *expected_hash,
-                _ => false,
-            }
-        }))
+        && durable_evidence_shape_valid;
+    Ok(valid.then_some(ledger))
+}
+
+fn cleanup_matches(data_dir: &Path, name: &str, expected: &str) -> bool {
+    is_sha256_hex(expected)
+        && read_target_or_empty(&data_dir.join(name))
+            .map(|bytes| sha256(&bytes) == expected)
+            .unwrap_or(false)
+}
+
+fn guard_matches(data_dir: &Path, name: &str, expected: &FacadeSourceBase) -> bool {
+    let current = read_optional_target(&data_dir.join(name));
+    match (expected, current) {
+        (FacadeSourceBase::Missing, Ok(None)) => true,
+        (
+            FacadeSourceBase::Regular {
+                sha256: expected_hash,
+            },
+            Ok(Some(bytes)),
+        ) => is_sha256_hex(expected_hash) && sha256(&bytes) == *expected_hash,
+        _ => false,
+    }
+}
+
+pub(crate) fn section_layout_completion_evidence_matches(
+    data_dir: &Path,
+    marker: &[u8],
+    completion: &crate::section_facade::SectionLayoutCompletion,
+) -> ConfigStoreResult<bool> {
+    let Some(ledger) = validated_layout_completion(data_dir, marker, completion)? else {
+        return Ok(false);
+    };
+    Ok(ledger
+        .legacy_cleanup
+        .iter()
+        .all(|(name, expected)| cleanup_matches(data_dir, name, expected))
+        && ledger
+            .legacy_source_guards
+            .iter()
+            .all(|(name, expected)| guard_matches(data_dir, name, expected)))
 }
 
 pub(crate) fn read_embedded_legacy_root_reconciliation(
@@ -11295,87 +11169,22 @@ pub(crate) fn section_layout_allows_legacy_root_reconciliation(
     marker: &[u8],
     completion: &crate::section_facade::SectionLayoutCompletion,
 ) -> ConfigStoreResult<bool> {
-    let marker_sha256 = sha256(marker);
-    let manifest_scope = if let Some(manifest_bytes) =
-        read_optional_migration_file(&data_dir.join(MANIFEST_FILE))?
-    {
-        let manifest: MigrationManifest = match serde_json::from_slice(&manifest_bytes) {
-            Ok(manifest) => manifest,
-            Err(_) => return Ok(false),
-        };
-        if validate_manifest(&manifest).is_err() || manifest.state != MigrationState::Complete {
-            return Ok(false);
-        }
-        if is_section_layout_scope(manifest.migration_scope)
-            && !section_split_manifest_matches_completion(&manifest, &marker_sha256, completion)?
-        {
-            return Ok(false);
-        }
-        manifest
-            .migration_scope
-            .filter(|scope| *scope != MigrationScope::ConfigShare)
-    } else {
-        None
-    };
-
-    let Some(bytes) = read_optional_migration_file(&data_dir.join(SECTION_LAYOUT_COMPLETION_FILE))?
-    else {
+    let Some(ledger) = validated_layout_completion(data_dir, marker, completion)? else {
         return Ok(false);
     };
-    let ledger: SectionLayoutCompletionLedger = match serde_json::from_slice(&bytes) {
-        Ok(ledger) => ledger,
-        Err(_) => return Ok(false),
-    };
-    let durable_evidence_names = ledger
-        .legacy_cleanup
-        .keys()
-        .chain(ledger.legacy_source_guards.keys())
-        .cloned()
-        .collect::<BTreeSet<_>>();
-    let expected_durable_names = durable_legacy_authority_names();
-    let durable_evidence_shape_valid = ledger.facade_compound
-        && durable_evidence_names == expected_durable_names
-        && ledger
-            .legacy_cleanup
-            .keys()
-            .all(|name| !ledger.legacy_source_guards.contains_key(name))
-        && manifest_scope.is_none_or(|scope| scope == MigrationScope::FacadeCompound);
-    if ledger.version != SECTION_LAYOUT_COMPLETION_LEDGER_VERSION
-        || ledger.state != MigrationState::Complete
-        || ledger.marker_sha256 != marker_sha256
-        || &ledger.completion != completion
-        || !durable_evidence_shape_valid
-    {
+    if !ledger.facade_compound {
         return Ok(false);
     }
-
     let cleanups_match = ledger
         .legacy_cleanup
         .iter()
         .filter(|(name, _)| !is_durable_legacy_authority(name))
-        .all(|(name, expected)| {
-            is_sha256_hex(expected)
-                && read_target_or_empty(&data_dir.join(name))
-                    .map(|bytes| sha256(&bytes) == *expected)
-                    .unwrap_or(false)
-        });
+        .all(|(name, expected)| cleanup_matches(data_dir, name, expected));
     let guards_match = ledger
         .legacy_source_guards
         .iter()
         .filter(|(name, _)| !is_durable_legacy_authority(name))
-        .all(|(name, expected)| {
-            let current = read_optional_target(&data_dir.join(name));
-            match (expected, current) {
-                (FacadeSourceBase::Missing, Ok(None)) => true,
-                (
-                    FacadeSourceBase::Regular {
-                        sha256: expected_hash,
-                    },
-                    Ok(Some(bytes)),
-                ) => is_sha256_hex(expected_hash) && sha256(&bytes) == *expected_hash,
-                _ => false,
-            }
-        });
+        .all(|(name, expected)| guard_matches(data_dir, name, expected));
     Ok(cleanups_match && guards_match)
 }
 
@@ -12348,195 +12157,142 @@ fn install_rebased_exact_config_member(
             install_tracker,
         );
     }
-    if manifest.exact_scope == Some(ExactTransactionScope::EnvVars) {
-        return install_rebased_env_config_member(data_dir, manifest, file_index);
+    let field = match manifest.exact_scope {
+        Some(ExactTransactionScope::EnvVars) => RootField::Environment,
+        Some(ExactTransactionScope::Notifications) => RootField::Notifications,
+        Some(ExactTransactionScope::ClusterFabric) => RootField::Cluster,
+        Some(ExactTransactionScope::Connect) => {
+            return Err(ConfigStoreError::Validation(
+                "connect exact transaction has no legacy root authority".to_string(),
+            ))
+        }
+        _ => {
+            return install_rebased_proxy_config_member(
+                data_dir,
+                manifest,
+                file_index,
+                #[cfg(test)]
+                fault,
+            )
+        }
+    };
+    let name = field.name();
+    let stage_dir = validated_stage_dir(data_dir, &manifest.stage_dir)?;
+    let file = &manifest.files[file_index];
+    let staged_bytes = read_managed_file(data_dir, &manifest.stage_dir, &file.staged_name)?;
+    let staged = parse_config_root_object(
+        &staged_bytes,
+        &format!("staged {name} config transaction document is invalid"),
+    )?;
+    let target = data_dir.join(CONFIG_FILE);
+    let current = read_target_or_empty(&target)?;
+    let current_hash = sha256(&current);
+    let mut object = parse_config_root_object(
+        &current,
+        &format!("config.json changed to an invalid document during committed {name} transaction"),
+    )?;
+    let original =
+        read_encrypted_migration_backup(data_dir, &manifest.transaction_id, CONFIG_FILE)?;
+    let original = parse_config_root_object(
+        &original,
+        "config transaction backup is not a valid document",
+    )?;
+    if field == RootField::Environment {
+        merge_legacy_environment(data_dir, manifest, file, &mut object, &original, &staged)?;
+    } else {
+        let key = field.key();
+        if object.get(key) != original.get(key) && object.get(key) != staged.get(key) {
+            abort_exact_transaction(data_dir, manifest, install_tracker)?;
+            return Err(ConfigStoreError::Validation(format!(
+                "{name} metadata changed during committed transaction"
+            )));
+        }
+        field.replace(&mut object, &staged);
     }
-    if manifest.exact_scope == Some(ExactTransactionScope::Notifications) {
-        return install_rebased_notification_config_member(data_dir, manifest, file_index);
+    RootRebase {
+        name,
+        target,
+        stage_dir,
+        current_hash,
+        object,
     }
-    if manifest.exact_scope == Some(ExactTransactionScope::Connect) {
-        return Err(ConfigStoreError::Validation(
-            "connect exact transaction has no legacy root authority".to_string(),
-        ));
-    }
-    if manifest.exact_scope == Some(ExactTransactionScope::ClusterFabric) {
-        return install_rebased_cluster_config_member(
-            data_dir,
-            manifest,
-            file_index,
-            install_tracker,
-        );
-    }
-    install_rebased_proxy_config_member(
+    .install(
         data_dir,
         manifest,
         file_index,
         #[cfg(test)]
-        fault,
+        None,
     )
 }
 
-fn install_rebased_cluster_config_member(
-    data_dir: &Path,
-    manifest: &mut MigrationManifest,
-    file_index: usize,
-    install_tracker: Option<&ClusterInstallTracker>,
-) -> ConfigStoreResult<bool> {
-    let stage_dir = validated_stage_dir(data_dir, &manifest.stage_dir)?;
-    let file = manifest.files[file_index].clone();
-    let staged_bytes = read_managed_file(data_dir, &manifest.stage_dir, &file.staged_name)?;
-    let staged = parse_config_root_object(
-        &staged_bytes,
-        "staged cluster config transaction document is invalid",
-    )?;
-    let target = data_dir.join(CONFIG_FILE);
-    let current = read_target_or_empty(&target)?;
-    let current_hash = sha256(&current);
-    let mut current_object = parse_config_root_object(
-        &current,
-        "config.json changed to an invalid document during committed cluster transaction",
-    )?;
-    let original =
-        read_encrypted_migration_backup(data_dir, &manifest.transaction_id, CONFIG_FILE)?;
-    let original_object = parse_config_root_object(
-        &original,
-        "config transaction backup is not a valid document",
-    )?;
-    if current_object.get("cluster_fabric") != original_object.get("cluster_fabric")
-        && current_object.get("cluster_fabric") != staged.get("cluster_fabric")
-    {
-        abort_cluster_exact_transaction(data_dir, manifest, install_tracker)?;
-        return Err(ConfigStoreError::Validation(
-            "cluster metadata changed during committed transaction".to_string(),
-        ));
-    }
-    match staged.get("cluster_fabric").cloned() {
-        Some(value) => {
-            current_object.insert("cluster_fabric".to_string(), value);
-        }
-        None => {
-            current_object.remove("cluster_fabric");
-        }
-    }
-    let rebased = Value::Object(current_object);
-    serde_json::from_value::<crate::Config>(rebased.clone()).map_err(|_| {
-        ConfigStoreError::Validation(
-            "config.json changed to an invalid document during committed cluster transaction"
-                .to_string(),
-        )
-    })?;
-    let rebased = serde_json::to_vec_pretty(&rebased)?;
-    let staged_name = format!("{CONFIG_FILE}.rebase.{}", Uuid::new_v4());
-    AtomicFileStore::new(stage_dir.join(&staged_name)).write_bytes_without_backup(&rebased)?;
-    sync_dir(&stage_dir)?;
-    let file = &mut manifest.files[file_index];
-    file.staged_name = staged_name;
-    file.sha256 = sha256(&rebased);
-    file.original_sha256 = Some(current_hash.clone());
-    file.original_present = Some(true);
-    write_manifest(data_dir.join(MANIFEST_FILE), manifest)?;
-    if !AtomicFileStore::new(&target).write_bytes_if_hash_with_backup(&current_hash, &rebased)? {
-        return Err(ConfigStoreError::Validation(
-            "config.json changed repeatedly during committed cluster transaction".to_string(),
-        ));
-    }
-    Ok(true)
+struct RootRebase {
+    name: &'static str,
+    target: PathBuf,
+    stage_dir: PathBuf,
+    current_hash: String,
+    object: Map<String, Value>,
 }
 
-fn install_rebased_notification_config_member(
-    data_dir: &Path,
-    manifest: &mut MigrationManifest,
-    file_index: usize,
-) -> ConfigStoreResult<bool> {
-    let stage_dir = validated_stage_dir(data_dir, &manifest.stage_dir)?;
-    let file = manifest.files[file_index].clone();
-    let staged_bytes = read_managed_file(data_dir, &manifest.stage_dir, &file.staged_name)?;
-    let staged = parse_config_root_object(
-        &staged_bytes,
-        "staged notification config transaction document is invalid",
-    )?;
-    let target = data_dir.join(CONFIG_FILE);
-    let current = read_target_or_empty(&target)?;
-    let current_hash = sha256(&current);
-    let mut current_object = parse_config_root_object(
-        &current,
-        "config.json changed to an invalid document during committed notification transaction",
-    )?;
-    let original =
-        read_encrypted_migration_backup(data_dir, &manifest.transaction_id, CONFIG_FILE)?;
-    let original_object = parse_config_root_object(
-        &original,
-        "config transaction backup is not a valid document",
-    )?;
-    if current_object.get("notifications") != original_object.get("notifications")
-        && current_object.get("notifications") != staged.get("notifications")
-    {
-        abort_notification_exact_transaction(data_dir, manifest)?;
-        return Err(ConfigStoreError::Validation(
-            "notification metadata changed during committed transaction".to_string(),
-        ));
-    }
-    match staged.get("notifications").cloned() {
-        Some(value) => {
-            current_object.insert("notifications".to_string(), value);
+impl RootRebase {
+    // Persist a validated replacement and the updated manifest before the
+    // compare-and-swap. Recovery must know which exact bytes won a race.
+    fn install(
+        self,
+        data_dir: &Path,
+        manifest: &mut MigrationManifest,
+        file_index: usize,
+        #[cfg(test)] fault: Option<MigrationFault>,
+    ) -> ConfigStoreResult<bool> {
+        let Self {
+            name,
+            target,
+            stage_dir,
+            current_hash,
+            object,
+        } = self;
+        let rebased = Value::Object(object);
+        serde_json::from_value::<crate::Config>(rebased.clone()).map_err(|_| {
+            ConfigStoreError::Validation(format!(
+                "config.json changed to an invalid document during committed {name} transaction"
+            ))
+        })?;
+        let rebased = serde_json::to_vec_pretty(&rebased)?;
+        let staged_name = format!("{CONFIG_FILE}.rebase.{}", Uuid::new_v4());
+        AtomicFileStore::new(stage_dir.join(&staged_name)).write_bytes_without_backup(&rebased)?;
+        sync_dir(&stage_dir)?;
+        let file = &mut manifest.files[file_index];
+        file.staged_name = staged_name;
+        file.sha256 = sha256(&rebased);
+        file.original_sha256 = Some(current_hash.clone());
+        file.original_present = Some(true);
+        write_manifest(data_dir.join(MANIFEST_FILE), manifest)?;
+        #[cfg(test)]
+        if fault == Some(MigrationFault::AfterExactProxyConfigRebaseManifestExternalWrite) {
+            inject_external_proxy_root_write(&target)?;
+            return Err(injected_fault());
         }
-        None => {
-            current_object.remove("notifications");
+        if !AtomicFileStore::new(&target)
+            .write_bytes_if_hash_with_backup(&current_hash, &rebased)?
+        {
+            return Err(ConfigStoreError::Validation(format!(
+                "config.json changed repeatedly during committed {name} transaction"
+            )));
         }
+        Ok(true)
     }
-    let rebased = Value::Object(current_object);
-    serde_json::from_value::<crate::Config>(rebased.clone()).map_err(|_| {
-        ConfigStoreError::Validation(
-            "config.json changed to an invalid document during committed notification transaction"
-                .to_string(),
-        )
-    })?;
-    let rebased = serde_json::to_vec_pretty(&rebased)?;
-    let staged_name = format!("{CONFIG_FILE}.rebase.{}", Uuid::new_v4());
-    AtomicFileStore::new(stage_dir.join(&staged_name)).write_bytes_without_backup(&rebased)?;
-    sync_dir(&stage_dir)?;
-    let file = &mut manifest.files[file_index];
-    file.staged_name = staged_name;
-    file.sha256 = sha256(&rebased);
-    file.original_sha256 = Some(current_hash.clone());
-    file.original_present = Some(true);
-    write_manifest(data_dir.join(MANIFEST_FILE), manifest)?;
-    if !AtomicFileStore::new(&target).write_bytes_if_hash_with_backup(&current_hash, &rebased)? {
-        return Err(ConfigStoreError::Validation(
-            "config.json changed repeatedly during committed notification transaction".to_string(),
-        ));
-    }
-    Ok(true)
 }
 
-fn install_rebased_env_config_member(
+fn merge_legacy_environment(
     data_dir: &Path,
-    manifest: &mut MigrationManifest,
-    file_index: usize,
-) -> ConfigStoreResult<bool> {
-    let stage_dir = validated_stage_dir(data_dir, &manifest.stage_dir)?;
-    let file = manifest.files[file_index].clone();
-    let staged_bytes = read_managed_file(data_dir, &manifest.stage_dir, &file.staged_name)?;
-    let staged = parse_config_root_object(
-        &staged_bytes,
-        "staged env config transaction document is invalid",
-    )?;
-    let target = data_dir.join(CONFIG_FILE);
-    let current = read_target_or_empty(&target)?;
-    let current_hash = sha256(&current);
-    let mut current_object = parse_config_root_object(
-        &current,
-        "config.json changed to an invalid document during committed env transaction",
-    )?;
-    let original =
-        read_encrypted_migration_backup(data_dir, &manifest.transaction_id, CONFIG_FILE)?;
-    let original_object = parse_config_root_object(
-        &original,
-        "config transaction backup is not a valid document",
-    )?;
-    let current_entries = env_entry_map(&current_object)?;
-    let original_entries = env_entry_map(&original_object)?;
-    let staged_entries = env_entry_map(&staged)?;
+    manifest: &MigrationManifest,
+    file: &StagedFile,
+    current_object: &mut Map<String, Value>,
+    original_object: &Map<String, Value>,
+    staged: &Map<String, Value>,
+) -> ConfigStoreResult<()> {
+    let mut merged_entries = env_entry_map(current_object)?;
+    let original_entries = env_entry_map(original_object)?;
+    let staged_entries = env_entry_map(staged)?;
     let touched_names = file
         .touched_env_names
         .iter()
@@ -12547,7 +12303,6 @@ fn install_rebased_env_config_member(
             "committed env transaction is missing touched names".to_string(),
         ));
     }
-    let mut merged_entries = current_entries.clone();
     let required_refs = manifest
         .files
         .iter()
@@ -12560,107 +12315,52 @@ fn install_rebased_env_config_member(
         })
         .unwrap_or_default();
     for name in &touched_names {
-        let current_entry = current_entries.get(name);
+        let current_entry = merged_entries.get(name);
         let original_entry = original_entries.get(name);
         let staged_entry = staged_entries.get(name);
         if current_entry == staged_entry {
             continue;
         }
-        match staged_entry {
-            Some(staged_entry) => {
-                match merge_env_entry_three_way(current_entry, original_entry, staged_entry)? {
-                    Some(merged) => {
-                        merged_entries.insert(name.clone(), merged);
-                    }
-                    None => {
-                        let current_ref = current_entry
-                            .and_then(|entry| entry.get("credential_ref"))
-                            .and_then(Value::as_str);
-                        if current_ref.is_some_and(|reference| required_refs.contains(reference)) {
-                            // The external same-name winner still consumes the
-                            // credential required by the transaction. Keep both;
-                            // rolling the credential back could manufacture a
-                            // dangling configured reference.
-                            continue;
-                        }
-                        abort_env_exact_transaction(data_dir, manifest)?;
-                        return Err(ConfigStoreError::Validation(
-                            "env metadata changed during committed transaction".to_string(),
-                        ));
-                    }
-                }
-            }
-            None => {
-                if env_known_fields(current_entry) == env_known_fields(original_entry) {
-                    merged_entries.remove(name);
-                } else if current_entry.is_some() {
-                    let current_ref = current_entry
-                        .and_then(|entry| entry.get("credential_ref"))
-                        .and_then(Value::as_str);
-                    if !current_ref.is_some_and(|reference| required_refs.contains(reference)) {
-                        abort_env_exact_transaction(data_dir, manifest)?;
-                        return Err(ConfigStoreError::Validation(
-                            "env metadata changed during committed transaction".to_string(),
-                        ));
-                    }
-                }
-            }
-        }
-    }
-    let mut ordered = Vec::new();
-    let mut emitted = BTreeSet::new();
-    if let Some(current_array) = current_object.get("env_vars").and_then(Value::as_array) {
-        for entry in current_array {
-            let Some(name) = entry.get("name").and_then(Value::as_str) else {
+        if let Some(staged_entry) = staged_entry {
+            if let Some(merged) =
+                merge_env_entry_three_way(current_entry, original_entry, staged_entry)?
+            {
+                merged_entries.insert(name.clone(), merged);
                 continue;
-            };
-            if let Some(merged) = merged_entries.get(name) {
-                ordered.push(merged.clone());
-                emitted.insert(name.to_string());
             }
+        } else if env_known_fields(current_entry) == env_known_fields(original_entry) {
+            merged_entries.remove(name);
+            continue;
+        }
+        // A concurrent same-name winner may still depend on the credential
+        // we just installed. Rolling that reference back would leave it dangling.
+        let current_ref = current_entry
+            .and_then(|entry| entry.get("credential_ref"))
+            .and_then(Value::as_str);
+        if !current_ref.is_some_and(|reference| required_refs.contains(reference)) {
+            abort_matching_scope(data_dir, manifest, ExactTransactionScope::EnvVars)?;
+            return Err(ConfigStoreError::Validation(
+                "env metadata changed during committed transaction".into(),
+            ));
         }
     }
-    if let Some(staged_array) = staged.get("env_vars").and_then(Value::as_array) {
-        for entry in staged_array {
-            let Some(name) = entry.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            if !emitted.contains(name) {
-                if let Some(merged) = merged_entries.get(name) {
-                    ordered.push(merged.clone());
-                    emitted.insert(name.to_string());
-                }
-            }
-        }
-    }
+
+    // Both documents have unique names. Taking entries in order keeps live
+    // positions first, appends new names in staged order and emits each once.
+    let ordered = [&*current_object, staged]
+        .into_iter()
+        .filter_map(|root| root.get("env_vars").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|entry| entry.get("name").and_then(Value::as_str))
+        .filter_map(|name| merged_entries.remove(name))
+        .collect::<Vec<_>>();
     if ordered.is_empty() {
         current_object.remove("env_vars");
     } else {
         current_object.insert("env_vars".to_string(), Value::Array(ordered));
     }
-    let rebased = Value::Object(current_object);
-    serde_json::from_value::<crate::Config>(rebased.clone()).map_err(|_| {
-        ConfigStoreError::Validation(
-            "config.json changed to an invalid document during committed env transaction"
-                .to_string(),
-        )
-    })?;
-    let rebased = serde_json::to_vec_pretty(&rebased)?;
-    let staged_name = format!("{CONFIG_FILE}.rebase.{}", Uuid::new_v4());
-    AtomicFileStore::new(stage_dir.join(&staged_name)).write_bytes_without_backup(&rebased)?;
-    sync_dir(&stage_dir)?;
-    let file = &mut manifest.files[file_index];
-    file.staged_name = staged_name;
-    file.sha256 = sha256(&rebased);
-    file.original_sha256 = Some(current_hash.clone());
-    file.original_present = Some(true);
-    write_manifest(data_dir.join(MANIFEST_FILE), manifest)?;
-    if !AtomicFileStore::new(&target).write_bytes_if_hash_with_backup(&current_hash, &rebased)? {
-        return Err(ConfigStoreError::Validation(
-            "config.json changed repeatedly during committed env transaction".to_string(),
-        ));
-    }
-    Ok(true)
+
+    Ok(())
 }
 
 const ENV_ENTRY_KNOWN_KEYS: [&str; 7] = [
@@ -12802,40 +12502,27 @@ fn install_rebased_proxy_config_member(
     let original_domain = proxy_auth_domain(&original_object);
     let staged_domain = proxy_auth_domain(&staged_object);
     if current_domain != original_domain && current_domain != staged_domain {
-        abort_proxy_exact_transaction(data_dir, manifest)?;
+        abort_matching_scope(data_dir, manifest, ExactTransactionScope::ProxyAuth)?;
         return Err(ConfigStoreError::Validation(
             "proxy authentication metadata changed during committed transaction".to_string(),
         ));
     }
     replace_proxy_auth_domain(&mut object, &staged_object);
-    let rebased = Value::Object(object);
-    serde_json::from_value::<crate::Config>(rebased.clone()).map_err(|_| {
-        ConfigStoreError::Validation(
-            "config.json changed to an invalid document during committed proxy transaction"
-                .to_string(),
-        )
-    })?;
-    let rebased = serde_json::to_vec_pretty(&rebased)?;
-    let staged_name = format!("{CONFIG_FILE}.rebase.{}", Uuid::new_v4());
-    AtomicFileStore::new(stage_dir.join(&staged_name)).write_bytes_without_backup(&rebased)?;
-    sync_dir(&stage_dir)?;
-    let file = &mut manifest.files[file_index];
-    file.staged_name = staged_name;
-    file.sha256 = sha256(&rebased);
-    file.original_sha256 = Some(current_hash.clone());
-    file.original_present = Some(true);
-    write_manifest(data_dir.join(MANIFEST_FILE), manifest)?;
-    #[cfg(test)]
-    if fault == Some(MigrationFault::AfterExactProxyConfigRebaseManifestExternalWrite) {
-        inject_external_proxy_root_write(&target)?;
-        return Err(injected_fault());
+
+    RootRebase {
+        name: "proxy",
+        target,
+        stage_dir,
+        current_hash,
+        object,
     }
-    if !AtomicFileStore::new(&target).write_bytes_if_hash_with_backup(&current_hash, &rebased)? {
-        return Err(ConfigStoreError::Validation(
-            "config.json changed repeatedly during committed proxy transaction".to_string(),
-        ));
-    }
-    Ok(true)
+    .install(
+        data_dir,
+        manifest,
+        file_index,
+        #[cfg(test)]
+        fault,
+    )
 }
 
 fn ensure_proxy_ref_has_no_durable_non_proxy_consumers(
