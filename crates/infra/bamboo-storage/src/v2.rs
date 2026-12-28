@@ -6754,6 +6754,24 @@ impl SessionStoreV2 {
         Ok(())
     }
 
+    fn actor_tree_write_root(session: &Session) -> &str {
+        if session.kind == SessionKind::Root {
+            session.id.as_str()
+        } else {
+            session.root_session_id.as_str()
+        }
+    }
+
+    fn runtime_snapshot_for_write(
+        session: &Session,
+        previous: Option<&Session>,
+        writer: Option<&root_actor_runtime::RootActorWriteProof>,
+    ) -> Session {
+        let mut snapshot = runtime_sidecar_snapshot(session);
+        Self::adopt_managed_task_blocker(&mut snapshot, previous, writer);
+        snapshot
+    }
+
     /// Recompute provenance under the same physical guard as the Task write.
     /// The caller's snapshot never grants itself attribution, and a full save
     /// may only carry forward a matching sidecar revision.
@@ -9549,21 +9567,13 @@ impl SessionStoreV2 {
         let abs_dir = self.abs_path_from_rel(rel);
         let mut stages = SaveStageDurations::default();
         let serialization_started = Instant::now();
-        let mut runtime_snapshot = runtime_sidecar_snapshot(session);
-        Self::adopt_managed_task_blocker(
-            &mut runtime_snapshot,
-            previous,
-            guards.root_actor.as_ref(),
-        );
+        let runtime_snapshot =
+            Self::runtime_snapshot_for_write(session, previous, guards.root_actor.as_ref());
         let runtime_bytes = serde_json::to_vec_pretty(&runtime_snapshot)
             .map_err(|error| other_io_error(error.to_string()))?;
         stages.serialization = serialization_started.elapsed();
         let serialized_bytes = runtime_bytes.len();
-        let root_id = if session.kind == SessionKind::Root {
-            session.id.as_str()
-        } else {
-            session.root_session_id.as_str()
-        };
+        let root_id = Self::actor_tree_write_root(session);
         let tree = self.acquire_actor_tree_write_guard(root_id).await?;
         guards.hold_tree(tree);
         let tree_projection_changed = previous

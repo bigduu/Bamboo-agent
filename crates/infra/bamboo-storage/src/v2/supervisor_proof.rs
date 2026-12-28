@@ -214,14 +214,10 @@ impl SessionStoreV2 {
         &self,
         directory: &Path,
         incoming: &Session,
-        prepared: bool,
         guards: &Arc<DefaultWriterGuards>,
     ) -> io::Result<()> {
-        if prepared {
-            self.write_default_supervisor_proof(directory, incoming, ProofState::Committed, guards)
-                .await?;
-        }
-        Ok(())
+        self.write_default_supervisor_proof(directory, incoming, ProofState::Committed, guards)
+            .await
     }
 
     pub(super) async fn prepare_supervisor_management_proof(

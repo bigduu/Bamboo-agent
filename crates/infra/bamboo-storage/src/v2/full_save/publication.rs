@@ -1,6 +1,301 @@
 //! Ordered publication of a reconciled full save under the original writer guards.
 
 use super::*;
+use default_actor_context::StagedDefault;
+use root_context::RootToolProofFault;
+use supervisor_proof::SupervisorProofFault;
+
+struct SaveBuffers {
+    main: Vec<u8>,
+    rows: Option<Vec<u8>>,
+    runtime: Vec<u8>,
+}
+
+impl SaveBuffers {
+    fn serialized_bytes(&self) -> usize {
+        self.runtime
+            .len()
+            .saturating_add(self.main.len())
+            .saturating_add(
+                self.rows
+                    .as_ref()
+                    .map_or(0, |rows| rows.len().saturating_sub(1)),
+            )
+    }
+}
+
+struct PreparedProofs {
+    root: bool,
+    supervisor: bool,
+}
+
+// Keep the admission and deferred sidecar with the resident Main, and the
+// search revision with the Main it was staged alongside. A scoped writer
+// never owns a temporary file or a deferred sidecar.
+enum MainWrite<'a> {
+    Resident {
+        main: Vec<u8>,
+        admission: &'a bamboo_domain::AdmissionGate,
+        runtime: Vec<u8>,
+    },
+    Scoped {
+        main: Vec<u8>,
+        rows: Option<Vec<u8>>,
+    },
+    Staged {
+        search: StagedDefault,
+        main: StagedDefault,
+    },
+}
+
+// Only the resident path has a second sidecar write. Only the ordinary
+// path can publish an already staged revision.
+enum AfterMain {
+    Runtime(Vec<u8>),
+    Complete,
+    Revision(StagedDefault),
+}
+
+struct Publication<'a> {
+    store: &'a SessionStoreV2,
+    session: &'a Session,
+    guards: &'a Arc<DefaultWriterGuards>,
+    directory: &'a Path,
+    main: &'a Path,
+    runtime: PathBuf,
+    revision: PathBuf,
+}
+
+impl<'a> Publication<'a> {
+    async fn prepare_proofs(&self) -> io::Result<PreparedProofs> {
+        let root = self
+            .store
+            .prepare_root_tool_proof_for_full_save(self.directory, self.session, self.guards)
+            .await?;
+        if root {
+            self.store
+                .maybe_fail_root_tool_proof(RootToolProofFault::Prepared)?;
+        }
+        let supervisor = self
+            .store
+            .prepare_supervisor_proof_for_full_save(self.directory, self.session, self.guards)
+            .await?;
+        if supervisor {
+            self.store
+                .maybe_fail_supervisor_proof(SupervisorProofFault::Prepared)?;
+        }
+        Ok(PreparedProofs { root, supervisor })
+    }
+
+    fn incremental(&self, proofs: &PreparedProofs, has_previous: bool, presentation: bool) -> bool {
+        let guards = self.guards;
+        let session = self.session;
+        guards.root_actor.is_some()
+            && session.kind == SessionKind::Root
+            && session.authority_identity.is_ordinary()
+            && guards.input.is_none()
+            && guards.scoped_loop.is_none()
+            && guards.root_mode_context.is_none()
+            && guards.resident_idle_assignment.is_none()
+            && guards.once_response_handoff.is_none()
+            && guards.parent_question_answer.is_none()
+            && guards.scoped_input.is_none()
+            && !guards.root_outcome_finalized
+            && !proofs.root
+            && !proofs.supervisor
+            && has_previous
+            && session.pending_question.is_none()
+            && !presentation
+            && session
+                .agent_runtime_state
+                .as_ref()
+                .is_some_and(|s| s.status == bamboo_domain::AgentStatusState::Running)
+    }
+
+    async fn stage_runtime(
+        &self,
+        incremental: bool,
+        manifest_len: usize,
+        runtime_snapshot: &Session,
+        runtime_bytes: Vec<u8>,
+    ) -> io::Result<()> {
+        if incremental {
+            let started = Instant::now();
+            let plan =
+                joint_runtime::plan(&self.runtime, self.session, runtime_snapshot, manifest_len)
+                    .await?;
+            tracing::debug!(
+                target: "bamboo.session_persistence",
+                phase = "checkpoint_runtime",
+                action = match &plan {
+                    joint_runtime::Publication::Reuse => "reuse",
+                    joint_runtime::Publication::Install(_) => "install",
+                    joint_runtime::Publication::Separate => "separate",
+                },
+                plan_us = started.elapsed().as_micros() as u64,
+                "Checkpoint runtime plan selected"
+            );
+            match plan {
+                joint_runtime::Publication::Reuse => return Ok(()),
+                joint_runtime::Publication::Install(marker) => {
+                    return self
+                        .store
+                        .write_default_bytes(&self.runtime, marker, self.guards)
+                        .await
+                }
+                joint_runtime::Publication::Separate => {}
+            }
+        }
+        self.store
+            .write_default_bytes(&self.runtime, runtime_bytes, self.guards)
+            .await
+    }
+
+    async fn stage(
+        &self,
+        previous: Option<&Session>,
+        buffers: SaveBuffers,
+        runtime_snapshot: &Session,
+        revision: &str,
+        incremental: bool,
+    ) -> io::Result<MainWrite<'a>> {
+        let SaveBuffers {
+            main,
+            rows,
+            runtime,
+        } = buffers;
+        if let Some(admission) = self.guards.resident_idle_assignment.as_ref() {
+            if admission.is_cancelled() {
+                return Err(resident_idle_assignment::cancelled());
+            }
+            let previous = previous.ok_or_else(|| {
+                other_io_error("idle resident assignment requires an existing Child")
+            })?;
+            // Keep the prior control plane readable until Main publishes the
+            // matching receipt. After publication Main can also supply the
+            // control plane if the final sidecar projection was interrupted.
+            let mut prepared = runtime_sidecar_snapshot(previous);
+            let receipt = self
+                .session
+                .metadata
+                .get(resident_idle_assignment::RECEIPT)
+                .ok_or_else(|| {
+                    other_io_error("idle resident assignment is missing its Main receipt")
+                })?;
+            prepared
+                .metadata
+                .insert(resident_idle_assignment::PREPARED.into(), receipt.clone());
+            self.store
+                .write_default_bytes(
+                    &self.runtime,
+                    serde_json::to_vec_pretty(&prepared)?,
+                    self.guards,
+                )
+                .await?;
+
+            return Ok(MainWrite::Resident {
+                main,
+                admission,
+                runtime,
+            });
+        }
+        if self.guards.scoped_loop.is_some() {
+            // Keep the delivery guard through preparation, rollback and directory sync.
+            self.store
+                .write_default_bytes(&self.runtime, runtime, self.guards)
+                .await?;
+            return Ok(MainWrite::Scoped { main, rows });
+        }
+        // Join every job on failure. Check the sidecar first, then Main, then
+        // the revision. Staging alone cannot publish Main or the revision.
+        let (sidecar, main, search) = tokio::join!(
+            self.stage_runtime(incremental, main.len(), runtime_snapshot, runtime),
+            SessionStoreV2::stage_default_write(self.main, main, rows, self.guards, incremental),
+            SessionStoreV2::stage_default_write(
+                &self.revision,
+                revision.as_bytes().to_vec(),
+                None,
+                self.guards,
+                incremental
+            )
+        );
+        sidecar?;
+        Ok(MainWrite::Staged {
+            main: main?,
+            search: search?,
+        })
+    }
+
+    fn before_main(&self, proofs: &PreparedProofs) -> io::Result<()> {
+        if proofs.root {
+            self.store
+                .maybe_fail_root_tool_proof(RootToolProofFault::Runtime)?;
+        }
+        if proofs.supervisor {
+            self.store
+                .maybe_fail_supervisor_proof(SupervisorProofFault::Runtime)?;
+        }
+        #[cfg(feature = "test-utils")]
+        self.store.check_full_save_fault(&self.session.id, false)?;
+        #[cfg(feature = "test-utils")]
+        if self.guards.once_response_handoff.is_some() {
+            let mut fault = self.store.once_handoff_claim_fault.lock().unwrap();
+            if fault.as_deref() == Some(&self.session.id) {
+                fault.take();
+                return Err(io::Error::other(
+                    "injected Once handoff interruption before Main",
+                ));
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn publish_main(&self, main: MainWrite<'_>) -> io::Result<AfterMain> {
+        Ok(match main {
+            MainWrite::Resident {
+                main,
+                admission,
+                runtime,
+            } => {
+                self.store
+                    .write_resident_idle_assignment_main(self.main, main, self.guards, admission)
+                    .await?;
+                AfterMain::Runtime(runtime)
+            }
+            MainWrite::Scoped { main, rows } => {
+                self.store
+                    .write_default_bytes_with_root_lease(self.main, main, self.guards, rows)
+                    .await?;
+                AfterMain::Complete
+            }
+            MainWrite::Staged { main, search } => {
+                self.store.publish_staged_default(main).await?;
+                AfterMain::Revision(search)
+            }
+        })
+    }
+
+    async fn commit_proofs(&self, proofs: PreparedProofs) -> io::Result<()> {
+        if proofs.root {
+            self.store
+                .maybe_fail_root_tool_proof(RootToolProofFault::Main)?;
+            self.store
+                .commit_root_tool_proof_after_full_save(self.directory, self.session, self.guards)
+                .await?;
+            self.store
+                .maybe_fail_root_tool_proof(RootToolProofFault::Committed)?;
+        }
+        if proofs.supervisor {
+            self.store
+                .commit_supervisor_proof_after_full_save(self.directory, self.session, self.guards)
+                .await?;
+            self.store
+                .maybe_fail_supervisor_proof(SupervisorProofFault::Committed)?;
+        }
+        Ok(())
+    }
+}
 
 impl SessionStoreV2 {
     pub(in crate::v2) async fn publish_full_save(
@@ -50,26 +345,23 @@ impl SessionStoreV2 {
         let serialization_started = Instant::now();
         let retention =
             self.retain_provider_transcript_history(&mut persisted.provider_transcript)?;
-        let (session_bytes, rows) = if guards.resident_idle_assignment.is_some() {
+        let (main, rows) = if guards.resident_idle_assignment.is_some() {
             (compact_main::serialize_main(persisted)?, None)
         } else {
             let (main, rows) = history_log::encode_session(persisted)?;
             (main, Some(rows))
         };
         let session = &*persisted;
-        let mut runtime_snapshot = runtime_sidecar_snapshot(session);
-        Self::adopt_managed_task_blocker(&mut runtime_snapshot, previous_sidecar.as_ref(), None);
-        let runtime_bytes = serde_json::to_vec_pretty(&runtime_snapshot)?;
-        let serialized_bytes = runtime_bytes
-            .len()
-            .saturating_add(session_bytes.len())
-            .saturating_add(rows.as_ref().map_or(0, |rows| rows.len().saturating_sub(1)));
-        stages.serialization = serialization_started.elapsed();
-        let root_id = if session.kind == SessionKind::Root {
-            session.id.as_str()
-        } else {
-            session.root_session_id.as_str()
+        let runtime_snapshot =
+            Self::runtime_snapshot_for_write(session, previous_sidecar.as_ref(), None);
+        let buffers = SaveBuffers {
+            main,
+            rows,
+            runtime: serde_json::to_vec_pretty(&runtime_snapshot)?,
         };
+        let serialized_bytes = buffers.serialized_bytes();
+        stages.serialization = serialization_started.elapsed();
+        let root_id = Self::actor_tree_write_root(session);
         if !profile && !guards.retains_tree_for(root_id) {
             let tree = self.acquire_actor_tree_write_guard(root_id).await?;
             guards.hold_tree(tree);
@@ -103,7 +395,7 @@ impl SessionStoreV2 {
         // announce an availability change from a buffer that will not be used.
         let runtime_availability_changed = presentation_observations.is_none()
             && self
-                .actor_tree_runtime_availability_changed(session, &abs_dir, runtime_bytes.len())
+                .actor_tree_runtime_availability_changed(session, &abs_dir, buffers.runtime.len())
                 .await?;
         if previous_projection.as_ref() != Some(&actor_tree_session_projection(session))
             || runtime_availability_changed
@@ -156,185 +448,42 @@ impl SessionStoreV2 {
         self.maybe_pause_full_save_at_main(&session.id, false).await;
 
         let filesystem_started = Instant::now();
-        let root_proof_prepared = self
-            .prepare_root_tool_proof_for_full_save(&abs_dir, session, guards)
-            .await?;
-        if root_proof_prepared {
-            self.maybe_fail_root_tool_proof(root_context::RootToolProofFault::Prepared)?;
-        }
-        let supervisor_proof_prepared = self
-            .prepare_supervisor_proof_for_full_save(&abs_dir, session, guards)
-            .await?;
-        if supervisor_proof_prepared {
-            self.maybe_fail_supervisor_proof(supervisor_proof::SupervisorProofFault::Prepared)?;
-        }
-        let runtime_path = abs_dir.join(RUNTIME_SIDECAR_FILE);
-        // Staging never publishes Main or the search revision. Join all jobs
-        // even on failure. Authority is checked again at each ordered rename.
-        let revision_path = abs_dir.join(SEARCH_INDEX_REVISION_FILE);
-        let revision = Uuid::new_v4().to_string();
-        let incremental = guards.root_actor.is_some()
-            && session.kind == SessionKind::Root
-            && session.authority_identity.is_ordinary()
-            && guards.input.is_none()
-            && guards.scoped_loop.is_none()
-            && guards.root_mode_context.is_none()
-            && guards.resident_idle_assignment.is_none()
-            && guards.once_response_handoff.is_none()
-            && guards.parent_question_answer.is_none()
-            && guards.scoped_input.is_none()
-            && !guards.root_outcome_finalized
-            && !root_proof_prepared
-            && !supervisor_proof_prepared
-            && previous_version.is_some()
-            && session.pending_question.is_none()
-            && mutation.is_none()
-            && session
-                .agent_runtime_state
-                .as_ref()
-                .is_some_and(|s| s.status == bamboo_domain::AgentStatusState::Running);
-        let staging_started = Instant::now();
-        let (deferred_runtime, main, search) = if let Some(admission) =
-            guards.resident_idle_assignment.as_ref()
-        {
-            if admission.is_cancelled() {
-                return Err(resident_idle_assignment::cancelled());
-            }
-            let previous = previous_sidecar
-                .as_ref()
-                .or(save.previous_main.as_ref())
-                .ok_or_else(|| {
-                    other_io_error("idle resident assignment requires an existing Child")
-                })?;
-            // Keep the prior control plane readable until Main publishes the
-            // matching receipt. After publication Main can also supply the
-            // control plane if the final sidecar projection was interrupted.
-            let mut prepared = runtime_sidecar_snapshot(previous);
-            let receipt = session
-                .metadata
-                .get(resident_idle_assignment::RECEIPT)
-                .ok_or_else(|| {
-                    other_io_error("idle resident assignment is missing its Main receipt")
-                })?;
-            prepared
-                .metadata
-                .insert(resident_idle_assignment::PREPARED.into(), receipt.clone());
-            self.write_default_bytes(&runtime_path, serde_json::to_vec_pretty(&prepared)?, guards)
-                .await?;
-            (
-                Some(runtime_bytes),
-                default_actor_context::MainWrite::Resident(session_bytes),
-                None,
-            )
-        } else if guards.scoped_loop.is_some() {
-            // A scoped writer retains the delivery guard continuously through
-            // history preparation, rollback, publication and directory sync.
-            self.write_default_bytes(&runtime_path, runtime_bytes, guards)
-                .await?;
-            (
-                None,
-                default_actor_context::MainWrite::Scoped(session_bytes, rows),
-                None,
-            )
-        } else {
-            let manifest_len = session_bytes.len();
-            let write_runtime = async {
-                if incremental {
-                    let started = Instant::now();
-                    let plan = joint_runtime::plan(
-                        &runtime_path,
-                        session,
-                        &runtime_snapshot,
-                        manifest_len,
-                    )
-                    .await?;
-                    tracing::debug!(target: "bamboo.session_persistence", phase = "checkpoint_runtime",
-                        action = match &plan {
-                            joint_runtime::Publication::Reuse => "reuse",
-                            joint_runtime::Publication::Install(_) => "install",
-                            joint_runtime::Publication::Separate => "separate",
-                        },
-                        plan_us = started.elapsed().as_micros() as u64,
-                        "Checkpoint runtime plan selected");
-                    match plan {
-                        joint_runtime::Publication::Reuse => return Ok(()),
-                        joint_runtime::Publication::Install(marker) => {
-                            return self
-                                .write_default_bytes(&runtime_path, marker, guards)
-                                .await
-                        }
-                        joint_runtime::Publication::Separate => {}
-                    }
-                }
-                self.write_default_bytes(&runtime_path, runtime_bytes, guards)
-                    .await
-            };
-            let (sidecar, main, search) = tokio::join!(
-                write_runtime,
-                Self::stage_default_write(&path, session_bytes, rows, guards, incremental),
-                Self::stage_default_write(
-                    &revision_path,
-                    revision.as_bytes().to_vec(),
-                    None,
-                    guards,
-                    incremental
-                ),
-            );
-            sidecar?;
-            (
-                None,
-                default_actor_context::MainWrite::Staged(main?),
-                Some(search?),
-            )
+        let publication = Publication {
+            store: self,
+            session,
+            guards,
+            directory: &abs_dir,
+            main: &path,
+            runtime: abs_dir.join(RUNTIME_SIDECAR_FILE),
+            revision: abs_dir.join(SEARCH_INDEX_REVISION_FILE),
         };
-        if root_proof_prepared {
-            self.maybe_fail_root_tool_proof(root_context::RootToolProofFault::Runtime)?;
-        }
-        if supervisor_proof_prepared {
-            self.maybe_fail_supervisor_proof(supervisor_proof::SupervisorProofFault::Runtime)?;
-        }
-        #[cfg(feature = "test-utils")]
-        self.check_full_save_fault(&session.id, false)?;
-        #[cfg(feature = "test-utils")]
-        if guards.once_response_handoff.is_some() {
-            let mut fault = self.once_handoff_claim_fault.lock().unwrap();
-            if fault.as_deref() == Some(&session.id) {
-                fault.take();
-                return Err(io::Error::other(
-                    "injected Once handoff interruption before Main",
-                ));
-            }
-        }
-        // Choose projection ownership before publication. Advancing the
-        // revision and the local Session list remains part of the write.
+        let proofs = publication.prepare_proofs().await?;
+        let revision = Uuid::new_v4().to_string();
+        let incremental =
+            publication.incremental(&proofs, previous_version.is_some(), mutation.is_some());
+        let staging_started = Instant::now();
+        let main = publication
+            .stage(
+                previous_sidecar.as_ref().or(save.previous_main.as_ref()),
+                buffers,
+                &runtime_snapshot,
+                &revision,
+                incremental,
+            )
+            .await?;
+        publication.before_main(&proofs)?;
+        // Evict before the first possible append. Cancellation or a late
+        // failure can still leave a complete checkpoint record on disk.
         let checkpoint = match &main {
-            default_actor_context::MainWrite::Staged(staged) if incremental => {
-                // A late failure can leave a complete record on disk. Evict
-                // before the first possible append, including cancellation.
-                let manifest = staged.manifest_digest()?;
+            MainWrite::Staged { main, .. } if incremental => {
+                let manifest = main.manifest_digest()?;
                 recent_history::invalidate(&path);
                 Some(manifest)
             }
             _ => None,
         };
         let main_started = Instant::now();
-        match main {
-            default_actor_context::MainWrite::Resident(bytes) => {
-                let admission = guards
-                    .resident_idle_assignment
-                    .as_ref()
-                    .expect("resident admission");
-                self.write_resident_idle_assignment_main(&path, bytes, guards, admission)
-                    .await?;
-            }
-            default_actor_context::MainWrite::Scoped(bytes, rows) => {
-                self.write_default_bytes_with_root_lease(&path, bytes, guards, rows)
-                    .await?;
-            }
-            default_actor_context::MainWrite::Staged(main) => {
-                self.publish_staged_default(main).await?;
-            }
-        }
+        let after_main = publication.publish_main(main).await?;
         let main_elapsed = main_started.elapsed();
         self.persistence_metrics
             .record_provider_transcript_retention(retention);
@@ -342,28 +491,17 @@ impl SessionStoreV2 {
         self.maybe_pause_full_save_at_main(&session.id, true).await;
         #[cfg(feature = "test-utils")]
         self.check_full_save_fault(&session.id, true)?;
-        if let Some(runtime_bytes) = deferred_runtime {
-            self.write_default_bytes(&runtime_path, runtime_bytes, guards)
-                .await?;
-        }
-        if root_proof_prepared {
-            self.maybe_fail_root_tool_proof(root_context::RootToolProofFault::Main)?;
-        }
-        self.commit_root_tool_proof_after_full_save(&abs_dir, session, root_proof_prepared, guards)
-            .await?;
-        if root_proof_prepared {
-            self.maybe_fail_root_tool_proof(root_context::RootToolProofFault::Committed)?;
-        }
-        self.commit_supervisor_proof_after_full_save(
-            &abs_dir,
-            session,
-            supervisor_proof_prepared,
-            guards,
-        )
-        .await?;
-        if supervisor_proof_prepared {
-            self.maybe_fail_supervisor_proof(supervisor_proof::SupervisorProofFault::Committed)?;
-        }
+        let search = match after_main {
+            AfterMain::Runtime(runtime) => {
+                self.write_default_bytes(&publication.runtime, runtime, guards)
+                    .await?;
+                None
+            }
+            AfterMain::Complete => None,
+            AfterMain::Revision(search) => Some(search),
+        };
+        publication.commit_proofs(proofs).await?;
+        let revision_path = publication.revision;
         if let Some((path, bytes)) = profile_observation {
             self.write_default_bytes(&path, bytes, guards).await?;
         }
@@ -449,6 +587,6 @@ impl SessionStoreV2 {
             total_ms = total.as_millis() as u64,
             "session durable commit completed; search indexing deferred"
         );
-        Ok((profile || mutation.is_some()).then(|| session.clone()))
+        Ok(presentation_candidate.or_else(|| profile.then(|| persisted.clone())))
     }
 }

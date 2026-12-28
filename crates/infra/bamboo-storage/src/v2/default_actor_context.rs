@@ -4,12 +4,6 @@
 use super::*;
 use bamboo_domain::{ActorDirectoryEntry, ActorLogicalState, SessionAuthorityConflict};
 
-pub(super) enum MainWrite {
-    Resident(Vec<u8>),
-    Scoped(Vec<u8>, Option<Vec<u8>>),
-    Staged(StagedDefault),
-}
-
 // Field order matters on cancellation. Roll back history before unlocking
 // the Session, even when the blocking task returns after its caller exits.
 pub(super) struct StagedDefault {
