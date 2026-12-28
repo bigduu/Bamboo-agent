@@ -103,55 +103,46 @@ pub enum AppError {
 }
 
 #[derive(Serialize)]
-struct JsonError {
-    message: String,
-    r#type: String,
+struct JsonError<'a> {
+    message: &'a str,
+    r#type: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
-    code: Option<String>,
+    code: Option<&'a str>,
 }
 
-#[derive(Serialize)]
-struct JsonErrorWrapper {
-    error: JsonError,
+impl<'a> JsonError<'a> {
+    fn new(message: &'a str, code: Option<&'a str>) -> Self {
+        Self {
+            message,
+            r#type: "api_error",
+            code,
+        }
+    }
+
+    fn response(self, status: StatusCode) -> HttpResponse {
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            error: JsonError<'a>,
+        }
+
+        HttpResponse::build(status).json(Envelope { error: self })
+    }
 }
 
-/// The value of the `"error"` key in bamboo's canonical error envelope
-/// (`{"error": {"message", "type", "code"}}`, matching [`AppError`]'s
-/// [`ResponseError::error_response`] body) — for the minority of handlers
-/// that are not (yet) modeled as an `AppError` variant but still need to
-/// return extra sibling fields alongside the error (e.g. `session_id`,
-/// `message_id`) that a bare `AppError` has no place for.
-///
-/// Prefer returning `Result<_, AppError>` directly when there are no extra
-/// sibling fields — this helper exists only to converge the remaining
-/// hand-written `HttpResponse::X().json(json!({"error": "<flat string>", ...}))`
-/// call sites (#251 finding 2) onto the SAME envelope shape as `AppError`,
-/// without forcing every one of them through a full `AppError` variant.
-///
-/// # Example
-/// ```ignore
-/// HttpResponse::NotFound().json(serde_json::json!({
-///     "error": error_value("Session not found"),
-///     "session_id": session_id,
-/// }))
-/// ```
+/// Build the nested `error` value for responses with sibling fields such as `session_id`.
 pub fn error_value(message: impl Into<String>) -> serde_json::Value {
-    serde_json::json!({ "message": message.into(), "type": "api_error" })
+    serde_json::json!(JsonError::new(&message.into(), None))
 }
 
-/// Build bamboo's canonical JSON error response for code paths that cannot
-/// return an [`AppError`] directly (most notably middleware and handlers that
-/// must preserve extra response headers).
+/// Return the standard JSON error for a handler or middleware that supplies the status.
 pub fn json_error(status: StatusCode, message: impl Into<String>) -> HttpResponse {
-    json_error_with_code(status, message.into(), None)
+    JsonError::new(&message.into(), None).response(status)
 }
 
-/// Preserve an existing `actix_web::Result` signature while ensuring the
-/// framework error is rendered with bamboo's canonical JSON envelope instead
-/// of Actix's default `text/plain` convenience-error body.
+/// Preserve the message as the Actix error cause and return a JSON 500 response.
 pub fn json_internal_server_error(message: impl Into<String>) -> actix_web::Error {
     let message = message.into();
-    let response = json_error(StatusCode::INTERNAL_SERVER_ERROR, message.clone());
+    let response = JsonError::new(&message, None).response(StatusCode::INTERNAL_SERVER_ERROR);
     actix_web::error::InternalError::from_response(message, response).into()
 }
 
@@ -160,13 +151,7 @@ pub(crate) fn json_error_with_code(
     message: String,
     code: Option<&str>,
 ) -> HttpResponse {
-    HttpResponse::build(status).json(JsonErrorWrapper {
-        error: JsonError {
-            message,
-            r#type: "api_error".to_string(),
-            code: code.map(str::to_string),
-        },
-    })
+    JsonError::new(&message, code).response(status)
 }
 
 impl AppError {
@@ -214,17 +199,15 @@ impl ResponseError for AppError {
 
     fn error_response(&self) -> HttpResponse {
         let (status, code) = self.status_and_code();
+        let message = self.to_string();
+        let error = JsonError::new(&message, code);
         if let Self::ProviderInstanceInUse { reference_paths } = self {
             return HttpResponse::build(status).json(serde_json::json!({
-                "error": {
-                    "message": self.to_string(),
-                    "type": "api_error",
-                    "code": code,
-                },
+                "error": error,
                 "reference_paths": reference_paths,
             }));
         }
-        json_error_with_code(status, self.to_string(), code)
+        error.response(status)
     }
 }
 
