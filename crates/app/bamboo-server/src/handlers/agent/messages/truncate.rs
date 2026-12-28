@@ -6,6 +6,7 @@ use super::shared::{
 };
 use super::types::TruncateRequest;
 use crate::app_state::AppState;
+use crate::handlers::agent::sessions::session_not_found;
 use bamboo_engine::session_app::execute::{clear_startup_handoff, mark_startup_handoff};
 use bamboo_engine::session_app::truncation::{
     sanitize_malformed_tool_chains, truncate_after_last_user, truncate_for_unresolved_tool_calls,
@@ -31,10 +32,7 @@ pub async fn truncate_messages(
     }
 
     let Some(mut session) = load_session_or_404(&state, &session_id).await? else {
-        return Ok(HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Session not found"),
-            "session_id": session_id
-        })));
+        return Ok(session_not_found(&session_id));
     };
 
     if matches!(&*req, TruncateRequest::ErrorRetry)

@@ -6,6 +6,7 @@ use super::image_fallback::resolve_image_fallback;
 use super::{ExecuteRequest, ExecuteSyncInfo, ExecuteSyncReason};
 use crate::app_state::{AgentStatus, AppState};
 use crate::handlers::agent::chat::{ChatAdmission, ChatResponse, HttpExecuteAdmission};
+use crate::handlers::agent::sessions::session_not_found;
 use bamboo_domain::session::runtime_metadata_access::QUEUED_CHAT_INGRESS_KEY;
 use bamboo_domain::{SessionActivationPort, SessionMessageId};
 use bamboo_engine::execution::SessionExecutionReservation;
@@ -1034,10 +1035,7 @@ async fn handle_reserved_execute(
                 }
                 bamboo_engine::session_app::errors::ExecutePreparationError::NotFound(_) => {
                     tracing::warn!("[{session_id}] Execute session not found");
-                    HttpResponse::NotFound().json(serde_json::json!({
-                        "error": crate::error::error_value("Session not found"),
-                        "session_id": session_id
-                    }))
+                    session_not_found(&session_id)
                 }
                 bamboo_engine::session_app::errors::ExecutePreparationError::LoadFailed(
                     load_err,

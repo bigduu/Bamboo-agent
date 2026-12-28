@@ -1,13 +1,8 @@
 //! Owner-requested compatible-session migration; no provider or model tool.
+use super::operation_error;
 use crate::app_state::{AgentStatus, AppState};
 use actix_web::{http::StatusCode, web, HttpMessage, HttpRequest, HttpResponse};
 use bamboo_storage::v2::{SessionVersionMigrationDecision, SessionVersionMigrationRequest};
-
-fn error(status: StatusCode, code: &str, message: &str) -> HttpResponse {
-    HttpResponse::build(status)
-        .insert_header(("Cache-Control", "no-store"))
-        .json(serde_json::json!({"error":{"type":"api_error","code":code,"message":message}}))
-}
 
 pub(in crate::handlers::agent) async fn process_busy(state: &AppState, id: &str) -> bool {
     if crate::handlers::agent::events::execute_startup_is_in_flight(state, id) {
@@ -49,7 +44,7 @@ pub async fn inspect_session_version_migration(
     request: HttpRequest,
 ) -> HttpResponse {
     if !owner_authorized(&state, &request).await {
-        return error(
+        return operation_error(
             StatusCode::UNAUTHORIZED,
             "host_authentication_required",
             "Host owner authentication is required.",
@@ -76,14 +71,14 @@ pub async fn inspect_session_version_migration(
                 .insert_header(("Cache-Control", "no-store"))
                 .json(observation)
         }
-        Ok(None) => error(
+        Ok(None) => operation_error(
             StatusCode::NOT_FOUND,
             "session_not_found",
             "Session not found.",
         ),
         Err(cause) => {
             tracing::warn!(session_id=%id, %cause, "migration readiness is unavailable");
-            error(
+            operation_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "migration_authority_unavailable",
                 "Migration authority cannot currently be verified.",
@@ -99,14 +94,14 @@ pub async fn migrate_session_version(
     body: web::Json<SessionVersionMigrationRequest>,
 ) -> HttpResponse {
     if !owner_authorized(&state, &request).await {
-        return error(
+        return operation_error(
             StatusCode::UNAUTHORIZED,
             "host_authentication_required",
             "Host owner authentication is required.",
         );
     }
     if !body.valid() {
-        return error(
+        return operation_error(
             StatusCode::BAD_REQUEST,
             "invalid_session_version_migration",
             "Provide the exact canonical readiness token and operation UUID.",
@@ -138,12 +133,12 @@ pub async fn migrate_session_version(
     match owner.await {
         Ok(Ok(SessionVersionMigrationDecision::Committed(receipt))) => HttpResponse::Ok().insert_header(("Cache-Control", "no-store")).json(receipt),
         Ok(Ok(SessionVersionMigrationDecision::Blocked(blockers))) => HttpResponse::Conflict().json(serde_json::json!({"error":{"type":"api_error","code":"session_version_migration_blocked","message":"Resolve the reported blockers before migration."},"blockers":blockers})),
-        Ok(Ok(SessionVersionMigrationDecision::PreconditionFailed)) => error(StatusCode::PRECONDITION_FAILED, "session_version_migration_precondition_failed", "The Session changed; read readiness before creating a new intent."),
-        Ok(Ok(SessionVersionMigrationDecision::OperationConflict)) => error(StatusCode::CONFLICT, "session_version_migration_operation_conflict", "This operation ID or Session lifetime already belongs to another migration intent."),
-        Ok(Ok(SessionVersionMigrationDecision::NotFound)) => error(StatusCode::NOT_FOUND, "session_not_found", "Session not found."),
+        Ok(Ok(SessionVersionMigrationDecision::PreconditionFailed)) => operation_error(StatusCode::PRECONDITION_FAILED, "session_version_migration_precondition_failed", "The Session changed; read readiness before creating a new intent."),
+        Ok(Ok(SessionVersionMigrationDecision::OperationConflict)) => operation_error(StatusCode::CONFLICT, "session_version_migration_operation_conflict", "This operation ID or Session lifetime already belongs to another migration intent."),
+        Ok(Ok(SessionVersionMigrationDecision::NotFound)) => operation_error(StatusCode::NOT_FOUND, "session_not_found", "Session not found."),
         result => {
             tracing::warn!(?result, "migration outcome is unconfirmed; preserve the exact intent");
-            error(StatusCode::SERVICE_UNAVAILABLE, "session_version_migration_outcome_unconfirmed", "Preserve this exact operation intent and confirm its result before starting another migration.")
+            operation_error(StatusCode::SERVICE_UNAVAILABLE, "session_version_migration_outcome_unconfirmed", "Preserve this exact operation intent and confirm its result before starting another migration.")
         }
     }
 }

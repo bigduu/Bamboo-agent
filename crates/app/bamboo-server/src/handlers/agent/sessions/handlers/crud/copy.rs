@@ -3,6 +3,7 @@ use bamboo_storage::v2::SessionForkError;
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::handlers::agent::sessions::session_not_found;
 use crate::{app_state::AppState, error::json_error_with_code};
 
 use super::super::super::types::{CopySessionResponse, SessionSummary};
@@ -70,28 +71,25 @@ async fn duplicate_session(
         Ok(None) if fork_anchor.is_some() => {
             return Ok(json_error_with_code(
                 StatusCode::NOT_FOUND,
-                "Source session not found".into(),
-                Some("session_fork_source_not_found"),
+                "session_fork_source_not_found",
+                "Source session not found",
             ));
         }
         Ok(None) => {
-            return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                "error": crate::error::error_value("Session not found"),
-                "session_id": source_id,
-            })));
+            return Ok(session_not_found(&source_id));
         }
         Err(SessionForkError::AnchorNotFound) => {
             return Ok(json_error_with_code(
                 StatusCode::NOT_FOUND,
-                "The selected message is no longer in this session".into(),
-                Some("session_fork_message_not_found"),
+                "session_fork_message_not_found",
+                "The selected message is no longer in this session",
             ));
         }
         Err(SessionForkError::InvalidAnchor) => {
             return Ok(json_error_with_code(
                 StatusCode::BAD_REQUEST,
-                "The selected message is not a valid fork point".into(),
-                Some("session_fork_invalid_message"),
+                "session_fork_invalid_message",
+                "The selected message is not a valid fork point",
             ));
         }
         Err(SessionForkError::Io(error)) => {

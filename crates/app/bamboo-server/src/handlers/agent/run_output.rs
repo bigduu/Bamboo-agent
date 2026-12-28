@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use crate::app_state::{AgentStatus, AppState};
+use crate::error::no_store_error;
 use actix_web::{http::StatusCode, web, HttpRequest, HttpResponse, ResponseError};
 use bamboo_engine::runtime::execution::visible_messages::{
     SelectedRunFinalStatus, SelectedRunOutputSnapshot, VisibleMessageStream,
@@ -151,15 +152,6 @@ pub(super) fn start_retention(
     });
 }
 
-fn error(status: StatusCode, message: &str) -> HttpResponse {
-    let mut response = crate::error::json_error(status, message);
-    response.headers_mut().insert(
-        actix_web::http::header::CACHE_CONTROL,
-        actix_web::http::header::HeaderValue::from_static("no-store"),
-    );
-    response
-}
-
 /// Read a replacement snapshot for the requested run and original Root generation.
 pub async fn handler(
     state: web::Data<AppState>,
@@ -174,7 +166,7 @@ pub async fn handler(
         crate::handlers::agent::tickets::require_supervisor_owner(&state, &http, &id).await
     {
         let reason = crate::handlers::agent::tickets::TicketHttpError::from(reason);
-        return error(reason.status_code(), &reason.to_string());
+        return no_store_error(reason.status_code(), &reason.to_string());
     }
     let expected = if http.headers().get_all("Bamboo-Session-Created-At").count() == 1 {
         http.headers()
@@ -186,20 +178,20 @@ pub async fn handler(
         None
     };
     let Some(expected) = expected else {
-        return error(
+        return no_store_error(
             StatusCode::BAD_REQUEST,
             "Exact output requires one Bamboo-Session-Created-At header",
         );
     };
     if run_id.is_empty() || run_id.len() > 128 || !run_id.bytes().all(|b| b.is_ascii_graphic()) {
-        return error(StatusCode::BAD_REQUEST, "Invalid run identity");
+        return no_store_error(StatusCode::BAD_REQUEST, "Invalid run identity");
     }
     let Ok(query) = web::Query::<OutputQuery>::from_query(http.query_string()) else {
-        return error(StatusCode::BAD_REQUEST, "Invalid selected output version");
+        return no_store_error(StatusCode::BAD_REQUEST, "Invalid selected output version");
     };
     let conversation_ledger = match selected_root_generation(&state, &id, expected).await {
         Ok(observed) => observed,
-        Err((status, message)) => return error(status, message),
+        Err((status, message)) => return no_store_error(status, message),
     };
     let live = {
         let runners = state.agent_runners.read().await;
@@ -227,7 +219,7 @@ pub async fn handler(
     let (status, retained) = match live.filter(|(_, snapshot)| matches_run(snapshot)) {
         Some((status, snapshot)) => {
             if snapshot.identity.conversation_ledger_sha256 != conversation_ledger {
-                return error(
+                return no_store_error(
                     StatusCode::CONFLICT,
                     "Selected output conversation generation changed",
                 );
@@ -242,19 +234,19 @@ pub async fn handler(
         ),
     };
     let Ok(retained) = retained else {
-        return error(
+        return no_store_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "Selected run output checkpoint is unavailable",
         );
     };
     let Some(output) = retained.filter(matches_run) else {
-        return error(
+        return no_store_error(
             StatusCode::GONE,
             "Selected run output is no longer retained",
         );
     };
     if output.identity.conversation_ledger_sha256 != conversation_ledger {
-        return error(
+        return no_store_error(
             StatusCode::CONFLICT,
             "Selected output conversation generation changed",
         );
@@ -263,7 +255,7 @@ pub async fn handler(
         .min_version
         .is_some_and(|min| min > output.output.version)
     {
-        return error(
+        return no_store_error(
             StatusCode::CONFLICT,
             "Requested selected output version is not available",
         );
