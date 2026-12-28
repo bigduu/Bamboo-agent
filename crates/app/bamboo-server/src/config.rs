@@ -550,27 +550,31 @@ mod tests {
     }
 
     #[test]
-    fn loopback_binds_skip_rate_limiter() {
-        // Desktop sidecar binds must be exempt (frontend bursts asset requests);
-        // network-exposed binds must stay throttled.
-        for b in ["127.0.0.1", "localhost", "::1"] {
-            assert!(
-                is_loopback_bind(b),
-                "{b} should be loopback (limiter skipped)"
+    fn only_loopback_binds_can_skip_the_rate_limiter() {
+        for (bind, loopback) in [
+            ("127.0.0.1", true),
+            ("localhost", true),
+            ("::1", true),
+            ("127.0.0.2", true),
+            ("127.255.255.255", true),
+            ("[::1]", true),
+            ("LOCALHOST", true),
+            (" [localhost] ", true),
+            ("0.0.0.0", false),
+            ("192.168.1.10", false),
+            ("::", false),
+            ("127.0.0.1:9562", false),
+        ] {
+            assert_eq!(is_loopback_bind(bind), loopback, "{bind}");
+            assert_eq!(
+                require_limiter_for_nonloopback(bind, false).is_ok(),
+                loopback,
+                "{bind}"
             );
-        }
-        for b in ["0.0.0.0", "192.168.1.10", "::"] {
-            assert!(!is_loopback_bind(b), "{b} should be throttled");
-        }
-    }
-
-    #[test]
-    fn loopback_binds_recognizes_full_loopback_range_and_bracketed_ipv6() {
-        // #428: a strict `127.0.0.1`/`localhost`/`::1` string allowlist
-        // misclassifies other loopback forms as non-loopback (failing safe,
-        // but wrong). Classifying via `IpAddr::is_loopback` fixes it.
-        for b in ["127.0.0.2", "127.255.255.255", "[::1]", "LOCALHOST"] {
-            assert!(is_loopback_bind(b), "{b} is a loopback address/host");
+            assert!(
+                require_limiter_for_nonloopback(bind, true).is_ok(),
+                "{bind}"
+            );
         }
     }
 
@@ -921,38 +925,6 @@ mod tests {
         let (readable, preflight) = probe_cors_and_preflight(&app).await;
         assert!(!readable);
         assert_eq!(preflight, StatusCode::TOO_MANY_REQUESTS);
-    }
-
-    // --- #169 part 3: bind-aware limiter guard ----------------------------------
-
-    #[test]
-    fn require_limiter_rejects_nonloopback_without_limiter() {
-        // The dangerous combination: a routable bind with no limiter → rejected.
-        for b in ["0.0.0.0", "192.168.1.10", "::"] {
-            assert!(
-                require_limiter_for_nonloopback(b, false).is_err(),
-                "{b} without a limiter must be rejected (#169 part 3)"
-            );
-        }
-    }
-
-    #[test]
-    fn require_limiter_allows_loopback_and_limited_binds() {
-        // Loopback with no limiter is preserved (desktop sidecar, intentionally
-        // un-throttled) — the guard must NOT weaken it.
-        for b in ["127.0.0.1", "localhost", "::1"] {
-            assert!(
-                require_limiter_for_nonloopback(b, false).is_ok(),
-                "{b} loopback must stay allowed without a limiter (desktop behavior)"
-            );
-        }
-        // A non-loopback bind IS allowed once a limiter is applied.
-        for b in ["0.0.0.0", "192.168.1.10"] {
-            assert!(
-                require_limiter_for_nonloopback(b, true).is_ok(),
-                "{b} with a limiter applied must be allowed"
-            );
-        }
     }
 
     #[test]
