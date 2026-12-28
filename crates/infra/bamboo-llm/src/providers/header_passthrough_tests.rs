@@ -235,3 +235,44 @@ async fn malformed_gateway_auth_never_becomes_an_empty_legacy_catalog() {
     ));
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn catalog_limits_follow_the_generation_route_of_each_openai_model() {
+    use bamboo_config::OpenAiWireProtocol::{ChatCompletions, Legacy, Responses};
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[
+            {"id":"response-model","max_context_tokens":16384},
+            {"id":"other","max_context_tokens":8192}
+        ]})))
+        .expect(6)
+        .mount(&server)
+        .await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (protocol, scope, keep) in [
+        (Legacy, "chat_completions", [true, false]),
+        (Legacy, "responses", [false, false]),
+        (ChatCompletions, "chat_completions", [false, false]),
+        (ChatCompletions, "responses", [true, true]),
+        (Responses, "chat_completions", [true, true]),
+        (Responses, "responses", [false, false]),
+    ] {
+        let rules = serde_json::from_value(
+            json!({"endpoints":{(scope):{"headers":{"X-Account":"alternate"}}}}),
+        )
+        .unwrap();
+        let provider = OpenAIProvider::new("fixture")
+            .with_base_url(server.uri())
+            .with_client(client.clone())
+            .with_responses_only_models(vec!["response-model".into()])
+            .with_pinned_inference_protocol(protocol, client.clone())
+            .with_request_overrides(Some(rules));
+        let models = provider.list_model_info().await.unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(
+            [models[0].max_context_tokens, models[1].max_context_tokens],
+            [keep[0].then_some(16384), keep[1].then_some(8192)]
+        );
+    }
+}
