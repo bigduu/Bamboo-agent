@@ -158,6 +158,32 @@ struct HostInputs {
     startup: HostStartup,
 }
 
+impl HostInputs {
+    fn injected(
+        bamboo_home_dir: PathBuf,
+        config: Config,
+        provider: Arc<dyn LLMProvider>,
+        memory_store: bamboo_memory::memory_store::MemoryStore,
+    ) -> Self {
+        Self {
+            bamboo_home_dir,
+            config,
+            provider,
+            boot_provider_handle_available: false,
+            boot_provider_registry: None,
+            config_facade: None,
+            tool_event_publisher: Arc::new(NoopToolEventPublisher),
+            memory_store,
+            startup: HostStartup::Normal,
+        }
+    }
+
+    fn start(self) -> impl std::future::Future<Output = Result<AppState, AppError>> {
+        // Only the current phase is polled. Dropping the caller still cancels startup.
+        Box::pin(AppState::build_host(Box::new(self)))
+    }
+}
+
 /// Only successful storage initialization permits service assembly.
 struct StorageReady {
     inputs: Box<HostInputs>,
@@ -374,17 +400,18 @@ impl AppState {
             Arc::new(UnconfiguredProvider { message }) as Arc<dyn LLMProvider>
         });
 
-        Self::new_with_provider_and_facade(
+        HostInputs {
             bamboo_home_dir,
             config,
             provider,
             boot_provider_handle_available,
-            Some(provider_registry),
+            boot_provider_registry: Some(provider_registry),
             config_facade,
-            Arc::new(NoopToolEventPublisher),
+            tool_event_publisher: Arc::new(NoopToolEventPublisher),
             memory_store,
             startup,
-        )
+        }
+        .start()
         .await
     }
 
@@ -443,18 +470,11 @@ impl AppState {
             std::collections::HashMap::from([(provider_name.clone(), provider.clone())]),
             provider_name,
         ));
-        Self::new_with_provider_and_facade(
-            bamboo_home_dir,
-            config,
-            provider,
-            false,
-            Some(registry),
-            None,
-            Arc::new(NoopToolEventPublisher),
-            memory_store,
-            HostStartup::Normal,
-        )
-        .await
+        let inputs = HostInputs {
+            boot_provider_registry: Some(registry),
+            ..HostInputs::injected(bamboo_home_dir, config, provider, memory_store)
+        };
+        inputs.start().await
     }
 
     /// Preserve the genuine legacy Inbox consumer while injecting a local
@@ -466,18 +486,11 @@ impl AppState {
         provider: Arc<dyn LLMProvider>,
     ) -> Result<Self, AppError> {
         let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
-        Self::new_with_provider_and_facade(
-            bamboo_home_dir,
-            config,
-            provider,
-            false,
-            None,
-            None,
-            Arc::new(NoopToolEventPublisher),
-            memory_store,
-            HostStartup::LegacyIngress,
-        )
-        .await
+        let inputs = HostInputs {
+            startup: HostStartup::LegacyIngress,
+            ..HostInputs::injected(bamboo_home_dir, config, provider, memory_store)
+        };
+        inputs.start().await
     }
 
     #[cfg(test)]
@@ -487,18 +500,11 @@ impl AppState {
         provider: Arc<dyn LLMProvider>,
     ) -> Result<Self, AppError> {
         let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
-        Self::new_with_provider_and_facade(
-            bamboo_home_dir,
-            config,
-            provider,
-            false,
-            None,
-            None,
-            Arc::new(NoopToolEventPublisher),
-            memory_store,
-            HostStartup::ManagedUpdate,
-        )
-        .await
+        let inputs = HostInputs {
+            startup: HostStartup::ManagedUpdate,
+            ..HostInputs::injected(bamboo_home_dir, config, provider, memory_store)
+        };
+        inputs.start().await
     }
 
     /// Inject both provider and memory explicitly for isolated Host embeddings.
@@ -508,18 +514,9 @@ impl AppState {
         provider: Arc<dyn LLMProvider>,
         memory_store: bamboo_memory::memory_store::MemoryStore,
     ) -> Result<Self, AppError> {
-        Self::new_with_provider_and_facade(
-            bamboo_home_dir,
-            config,
-            provider,
-            false,
-            None,
-            None,
-            Arc::new(NoopToolEventPublisher),
-            memory_store,
-            HostStartup::Normal,
-        )
-        .await
+        HostInputs::injected(bamboo_home_dir, config, provider, memory_store)
+            .start()
+            .await
     }
 
     /// Create a server state with an instance-local tool-event publisher.
@@ -531,44 +528,11 @@ impl AppState {
         tool_event_publisher: Arc<dyn ToolEventPublisher>,
     ) -> Result<Self, AppError> {
         let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
-        Self::new_with_provider_and_facade(
-            bamboo_home_dir,
-            config,
-            provider,
-            false,
-            None,
-            None,
-            tool_event_publisher,
-            memory_store,
-            HostStartup::Normal,
-        )
-        .await
-    }
-
-    fn new_with_provider_and_facade(
-        bamboo_home_dir: PathBuf,
-        config: Config,
-        provider: Arc<dyn LLMProvider>,
-        boot_provider_handle_available: bool,
-        boot_provider_registry: Option<Arc<ProviderRegistry>>,
-        config_facade: Option<Arc<bamboo_config::ConfigFacade>>,
-        tool_event_publisher: Arc<dyn ToolEventPublisher>,
-        memory_store: bamboo_memory::memory_store::MemoryStore,
-        startup: HostStartup,
-    ) -> impl std::future::Future<Output = Result<Self, AppError>> {
-        // Only the current phase is polled. Dropping the caller still cancels startup.
         let inputs = HostInputs {
-            bamboo_home_dir,
-            config,
-            provider,
-            boot_provider_handle_available,
-            boot_provider_registry,
-            config_facade,
             tool_event_publisher,
-            memory_store,
-            startup,
+            ..HostInputs::injected(bamboo_home_dir, config, provider, memory_store)
         };
-        Box::pin(Self::build_host(Box::new(inputs)))
+        inputs.start().await
     }
 
     async fn build_host(inputs: Box<HostInputs>) -> Result<Self, AppError> {
@@ -2472,19 +2436,18 @@ mod boot_gold_identity_tests {
                 .unwrap(),
         );
         let selected = registry.get_default().unwrap();
-        let state = AppState::new_with_provider_and_facade(
-            dir.path().into(),
-            config,
-            selected.clone(),
-            true,
-            Some(registry.clone()),
-            None,
-            Arc::new(NoopToolEventPublisher),
-            bamboo_memory::memory_store::MemoryStore::new(dir.path().join("jiandu")),
-            HostStartup::LegacyIngress,
-        )
-        .await
-        .unwrap();
+        let inputs = HostInputs {
+            boot_provider_handle_available: true,
+            boot_provider_registry: Some(registry.clone()),
+            startup: HostStartup::LegacyIngress,
+            ..HostInputs::injected(
+                dir.path().into(),
+                config,
+                selected.clone(),
+                bamboo_memory::memory_store::MemoryStore::new(dir.path().join("jiandu")),
+            )
+        };
+        let state = inputs.start().await.unwrap();
         assert!(Arc::ptr_eq(&state.provider_registry, &registry));
         assert!(Arc::ptr_eq(&*state.provider.read().await, &selected));
         assert!(state.initial_injected_provider.is_none());
