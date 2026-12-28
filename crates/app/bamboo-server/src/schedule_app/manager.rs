@@ -14,7 +14,7 @@ use bamboo_engine::config::GoldConfig;
 use bamboo_engine::execution::{
     create_event_forwarder_with_root_actor, get_or_create_event_sender, reserve_session_execution,
     spawn_session_execution, AgentRunner, AgentStatus, SessionCompletionHook, SessionExecutionArgs,
-    SessionExecutionReserveOutcome,
+    SessionExecutionReservation, SessionExecutionReserveOutcome,
 };
 use bamboo_engine::{AuxiliaryModelConfig, ModelRoster};
 use bamboo_storage::LockedSessionStore;
@@ -1053,7 +1053,7 @@ fn verified_chat_fallback(ctx: &ScheduleContext, prior: &Session) -> Option<Stri
 async fn reserve_chat_execution(
     ctx: &ScheduleContext,
     session_id: &str,
-) -> Option<bamboo_engine::execution::SessionExecutionReservation> {
+) -> Option<SessionExecutionReservation> {
     let sender = get_or_create_event_sender(&ctx.session_event_senders, session_id).await;
     match reserve_session_execution(
         &ctx.agent,
@@ -1067,6 +1067,46 @@ async fn reserve_chat_execution(
         SessionExecutionReserveOutcome::Reserved(reservation) => Some(reservation),
         SessionExecutionReserveOutcome::AlreadyRunning { .. } => None,
     }
+}
+
+async fn bind_chat_root(
+    ctx: &ScheduleContext,
+    session: &Session,
+    mut reservation: SessionExecutionReservation,
+) -> Result<SessionExecutionReservation, String> {
+    if let Err(error) = reservation.bind_root_actor(&ctx.agent, session).await {
+        reservation.abandon().await;
+        return Err(format!("Root schedule execution binding failed: {error}"));
+    }
+    Ok(reservation)
+}
+
+/// Recheck the exact configured model pair after claiming the Root. Legacy
+/// injected agents have no configured binding and never enter this path.
+async fn commit_chat_profile(
+    persistence: Option<Arc<dyn bamboo_domain::RuntimeSessionPersistence>>,
+    session: &mut Session,
+    fresh: Option<&Session>,
+) -> io::Result<()> {
+    let persistence = persistence.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "configured Schedule startup requires a bound Root writer",
+        )
+    })?;
+    // The saved turn has remained read-only since publication. Only a
+    // continuation lacks a pinned cache read, and only it needs a copy.
+    let continued;
+    let expected = match fresh {
+        Some(initial) => initial,
+        None => {
+            continued = session.clone();
+            &continued
+        }
+    };
+    persistence
+        .save_bound_startup_session(session, expected)
+        .await
 }
 
 /// Hooks run outside the storage lock. Commit their staged turn only if the
@@ -1217,15 +1257,16 @@ async fn run_schedule_job_with_owners(
             .await
             .map_err(|error| format!("load scheduled conversation: {error}"))?
             .filter(|prior| {
-                let expected_workspace = resolved
+                let fallback = resolved
                     .workspace_path
-                    .clone()
-                    .or_else(|| verified_chat_fallback(&ctx, prior));
+                    .is_none()
+                    .then(|| verified_chat_fallback(&ctx, prior))
+                    .flatten();
                 super::session_factory::can_continue(
                     &binding,
                     prior,
                     &job,
-                    expected_workspace.as_deref(),
+                    resolved.workspace_path.as_deref().or(fallback.as_deref()),
                     resolved_model,
                     model_ref.as_ref(),
                     resolved.reasoning_effort,
@@ -1235,7 +1276,7 @@ async fn run_schedule_job_with_owners(
     };
     // On continuation, reserve before appending anything. A UI execution,
     // pending approval or suspended background command owns its own turn.
-    let (mut session, reserved) = if let Some(prior) = previous.as_ref() {
+    let (mut session, continuation) = if let Some(prior) = previous {
         if prior.has_runtime_wait() || prior.last_run_status().as_deref() == Some("running") {
             return Ok(skipped);
         }
@@ -1251,7 +1292,7 @@ async fn run_schedule_job_with_owners(
             resolved.reasoning_effort,
             &ctx.workspace_resolver,
         );
-        (session, Some(reservation))
+        (session, Some((prior, reservation)))
     } else {
         let mut session = super::session_factory::create_schedule_session(
             &job,
@@ -1329,16 +1370,11 @@ async fn run_schedule_job_with_owners(
     // Persist session and index entry.
     #[cfg(test)]
     progress.at("session_save_pending");
-    let reserved = if let Some(expected) = previous.as_ref() {
-        // A previously activated Root rejects unfenced transcript mutations
-        // even after its last run finished. Bind the next writer before append.
-        let mut reservation = reserved.expect("continuation reserved before preparation");
-        if let Err(error) = reservation.bind_root_actor(&ctx.agent, expected).await {
-            reservation.abandon().await;
-            return Err(format!("Root schedule execution binding failed: {error}"));
-        }
+    let reserved = if let Some((expected, reservation)) = continuation {
+        // Bind the next writer before appending to a previously active Root.
+        let reservation = bind_chat_root(&ctx, &expected, reservation).await?;
         session =
-            match save_continued_chat(&ctx, reservation.root_actor_writer(), expected, session)
+            match save_continued_chat(&ctx, reservation.root_actor_writer(), &expected, session)
                 .await
             {
                 Ok(saved) => saved,
@@ -1355,9 +1391,6 @@ async fn run_schedule_job_with_owners(
             .map_err(|e| format!("failed to save scheduled session: {e}"))?;
         None
     };
-    // Preserve the exact profile that was exposed by the initial save. A later
-    // PATCH must win over this run's selected provider before execution starts.
-    let scheduled_startup_expected = session.clone();
     #[cfg(test)]
     progress.at("session_bind_pending");
     let binding = if job.run_config.workflow_target.is_some() {
@@ -1399,12 +1432,15 @@ async fn run_schedule_job_with_owners(
             false
         }
     };
-    if previous.is_none() {
-        ctx.sessions_cache.insert(
-            session_id.clone(),
-            Arc::new(bamboo_engine::SessionSnapshot::new(session.clone())),
-        );
-    }
+    // A continued turn published under the storage lock. For a fresh session,
+    // pin the initial profile before publishing it. A concurrent model PATCH
+    // can replace the cache entry but cannot change this comparison point.
+    let fresh = reserved.is_none().then(|| {
+        let snapshot = Arc::new(bamboo_engine::SessionSnapshot::new(session.clone()));
+        let initial = snapshot.read();
+        ctx.sessions_cache.insert(session_id.clone(), snapshot);
+        initial
+    });
     #[cfg(test)]
     progress.at("session_bound");
     #[cfg(test)]
@@ -1486,31 +1522,17 @@ async fn run_schedule_job_with_owners(
         execution_reservation.abandon().await;
         return Err("Root schedule execution requires its Host account sink".into());
     }
-    if previous.is_none() {
-        if let Err(error) = execution_reservation
-            .bind_root_actor(&ctx.agent, &session)
-            .await
-        {
-            execution_reservation.abandon().await;
-            return Err(format!("Root schedule execution binding failed: {error}"));
-        }
+    if fresh.is_some() {
+        execution_reservation = bind_chat_root(&ctx, &session, execution_reservation).await?;
     }
-    // Configured Schedule runs must atomically recheck the exact model pair
-    // after claiming their Root. Legacy unconfigured injected agents have no
-    // configured binding and retain their existing compatibility path.
-    if resolved.model_provider.is_some() && !resolved.model_is_injected {
-        let saved = match execution_reservation.execution_persistence() {
-            Some(persistence) => {
-                persistence
-                    .save_bound_startup_session(&mut session, &scheduled_startup_expected)
-                    .await
-            }
-            None => Err(std::io::Error::new(
-                std::io::ErrorKind::Unsupported,
-                "configured Schedule startup requires a bound Root writer",
-            )),
-        };
-        if let Err(error) = saved {
+    if model_ref.is_some() {
+        if let Err(error) = commit_chat_profile(
+            execution_reservation.execution_persistence(),
+            &mut session,
+            fresh.as_deref(),
+        )
+        .await
+        {
             execution_reservation.abandon().await;
             return Err(format!(
                 "Scheduled startup profile was not committed: {error}"
