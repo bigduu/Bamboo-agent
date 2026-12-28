@@ -29,23 +29,20 @@ struct PreparedProofs {
     supervisor: bool,
 }
 
-// Keep the admission and deferred sidecar with the resident Main, and the
-// search revision with the Main it was staged alongside. A scoped writer
-// never owns a temporary file or a deferred sidecar.
-enum MainWrite<'a> {
-    Resident {
-        main: Vec<u8>,
-        admission: &'a bamboo_domain::AdmissionGate,
-        runtime: Vec<u8>,
-    },
-    Scoped {
-        main: Vec<u8>,
-        rows: Option<Vec<u8>>,
-    },
-    Staged {
-        search: StagedDefault,
-        main: StagedDefault,
-    },
+struct PublishedMain {
+    started: Instant,
+    elapsed: Duration,
+    next: AfterMain,
+}
+
+impl PublishedMain {
+    fn finish(started: Instant, next: AfterMain) -> Self {
+        Self {
+            started,
+            elapsed: started.elapsed(),
+            next,
+        }
+    }
 }
 
 // Only the resident path has a second sidecar write. Only the ordinary
@@ -53,7 +50,10 @@ enum MainWrite<'a> {
 enum AfterMain {
     Runtime(Vec<u8>),
     Complete,
-    Revision(StagedDefault),
+    Revision {
+        search: StagedDefault,
+        checkpoint: Option<[u8; 32]>,
+    },
 }
 
 struct Publication<'a> {
@@ -66,7 +66,7 @@ struct Publication<'a> {
     revision: PathBuf,
 }
 
-impl<'a> Publication<'a> {
+impl Publication<'_> {
     async fn prepare_proofs(&self) -> io::Result<PreparedProofs> {
         let root = self
             .store
@@ -151,14 +151,15 @@ impl<'a> Publication<'a> {
             .await
     }
 
-    async fn stage(
+    async fn publish_main(
         &self,
         previous: Option<&Session>,
         buffers: SaveBuffers,
         runtime_snapshot: &Session,
         revision: &str,
         incremental: bool,
-    ) -> io::Result<MainWrite<'a>> {
+        proofs: &PreparedProofs,
+    ) -> io::Result<PublishedMain> {
         let SaveBuffers {
             main,
             rows,
@@ -193,18 +194,25 @@ impl<'a> Publication<'a> {
                 )
                 .await?;
 
-            return Ok(MainWrite::Resident {
-                main,
-                admission,
-                runtime,
-            });
+            // Keep the same admission for the gated rename.
+            self.before_main(proofs)?;
+            let started = Instant::now();
+            self.store
+                .write_resident_idle_assignment_main(self.main, main, self.guards, admission)
+                .await?;
+            return Ok(PublishedMain::finish(started, AfterMain::Runtime(runtime)));
         }
         if self.guards.scoped_loop.is_some() {
             // Keep the delivery guard through preparation, rollback and directory sync.
             self.store
                 .write_default_bytes(&self.runtime, runtime, self.guards)
                 .await?;
-            return Ok(MainWrite::Scoped { main, rows });
+            self.before_main(proofs)?;
+            let started = Instant::now();
+            self.store
+                .write_default_bytes_with_root_lease(self.main, main, self.guards, rows)
+                .await?;
+            return Ok(PublishedMain::finish(started, AfterMain::Complete));
         }
         // Join every job on failure. Check the sidecar first, then Main, then
         // the revision. Staging alone cannot publish Main or the revision.
@@ -220,10 +228,24 @@ impl<'a> Publication<'a> {
             )
         );
         sidecar?;
-        Ok(MainWrite::Staged {
-            main: main?,
-            search: search?,
-        })
+        let main = main?;
+        let search = search?;
+        self.before_main(proofs)?;
+        // A late failure or cancellation may leave a complete record on
+        // disk. Evict before the first possible append.
+        let checkpoint = if incremental {
+            let manifest = main.manifest_digest()?;
+            recent_history::invalidate(self.main);
+            Some(manifest)
+        } else {
+            None
+        };
+        let started = Instant::now();
+        self.store.publish_staged_default(main).await?;
+        Ok(PublishedMain::finish(
+            started,
+            AfterMain::Revision { search, checkpoint },
+        ))
     }
 
     fn before_main(&self, proofs: &PreparedProofs) -> io::Result<()> {
@@ -249,31 +271,6 @@ impl<'a> Publication<'a> {
         }
 
         Ok(())
-    }
-
-    async fn publish_main(&self, main: MainWrite<'_>) -> io::Result<AfterMain> {
-        Ok(match main {
-            MainWrite::Resident {
-                main,
-                admission,
-                runtime,
-            } => {
-                self.store
-                    .write_resident_idle_assignment_main(self.main, main, self.guards, admission)
-                    .await?;
-                AfterMain::Runtime(runtime)
-            }
-            MainWrite::Scoped { main, rows } => {
-                self.store
-                    .write_default_bytes_with_root_lease(self.main, main, self.guards, rows)
-                    .await?;
-                AfterMain::Complete
-            }
-            MainWrite::Staged { main, search } => {
-                self.store.publish_staged_default(main).await?;
-                AfterMain::Revision(search)
-            }
-        })
     }
 
     async fn commit_proofs(&self, proofs: PreparedProofs) -> io::Result<()> {
@@ -462,43 +459,34 @@ impl SessionStoreV2 {
         let incremental =
             publication.incremental(&proofs, previous_version.is_some(), mutation.is_some());
         let staging_started = Instant::now();
-        let main = publication
-            .stage(
+        let PublishedMain {
+            started: main_started,
+            elapsed: main_elapsed,
+            next,
+        } = publication
+            .publish_main(
                 previous_sidecar.as_ref().or(save.previous_main.as_ref()),
                 buffers,
                 &runtime_snapshot,
                 &revision,
                 incremental,
+                &proofs,
             )
             .await?;
-        publication.before_main(&proofs)?;
-        // Evict before the first possible append. Cancellation or a late
-        // failure can still leave a complete checkpoint record on disk.
-        let checkpoint = match &main {
-            MainWrite::Staged { main, .. } if incremental => {
-                let manifest = main.manifest_digest()?;
-                recent_history::invalidate(&path);
-                Some(manifest)
-            }
-            _ => None,
-        };
-        let main_started = Instant::now();
-        let after_main = publication.publish_main(main).await?;
-        let main_elapsed = main_started.elapsed();
         self.persistence_metrics
             .record_provider_transcript_retention(retention);
         #[cfg(any(test, feature = "test-utils"))]
         self.maybe_pause_full_save_at_main(&session.id, true).await;
         #[cfg(feature = "test-utils")]
         self.check_full_save_fault(&session.id, true)?;
-        let search = match after_main {
+        let (search, checkpoint) = match next {
             AfterMain::Runtime(runtime) => {
                 self.write_default_bytes(&publication.runtime, runtime, guards)
                     .await?;
-                None
+                (None, None)
             }
-            AfterMain::Complete => None,
-            AfterMain::Revision(search) => Some(search),
+            AfterMain::Complete => (None, None),
+            AfterMain::Revision { search, checkpoint } => (Some(search), checkpoint),
         };
         publication.commit_proofs(proofs).await?;
         let revision_path = publication.revision;
