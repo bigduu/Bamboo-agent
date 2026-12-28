@@ -37,14 +37,14 @@ pub use stream::{
 pub use tools::validated_anthropic_loaded_tool_names;
 pub(crate) use tools::{apply_required_tool_choice, tools_to_anthropic_json};
 
-use super::ProviderCore;
+use super::{ModelCatalog, ModelListFormat, ProviderCore};
 use crate::cache::{CacheTtl, PromptCachePlan};
 use crate::prompt_ir::PromptIR;
 use crate::provider::{
     LLMError, LLMProvider, LLMRequestOptions, LLMStream, ProviderVisibleToolFootprint,
     ProviderVisibleToolSegment, ProviderVisibleToolSegmentKind, Result,
 };
-use crate::providers::common::{model_fetcher, request_overrides};
+use crate::providers::common::request_overrides;
 use crate::types::LLMChunk;
 use async_trait::async_trait;
 use bamboo_config::{KeywordMaskingConfig, RequestOverridesConfig};
@@ -203,6 +203,15 @@ impl AnthropicProvider {
         self
     }
 
+    fn catalog(&self) -> Result<ModelCatalog<'_>> {
+        Ok(ModelCatalog {
+            core: &self.core,
+            name: "Anthropic",
+            headers: self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?,
+            url: self.core.models_url(),
+        })
+    }
+
     fn build_headers(
         &self,
         endpoint: &str,
@@ -222,13 +231,8 @@ impl AnthropicProvider {
             HeaderValue::from_static(ANTHROPIC_API_VERSION),
         );
         headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-        request_overrides::apply_overrides_to_session_headers(
-            &mut headers,
-            self.core.request_overrides.as_ref(),
-            endpoint,
-            model,
-            session_id,
-        );
+        self.core
+            .apply_header_overrides(&mut headers, endpoint, model, session_id);
 
         Ok(headers)
     }
@@ -386,30 +390,11 @@ impl LLMProvider for AnthropicProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<String>> {
-        let headers = self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?;
-        let url = format!("{}/models", self.core.base_url.trim_end_matches('/'));
-        model_fetcher::fetch_model_list(&self.core.client, &url, headers, "Anthropic").await
+        self.catalog()?.ids().await
     }
 
     async fn list_model_info(&self) -> Result<Vec<crate::provider::ProviderModelInfo>> {
-        let headers = self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?;
-        let url = format!("{}/models", self.core.base_url.trim_end_matches('/'));
-        let models = self
-            .core
-            .model_info_cache
-            .get(
-                &self.core.client,
-                &url,
-                headers,
-                "Anthropic",
-                model_fetcher::ModelListFormat::Messages,
-            )
-            .await?;
-        Ok(request_overrides::bind_catalog_limits(
-            models,
-            self.core.request_overrides.as_ref(),
-            |_| &[request_overrides::ENDPOINT_MESSAGES],
-        ))
+        self.catalog()?.info(ModelListFormat::Messages).await
     }
 }
 

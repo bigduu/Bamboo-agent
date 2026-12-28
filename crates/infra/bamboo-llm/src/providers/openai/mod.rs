@@ -11,7 +11,7 @@ use routing::InferenceRoute;
 
 const LOG_TARGET: &str = module_path!();
 
-use super::{Inference, ProviderCore};
+use super::{Inference, ModelCatalog, ModelListFormat, ProviderCore};
 use crate::providers::common::log_identity;
 use async_trait::async_trait;
 use reqwest::{
@@ -32,7 +32,6 @@ use bamboo_domain::{
     CapabilityLoadingMode, ContextBlockType, Message, ReasoningEffort, ToolSchema,
 };
 
-use super::common::model_fetcher;
 #[cfg(test)]
 use super::common::openai_compat::build_openai_compat_body;
 use super::common::openai_compat::tools_to_openai_compat_json;
@@ -219,6 +218,15 @@ impl OpenAIProvider {
         self
     }
 
+    fn catalog(&self) -> Result<ModelCatalog<'_>> {
+        Ok(ModelCatalog {
+            core: &self.core,
+            name: "OpenAI",
+            headers: self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?,
+            url: self.core.models_url(),
+        })
+    }
+
     fn build_headers(
         &self,
         endpoint: &str,
@@ -231,13 +239,8 @@ impl OpenAIProvider {
             HeaderValue::from_str(&format!("Bearer {}", self.core.api_key))
                 .map_err(|e| LLMError::Auth(format!("Invalid API key: {}", e)))?,
         );
-        request_overrides::apply_overrides_to_session_headers(
-            &mut headers,
-            self.core.request_overrides.as_ref(),
-            endpoint,
-            model,
-            session_id,
-        );
+        self.core
+            .apply_header_overrides(&mut headers, endpoint, model, session_id);
         Ok(headers)
     }
 
@@ -525,29 +528,12 @@ impl LLMProvider for OpenAIProvider {
     }
 
     async fn list_models(&self) -> Result<Vec<String>> {
-        let headers = self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?;
-        let url = format!("{}/models", self.core.base_url.trim_end_matches('/'));
-        model_fetcher::fetch_model_list(&self.core.client, &url, headers, "OpenAI").await
+        self.catalog()?.ids().await
     }
 
     async fn list_model_info(&self) -> Result<Vec<crate::provider::ProviderModelInfo>> {
-        let headers = self.build_headers(request_overrides::ENDPOINT_MODELS, None, None)?;
-        let url = format!("{}/models", self.core.base_url.trim_end_matches('/'));
-        let models = self
-            .core
-            .model_info_cache
-            .get(
-                &self.core.client,
-                &url,
-                headers,
-                "OpenAI",
-                model_fetcher::ModelListFormat::Compatible,
-            )
-            .await?;
-        Ok(request_overrides::bind_catalog_limits(
-            models,
-            self.core.request_overrides.as_ref(),
-            |model| {
+        self.catalog()?
+            .routed_info(ModelListFormat::Compatible, |model| {
                 if self.uses_responses_api(model) {
                     &[request_overrides::ENDPOINT_RESPONSES]
                 } else if matches!(self.route, InferenceRoute::Chat(_)) {
@@ -558,8 +544,8 @@ impl LLMProvider for OpenAIProvider {
                         request_overrides::ENDPOINT_RESPONSES,
                     ]
                 }
-            },
-        ))
+            })
+            .await
     }
 }
 

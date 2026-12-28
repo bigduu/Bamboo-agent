@@ -129,3 +129,109 @@ async fn direct_provider_constructors_send_the_default_user_agent() {
         );
     }
 }
+
+#[tokio::test]
+async fn discovery_uses_the_same_route_for_ids_and_metadata_but_only_caches_metadata() {
+    use wiremock::matchers::header;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    for (target, endpoint, auth, key, output) in [
+        (
+            "openai",
+            "chat_completions",
+            "authorization",
+            "Bearer fixture",
+            None,
+        ),
+        ("anthropic", "messages", "x-api-key", "fixture", Some(511)),
+        (
+            "gemini",
+            "stream_generate_content",
+            "x-goog-api-key",
+            "fixture",
+            Some(777),
+        ),
+    ] {
+        for proxy in [false, true] {
+            let server = MockServer::start().await;
+            let route = if proxy {
+                format!("/proxy/{target}/v1/models")
+            } else {
+                "/models".to_string()
+            };
+            let (auth, key) = if proxy {
+                ("authorization", "Bearer gateway")
+            } else {
+                (auth, key)
+            };
+            Mock::given(method("GET"))
+                .and(path(route))
+                .and(header(auth, key))
+                .respond_with(ResponseTemplate::new(200).set_body_json(json!({"data":[
+                    {"id":"same","max_context_tokens":8192,"max_tokens":511,"outputTokenLimit":777},
+                    {"id":"other","max_context_tokens":8192,"max_tokens":512,"outputTokenLimit":778}
+                ]})))
+                .expect(3)
+                .mount(&server)
+                .await;
+            let overrides=Some(serde_json::from_value(json!({"rules":[{
+                "model_pattern":"other","endpoint":endpoint,"scope":{"headers":{"X-Account":"generation"}}
+            }]})).unwrap());
+            let url = format!("{}///", server.uri());
+            let provider: Box<dyn LLMProvider> = if proxy {
+                Box::new(
+                    BodhiProvider::new("gateway")
+                        .with_base_url(url)
+                        .with_target_provider(target)
+                        .with_request_overrides(overrides)
+                        .with_client(client.clone()),
+                )
+            } else {
+                match target {
+                    "anthropic" => Box::new(
+                        AnthropicProvider::new("fixture")
+                            .with_base_url(url)
+                            .with_request_overrides(overrides)
+                            .with_client(client.clone()),
+                    ),
+                    "gemini" => Box::new(
+                        GeminiProvider::new("fixture")
+                            .with_base_url(url)
+                            .with_request_overrides(overrides)
+                            .with_client(client.clone()),
+                    ),
+                    _ => Box::new(
+                        OpenAIProvider::new("fixture")
+                            .with_base_url(url)
+                            .with_request_overrides(overrides)
+                            .with_client(client.clone()),
+                    ),
+                }
+            };
+            for _ in 0..2 {
+                assert_eq!(provider.list_models().await.unwrap(), ["same", "other"]);
+                let models = provider.list_model_info().await.unwrap();
+                assert_eq!(models[0].max_context_tokens, Some(8192));
+                assert_eq!(models[0].max_output_tokens, output);
+                assert_eq!(
+                    models[1],
+                    crate::provider::ProviderModelInfo::from_id("other")
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn malformed_gateway_auth_never_becomes_an_empty_legacy_catalog() {
+    let server = MockServer::start().await;
+    let provider = BodhiProvider::new("bad\nkey").with_base_url(server.uri());
+    assert!(matches!(
+        provider.list_models().await,
+        Err(crate::provider::LLMError::Auth(_))
+    ));
+    assert!(matches!(
+        provider.list_model_info().await,
+        Err(crate::provider::LLMError::Auth(_))
+    ));
+    assert!(server.received_requests().await.unwrap().is_empty());
+}

@@ -14,8 +14,9 @@ use crate::provider::{required_tool_from_options, LLMRequestOptions, Result};
 use crate::summary_reasoning::SummaryReasoning;
 use bamboo_config::{Config, ProviderInstanceConfig, RequestOverridesConfig};
 use bamboo_domain::{Message, ReasoningEffort, ToolSchema};
-use common::model_fetcher::ModelInfoCache;
-use reqwest::Client;
+use common::model_fetcher::{self, ModelInfoCache, ModelListFormat};
+use common::request_overrides;
+use reqwest::{header::HeaderMap, Client};
 
 pub(crate) struct ProviderCore {
     client: Client,
@@ -35,6 +36,26 @@ impl ProviderCore {
             .presets_v2
             .as_ref()
             .is_some_and(|p| p.strict)
+    }
+
+    fn apply_header_overrides(
+        &self,
+        headers: &mut HeaderMap,
+        endpoint: &str,
+        model: Option<&str>,
+        session_id: Option<&str>,
+    ) {
+        request_overrides::apply_overrides_to_session_headers(
+            headers,
+            self.request_overrides.as_ref(),
+            endpoint,
+            model,
+            session_id,
+        );
+    }
+
+    fn models_url(&self) -> String {
+        format!("{}/models", self.base_url.trim_end_matches('/'))
     }
 
     fn apply_body_overrides(
@@ -103,6 +124,56 @@ impl ProviderCore {
     ) -> Option<ReasoningEffort> {
         self.summary_reasoning
             .effort(protocol, model, options, self.default_reasoning_effort)
+    }
+}
+
+// Both forms of discovery use the same transport. Names are fetched
+// directly. Only metadata uses the route cache and generation header checks.
+struct ModelCatalog<'a> {
+    core: &'a ProviderCore,
+    name: &'static str,
+    url: String,
+    headers: HeaderMap,
+}
+
+impl ModelCatalog<'_> {
+    async fn ids(self) -> Result<Vec<String>> {
+        model_fetcher::fetch_model_list(&self.core.client, &self.url, self.headers, self.name).await
+    }
+
+    async fn info(
+        self,
+        format: ModelListFormat,
+    ) -> Result<Vec<crate::provider::ProviderModelInfo>> {
+        let endpoints: &'static [_] = match format {
+            ModelListFormat::Messages => &[request_overrides::ENDPOINT_MESSAGES],
+            ModelListFormat::Gemini => &[request_overrides::ENDPOINT_STREAM_GENERATE_CONTENT],
+            ModelListFormat::Compatible => &[request_overrides::ENDPOINT_CHAT_COMPLETIONS],
+        };
+        self.routed_info(format, |_| endpoints).await
+    }
+
+    async fn routed_info(
+        self,
+        format: ModelListFormat,
+        generation_endpoints: impl Fn(&str) -> &'static [&'static str],
+    ) -> Result<Vec<crate::provider::ProviderModelInfo>> {
+        let models = self
+            .core
+            .model_info_cache
+            .get(
+                &self.core.client,
+                &self.url,
+                self.headers,
+                self.name,
+                format,
+            )
+            .await?;
+        Ok(request_overrides::bind_catalog_limits(
+            models,
+            self.core.request_overrides.as_ref(),
+            generation_endpoints,
+        ))
     }
 }
 
