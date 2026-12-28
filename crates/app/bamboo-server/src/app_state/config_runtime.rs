@@ -382,7 +382,9 @@ pub struct ConfigWatcherRuntime {
     apply_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+mod credential_edit;
 mod watcher;
+use credential_edit::CredentialEdit;
 
 #[derive(Default)]
 struct ConfigPathChanges {
@@ -5360,23 +5362,7 @@ impl AppState {
                         "provider credential transaction task failed: {error}"
                     ))
                 })?
-                .map_err(|error| match error {
-                    ConfigStoreError::Conflict { expected, actual } => {
-                        AppError::ConfigConflict { expected, actual }
-                    }
-                    ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                    ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                        anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                    ),
-                    ConfigStoreError::Io(error) => AppError::StorageError(error),
-                    ConfigStoreError::Json(_) => {
-                        AppError::BadRequest("configuration document is invalid".to_string())
-                    }
-                    ConfigStoreError::LegacyCredential(error) => error.into(),
-                    ConfigStoreError::Watch(error) => AppError::InternalError(anyhow::anyhow!(
-                        "configuration watch failed: {error}"
-                    )),
-                })?;
+                .map_err(map_exact_credential_store_error)?;
                 let (mut snapshot, events) = match commit {
                     Some(commit) => {
                         let mut published = live_base;
@@ -5445,7 +5431,7 @@ impl AppState {
     pub async fn update_env_var_credentials<F>(
         &self,
         expected_revision: u64,
-        mut env_intents: std::collections::BTreeSet<String>,
+        env_intents: std::collections::BTreeSet<String>,
         full_replace: bool,
         update: F,
     ) -> Result<
@@ -5460,135 +5446,15 @@ impl AppState {
     where
         F: FnOnce(&mut Config) -> Result<(), AppError> + Send + 'static,
     {
-        let config_io_lock = self.config_io_lock.clone();
-        let config = self.config.clone();
-        let app_data_dir = self.app_data_dir.clone();
-        let account_sink = self.account_sink.clone();
-        let config_facade = self.config_facade.clone();
-        let config_application = self.config_application.clone();
-        let transaction = tokio::spawn(async move {
-            let _io = config_io_lock.lock().await;
-            let live_base = {
-                let current = config.read().await;
-                reject_if_recovery_pending(&current)?;
-                current.clone()
-            };
-            let mut candidate = live_base.clone();
-            if config_facade.is_some() {
-                install_exact_credential_section_mutation_base(
-                    app_data_dir.clone(),
-                    SectionId::Env,
-                    expected_revision,
-                    &mut candidate,
-                )
-                .await?;
-            }
-            if full_replace {
-                env_intents.extend(candidate.env_vars.iter().map(|entry| entry.name.clone()));
-            }
-            update(&mut candidate)?;
-            if config_facade.is_none() {
-                candidate.assign_connect_platform_ids();
-            }
-            let transaction_dir = app_data_dir.clone();
-            let commit_facade = config_facade.clone();
-            let (candidate, revision, commit) = tokio::task::spawn_blocking(move || {
-                if let Some(facade) = commit_facade {
-                    let commit =
-                        bamboo_config::persist_env_var_credential_transaction_at_revision_with_adoption(
-                            &transaction_dir,
-                            &mut candidate,
-                            &env_intents,
-                            expected_revision,
-                            facade.as_ref(),
-                        )?;
-                    #[cfg(test)]
-                    run_credential_after_commit_before_live_test_hook(
-                        &transaction_dir,
-                        SectionId::Env,
-                    );
-                    let revision = commit.revision;
-                    Ok::<_, ConfigStoreError>((candidate, revision, Some(commit)))
-                } else {
-                    let revision =
-                        bamboo_config::persist_env_var_credential_transaction_at_revision(
-                            &transaction_dir,
-                            &mut candidate,
-                            &env_intents,
-                            expected_revision,
-                        )?;
-                    Ok((
-                        load_committed_effective_config(&transaction_dir)?,
-                        revision,
-                        None,
-                    ))
-                }
-            })
-            .await
-            .map_err(|error| {
-                AppError::InternalError(anyhow::anyhow!(
-                    "env credential transaction task failed: {error}"
-                ))
-            })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                    anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                ),
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
-            let (published, installed) = match commit {
-                Some(commit) => {
-                    let mut published = live_base;
-                    let installed = install_credential_section_commit(
-                        commit,
-                        &mut published,
-                        &config_application,
-                        SectionId::Env,
-                    )
-                    .map_err(|error| {
-                        AppError::InternalError(anyhow::anyhow!(
-                            "env process adoption failed: {error}"
-                        ))
-                    })?;
-                    (published, installed)
-                }
-                None => (
-                    candidate,
-                    InstalledCredentialSectionCommit {
-                        events: Vec::new(),
-                        metadata: read_credential_runtime_metadata(&app_data_dir).map_err(
-                            |error| {
-                                AppError::InternalError(anyhow::anyhow!(
-                                    "env credential status unavailable after commit: {error}"
-                                ))
-                            },
-                        )?,
-                        section: None,
-                    },
-                ),
-            };
-            published.publish_env_vars();
-            *config.write().await = published.clone();
-            publish_exact_facade_events(&account_sink, &installed.events).await?;
-            let section = installed.section;
-            Ok::<_, AppError>((published, revision, installed.metadata, section))
-        });
-        transaction.await.map_err(|error| {
-            AppError::InternalError(anyhow::anyhow!(
-                "env credential transaction task failed: {error}"
-            ))
-        })?
+        self.edit_credentials(
+            expected_revision,
+            CredentialEdit::Env {
+                names: env_intents,
+                full_replace,
+            },
+            update,
+        )
+        .await
     }
 
     /// Mutate notification metadata and ntfy/Bark credentials through the
@@ -5613,122 +5479,15 @@ impl AppState {
     where
         F: FnOnce(&mut Config) -> Result<(), AppError> + Send + 'static,
     {
-        let config_io_lock = self.config_io_lock.clone();
-        let config = self.config.clone();
-        let app_data_dir = self.app_data_dir.clone();
-        let account_sink = self.account_sink.clone();
-        let config_facade = self.config_facade.clone();
-        let config_application = self.config_application.clone();
-        let transaction = tokio::spawn(async move {
-            let _io = config_io_lock.lock().await;
-            let live_base = {
-                let current = config.read().await;
-                reject_if_recovery_pending(&current)?;
-                current.clone()
-            };
-            let mut candidate = live_base.clone();
-            if config_facade.is_some() {
-                install_exact_credential_section_mutation_base(
-                    app_data_dir.clone(),
-                    SectionId::Notifications,
-                    expected_revision,
-                    &mut candidate,
-                )
-                .await?;
-            }
-            update(&mut candidate)?;
-            let transaction_dir = app_data_dir.clone();
-            let commit_facade = config_facade.clone();
-            let (candidate, revision, commit) = tokio::task::spawn_blocking(move || {
-                if let Some(facade) = commit_facade {
-                    let commit =
-                        bamboo_config::persist_notification_credential_transaction_at_revision_with_reset_and_adoption(
-                            &transaction_dir,
-                            &mut candidate,
-                            &secret_intents,
-                            reset_domain,
-                            expected_revision,
-                            facade.as_ref(),
-                        )?;
-                    let revision = commit.revision;
-                    Ok::<_, ConfigStoreError>((candidate, revision, Some(commit)))
-                } else {
-                    let revision =
-                        bamboo_config::persist_notification_credential_transaction_at_revision_with_reset(
-                            &transaction_dir,
-                            &mut candidate,
-                            &secret_intents,
-                            reset_domain,
-                            expected_revision,
-                        )?;
-                    Ok((
-                        load_committed_effective_config(&transaction_dir)?,
-                        revision,
-                        None,
-                    ))
-                }
-            })
-            .await
-            .map_err(|error| {
-                AppError::InternalError(anyhow::anyhow!(
-                    "notification credential transaction task failed: {error}"
-                ))
-            })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => {
-                    AppError::InternalError(anyhow::anyhow!(
-                        "configuration commit outcome is indeterminate: {message}"
-                    ))
-                }
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
-            let (published, installed) = match commit {
-                Some(commit) => {
-                    let mut published = live_base;
-                    let installed = install_credential_section_commit(commit, &mut published, &config_application, SectionId::Notifications)
-                        .map_err(|error| {
-                            AppError::InternalError(anyhow::anyhow!(
-                                "notification process adoption failed: {error}"
-                            ))
-                        })?;
-                    (published, installed)
-                }
-                None => (
-                    candidate,
-                    InstalledCredentialSectionCommit {
-                        events: Vec::new(),
-                        metadata: read_credential_runtime_metadata(&app_data_dir).map_err(
-                            |error| {
-                                AppError::InternalError(anyhow::anyhow!(
-                                    "notification credential status unavailable after commit: {error}"
-                                ))
-                            },
-                        )?,
-                        section: None,
-                    },
-                ),
-            };
-            *config.write().await = published.clone();
-            publish_exact_facade_events(&account_sink, &installed.events).await?;
-            let section = installed.section;
-            Ok::<_, AppError>((published, revision, installed.metadata, section))
-        });
-        transaction.await.map_err(|error| {
-            AppError::InternalError(anyhow::anyhow!(
-                "notification credential transaction task failed: {error}"
-            ))
-        })?
+        self.edit_credentials(
+            expected_revision,
+            CredentialEdit::Notification {
+                names: secret_intents,
+                reset_domain,
+            },
+            update,
+        )
+        .await
     }
 
     /// Replace connect metadata and explicitly touched platform credentials
@@ -5752,124 +5511,12 @@ impl AppState {
     where
         F: FnOnce(&mut Config) -> Result<(), AppError> + Send + 'static,
     {
-        let config_io_lock = self.config_io_lock.clone();
-        let config = self.config.clone();
-        let app_data_dir = self.app_data_dir.clone();
-        let account_sink = self.account_sink.clone();
-        let config_facade = self.config_facade.clone();
-        let config_application = self.config_application.clone();
-        let transaction = tokio::spawn(async move {
-            let _io = config_io_lock.lock().await;
-            let live_base = {
-                let current = config.read().await;
-                reject_if_recovery_pending(&current)?;
-                current.clone()
-            };
-            let mut candidate = live_base.clone();
-            if config_facade.is_some() {
-                install_exact_credential_section_mutation_base(
-                    app_data_dir.clone(),
-                    SectionId::Connect,
-                    expected_revision,
-                    &mut candidate,
-                )
-                .await?;
-            }
-            update(&mut candidate)?;
-            candidate.assign_connect_platform_ids();
-            let transaction_dir = app_data_dir.clone();
-            let commit_facade = config_facade.clone();
-            let (candidate, revision, commit) = tokio::task::spawn_blocking(move || {
-                if let Some(facade) = commit_facade {
-                    let commit =
-                        bamboo_config::persist_connect_credential_transaction_at_revision_with_adoption(
-                            &transaction_dir,
-                            &mut candidate,
-                            &secret_intents,
-                            expected_revision,
-                            facade.as_ref(),
-                        )?;
-                    let revision = commit.revision;
-                    Ok::<_, ConfigStoreError>((candidate, revision, Some(commit)))
-                } else {
-                    let revision =
-                        bamboo_config::persist_connect_credential_transaction_at_revision(
-                            &transaction_dir,
-                            &mut candidate,
-                            &secret_intents,
-                            expected_revision,
-                        )?;
-                    Ok((
-                        load_committed_effective_config(&transaction_dir)?,
-                        revision,
-                        None,
-                    ))
-                }
-            })
-            .await
-            .map_err(|error| {
-                AppError::InternalError(anyhow::anyhow!(
-                    "connect credential transaction task failed: {error}"
-                ))
-            })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                    anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                ),
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
-            let (published, installed) = match commit {
-                Some(commit) => {
-                    let mut published = live_base;
-                    let installed = install_credential_section_commit(
-                        commit,
-                        &mut published,
-                        &config_application,
-                        SectionId::Connect,
-                    )
-                    .map_err(|error| {
-                        AppError::InternalError(anyhow::anyhow!(
-                            "connect process adoption failed: {error}"
-                        ))
-                    })?;
-                    (published, installed)
-                }
-                None => (
-                    candidate,
-                    InstalledCredentialSectionCommit {
-                        events: Vec::new(),
-                        metadata: read_credential_runtime_metadata(&app_data_dir).map_err(
-                            |error| {
-                                AppError::InternalError(anyhow::anyhow!(
-                                    "connect credential status unavailable after commit: {error}"
-                                ))
-                            },
-                        )?,
-                        section: None,
-                    },
-                ),
-            };
-            *config.write().await = published.clone();
-            publish_exact_facade_events(&account_sink, &installed.events).await?;
-            let section = installed.section;
-            Ok::<_, AppError>((published, revision, installed.metadata, section))
-        });
-        transaction.await.map_err(|error| {
-            AppError::InternalError(anyhow::anyhow!(
-                "connect credential transaction task failed: {error}"
-            ))
-        })?
+        self.edit_credentials(
+            expected_revision,
+            CredentialEdit::Connect(secret_intents),
+            update,
+        )
+        .await
     }
 
     /// Mutate access-control metadata and verifier records through the active
@@ -5892,120 +5539,15 @@ impl AppState {
     where
         F: FnOnce(&mut Config) -> Result<(), AppError> + Send + 'static,
     {
-        let config_io_lock = self.config_io_lock.clone();
-        let config = self.config.clone();
-        let app_data_dir = self.app_data_dir.clone();
-        let account_sink = self.account_sink.clone();
-        let config_facade = self.config_facade.clone();
-        let config_application = self.config_application.clone();
-        let transaction = tokio::spawn(async move {
-            let _io = config_io_lock.lock().await;
-            let live_base = {
-                let current = config.read().await;
-                reject_if_recovery_pending(&current)?;
-                current.clone()
-            };
-            let mut candidate = live_base.clone();
-            if config_facade.is_some() {
-                install_exact_credential_section_mutation_base(
-                    app_data_dir.clone(),
-                    SectionId::AccessControl,
-                    expected_revision,
-                    &mut candidate,
-                )
-                .await?;
-            }
-            update(&mut candidate)?;
-            let transaction_dir = app_data_dir.clone();
-            let commit_facade = config_facade.clone();
-            let (candidate, revision, commit) = tokio::task::spawn_blocking(move || {
-                if let Some(facade) = commit_facade {
-                    let commit =
-                        bamboo_config::persist_access_control_credential_transaction_at_revision_with_adoption(
-                        &transaction_dir,
-                        &mut candidate,
-                        password_intent,
-                        &device_intents,
-                        expected_revision,
-                        facade.as_ref(),
-                    )?;
-                    let revision = commit.revision;
-                    Ok::<_, ConfigStoreError>((candidate, revision, Some(commit)))
-                } else {
-                    let revision =
-                        bamboo_config::persist_access_control_credential_transaction_at_revision(
-                            &transaction_dir,
-                            &mut candidate,
-                            password_intent,
-                            &device_intents,
-                            expected_revision,
-                        )?;
-                    Ok((
-                        load_committed_effective_config(&transaction_dir)?,
-                        revision,
-                        None,
-                    ))
-                }
-            })
-            .await
-            .map_err(|error| {
-                AppError::InternalError(anyhow::anyhow!(
-                    "access-control credential transaction task failed: {error}"
-                ))
-            })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                    anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                ),
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
-            let (published, installed) = match commit {
-                Some(commit) => {
-                    let mut published = live_base;
-                    let installed = install_credential_section_commit(commit, &mut published, &config_application, SectionId::AccessControl)
-                        .map_err(|error| {
-                            AppError::InternalError(anyhow::anyhow!(
-                                "access-control process adoption failed: {error}"
-                            ))
-                        })?;
-                    (published, installed)
-                }
-                None => (
-                    candidate,
-                    InstalledCredentialSectionCommit {
-                        events: Vec::new(),
-                        metadata: read_credential_runtime_metadata(&app_data_dir).map_err(
-                            |error| {
-                                AppError::InternalError(anyhow::anyhow!(
-                                    "access-control credential status unavailable after commit: {error}"
-                                ))
-                            },
-                        )?,
-                        section: None,
-                    },
-                ),
-            };
-            *config.write().await = published.clone();
-            publish_exact_facade_events(&account_sink, &installed.events).await?;
-            let section = installed.section;
-            Ok::<_, AppError>((published, revision, installed.metadata, section))
-        });
-        transaction.await.map_err(|error| {
-            AppError::InternalError(anyhow::anyhow!(
-                "access-control credential transaction task failed: {error}"
-            ))
-        })?
+        self.edit_credentials(
+            expected_revision,
+            CredentialEdit::Access {
+                password: password_intent,
+                devices: device_intents,
+            },
+            update,
+        )
+        .await
     }
 
     /// Mutate cluster-fabric node metadata and SSH credentials through the
@@ -6119,23 +5661,7 @@ impl AppState {
             .map_err(|error| {
                 AppError::InternalError(anyhow::anyhow!("cluster snapshot task failed: {error}"))
             })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                    anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                ),
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
+            .map_err(map_exact_credential_store_error)?;
             if exact.section.revision != expected_revision {
                 return Err(AppError::ConfigConflict {
                     expected: expected_revision,
@@ -6179,23 +5705,7 @@ impl AppState {
                     "cluster credential transaction task failed: {error}"
                 ))
             })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                    anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                ),
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
+            .map_err(map_exact_credential_store_error)?;
             let bamboo_config::ClusterFabricTransactionCommit {
                 revision,
                 adoption,
@@ -6437,23 +5947,7 @@ impl AppState {
                     "proxy credential transaction task failed: {error}"
                 ))
             })?
-            .map_err(|error| match error {
-                ConfigStoreError::Conflict { expected, actual } => {
-                    AppError::ConfigConflict { expected, actual }
-                }
-                ConfigStoreError::Validation(message) => AppError::BadRequest(message),
-                ConfigStoreError::CommitIndeterminate(message) => AppError::InternalError(
-                    anyhow::anyhow!("configuration commit outcome is indeterminate: {message}"),
-                ),
-                ConfigStoreError::Io(error) => AppError::StorageError(error),
-                ConfigStoreError::Json(_) => {
-                    AppError::BadRequest("configuration document is invalid".to_string())
-                }
-                ConfigStoreError::LegacyCredential(error) => error.into(),
-                ConfigStoreError::Watch(error) => {
-                    AppError::InternalError(anyhow::anyhow!("configuration watch failed: {error}"))
-                }
-            })?;
+            .map_err(map_exact_credential_store_error)?;
             let (published, installed) = match commit {
                 Some(commit) => {
                     let mut published = live_base;
