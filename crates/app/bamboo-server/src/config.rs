@@ -1271,14 +1271,21 @@ mod tests {
         let csp = append_connect_src_sources(
             DEFAULT_CSP,
             &[
+                "https://one.example".to_string(),
                 "https://bodhi.bigduu.com:9562".to_string(),
                 "http://bodhi.bigduu.com:9562".to_string(),
+                "https://one.example".to_string(),
+                "https://two.example".to_string(),
             ],
         );
 
-        assert!(csp.contains("connect-src 'self' ws: wss:"));
-        assert!(csp.contains("https://bodhi.bigduu.com:9562"));
-        assert!(csp.contains("http://bodhi.bigduu.com:9562"));
+        assert_eq!(
+            csp,
+            DEFAULT_CSP.replace(
+                "; form-action",
+                " https://one.example https://two.example; form-action"
+            )
+        );
     }
 
     #[test]
