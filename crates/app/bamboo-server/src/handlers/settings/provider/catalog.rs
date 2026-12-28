@@ -46,8 +46,8 @@ pub async fn fetch_catalog_models(
                 Err(error) => {
                     return Ok(json_error_with_code(
                         StatusCode::BAD_REQUEST,
-                        error.to_string(),
-                        Some(error.code()),
+                        error.code(),
+                        &error.to_string(),
                     ))
                 }
             };

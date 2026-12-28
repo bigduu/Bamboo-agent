@@ -70,8 +70,8 @@ async fn duplicate_session(
         Ok(None) if fork_anchor.is_some() => {
             return Ok(json_error_with_code(
                 StatusCode::NOT_FOUND,
-                "Source session not found".into(),
-                Some("session_fork_source_not_found"),
+                "session_fork_source_not_found",
+                "Source session not found",
             ));
         }
         Ok(None) => {
@@ -83,15 +83,15 @@ async fn duplicate_session(
         Err(SessionForkError::AnchorNotFound) => {
             return Ok(json_error_with_code(
                 StatusCode::NOT_FOUND,
-                "The selected message is no longer in this session".into(),
-                Some("session_fork_message_not_found"),
+                "session_fork_message_not_found",
+                "The selected message is no longer in this session",
             ));
         }
         Err(SessionForkError::InvalidAnchor) => {
             return Ok(json_error_with_code(
                 StatusCode::BAD_REQUEST,
-                "The selected message is not a valid fork point".into(),
-                Some("session_fork_invalid_message"),
+                "session_fork_invalid_message",
+                "The selected message is not a valid fork point",
             ));
         }
         Err(SessionForkError::Io(error)) => {

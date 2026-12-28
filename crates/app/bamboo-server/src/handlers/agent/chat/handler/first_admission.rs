@@ -396,7 +396,7 @@ fn failed_response(action: Action, error: &StoredOperationError) -> HttpResponse
 }
 
 fn typed_error(status: StatusCode, code: &str, message: &str) -> HttpResponse {
-    json_error_with_code(status, message.into(), Some(code))
+    json_error_with_code(status, code, message)
 }
 
 fn unconfirmed(error: impl std::fmt::Display) -> HttpResponse {

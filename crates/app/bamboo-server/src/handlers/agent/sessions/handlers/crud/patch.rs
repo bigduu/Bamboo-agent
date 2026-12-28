@@ -240,8 +240,8 @@ pub async fn patch_session(
         SessionPatchBody::General(_) => {
             return Ok(crate::error::json_error_with_code(
                 actix_web::http::StatusCode::BAD_REQUEST,
-                "Send category as a string or null in its own PATCH request".into(),
-                Some("invalid_session_category_patch"),
+                "invalid_session_category_patch",
+                "Send category as a string or null in its own PATCH request",
             ));
         }
     };
@@ -1098,9 +1098,8 @@ async fn patch_category(
     let Some(expected_version) = parse_if_match(http_req) else {
         return Ok(crate::error::json_error_with_code(
             actix_web::http::StatusCode::PRECONDITION_REQUIRED,
-            "If-Match with the current session metadata_version is required for category changes"
-                .into(),
-            Some("session_category_precondition_required"),
+            "session_category_precondition_required",
+            "If-Match with the current session metadata_version is required for category changes",
         ));
     };
 
@@ -1122,13 +1121,13 @@ async fn patch_category(
         }))),
         Err(MetadataError::InvalidCategory(error)) => Ok(crate::error::json_error_with_code(
             actix_web::http::StatusCode::BAD_REQUEST,
-            error.to_string(),
-            Some("invalid_session_category"),
+            "invalid_session_category",
+            &error.to_string(),
         )),
         Err(MetadataError::CategoryRequiresRoot) => Ok(crate::error::json_error_with_code(
             actix_web::http::StatusCode::CONFLICT,
-            MetadataError::CategoryRequiresRoot.to_string(),
-            Some("session_category_requires_root"),
+            "session_category_requires_root",
+            &MetadataError::CategoryRequiresRoot.to_string(),
         )),
         Err(MetadataError::EventQueueUnavailable(error)) => {
             Ok(crate::events::session_event_queue_unavailable(error))

@@ -150,12 +150,8 @@ pub(crate) fn request_error(status: StatusCode, message: impl Into<String>) -> a
     actix_web::error::InternalError::from_response(message, response).into()
 }
 
-pub(crate) fn json_error_with_code(
-    status: StatusCode,
-    message: String,
-    code: Option<&str>,
-) -> HttpResponse {
-    JsonError::new(&message, code).response(status)
+pub(crate) fn json_error_with_code(status: StatusCode, code: &str, message: &str) -> HttpResponse {
+    JsonError::new(message, Some(code)).response(status)
 }
 
 impl AppError {

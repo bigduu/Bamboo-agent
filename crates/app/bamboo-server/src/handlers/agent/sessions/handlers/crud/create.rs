@@ -1018,8 +1018,8 @@ async fn create_session_once(
         Err(error) => {
             return Ok(crate::error::json_error_with_code(
                 StatusCode::BAD_REQUEST,
-                error.to_string(),
-                Some("invalid_session_category"),
+                "invalid_session_category",
+                &error.to_string(),
             ));
         }
     };
