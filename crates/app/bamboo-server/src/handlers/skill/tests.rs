@@ -2,8 +2,8 @@ use crate::{app_state::AppState, error::AppError};
 use actix_web::{body::to_bytes, http::StatusCode, web};
 use bamboo_tools::BuiltinToolExecutor;
 
-use super::tools::{resolve_session_identifier, select_tools_by_allowlist, to_openai_tools};
-use super::types::FilteredToolsQuery;
+use super::tools::{resolve_session_identifier, select_tools_by_allowlist};
+use super::types::{FilteredToolsQuery, FilteredToolsResponse};
 
 #[test]
 fn resolve_session_identifier_prefers_session_id() {
@@ -53,20 +53,20 @@ fn select_tools_by_allowlist_filters_to_exact_tool_names() {
 }
 
 #[test]
-fn to_openai_tools_maps_function_fields() {
-    let mut all_tools = BuiltinToolExecutor::tool_schemas();
-    let first = all_tools
-        .drain(..1)
-        .next()
-        .expect("Builtin tools should not be empty");
-    let expected_name = first.function.name.clone();
-    let expected_description = first.function.description.clone();
-
-    let mapped = to_openai_tools(vec![first]);
-    assert_eq!(mapped.len(), 1);
-    assert_eq!(mapped[0].tool_type, "function");
-    assert_eq!(mapped[0].function.name, expected_name);
-    assert_eq!(mapped[0].function.description, expected_description);
+fn filtered_tools_preserve_builtin_function_fields() {
+    let tools = BuiltinToolExecutor::tool_schemas();
+    assert!(!tools.is_empty());
+    let expected: Vec<_> = tools
+        .iter()
+        .map(|tool| {
+            serde_json::json!({
+                "type": "function",
+                "function": tool.function
+            })
+        })
+        .collect();
+    let response = serde_json::to_value(FilteredToolsResponse::new(tools)).unwrap();
+    assert_eq!(response["tools"].as_array().unwrap(), &expected);
 }
 
 #[actix_web::test]
