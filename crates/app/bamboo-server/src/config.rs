@@ -204,23 +204,35 @@ pub fn require_limiter_for_nonloopback(bind: &str, limiter_applied: bool) -> Res
     Ok(())
 }
 
-// Keep the default CSP reasonably strict while remaining compatible with the Lotus UI runtime.
-// Lotus + Ant Design inject runtime styles, so `style-src 'unsafe-inline'` is required for the
-// current frontend bundle. Keep scripts strict (no `unsafe-eval`) and allow operators to override
-// via `BAMBOO_CSP` when needed.
-const DEFAULT_CSP: &str = concat!(
-    "default-src 'self'; ",
-    "base-uri 'self'; ",
-    "object-src 'none'; ",
-    "frame-ancestors 'none'; ",
-    "script-src 'self'; ",
-    "style-src 'self' 'unsafe-inline'; ",
-    "img-src 'self' data: blob: https:; ",
-    "media-src 'self' blob:; ",
-    "font-src 'self' data:; ",
-    "connect-src 'self' ws: wss: http://127.0.0.1:* http://localhost:* http://bodhi.bigduu.com:9562 https://bodhi.bigduu.com:9562; ",
-    "form-action 'self';"
-);
+fn default_csp(extra_sources: &[String]) -> String {
+    let mut connect_src = String::from(
+        "'self' ws: wss: http://127.0.0.1:* http://localhost:* http://bodhi.bigduu.com:9562 https://bodhi.bigduu.com:9562",
+    );
+    for source in extra_sources {
+        if !connect_src.split_whitespace().any(|token| token == source) {
+            connect_src.push(' ');
+            connect_src.push_str(source);
+        }
+    }
+
+    // Lotus injects styles at runtime. Scripts stay restricted to the same origin.
+    format!(
+        concat!(
+            "default-src 'self'; ",
+            "base-uri 'self'; ",
+            "object-src 'none'; ",
+            "frame-ancestors 'none'; ",
+            "script-src 'self'; ",
+            "style-src 'self' 'unsafe-inline'; ",
+            "img-src 'self' data: blob: https:; ",
+            "media-src 'self' blob:; ",
+            "font-src 'self' data:; ",
+            "connect-src {}; ",
+            "form-action 'self';"
+        ),
+        connect_src
+    )
+}
 
 fn parse_csp_connect_src_append(raw: &str) -> Vec<String> {
     raw.split(|c: char| c == ',' || c.is_ascii_whitespace())
@@ -228,31 +240,6 @@ fn parse_csp_connect_src_append(raw: &str) -> Vec<String> {
         .filter(|token| !token.is_empty())
         .map(|token| normalize_origin(token).unwrap_or_else(|| token.to_owned()))
         .collect()
-}
-
-fn append_connect_src_sources(base_csp: &str, extra_sources: &[String]) -> String {
-    if extra_sources.is_empty() {
-        return base_csp.to_string();
-    }
-
-    let Some((prefix, directive)) = base_csp.split_once("connect-src ") else {
-        return base_csp.to_owned();
-    };
-    let Some((sources, suffix)) = directive.split_once(';') else {
-        return base_csp.to_owned();
-    };
-
-    let mut merged = sources.trim().to_owned();
-    for source in extra_sources {
-        if merged.split_whitespace().any(|token| token == source) {
-            continue;
-        }
-        if !merged.is_empty() {
-            merged.push(' ');
-        }
-        merged.push_str(source);
-    }
-    format!("{prefix}connect-src {merged};{suffix}")
 }
 
 fn resolve_default_csp() -> String {
@@ -270,12 +257,12 @@ fn resolve_default_csp() -> String {
         );
     }
 
-    append_connect_src_sources(DEFAULT_CSP, &extra_sources)
+    default_csp(&extra_sources)
 }
 
 fn resolve_csp_header_value(override_value: Option<&str>) -> header::HeaderValue {
-    let default_csp = resolve_default_csp();
-    let csp = override_value.unwrap_or(default_csp.as_str());
+    let default = resolve_default_csp();
+    let csp = override_value.unwrap_or(&default);
     match header::HeaderValue::from_str(csp) {
         Ok(v) => v,
         Err(e) => {
@@ -284,8 +271,10 @@ fn resolve_csp_header_value(override_value: Option<&str>) -> header::HeaderValue
                 "Invalid BAMBOO_CSP value ({}); falling back to DEFAULT_CSP",
                 e
             );
-            header::HeaderValue::from_str(default_csp.as_str())
-                .unwrap_or_else(|_| header::HeaderValue::from_static(DEFAULT_CSP))
+            header::HeaderValue::from_str(&default).unwrap_or_else(|_| {
+                header::HeaderValue::from_str(&default_csp(&[]))
+                    .expect("built-in CSP is a valid header")
+            })
         }
     }
 }
@@ -1111,11 +1100,12 @@ mod tests {
 
     #[test]
     fn default_csp_allows_browser_frames_without_relaxing_scripts() {
-        assert!(DEFAULT_CSP.contains("script-src 'self'"));
-        assert!(DEFAULT_CSP.contains("style-src 'self' 'unsafe-inline'"));
-        assert!(DEFAULT_CSP.contains("img-src 'self' data: blob: https:;"));
-        assert!(DEFAULT_CSP.contains("media-src 'self' blob:;"));
-        assert!(!DEFAULT_CSP.contains("unsafe-eval"));
+        let csp = default_csp(&[]);
+        assert!(csp.contains("script-src 'self'"));
+        assert!(csp.contains("style-src 'self' 'unsafe-inline'"));
+        assert!(csp.contains("img-src 'self' data: blob: https:;"));
+        assert!(csp.contains("media-src 'self' blob:;"));
+        assert!(!csp.contains("unsafe-eval"));
     }
 
     #[test]
@@ -1135,20 +1125,17 @@ mod tests {
 
     #[test]
     fn append_connect_src_sources_extends_default_csp() {
-        let csp = append_connect_src_sources(
-            DEFAULT_CSP,
-            &[
-                "https://one.example".to_string(),
-                "https://bodhi.bigduu.com:9562".to_string(),
-                "http://bodhi.bigduu.com:9562".to_string(),
-                "https://one.example".to_string(),
-                "https://two.example".to_string(),
-            ],
-        );
+        let csp = default_csp(&[
+            "https://one.example".to_string(),
+            "https://bodhi.bigduu.com:9562".to_string(),
+            "http://bodhi.bigduu.com:9562".to_string(),
+            "https://one.example".to_string(),
+            "https://two.example".to_string(),
+        ]);
 
         assert_eq!(
             csp,
-            DEFAULT_CSP.replace(
+            default_csp(&[]).replace(
                 "; form-action",
                 " https://one.example https://two.example; form-action"
             )
