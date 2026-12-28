@@ -2958,16 +2958,21 @@ fn parse_source_manifest(bytes: &[u8]) -> PluginResult<PluginManifest> {
     })
 }
 
+async fn read_source_manifest(dir: &Path) -> PluginResult<Vec<u8>> {
+    let path = dir.join("plugin.json");
+    // Directory reads report different errors across platforms. Classify a
+    // non-file as malformed input without returning its local staging path.
+    match tokio::fs::symlink_metadata(&path).await {
+        Ok(metadata) if metadata.is_file() => Ok(tokio::fs::read(path).await?),
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => Err(error.into()),
+        _ => Err(PluginError::InvalidManifest(
+            "bundle must include a regular plugin.json file at its root".into(),
+        )),
+    }
+}
+
 async fn read_and_parse_manifest(dir: &Path) -> PluginResult<PluginManifest> {
-    let raw = tokio::fs::read(dir.join("plugin.json"))
-        .await
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => {
-                PluginError::InvalidManifest("no plugin.json found at bundle root".into())
-            }
-            _ => PluginError::Io(error),
-        })?;
-    parse_source_manifest(&raw)
+    parse_source_manifest(&read_source_manifest(dir).await?)
 }
 
 /// If `dir` has no `plugin.json` of its own but contains EXACTLY one

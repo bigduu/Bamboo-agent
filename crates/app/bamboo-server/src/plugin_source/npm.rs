@@ -77,9 +77,7 @@ pub(super) fn package_dir(plugins_root: &Path, package: &str) -> PathBuf {
 
 /// Read the installed package's `package.json` and its plugin manifest.
 ///
-/// The manifest is `plugin.json` at the package root unless
-/// `package.json#bamboo.plugin` names another package-relative file. The
-/// manifest version must equal the registry-verified package version.
+/// The package-root plugin.json must match the registry-verified version.
 async fn read_installed_package(
     plugin_dir: &Path,
     package: &str,
@@ -120,13 +118,7 @@ async fn read_installed_package(
     // The manifest must be the package-root `plugin.json`: every runtime
     // reader (boot reconcile, portable hooks, skill/workflow discovery)
     // resolves that fixed path, so a manifest elsewhere would never load.
-    let manifest_path = plugin_dir.join("plugin.json");
-    let raw = tokio::fs::read(&manifest_path).await.map_err(|error| {
-        PluginError::Npm(format!(
-            "`{package}` has no readable plugin.json at its package root: {error}"
-        ))
-    })?;
-    let manifest = super::parse_source_manifest(&raw)?;
+    let manifest = super::read_and_parse_manifest(plugin_dir).await?;
     manifest.validate()?;
     manifest.check_host_version(HOST_VERSION)?;
     if manifest.version != installed_version {

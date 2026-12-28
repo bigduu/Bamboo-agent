@@ -152,7 +152,7 @@ pub(super) async fn stage(
     )
     .await?;
     flatten_if_single_subdir(staging).await?;
-    let raw = tokio::fs::read(staging.join("plugin.json")).await?;
+    let raw = super::read_source_manifest(staging).await?;
     if !sha256_hex(&raw).eq_ignore_ascii_case(&release.manifest_sha256) {
         return Err(invalid("manifest checksum mismatch"));
     }

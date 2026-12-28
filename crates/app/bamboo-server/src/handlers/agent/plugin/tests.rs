@@ -530,14 +530,21 @@ async fn malformed_install_and_update_are_redacted_and_leave_live_bundles_intact
     let bad = data.path().join("private-source");
     std::fs::create_dir(&bad).unwrap();
     for (uri, bytes) in [
-        (install, b"{broken".as_slice()),
+        (install, Some(b"{broken".as_slice())),
         (
             "/api/v1/plugins/hello-plugin/update",
-            br#"{"id": "hello-plugin", "provides": "PRIVATE_VALUE"}"#.as_slice(),
+            Some(br#"{"id": "hello-plugin", "provides": "PRIVATE_VALUE"}"#.as_slice()),
         ),
-        (install, &[0xff][..]),
+        (install, Some(&[0xff][..])),
+        ("/api/v1/plugins/hello-plugin/update", None),
     ] {
-        std::fs::write(bad.join("plugin.json"), bytes).unwrap();
+        let path = bad.join("plugin.json");
+        if let Some(bytes) = bytes {
+            std::fs::write(path, bytes).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+            std::fs::create_dir(path).unwrap();
+        }
         let response = test::call_service(&app, post(uri, &bad)).await;
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         let body = body_json(response).await;
@@ -566,7 +573,7 @@ async fn malformed_install_and_update_are_redacted_and_leave_live_bundles_intact
                 .starts_with(".rejected-staging-")
         })
         .count();
-    assert_eq!(rejected, 3);
+    assert_eq!(rejected, 4);
 }
 
 // ---------------------------------------------------------------------
