@@ -94,14 +94,10 @@ pub(crate) fn session_workspace_error_response(
 ) -> actix_web::HttpResponse {
     match error {
         SessionWorkspaceValidationError::Invalid { workspace, message } => {
-            actix_web::HttpResponse::BadRequest().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "workspace_invalid",
-                    "message": message
-                },
-                "workspace": workspace,
-            }))
+            project_context_error_response(ProjectContextError::WorkspaceInvalid {
+                workspace,
+                message,
+            })
         }
         SessionWorkspaceValidationError::Conflict {
             workspace,
@@ -131,14 +127,7 @@ pub(crate) fn session_workspace_error_response(
             }))
         }
         SessionWorkspaceValidationError::ProjectUnavailable { project_id } => {
-            actix_web::HttpResponse::Conflict().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "project_unavailable",
-                    "message": "Assigned Project is unavailable"
-                },
-                "project_id": project_id,
-            }))
+            project_context_error_response(ProjectContextError::ProjectUnavailable { project_id })
         }
         SessionWorkspaceValidationError::Store(ProjectStoreError::AmbiguousWorkspace(error)) => {
             workspace_ambiguity_response(error)
@@ -177,9 +166,7 @@ fn render_project_context_error(
         } => {
             workspace_conflict_response(&workspace, &owner_project_id, session_project_id.as_str())
         }
-        ProjectContextError::AmbiguousWorkspace(error) => {
-            crate::project_context::workspace_ambiguity_response(error)
-        }
+        ProjectContextError::AmbiguousWorkspace(error) => workspace_ambiguity_response(error),
         ProjectContextError::UnassignedWorkspaceConflict {
             workspace,
             owner_project_id,
