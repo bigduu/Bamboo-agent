@@ -10,7 +10,7 @@ from dataclasses import replace
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
-from team_engineering import Evidence, PAIRS, review, score
+from team_engineering import Evidence, PAIRS, owner_shape, review, score
 sys.path.pop(0)
 
 
@@ -91,6 +91,25 @@ class Delivery(unittest.TestCase):
         result = score(self.case, "r", direct)
         self.assertTrue(result["useful"])
         self.assertFalse(result["nested_useful"])
+
+    def test_owner_assignment_is_stricter_than_contribution(self):
+        def shape(actors, allowed=True, leaf="l"):
+            return owner_shape(self.case, "r", actors, worker="w",
+                               may_create=allowed, explorer=leaf)
+
+        self.assertTrue(shape(self.tree))
+        flipped = {"r": self.root, "w": replace(self.worker, reads=frozenset()),
+                   "l": replace(self.leaf, reads=frozenset(self.case.files),
+                                report=self.case.answer, notice=self.case.answer)}
+        direct = {"r": replace(self.root, reads=self.leaf.reads), "w": self.worker}
+        for tree in (flipped, direct):
+            self.assertTrue(score(self.case, "r", tree)["useful"])
+            self.assertFalse(shape(tree))
+        local = {"r": self.root, "w": replace(self.worker, reads=frozenset(self.case.files))}
+        self.assertTrue(shape(local, False, None))
+        self.assertFalse(shape(local, None, None))
+        self.assertFalse(shape(local, True, None))
+        self.assertFalse(shape(self.tree, False))
 
     def test_local_completion(self):
         root = replace(self.root, reads=frozenset(self.case.files))

@@ -9,7 +9,7 @@ from typing import Optional, Tuple
 
 
 PAIRS = (
-    ("cache", "quota"), ("queue", "batch"), ("index", "pages"),
+    ("cache", "quota"), ("backlog", "batch"), ("index", "pages"),
     ("export", "retry"), ("buffer", "shard"), ("window", "upload"),
 )
 
@@ -175,6 +175,27 @@ def score(case, root, actors):
                 dispatched=len(actors) > 1, depth=max(map(len, paths.values())),
                 useful=accepted and max(credited) > 0,
                 nested_useful=accepted and max(credited) > 1)
+
+
+def owner_shape(case, root, actors, *, worker, may_create, explorer=None):
+    """Check observed roles and read assignments separately from useful work.
+
+    Pass the actual actor IDs verified as Worker and explorer by the Host,
+    and the Worker's observed create capability. Unknown capability fails closed.
+    """
+    if root == worker or root not in actors or worker not in actors:
+        return False
+    parent, child = actors[root], actors[worker]
+    if parent.parent is not None or parent.reads or child.parent != root:
+        return False
+    if may_create is False:
+        return (explorer is None and set(actors) == {root, worker}
+                and child.reads == set(case.files))
+    if may_create is not True or explorer is None or explorer in (root, worker):
+        return False
+    first, second = case.modules
+    return (set(actors) == {root, worker, explorer} and actors[explorer].parent == worker
+            and child.reads == set(first.files) and actors[explorer].reads == set(second.files))
 
 
 def main():

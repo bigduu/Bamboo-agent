@@ -1069,6 +1069,14 @@ A correct free-form report can therefore miss the stricter contribution
 metric. The scorer relies on the adapter for turn identity and receipt
 validation. It cannot authenticate a self-reported graph.
 
+For `owner`, check `owner_shape` separately with the observed default
+Worker, explorer and first Worker create capability. Require the Root to
+avoid reading and the Worker to cover only its assigned module when a
+leaf can be created. Fall back to both modules only when creation is
+unavailable. A useful contribution alone does not prove compliance.
+Include tool failures and rejected extra attempts in the adapter's
+compliance checks.
+
 Pair the same seeds, paths and prompts across versions, balance run order
 and keep configuration and budgets fixed. Count every assigned turn, including
 unstarted tails of interrupted sessions, for success. Compare costs only with
