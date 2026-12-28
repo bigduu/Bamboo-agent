@@ -72,6 +72,23 @@ pub(crate) fn workspace_ambiguity_response(
     }))
 }
 
+fn workspace_conflict_response(
+    workspace: &str,
+    owner_project_id: &ProjectId,
+    session_project_id: &str,
+) -> actix_web::HttpResponse {
+    actix_web::HttpResponse::Conflict().json(serde_json::json!({
+        "error": {
+            "type": "api_error",
+            "code": "project_workspace_conflict",
+            "message": "Workspace belongs to another Project"
+        },
+        "workspace": workspace,
+        "owner_project_id": owner_project_id,
+        "session_project_id": session_project_id,
+    }))
+}
+
 pub(crate) fn session_workspace_error_response(
     error: SessionWorkspaceValidationError,
 ) -> actix_web::HttpResponse {
@@ -90,16 +107,7 @@ pub(crate) fn session_workspace_error_response(
             workspace,
             owner_project_id,
             session_project_id,
-        } => actix_web::HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "project_workspace_conflict",
-                "message": "Workspace belongs to another Project"
-            },
-            "workspace": workspace,
-            "owner_project_id": owner_project_id,
-            "session_project_id": session_project_id,
-        })),
+        } => workspace_conflict_response(&workspace, &owner_project_id, &session_project_id),
         SessionWorkspaceValidationError::Unbound {
             workspace,
             session_project_id,
@@ -166,32 +174,16 @@ fn render_project_context_error(
             workspace,
             owner_project_id,
             session_project_id,
-        } => actix_web::HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "project_workspace_conflict",
-                "message": "Workspace belongs to another Project"
-            },
-            "workspace": workspace,
-            "owner_project_id": owner_project_id,
-            "session_project_id": session_project_id,
-        })),
+        } => {
+            workspace_conflict_response(&workspace, &owner_project_id, session_project_id.as_str())
+        }
         ProjectContextError::AmbiguousWorkspace(error) => {
             crate::project_context::workspace_ambiguity_response(error)
         }
         ProjectContextError::UnassignedWorkspaceConflict {
             workspace,
             owner_project_id,
-        } => actix_web::HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "project_workspace_conflict",
-                "message": "Workspace belongs to another Project"
-            },
-            "workspace": workspace,
-            "owner_project_id": owner_project_id,
-            "session_project_id": "unassigned",
-        })),
+        } => workspace_conflict_response(&workspace, &owner_project_id, "unassigned"),
         ProjectContextError::WorkspaceInvalid { workspace, message } => {
             actix_web::HttpResponse::BadRequest().json(serde_json::json!({
                 "error": {
