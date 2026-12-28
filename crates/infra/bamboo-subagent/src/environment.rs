@@ -14,6 +14,12 @@ use tokio::process::Command;
 
 use crate::proto::RunSpec;
 
+// Never issue right at the Worker's upper bound. With a fast transport,
+// even a subsecond Host clock lead could otherwise invalidate a new lease.
+// Only the issuer spends this margin. Workers never extend an expired lease.
+const MAX_ADMISSION_WINDOW: Duration = Duration::minutes(2);
+const CLOCK_SKEW_MARGIN: Duration = Duration::seconds(5);
+
 const MAX_TRACKED_FILES: usize = 20_000;
 const MAX_TRACKED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_GIT_OUTPUT: usize = 8 * 1024 * 1024;
@@ -54,21 +60,41 @@ impl EnvironmentLease {
             return Err("remote_environment_identity_missing");
         }
         let snapshot = inspect(workspace).await?;
-        Ok(Self {
+        Ok(Self::issue(
+            snapshot,
+            actor_id,
+            activation_run_id,
+            execution_epoch,
+            Utc::now(),
+        ))
+    }
+
+    fn issue(
+        snapshot: Snapshot,
+        actor_id: &str,
+        activation_run_id: &str,
+        execution_epoch: u64,
+        issued_at: DateTime<Utc>,
+    ) -> Self {
+        Self {
             version: 1,
             actor_id: actor_id.to_owned(),
             activation_run_id: activation_run_id.to_owned(),
             execution_epoch,
-            admit_before: Utc::now() + Duration::minutes(2),
+            admit_before: issued_at + MAX_ADMISSION_WINDOW - CLOCK_SKEW_MARGIN,
             git_commit: snapshot.git_commit,
             content_sha256: snapshot.content_sha256,
             workspace_relpath: snapshot.relpath,
-        })
+        }
     }
 
     /// Check the complete portable authority before using any of its values
     /// to prepare a checkout. Admission still requires `validate` on the result.
     pub fn validate_run(&self, run: &RunSpec) -> Result<(), &'static str> {
+        self.validate_run_at(run, Utc::now())
+    }
+
+    fn validate_run_at(&self, run: &RunSpec, now: DateTime<Utc>) -> Result<(), &'static str> {
         if self.version != 1
             || self.actor_id.is_empty()
             || self.activation_run_id.is_empty()
@@ -81,8 +107,8 @@ impl EnvironmentLease {
             || self.activation_run_id != run.activation_run_id.as_deref().unwrap_or("")
             || self.execution_epoch == 0
             || self.execution_epoch != run.execution_epoch
-            || self.admit_before <= Utc::now()
-            || self.admit_before > Utc::now() + Duration::minutes(2)
+            || self.admit_before <= now
+            || self.admit_before > now + MAX_ADMISSION_WINDOW
             || !valid_hash(&self.git_commit, &[40, 64])
             || !valid_hash(&self.content_sha256, &[64])
             || !valid_relpath(&self.workspace_relpath)
@@ -481,6 +507,47 @@ mod tests {
             initial_session_messages: vec![],
             secrets: Default::default(),
         }
+    }
+
+    #[test]
+    fn fast_remote_dispatch_tolerates_a_slightly_slower_worker_clock() {
+        let issued = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let run = run();
+        let lease = EnvironmentLease::issue(
+            Snapshot {
+                relpath: ".".into(),
+                git_commit: "a".repeat(40),
+                content_sha256: "b".repeat(64),
+                local_workspace: PathBuf::new(),
+            },
+            "child",
+            "activation",
+            7,
+            issued,
+        );
+        // Host ahead by 175 ms, with only 2 ms spent in transit.
+        assert_eq!(
+            lease.validate_run_at(&run, issued - Duration::milliseconds(173)),
+            Ok(())
+        );
+        let deadline = lease.admit_before;
+        assert_eq!(deadline - issued, Duration::seconds(115));
+        let earliest = deadline - Duration::minutes(2);
+        let invalid = Err("remote_environment_lease_invalid");
+        assert_eq!(lease.validate_run_at(&run, earliest), Ok(()));
+        assert_eq!(
+            lease.validate_run_at(&run, earliest - Duration::nanoseconds(1)),
+            invalid
+        );
+        assert_eq!(
+            lease.validate_run_at(&run, deadline - Duration::nanoseconds(1)),
+            Ok(())
+        );
+        assert_eq!(lease.validate_run_at(&run, deadline), invalid);
+        assert_eq!(
+            lease.validate_run_at(&run, deadline + Duration::seconds(1)),
+            invalid
+        );
     }
 
     #[tokio::test]

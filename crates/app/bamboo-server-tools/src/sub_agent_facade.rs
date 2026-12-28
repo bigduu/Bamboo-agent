@@ -1726,6 +1726,18 @@ mod tests {
     }
 
     #[test]
+    fn nested_work_uses_a_new_default_worker_not_a_named_leaf() {
+        let schema = parameters_schema();
+        let role = schema["properties"]["role"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(role.contains("Named local roles are leaves"));
+        assert!(role.contains("Roles can use shell tools when permitted by the runtime"));
+        assert!(description().contains("subprojects needing a team"));
+        assert!(normalize(json!({"role":"explorer","target":"existing","message":"new"})).is_err());
+    }
+
+    #[test]
     fn prior_team_route_is_only_an_explicit_compact_followup() {
         let (reuse, new) = description().split_once("For new children").unwrap();
         assert!(reuse.contains("Prefer matching reusable_targets"));
