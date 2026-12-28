@@ -1,19 +1,15 @@
 //! A private, single inference. No chat injection, tools, workflow or
 //! permission grant. Provider output is untrusted data, never an instruction.
+use super::super::proactive::{self, Purpose};
 use super::{PersonalFollowups, ReportKind};
-use bamboo_agent_core::Message;
 use bamboo_domain::Session;
 use bamboo_engine::{
-    auto_dream::extraction_sources_are_secret_safe,
-    model_config_helper::{try_resolve_primary_model, ResolvedPrimaryModel},
-    resolved_defaults::default_chat_model_ref,
-    session_app::provider_model::session_effective_model_ref,
+    auto_dream::extraction_sources_are_secret_safe, model_config_helper::ResolvedPrimaryModel,
 };
-use bamboo_llm::work_text::{self, WorkTextClient, WorkTextReply};
+use bamboo_llm::work_text;
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::time::Duration;
 
 const INSTRUCTIONS: &str = r#"You are Bamboo's Personal Bot doing one private, read-only check.
 Return a single JSON object only: {"action":"wait","text":"","next_minutes":60}.
@@ -86,15 +82,7 @@ impl PersonalFollowups {
         session: &Session,
     ) -> Result<ResolvedPrimaryModel, ()> {
         let config = self.config.read().await;
-        let target = match session_effective_model_ref(session) {
-            Some(target) => target,
-            // A newly opened Personal Bot may not have spoken yet.
-            None if session.model_ref.is_none() && session.provider_name().is_none() => {
-                default_chat_model_ref(&config).ok_or(())?
-            }
-            None => return Err(()),
-        };
-        try_resolve_primary_model(&config, &self.registry, &target).map_err(|_| ())
+        proactive::route(&config, &self.registry, session)
     }
 
     pub(super) async fn decide(
@@ -109,46 +97,17 @@ impl PersonalFollowups {
             "evidence":check.evidence,
         })
         .to_string();
-        if context.len() > 20 * 1024 {
-            return Err(());
-        }
-        let client = {
-            let config = self.config.read().await;
-            WorkTextClient::from_config(&config).map_err(|_| ())?
-        };
-        let messages = [Message::system(INSTRUCTIONS), Message::user(context)];
-        let (reply, observed) = work_text::personal_followup(
-            &client,
-            route.provider.as_ref(),
-            work_text::Request {
-                model: &route.target.model,
-                messages: &messages,
-                input_cap: 24 * 1024,
-                output_cap: 1024,
-                remaining: Duration::from_secs(60),
-            },
+        let Some(text) = proactive::answer(
+            &self.config,
+            route,
+            Purpose::Personal,
+            INSTRUCTIONS,
+            context,
             admit,
         )
-        .await;
-        if matches!(reply, WorkTextReply::NotSent) {
-            return Ok(None);
-        }
-        if observed.invalid_single_answer
-            || observed.unexpected_tools
-            || observed.text_overflow
-            || observed.text_bytes > 8192
-            || !matches!(
-                observed.finish_reason,
-                "stop" | "end_turn" | "stop_sequence" | "STOP" | "completed" | "unavailable"
-            )
-        {
-            return Err(());
-        }
-        let WorkTextReply::Complete {
-            text: Some(text), ..
-        } = reply
+        .await?
         else {
-            return Err(());
+            return Ok(None);
         };
         Decision::parse(&text, check.brief.is_some()).map(Some)
     }

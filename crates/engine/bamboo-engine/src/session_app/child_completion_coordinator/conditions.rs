@@ -10,6 +10,15 @@ type Evidence = std::collections::BTreeMap<usize, bamboo_domain::ForgeProof>;
 
 #[async_trait::async_trait]
 pub trait HostConditions: Send + Sync {
+    /// A held Project Manager may retain a saved wait or Inbox item, but
+    /// cannot start an automatic turn. A signal only asks us to read again.
+    fn project_activity_hold(
+        &self,
+        _session: &Session,
+    ) -> Option<tokio::sync::watch::Receiver<()>> {
+        None
+    }
+
     /// Local authorization checks only. No provider requests on snapshot reads.
     async fn delivery_access(&self, _plan: &ConditionWait) -> bool {
         false
@@ -112,6 +121,21 @@ pub(super) async fn process_hint(owner: &str, wait: &ConditionWait, last: &[Obs]
 }
 
 impl ChildCompletionCoordinator {
+    pub(super) fn project_activity_hold(
+        &self,
+        session: &Session,
+    ) -> Option<tokio::sync::watch::Receiver<()>> {
+        if !session.is_project_manager_session() {
+            return None;
+        }
+        match self.conditions.as_ref().and_then(Weak::upgrade) {
+            Some(host) => host.project_activity_hold(session),
+            // A dropped Host cannot authorize a Manager. A closed channel
+            // also lets its remaining monitors release their references.
+            None => Some(tokio::sync::watch::channel(()).1),
+        }
+    }
+
     pub fn with_conditions(mut self, host: Weak<dyn HostConditions>) -> Self {
         self.conditions = Some(host);
         self
@@ -260,6 +284,13 @@ impl ChildCompletionCoordinator {
                 }
                 _ => return,
             };
+            if let Some(mut hold) = self.project_activity_hold(&session) {
+                probe = None;
+                if hold.changed().await.is_err() {
+                    return;
+                }
+                continue;
+            }
             let remaining = (deadline - Utc::now()).to_std().unwrap_or_default();
             if outcome.is_none() && !remaining.is_zero() {
                 if !remote.conditions.is_empty()

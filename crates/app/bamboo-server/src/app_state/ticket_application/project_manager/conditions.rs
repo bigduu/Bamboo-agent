@@ -10,6 +10,10 @@ use bamboo_tickets::{RequestKind, RequestStatus};
 
 #[async_trait::async_trait]
 impl HostConditions for TicketApplication {
+    fn project_activity_hold(&self, session: &Session) -> Option<tokio::sync::watch::Receiver<()>> {
+        self.project_admission.hold(session)
+    }
+
     async fn delivery_access(&self, plan: &ConditionWait) -> bool {
         crate::handlers::agent::worktrees::delivery::configured(plan).await
     }

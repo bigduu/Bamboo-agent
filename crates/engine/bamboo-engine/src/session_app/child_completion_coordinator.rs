@@ -205,6 +205,9 @@ async fn settled_inbox_parent(
         || parent.kind != SessionKind::Root
         || !parent.authority_identity.is_ordinary()
         || crate::ticket_runtime::is_managed_work_root(&parent)
+        // A Manager must pass the project's current activation check under
+        // the writer lock, even when its previous wait has already settled.
+        || parent.is_project_manager_session()
         || parent.supervisor_management.is_some()
         || parent.last_run_status().as_deref() != Some("suspended")
         || parent.last_run_error().is_some()
@@ -248,11 +251,17 @@ async fn prepare_session_inbox_activation(
     interrupt_specific_wait: bool,
     expected_birth: Option<chrono::DateTime<Utc>>,
     child_scheduler_available: bool,
+    may_activate: impl FnOnce(&Session) -> bool,
 ) -> std::io::Result<Option<(Session, bool)>> {
     let mut eligible = false;
     let mut child_launch_exhausted = false;
     let saved = persistence
         .update_runtime_config(session_id, |latest| {
+            // Do not let a previously queued receipt clear a held Manager's
+            // suspension. A later resume must see exactly the same lease.
+            if !may_activate(latest) {
+                return;
+            }
             // Inbox steering never answers a human question. Check under the
             // same final writer lock, including when an earlier user envelope
             // has already advanced the prefix's interrupt watermark.
@@ -1637,6 +1646,12 @@ impl ChildCompletionCoordinator {
         }
     }
 
+    /// Check project permission only for automatic loop occurrences. Owner
+    /// actions also share the reservation and binding helpers below.
+    pub fn allows_paced_loop_turn(&self, session: &Session) -> bool {
+        self.project_activity_hold(session).is_none()
+    }
+
     /// Bind the reserved turn's actual Root writer and logical lifetime before
     /// accepting a prompt that must never be forwarded to a later owner.
     pub async fn prepare_paced_loop_turn(
@@ -1678,7 +1693,8 @@ impl ChildCompletionCoordinator {
     }
 
     /// Publish and hand off this exact reserved turn. Success records Inbox
-    /// admission and dispatch only. Runtime events report the final outcome.
+    /// admission and dispatch only. A false result guarantees no publication
+    /// when project activity stopped during preparation.
     pub async fn dispatch_paced_loop_turn(
         &self,
         mut reservation: SessionExecutionReservation,
@@ -1688,7 +1704,7 @@ impl ChildCompletionCoordinator {
         occurrence: u64,
         system_guidance: Option<String>,
         adaptive_wakeup: bool,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<bool> {
         let writer = reservation
             .root_actor_writer()
             .ok_or_else(|| std::io::Error::other("scheduled turn has no bound Root writer"))?;
@@ -1729,6 +1745,9 @@ impl ChildCompletionCoordinator {
         let config_snapshot = self.config.read().await.clone();
         let config = self.build_resume_config(&session, &config_snapshot);
         let event_sender = ResumeExecutionPort::get_or_create_event_sender(self, &session.id).await;
+        if !self.allows_paced_loop_turn(&session) {
+            return Ok(false);
+        }
         let receipt = inbox
             .deliver_paced_loop_for_run(&envelope, &writer, router.clone())
             .await
@@ -1749,7 +1768,7 @@ impl ChildCompletionCoordinator {
             });
             coordinator.spawn_resume_with_origin(request, origin).await;
         });
-        Ok(())
+        Ok(true)
     }
 
     /// Resume the exact Goal startup checkpoint under a newly fenced Root.
@@ -1766,8 +1785,9 @@ impl ChildCompletionCoordinator {
         let Some(mut session) = self.storage.load_session(session_id).await? else {
             return Ok(());
         };
-        if crate::runtime::goal_restart::eligible_checkpoint(&session, startup).as_ref()
-            != Some(&checkpoint)
+        if self.project_activity_hold(&session).is_some()
+            || crate::runtime::goal_restart::eligible_checkpoint(&session, startup).as_ref()
+                != Some(&checkpoint)
         {
             return Ok(());
         }
@@ -1826,17 +1846,23 @@ impl ChildCompletionCoordinator {
             reservation.abandon().await;
             return Ok(false);
         };
-        let config = self.config.read().await.clone();
-        let provider =
-            resolve_provider_routing_key(&config, &root.model.provider, &self.provider_registry);
-        if !provider.is_ok_and(|provider| provider == root.model.provider)
-            || self.provider_router.route_with_origin(&root.model).is_err()
-        {
-            drop(guard);
-            reservation.abandon().await;
-            return Err(std::io::Error::other(
-                "The saved update model is unavailable",
-            ));
+        let manager = saved.is_project_manager_session();
+        if !manager {
+            let config = self.config.read().await.clone();
+            let provider = resolve_provider_routing_key(
+                &config,
+                &root.model.provider,
+                &self.provider_registry,
+            );
+            if !provider.is_ok_and(|provider| provider == root.model.provider)
+                || self.provider_router.route_with_origin(&root.model).is_err()
+            {
+                drop(guard);
+                reservation.abandon().await;
+                return Err(std::io::Error::other(
+                    "The saved update model is unavailable",
+                ));
+            }
         }
         if let Err(error) = self
             .prepare_root_continuation(&mut reservation, &saved, Some(&root.fence))
@@ -1847,6 +1873,13 @@ impl ChildCompletionCoordinator {
             return Err(error);
         }
         drop(guard);
+        if manager {
+            // A desktop update receipt authorizes resolving its old checkpoint,
+            // never a new Project Manager turn (even after project resume).
+            let result = reservation.cancel_parked_manager_turn(resumed).await;
+            reservation.abandon().await;
+            return result.map(|()| false);
+        }
         self.dispatch_bound_root_continuation(resumed, reservation)
             .await?;
         Ok(true)
@@ -2023,6 +2056,9 @@ impl ChildCompletionCoordinator {
                 tracing::warn!(%parent_session_id, "cannot resume parent after child completion: session not found");
                 return ResumeOutcome::NotFound;
             };
+            if self.project_activity_hold(&session).is_some() {
+                return ResumeOutcome::Completed;
+            }
             let config_snapshot = self.config.read().await.clone();
             let resume_config = self.build_resume_config(&session, &config_snapshot);
             let outcome =
@@ -4179,6 +4215,7 @@ impl ChildCompletionCoordinator {
                     .as_ref()
                     .map(|startup| startup.target_created_at),
                 child_scheduler.is_some(),
+                |session| self.project_activity_hold(session).is_none(),
             )
             .await
             .map_err(|error| {
@@ -4334,6 +4371,9 @@ impl ChildCompletionCoordinator {
             }
             Err(e) => return Err(bamboo_domain::SessionActivationError::Internal(e.into())),
         };
+        if self.project_activity_hold(&session).is_some() {
+            return Ok(SessionActivationReserveOutcome::NoWork);
+        }
         let reservation = match reserve_runner_core(
             &self.agent_runners,
             &self.session_event_senders,
@@ -4387,6 +4427,12 @@ impl ChildCompletionCoordinator {
                     return Err(bamboo_domain::SessionActivationError::Internal(format!(
                         "Root Actor reservation rejected: {error}"
                     )));
+                }
+                if self.project_activity_hold(&session).is_some() {
+                    execution_reservation
+                        .rollback_unpublished_activation()
+                        .await;
+                    return Ok(SessionActivationReserveOutcome::NoWork);
                 }
                 // Launch and rollback share one exact RAII reservation. Dropping
                 // an unlaunched SessionActivationLaunch cannot race a raw slot
@@ -4769,6 +4815,11 @@ impl ChildCompletionCoordinator {
                 return other.map(|_| BoundWaitResume::Superseded);
             }
         };
+        if self.project_activity_hold(&current).is_some() {
+            drop(guard);
+            reservation.abandon().await;
+            return Ok(BoundWaitResume::Deferred);
+        }
         let runtime = read_runtime_state(&current);
         let mut resumed = match transition(&current, runtime) {
             Ok(resumed) => resumed,
@@ -4787,6 +4838,10 @@ impl ChildCompletionCoordinator {
             return Err(error);
         }
 
+        if self.project_activity_hold(&current).is_some() {
+            reservation.abandon().await;
+            return Ok(BoundWaitResume::Deferred);
+        }
         resumed.updated_at = Utc::now();
         self.start_bound_root_continuation(resumed, &current, reservation)
             .await?;
@@ -5171,6 +5226,9 @@ impl ChildCompletionCoordinator {
                 }
                 Err(_) => return BashResumeResult::RetryStorage { attempts: attempt },
             };
+            if self.project_activity_hold(&session).is_some() {
+                return BashResumeResult::DeferredForForeground { attempts: attempt };
+            }
             let runtime = read_runtime_state(&session);
             if session.created_at != created_at
                 || !expected_wait.matches(&runtime)
@@ -11158,6 +11216,7 @@ mod tests {
             backlog.interrupt_pending(),
             None,
             true,
+            |_| true,
         )
         .await
         .unwrap()
@@ -12875,6 +12934,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settled_parent_keeps_a_project_manager_on_the_authorized_activation_path() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            bamboo_storage::SessionStoreV2::new(temp.path().to_path_buf())
+                .await
+                .unwrap(),
+        );
+        let locked = LockedSessionStore::new(store.clone());
+        let mut manager = Session::new("idle-project-manager", "model");
+        manager.set_project_id_meta(bamboo_domain::ProjectId::new().to_string());
+        manager.metadata.insert(
+            bamboo_domain::PROJECT_MANAGER_SESSION_HINT.into(),
+            manager.id.clone(),
+        );
+        let mut gate = AgentRuntimeState::new("run");
+        gate.status = AgentStatusState::Idle;
+        write_runtime_state(&mut manager, &gate);
+        manager.set_last_run_status("suspended");
+        store.save_session(&manager).await.unwrap();
+
+        assert!(settled_inbox_parent(&locked, &manager.id)
+            .await
+            .unwrap()
+            .is_none());
+        let (held, ready) =
+            prepare_session_inbox_activation(&locked, &manager.id, true, None, true, |latest| {
+                !latest.is_project_manager_session()
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!ready);
+        assert_eq!(held.last_run_status().as_deref(), Some("suspended"));
+        let (_, ready) =
+            prepare_session_inbox_activation(&locked, &manager.id, true, None, true, |_| true)
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(ready);
+    }
+
+    #[tokio::test]
     async fn settled_parent_reuses_only_a_current_idle_gate_and_keeps_history() {
         let temp = tempfile::tempdir().unwrap();
         let store = Arc::new(
@@ -12965,7 +13066,7 @@ mod tests {
             .unwrap();
 
         let (prepared, ready) =
-            prepare_session_inbox_activation(&locked, &session.id, false, None, true)
+            prepare_session_inbox_activation(&locked, &session.id, false, None, true, |_| true)
                 .await
                 .unwrap()
                 .unwrap();

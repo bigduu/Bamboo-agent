@@ -15,6 +15,9 @@ the SemVer sections below are retained for the historical `0.x` releases.
 
 ### Added
 
+- Give each Project Manager a goal, acceptance criteria and optional Ready Work
+  dispatch. Receive progress and blockers in Personal Bot. Quitting the Host
+  stops automatic checks until the owner resumes each project (#5194).
 - Use the default Supervisor conversation as Personal Bot to check a personal
   agenda, track replies you are waiting for and manage one-off to-dos and
   reminders. Existing conversations keep their history and title (#5129).

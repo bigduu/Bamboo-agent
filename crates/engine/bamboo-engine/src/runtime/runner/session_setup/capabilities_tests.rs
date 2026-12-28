@@ -446,6 +446,65 @@ fn supervisor_history_route_tracks_the_available_search_after_compression() {
 }
 
 #[test]
+fn project_reports_are_only_suggested_for_an_available_supervisor_action() {
+    let mut session = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
+    session.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
+        incarnation_id: uuid::Uuid::new_v4(),
+    };
+    for action in ["project_reports", "inspect"] {
+        let tools = [schema("work_project_manager", &[action])];
+        let view = guidance(
+            &session,
+            &config(2),
+            &tools,
+            &tools,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        );
+        let _ = facts(&view);
+        assert_eq!(
+            view.routes.unwrap().content.contains("project_reports"),
+            action == "project_reports"
+        );
+    }
+}
+
+#[test]
+fn project_reports_and_worker_advice_stay_with_their_roles_in_a_shared_catalog() {
+    let mut supervisor = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
+    supervisor.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
+        incarnation_id: uuid::Uuid::new_v4(),
+    };
+    let root = Session::new("root", "model");
+    let mut worker = Session::new_child_of("child", &root, "model", "Worker");
+    worker.set_subagent_type("worker");
+    worker.advance_child_launch_generation().unwrap();
+    worker.add_message(bamboo_agent_core::Message::user("PRIVATE assignment"));
+    let mut chat = schema("SubAgent", &[]);
+    chat.function.parameters = crate::session_app::child_session::dispatch_schema::parameters();
+    let catalog = [chat, schema("work_project_manager", &["project_reports"])];
+    for (session, reports, branch) in [
+        (&supervisor, true, false),
+        (&worker, false, true),
+        (&root, false, false),
+    ] {
+        let view = guidance(
+            session,
+            &config(2),
+            &catalog,
+            &catalog,
+            CapabilityLoadingMode::LegacyFullCatalog,
+        );
+        let _ = facts(&view);
+        let text = view.routes.unwrap().content;
+        assert_eq!(text.contains("project_reports"), reports);
+        assert_eq!(
+            text.contains("delegate one substantial independent branch"),
+            branch
+        );
+    }
+}
+
+#[test]
 fn ticket_navigation_requires_both_supervisor_inspection_routes() {
     let mut session = Session::new(bamboo_domain::DEFAULT_SUPERVISOR_SESSION_ID, "model");
     session.authority_identity = bamboo_domain::SessionAuthorityIdentity::Supervisor {
@@ -522,7 +581,15 @@ fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
         .set_permission_mode(SessionPermissionMode::Auto);
     let tools = [schema(
         "project_manager_work",
-        &["list", "start", "create_session", "manage", "replan"],
+        &[
+            "list",
+            "start",
+            "create_session",
+            "manage",
+            "replan",
+            "goal",
+            "propose_goal",
+        ],
     )];
     let view = |config: &AgentLoopConfig| {
         guidance(
@@ -582,6 +649,7 @@ fn only_observed_manager_actions_are_recommended_and_plan_wins_over_auto() {
     );
     let tips = current.project.unwrap().content;
     assert!(tips.contains("action=create_session"));
+    assert!(tips.contains("action=goal") && tips.contains("propose_goal"));
     assert!(!tips.contains("followup_sessions"));
     config.permission_mode = Some(PermissionMode::Plan);
     let plan = view(&config);

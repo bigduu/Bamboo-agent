@@ -27,6 +27,7 @@ const MAX_REQUEST_TIME: Duration = Duration::from_secs(60);
 const SESSION_CATEGORY_SUGGESTION: &str = "session_category_suggestion";
 const CORRECTION_INTENT: &str = "correction_intent";
 const PERSONAL_FOLLOWUP: &str = "personal_followup";
+const PROJECT_GOAL: &str = "project_goal";
 
 tokio::task_local! {
     static WORK_TEXT: Dispatch;
@@ -290,6 +291,16 @@ pub async fn personal_followup(
     single_answer(client, provider, request, PERSONAL_FOLLOWUP, admit).await
 }
 
+/// A Project Manager check has the same one-send and no-tools contract as a personal follow-up.
+pub async fn project_goal(
+    client: &WorkTextClient,
+    provider: &dyn LLMProvider,
+    request: Request<'_>,
+    admit: Admission,
+) -> (WorkTextReply, WorkTextObservations) {
+    single_answer(client, provider, request, PROJECT_GOAL, admit).await
+}
+
 async fn single_answer(
     client: &WorkTextClient,
     provider: &dyn LLMProvider,
@@ -337,7 +348,7 @@ async fn complete_with_options(
     let physical_send_started = Arc::new(AtomicBool::new(false));
     let require_finish = matches!(
         options.request_purpose.as_deref(),
-        Some(CORRECTION_INTENT | PERSONAL_FOLLOWUP)
+        Some(CORRECTION_INTENT | PERSONAL_FOLLOWUP | PROJECT_GOAL)
     );
     let single_answer =
         require_finish || options.request_purpose.as_deref() == Some(SESSION_CATEGORY_SUGGESTION);
@@ -567,74 +578,80 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn personal_followup_is_single_send_and_rejects_patched_tools() {
-        let client = WorkTextClient::from_config(&Config::default()).unwrap();
-        for (status, patched, authorized) in [
-            (307, false, true),
-            (308, false, true),
-            (503, false, true),
-            (200, true, true),
-            (200, false, false),
-        ] {
-            let server = MockServer::start().await;
-            Mock::given(method("POST"))
-                .respond_with(
-                    ResponseTemplate::new(status)
-                        .insert_header("Location", format!("{}/second", server.uri())),
-                )
-                .mount(&server)
-                .await;
-            let overrides = patched.then(|| {
-                serde_json::from_value(serde_json::json!({
-                    "common":{"body_patch":[
-                        {"path":"tools","op":"set","value":[{"type":"web_search"}]},
-                        {"path":"tool_choice","op":"set","value":"required"}
-                    ]}
-                }))
-                .unwrap()
-            });
-            let provider = OpenAIProvider::new("controlled-key")
-                .with_base_url(server.uri())
-                .with_request_overrides(overrides);
-            let admission: Admission = if authorized {
-                allow()
-            } else {
-                Arc::new(|| Box::pin(async { Err(LLMError::RequestFailed("withdrawn".into())) }))
-            };
-            let (reply, _) = personal_followup(
-                &client,
-                &provider,
-                Request {
-                    model: "configured-model",
-                    messages: &[Message::user("Private facts")],
-                    input_cap: 1024,
-                    output_cap: 128,
-                    remaining: Duration::from_secs(5),
-                },
-                admission,
-            )
-            .await;
-            assert_eq!(
-                reply,
-                if authorized {
-                    WorkTextReply::Unknown
+    async fn proactive_checks_are_single_send_and_reject_patched_tools() {
+        for purpose in [PERSONAL_FOLLOWUP, PROJECT_GOAL] {
+            let client = WorkTextClient::from_config(&Config::default()).unwrap();
+            for (status, patched, authorized) in [
+                (307, false, true),
+                (308, false, true),
+                (503, false, true),
+                (200, true, true),
+                (200, false, false),
+            ] {
+                let server = MockServer::start().await;
+                Mock::given(method("POST"))
+                    .respond_with(
+                        ResponseTemplate::new(status)
+                            .insert_header("Location", format!("{}/second", server.uri())),
+                    )
+                    .mount(&server)
+                    .await;
+                let overrides = patched.then(|| {
+                    serde_json::from_value(serde_json::json!({
+                        "common":{"body_patch":[
+                            {"path":"tools","op":"set","value":[{"type":"web_search"}]},
+                            {"path":"tool_choice","op":"set","value":"required"}
+                        ]}
+                    }))
+                    .unwrap()
+                });
+                let provider = OpenAIProvider::new("controlled-key")
+                    .with_base_url(server.uri())
+                    .with_request_overrides(overrides);
+                let admission: Admission = if authorized {
+                    allow()
                 } else {
-                    WorkTextReply::NotSent
-                }
-            );
-            let requests = server.received_requests().await.unwrap();
-            assert_eq!(
-                requests.len(),
-                usize::from(!patched && authorized),
-                "{status}"
-            );
-            for request in requests {
-                let body: serde_json::Value = request.body_json().unwrap();
-                // OpenAI-compatible chat serializes an empty tools array.
-                assert!(
-                    body["tools"].is_null() || body["tools"].as_array().is_some_and(Vec::is_empty)
+                    Arc::new(|| {
+                        Box::pin(async { Err(LLMError::RequestFailed("withdrawn".into())) })
+                    })
+                };
+                let (reply, _) = single_answer(
+                    &client,
+                    &provider,
+                    Request {
+                        model: "configured-model",
+                        messages: &[Message::user("Private facts")],
+                        input_cap: 1024,
+                        output_cap: 128,
+                        remaining: Duration::from_secs(5),
+                    },
+                    purpose,
+                    admission,
+                )
+                .await;
+                assert_eq!(
+                    reply,
+                    if authorized {
+                        WorkTextReply::Unknown
+                    } else {
+                        WorkTextReply::NotSent
+                    }
                 );
-                assert!(body["tool_choice"].is_null());
+                let requests = server.received_requests().await.unwrap();
+                assert_eq!(
+                    requests.len(),
+                    usize::from(!patched && authorized),
+                    "{status}"
+                );
+                for request in requests {
+                    let body: serde_json::Value = request.body_json().unwrap();
+                    // OpenAI-compatible chat serializes an empty tools array.
+                    assert!(
+                        body["tools"].is_null()
+                            || body["tools"].as_array().is_some_and(Vec::is_empty)
+                    );
+                    assert!(body["tool_choice"].is_null());
+                }
             }
         }
     }
