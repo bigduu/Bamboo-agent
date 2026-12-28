@@ -4,12 +4,11 @@ use super::{
     is_session_running, load_for_patch, metadata_revision_exhausted, missing_session,
     precondition_failed, AppState, PatchSessionRequest,
 };
+use crate::permission_audit::record_bamboo_runtime_permission_transition_metadata;
 use actix_web::{web, HttpResponse, Result};
 use bamboo_engine::session_app::provider_model::{
     derive_model_ref, persist_legacy_model_provider, persist_model_ref,
 };
-
-use crate::permission_audit::record_bamboo_runtime_permission_transition_metadata;
 
 enum ConfigPatchError {
     StaleVersion(u64),

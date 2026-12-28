@@ -6,9 +6,12 @@ use super::{
 };
 use crate::app_state::ticket_application::project_manager::manager_matches;
 use actix_web::{web, HttpResponse, Result};
-fn project_context_error_response(
-    error: bamboo_engine::project_context::ProjectContextError,
-) -> HttpResponse {
+use bamboo_engine::project_context::{
+    ProjectContextError, ProjectContextResolver, SessionProjectIdentity, WorkspaceSource,
+    WORKSPACE_SOURCE_METADATA_KEY,
+};
+
+fn project_context_error_response(error: ProjectContextError) -> HttpResponse {
     crate::project_context::project_context_error_with_log(error, |error| {
         tracing::error!(%error, "failed to resolve Project context for reassignment");
     })
@@ -47,29 +50,17 @@ pub(super) async fn apply(
         )));
     }
 
-    let current_raw = session.project_id_meta();
-    let current_project =
-        match bamboo_engine::project_context::ProjectContextResolver::session_project_identity(
-            &session,
-        ) {
-            bamboo_engine::project_context::SessionProjectIdentity::Assigned(project_id) => {
-                Some(project_id)
-            }
-            bamboo_engine::project_context::SessionProjectIdentity::Unassigned => None,
-            bamboo_engine::project_context::SessionProjectIdentity::Invalid { raw, message }
-                if req.project_id.is_none() =>
-            {
-                let error =
-                    bamboo_engine::project_context::ProjectContextError::InvalidProjectIdentity {
-                        raw,
-                        message,
-                    };
-                return Ok(Some(project_context_error_response(error)));
-            }
-            // An explicit reassignment (including `null`) is the recovery path
-            // for malformed legacy membership.
-            bamboo_engine::project_context::SessionProjectIdentity::Invalid { .. } => None,
-        };
+    let current_project = match ProjectContextResolver::session_project_identity(&session) {
+        SessionProjectIdentity::Assigned(project_id) => Some(project_id),
+        SessionProjectIdentity::Unassigned => None,
+        SessionProjectIdentity::Invalid { raw, message } if req.project_id.is_none() => {
+            let error = ProjectContextError::InvalidProjectIdentity { raw, message };
+            return Ok(Some(project_context_error_response(error)));
+        }
+        // An explicit reassignment (including `null`) is the recovery path
+        // for malformed legacy membership.
+        SessionProjectIdentity::Invalid { .. } => None,
+    };
     let target = match req.project_id.as_ref() {
         Some(Some(raw)) => {
             let trimmed = raw.trim();
@@ -119,7 +110,7 @@ pub(super) async fn apply(
     };
     let membership_changed = match target.as_ref() {
         Some(target) => current_project.as_ref() != Some(target),
-        None => current_raw.is_some(),
+        None => session.project_id_meta().is_some(),
     };
     if let Some(current_project) = current_project.as_ref().filter(|_| membership_changed) {
         match state.project_store.get(current_project) {
@@ -144,19 +135,21 @@ pub(super) async fn apply(
     }
 
     let current_workspace = session.workspace_path_meta();
-    let current_workspace_source = session
-        .metadata
-        .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
-        .cloned();
-    let mut selected_project_default = false;
-    let final_workspace = if let Some(requested_workspace) = req.workspace_path.as_deref() {
+    let current_source = WorkspaceSource::from_metadata(
+        session
+            .metadata
+            .get(WORKSPACE_SOURCE_METADATA_KEY)
+            .map(String::as_str),
+    );
+    let (final_workspace, source) = if let Some(requested_workspace) = req.workspace_path.as_deref()
+    {
         match crate::project_context::validate_explicit_session_workspace_with_resolver(
             &state.project_store,
             target.as_ref(),
             requested_workspace,
             &state.workspace_resolver,
         ) {
-            Ok(workspace) => Some(workspace),
+            Ok(workspace) => (Some(workspace), Some(WorkspaceSource::Explicit)),
             Err(error) => {
                 return Ok(Some(
                     crate::project_context::session_workspace_error_response(error),
@@ -164,121 +157,111 @@ pub(super) async fn apply(
             }
         }
     } else {
-        let workspace_for_validation = (current_workspace_source.as_deref()
-            != Some(bamboo_engine::project_context::WorkspaceSource::ProjectDefault.as_str()))
-        .then_some(current_workspace.as_deref())
-        .flatten();
-        selected_project_default = target.is_some() && workspace_for_validation.is_none();
+        // An inherited path belongs to the previous Project. Only a
+        // session path can be validated as an override on the new one.
+        let override_path = current_workspace
+            .as_deref()
+            .filter(|_| current_source != WorkspaceSource::ProjectDefault);
         match crate::project_context::validate_workspace_assignment_with_resolver(
             &state.project_store,
             target.as_ref(),
-            workspace_for_validation,
+            override_path,
             &state.workspace_resolver,
         ) {
-            Ok(workspace) => workspace,
+            Ok(workspace) => (
+                workspace,
+                (target.is_some() && override_path.is_none())
+                    .then_some(WorkspaceSource::ProjectDefault),
+            ),
             Err(error) => return error.into_session_response().map(Some),
         }
     };
     let final_workspace_display = final_workspace
         .as_deref()
         .map(bamboo_config::paths::path_to_display_string);
+    let path_changed = current_workspace.as_deref() != final_workspace_display.as_deref();
     let workspace_changed = req.workspace_path.is_some()
-        && (current_workspace.as_deref() != final_workspace_display.as_deref()
-            || (target.is_some()
-                && current_workspace_source.as_deref()
-                    != Some(bamboo_engine::project_context::WorkspaceSource::Explicit.as_str())));
-    if membership_changed || workspace_changed {
-        let Some(next_version) = session.metadata_version.checked_add(1) else {
-            return Ok(Some(metadata_revision_exhausted(session_id)));
-        };
-        match target.as_ref() {
-            Some(project_id) if membership_changed => {
-                session.set_project_id_meta(project_id.to_string())
-            }
-            None if membership_changed => session.clear_project_id_meta(),
-            _ => {}
-        }
-        if let Some(workspace) = final_workspace_display.as_deref() {
-            session.set_workspace_path_meta(workspace);
-            if req.workspace_path.is_some() {
-                session.metadata.insert(
-                    bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY.to_string(),
-                    bamboo_engine::project_context::WorkspaceSource::Explicit
-                        .as_str()
-                        .to_string(),
-                );
-            } else if target.is_some() && selected_project_default {
-                session.metadata.insert(
-                    bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY.to_string(),
-                    bamboo_engine::project_context::WorkspaceSource::ProjectDefault
-                        .as_str()
-                        .to_string(),
-                );
-            }
-        }
-        session.metadata_version = next_version;
-        session.updated_at = chrono::Utc::now();
-        let workflow_scope_changed = membership_changed
-            || current_workspace.as_deref() != final_workspace_display.as_deref();
-        if workflow_scope_changed {
-            bamboo_engine::session_app::chat::clear_workflow_authority_for_resource_scope_change(
-                &mut session,
-            );
-        }
-
-        // Resolve and replace the stable Project/Workspace markers through
-        // the single engine resolver seam. Validation never mutates Project
-        // workspace bindings.
-        if let Err(error) = state
-            .project_context_resolver
-            .refresh_session_prompt_read_only(&mut session)
-            .await
-        {
-            return Ok(Some(project_context_error_response(error)));
-        }
-
-        #[cfg(test)]
-        patch_test_hooks::pause_after_authoritative_fields(&format!("project-save:{session_id}"))
-            .await;
-
-        // Carry the actual committed version to later fields. A no-op
-        // leaves the already validated request precondition unchanged.
-        *expected_version = match tokio::spawn(publish_session_scope(
-            state.clone(),
-            session_id.to_owned(),
-            session,
-            workflow_scope_changed,
-            guard,
-        ))
-        .await
-        {
-            Ok(Ok(version)) => version,
-            Ok(Err(error)) => {
-                if error
-                    .get_ref()
-                    .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>())
-                {
-                    return Ok(Some(HttpResponse::Conflict().json(serde_json::json!({
-                            "error": {
-                                "type": "api_error",
-                                "code": "session_authority_conflict",
-                                "message": "Session context changed; reload before updating Project or Workspace"
-                            },
-                            "session_id": session_id,
-                        }))));
-                }
-                return Err(crate::error::json_internal_server_error(format!(
-                    "Failed to save Project/Workspace update: {error}"
-                )));
-            }
-            Err(error) => {
-                tracing::error!(%error, "Project/Workspace commit task failed");
-                return Err(crate::error::json_internal_server_error(
-                    "Failed to commit Project/Workspace update",
-                ));
-            }
-        };
+        && (path_changed || (target.is_some() && current_source != WorkspaceSource::Explicit));
+    if !membership_changed && !workspace_changed {
+        return Ok(None);
     }
+    let Some(next_version) = session.metadata_version.checked_add(1) else {
+        return Ok(Some(metadata_revision_exhausted(session_id)));
+    };
+    if membership_changed {
+        match target {
+            Some(project_id) => session.set_project_id_meta(project_id.to_string()),
+            None => session.clear_project_id_meta(),
+        }
+    }
+    if let Some(workspace) = final_workspace_display {
+        session.set_workspace_path_meta(workspace);
+        if let Some(source) = source {
+            session
+                .metadata
+                .insert(WORKSPACE_SOURCE_METADATA_KEY.into(), source.as_str().into());
+        }
+    }
+    session.metadata_version = next_version;
+    session.updated_at = chrono::Utc::now();
+    // A new source tag on the same path is a metadata edit only.
+    let workflow_scope_changed = membership_changed || path_changed;
+    if workflow_scope_changed {
+        bamboo_engine::session_app::chat::clear_workflow_authority_for_resource_scope_change(
+            &mut session,
+        );
+    }
+
+    // Resolve and replace the stable Project/Workspace markers through
+    // the single engine resolver seam. Validation never mutates Project
+    // workspace bindings.
+    if let Err(error) = state
+        .project_context_resolver
+        .refresh_session_prompt_read_only(&mut session)
+        .await
+    {
+        return Ok(Some(project_context_error_response(error)));
+    }
+
+    #[cfg(test)]
+    patch_test_hooks::pause_after_authoritative_fields(&format!("project-save:{session_id}")).await;
+
+    let commit = tokio::spawn(publish_session_scope(
+        state.clone(),
+        session_id.to_owned(),
+        session,
+        workflow_scope_changed,
+        guard,
+    ));
+    // The next field must use the version that was just saved.
+    *expected_version = match commit.await {
+        Ok(Ok(version)) => version,
+        Ok(Err(error))
+            if error
+                .get_ref()
+                .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>()) =>
+        {
+            return Ok(Some(HttpResponse::Conflict().json(serde_json::json!({
+                "error": {
+                    "type": "api_error",
+                    "code": "session_authority_conflict",
+                    "message": "Session context changed; reload before updating Project or Workspace"
+                },
+                "session_id": session_id,
+            }))));
+        }
+        Ok(Err(error)) => {
+            return Err(crate::error::json_internal_server_error(format!(
+                "Failed to save Project/Workspace update: {error}"
+            )));
+        }
+        Err(error) => {
+            tracing::error!(%error, "Project/Workspace commit task failed");
+            return Err(crate::error::json_internal_server_error(
+                "Failed to commit Project/Workspace update",
+            ));
+        }
+    };
     Ok(None)
 }
 
