@@ -4,14 +4,14 @@ use actix_web::{web, App};
 use tokio::sync::oneshot;
 use tracing::{error, info};
 
-use super::entrypoints::{canonicalize_static_dir, static_files};
+use super::entrypoints::{canonicalize_static_dir, network_app, static_files};
 use super::h1::build_h1_server;
 use super::listeners::{build_resolved_listeners, DEFAULT_WORKER_COUNT};
-use super::tls::build_rustls_config;
+use super::tls::http_transport;
 use crate::app_state::AppState;
 use crate::config::{
-    build_cors, build_rate_limiter, build_security_headers, configure_body_limits,
-    is_loopback_bind, require_limiter_for_nonloopback, wrap_governor_and_cors,
+    build_cors, build_rate_limiter, configure_body_limits, is_loopback_bind,
+    require_limiter_for_nonloopback,
 };
 use crate::routes::configure_routes;
 use bamboo_config::TlsConfig;
@@ -124,36 +124,28 @@ impl WebService {
             .map_err(|e| format!("Failed to initialize app state: {e}"))?
             .into_http_data();
         let state = self.app_state.insert(app_state.clone());
-        let base_app = move || {
-            App::new()
-                .configure(configure_body_limits)
-                .app_data(app_state.clone())
-        };
-
         let frontend = static_dir.map(|dir| (dir, build_rate_limiter()));
         let bind_addr = bind.to_owned();
-        let rustls_config = tls.map(build_rustls_config).transpose()?;
+        let (scheme, rustls_config) = http_transport(tls)?;
         let listeners = build_resolved_listeners(bind, port)?;
         let server = if let Some((dir, rate_limiter)) = frontend {
             let factory = move || {
-                wrap_governor_and_cors(
-                    base_app(),
+                network_app(
+                    &app_state,
                     &rate_limiter,
                     apply_rate_limit,
                     &bind_addr,
                     port,
                 )
-                .wrap(build_security_headers())
-                .wrap(actix_web::middleware::from_fn(
-                    crate::config::add_asset_cache_headers,
-                ))
                 .configure(configure_routes)
                 .service(static_files(&dir))
             };
             build_h1_server(factory, listeners, DEFAULT_WORKER_COUNT, rustls_config)
         } else {
             let factory = move || {
-                base_app()
+                App::new()
+                    .configure(configure_body_limits)
+                    .app_data(app_state.clone())
                     .wrap(build_cors(&bind_addr, port))
                     .configure(configure_routes)
             };
@@ -179,7 +171,6 @@ impl WebService {
         self.shutdown_tx = Some(shutdown_tx);
         self.server_handle = Some(server_handle);
 
-        let scheme = if tls.is_some() { "https" } else { "http" };
         info!("Web service{mode} started successfully on {scheme}://{bind}:{port}");
         Ok(())
     }

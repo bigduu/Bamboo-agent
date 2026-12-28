@@ -612,27 +612,8 @@ pub fn build_cors(bind_addr: &str, _port: u16) -> Cors {
     ])
 }
 
-/// Apply the Governor (rate limiter) + CORS middleware pair to `app`, IN THE
-/// ORDER THAT MATTERS (#169 part 2, #428).
-///
-/// Governor is wrapped first (the INNER layer) and `build_cors` second (the
-/// OUTER layer). This ordering is load-bearing: (1) a genuine CORS preflight
-/// is short-circuited by CORS and never reaches Governor, so it isn't counted
-/// against the rate-limit bucket; and (2) a 429 from Governor propagates back
-/// OUT through CORS, which adds `Access-Control-Allow-Origin` so a browser
-/// receives a readable 429 instead of an opaque network error. Reversing the
-/// two wraps regresses both (see the `governor_inside_cors_*` /
-/// `governor_outside_cors_regression_*` tests below).
-///
-/// This is the ONE place the wrap order is spelled out — every production app
-/// factory (`entrypoints.rs`, `web_service.rs`) AND the ordering-invariant
-/// regression tests call this helper instead of each re-declaring the two
-/// `.wrap()` calls inline. That means a future edit can no longer swap the
-/// order in just one of those call sites without also changing this function,
-/// and changing this function is exactly what the regression tests cover
-/// (#428 — prior to this, the tests built their own hand-rolled `App` with the
-/// order spelled out separately from production, so a production-only swap
-/// would NOT have failed them).
+/// Keep CORS outside the rate limiter so preflight requests do not consume
+/// a token and browsers can read the CORS headers on a 429 response.
 pub fn wrap_governor_and_cors<T, B>(
     app: App<T>,
     rate_limiter: &RateLimiterConfig<ClientIpKeyExtractor>,
