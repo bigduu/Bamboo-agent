@@ -3,6 +3,7 @@ use bamboo_storage::v2::SessionForkError;
 use serde::Deserialize;
 use uuid::Uuid;
 
+use crate::handlers::agent::sessions::session_not_found;
 use crate::{app_state::AppState, error::json_error_with_code};
 
 use super::super::super::types::{CopySessionResponse, SessionSummary};
@@ -75,10 +76,7 @@ async fn duplicate_session(
             ));
         }
         Ok(None) => {
-            return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                "error": crate::error::error_value("Session not found"),
-                "session_id": source_id,
-            })));
+            return Ok(session_not_found(&source_id));
         }
         Err(SessionForkError::AnchorNotFound) => {
             return Ok(json_error_with_code(

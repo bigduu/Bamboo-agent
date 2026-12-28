@@ -7,7 +7,10 @@ use bamboo_storage::SessionIndexEntry;
 
 use crate::app_state::AppState;
 use crate::error::AppError;
-use crate::handlers::agent::{local_chat, sessions::PROJECT_CATEGORY_LIST_FEATURE};
+use crate::handlers::agent::{
+    local_chat,
+    sessions::{session_not_found, PROJECT_CATEGORY_LIST_FEATURE},
+};
 
 use super::super::super::types::{
     GetSessionResponse, ListSessionsQuery, ListSessionsResponse, SessionActiveWorkflow,
@@ -328,10 +331,7 @@ pub async fn get_session(
                         %session_id,
                         "session index entry has no authoritative durable session"
                     );
-                    return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                        "error": crate::error::error_value("Session not found"),
-                        "session_id": session_id
-                    })));
+                    return Ok(session_not_found(&session_id));
                 }
                 Err(error) => {
                     tracing::error!(
@@ -471,12 +471,7 @@ pub async fn get_session(
             response.insert_header((actix_web::http::header::ETAG, format!("\"{etag}\"")));
             Ok(response.json(GetSessionResponse { session: summary }))
         }
-        None => Ok(HttpResponse::NotFound().json(serde_json::json!({
-            // Canonical nested error envelope — matches `AppError`'s shape
-            // (#251 finding 2), with `session_id` kept as a sibling field.
-            "error": crate::error::error_value("Session not found"),
-            "session_id": session_id
-        }))),
+        None => Ok(session_not_found(&session_id)),
     }
 }
 

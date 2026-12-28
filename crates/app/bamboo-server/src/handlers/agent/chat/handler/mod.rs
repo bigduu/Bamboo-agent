@@ -7,6 +7,7 @@ use super::{ChatRequest, ChatResponse};
 use crate::app_state::mutation_idempotency::{PreparedMutationIdempotency, IDEMPOTENCY_KEY_HEADER};
 use crate::app_state::session_create_operations::SessionCreateOperationRecord;
 use crate::app_state::AppState;
+use crate::handlers::agent::sessions::session_not_found;
 use bamboo_engine::config::GoldConfig;
 use bamboo_engine::model_config_helper::{
     parse_session_gold_config, resolve_gold_config, GOLD_CONFIG_METADATA_KEY,
@@ -1703,10 +1704,7 @@ async fn handle_goal_command(
     let session = match state.load_session_merged(session_id).await {
         Some(s) => s,
         None => {
-            return HttpResponse::NotFound().json(serde_json::json!({
-                "error": crate::error::error_value("Session not found"),
-                "session_id": session_id
-            }));
+            return session_not_found(session_id);
         }
     };
 

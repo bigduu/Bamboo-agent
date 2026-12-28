@@ -1,6 +1,7 @@
 use actix_web::{web, HttpResponse, Result};
 
 use crate::app_state::AppState;
+use crate::handlers::agent::sessions::session_not_found;
 
 use super::super::super::types::SessionSystemPromptResponse;
 
@@ -24,10 +25,7 @@ pub async fn get_system_prompt_snapshot(
             })? {
             Some(session) => session,
             None => {
-                return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                    "error": crate::error::error_value("Session not found"),
-                    "session_id": session_id
-                })));
+                return Ok(session_not_found(&session_id));
             }
         },
     };

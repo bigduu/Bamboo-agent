@@ -30,5 +30,12 @@ pub use types::{
     SessionSummary, SessionSystemPromptResponse,
 };
 
+pub(super) fn session_not_found(session_id: &str) -> actix_web::HttpResponse {
+    actix_web::HttpResponse::NotFound().json(serde_json::json!({
+        "error": crate::error::error_value("Session not found"),
+        "session_id": session_id,
+    }))
+}
+
 #[cfg(test)]
 mod tests;

@@ -2,6 +2,7 @@ use actix_web::{web, HttpRequest, HttpResponse, Result};
 
 use crate::app_state::ticket_application::project_manager::manager_matches;
 use crate::app_state::AppState;
+use crate::handlers::agent::sessions::session_not_found;
 use bamboo_engine::model_config_helper::normalize_gold_config_json;
 use bamboo_engine::session_app::metadata::{MetadataError, SessionMetadataService};
 use bamboo_engine::session_app::provider_model::{
@@ -244,10 +245,7 @@ pub async fn patch_session(
                 ))
             })?
         else {
-            return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                "error": crate::error::error_value("Session not found"),
-                "session_id": session_id,
-            })));
+            return Ok(session_not_found(&session_id));
         };
 
         if session.metadata_version != expected_version {
@@ -554,10 +552,7 @@ pub async fn patch_session(
                 }
             }
             Err(MetadataError::NotFound(id)) => {
-                return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                    "error": crate::error::error_value("Session not found"),
-                    "session_id": id
-                })));
+                return Ok(session_not_found(&id));
             }
             Err(MetadataError::VersionConflict { current, .. }) => {
                 return Ok(precondition_failed(&session_id, current));
@@ -581,10 +576,7 @@ pub async fn patch_session(
                 }
             }
             Err(MetadataError::NotFound(id)) => {
-                return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                    "error": crate::error::error_value("Session not found"),
-                    "session_id": id
-                })));
+                return Ok(session_not_found(&id));
             }
             Err(MetadataError::VersionConflict { current, .. }) => {
                 return Ok(precondition_failed(&session_id, current));
@@ -627,10 +619,7 @@ pub async fn patch_session(
                 }
             }
             Err(MetadataError::NotFound(id)) => {
-                return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                    "error": crate::error::error_value("Session not found"),
-                    "session_id": id
-                })));
+                return Ok(session_not_found(&id));
             }
             Err(MetadataError::VersionConflict { current, .. }) => {
                 return Ok(precondition_failed(&session_id, current));
@@ -686,10 +675,7 @@ pub async fn patch_session(
                 ))
             })?
         else {
-            return Ok(HttpResponse::NotFound().json(serde_json::json!({
-                "error": crate::error::error_value("Session not found"),
-                "session_id": session_id
-            })));
+            return Ok(session_not_found(&session_id));
         };
         #[cfg(test)]
         patch_test_hooks::pause_after_authoritative_fields(
@@ -981,10 +967,7 @@ async fn patch_category(
         Err(MetadataError::VersionConflict { current, .. }) => {
             Ok(precondition_failed(&session_id, current))
         }
-        Err(MetadataError::NotFound(_)) => Ok(HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Session not found"),
-            "session_id": session_id
-        }))),
+        Err(MetadataError::NotFound(_)) => Ok(session_not_found(&session_id)),
         Err(MetadataError::InvalidCategory(error)) => Ok(crate::error::json_error_with_code(
             actix_web::http::StatusCode::BAD_REQUEST,
             "invalid_session_category",
