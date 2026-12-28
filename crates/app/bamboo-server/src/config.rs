@@ -729,118 +729,33 @@ mod tests {
     }
 
     #[actix_web::test]
-    async fn key_extractor_default_ignores_xff_and_uses_peer_ip() {
+    async fn client_ip_uses_the_trusted_entry_or_falls_back_to_the_peer() {
         use actix_web::test;
         use std::net::{Ipv4Addr, SocketAddr};
 
-        let ke = ClientIpKeyExtractor { trusted_hops: None };
-        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 5000);
-        let req = test::TestRequest::get()
-            .peer_addr(peer)
-            .insert_header(("x-forwarded-for", "1.2.3.4"))
-            .to_srv_request();
-        assert_eq!(
-            ke.extract(&req).unwrap(),
-            IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7))
-        );
-    }
-
-    #[actix_web::test]
-    async fn key_extractor_xff_uses_rightmost_at_one_hop_not_client_prefix() {
-        use actix_web::test;
-        use std::net::{Ipv4Addr, SocketAddr};
-
-        // trusted_hops = 1: only the entry OUR proxy appended (rightmost) is
-        // trusted; a client prepending a fake IP can't change the key.
-        let ke = ClientIpKeyExtractor {
-            trusted_hops: NonZeroUsize::new(1),
-        };
-        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 5000); // proxy
-        let req = test::TestRequest::get()
-            .peer_addr(peer)
-            .insert_header(("x-forwarded-for", "1.1.1.1, 2.2.2.2"))
-            .to_srv_request();
-        assert_eq!(
-            ke.extract(&req).unwrap(),
-            IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2))
-        );
-    }
-
-    #[actix_web::test]
-    async fn key_extractor_xff_two_hops_takes_second_from_right() {
-        use actix_web::test;
-        use std::net::{Ipv4Addr, SocketAddr};
-
-        let ke = ClientIpKeyExtractor {
-            trusted_hops: NonZeroUsize::new(2),
-        };
-        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 5000);
-        let req = test::TestRequest::get()
-            .peer_addr(peer)
-            .insert_header(("x-forwarded-for", "1.1.1.1, 2.2.2.2, 3.3.3.3"))
-            .to_srv_request();
-        assert_eq!(
-            ke.extract(&req).unwrap(),
-            IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2))
-        );
-    }
-
-    #[actix_web::test]
-    async fn key_extractor_xff_fails_closed_to_peer_when_header_too_short_or_absent() {
-        use actix_web::test;
-        use std::net::{Ipv4Addr, SocketAddr};
-
-        let ke = ClientIpKeyExtractor {
-            trusted_hops: NonZeroUsize::new(2),
-        };
-        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 5000);
-
-        // Fewer entries than trusted hops → not a trusted-proxy shape → peer IP.
-        let short = test::TestRequest::get()
-            .peer_addr(peer)
-            .insert_header(("x-forwarded-for", "9.9.9.9"))
-            .to_srv_request();
-        assert_eq!(
-            ke.extract(&short).unwrap(),
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))
-        );
-
-        let invalid = test::TestRequest::get()
-            .peer_addr(peer)
-            .insert_header(("x-forwarded-for", "1.1.1.1, invalid, 2.2.2.2"))
-            .to_srv_request();
-        assert_eq!(ke.extract(&invalid).unwrap(), peer.ip());
-
-        // No XFF at all → peer IP.
-        let none = test::TestRequest::get().peer_addr(peer).to_srv_request();
-        assert_eq!(
-            ke.extract(&none).unwrap(),
-            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))
-        );
-    }
-
-    #[actix_web::test]
-    async fn key_extractor_xff_flattens_multiple_header_lines_in_order() {
-        use actix_web::test;
-        use std::net::{Ipv4Addr, SocketAddr};
-
-        // A proxy chain that appends a SECOND header line rather than extending
-        // the comma-joined value: the entries must be treated as one ordered list
-        // (client-first ... proxy-last), so 1-hop still selects the true rightmost
-        // entry authored by the nearest proxy — not the first line's value.
-        let ke = ClientIpKeyExtractor {
-            trusted_hops: NonZeroUsize::new(1),
-        };
-        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 5000);
-        let req = test::TestRequest::get()
-            .peer_addr(peer)
-            .append_header(("x-forwarded-for", "1.1.1.1"))
-            .append_header(("x-forwarded-for", "2.2.2.2"))
-            .to_srv_request();
-        assert_eq!(
-            ke.extract(&req).unwrap(),
-            IpAddr::V4(Ipv4Addr::new(2, 2, 2, 2))
-        );
+        let direct = Ipv4Addr::new(203, 0, 113, 7);
+        let proxy = Ipv4Addr::new(10, 0, 0, 1);
+        let client = Ipv4Addr::new(2, 2, 2, 2);
+        for (hops, peer, lines, expected) in [
+            (0, direct, &["1.2.3.4"][..], direct),
+            (1, proxy, &["1.1.1.1, 2.2.2.2"], client),
+            (2, proxy, &["1.1.1.1, 2.2.2.2, 3.3.3.3"], client),
+            (2, proxy, &["9.9.9.9"], proxy),
+            (2, proxy, &["1.1.1.1, invalid, 2.2.2.2"], proxy),
+            (2, proxy, &[], proxy),
+            (1, proxy, &["1.1.1.1", "2.2.2.2"], client),
+            (2, proxy, &["1.1.1.1, 2.2.2.2,", " ,3.3.3.3"], client),
+        ] {
+            let extractor = ClientIpKeyExtractor {
+                trusted_hops: NonZeroUsize::new(hops),
+            };
+            let mut request = test::TestRequest::get().peer_addr(SocketAddr::from((peer, 5000)));
+            for line in lines {
+                request = request.append_header(("x-forwarded-for", *line));
+            }
+            let key = extractor.extract(&request.to_srv_request()).unwrap();
+            assert_eq!(key, expected, "trusted hops {hops}, XFF {lines:?}");
+        }
     }
 
     #[test]
