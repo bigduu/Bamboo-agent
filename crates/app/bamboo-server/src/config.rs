@@ -1,21 +1,4 @@
-//! Server configuration utilities
-//!
-//! This module provides functions to configure security headers and CORS policies
-//! for the Actix-web server based on the deployment environment.
-//!
-//! # Security Headers
-//!
-//! The server applies production-ready security headers:
-//! - X-Frame-Options: DENY
-//! - X-Content-Type-Options: nosniff
-//! - X-XSS-Protection: 1; mode=block
-//! - Referrer-Policy: strict-origin-when-cross-origin
-//! - Content-Security-Policy: Customizable CSP
-//!
-//! # CORS Configuration
-//!
-//! Desktop and wildcard IPv4 binds accept local development and Tauri origins.
-//! Other binds match the origin host. All modes honor the configured allowlist.
+//! HTTP request limits, origin checks and response headers for the Web server.
 
 use actix_cors::Cors;
 use actix_web::body::MessageBody;
@@ -38,21 +21,13 @@ fn env_or<T: FromStr>(name: &str, default: T) -> T {
         .unwrap_or(default)
 }
 
-/// Rate-limiter key extractor. Defaults to the TCP peer IP (non-spoofable), but
-/// can be switched to an OPT-IN `X-Forwarded-For` mode for reverse-proxy
-/// deployments where the peer IP is always the proxy (which would otherwise
-/// collapse the per-IP limit to global). #169.
-///
-/// SECURITY: XFF mode is only safe behind a trusted proxy — a directly-reachable
-/// server trusting XFF lets any client spoof its key and bypass the limiter. It
-/// is therefore off unless `BAMBOO_RATE_LIMIT_TRUST_XFF` is set, and it fails
-/// CLOSED to the peer IP whenever the header is absent, unparseable, or shorter
-/// than the configured trusted-hop count (so a rogue/short XFF can't inject a key).
+/// Uses the peer IP by default and groups IPv6 addresses by /56.
+/// Enable `BAMBOO_RATE_LIMIT_TRUST_XFF` only behind trusted proxies.
+/// A directly reachable client can supply its own `X-Forwarded-For` header.
+/// Missing or invalid entries at the trusted position fall back to the peer.
 #[derive(Clone, Debug)]
 pub struct ClientIpKeyExtractor {
-    /// Number of trusted proxies between us and the client. The real client is
-    /// the `trusted_hops`-th entry from the RIGHT of `X-Forwarded-For` (each proxy
-    /// appends the peer it saw as the request travels outward-to-inward).
+    /// Count nonempty entries from the right, starting at the nearest proxy.
     trusted_hops: Option<NonZeroUsize>,
 }
 
@@ -127,18 +102,10 @@ fn rate_limiter_config(
     }
 }
 
-/// Build the per-IP rate-limiter config applied to the PRODUCTION (network-bound)
-/// server via the [`crate::rate_limit`] middleware. Throttles each client IP to
-/// `BAMBOO_RATE_LIMIT_PER_SECOND` (default 10) req/s with a `BAMBOO_RATE_LIMIT_BURST`
-/// (default 20) burst, returning 429 Too Many Requests when exceeded. Desktop
-/// (localhost) mode does not apply it. #13.
-///
-/// Keys on the TCP PEER IP by default (non-spoofable). Behind a reverse proxy
-/// every client shares the proxy's IP, collapsing the per-IP limit to global; set
-/// `BAMBOO_RATE_LIMIT_TRUST_XFF=1` to key on `X-Forwarded-For` instead (with
-/// `BAMBOO_RATE_LIMIT_TRUSTED_HOPS`, default one hop). #169. XFF mode is OPT-IN
-/// because trusting the header when NOT behind a trusted proxy lets any client
-/// spoof its rate-limit key; see [`ClientIpKeyExtractor`].
+/// Build the shared per-IP quota for network binds.
+/// `BAMBOO_RATE_LIMIT_PER_SECOND` defaults to 10 and `BAMBOO_RATE_LIMIT_BURST` to 20.
+/// With proxy trust enabled, `BAMBOO_RATE_LIMIT_TRUSTED_HOPS` defaults to one.
+/// See [`ClientIpKeyExtractor`] for the trust boundary.
 pub fn build_rate_limiter() -> RateLimiterConfig<ClientIpKeyExtractor> {
     production_rate_limiter(false)
 }
@@ -166,28 +133,14 @@ pub(crate) fn production_rate_limiter(
     rate_limiter_config(per_second, burst, trusted_hops, serve_frontend_assets)
 }
 
-/// Loopback clients can load a full page of assets without hitting the network quota.
-/// CORS uses a narrower set of literal bind names.
+/// Loopback binds skip the rate limiter. CORS uses its own literal bind rules.
 pub fn is_loopback_bind(bind: &str) -> bool {
     let host = unbracket(bind.trim());
     host.eq_ignore_ascii_case("localhost")
         || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-/// Bind-aware limiter guard (#169 part 3).
-///
-/// The per-IP rate limiter (#13) is what protects a network-exposed bind from a
-/// DoS flood. Some serve paths (notably [`crate::server::WebService::start_with_bind`])
-/// never install the limiter, and every bind-accepting path takes an arbitrary
-/// `bind` string — so a caller COULD start an unthrottled server on `0.0.0.0`
-/// (or another routable interface) and silently re-open the surface #13 closed.
-///
-/// This guard rejects exactly that combination: a NON-loopback bind with NO
-/// limiter applied. Loopback binds (see [`is_loopback_bind`]) are exempt because
-/// the desktop sidecar intentionally runs un-throttled to serve its local
-/// frontend — so this never weakens the established localhost behavior. Paths
-/// that DO apply the limiter pass `limiter_applied = true` and are always
-/// accepted, regardless of bind.
+/// Reject network binds on serve paths that cannot install the per-IP limiter.
 pub fn require_limiter_for_nonloopback(bind: &str, limiter_applied: bool) -> Result<(), String> {
     if !limiter_applied && !is_loopback_bind(bind) {
         return Err(format!(
@@ -255,7 +208,6 @@ fn resolve_csp_header_value(
     match header::HeaderValue::from_str(csp) {
         Ok(v) => v,
         Err(e) => {
-            // Avoid failing to start due to a malformed override; fall back to the safe default.
             warn!(
                 "Invalid BAMBOO_CSP value ({}); falling back to DEFAULT_CSP",
                 e
@@ -406,24 +358,8 @@ pub(crate) fn configure_body_limits(cfg: &mut web::ServiceConfig) {
         .app_data(web::PayloadConfig::new(MAX_PAYLOAD_BYTES));
 }
 
-/// Build security headers middleware for production deployments
-///
-/// Applies standard security headers to all HTTP responses:
-/// - Prevents clickjacking (X-Frame-Options)
-/// - Prevents MIME type sniffing (X-Content-Type-Options)
-/// - Enables XSS protection (X-XSS-Protection)
-/// - Controls referrer information (Referrer-Policy)
-/// - Restricts resource loading (Content-Security-Policy)
-///
-/// # Example
-///
-/// ```rust,ignore
-/// use actix_web::App;
-/// use bamboo_agent::server::config::build_security_headers;
-///
-/// let app = App::new()
-///     .wrap(build_security_headers());
-/// ```
+/// Set default security headers. `BAMBOO_CSP` overrides the whole policy.
+/// `BAMBOO_CSP_CONNECT_SRC` extends the default connection sources only.
 pub fn build_security_headers() -> DefaultHeaders {
     let csp_override = std::env::var("BAMBOO_CSP").ok();
     let connect_src = std::env::var("BAMBOO_CSP_CONNECT_SRC").unwrap_or_default();
@@ -434,23 +370,11 @@ pub fn build_security_headers() -> DefaultHeaders {
         .add(("X-Content-Type-Options", "nosniff"))
         .add(("X-XSS-Protection", "1; mode=block"))
         .add(("Referrer-Policy", "strict-origin-when-cross-origin"))
-        // Note: customize at runtime via `BAMBOO_CSP` if your frontend requires a relaxed policy.
         .add((header::CONTENT_SECURITY_POLICY, csp_value))
 }
 
-/// Long-cache content-hashed frontend assets at the proxy/CDN edge.
-///
-/// Vite emits hashed filenames under `/assets/` (e.g. `main-B6snAd4S.css`), so
-/// they are inherently immutable — any content change yields a NEW filename.
-/// Tagging them `immutable, max-age=1y` lets Cloudflare and browsers cache them
-/// at the edge instead of round-tripping every chunk through the tunnel to
-/// origin. Besides being faster, this removes the transient per-asset failures
-/// (an occasional reset of one of many parallel preload requests over a
-/// cloudflared tunnel) that surface in the browser as Vite's
-/// "Unable to preload CSS for …" / "Failed to fetch dynamically imported module".
-///
-/// Only `/assets/*` is affected; `index.html` and API routes are left untouched
-/// so they always serve fresh (a new deploy must be picked up immediately).
+/// Mark every response under `/assets/` immutable for one year.
+/// The frontend must use a new URL when an asset changes.
 pub async fn add_asset_cache_headers<B: MessageBody + 'static>(
     req: ServiceRequest,
     next: Next<B>,
@@ -467,7 +391,8 @@ pub async fn add_asset_cache_headers<B: MessageBody + 'static>(
 }
 
 /// Build credentialed CORS middleware. The bind address selects the default
-/// origins. `BAMBOO_CORS_ALLOW_ORIGINS` extends that set on every bind.
+/// origins. `BAMBOO_CORS_ALLOW_ORIGINS` adds comma-separated origins, hostnames
+/// and wildcard subdomains such as `*.example.com` on every bind.
 /// The server port does not restrict the origin port.
 pub fn build_cors(bind_addr: &str, _port: u16) -> Cors {
     let configured = std::env::var("BAMBOO_CORS_ALLOW_ORIGINS").unwrap_or_default();
@@ -539,8 +464,6 @@ mod tests {
 
     #[test]
     fn rate_limiter_config_clamps_degenerate_values() {
-        // 0 per_second / 0 burst would make finish() reject; the clamps keep it
-        // valid (no panic).
         let _ = rate_limiter_config(0, 0, None, false);
         let _ = rate_limiter_config(1000, 1, None, true);
     }
@@ -697,10 +620,6 @@ mod tests {
         assert_eq!(mask_ipv6_to_56_bits(v6), prefix);
     }
 
-    /// A browser can only read the session CAS token and frame metadata when
-    /// CORS explicitly exposes their headers. Exercise the real session route behind the production
-    /// CORS middleware for every bind-mode branch, while keeping the existing
-    /// permissive request-header policy available to `If-Match` preflights.
     #[actix_web::test]
     async fn cors_exposes_session_etag_for_every_bind_mode() {
         use crate::routes::configure_routes;
