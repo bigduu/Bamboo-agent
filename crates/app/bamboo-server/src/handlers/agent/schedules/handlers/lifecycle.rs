@@ -2,6 +2,7 @@ use actix_web::{http::StatusCode, web, HttpResponse, Result};
 use chrono::{DateTime, Utc};
 
 use crate::app_state::AppState;
+use crate::error::json_error_with_code;
 use crate::schedule_app::manager::ScheduleSubmissionError;
 use crate::schedule_app::store::{ScheduleClockKind, SchedulePatchRejection};
 use crate::schedule_app::ScheduleRunStatus;
@@ -101,7 +102,7 @@ pub async fn patch_schedule(
             .and_then(|cause| cause.downcast_ref::<SchedulePatchRejection>())
         {
             Some(SchedulePatchRejection::NoFutureOccurrence) => Ok(schedule_no_future_occurrence()),
-            Some(SchedulePatchRejection::InvalidWindow) => Ok(crate::error::json_error_with_code(
+            Some(SchedulePatchRejection::InvalidWindow) => Ok(json_error_with_code(
                 StatusCode::BAD_REQUEST,
                 "invalid_schedule_window",
                 "start_at must be earlier than end_at",
@@ -111,8 +112,16 @@ pub async fn patch_schedule(
     }
 }
 
+fn schedule_edit_not_found() -> HttpResponse {
+    json_error_with_code(
+        StatusCode::NOT_FOUND,
+        "schedule_not_found",
+        "Schedule not found",
+    )
+}
+
 fn schedule_no_future_occurrence() -> HttpResponse {
-    crate::error::json_error_with_code(
+    json_error_with_code(
         StatusCode::CONFLICT,
         "schedule_no_future_occurrence",
         "Schedule has no future occurrence",
@@ -134,7 +143,7 @@ pub async fn rename_schedule(
         Err(error) => return Err(error),
     };
     let Some(name) = name else {
-        return Ok(crate::error::json_error_with_code(
+        return Ok(json_error_with_code(
             StatusCode::BAD_REQUEST,
             "invalid_schedule_name",
             "name is required",
@@ -149,16 +158,12 @@ pub async fn rename_schedule(
         .map_err(|error| internal_server_error("rename schedule", error))?;
     match updated {
         Some(schedule) => Ok(HttpResponse::Ok().json(ScheduleView::from(schedule))),
-        None => Ok(crate::error::json_error_with_code(
-            StatusCode::NOT_FOUND,
-            "schedule_not_found",
-            "Schedule not found",
-        )),
+        None => Ok(schedule_edit_not_found()),
     }
 }
 
 fn invalid_schedule_interval() -> HttpResponse {
-    crate::error::json_error_with_code(
+    json_error_with_code(
         StatusCode::BAD_REQUEST,
         "invalid_schedule_interval",
         "Interval must be a positive, representable number of seconds",
@@ -184,17 +189,13 @@ pub async fn set_schedule_interval(
         .await
     {
         Ok(Some(schedule)) => Ok(HttpResponse::Ok().json(ScheduleView::from(schedule))),
-        Ok(None) => Ok(crate::error::json_error_with_code(
-            StatusCode::NOT_FOUND,
-            "schedule_not_found",
-            "Schedule not found",
-        )),
+        Ok(None) => Ok(schedule_edit_not_found()),
         Err(error) => match error
             .get_ref()
             .and_then(|cause| cause.downcast_ref::<SchedulePatchRejection>())
         {
             Some(SchedulePatchRejection::InvalidInterval) => Ok(invalid_schedule_interval()),
-            Some(SchedulePatchRejection::TriggerChanged) => Ok(crate::error::json_error_with_code(
+            Some(SchedulePatchRejection::TriggerChanged) => Ok(json_error_with_code(
                 StatusCode::CONFLICT,
                 "schedule_trigger_changed",
                 "Schedule no longer uses an Interval trigger",
@@ -208,7 +209,7 @@ pub async fn set_schedule_interval(
 }
 
 fn invalid_schedule_cron() -> HttpResponse {
-    crate::error::json_error_with_code(
+    json_error_with_code(
         StatusCode::BAD_REQUEST,
         "invalid_schedule_cron",
         "Enter a valid Cron expression",
@@ -234,17 +235,13 @@ pub async fn set_schedule_cron_expression(
         .await
     {
         Ok(Some(schedule)) => Ok(HttpResponse::Ok().json(ScheduleView::from(schedule))),
-        Ok(None) => Ok(crate::error::json_error_with_code(
-            StatusCode::NOT_FOUND,
-            "schedule_not_found",
-            "Schedule not found",
-        )),
+        Ok(None) => Ok(schedule_edit_not_found()),
         Err(error) => match error
             .get_ref()
             .and_then(|cause| cause.downcast_ref::<SchedulePatchRejection>())
         {
             Some(SchedulePatchRejection::InvalidCronExpression) => Ok(invalid_schedule_cron()),
-            Some(SchedulePatchRejection::TriggerChanged) => Ok(crate::error::json_error_with_code(
+            Some(SchedulePatchRejection::TriggerChanged) => Ok(json_error_with_code(
                 StatusCode::CONFLICT,
                 "schedule_trigger_changed",
                 "Schedule no longer uses an editable Cron trigger",
@@ -259,7 +256,7 @@ pub async fn set_schedule_cron_expression(
 }
 
 fn invalid_schedule_once_at() -> HttpResponse {
-    crate::error::json_error_with_code(
+    json_error_with_code(
         StatusCode::BAD_REQUEST,
         "invalid_schedule_once_at",
         "Enter an RFC3339 timestamp with an offset",
@@ -288,21 +285,17 @@ pub async fn set_schedule_once_at(
         .await
     {
         Ok(Some(schedule)) => Ok(HttpResponse::Ok().json(ScheduleView::from(schedule))),
-        Ok(None) => Ok(crate::error::json_error_with_code(
-            StatusCode::NOT_FOUND,
-            "schedule_not_found",
-            "Schedule not found",
-        )),
+        Ok(None) => Ok(schedule_edit_not_found()),
         Err(error) => match error
             .get_ref()
             .and_then(|cause| cause.downcast_ref::<SchedulePatchRejection>())
         {
-            Some(SchedulePatchRejection::TriggerChanged) => Ok(crate::error::json_error_with_code(
+            Some(SchedulePatchRejection::TriggerChanged) => Ok(json_error_with_code(
                 StatusCode::CONFLICT,
                 "schedule_trigger_changed",
                 "Schedule no longer uses an editable Once trigger",
             )),
-            Some(SchedulePatchRejection::OnceNotPending) => Ok(crate::error::json_error_with_code(
+            Some(SchedulePatchRejection::OnceNotPending) => Ok(json_error_with_code(
                 StatusCode::CONFLICT,
                 "schedule_once_not_pending",
                 "One-time occurrence is no longer pending",
@@ -369,9 +362,8 @@ async fn set_schedule_clock_time(
             "change schedule monthly time",
         ),
     };
-    let invalid_time = || {
-        crate::error::json_error_with_code(StatusCode::BAD_REQUEST, invalid_code, invalid_message)
-    };
+    let invalid_time =
+        || json_error_with_code(StatusCode::BAD_REQUEST, invalid_code, invalid_message);
     let SetScheduleClockTimeRequest::Clock {
         hour,
         minute,
@@ -389,17 +381,13 @@ async fn set_schedule_clock_time(
         .await
     {
         Ok(Some(schedule)) => Ok(HttpResponse::Ok().json(ScheduleView::from(schedule))),
-        Ok(None) => Ok(crate::error::json_error_with_code(
-            StatusCode::NOT_FOUND,
-            "schedule_not_found",
-            "Schedule not found",
-        )),
+        Ok(None) => Ok(schedule_edit_not_found()),
         Err(error) => match error
             .get_ref()
             .and_then(|cause| cause.downcast_ref::<SchedulePatchRejection>())
         {
             Some(SchedulePatchRejection::InvalidClockTime) => Ok(invalid_time()),
-            Some(SchedulePatchRejection::TriggerChanged) => Ok(crate::error::json_error_with_code(
+            Some(SchedulePatchRejection::TriggerChanged) => Ok(json_error_with_code(
                 StatusCode::CONFLICT,
                 "schedule_trigger_changed",
                 changed_message,
@@ -411,7 +399,7 @@ async fn set_schedule_clock_time(
 }
 
 fn invalid_schedule_prompt() -> HttpResponse {
-    crate::error::json_error_with_code(
+    json_error_with_code(
         StatusCode::BAD_REQUEST,
         "invalid_schedule_prompt",
         "task_message is required",
@@ -437,17 +425,13 @@ pub async fn set_schedule_prompt(
         .await
     {
         Ok(Some(schedule)) => Ok(HttpResponse::Ok().json(ScheduleView::from(schedule))),
-        Ok(None) => Ok(crate::error::json_error_with_code(
-            StatusCode::NOT_FOUND,
-            "schedule_not_found",
-            "Schedule not found",
-        )),
+        Ok(None) => Ok(schedule_edit_not_found()),
         Err(error) => match error
             .get_ref()
             .and_then(|cause| cause.downcast_ref::<SchedulePatchRejection>())
         {
             Some(SchedulePatchRejection::InvalidPrompt) => Ok(invalid_schedule_prompt()),
-            Some(SchedulePatchRejection::PromptChanged) => Ok(crate::error::json_error_with_code(
+            Some(SchedulePatchRejection::PromptChanged) => Ok(json_error_with_code(
                 StatusCode::CONFLICT,
                 "schedule_prompt_changed",
                 "Schedule no longer has an editable task prompt",
@@ -496,7 +480,7 @@ pub async fn run_now(state: web::Data<AppState>, path: web::Path<String>) -> Res
         Ok(Some(submitted)) => submitted,
         Ok(None) => return Ok(schedule_not_found(&id)),
         Err(error @ ScheduleSubmissionError::UpdatePaused) => {
-            return Ok(crate::error::json_error_with_code(
+            return Ok(json_error_with_code(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "schedule_admission_paused",
                 &error.to_string(),
@@ -522,7 +506,7 @@ pub async fn cancel_schedule_run(
     let store = &state.schedule_store;
     let lookup = || store.get_public_schedule_run_record(&schedule_id, &run_id);
     let not_found = || {
-        crate::error::json_error_with_code(
+        json_error_with_code(
             StatusCode::NOT_FOUND,
             "schedule_run_not_found",
             "Schedule run not found",
@@ -561,7 +545,7 @@ pub async fn cancel_schedule_run(
         Some(record) if record.status.is_terminal() => {
             HttpResponse::Ok().json(ScheduleRunRecordView::from(record))
         }
-        Some(_) => crate::error::json_error_with_code(
+        Some(_) => json_error_with_code(
             StatusCode::CONFLICT,
             "schedule_run_not_cancellable",
             "Schedule run has no cancellable live execution",
