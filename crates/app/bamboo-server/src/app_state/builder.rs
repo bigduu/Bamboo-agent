@@ -1459,28 +1459,46 @@ impl AppState {
             fresh_sync: fresh_sync.clone(),
         });
         tickets.bind_managed_work_runs(root_run.clone());
+
+        // Root tools and host services share dependencies, but each needs
+        // its own parent wait slots and recovered launch tracking.
+        let new_child_adapter = || {
+            Arc::new(crate::tools::ChildSessionAdapter {
+                browser: Some(browser.clone()),
+                session_store: session_store.clone(),
+                storage: storage.clone(),
+                persistence: persistence.clone(),
+                session_messenger: Some(session_messenger.clone()),
+                scheduler: crate::tools::child_session_adapter::SchedulerBinding::Host(
+                    Arc::downgrade(&spawn_scheduler),
+                ),
+                sessions_cache: sessions.clone(),
+                agent_runners: agent_runners.clone(),
+                session_event_senders: session_event_senders.clone(),
+                subagent_model_resolver: subagent_model_resolver.clone(),
+                config: config.clone(),
+                project_store: Some(project_store.clone()),
+                workspace_resolver: workspace_resolver.clone(),
+                parent_wait_slots: Arc::new(dashmap::DashMap::new()),
+                recovered_launches: Arc::new(dashmap::DashMap::new()),
+            })
+        };
         let (tools, canonical_subagent_tool) = build_root_tools(
             tools_with_task.clone(),
             schedule_store.clone(),
             schedule_manager.clone(),
             session_store.clone(),
             storage.clone(),
-            persistence.clone(),
+            new_child_adapter(),
             session_messenger.clone(),
             root_creator,
             root_run,
-            spawn_scheduler.clone(),
-            sessions.clone(),
-            agent_runners.clone(),
-            session_event_senders.clone(),
-            subagent_model_resolver.clone(),
             config.clone(),
             provider_registry.clone(),
             config_snapshot.subagents().broker.clone(),
             fabric_deployer.clone(),
             project_store.clone(),
             workspace_resolver.clone(),
-            browser.clone(),
             parent_approval_reviewer,
         );
         external_runner.set_canonical_subagent_tool(Some(canonical_subagent_tool));
@@ -1699,25 +1717,7 @@ impl AppState {
         // Guardian passes an explicit model and registers its own terminal wait;
         // native Work uses the same saved role resolver as the Root tools.
         // `Arc<ChildSessionAdapter>` also implements `GuardianSpawner`.
-        let child_adapter = Arc::new(crate::tools::ChildSessionAdapter {
-            browser: Some(browser.clone()),
-            session_store: session_store.clone(),
-            storage: storage.clone(),
-            persistence: persistence.clone(),
-            session_messenger: Some(session_messenger.clone()),
-            scheduler: crate::tools::child_session_adapter::SchedulerBinding::Host(Arc::downgrade(
-                &spawn_scheduler,
-            )),
-            sessions_cache: sessions.clone(),
-            agent_runners: agent_runners.clone(),
-            session_event_senders: session_event_senders.clone(),
-            subagent_model_resolver,
-            config: config.clone(),
-            project_store: Some(project_store.clone()),
-            workspace_resolver: workspace_resolver.clone(),
-            parent_wait_slots: Arc::new(dashmap::DashMap::new()),
-            recovered_launches: Arc::new(dashmap::DashMap::new()),
-        });
+        let child_adapter = new_child_adapter();
         workflow_runs
             .bind_child_adapter(child_adapter.clone())
             .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?;
