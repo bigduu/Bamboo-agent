@@ -18,6 +18,7 @@ struct Change {
     dependencies: Option<Vec<String>>,
     #[serde(rename = "parentId")]
     parent: Option<String>,
+    #[serde(alias = "activeForm")]
     approach: Option<String>,
     phase: Option<TaskPhase>,
     priority: Option<TaskPriority>,
@@ -225,6 +226,114 @@ mod tests {
         assert_eq!(next.items[2].blockers, plan.items[2].blockers);
         assert_eq!(next.items[2].completion_criteria, ["reviewed"]);
         assert!(plan.items[2].active_form.is_none());
+    }
+
+    #[test]
+    fn accepts_legacy_active_form_in_replan_without_replacing_the_outcome() {
+        let plan = TaskTool::task_list_from_args(
+            &json!({"tasks":[{"id":"step","content":"Deliver report","status":"pending",
+                "completionCriteria":["Include findings"]}]}),
+            "s",
+        )
+        .unwrap();
+        let next = TaskTool::task_list_from_args_with_existing(
+            &json!({"replan":{"expected_version":5,"reason":"new evidence","changes":[
+                {"id":"step","activeForm":"Reviewing findings"}]}}),
+            "s",
+            Some(&plan),
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            next.items[0].active_form.as_deref(),
+            Some("Reviewing findings")
+        );
+        assert_eq!(next.items[0].description, plan.items[0].description);
+        assert_eq!(
+            next.items[0].completion_criteria,
+            plan.items[0].completion_criteria
+        );
+    }
+
+    #[test]
+    fn replan_schema_identifies_the_revision_and_the_legacy_method() {
+        let schema = TaskTool::new().parameters_schema();
+        let revision = &schema["properties"]["replan"];
+        let fields = &revision["properties"];
+        assert!(revision["required"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("expected_version")));
+        assert!(fields["expected_version"]["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Task revision"));
+        let change = &fields["changes"]["items"]["properties"];
+        assert_eq!(change["activeForm"]["type"], "string");
+        assert_eq!(
+            change["activeForm"]["maxLength"],
+            change["approach"]["maxLength"]
+        );
+        assert!(change["activeForm"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("approach"));
+    }
+
+    #[test]
+    fn replan_input_errors_explain_the_plan_revision_and_supported_modes() {
+        let missing = TaskTool::task_list_from_args(
+            &json!({"replan":{"reason":"new evidence","changes":[{"id":"step","activeForm":"try again"}]}}),
+            "s",
+        ).unwrap_err().to_string();
+        let hint = missing.lines().next().unwrap();
+        assert!(hint.contains("expected_version") && hint.contains("Task revision"));
+        let empty = TaskTool::task_list_from_args(&json!({}), "s")
+            .unwrap_err()
+            .to_string();
+        let hint = empty.lines().next().unwrap();
+        for mode in ["tasks", "updates", "replan"] {
+            assert!(hint.contains(mode), "{hint}");
+        }
+    }
+
+    #[test]
+    fn legacy_method_uses_the_same_edit_rules_and_cannot_be_sent_with_approach() {
+        let plan = TaskTool::task_list_from_args(
+            &json!({"tasks":[
+                {"id":"blocked","content":"report","status":"blocked","completionCriteria":["reviewed"]},
+                {"id":"live","content":"build","status":"in_progress"},
+                {"id":"done","content":"test","status":"completed"}
+            ]}),
+            "s",
+        )
+        .unwrap();
+        let apply = |change| {
+            TaskTool::task_list_from_args_with_existing(
+                &json!({"replan":{"expected_version":5,"reason":"new evidence","changes":[change]}}),
+                "s",
+                Some(&plan),
+                None,
+            )
+        };
+        for change in [
+            json!({"id":"blocked","approach":"a","activeForm":"b"}),
+            json!({"id":"blocked","activeForm":" "}),
+            json!({"id":"blocked","activeForm":"a".repeat(513)}),
+            json!({"id":"blocked","activeForm":"a","content":"other"}),
+            json!({"id":"blocked","activeForm":"a","completionCriteria":[]}),
+            json!({"id":"live","activeForm":"a"}),
+            json!({"id":"done","activeForm":"a"}),
+        ] {
+            assert!(apply(change).is_err());
+        }
+        let updated = apply(json!({"id":"blocked","activeForm":"  Compare results  "})).unwrap();
+        assert_eq!(
+            updated.items[0].active_form.as_deref(),
+            Some("Compare results")
+        );
+        assert_eq!(updated.items[0].status, TaskItemStatus::Blocked);
+        assert_eq!(updated.items[0].completion_criteria, ["reviewed"]);
     }
 
     #[test]
