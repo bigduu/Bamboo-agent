@@ -6,8 +6,9 @@ use std::{
 use super::managed_shutdown::ManagedShutdown;
 use actix_files as fs;
 use actix_web::{
-    dev::{fn_service, ServiceRequest, ServiceResponse},
-    App, HttpResponse,
+    body::MessageBody,
+    dev::{fn_service, ServiceFactory, ServiceRequest, ServiceResponse},
+    web, App, HttpResponse,
 };
 use tracing::{error, info};
 
@@ -19,8 +20,10 @@ use crate::app_state::AppState;
 use crate::config::{
     build_cors, build_security_headers, configure_body_limits, is_loopback_bind,
     production_rate_limiter, require_limiter_for_nonloopback, wrap_governor_and_cors,
+    ClientIpKeyExtractor,
 };
 use crate::handlers::settings::{prepare_startup_access_password, RequireAccessPassword};
+use crate::rate_limit::RateLimiterConfig;
 use crate::routes::configure_routes;
 use crate::services::frontend_package::{
     ensure_current_frontend_dir_in, frontend_package_env_is_configured,
@@ -64,6 +67,33 @@ fn is_api_path(path: &str) -> bool {
         || path.starts_with("/openai/")
         || path.starts_with("/anthropic/")
         || path.starts_with("/gemini/")
+}
+
+/// Standalone servers and embedded frontends share the same middleware order.
+/// Each caller registers its routes after any mode-specific middleware.
+pub(super) fn network_app(
+    state: &web::Data<AppState>,
+    limiter: &RateLimiterConfig<ClientIpKeyExtractor>,
+    apply_rate_limit: bool,
+    bind: &str,
+    port: u16,
+) -> App<
+    impl ServiceFactory<
+        ServiceRequest,
+        Config = (),
+        Response = ServiceResponse<impl MessageBody>,
+        Error = actix_web::Error,
+        InitError = (),
+    >,
+> {
+    let app = App::new()
+        .configure(configure_body_limits)
+        .app_data(state.clone());
+    wrap_governor_and_cors(app, limiter, apply_rate_limit, bind, port)
+        .wrap(build_security_headers())
+        .wrap(actix_web::middleware::from_fn(
+            crate::config::add_asset_cache_headers,
+        ))
 }
 
 pub(super) fn static_files(static_path: &Path) -> fs::Files {
@@ -506,33 +536,17 @@ async fn serve(
     };
     let tailscale_for_factory = tailscale.clone();
 
-    // Per-IP rate limiter for the network-exposed production server (#13). Built
-    // once and shared (Clone) across workers. It is wrapped so that a throttled
-    // request is rejected with 429 before any handler work runs.
+    // All workers must share a single per-IP budget.
     let rate_limiter = production_rate_limiter(require_password && static_dir.is_some());
-    let bind_for_cors = bind.to_string();
+    let bind_for_cors = bind.to_owned();
     let app_factory = move || {
-        // WRAP ORDER (#169 part 2, #428): Governor + CORS are applied together,
-        // in the fixed order enforced by the shared `wrap_governor_and_cors`
-        // helper (Governor inner, CORS outer) — see its doc comment in
-        // config.rs for why the order is load-bearing, and the
-        // `governor_*_cors_*` regression tests there, which exercise this SAME
-        // helper so a swap can no longer regress in only one call site.
-        let mut app = wrap_governor_and_cors(
-            App::new()
-                .configure(configure_body_limits)
-                .app_data(app_state.clone()),
+        let mut app = network_app(
+            &app_state,
             &rate_limiter,
             apply_rate_limit,
             &bind_for_cors,
             port,
         )
-        .wrap(build_security_headers())
-        // Immutable long-cache for hashed `/assets/*` (Docker / `serve -s`
-        // path, fronted by a proxy/CDN — same fix as the other factories).
-        .wrap(actix_web::middleware::from_fn(
-            crate::config::add_asset_cache_headers,
-        ))
         .wrap(actix_web::middleware::from_fn(restrict_ingress))
         .configure(configure_routes);
 
