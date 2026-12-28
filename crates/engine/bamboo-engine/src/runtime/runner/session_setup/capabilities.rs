@@ -90,6 +90,53 @@ pub(crate) async fn round_schemas(
     schemas
 }
 
+/// A conditional division of reading, never a claim that the user requested
+/// a team. A discoverable tool or a follow-up-only route is insufficient.
+pub(crate) fn input_ownership_advisory(
+    session: &Session,
+    config: &AgentLoopConfig,
+    eligible: &[ToolSchema],
+    wire: &[ToolSchema],
+    mode: CapabilityLoadingMode,
+) -> Option<String> {
+    let routes = RequestRoutes::new(session, config, eligible, wire, mode);
+    if routes.policy.role != SessionRole::Root
+        || config.run_budget.max_subagents == Some(0)
+        || routes.route("Read", None) != Callable
+        || routes.route("SubAgent", Some("chat")) != Callable
+    {
+        return None;
+    }
+    let schema = |name: &str| {
+        let mut tools = wire.iter().filter(|s| s.function.name == name);
+        let first = tools.next()?;
+        tools.next().is_none().then_some(&first.function.parameters)
+    };
+    let read = schema("Read")?;
+    let chat = schema("SubAgent")?;
+    if read.pointer("/properties/file_path/type")? != "string"
+        || read.get("required").is_some_and(|fields| {
+            fields
+                .as_array()
+                .is_none_or(|fields| fields.iter().any(|f| f != "file_path"))
+        })
+        || chat.pointer("/properties/message/type")? != "string"
+        || !chat
+            .pointer("/properties/intent/enum")?
+            .as_array()?
+            .iter()
+            .any(|i| i == "chat")
+        || chat.get("required").is_some_and(|fields| {
+            fields
+                .as_array()
+                .is_none_or(|fields| fields.iter().any(|f| f != "intent" && f != "message"))
+        })
+    {
+        return None;
+    }
+    Some("For clear, authorized splits requested by the user, let each owner read their inputs first. Follow user instructions. Keep necessary discovery, evidence checks and gap filling.".into())
+}
+
 /// A plain wait is useful only on the actual outgoing route. Unlike a
 /// discovery suggestion this example must be callable without another round.
 pub(crate) fn child_wait_advisory(
