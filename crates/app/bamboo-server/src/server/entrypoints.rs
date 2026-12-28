@@ -319,15 +319,11 @@ pub async fn run_with_bind_and_static_tls(
     static_dir: Option<PathBuf>,
     tls: Option<TlsConfig>,
 ) -> Result<(), String> {
-    run_with_static_options(
-        bamboo_home_dir,
-        port,
-        bind,
-        static_dir,
-        tls,
-        ServeOptions::default(),
-    )
-    .await
+    let mode = ServeMode::Standalone {
+        startup_password: None,
+        on_listening: None,
+    };
+    serve(bamboo_home_dir, port, bind, static_dir, tls, mode).await
 }
 
 /// Start the standalone CLI listener with its access-password input policy.
@@ -341,19 +337,11 @@ pub async fn run_with_startup_access_password(
     startup_password: StartupPassword,
     on_listening: Option<ServeReadyNotifier>,
 ) -> Result<(), String> {
-    run_with_static_options(
-        bamboo_home_dir,
-        port,
-        bind,
-        static_dir,
-        tls,
-        ServeOptions {
-            startup_password: Some(startup_password),
-            on_listening,
-            ..ServeOptions::default()
-        },
-    )
-    .await
+    let mode = ServeMode::Standalone {
+        startup_password: Some(startup_password),
+        on_listening,
+    };
+    serve(bamboo_home_dir, port, bind, static_dir, tls, mode).await
 }
 
 /// Explicit native UI channel for desktop hosts. This enables requests for
@@ -369,18 +357,8 @@ pub async fn run_with_native_scope_confirmation(
     if !is_loopback_bind(bind) {
         return Err("Native Supervisor confirmation requires a loopback desktop bind".into());
     }
-    run_with_static_options(
-        bamboo_home_dir,
-        port,
-        bind,
-        static_dir,
-        tls,
-        ServeOptions {
-            native_scope: true,
-            ..ServeOptions::default()
-        },
-    )
-    .await
+    let mode = ServeMode::Native;
+    serve(bamboo_home_dir, port, bind, static_dir, tls, mode).await
 }
 
 /// Desktop server with a private, per-process shutdown directory.
@@ -398,27 +376,23 @@ pub async fn run_with_managed_shutdown(
     }
     let shutdown = ManagedShutdown::new(shutdown_directory)
         .map_err(|error| format!("Cannot initialize managed Bamboo shutdown: {error}"))?;
-    run_with_static_options(
-        bamboo_home_dir,
-        port,
-        bind,
-        static_dir,
-        tls,
-        ServeOptions {
-            native_scope,
-            shutdown: Some(shutdown),
-            ..ServeOptions::default()
-        },
-    )
-    .await
+    let mode = ServeMode::Managed {
+        native_scope,
+        shutdown,
+    };
+    serve(bamboo_home_dir, port, bind, static_dir, tls, mode).await
 }
 
-#[derive(Default)]
-struct ServeOptions {
-    native_scope: bool,
-    shutdown: Option<ManagedShutdown>,
-    startup_password: Option<StartupPassword>,
-    on_listening: Option<ServeReadyNotifier>,
+enum ServeMode {
+    Standalone {
+        startup_password: Option<StartupPassword>,
+        on_listening: Option<ServeReadyNotifier>,
+    },
+    Native,
+    Managed {
+        native_scope: bool,
+        shutdown: ManagedShutdown,
+    },
 }
 
 /// Reports the scheme and bound addresses of a running standalone server.
@@ -435,20 +409,14 @@ pub enum StartupPassword {
     },
 }
 
-async fn run_with_static_options(
+async fn serve(
     bamboo_home_dir: PathBuf,
     port: u16,
     bind: &str,
     static_dir: Option<PathBuf>,
     tls: Option<TlsConfig>,
-    options: ServeOptions,
+    mut mode: ServeMode,
 ) -> Result<(), String> {
-    let ServeOptions {
-        native_scope,
-        shutdown,
-        startup_password,
-        on_listening,
-    } = options;
     info!("Starting unified server on {}:{}...", bind, port);
 
     // Loopback/desktop binds skip the limiter (see is_loopback_bind): the local
@@ -463,7 +431,7 @@ async fn run_with_static_options(
     let static_dir = resolve_runtime_static_dir(&bamboo_home_dir, static_dir)?;
     let rustls_cfg = tls.as_ref().map(build_rustls_config).transpose()?;
 
-    let app_state = if shutdown.is_some() {
+    let app_state = if matches!(mode, ServeMode::Managed { .. }) {
         AppState::new_for_managed_update(bamboo_home_dir.clone()).await
     } else {
         AppState::new(bamboo_home_dir.clone()).await
@@ -471,6 +439,13 @@ async fn run_with_static_options(
     .map_err(|e| format!("Failed to initialize app state: {e}"))?;
     let mut require_password = false;
     let mut password_update = None;
+    let (native_scope, startup_password) = match &mut mode {
+        ServeMode::Standalone {
+            startup_password, ..
+        } => (false, startup_password.take()),
+        ServeMode::Native => (true, None),
+        ServeMode::Managed { native_scope, .. } => (*native_scope, None),
+    };
     if let Some(startup) = startup_password {
         let password_configured = app_state
             .config
@@ -598,13 +573,16 @@ async fn run_with_static_options(
         .map(|access| TailscaleAccess::reconcile(access.clone(), app_state_for_shutdown.clone()));
     crate::handlers::agent::plugin::start_official_plugins(&app_state_for_shutdown).await;
     let mut committed_update = None;
-    let result = match (shutdown, on_listening) {
-        (Some(shutdown), _) => {
+    let result = match mode {
+        ServeMode::Managed { shutdown, .. } => {
             shutdown
                 .run(server, &app_state_for_shutdown, &mut committed_update)
                 .await
         }
-        (None, Some(notify)) => {
+        ServeMode::Standalone {
+            on_listening: Some(notify),
+            ..
+        } => {
             let mut server = server;
             // The first poll starts the Actix workers and accept loop. An
             // immediate startup error wins over the readiness notification.
@@ -617,7 +595,7 @@ async fn run_with_static_options(
                 },
             }
         }
-        (None, None) => server.await,
+        _ => server.await,
     };
     app_state_for_shutdown.personal_followups.stop();
     if let Some(reconcile) = reconcile {
