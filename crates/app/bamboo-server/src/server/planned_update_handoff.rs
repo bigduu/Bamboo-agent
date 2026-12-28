@@ -163,22 +163,30 @@ fn persist_immutable(directory: &Path, path: &Path, bytes: &[u8]) -> io::Result<
 }
 
 fn read_bounded(path: &Path, max_bytes: u64) -> io::Result<Vec<u8>> {
+    read_update_file(
+        path,
+        max_bytes,
+        "Invalid planned update record",
+        "Planned update handoff is too large",
+    )
+}
+
+pub(super) fn read_update_file(
+    path: &Path,
+    max_bytes: u64,
+    invalid: &'static str,
+    too_large: &'static str,
+) -> io::Result<Vec<u8>> {
     let metadata = fs::symlink_metadata(path)?;
     if !metadata.is_file() || metadata.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid planned update record",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, invalid));
     }
     let mut bytes = Vec::new();
     File::open(path)?
         .take(max_bytes + 1)
         .read_to_end(&mut bytes)?;
     if bytes.len() as u64 > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Planned update handoff is too large",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, too_large));
     }
     Ok(bytes)
 }

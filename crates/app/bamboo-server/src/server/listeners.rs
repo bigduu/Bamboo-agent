@@ -90,89 +90,51 @@ fn make_http_listener(address: std::net::SocketAddr) -> std::io::Result<TcpListe
     Ok(listener)
 }
 
-fn is_addr_in_use(err: &std::io::Error) -> bool {
-    err.kind() == std::io::ErrorKind::AddrInUse
-}
-
 pub(super) fn build_desktop_listeners(port: u16) -> Result<Vec<TcpListener>, String> {
     let v4_addr = format!("127.0.0.1:{port}");
     let v4 = try_make_listener(&v4_addr)
         .map_err(|e| format!("Failed to bind listener {v4_addr}: {e}"))?;
 
-    let v6_addr = format!("[::1]:{port}");
-    let v6 = match try_make_listener(&v6_addr) {
-        Ok(l) => Some(l),
-        Err(e) => {
-            warn!("IPv6 loopback bind skipped ({v6_addr}): {e}");
-            None
-        }
-    };
-
     let mut listeners = vec![v4];
-    if let Some(v6) = v6 {
-        listeners.push(v6);
+    let v6_addr = format!("[::1]:{port}");
+    match try_make_listener(&v6_addr) {
+        Ok(listener) => listeners.push(listener),
+        Err(e) => warn!("IPv6 loopback bind skipped ({v6_addr}): {e}"),
     }
 
     Ok(listeners)
 }
 
 pub(super) fn build_bind_listeners(bind: &str, port: u16) -> Result<Vec<TcpListener>, String> {
-    // Build listeners first so IPv6 is best-effort (never fatal when unsupported).
-    // - 127.0.0.1/localhost: add ::1 if available
-    // - 0.0.0.0: add [::] if available (and tolerate IPv4 AddrInUse when IPv6 binds dual-stack)
-    let mut listeners: Vec<TcpListener> = Vec::new();
-    let mut has_ipv6_any = false;
+    if matches!(bind, "127.0.0.1" | "localhost") {
+        return build_desktop_listeners(port);
+    }
 
-    if bind == "0.0.0.0" {
-        let v6_addr = format!("[::]:{port}");
-        match try_make_listener(&v6_addr) {
-            Ok(l) => {
-                has_ipv6_any = true;
-                listeners.push(l);
-            }
-            Err(e) => warn!("IPv6 any bind skipped ({v6_addr}): {e}"),
-        }
-
-        // IPv4 is still preferred for compatibility; tolerate AddrInUse when IPv6 bound dual-stack.
-        let v4_addr = format!("0.0.0.0:{port}");
-        match try_make_listener(&v4_addr) {
-            Ok(l) => listeners.push(l),
-            Err(e) => {
-                if has_ipv6_any && is_addr_in_use(&e) {
-                    warn!("IPv4 any bind skipped (already covered by IPv6 dual-stack?) ({v4_addr}): {e}");
-                } else {
-                    return Err(format!("Failed to bind listener {v4_addr}: {e}"));
-                }
-            }
-        }
-    } else if bind == "127.0.0.1" || bind == "localhost" {
-        let v4_addr = format!("127.0.0.1:{port}");
-        listeners.push(
-            try_make_listener(&v4_addr)
-                .map_err(|e| format!("Failed to bind listener {v4_addr}: {e}"))?,
-        );
-
-        let v6_addr = format!("[::1]:{port}");
-        match try_make_listener(&v6_addr) {
-            Ok(l) => listeners.push(l),
-            Err(e) => warn!("IPv6 loopback bind skipped ({v6_addr}): {e}"),
-        }
-    } else if bind.contains(':') {
-        // Treat as IPv6 literal.
-        let addr = if bind.starts_with('[') {
-            format!("{bind}:{port}")
-        } else {
+    if bind != "0.0.0.0" {
+        let addr = if bind.contains(':') && !bind.starts_with('[') {
             format!("[{bind}]:{port}")
+        } else {
+            format!("{bind}:{port}")
         };
-        listeners.push(
-            try_make_listener(&addr).map_err(|e| format!("Failed to bind listener {addr}: {e}"))?,
-        );
-    } else {
-        // IPv4 literal or hostname.
-        let addr = format!("{bind}:{port}");
-        listeners.push(
-            try_make_listener(&addr).map_err(|e| format!("Failed to bind listener {addr}: {e}"))?,
-        );
+        let listener =
+            try_make_listener(&addr).map_err(|e| format!("Failed to bind listener {addr}: {e}"))?;
+        return Ok(vec![listener]);
+    }
+
+    let mut listeners = Vec::new();
+    let v6_addr = format!("[::]:{port}");
+    match try_make_listener(&v6_addr) {
+        Ok(listener) => listeners.push(listener),
+        Err(e) => warn!("IPv6 any bind skipped ({v6_addr}): {e}"),
+    }
+
+    let v4_addr = format!("0.0.0.0:{port}");
+    match try_make_listener(&v4_addr) {
+        Ok(listener) => listeners.push(listener),
+        Err(e) if !listeners.is_empty() && e.kind() == std::io::ErrorKind::AddrInUse => {
+            warn!("IPv4 any bind skipped (already covered by IPv6 dual-stack?) ({v4_addr}): {e}");
+        }
+        Err(e) => return Err(format!("Failed to bind listener {v4_addr}: {e}")),
     }
 
     Ok(listeners)
@@ -207,15 +169,14 @@ mod tests {
 
     #[test]
     fn production_loopback_listeners_are_all_loopback() {
-        let listeners = build_bind_listeners("127.0.0.1", 0).expect("build loopback listeners");
-        assert!(!listeners.is_empty());
-        assert!(listeners.iter().all(|listener| listener
-            .local_addr()
-            .expect("listener address")
-            .ip()
-            .is_loopback()));
-        assert!(listeners
-            .iter()
-            .any(|listener| listener.local_addr().expect("listener address").is_ipv4()));
+        for bind in ["127.0.0.1", "localhost"] {
+            let listeners = build_bind_listeners(bind, 0).expect("build loopback listeners");
+            assert!(listeners[0].local_addr().unwrap().is_ipv4());
+            assert!(listeners.iter().all(|listener| listener
+                .local_addr()
+                .unwrap()
+                .ip()
+                .is_loopback()));
+        }
     }
 }
