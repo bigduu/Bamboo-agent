@@ -355,8 +355,9 @@ impl AppState {
 
         let provider_registry = load_provider_registry(&config, &bamboo_home_dir).await;
 
-        let boot_provider_handle_available = provider_registry.get_default().is_some();
-        let provider = provider_registry.get_default().unwrap_or_else(|| {
+        let default_provider = provider_registry.get_default();
+        let boot_provider_handle_available = default_provider.is_some();
+        let provider = default_provider.unwrap_or_else(|| {
             let default_provider_name = provider_registry.default_provider_name();
             let message = if config.has_provider_instances() {
                 format!(
