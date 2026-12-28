@@ -1,19 +1,6 @@
-//! Server error types and HTTP response handling
-//!
-//! This module provides a unified error handling system for the Actix-web server.
-//! All errors are converted to HTTP responses with appropriate status codes.
-//!
-//! # Error Types
-//!
-//! - `BadRequest`: Client errors (400)
-//! - `ToolNotFound`: Tool not available (404)
-//! - `ToolExecutionError`: Tool execution failed (400)
-//! - `ToolApprovalRequired`: Tool needs user approval (403)
-//! - `NotFound`: Resource not found (404)
-//! - `ProxyAuthRequired`: Proxy authentication needed (428)
-//! - `InternalError`: Server errors (500)
-//! - `StorageError`: File system errors (500)
-//! - `SerializationError`: JSON serialization errors (500)
+//! Native HTTP errors use a nested `error` object with a message, type and optional code.
+//! [`AppError`] selects the status and code for application failures. Handlers with
+//! extra response fields can embed [`error_value`] alongside those fields.
 
 use actix_web::{http::StatusCode, HttpResponse, ResponseError};
 use serde::Serialize;
