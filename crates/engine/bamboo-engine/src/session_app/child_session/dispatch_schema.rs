@@ -16,9 +16,9 @@ pub fn parameters() -> Value {
                 "type": "string",
                 "description": concat!(
                     "New untargeted chat only. Omit for worker (no builtin role is implicitly selected). ",
-                    "Match exact name in Project, Global, builtin in order. Invalid or duplicate names fail closed. ",
+                    "Exact name in Project, Global, builtin order. Invalid or duplicate names fail closed. ",
                     "Named local roles are leaves. explorer reads only, implementer edits, reviewer reviews independently. ",
-                    "Shell access depends on runtime policy. ",
+                    "Roles can use shell tools when permitted by the runtime. ",
                     "Profiles fix model, prompt and tool/read-only limits. Respect what the runtime exposes to the child.",
                 )
             },
@@ -34,7 +34,7 @@ pub fn description() -> &'static str {
     concat!(
         "Delegate bounded parallel or context-heavy work to durable children. ",
         "Prefer matching reusable_targets for follow-ups. ",
-        "For new children use default workers (omit role) for subprojects needing a team or handoffs. Use a fresh team_board key when authorized for handoffs. Use role=explorer for independent read-only investigation. Pass assigned paths directly without directory probes or board setup. ",
+        "For new children use default workers (omit role) for subprojects needing a team or handoffs (fresh team_board key when authorized). Use role=explorer for independent read-only investigation. Pass assigned paths directly without directory probes or board setup. ",
         "Ordinary Sessions handle simple work. Trusted Supervisors delegate all execution, keeping orchestration and necessary reads. ",
         "Supervisors lacking authorized workers report blockers without self-execution or unchanged retries. ",
         "Each child uses only tools and permissions exposed to it by the runtime. Explicitly authorize nested delegation within scope. ",

@@ -1732,6 +1732,7 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(role.contains("Named local roles are leaves"));
+        assert!(role.contains("Roles can use shell tools when permitted by the runtime"));
         assert!(description().contains("subprojects needing a team"));
         assert!(normalize(json!({"role":"explorer","target":"existing","message":"new"})).is_err());
     }
