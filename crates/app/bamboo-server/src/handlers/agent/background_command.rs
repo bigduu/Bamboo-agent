@@ -1,4 +1,5 @@
 //! Read the captured output for one committed command handoff.
+use crate::error::no_store_error;
 use actix_web::{http::header, http::StatusCode, web, HttpRequest, HttpResponse, ResponseError};
 use bamboo_domain::{
     is_matching_session_message, BackgroundExecOutputPreview, BackgroundExecStopReceipt, Session,
@@ -161,15 +162,6 @@ fn confirmed_stop(
         })
 }
 
-fn error(status: StatusCode, message: &str) -> HttpResponse {
-    let mut response = crate::error::json_error(status, message);
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
-    );
-    response
-}
-
 pub(crate) async fn handler(
     state: web::Data<AppState>,
     request: HttpRequest,
@@ -192,7 +184,7 @@ pub(crate) async fn handler(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<DateTime<Utc>>().ok());
     let Some(birth) = birth else {
-        return error(
+        return no_store_error(
             StatusCode::BAD_REQUEST,
             "An exact Session creation time is required",
         );
@@ -202,7 +194,7 @@ pub(crate) async fn handler(
         || !run_id.bytes().all(|b| b.is_ascii_graphic())
         || !uuid::Uuid::parse_str(&command_id).is_ok_and(|value| value.to_string() == command_id)
     {
-        return error(StatusCode::BAD_REQUEST, "Invalid run or command identity");
+        return no_store_error(StatusCode::BAD_REQUEST, "Invalid run or command identity");
     }
 
     // Keep the notice, completion and live owner scoped to one Session lifetime.
@@ -213,9 +205,9 @@ pub(crate) async fn handler(
         {
             session
         }
-        Ok(_) => return error(StatusCode::GONE, "The selected Session is unavailable"),
+        Ok(_) => return no_store_error(StatusCode::GONE, "The selected Session is unavailable"),
         Err(_) => {
-            return error(
+            return no_store_error(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Session could not be verified",
             )
@@ -231,7 +223,7 @@ pub(crate) async fn handler(
                 == Some(run_id.as_str())
         })
     else {
-        return error(
+        return no_store_error(
             StatusCode::GONE,
             "The selected command handoff is unavailable",
         );

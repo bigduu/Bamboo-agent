@@ -1,6 +1,7 @@
 use actix_web::{web, HttpResponse, Result};
 
 use crate::app_state::AppState;
+use crate::handlers::agent::sessions::session_not_found;
 use bamboo_agent_core::{Session, Storage};
 use bamboo_engine::auto_dream::{
     run_project_auto_dream_once_for_project_with_ledger, AutoDreamContext,
@@ -99,10 +100,7 @@ pub async fn clear_session(
     };
 
     if !cleared {
-        return Ok(HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Session not found"),
-            "session_id": session_id
-        })));
+        return Ok(session_not_found(&session_id));
     }
     let _ = state.browser.close(&session_id).await;
 
@@ -182,10 +180,7 @@ pub async fn run_project_dream(
 ) -> Result<HttpResponse> {
     let session_id = path.into_inner();
     let Some(session) = load_session_from_state_or_storage(&state, &session_id).await? else {
-        return Ok(HttpResponse::NotFound().json(serde_json::json!({
-            "error": crate::error::error_value("Session not found"),
-            "session_id": session_id
-        })));
+        return Ok(session_not_found(&session_id));
     };
 
     let project_id = match ProjectContextResolver::session_project_identity(&session) {
