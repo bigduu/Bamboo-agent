@@ -276,6 +276,11 @@ impl TaskProgressState {
         ApplyResult::Applied
     }
 
+    /// Traversal shows every row once, including orphaned and cyclic tasks.
+    pub(crate) fn item_count(&self) -> usize {
+        self.task_list.as_ref().map_or(0, |list| list.items.len())
+    }
+
     pub(crate) fn ordered_items(&self) -> Vec<(usize, &TaskItem)> {
         let Some(list) = &self.task_list else {
             return Vec::new();
@@ -519,6 +524,28 @@ mod tests {
         assert_eq!(task.description, "Task one");
         assert_eq!(task.depends_on, ["setup"]);
         assert_eq!(task.blockers[0].waiting_on.as_deref(), Some("setup"));
+    }
+
+    #[test]
+    fn navigation_count_matches_rendered_rows_with_malformed_parent_links() {
+        let mut progress = state();
+        assert_eq!(TaskProgressState::default().item_count(), 0);
+        for ids in [["a", "b", "c"], ["a", "a", "b"]] {
+            for mut links in 0..125 {
+                progress.task_list.as_mut().unwrap().items = ids
+                    .into_iter()
+                    .map(|id| {
+                        let mut row = item(id, TaskItemStatus::Pending);
+                        row.parent_id = [None, Some("a"), Some("b"), Some("c"), Some("missing")]
+                            [links % 5]
+                            .map(str::to_owned);
+                        links /= 5;
+                        row
+                    })
+                    .collect();
+                assert_eq!(progress.item_count(), progress.ordered_items().len());
+            }
+        }
     }
 
     #[test]

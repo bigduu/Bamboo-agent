@@ -46,7 +46,7 @@ mod chat_stream;
 mod child_stream;
 mod permission_results;
 mod picker_input;
-use picker_input::{picker_selection, FilterEdit};
+use picker_input::{navigation_delta, picker_selection, FilterEdit};
 mod question_results;
 mod session_browsing;
 mod session_results;
@@ -1395,10 +1395,37 @@ pub(crate) struct SchedulePromptEdit {
     pub(crate) error: Option<String>,
 }
 
-pub(crate) enum ScheduleRunsContent {
+pub(crate) type ScheduleRunsContent = ScheduleRows<ScheduleRunView>;
+pub(crate) type ScheduleSessionsContent = ScheduleRows<SessionSummary>;
+
+pub(crate) enum ScheduleRows<T> {
     Loading,
-    Loaded(Vec<ScheduleRunView>),
+    Loaded(Vec<T>),
     Failed(String),
+}
+
+impl<T> ScheduleRows<T> {
+    fn get(&self, index: usize) -> Option<&T> {
+        match self {
+            Self::Loaded(rows) => rows.get(index),
+            _ => None,
+        }
+    }
+
+    fn navigate(&self, action: Option<ActionId>, page: usize, selected: &mut usize) -> bool {
+        let Some(distance) = navigation_delta(action, page as isize) else {
+            return false;
+        };
+        let Self::Loaded(rows) = self else {
+            return false;
+        };
+        let next = selected
+            .saturating_add_signed(distance)
+            .min(rows.len().saturating_sub(1));
+        let changed = next != *selected;
+        *selected = next;
+        changed
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1438,10 +1465,7 @@ impl ScheduleRunsPane {
     }
 
     fn selected_run(&self) -> Option<&ScheduleRunView> {
-        match &self.content {
-            ScheduleRunsContent::Loaded(runs) => runs.get(self.selected),
-            _ => None,
-        }
+        self.content.get(self.selected)
     }
 
     pub(crate) fn selected_session_id(&self) -> Option<&str> {
@@ -1537,21 +1561,6 @@ impl ScheduleRunsPane {
         };
         self.cancellations.insert(run_id, next);
     }
-
-    fn move_selection(&mut self, distance: isize) {
-        if let ScheduleRunsContent::Loaded(runs) = &self.content {
-            self.selected = self
-                .selected
-                .saturating_add_signed(distance)
-                .min(runs.len().saturating_sub(1));
-        }
-    }
-}
-
-pub(crate) enum ScheduleSessionsContent {
-    Loading,
-    Loaded(Vec<SessionSummary>),
-    Failed(String),
 }
 
 pub(crate) struct ScheduleSessionsPane {
@@ -1578,19 +1587,7 @@ impl ScheduleSessionsPane {
     }
 
     pub(crate) fn selected_session(&self) -> Option<&SessionSummary> {
-        match &self.content {
-            ScheduleSessionsContent::Loaded(sessions) => sessions.get(self.selected),
-            _ => None,
-        }
-    }
-
-    fn move_selection(&mut self, distance: isize) {
-        if let ScheduleSessionsContent::Loaded(sessions) = &self.content {
-            self.selected = self
-                .selected
-                .saturating_add_signed(distance)
-                .min(sessions.len().saturating_sub(1));
-        }
+        self.content.get(self.selected)
     }
 }
 
@@ -6487,10 +6484,8 @@ impl App {
                             Err(error) => pane.refresh_error = Some(error),
                         }
                     } else if matches!(pane.content, ScheduleRunsContent::Loading) {
-                        pane.content = match result {
-                            Ok(runs) => ScheduleRunsContent::Loaded(runs),
-                            Err(error) => ScheduleRunsContent::Failed(error),
-                        };
+                        pane.content =
+                            result.map_or_else(ScheduleRows::Failed, ScheduleRows::Loaded);
                     }
                     if !self.schedule_run_session_is_opening() {
                         self.cancel_schedule_run_session_open();
@@ -6525,10 +6520,7 @@ impl App {
                         && matches!(pane.content, ScheduleSessionsContent::Loading)
                 }) {
                     self.schedule_sessions_task = None;
-                    pane.content = match result {
-                        Ok(sessions) => ScheduleSessionsContent::Loaded(sessions),
-                        Err(error) => ScheduleSessionsContent::Failed(error),
-                    };
+                    pane.content = result.map_or_else(ScheduleRows::Failed, ScheduleRows::Loaded);
                 }
             }
             AppEvent::ActionDone {
@@ -7636,6 +7628,10 @@ impl App {
             || picker.rows_per_page.get(),
             |preview| preview.rows_per_page.get(),
         ) as isize;
+        if let Some(distance) = navigation_delta(action, page) {
+            picker.move_vertical(distance);
+            return;
+        }
         match action {
             Some(ActionId::Cancel) => {
                 if picker.preview.take().is_none() {
@@ -7647,10 +7643,6 @@ impl App {
                     picker.preview = Some(FenceSourcePreview::new(&entry.source));
                 }
             }
-            Some(ActionId::NavigateUp) => picker.move_vertical(-1),
-            Some(ActionId::NavigateDown) => picker.move_vertical(1),
-            Some(ActionId::PageUp) => picker.move_vertical(-page),
-            Some(ActionId::PageDown) => picker.move_vertical(page),
             Some(ActionId::PanLeft | ActionId::PanRight) => {
                 if let Some(preview) = &picker.preview {
                     let columns = if action == Some(ActionId::PanLeft) {
@@ -13349,35 +13341,23 @@ impl App {
         let Some(pane) = self.schedule_runs.as_mut() else {
             return;
         };
-        let page = pane.rows_per_page.get() as isize;
-        let selected = pane.selected;
         match action {
             Some(ActionId::Cancel) => {
                 self.cancel_schedule_run_session_open();
                 self.schedule_runs = None;
-                return;
             }
-            Some(ActionId::Activate) => {
-                self.open_schedule_run_session();
-                return;
+            Some(ActionId::Activate) => self.open_schedule_run_session(),
+            Some(ActionId::CancelScheduledRun) => self.request_schedule_run_cancel(),
+            Some(ActionId::Refresh) => self.refresh_schedule_runs(),
+            _ => {
+                if pane
+                    .content
+                    .navigate(action, pane.rows_per_page.get(), &mut pane.selected)
+                {
+                    pane.session_open_error = None;
+                    self.cancel_schedule_run_session_open();
+                }
             }
-            Some(ActionId::CancelScheduledRun) => {
-                self.request_schedule_run_cancel();
-                return;
-            }
-            Some(ActionId::Refresh) => {
-                self.refresh_schedule_runs();
-                return;
-            }
-            Some(ActionId::NavigateUp) => pane.move_selection(-1),
-            Some(ActionId::NavigateDown) => pane.move_selection(1),
-            Some(ActionId::PageUp) => pane.move_selection(-page),
-            Some(ActionId::PageDown) => pane.move_selection(page),
-            _ => {}
-        }
-        if pane.selected != selected {
-            pane.session_open_error = None;
-            self.cancel_schedule_run_session_open();
         }
     }
 
@@ -13462,26 +13442,19 @@ impl App {
         let Some(pane) = self.schedule_sessions.as_mut() else {
             return;
         };
-        let page = pane.rows_per_page.get() as isize;
-        let selected = pane.selected;
         match action {
-            Some(ActionId::Cancel) => {
-                self.close_schedule_sessions();
-                return;
+            Some(ActionId::Cancel) => self.close_schedule_sessions(),
+            Some(ActionId::Activate) => self.open_selected_schedule_session(),
+
+            _ => {
+                if pane
+                    .content
+                    .navigate(action, pane.rows_per_page.get(), &mut pane.selected)
+                {
+                    pane.session_open_error = None;
+                    self.cancel_schedule_session_list_open();
+                }
             }
-            Some(ActionId::Activate) => {
-                self.open_selected_schedule_session();
-                return;
-            }
-            Some(ActionId::NavigateUp) => pane.move_selection(-1),
-            Some(ActionId::NavigateDown) => pane.move_selection(1),
-            Some(ActionId::PageUp) => pane.move_selection(-page),
-            Some(ActionId::PageDown) => pane.move_selection(page),
-            _ => {}
-        }
-        if pane.selected != selected {
-            pane.session_open_error = None;
-            self.cancel_schedule_session_list_open();
         }
     }
 
@@ -14344,71 +14317,39 @@ impl App {
 
     fn handle_task_plan_key(&mut self, key: KeyEvent) {
         let action = self.resolve_context_action(ActionContext::TaskPlan, key);
-        let item_count = self.chat.task_progress.ordered_items().len();
+        if action == Some(ActionId::Refresh) {
+            if let Some(session_id) = self.chat.session_id.clone() {
+                self.refresh_task_plan_snapshot(session_id);
+            }
+            return;
+        }
+        if action == Some(ActionId::Cancel) {
+            return self.close_task_plan();
+        }
+        let Some(overlay) = self.task_plan.as_mut() else {
+            return;
+        };
+        let count = self.chat.task_progress.item_count();
         match action {
-            Some(ActionId::NavigateUp) => {
-                if let Some(overlay) = self.task_plan.as_mut() {
-                    if overlay.pane == TaskPlanPane::Tasks {
-                        overlay.move_selection(-1, item_count);
-                    } else {
-                        overlay.detail_scroll = overlay.detail_scroll.saturating_sub(1);
-                    }
-                }
-            }
-            Some(ActionId::NavigateDown) => {
-                if let Some(overlay) = self.task_plan.as_mut() {
-                    if overlay.pane == TaskPlanPane::Tasks {
-                        overlay.move_selection(1, item_count);
-                    } else {
-                        overlay.detail_scroll = overlay.detail_scroll.saturating_add(1);
-                    }
-                }
-            }
-            Some(ActionId::PageUp) => {
-                if let Some(overlay) = self.task_plan.as_mut() {
-                    if overlay.pane == TaskPlanPane::Tasks {
-                        overlay.move_selection(-8, item_count);
-                    } else {
-                        overlay.detail_scroll = overlay.detail_scroll.saturating_sub(8);
-                    }
-                }
-            }
-            Some(ActionId::PageDown) => {
-                if let Some(overlay) = self.task_plan.as_mut() {
-                    if overlay.pane == TaskPlanPane::Tasks {
-                        overlay.move_selection(8, item_count);
-                    } else {
-                        overlay.detail_scroll = overlay.detail_scroll.saturating_add(8);
-                    }
-                }
-            }
             Some(ActionId::JumpFirst) => {
-                if let Some(overlay) = self.task_plan.as_mut() {
-                    overlay.selected = 0;
-                    overlay.detail_scroll = 0;
+                overlay.selected = 0;
+                overlay.detail_scroll = 0;
+            }
+            Some(ActionId::JumpLast) if overlay.pane == TaskPlanPane::Tasks => {
+                overlay.selected = count.saturating_sub(1)
+            }
+            Some(ActionId::JumpLast) => overlay.detail_scroll = usize::MAX / 2,
+            Some(ActionId::ToggleInspectorPane) => overlay.toggle_pane(),
+            _ => {
+                let Some(delta) = navigation_delta(action, 8) else {
+                    return;
+                };
+                if overlay.pane == TaskPlanPane::Tasks {
+                    overlay.move_selection(delta, count);
+                } else {
+                    overlay.detail_scroll = overlay.detail_scroll.saturating_add_signed(delta);
                 }
             }
-            Some(ActionId::JumpLast) => {
-                if let Some(overlay) = self.task_plan.as_mut() {
-                    if overlay.pane == TaskPlanPane::Tasks {
-                        overlay.selected = item_count.saturating_sub(1);
-                    } else {
-                        overlay.detail_scroll = usize::MAX / 2;
-                    }
-                }
-            }
-            Some(ActionId::ToggleInspectorPane) => {
-                if let Some(overlay) = self.task_plan.as_mut() {
-                    overlay.toggle_pane();
-                }
-            }
-            Some(ActionId::Refresh) => {
-                if let Some(session_id) = self.chat.session_id.clone() {
-                    self.refresh_task_plan_snapshot(session_id);
-                }
-            }
-            Some(ActionId::Cancel) => self.close_task_plan(),
-            _ => {}
         }
     }
 
@@ -14638,51 +14579,25 @@ impl App {
     fn handle_subagent_tree_key(&mut self, key: KeyEvent) {
         let action = self.resolve_context_action(ActionContext::SubagentTree, key);
         match action {
-            Some(ActionId::NavigateUp) => {
-                if let Some(tree) = self.subagent_tree.as_mut() {
-                    tree.move_selection(-1);
-                }
-            }
-            Some(ActionId::NavigateDown) => {
-                if let Some(tree) = self.subagent_tree.as_mut() {
-                    tree.move_selection(1);
-                }
-            }
-            Some(ActionId::PageUp) => {
-                if let Some(tree) = self.subagent_tree.as_mut() {
-                    tree.move_selection(-8);
-                }
-            }
-            Some(ActionId::PageDown) => {
-                if let Some(tree) = self.subagent_tree.as_mut() {
-                    tree.move_selection(8);
-                }
-            }
-            Some(ActionId::JumpFirst) => {
-                if let Some(tree) = self.subagent_tree.as_mut() {
-                    tree.select_first();
-                }
-            }
-            Some(ActionId::JumpLast) => {
-                if let Some(tree) = self.subagent_tree.as_mut() {
-                    tree.select_last();
-                }
-            }
-            Some(ActionId::ExpandTreeNode) => {
-                if let Some(tree) = self.subagent_tree.as_mut() {
-                    tree.expand_or_descend();
-                }
-            }
-            Some(ActionId::CollapseTreeNode) => {
-                if let Some(tree) = self.subagent_tree.as_mut() {
-                    tree.collapse_or_ascend();
-                }
-            }
-            Some(ActionId::Activate) => self.open_selected_subagent_session(),
-            Some(ActionId::OpenPendingRequest) => self.open_selected_subagent_pending(),
-            Some(ActionId::Refresh) => self.reload_subagent_tree(),
-            Some(ActionId::Cancel) => self.close_subagent_tree(),
+            Some(ActionId::Activate) => return self.open_selected_subagent_session(),
+            Some(ActionId::OpenPendingRequest) => return self.open_selected_subagent_pending(),
+            Some(ActionId::Refresh) => return self.reload_subagent_tree(),
+            Some(ActionId::Cancel) => return self.close_subagent_tree(),
             _ => {}
+        }
+        let Some(tree) = self.subagent_tree.as_mut() else {
+            return;
+        };
+        match action {
+            Some(ActionId::JumpFirst) => tree.select_first(),
+            Some(ActionId::JumpLast) => tree.select_last(),
+            Some(ActionId::ExpandTreeNode) => tree.expand_or_descend(),
+            Some(ActionId::CollapseTreeNode) => tree.collapse_or_ascend(),
+            _ => {
+                if let Some(distance) = navigation_delta(action, 8) {
+                    tree.move_selection(distance);
+                }
+            }
         }
     }
 

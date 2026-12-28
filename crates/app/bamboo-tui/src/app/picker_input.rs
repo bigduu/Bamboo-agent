@@ -49,3 +49,13 @@ pub(super) fn picker_selection(
         _ => return None,
     })
 }
+
+pub(super) fn navigation_delta(action: Option<ActionId>, page: isize) -> Option<isize> {
+    match action? {
+        ActionId::NavigateUp => Some(-1),
+        ActionId::NavigateDown => Some(1),
+        ActionId::PageUp => Some(-page),
+        ActionId::PageDown => Some(page),
+        _ => None,
+    }
+}
