@@ -315,15 +315,24 @@ pub(super) async fn resume(
                 continue;
             }
             RootReplay::Retry => {
-                if let Err(error) = state
+                let dispatched = match state
                     .child_completion_coordinator
                     .resume_planned_update_root(root)
                     .await
                 {
-                    tracing::warn!(session_id = %root.session_id, %error, "Planned update session recovery remains pending");
-                }
+                    Ok(dispatched) => dispatched,
+                    Err(error) => {
+                        tracing::warn!(session_id = %root.session_id, %error, "Planned update session recovery remains pending");
+                        false
+                    }
+                };
                 if matches!(observe_root(state, root).await, RootReplay::Advanced) {
-                    report.resumed += 1;
+                    if dispatched {
+                        report.resumed += 1;
+                    } else {
+                        // A legacy Manager handoff can finish without a model turn.
+                        report.advanced += 1;
+                    }
                     continue;
                 }
             }

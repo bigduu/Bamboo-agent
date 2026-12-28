@@ -157,6 +157,31 @@ impl ProjectAdmission {
     }
 }
 
+// The control plane omits messages. A suspended Root may already have
+// cleared its typed wait and persisted only a hidden resume message. An
+// accepted permission can similarly leave a pending execution handoff.
+fn has_unfinished_manager_turn(manager: &Session) -> bool {
+    use bamboo_engine::session_app::respond::{
+        PERMISSION_REEXECUTE_GENERATION_METADATA_KEY, PERMISSION_REEXECUTE_METADATA_KEY,
+    };
+    use bamboo_orchestration::managed_session::project_worker::progress::pending_input;
+
+    manager.has_runtime_wait()
+        || manager.is_parked_for_planned_update()
+        || matches!(
+            manager.last_run_status().as_deref(),
+            Some("running" | "pending" | "suspended" | "awaiting_response")
+        )
+        || pending_input(manager).is_some()
+        || [
+            bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY,
+            PERMISSION_REEXECUTE_METADATA_KEY,
+            PERMISSION_REEXECUTE_GENERATION_METADATA_KEY,
+        ]
+        .iter()
+        .any(|key| manager.metadata.contains_key(*key))
+}
+
 impl TicketApplication {
     /// Install closed gates before attaching any activation spawner. Only
     /// inspect manifests here. Existing Manager control planes are checked
@@ -238,9 +263,7 @@ impl TicketApplication {
             manager.id == id
                 && manager.created_at == binding.created_at
                 && manager.project_id_meta().as_deref() == Some(project.as_str())
-                && !manager.has_runtime_wait()
-                && !manager.is_parked_for_planned_update()
-                && manager.last_run_status().as_deref() != Some("running")
+                && !has_unfinished_manager_turn(manager)
                 && bamboo_orchestration::delivery_targets::pending(manager).is_empty()
                 && bamboo_orchestration::managed_session::project_worker::watch::current(manager)
                     .iter()
@@ -2205,6 +2228,86 @@ mod tests {
             );
             assert!(!app.project_activity(&project).await.unwrap().scan_enabled);
         }
+        state.shutdown().await;
+    }
+
+    #[test]
+    fn unfinished_manager_status_and_permission_handoffs_never_prove_idle() {
+        let mut manager = Session::new("manager-turn", "test");
+        for status in ["running", "pending", "suspended", "awaiting_response"] {
+            manager.set_last_run_status(status);
+            assert!(has_unfinished_manager_turn(&manager), "{status}");
+        }
+        manager.set_last_run_status("completed");
+        assert!(!has_unfinished_manager_turn(&manager));
+        for key in [
+            bamboo_domain::ONCE_RESPONSE_HANDOFF_KEY,
+            bamboo_engine::session_app::respond::PERMISSION_REEXECUTE_METADATA_KEY,
+            bamboo_engine::session_app::respond::PERMISSION_REEXECUTE_GENERATION_METADATA_KEY,
+        ] {
+            manager.metadata.insert(key.into(), "pending".into());
+            assert!(has_unfinished_manager_turn(&manager), "{key}");
+            manager.metadata.remove(key);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_suspended_manager_with_no_typed_wait_stays_cold_after_restart() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let state = Box::pin(activity_host(&root)).await;
+        let project = state
+            .project_store
+            .create("Deferred resume", None)
+            .unwrap()
+            .id;
+        state
+            .tickets
+            .project_scan_control(&project, Some(Action::Enable))
+            .await
+            .unwrap();
+        state
+            .tickets
+            .project_scan_control(&project, Some(Action::Disable))
+            .await
+            .unwrap();
+        let id = state
+            .project_store
+            .get(&project)
+            .unwrap()
+            .project_manager
+            .unwrap()
+            .session_id
+            .to_string();
+        state.shutdown().await;
+        let mut manager = state.storage.load_session(&id).await.unwrap().unwrap();
+        let mut resume = bamboo_agent_core::Message::user("Child result ready");
+        resume.metadata = Some(serde_json::json!({
+            "hidden_from_ui": true,
+            "runtime_kind": "child_completion_resume"
+        }));
+        manager.add_message(resume);
+        manager.set_last_run_status("suspended");
+        assert!(!manager.has_runtime_wait());
+        state.storage.save_session(&manager).await.unwrap();
+        drop(state);
+
+        let state = Box::pin(activity_host(&root)).await;
+        assert_eq!(
+            state.tickets.project_activity(&project).await.unwrap(),
+            ProjectActivity {
+                paused: true,
+                needs_resume: true,
+                scan_enabled: false,
+            }
+        );
+        assert!(!state.tickets.project_admission.manager_allowed(&manager));
+        state
+            .tickets
+            .resume_project_activity(&project)
+            .await
+            .unwrap();
+        assert!(state.tickets.project_admission.manager_allowed(&manager));
         state.shutdown().await;
     }
 

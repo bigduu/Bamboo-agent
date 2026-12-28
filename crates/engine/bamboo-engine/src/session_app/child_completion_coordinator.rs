@@ -1453,6 +1453,12 @@ impl ChildCompletionCoordinator {
         }
     }
 
+    /// Check project permission only for automatic loop occurrences. Owner
+    /// actions also share the reservation and binding helpers below.
+    pub fn allows_paced_loop_turn(&self, session: &Session) -> bool {
+        self.project_activity_hold(session).is_none()
+    }
+
     /// Bind the reserved turn's actual Root writer and logical lifetime before
     /// accepting a prompt that must never be forwarded to a later owner.
     pub async fn prepare_paced_loop_turn(
@@ -1494,7 +1500,8 @@ impl ChildCompletionCoordinator {
     }
 
     /// Publish and hand off this exact reserved turn. Success records Inbox
-    /// admission and dispatch only. Runtime events report the final outcome.
+    /// admission and dispatch only. A false result guarantees no publication
+    /// when project activity stopped during preparation.
     pub async fn dispatch_paced_loop_turn(
         &self,
         mut reservation: SessionExecutionReservation,
@@ -1504,7 +1511,7 @@ impl ChildCompletionCoordinator {
         occurrence: u64,
         system_guidance: Option<String>,
         adaptive_wakeup: bool,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<bool> {
         let writer = reservation
             .root_actor_writer()
             .ok_or_else(|| std::io::Error::other("scheduled turn has no bound Root writer"))?;
@@ -1545,6 +1552,9 @@ impl ChildCompletionCoordinator {
         let config_snapshot = self.config.read().await.clone();
         let config = self.build_resume_config(&session, &config_snapshot);
         let event_sender = ResumeExecutionPort::get_or_create_event_sender(self, &session.id).await;
+        if !self.allows_paced_loop_turn(&session) {
+            return Ok(false);
+        }
         let receipt = inbox
             .deliver_paced_loop_for_run(&envelope, &writer, router.clone())
             .await
@@ -1565,7 +1575,7 @@ impl ChildCompletionCoordinator {
             });
             coordinator.spawn_resume_with_origin(request, origin).await;
         });
-        Ok(())
+        Ok(true)
     }
 
     /// Resume the exact Goal startup checkpoint under a newly fenced Root.
@@ -1634,9 +1644,6 @@ impl ChildCompletionCoordinator {
                 .load_session(&root.session_id)
                 .await?
                 .and_then(|saved| {
-                    if self.project_activity_hold(&saved).is_some() {
-                        return None;
-                    }
                     let resumed =
                         crate::runtime::planned_update::prepare_resuming_session(root, &saved)?;
                     Some((saved, resumed))
@@ -1646,17 +1653,23 @@ impl ChildCompletionCoordinator {
             reservation.abandon().await;
             return Ok(false);
         };
-        let config = self.config.read().await.clone();
-        let provider =
-            resolve_provider_routing_key(&config, &root.model.provider, &self.provider_registry);
-        if !provider.is_ok_and(|provider| provider == root.model.provider)
-            || self.provider_router.route_with_origin(&root.model).is_err()
-        {
-            drop(guard);
-            reservation.abandon().await;
-            return Err(std::io::Error::other(
-                "The saved update model is unavailable",
-            ));
+        let manager = saved.is_project_manager_session();
+        if !manager {
+            let config = self.config.read().await.clone();
+            let provider = resolve_provider_routing_key(
+                &config,
+                &root.model.provider,
+                &self.provider_registry,
+            );
+            if !provider.is_ok_and(|provider| provider == root.model.provider)
+                || self.provider_router.route_with_origin(&root.model).is_err()
+            {
+                drop(guard);
+                reservation.abandon().await;
+                return Err(std::io::Error::other(
+                    "The saved update model is unavailable",
+                ));
+            }
         }
         if let Err(error) = self
             .prepare_root_continuation(&mut reservation, &saved, Some(&root.fence))
@@ -1667,6 +1680,13 @@ impl ChildCompletionCoordinator {
             return Err(error);
         }
         drop(guard);
+        if manager {
+            // A desktop update receipt authorizes resolving its old checkpoint,
+            // never a new Project Manager turn (even after project resume).
+            let result = reservation.cancel_parked_manager_turn(resumed).await;
+            reservation.abandon().await;
+            return result.map(|()| false);
+        }
         self.dispatch_bound_root_continuation(resumed, reservation)
             .await?;
         Ok(true)

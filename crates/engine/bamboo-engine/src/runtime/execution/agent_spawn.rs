@@ -325,6 +325,47 @@ impl SessionExecutionReservation {
         self.execution_persistence.clone()
     }
 
+    /// Older Hosts parked Project Managers alongside ordinary Roots. Retire
+    /// that exact handoff under its successor writer so a user can continue
+    /// the interrupted transcript, without entering the agent loop. The
+    /// caller still closes this reservation with the normal Cancelled finish.
+    pub(crate) async fn cancel_parked_manager_turn(
+        &mut self,
+        mut session: Session,
+    ) -> io::Result<()> {
+        let invalid = || io::Error::other("Missing bound Project Manager update checkpoint");
+        let writer = self.execution_persistence().ok_or_else(invalid)?;
+        let actor = self.root_actor.as_mut().ok_or_else(invalid)?;
+        let expected = actor.planned_update_startup.take().ok_or_else(invalid)?;
+        if !expected.is_project_manager_session()
+            || !session.is_project_manager_session()
+            || self.cancel_token.is_cancelled()
+        {
+            return Err(invalid());
+        }
+        writer
+            .save_bound_startup_session(&mut session, &expected)
+            .await?;
+        if self.cancel_token.is_cancelled() {
+            return Err(invalid());
+        }
+        // Just like a resumed Root, advance the exact startup fence once.
+        // Neither a startup projection nor a cancelled reservation alone
+        // constitutes completion. The final Main write supplies that proof.
+        actor
+            .binding
+            .directory
+            .checkpoint_activation(&actor.binding.owner.fence, chrono::Utc::now(), 0)
+            .await
+            .map_err(io::Error::other)?;
+        session.set_last_run_status("cancelled");
+        session.set_last_run_error(
+            "Project Manager stopped for an update. Resume the interrupted turn to continue.",
+        );
+        session.synchronize_terminal_runtime_status();
+        writer.save_finalized_runtime_session(&mut session).await
+    }
+
     /// Commit a fresh hidden Goal on this bound Root. The private digest
     /// accompanies this reservation only, even if the HTTP response is lost.
     pub async fn checkpoint_goal_kickoff(
