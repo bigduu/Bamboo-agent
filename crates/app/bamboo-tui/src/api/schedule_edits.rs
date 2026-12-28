@@ -100,12 +100,12 @@ impl Edit {
                 anyhow::bail!("Schedule no longer exists")
             }
             (StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED, _) => {
-                let feature = match self {
+                let edit_label = match self {
                     Self::Interval => "the interval",
                     Self::Cron => "a Cron expression",
                     _ => &subject,
                 };
-                anyhow::bail!("Editing {feature} requires a newer Host");
+                anyhow::bail!("Editing {edit_label} requires a newer Host");
             }
             (StatusCode::CONFLICT, Some("schedule_trigger_changed")) => match self {
                 Self::Interval => anyhow::bail!("Schedule is no longer an Interval schedule"),
