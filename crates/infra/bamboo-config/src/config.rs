@@ -2102,42 +2102,7 @@ pub struct ConfigValues {
 
 impl Default for ConfigValues {
     fn default() -> Self {
-        Self {
-            http_proxy: String::new(),
-            https_proxy: String::new(),
-            proxy_auth: None,
-            proxy_auth_encrypted: None,
-            proxy_auth_credential_ref: None,
-            headless_auth: false,
-            run_budget: RunBudgetConfig::default(),
-            stream_timeout: StreamTimeoutConfig::default(),
-            llm_retry: None,
-            context_management: ContextManagementConfig::default(),
-            cluster_fabric: crate::cluster_fabric::ClusterFabricConfig::default(),
-            provider: default_provider(),
-            provider_instances: HashMap::new(),
-            default_provider_instance: None,
-            server: ServerConfig::default(),
-            keyword_masking: KeywordMaskingConfig::default(),
-            anthropic_model_mapping: AnthropicModelMapping::default(),
-            gemini_model_mapping: GeminiModelMapping::default(),
-            patrol_model: None,
-            hooks: HooksConfig::default(),
-            lifecycle_hooks: LifecycleHooksConfig::default(),
-            tools: ToolsConfig::default(),
-            skills: SkillsConfig::default(),
-            env_vars: Vec::new(),
-            default_work_area: None,
-            worktrees: WorktreeSettings::default(),
-            access_control: None,
-            features: FeatureFlags::default(),
-            defaults: None,
-            mcp: bamboo_domain::mcp_config::McpConfig::default(),
-            notifications: NotificationsConfig::default(),
-            connect: ConnectConfig::default(),
-            plugin_trust: PluginTrustConfig::default(),
-            extra: BTreeMap::new(),
-        }
+        ConfigRoot::default().into()
     }
 }
 
@@ -2317,192 +2282,74 @@ define_counted_struct! {
     count pub PERSISTED_ROOT_FIELD_COUNT;
 }
 
-impl From<ConfigValues> for ConfigRoot {
-    fn from(values: ConfigValues) -> Self {
-        // Deliberately exhaustive: adding a runtime compatibility field must
-        // update its persisted section mapping or this conversion stops compiling.
-        let ConfigValues {
-            http_proxy,
-            https_proxy,
-            proxy_auth,
-            proxy_auth_encrypted,
-            proxy_auth_credential_ref,
-            headless_auth,
-            provider,
-            defaults,
-            provider_instances,
-            default_provider_instance,
-            server,
-            keyword_masking,
-            anthropic_model_mapping,
-            gemini_model_mapping,
-            patrol_model,
-            hooks,
-            lifecycle_hooks,
-            tools,
-            skills,
-            env_vars,
-            default_work_area,
-            worktrees,
-            access_control,
-            features,
-            run_budget,
-            stream_timeout,
-            llm_retry,
-            context_management,
-            cluster_fabric,
-            mcp,
-            notifications,
-            connect,
-            plugin_trust,
-            extra,
-        } = values;
-
-        Self {
-            network: NetworkConfigSection {
-                http_proxy,
-                https_proxy,
-                proxy_auth,
-                proxy_auth_encrypted,
-                proxy_auth_credential_ref,
-                headless_auth,
-                server,
-            },
-            provider_routing: ProviderRoutingConfigSection {
-                provider,
-                defaults,
-                provider_instances,
-                default_provider_instance,
-            },
-            model_behavior: ModelBehaviorConfigSection {
-                keyword_masking,
-                anthropic_model_mapping,
-                gemini_model_mapping,
-                patrol_model,
-                hooks,
-                lifecycle_hooks,
-            },
-            tooling: ToolingConfigSection { tools, skills, mcp },
-            workspace: WorkspaceConfigSection {
-                env_vars,
-                default_work_area,
-                worktrees,
-                access_control,
-            },
-            execution: ExecutionConfigSection {
-                features,
-                run_budget,
-                stream_timeout,
-                llm_retry,
-                context_management,
-                cluster_fabric,
-            },
-            integrations: IntegrationConfigSection {
-                notifications,
-                connect,
-            },
-            plugin_security: PluginSecurityConfigSection { plugin_trust },
-            extra,
+// Keep both conversions exhaustive. Adding a field to either representation
+// requires naming its owning section here. The serde attributes and field
+// order remain on the concrete structs above.
+macro_rules! map_root_sections {
+    ($($name:ident: $section:ident { $($field:ident),+ $(,)? }),+ $(,)?) => {
+        impl From<ConfigValues> for ConfigRoot {
+            fn from(values: ConfigValues) -> Self {
+                let ConfigValues { $($($field,)+)+ extra } = values;
+                Self {
+                    $($name: $section { $($field),+ },)+
+                    extra,
+                }
+            }
         }
-    }
+
+        impl From<ConfigRoot> for ConfigValues {
+            fn from(root: ConfigRoot) -> Self {
+                let ConfigRoot {
+                    $($name: $section { $($field),+ },)+
+                    extra,
+                } = root;
+                Self { $($($field,)+)+ extra }
+            }
+        }
+    };
 }
 
-impl From<ConfigRoot> for ConfigValues {
-    fn from(root: ConfigRoot) -> Self {
-        // Keep every root and section destructure exhaustive so a newly added
-        // persisted field cannot be silently omitted from the runtime view.
-        let ConfigRoot {
-            network,
-            provider_routing,
-            model_behavior,
-            tooling,
-            workspace,
-            execution,
-            integrations,
-            plugin_security,
-            extra,
-        } = root;
-        let NetworkConfigSection {
-            http_proxy,
-            https_proxy,
-            proxy_auth,
-            proxy_auth_encrypted,
-            proxy_auth_credential_ref,
-            headless_auth,
-            server,
-        } = network;
-        let ProviderRoutingConfigSection {
-            provider,
-            defaults,
-            provider_instances,
-            default_provider_instance,
-        } = provider_routing;
-        let ModelBehaviorConfigSection {
-            keyword_masking,
-            anthropic_model_mapping,
-            gemini_model_mapping,
-            patrol_model,
-            hooks,
-            lifecycle_hooks,
-        } = model_behavior;
-        let ToolingConfigSection { tools, skills, mcp } = tooling;
-        let WorkspaceConfigSection {
-            env_vars,
-            default_work_area,
-            worktrees,
-            access_control,
-        } = workspace;
-        let ExecutionConfigSection {
-            features,
-            run_budget,
-            stream_timeout,
-            llm_retry,
-            context_management,
-            cluster_fabric,
-        } = execution;
-        let IntegrationConfigSection {
-            notifications,
-            connect,
-        } = integrations;
-        let PluginSecurityConfigSection { plugin_trust } = plugin_security;
-
-        Self {
-            http_proxy,
-            https_proxy,
-            proxy_auth,
-            proxy_auth_encrypted,
-            proxy_auth_credential_ref,
-            headless_auth,
-            provider,
-            defaults,
-            provider_instances,
-            default_provider_instance,
-            server,
-            keyword_masking,
-            anthropic_model_mapping,
-            gemini_model_mapping,
-            patrol_model,
-            hooks,
-            lifecycle_hooks,
-            tools,
-            skills,
-            env_vars,
-            default_work_area,
-            worktrees,
-            access_control,
-            features,
-            run_budget,
-            stream_timeout,
-            llm_retry,
-            context_management,
-            cluster_fabric,
-            mcp,
-            notifications,
-            connect,
-            plugin_trust,
-            extra,
-        }
-    }
+map_root_sections! {
+    network: NetworkConfigSection {
+        http_proxy,
+        https_proxy,
+        proxy_auth,
+        proxy_auth_encrypted,
+        proxy_auth_credential_ref,
+        headless_auth,
+        server,
+    },
+    provider_routing: ProviderRoutingConfigSection {
+        provider,
+        defaults,
+        provider_instances,
+        default_provider_instance,
+    },
+    model_behavior: ModelBehaviorConfigSection {
+        keyword_masking,
+        anthropic_model_mapping,
+        gemini_model_mapping,
+        patrol_model,
+        hooks,
+        lifecycle_hooks,
+    },
+    tooling: ToolingConfigSection { tools, skills, mcp },
+    workspace: WorkspaceConfigSection {
+        env_vars,
+        default_work_area,
+        worktrees,
+        access_control,
+    },
+    execution: ExecutionConfigSection {
+        features,
+        run_budget,
+        stream_timeout,
+        llm_retry,
+        context_management,
+        cluster_fabric,
+    },
+    integrations: IntegrationConfigSection { notifications, connect },
+    plugin_security: PluginSecurityConfigSection { plugin_trust },
 }
 
 /// Serialize the root-only durable document.
@@ -5038,42 +4885,7 @@ impl Config {
     /// Create a default configuration without loading from file
     fn create_default() -> Self {
         Self::from_parts(
-            ConfigValues {
-                http_proxy: String::new(),
-                https_proxy: String::new(),
-                proxy_auth: None,
-                proxy_auth_encrypted: None,
-                proxy_auth_credential_ref: None,
-                headless_auth: false,
-                run_budget: RunBudgetConfig::default(),
-                stream_timeout: StreamTimeoutConfig::default(),
-                llm_retry: None,
-                context_management: ContextManagementConfig::default(),
-                cluster_fabric: crate::cluster_fabric::ClusterFabricConfig::default(),
-                provider: default_provider(),
-                provider_instances: HashMap::new(),
-                default_provider_instance: None,
-                server: ServerConfig::default(),
-                keyword_masking: KeywordMaskingConfig::default(),
-                anthropic_model_mapping: AnthropicModelMapping::default(),
-                gemini_model_mapping: GeminiModelMapping::default(),
-                patrol_model: None,
-                hooks: HooksConfig::default(),
-                lifecycle_hooks: LifecycleHooksConfig::default(),
-                tools: ToolsConfig::default(),
-                skills: SkillsConfig::default(),
-                env_vars: Vec::new(),
-                default_work_area: None,
-                worktrees: WorktreeSettings::default(),
-                access_control: None,
-                features: FeatureFlags::default(),
-                defaults: None,
-                mcp: bamboo_domain::mcp_config::McpConfig::default(),
-                notifications: NotificationsConfig::default(),
-                connect: ConnectConfig::default(),
-                plugin_trust: PluginTrustConfig::default(),
-                extra: BTreeMap::new(),
-            },
+            ConfigValues::default(),
             None,
             SubagentsConfig::default(),
             ProviderConfigs::default(),
