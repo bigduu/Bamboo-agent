@@ -848,6 +848,12 @@ mod tests {
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))
         );
 
+        let invalid = test::TestRequest::get()
+            .peer_addr(peer)
+            .insert_header(("x-forwarded-for", "1.1.1.1, invalid, 2.2.2.2"))
+            .to_srv_request();
+        assert_eq!(ke.extract(&invalid).unwrap(), peer.ip());
+
         // No XFF at all → peer IP.
         let none = test::TestRequest::get().peer_addr(peer).to_srv_request();
         assert_eq!(
