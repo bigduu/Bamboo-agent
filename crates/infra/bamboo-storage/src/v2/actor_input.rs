@@ -1,6 +1,6 @@
 //! Explicit Main-only input checkpoint. No admission/release/ACK or cache caller.
 use super::actor_transcript::{
-    appended_array, decode, encoded, object, regular_bytes, splice, Source,
+    appended_array, decode, encoded, object, regular_bytes, splice, CheckpointRead, Source,
 };
 use super::*;
 use crate::FileSessionInbox;
@@ -308,50 +308,32 @@ impl SessionStoreV2 {
         inbox: FileSessionInbox,
         request: ActorInputCheckpoint,
     ) -> Result<ActorInputCheckpointResult> {
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let writer = self
-            .acquire_session_maintenance_lock(&request.fence.actor_id)
+        let CheckpointRead {
+            guards,
+            directory,
+            kind,
+            root,
+            source,
+            ancestors,
+        } = self
+            .read_checkpoint::<ActorInputCheckpointError>(
+                &request.fence.actor_id,
+                |_, _| Ok(()),
+                |source| {
+                    source
+                        .require_conversation_generation(&request.expected_conversation_generation)
+                        .map_err(Into::into)
+                },
+                |source| {
+                    if admission(&source.side).is_some() {
+                        return Err(ActorInputCheckpointError::Unsupported);
+                    }
+                    Ok(())
+                },
+            )
             .await?;
-        let guards = Arc::new(ActorInputGuards {
-            _guards: DefaultWriterGuards::shared(lifecycle, task, writer),
-        });
-        let (rel, _) = self
-            .actor_authority_location(&request.fence.actor_id)
-            .await?;
-        let directory = self.abs_path_from_rel(&rel);
-        let (kind, root) = Self::copy_source_identity_from_rel(&request.fence.actor_id, &rel)?;
-        let source_dir = directory.clone();
-        let source_id = request.fence.actor_id.clone();
-        let source_root = root.clone();
         let home = self.sessions_dir.clone();
-        let read_home = home.clone();
-        let (source, ancestors) = Self::default_writer_job(&guards._guards, move || {
-            Ok((|| -> Result<_> {
-                let source = Source::read(&source_dir, &source_id, kind, &source_root)?;
-                let ancestors = actor_checkpoint_lineage::capture(&read_home, &source.entry.actor)?;
-                Ok((source, ancestors))
-            })())
-        })
-        .await??;
-        source.require_conversation_generation(&request.expected_conversation_generation)?;
-        let lineage = self.validate_actor_lineage(&source.entry.actor).await?;
-        actor_checkpoint_lineage::validate_recorded_observations(
-            &source.entry.actor.ancestor_observations,
-            &lineage,
-        )?;
-        if admission(&source.side).is_some() {
-            return Err(ActorInputCheckpointError::Unsupported);
-        }
-        if !self.session_lifetime_is_live(&source.main).await? {
-            return Err(ActorDirectoryError::InvalidIdentity.into());
-        }
-        self.validate_root_tool_authority_overlay(
-            &request.fence.actor_id,
-            &source.main,
-            Some(&source.side),
-        )
-        .await?;
+        let guards = Arc::new(ActorInputGuards { _guards: guards });
         let (inbox_dir, filesystem) = inbox
             .actor_input_filesystem(&request.fence.actor_id, guards)
             .await?;
@@ -738,45 +720,26 @@ impl SessionStoreV2 {
         mode: UnownedClaimWrite,
     ) -> Result<Session> {
         let started = Instant::now();
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let writer = self
-            .acquire_session_maintenance_lock(&request.fence.actor_id)
+        let CheckpointRead {
+            guards,
+            directory,
+            kind,
+            root,
+            source,
+            ancestors,
+        } = self
+            .read_checkpoint::<ActorInputCheckpointError>(
+                &request.fence.actor_id,
+                |_, _| Ok(()),
+                |source| {
+                    source
+                        .require_conversation_generation(&request.expected_conversation_generation)
+                        .map_err(Into::into)
+                },
+                |_| Ok(()),
+            )
             .await?;
-        let guards = DefaultWriterGuards::shared(lifecycle, task, writer);
-        let (rel, _) = self
-            .actor_authority_location(&request.fence.actor_id)
-            .await?;
-        let directory = self.abs_path_from_rel(&rel);
-        let (kind, root) = Self::copy_source_identity_from_rel(&request.fence.actor_id, &rel)?;
-        let source_dir = directory.clone();
-        let source_id = request.fence.actor_id.clone();
-        let source_root = root.clone();
         let home = self.sessions_dir.clone();
-        let read_home = home.clone();
-        let (source, ancestors) = Self::default_writer_job(&guards, move || {
-            Ok((|| -> Result<_> {
-                let source = Source::read(&source_dir, &source_id, kind, &source_root)?;
-                let ancestors = actor_checkpoint_lineage::capture(&read_home, &source.entry.actor)?;
-                Ok((source, ancestors))
-            })())
-        })
-        .await??;
-        source.require_conversation_generation(&request.expected_conversation_generation)?;
-        let lineage = self.validate_actor_lineage(&source.entry.actor).await?;
-        actor_checkpoint_lineage::validate_recorded_observations(
-            &source.entry.actor.ancestor_observations,
-            &lineage,
-        )?;
-        if !self.session_lifetime_is_live(&source.main).await? {
-            return Err(ActorDirectoryError::InvalidIdentity.into());
-        }
-        self.validate_root_tool_authority_overlay(
-            &request.fence.actor_id,
-            &source.main,
-            Some(&source.side),
-        )
-        .await?;
         let claim_guard = inbox
             .lock_unowned_actor_claims(&request.fence.actor_id)
             .await?;

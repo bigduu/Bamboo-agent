@@ -1,5 +1,5 @@
 //! Opt-in existing-ledger representation commit, not provider context authority.
-use super::actor_transcript::{object, splice, Source};
+use super::actor_transcript::{object, splice, CheckpointRead, Source};
 use super::*;
 use bamboo_domain::session::provider_transcript::{
     ProviderFamily, ProviderProtocol, ProviderTranscriptAuthor, ProviderTranscriptItem,
@@ -454,43 +454,28 @@ impl SessionStoreV2 {
         &self,
         request: ActorModelContextCheckpoint,
     ) -> Result<ActorModelContextOutcome> {
-        let lifecycle = self.lock_session_lifecycle_shared().await?;
-        let task = self.lock_runtime_task_sidecar_shared().await?;
-        let writer = self
-            .acquire_session_maintenance_lock(&request.fence.actor_id)
+        let CheckpointRead {
+            guards,
+            directory,
+            kind,
+            root,
+            source: original,
+            ancestors: ancestor_bytes,
+        } = self
+            .read_checkpoint::<Error>(
+                &request.fence.actor_id,
+                preflight,
+                |source| {
+                    request
+                        .expected
+                        .check_conversation_generation(&source.main)
+                        .map_err(|_| Error::SnapshotConflict)
+                },
+                |_| Ok(()),
+            )
             .await?;
-        let guards = DefaultWriterGuards::shared(lifecycle, task, writer);
-        let (rel, _) = self
-            .actor_authority_location(&request.fence.actor_id)
-            .await?;
-        let directory = self.abs_path_from_rel(&rel);
-        let (kind, root) = Self::copy_source_identity_from_rel(&request.fence.actor_id, &rel)?;
-        let id = request.fence.actor_id.clone();
-        let (read_dir, read_id, read_root) = (directory.clone(), id.clone(), root.clone());
         let home = self.sessions_dir.clone();
-        let read_home = home.clone();
-        let (original, ancestor_bytes) = Self::default_writer_job(&guards, move || {
-            Ok((|| -> Result<_> {
-                let source = source(&read_dir, &read_id, kind, &read_root)?;
-                let bytes = actor_checkpoint_lineage::capture(&read_home, &source.entry.actor)?;
-                Ok((source, bytes))
-            })())
-        })
-        .await??;
-        request
-            .expected
-            .check_conversation_generation(&original.main)
-            .map_err(|_| Error::SnapshotConflict)?;
-        let lineage = self.validate_actor_lineage(&original.entry.actor).await?;
-        actor_checkpoint_lineage::validate_recorded_observations(
-            &original.entry.actor.ancestor_observations,
-            &lineage,
-        )?;
-        if !self.session_lifetime_is_live(&original.main).await? {
-            return Err(ActorDirectoryError::InvalidIdentity.into());
-        }
-        self.validate_root_tool_authority_overlay(&id, &original.main, Some(&original.side))
-            .await?;
+        let id = request.fence.actor_id.clone();
         running(&original, &request.fence)?;
         let (current, encoded, already) = validate_request(&request, &original)?;
         let (original, output) = if already {

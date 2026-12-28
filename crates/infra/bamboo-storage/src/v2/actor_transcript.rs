@@ -645,50 +645,96 @@ fn patched_main(
     Ok((output, retention))
 }
 
+pub(super) struct CheckpointRead {
+    pub(super) guards: Arc<DefaultWriterGuards>,
+    pub(super) directory: PathBuf,
+    pub(super) kind: SessionKind,
+    pub(super) root: String,
+    pub(super) source: Source,
+    pub(super) ancestors: actor_checkpoint_lineage::Witness,
+}
+
 impl SessionStoreV2 {
-    /// V2-only, caller opt-in append. Rejection never initializes or repairs
-    /// authority. Success confirms the physical main replacement and readback.
-    /// An unconfirmed outcome must be reloaded, never automatically replayed.
-    pub async fn append_actor_transcript(&self, request: ActorTranscriptAppend) -> Result<Session> {
+    // Keep the writer guards across the blocking read and return them to the
+    // writer. IO and directory errors must retain the caller's error variants.
+    pub(super) async fn read_checkpoint<E>(
+        &self,
+        id: &str,
+        preflight: fn(&str, &[u8]) -> Result<()>,
+        check_generation: impl FnOnce(&Source) -> std::result::Result<(), E>,
+        check_identity: impl FnOnce(&Source) -> std::result::Result<(), E>,
+    ) -> std::result::Result<CheckpointRead, E>
+    where
+        E: From<io::Error> + From<ActorDirectoryError> + From<ActorTranscriptAppendError>,
+    {
         let lifecycle = self.lock_session_lifecycle_shared().await?;
         let task = self.lock_runtime_task_sidecar_shared().await?;
-        let writer = self
-            .acquire_session_maintenance_lock(&request.fence.actor_id)
-            .await?;
+        let writer = self.acquire_session_maintenance_lock(id).await?;
         let guards = DefaultWriterGuards::shared(lifecycle, task, writer);
-        let (rel, _) = self
-            .actor_authority_location(&request.fence.actor_id)
-            .await?;
+        let (rel, _) = self.actor_authority_location(id).await?;
         let directory = self.abs_path_from_rel(&rel);
-        let (kind, root) = Self::copy_source_identity_from_rel(&request.fence.actor_id, &rel)?;
-        let id = request.fence.actor_id.clone();
-        let source_dir = directory.clone();
-        let source_id = id.clone();
-        let source_root = root.clone();
+        let (kind, root) = Self::copy_source_identity_from_rel(id, &rel)?;
         let home = self.sessions_dir.clone();
-        let read_home = home.clone();
-        let (source, ancestors) = Self::default_writer_job(&guards, move || {
+        let read_id = id.to_owned();
+        let (directory, root, source, ancestors) = Self::default_writer_job(&guards, move || {
             Ok((|| -> Result<_> {
-                let source = Source::read(&source_dir, &source_id, kind, &source_root)?;
-                let ancestors = actor_checkpoint_lineage::capture(&read_home, &source.entry.actor)?;
-                Ok((source, ancestors))
+                let source = Source::read_checked(&directory, &read_id, kind, &root, preflight)?;
+                let ancestors = actor_checkpoint_lineage::capture(&home, &source.entry.actor)?;
+                Ok((directory, root, source, ancestors))
             })())
         })
         .await??;
-        source.require_conversation_generation(&request.expected_conversation_generation)?;
+        check_generation(&source)?;
         let lineage = self.validate_actor_lineage(&source.entry.actor).await?;
         actor_checkpoint_lineage::validate_recorded_observations(
             &source.entry.actor.ancestor_observations,
             &lineage,
         )?;
-        if source.main.created_at != request.expected_created_at {
-            return Err(ActorDirectoryError::InvalidIdentity.into());
-        }
+        check_identity(&source)?;
         if !self.session_lifetime_is_live(&source.main).await? {
             return Err(ActorDirectoryError::InvalidIdentity.into());
         }
-        self.validate_root_tool_authority_overlay(&id, &source.main, Some(&source.side))
+        self.validate_root_tool_authority_overlay(id, &source.main, Some(&source.side))
             .await?;
+        Ok(CheckpointRead {
+            guards,
+            directory,
+            kind,
+            root,
+            source,
+            ancestors,
+        })
+    }
+
+    /// V2-only, caller opt-in append. Rejection never initializes or repairs
+    /// authority. Success confirms the physical main replacement and readback.
+    /// An unconfirmed outcome must be reloaded, never automatically replayed.
+    pub async fn append_actor_transcript(&self, request: ActorTranscriptAppend) -> Result<Session> {
+        let CheckpointRead {
+            guards,
+            directory,
+            kind,
+            root,
+            source,
+            ancestors,
+        } = self
+            .read_checkpoint::<ActorTranscriptAppendError>(
+                &request.fence.actor_id,
+                |_, _| Ok(()),
+                |source| {
+                    source
+                        .require_conversation_generation(&request.expected_conversation_generation)
+                },
+                |source| {
+                    if source.main.created_at != request.expected_created_at {
+                        return Err(ActorDirectoryError::InvalidIdentity.into());
+                    }
+                    Ok(())
+                },
+            )
+            .await?;
+        let home = self.sessions_dir.clone();
+        let id = request.fence.actor_id.clone();
         actor_directory::current_live(&source.entry, &request.fence, Utc::now())?;
         let mut candidate = validate_suffix(&request, &source.main)?;
         let (output, retention) = patched_main(
