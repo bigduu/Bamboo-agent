@@ -4,7 +4,7 @@ use actix_server::Server;
 use actix_web::web;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -396,23 +396,12 @@ impl UpdateProtocol<'_> {
 }
 
 fn read_command(path: &Path) -> io::Result<UpdateCommand> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.is_file() || metadata.len() > COMMAND_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Invalid desktop update command",
-        ));
-    }
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(COMMAND_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > COMMAND_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Desktop update command is too large",
-        ));
-    }
+    let bytes = planned_update_handoff::read_update_file(
+        path,
+        COMMAND_BYTES,
+        "Invalid desktop update command",
+        "Desktop update command is too large",
+    )?;
     let request: UpdateCommand = serde_json::from_slice(&bytes)?;
     if request.version != UPDATE_VERSION || request.request_id.is_nil() || request.sequence == 0 {
         return Err(io::Error::new(
