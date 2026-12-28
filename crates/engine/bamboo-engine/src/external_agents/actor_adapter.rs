@@ -7807,6 +7807,15 @@ async fn ensure_active_nested_wait(
     {
         return Ok(true);
     }
+    // A peer can commit another Child while the wait writer settles the
+    // original batch. Refresh membership on this uncommon cleared-wait path
+    // before using any individual terminal status to allow completion.
+    store
+        .refresh_session_list_snapshot()
+        .await
+        .map_err(|error| {
+            AgentError::LLM(format!("nested child membership refresh failed: {error}"))
+        })?;
     let statuses = store
         .list_child_run_statuses(child_id)
         .await

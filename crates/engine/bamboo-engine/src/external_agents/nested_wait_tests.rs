@@ -8,7 +8,7 @@ mod nested_wait_tests {
     struct HostWait<'a> {
         store: &'a SessionStoreV2,
         caller: &'a Session,
-        launch_sibling: bool,
+        sibling_store: Option<&'a SessionStoreV2>,
     }
 
     #[async_trait]
@@ -45,9 +45,9 @@ mod nested_wait_tests {
                 .await
                 .unwrap();
             assert_eq!(count, 0, "the peer cancelled this reservation");
-            if self.launch_sibling {
+            if let Some(writer) = self.sibling_store {
                 let live = Session::new_child_of("late", self.caller, "model", "new work");
-                self.store.save_session(&live).await.unwrap();
+                writer.save_session(&live).await.unwrap();
             }
             Ok(ToolOutcome::Completed(ToolResult::text(
                 true,
@@ -56,8 +56,29 @@ mod nested_wait_tests {
         }
     }
 
+    #[derive(Clone, Copy)]
+    enum Sibling {
+        None,
+        Host,
+        Peer,
+    }
+
     #[tokio::test]
-    async fn retry_accepts_peer_cancelled_reservation_but_not_unwaited_work() {
+    async fn retry_accepts_peer_cancelled_reservation() {
+        check_wait(Sibling::None).await;
+    }
+
+    #[tokio::test]
+    async fn retry_preserves_a_new_local_child() {
+        check_wait(Sibling::Host).await;
+    }
+
+    #[tokio::test]
+    async fn retry_preserves_a_new_peer_child() {
+        check_wait(Sibling::Peer).await;
+    }
+
+    async fn check_wait(sibling: Sibling) {
         let home = tempfile::tempdir().unwrap();
         let host = Arc::new(SessionStoreV2::new(home.path().into()).await.unwrap());
         let root = Session::new("root", "model");
@@ -112,29 +133,32 @@ mod nested_wait_tests {
             created_at: child.created_at,
             spawn_depth: child.spawn_depth,
         };
-        for launch_sibling in [false, true] {
-            let result = ensure_active_nested_wait(
-                &HostWait {
-                    store: &host,
-                    caller: &child,
-                    launch_sibling,
-                },
-                &host,
-                &binding,
-                "retry",
-                &child.id,
-                &root.id,
-                &child,
-                &creation,
-                None,
-            )
-            .await;
-            if launch_sibling {
-                assert!(matches!(result, Err(AgentError::LLM(reason))
+        let sibling_store = match sibling {
+            Sibling::None => None,
+            Sibling::Host => Some(host.as_ref()),
+            Sibling::Peer => Some(&peer),
+        };
+        let result = ensure_active_nested_wait(
+            &HostWait {
+                store: &host,
+                caller: &child,
+                sibling_store,
+            },
+            &host,
+            &binding,
+            "retry",
+            &child.id,
+            &root.id,
+            &child,
+            &creation,
+            None,
+        )
+        .await;
+        if sibling_store.is_some() {
+            assert!(matches!(result, Err(AgentError::LLM(reason))
                     if reason == "nested child remains active without a durable parent wait"));
-            } else {
-                assert!(!result.unwrap(), "the retry has no work left to wait for");
-            }
+        } else {
+            assert!(!result.unwrap(), "the retry has no work left to wait for");
         }
     }
 }
