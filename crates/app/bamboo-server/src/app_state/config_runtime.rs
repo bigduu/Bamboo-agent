@@ -382,6 +382,9 @@ pub struct ConfigWatcherRuntime {
     apply_task: Option<tokio::task::JoinHandle<()>>,
 }
 
+mod watcher;
+
+#[derive(Default)]
 struct ConfigPathChanges {
     paths: Vec<PathBuf>,
     initial_mcp_revision: Option<u64>,
@@ -765,15 +768,9 @@ impl ConfigWatcherRuntime {
             Ok(watcher) => watcher,
             Err(error) => {
                 tracing::warn!(error = %error, "live configuration watcher could not start");
-                {
-                    let mut value = provider_health
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    value.status = SectionStatus::Degraded;
-                    value.last_error = Some("configuration watcher unavailable".to_string());
-                }
-                {
-                    let mut value = mcp_health
+
+                for health in [&provider_health, &mcp_health] {
+                    let mut value = health
                         .write()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
                     value.status = SectionStatus::Degraded;
@@ -798,8 +795,7 @@ impl ConfigWatcherRuntime {
         let startup_legacy_root = config_facade
             .as_ref()
             .and_then(|facade| facade.take_startup_legacy_root_reconciliation());
-        let (changes_tx, mut changes_rx) =
-            tokio::sync::mpsc::unbounded_channel::<ConfigPathChanges>();
+        let (changes_tx, changes_rx) = tokio::sync::mpsc::unbounded_channel::<ConfigPathChanges>();
         let initial_changes = changes_tx.clone();
         let worker_stop = stop.clone();
         let watcher_task = std::thread::spawn(move || {
@@ -807,13 +803,7 @@ impl ConfigWatcherRuntime {
                 match watcher.recv_timeout(Duration::from_millis(250)) {
                     Ok(paths) => {
                         if changes_tx
-                            .send(ConfigPathChanges {
-                                paths,
-                                initial_mcp_revision: None,
-                                startup_legacy_root: None,
-                                startup_recoveries: BTreeMap::new(),
-                                legacy_root_retry_attempt: 0,
-                            })
+                            .send(ConfigPathChanges::from_paths(paths))
                             .is_err()
                         {
                             break;
@@ -825,897 +815,27 @@ impl ConfigWatcherRuntime {
             }
         });
 
-        // A sidecar may already exist before the server starts. Queue it through
-        // the exact same candidate/runtime transaction as later filesystem
-        // events; parse-only initial health must never be mistaken for a
-        // published runtime snapshot.
-        let initial_mcp_path = data_dir.join("mcp.json");
-        let mut initial_paths = Vec::new();
-        let initial_mcp_revision = if initial_mcp_path.exists() {
-            initial_paths.push(initial_mcp_path);
-            Some(
-                config_facade
-                    .as_ref()
-                    .map(|facade| facade.registry().mcp.snapshot().revision)
-                    .unwrap_or_else(|| {
-                        mcp_health
-                            .read()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .revision
-                    }),
-            )
-        } else {
-            None
-        };
-        let rejected = bamboo_config::legacy_root_rejected_sections(&data_dir);
-        let startup_recoveries = match (config_facade.as_ref(), rejected.as_ref()) {
-            (Some(facade), Ok(rejected)) => {
-                durable_invalid_recoveries(&account_sink, facade, rejected)
-            }
-            _ => BTreeMap::new(),
-        };
-        if let (Some(facade), Ok(rejected)) = (config_facade.as_ref(), rejected.as_ref()) {
-            if let Ok(health) = facade.registry().health() {
-                initial_paths.extend(
-                    health
-                        .into_iter()
-                        .filter(|health| {
-                            health.status != SectionStatus::Healthy
-                                && !rejected.contains(&health.section)
-                        })
-                        .map(|health| data_dir.join(health.section.descriptor().file_name)),
-                );
-            }
-        }
-        initial_paths.extend(
-            startup_recoveries
-                .keys()
-                .map(|id| data_dir.join(id.descriptor().file_name)),
-        );
-        // Every modular watcher start performs one catch-up pass. This is the
-        // recovery seam for crashes after a canonical outbox/rejection update
-        // but before its runtime or account-feed publication. The pass is
-        // content-deduped and does not make config.json authoritative again.
-        let legacy_root_needs_reconciliation = config_facade.is_some();
-        if legacy_root_needs_reconciliation {
-            initial_paths.push(data_dir.join("config.json"));
-        }
-        if !initial_paths.is_empty() {
-            let _ = initial_changes.send(ConfigPathChanges {
-                paths: initial_paths,
-                initial_mcp_revision,
-                startup_legacy_root,
-                startup_recoveries,
-                legacy_root_retry_attempt: 0,
-            });
-        }
-
-        let apply_provider_health = provider_health.clone();
-        let apply_mcp_health = mcp_health.clone();
-        let dependent_context = ConfigRuntimeEffectContext {
-            app_data_dir: data_dir.clone(),
-            config_facade: config_facade.clone(),
-            provider_registry: provider_registry.clone(),
-            provider: provider.clone(),
-            mcp_manager: mcp_manager.clone(),
-            account_sink: account_sink.clone(),
+        let effects = ConfigRuntimeEffectContext {
+            app_data_dir: data_dir,
+            config_facade,
+            provider_registry,
+            provider,
+            mcp_manager,
+            account_sink,
             config_live_health: provider_health.clone(),
             mcp_config_live_health: mcp_health.clone(),
-            config_application: config_application.clone(),
+            config_application,
         };
-        let catchup_changes = initial_changes.clone();
-        let apply_task = tokio::spawn(async move {
-            let mut reported_root_runtime_failures = BTreeSet::<(SectionId, u64)>::new();
-            while let Some(mut changes) = changes_rx.recv().await {
-                let mut watched_sections = config_facade
-                    .as_ref()
-                    .map(|_| {
-                        changes
-                            .paths
-                            .iter()
-                            .filter_map(|path| {
-                                path.file_name()
-                                    .and_then(|name| name.to_str())
-                                    .and_then(SectionId::from_file_name)
-                            })
-                            .collect::<BTreeSet<_>>()
-                    })
-                    .unwrap_or_default();
-                let direct_watched_sections = watched_sections.clone();
-                let legacy_root_watched = config_facade.is_some()
-                    && changes.paths.iter().any(|path| {
-                        matches!(
-                            path.file_name().and_then(|name| name.to_str()),
-                            Some(
-                                "config.json"
-                                    | "config.json.bak"
-                                    | "config.json.bak.1"
-                                    | "config.json.bak.2"
-                            )
-                        )
-                    });
-                let mut provider_watched = changes.paths.iter().any(|path| {
-                    path.file_name().and_then(|name| name.to_str()) == Some("providers.json")
-                });
-                let mut mcp_watched = changes.paths.iter().any(|path| {
-                    path.file_name().and_then(|name| name.to_str()) == Some("mcp.json")
-                });
-                if !provider_watched
-                    && !mcp_watched
-                    && watched_sections.is_empty()
-                    && !legacy_root_watched
-                {
-                    continue;
-                }
-
-                #[cfg(test)]
-                let _initial_mcp_apply_completion = changes
-                    .initial_mcp_revision
-                    .map(|_| begin_initial_mcp_apply_test_hook(&data_dir));
-
-                // Serialize candidate construction and publication with config
-                // writers. Otherwise a slow provider build could later publish
-                // a clone taken before an unrelated API update and clobber it.
-                let _io = config_io_lock.lock().await;
-                let mut synthetic_root_events = BTreeMap::<SectionId, ConfigSectionEvent>::new();
-                let mut pending_root_publications =
-                    BTreeMap::<SectionId, ConfigSectionEvent>::new();
-                let startup_root_batch = changes.startup_legacy_root.is_some();
-                let mut requeue_legacy_root = false;
-                let mut retry_legacy_root_publication = false;
-                let mut canonical_root_rejections = BTreeSet::new();
-                if legacy_root_watched {
-                    let reconciliation = match changes.startup_legacy_root.take() {
-                        Some(outcome) => Ok(Some(outcome)),
-                        None => {
-                            let reconcile_facade = config_facade
-                                .as_ref()
-                                .expect("legacy root watching requires a facade")
-                                .clone();
-                            tokio::task::spawn_blocking(move || {
-                                reconcile_facade.reconcile_reappeared_legacy_root()
-                            })
-                            .await
-                            .map_err(|_| {
-                                ConfigStoreError::Validation(
-                                    "legacy root reconciliation task failed".to_string(),
-                                )
-                            })
-                            .and_then(|result| result)
-                        }
-                    };
-                    match reconciliation {
-                        Ok(Some(outcome)) if !outcome.duplicate => {
-                            requeue_legacy_root = outcome.partial || startup_root_batch;
-                            for event in &outcome.committed {
-                                let section = match event {
-                                    ConfigSectionEvent::Changed { section, .. }
-                                    | ConfigSectionEvent::Invalid { section, .. }
-                                    | ConfigSectionEvent::Recovered { section, .. } => section,
-                                };
-                                if let Some(id) = SectionId::from_name(section) {
-                                    watched_sections.insert(id);
-                                    synthetic_root_events.insert(id, event.clone());
-                                    if matches!(
-                                        event,
-                                        ConfigSectionEvent::Changed { .. }
-                                            | ConfigSectionEvent::Recovered { .. }
-                                    ) {
-                                        pending_root_publications.insert(id, event.clone());
-                                    }
-                                }
-                            }
-                            if let Some(facade) = config_facade.as_ref() {
-                                for id in &outcome.recovered {
-                                    queue_legacy_root_recovery(
-                                        facade,
-                                        *id,
-                                        None,
-                                        &mut watched_sections,
-                                        &mut synthetic_root_events,
-                                    );
-                                }
-                                for rejection in outcome.rejected {
-                                    canonical_root_rejections.insert(rejection.section);
-                                    if rejection.reason
-                                        == bamboo_config::LegacyRootRejectionReason::RevisionConflict
-                                    {
-                                        watched_sections.insert(rejection.section);
-                                    }
-                                    if let Some(event) = legacy_root_rejection_event(
-                                        facade,
-                                        rejection.section,
-                                        rejection.reason.diagnostic(),
-                                        startup_root_batch,
-                                    ) {
-                                        publish_registry_event(&account_sink, &event).await;
-                                    }
-                                }
-                            }
-                            if outcome.partial {
-                                tracing::warn!(
-                                    "legacy config root changed during reconciliation; awaiting the newer generation"
-                                );
-                            }
-                        }
-                        Ok(Some(outcome)) => {
-                            requeue_legacy_root = outcome.partial || startup_root_batch;
-                            // Another facade/process may have committed this
-                            // exact root while this process registry still
-                            // lags. Keep its outbox pending and synthesize only
-                            // when the process already owns the exact healthy
-                            // revision; otherwise the normal reload path must
-                            // install it before the durable event is acked.
-                            if let Some(facade) = config_facade.as_ref() {
-                                for id in &outcome.recovered {
-                                    queue_legacy_root_recovery(
-                                        facade,
-                                        *id,
-                                        None,
-                                        &mut watched_sections,
-                                        &mut synthetic_root_events,
-                                    );
-                                }
-                                for event in &outcome.committed {
-                                    let (section, revision) = match event {
-                                        ConfigSectionEvent::Changed { section, revision }
-                                        | ConfigSectionEvent::Recovered { section, revision } => {
-                                            (section, *revision)
-                                        }
-                                        ConfigSectionEvent::Invalid { .. } => continue,
-                                    };
-                                    let Some(id) = SectionId::from_name(section) else {
-                                        continue;
-                                    };
-                                    watched_sections.insert(id);
-                                    pending_root_publications.insert(id, event.clone());
-                                    if facade.registry().envelope_value(id).is_ok_and(|envelope| {
-                                        envelope.revision == revision
-                                            && envelope.status == SectionStatus::Healthy
-                                    }) {
-                                        synthetic_root_events.insert(id, event.clone());
-                                    }
-                                }
-                                for rejection in outcome.rejected {
-                                    canonical_root_rejections.insert(rejection.section);
-                                    if rejection.reason
-                                        == bamboo_config::LegacyRootRejectionReason::RevisionConflict
-                                    {
-                                        watched_sections.insert(rejection.section);
-                                    }
-                                    if let Some(event) = legacy_root_rejection_event(
-                                        facade,
-                                        rejection.section,
-                                        rejection.reason.diagnostic(),
-                                        startup_root_batch,
-                                    ) {
-                                        publish_registry_event(&account_sink, &event).await;
-                                    }
-                                }
-                            }
-                        }
-                        Ok(None) => {
-                            if bamboo_config::modular_authority_boundary_present(&data_dir)
-                                .unwrap_or(false)
-                            {
-                                if let Some(facade) = config_facade.as_ref() {
-                                    if let Some(event) = facade.registry().mark_runtime_degraded(
-                                        SectionId::Core,
-                                        "completed modular configuration reconciliation is unavailable",
-                                    ) {
-                                        publish_registry_event(&account_sink, &event).await;
-                                    }
-                                }
-                            }
-                        }
-                        Err(_) => {
-                            if let Some(facade) = config_facade.as_ref() {
-                                if let Some(event) = facade.registry().mark_runtime_degraded(
-                                    SectionId::Core,
-                                    "legacy config root reconciliation is unavailable",
-                                ) {
-                                    publish_registry_event(&account_sink, &event).await;
-                                }
-                            }
-                        }
-                    }
-                    if let Some(facade) = config_facade.as_ref() {
-                        for (id, event) in pending_root_publications.clone() {
-                            let revision = config_section_event_revision(&event);
-                            if !pending_root_publication_matches_fresh_durable(
-                                &data_dir, facade, id, revision,
-                            ) {
-                                // A typed writer advanced after root
-                                // reconciliation released the migration lock.
-                                // Never materialize or journal the superseded
-                                // root revision. Catch the typed generation up
-                                // now, then requeue the root so its durable
-                                // outbox is rejected as a revision conflict.
-                                pending_root_publications.remove(&id);
-                                synthetic_root_events.remove(&id);
-                                watched_sections.insert(id);
-                                requeue_legacy_root = true;
-                            }
-                        }
-                    }
-                    provider_watched |= watched_sections.contains(&SectionId::Providers);
-                    mcp_watched |= watched_sections.contains(&SectionId::Mcp);
-                }
-                if let Some(facade) = config_facade.as_ref() {
-                    for (id, revision) in std::mem::take(&mut changes.startup_recoveries) {
-                        if !canonical_root_rejections.contains(&id) {
-                            queue_legacy_root_recovery(
-                                facade,
-                                id,
-                                Some(revision),
-                                &mut watched_sections,
-                                &mut synthetic_root_events,
-                            );
-                        }
-                    }
-                    provider_watched |= watched_sections.contains(&SectionId::Providers);
-                    mcp_watched |= watched_sections.contains(&SectionId::Mcp);
-                }
-                // If notify coalesced the compatibility root and a later
-                // direct typed generation, process the root's exact adopted
-                // snapshot first, then queue one bounded catch-up pass. The
-                // next pass has no synthetic root event and therefore cannot
-                // recursively requeue itself.
-                let catchup_paths = synthetic_root_events
-                    .keys()
-                    .filter(|id| startup_root_batch || direct_watched_sections.contains(id))
-                    .map(|id| data_dir.join(id.descriptor().file_name))
-                    .collect::<Vec<_>>();
-                let ordinary_watched = watched_sections
-                    .iter()
-                    .copied()
-                    .filter(|id| !matches!(id, SectionId::Providers | SectionId::Mcp))
-                    .collect::<Vec<_>>();
-                if let Some(facade) = config_facade.as_ref() {
-                    retry_legacy_root_publication |= reload_and_apply_ordinary_sections(
-                        &data_dir,
-                        &config,
-                        facade,
-                        &account_sink,
-                        ordinary_watched,
-                        OrdinarySectionReloadState {
-                            synthetic_events: &mut synthetic_root_events,
-                            pending_root_publications: &mut pending_root_publications,
-                            reported_root_runtime_failures: &mut reported_root_runtime_failures,
-                        },
-                        &dependent_context,
-                    )
-                    .await;
-                }
-                if provider_watched {
-                    if let Some(facade) = config_facade.as_ref() {
-                        wait_for_section_file_settle(&data_dir, SectionId::Providers).await;
-                        if let Some(observed) = synthetic_root_events
-                            .remove(&SectionId::Providers)
-                            .or_else(|| facade.registry().reload_if_changed(SectionId::Providers))
-                        {
-                            if let Some(event) = pending_root_publication_event(
-                                &data_dir,
-                                facade,
-                                &account_sink,
-                                &pending_root_publications,
-                                SectionId::Providers,
-                                observed,
-                            ) {
-                                if matches!(event, ConfigSectionEvent::Invalid { .. }) {
-                                    publish_section_failure(
-                                        &apply_provider_health,
-                                        &account_sink,
-                                        "providers",
-                                        facade.registry().providers.snapshot().status,
-                                        "provider section is invalid; retaining last-known-good runtime"
-                                            .to_string(),
-                                    )
-                                    .await;
-                                } else {
-                                    self_write_marker.mark_self_write(provider_store.path());
-                                    let materialized =
-                                        materialize_facade_effective_config(facade, &data_dir);
-                                    if materialized.failures.contains(&SectionId::Providers) {
-                                        retry_legacy_root_publication |=
-                                        publish_staged_facade_section_failure(
-                                            &data_dir,
-                                            facade,
-                                            SectionId::Providers,
-                                            "provider credential hydration failed; retaining last-known-good runtime",
-                                            StagedFacadeSectionFailureContext {
-                                                health: &apply_provider_health,
-                                                account_sink: &account_sink,
-                                                section: "providers",
-                                                pending_root_publications: &pending_root_publications,
-                                            },
-                                        )
-                                        .await;
-                                    } else {
-                                        let mut candidate = config.read().await.clone();
-                                        apply_runtime_section(
-                                            SectionId::Providers,
-                                            &materialized.config,
-                                            &mut candidate,
-                                        );
-                                        match prepare_provider_candidate(candidate, &data_dir).await
-                                        {
-                                            Ok((candidate, registry, next_provider)) => {
-                                                let mut inputs = capture_application_inputs(
-                                                    &config_application,
-                                                    &candidate,
-                                                    config_facade.as_deref(),
-                                                );
-                                                inputs.verify_provider_registry(
-                                                    &candidate, &registry,
-                                                );
-                                                let mut live_config = config.write().await;
-                                                let mut live_provider = provider.write().await;
-                                                let recovered =
-                                                    section_is_unhealthy(&apply_provider_health);
-                                                candidate.publish_env_vars();
-                                                *live_config = candidate;
-                                                provider_registry.replace_with(registry);
-                                                *live_provider = next_provider;
-                                                record_application_success(
-                                                    &config_application,
-                                                    ConfigConsumer::ProviderRuntime,
-                                                    inputs,
-                                                    Some((
-                                                        SectionId::Providers,
-                                                        facade
-                                                            .registry()
-                                                            .providers
-                                                            .snapshot()
-                                                            .revision,
-                                                    )),
-                                                );
-                                                drop(live_provider);
-                                                drop(live_config);
-                                                let revision =
-                                                    facade.registry().providers.snapshot().revision;
-                                                if pending_root_publications
-                                                    .get(&SectionId::Providers)
-                                                    .is_some_and(|event| {
-                                                        config_section_event_revision(event)
-                                                            == revision
-                                                    })
-                                                {
-                                                    set_live_health_revision(
-                                                        &apply_provider_health,
-                                                        revision,
-                                                        Some((
-                                                            data_dir.join("providers.json"),
-                                                            SectionSourceKind::File,
-                                                        )),
-                                                    );
-                                                    retry_legacy_root_publication |=
-                                                        publish_registry_event_with_root_ack(
-                                                            &data_dir,
-                                                            &account_sink,
-                                                            &mut pending_root_publications,
-                                                            SectionId::Providers,
-                                                            &event,
-                                                        )
-                                                        .await;
-                                                } else if matches!(
-                                                    event,
-                                                    ConfigSectionEvent::Recovered { .. }
-                                                ) {
-                                                    set_live_health_revision(
-                                                        &apply_provider_health,
-                                                        revision,
-                                                        Some((
-                                                            data_dir.join("providers.json"),
-                                                            SectionSourceKind::File,
-                                                        )),
-                                                    );
-                                                    publish_registry_event(&account_sink, &event)
-                                                        .await;
-                                                } else {
-                                                    publish_section_success(
-                                                        &apply_provider_health,
-                                                        &account_sink,
-                                                        "providers",
-                                                        data_dir.join("providers.json"),
-                                                        recovered,
-                                                        Some(revision),
-                                                    )
-                                                    .await;
-                                                }
-                                            }
-                                            Err(_) => {
-                                                record_application_failure(
-                                                    &config_application,
-                                                    ConfigConsumer::ProviderRuntime,
-                                                    ConfigApplyError::ProviderInitializationFailed,
-                                                );
-                                                retry_legacy_root_publication |=
-                                                publish_staged_facade_section_failure(
-                                                    &data_dir,
-                                                    facade,
-                                                    SectionId::Providers,
-                                                    "provider runtime initialization failed; retaining last-known-good runtime",
-                                                    StagedFacadeSectionFailureContext {
-                                                        health: &apply_provider_health,
-                                                        account_sink: &account_sink,
-                                                        section: "providers",
-                                                        pending_root_publications: &pending_root_publications,
-                                                    },
-                                                )
-                                                .await;
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                retry_legacy_root_publication = true;
-                            }
-                        }
-                    } else {
-                        let current_config = config.read().await.clone();
-                        let current_revision = apply_provider_health
-                            .read()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .revision;
-                        let result = load_and_prepare_provider_candidate(
-                            &provider_store,
-                            current_revision,
-                            current_config,
-                        )
-                        .await;
-                        match result {
-                            Ok(candidate) if candidate.unchanged => {}
-                            Ok(candidate) => {
-                                if candidate.normalized_external_revision {
-                                    self_write_marker.mark_self_write(provider_store.path());
-                                }
-                                let mut live_config = config.write().await;
-                                let mut live_provider = provider.write().await;
-                                let recovered = section_is_unhealthy(&apply_provider_health);
-                                candidate.config.publish_env_vars();
-                                *live_config = candidate.config;
-                                provider_registry.replace_with(candidate.registry);
-                                *live_provider = candidate.provider;
-                                drop(live_provider);
-                                drop(live_config);
-
-                                publish_section_success(
-                                    &apply_provider_health,
-                                    &account_sink,
-                                    "providers",
-                                    data_dir.join("providers.json"),
-                                    recovered,
-                                    Some(candidate.revision),
-                                )
-                                .await;
-                            }
-                            Err(error) => {
-                                publish_section_failure(
-                                    &apply_provider_health,
-                                    &account_sink,
-                                    "providers",
-                                    candidate_error_status(&error.kind),
-                                    error.message,
-                                )
-                                .await
-                            }
-                        }
-                    }
-                }
-
-                if mcp_watched {
-                    if let Some(facade) = config_facade.as_ref() {
-                        wait_for_section_file_settle(&data_dir, SectionId::Mcp).await;
-                        let startup_root_mcp = synthetic_root_events.contains_key(&SectionId::Mcp);
-                        let synthetic = synthetic_root_events.remove(&SectionId::Mcp);
-                        let reloaded = synthetic
-                            .is_none()
-                            .then(|| facade.registry().reload_if_changed(SectionId::Mcp))
-                            .flatten();
-                        let forced_initial_mcp = synthetic.is_none()
-                            && reloaded.is_none()
-                            && changes.initial_mcp_revision.is_some_and(|revision| {
-                                facade.registry().mcp.snapshot().revision == revision
-                            });
-                        let event = synthetic.or(reloaded).or_else(|| {
-                            forced_initial_mcp.then(|| ConfigSectionEvent::Changed {
-                                section: "mcp".to_string(),
-                                revision: facade.registry().mcp.snapshot().revision,
-                            })
-                        });
-                        if let Some(observed) = event {
-                            if let Some(event) = pending_root_publication_event(
-                                &data_dir,
-                                facade,
-                                &account_sink,
-                                &pending_root_publications,
-                                SectionId::Mcp,
-                                observed,
-                            ) {
-                                if matches!(event, ConfigSectionEvent::Invalid { .. }) {
-                                    publish_section_failure(
-                                        &apply_mcp_health,
-                                        &account_sink,
-                                        "mcp",
-                                        facade.registry().mcp.snapshot().status,
-                                        "MCP section is invalid; retaining last-known-good runtime"
-                                            .to_string(),
-                                    )
-                                    .await;
-                                } else {
-                                    self_write_marker.mark_self_write(mcp_store.path());
-                                    let materialized =
-                                        materialize_facade_effective_config(facade, &data_dir);
-                                    if materialized.failures.contains(&SectionId::Mcp) {
-                                        retry_legacy_root_publication |=
-                                        publish_staged_facade_section_failure(
-                                            &data_dir,
-                                            facade,
-                                            SectionId::Mcp,
-                                            "MCP credential hydration failed; retaining last-known-good runtime",
-                                            StagedFacadeSectionFailureContext {
-                                                health: &apply_mcp_health,
-                                                account_sink: &account_sink,
-                                                section: "mcp",
-                                                pending_root_publications: &pending_root_publications,
-                                            },
-                                        )
-                                        .await;
-                                    } else {
-                                        let next_mcp = materialized.config.mcp.clone();
-                                        let mut candidate = config.read().await.clone();
-                                        candidate.mcp = next_mcp.clone();
-                                        let inputs = capture_application_inputs(
-                                            &config_application,
-                                            &candidate,
-                                            config_facade.as_deref(),
-                                        );
-                                        let publish_config = config.clone();
-                                        match mcp_manager
-                                            .reconcile_from_config_transactional_after(
-                                                &materialized.config.mcp,
-                                                || async move {
-                                                    publish_config.write().await.mcp = next_mcp;
-                                                    Ok(())
-                                                },
-                                            )
-                                            .await
-                                        {
-                                            Ok(()) => {
-                                                let recovered =
-                                                    section_is_unhealthy(&apply_mcp_health);
-                                                let snapshot = facade.registry().mcp.snapshot();
-                                                let revision = snapshot.revision;
-                                                record_application_success(
-                                                    &config_application,
-                                                    ConfigConsumer::McpRuntime,
-                                                    inputs,
-                                                    Some((SectionId::Mcp, revision)),
-                                                );
-                                                if forced_initial_mcp
-                                                    && !startup_root_mcp
-                                                    && !pending_root_publications
-                                                        .contains_key(&SectionId::Mcp)
-                                                    && snapshot.status == SectionStatus::Healthy
-                                                {
-                                                    // Startup reconciliation makes the
-                                                    // already-materialized section live in
-                                                    // the MCP manager; it is not a config
-                                                    // mutation and must not consume an
-                                                    // account-feed sequence number.
-                                                    set_live_health_revision(
-                                                        &apply_mcp_health,
-                                                        revision,
-                                                        Some((
-                                                            data_dir.join("mcp.json"),
-                                                            SectionSourceKind::File,
-                                                        )),
-                                                    );
-                                                } else {
-                                                    if pending_root_publications
-                                                        .get(&SectionId::Mcp)
-                                                        .is_some_and(|event| {
-                                                            config_section_event_revision(event)
-                                                                == revision
-                                                        })
-                                                    {
-                                                        set_live_health_revision(
-                                                            &apply_mcp_health,
-                                                            revision,
-                                                            Some((
-                                                                data_dir.join("mcp.json"),
-                                                                SectionSourceKind::File,
-                                                            )),
-                                                        );
-                                                        retry_legacy_root_publication |=
-                                                            publish_registry_event_with_root_ack(
-                                                                &data_dir,
-                                                                &account_sink,
-                                                                &mut pending_root_publications,
-                                                                SectionId::Mcp,
-                                                                &event,
-                                                            )
-                                                            .await;
-                                                    } else if matches!(
-                                                        event,
-                                                        ConfigSectionEvent::Recovered { .. }
-                                                    ) {
-                                                        set_live_health_revision(
-                                                            &apply_mcp_health,
-                                                            revision,
-                                                            Some((
-                                                                data_dir.join("mcp.json"),
-                                                                SectionSourceKind::File,
-                                                            )),
-                                                        );
-                                                        publish_registry_event(
-                                                            &account_sink,
-                                                            &event,
-                                                        )
-                                                        .await;
-                                                    } else {
-                                                        publish_section_success(
-                                                            &apply_mcp_health,
-                                                            &account_sink,
-                                                            "mcp",
-                                                            data_dir.join("mcp.json"),
-                                                            recovered,
-                                                            Some(revision),
-                                                        )
-                                                        .await;
-                                                    }
-                                                }
-                                            }
-                                            Err(_) => {
-                                                record_application_failure(
-                                                    &config_application,
-                                                    ConfigConsumer::McpRuntime,
-                                                    ConfigApplyError::McpInitializationFailed,
-                                                );
-                                                retry_legacy_root_publication |=
-                                                publish_staged_facade_section_failure(
-                                                    &data_dir,
-                                                    facade,
-                                                    SectionId::Mcp,
-                                                    "MCP runtime initialization failed; retaining last-known-good runtime",
-                                                    StagedFacadeSectionFailureContext {
-                                                        health: &apply_mcp_health,
-                                                        account_sink: &account_sink,
-                                                        section: "mcp",
-                                                        pending_root_publications: &pending_root_publications,
-                                                    },
-                                                )
-                                                .await;
-                                            }
-                                        }
-                                    }
-                                }
-                            } else {
-                                retry_legacy_root_publication = true;
-                            }
-                        }
-                    } else {
-                        let current_config = config.read().await.clone();
-                        let current_revision = apply_mcp_health
-                            .read()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .revision;
-                        let force_initial_mcp =
-                            changes.initial_mcp_revision == Some(current_revision);
-                        let result = load_and_validate_mcp_candidate(
-                            &mcp_store,
-                            current_revision,
-                            current_config,
-                            force_initial_mcp,
-                        )
-                        .await;
-                        match result {
-                            Ok(candidate) if candidate.unchanged => {}
-                            Ok(candidate) => {
-                                if candidate.normalized_external_revision
-                                    || candidate.source_kind == SectionSourceKind::Backup
-                                {
-                                    // Normalization writes the primary and backup
-                                    // recovery quarantines it. Suppress only that
-                                    // exact watcher echo; a later external write has
-                                    // a different fingerprint and remains visible.
-                                    self_write_marker.mark_self_write(mcp_store.path());
-                                }
-                                let next_mcp = candidate.config.mcp.clone();
-                                let publish_config = config.clone();
-                                match mcp_manager
-                                    .reconcile_from_config_transactional_after(
-                                        &candidate.config.mcp,
-                                        || async move {
-                                            publish_config.write().await.mcp = next_mcp;
-                                            Ok(())
-                                        },
-                                    )
-                                    .await
-                                {
-                                    Ok(()) => {
-                                        let recovered = section_is_unhealthy(&apply_mcp_health);
-                                        if candidate.source_kind == SectionSourceKind::Backup {
-                                            publish_mcp_backup_lkg(
-                                                &apply_mcp_health,
-                                                &account_sink,
-                                                candidate.source_path,
-                                                candidate.revision,
-                                            )
-                                            .await;
-                                        } else {
-                                            publish_section_success(
-                                                &apply_mcp_health,
-                                                &account_sink,
-                                                "mcp",
-                                                data_dir.join("mcp.json"),
-                                                recovered,
-                                                Some(candidate.revision),
-                                            )
-                                            .await;
-                                        }
-                                    }
-                                    Err(_) => publish_section_failure(
-                                        &apply_mcp_health,
-                                        &account_sink,
-                                        "mcp",
-                                        SectionStatus::Degraded,
-                                        "MCP runtime initialization failed; retaining last-known-good runtime"
-                                            .to_string(),
-                                    )
-                                    .await,
-                                }
-                            }
-                            Err(error) => {
-                                publish_section_failure(
-                                    &apply_mcp_health,
-                                    &account_sink,
-                                    "mcp",
-                                    candidate_error_status(&error.kind),
-                                    error.message,
-                                )
-                                .await
-                            }
-                        }
-                    }
-                }
-                if !catchup_paths.is_empty() {
-                    let _ = catchup_changes.send(ConfigPathChanges {
-                        paths: catchup_paths,
-                        initial_mcp_revision: None,
-                        startup_legacy_root: None,
-                        startup_recoveries: BTreeMap::new(),
-                        legacy_root_retry_attempt: 0,
-                    });
-                }
-                if requeue_legacy_root && pending_root_publications.is_empty() {
-                    let _ = catchup_changes.send(ConfigPathChanges {
-                        paths: vec![data_dir.join("config.json")],
-                        initial_mcp_revision: None,
-                        startup_legacy_root: None,
-                        startup_recoveries: BTreeMap::new(),
-                        legacy_root_retry_attempt: 0,
-                    });
-                }
-                if retry_legacy_root_publication {
-                    let retry_changes = catchup_changes.clone();
-                    let retry_path = data_dir.join("config.json");
-                    let retry_attempt = changes.legacy_root_retry_attempt.saturating_add(1);
-                    let delay = Duration::from_millis(50_u64 << retry_attempt.min(5));
-                    tokio::spawn(async move {
-                        tokio::time::sleep(delay).await;
-                        let _ = retry_changes.send(ConfigPathChanges {
-                            paths: vec![retry_path],
-                            initial_mcp_revision: None,
-                            startup_legacy_root: None,
-                            startup_recoveries: BTreeMap::new(),
-                            legacy_root_retry_attempt: retry_attempt,
-                        });
-                    });
-                }
-            }
-        });
+        let worker = watcher::ApplyWorker {
+            config,
+            effects,
+            provider_store,
+            mcp_store,
+            self_write_marker,
+            changes: initial_changes,
+        };
+        worker.queue_initial_changes(startup_legacy_root);
+        let apply_task = tokio::spawn(worker.run(config_io_lock, changes_rx));
 
         (
             Self {
@@ -1818,8 +938,8 @@ fn pending_root_publication_matches_fresh_durable(
         .unwrap_or(false)
 }
 
-async fn wait_for_section_file_settle(data_dir: &Path, id: SectionId) {
-    let path = data_dir.join(id.descriptor().file_name);
+// Editors may replace a file by deleting it before renaming its successor.
+async fn wait_for_section_file_settle(path: &Path) {
     for _ in 0..3 {
         if path.exists() {
             return;
@@ -1856,7 +976,7 @@ async fn reload_and_apply_ordinary_sections(
     let mut retry_legacy_root_publication = false;
     let mut publishable = Vec::new();
     for id in sections {
-        wait_for_section_file_settle(data_dir, id).await;
+        wait_for_section_file_settle(&data_dir.join(id.descriptor().file_name)).await;
         let Some(event) = synthetic_events
             .remove(&id)
             .or_else(|| facade.registry().reload_if_changed(id))
@@ -2552,21 +1672,49 @@ async fn publish_mcp_backup_lkg(
     }
 }
 
-fn initial_provider_health(store: &AtomicJsonStore<ProviderConfigs>) -> ConfigLiveHealth {
-    if ensure_provider_mcp_migration_ready(store.path().parent().unwrap_or_else(|| Path::new(".")))
-        .is_err()
-    {
-        return ConfigLiveHealth {
-            revision: 0,
-            loaded_at: Utc::now(),
-            source_path: store.path().to_path_buf(),
-            source_kind: SectionSourceKind::File,
-            status: SectionStatus::Degraded,
-            last_error: Some("provider/MCP credential migration is pending".to_string()),
+fn initial_section_health<T: Clone + Serialize + serde::de::DeserializeOwned>(
+    store: &AtomicJsonStore<T>,
+    validate: impl Fn(&T) -> Result<(), String>,
+    invalid: &str,
+    loaded: impl FnOnce(bamboo_config::config_store::StoredValue<T>) -> ConfigLiveHealth,
+) -> ConfigLiveHealth {
+    let path = store.path();
+    let (status, source_kind, last_error) =
+        if ensure_provider_mcp_migration_ready(path.parent().unwrap_or_else(|| Path::new(".")))
+            .is_err()
+        {
+            (
+                SectionStatus::Degraded,
+                SectionSourceKind::File,
+                Some("provider/MCP credential migration is pending"),
+            )
+        } else {
+            match store.load_validated_allowing_unversioned(validate) {
+                Ok(Some(stored)) => return loaded(stored),
+                Ok(None) => (SectionStatus::Missing, SectionSourceKind::Default, None),
+                Err(_) => (
+                    SectionStatus::Invalid,
+                    SectionSourceKind::File,
+                    Some(invalid),
+                ),
+            }
         };
+    ConfigLiveHealth {
+        revision: 0,
+        loaded_at: Utc::now(),
+        source_path: path.to_path_buf(),
+        source_kind,
+        status,
+        last_error: last_error.map(str::to_owned),
     }
-    match store.load_validated_allowing_unversioned(|_| Ok(())) {
-        Ok(Some(stored)) => ConfigLiveHealth {
+}
+
+fn initial_provider_health(store: &AtomicJsonStore<ProviderConfigs>) -> ConfigLiveHealth {
+    initial_section_health(
+        store,
+        |_| Ok(()),
+        "provider section could not be parsed or read",
+        |stored| ConfigLiveHealth {
             revision: stored.revision,
             loaded_at: Utc::now(),
             source_path: stored.source_path,
@@ -2584,42 +1732,16 @@ fn initial_provider_health(store: &AtomicJsonStore<ProviderConfigs>) -> ConfigLi
                 "primary provider section invalid; using last-known-good backup".to_string()
             }),
         },
-        Ok(None) => ConfigLiveHealth {
-            revision: 0,
-            loaded_at: Utc::now(),
-            source_path: store.path().to_path_buf(),
-            source_kind: SectionSourceKind::Default,
-            status: SectionStatus::Missing,
-            last_error: None,
-        },
-        Err(_) => ConfigLiveHealth {
-            revision: 0,
-            loaded_at: Utc::now(),
-            source_path: store.path().to_path_buf(),
-            source_kind: SectionSourceKind::File,
-            status: SectionStatus::Invalid,
-            last_error: Some("provider section could not be parsed or read".to_string()),
-        },
-    }
+    )
 }
 
 fn initial_mcp_health(store: &AtomicJsonStore<McpConfig>) -> ConfigLiveHealth {
-    if ensure_provider_mcp_migration_ready(store.path().parent().unwrap_or_else(|| Path::new(".")))
-        .is_err()
-    {
-        return ConfigLiveHealth {
-            revision: 0,
-            loaded_at: Utc::now(),
-            source_path: store.path().to_path_buf(),
-            source_kind: SectionSourceKind::File,
-            status: SectionStatus::Degraded,
-            last_error: Some("provider/MCP credential migration is pending".to_string()),
-        };
-    }
-    match store.load_validated_allowing_unversioned(validate_mcp_config) {
-        Ok(Some(stored)) => ConfigLiveHealth {
-            // The document is only a parsed candidate until runtime staging
-            // succeeds; the published LKG revision remains zero meanwhile.
+    initial_section_health(
+        store,
+        validate_mcp_config,
+        "MCP section could not be parsed or validated",
+        |stored| ConfigLiveHealth {
+            // Parsed documents stay at revision zero until the manager commits.
             revision: 0,
             loaded_at: Utc::now(),
             source_path: store.path().to_path_buf(),
@@ -2636,23 +1758,7 @@ fn initial_mcp_health(store: &AtomicJsonStore<McpConfig>) -> ConfigLiveHealth {
                 "MCP runtime initialization pending".to_string()
             }),
         },
-        Ok(None) => ConfigLiveHealth {
-            revision: 0,
-            loaded_at: Utc::now(),
-            source_path: store.path().to_path_buf(),
-            source_kind: SectionSourceKind::Default,
-            status: SectionStatus::Missing,
-            last_error: None,
-        },
-        Err(_) => ConfigLiveHealth {
-            revision: 0,
-            loaded_at: Utc::now(),
-            source_path: store.path().to_path_buf(),
-            source_kind: SectionSourceKind::File,
-            status: SectionStatus::Invalid,
-            last_error: Some("MCP section could not be parsed or validated".to_string()),
-        },
-    }
+    )
 }
 
 impl Drop for ConfigWatcherRuntime {
@@ -2667,25 +1773,24 @@ impl Drop for ConfigWatcherRuntime {
     }
 }
 
+async fn prepare_file_reload(path: &Path) -> Result<(), ProviderCandidateError> {
+    ensure_provider_mcp_migration_ready(path.parent().unwrap_or_else(|| Path::new("."))).map_err(
+        |_| {
+            ProviderCandidateError::invalid(
+                "provider/MCP credential migration is pending; retaining last-known-good runtime",
+            )
+        },
+    )?;
+    wait_for_section_file_settle(path).await;
+    Ok(())
+}
+
 async fn load_and_prepare_provider_candidate(
     store: &AtomicJsonStore<ProviderConfigs>,
     current_revision: u64,
     candidate_config: Config,
 ) -> Result<ProviderCandidate, ProviderCandidateError> {
-    ensure_provider_mcp_migration_ready(store.path().parent().unwrap_or_else(|| Path::new(".")))
-        .map_err(|_| {
-            ProviderCandidateError::invalid(
-                "provider/MCP credential migration is pending; retaining last-known-good runtime",
-            )
-        })?;
-    // Editors commonly implement save as delete/rename/create. Retry a missing
-    // watched file briefly instead of treating the transient gap as a reset.
-    for _ in 0..3 {
-        if store.path().exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    prepare_file_reload(store.path()).await?;
     if !store.path().exists() {
         return Err(ProviderCandidateError::missing());
     }
@@ -2803,18 +1908,7 @@ async fn load_and_validate_mcp_candidate(
     mut candidate_config: Config,
     allow_startup_backup: bool,
 ) -> Result<McpCandidate, ProviderCandidateError> {
-    ensure_provider_mcp_migration_ready(store.path().parent().unwrap_or_else(|| Path::new(".")))
-        .map_err(|_| {
-            ProviderCandidateError::invalid(
-                "provider/MCP credential migration is pending; retaining last-known-good runtime",
-            )
-        })?;
-    for _ in 0..3 {
-        if store.path().exists() {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    prepare_file_reload(store.path()).await?;
     if !store.path().exists() {
         return Err(ProviderCandidateError::missing_section(
             "MCP section is missing",
