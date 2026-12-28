@@ -202,14 +202,18 @@ struct UpdateProtocol<'a> {
 }
 
 impl UpdateProtocol<'_> {
+    fn revoke(&mut self, request: Uuid) {
+        self.revoked = Some(request);
+        self.phase = UpdatePhase::Idle;
+    }
+
     fn expire_preparation(&mut self) {
         if let UpdatePhase::Preparing {
             request, deadline, ..
         } = &self.phase
         {
             if Instant::now() >= *deadline {
-                self.revoked = Some(*request);
-                self.phase = UpdatePhase::Idle;
+                self.revoke(*request);
             }
         }
     }
@@ -278,8 +282,7 @@ impl UpdateProtocol<'_> {
                         message,
                     }),
                     Err(error) => {
-                        self.revoked = Some(request);
-                        self.phase = UpdatePhase::Idle;
+                        self.revoke(request);
                         Err(error)
                     }
                 }
@@ -295,20 +298,15 @@ impl UpdateProtocol<'_> {
 
     fn abort(&mut self, request: Uuid) -> io::Result<UpdateStatus> {
         match &self.phase {
-            UpdatePhase::Preparing { request: owner, .. } if *owner == request => {
-                self.revoked = Some(request);
-                self.phase = UpdatePhase::Idle;
-                Ok(UpdateStatus::Aborted)
-            }
-            UpdatePhase::Idle => {
-                self.revoked = Some(request);
-                Ok(UpdateStatus::Aborted)
-            }
+            UpdatePhase::Idle => (),
+            UpdatePhase::Preparing { request: owner, .. } if *owner == request => (),
             UpdatePhase::Committing { request: owner, .. } if *owner == request => {
-                Err(io::Error::other("The update already committed"))
+                return Err(io::Error::other("The update already committed"));
             }
-            _ => Err(io::Error::other("Another update owns the running process")),
+            _ => return Err(io::Error::other("Another update owns the running process")),
         }
+        self.revoke(request);
+        Ok(UpdateStatus::Aborted)
     }
 
     async fn commit(&mut self, request: Uuid) -> io::Result<UpdateStatus> {
@@ -336,8 +334,7 @@ impl UpdateProtocol<'_> {
                     return Ok(UpdateStatus::busy(error.to_string()));
                 }
                 Err(error) => {
-                    self.revoked = Some(request);
-                    self.phase = UpdatePhase::Idle;
+                    self.revoke(request);
                     return Err(error);
                 }
             };
