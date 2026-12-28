@@ -46,32 +46,22 @@ pub(super) fn install_workspaces(
 
 pub(super) async fn registry(
     config_snapshot: &Config,
-    boot_provider_registry: Option<Arc<bamboo_llm::ProviderRegistry>>,
     bamboo_home_dir: &std::path::Path,
 ) -> Arc<bamboo_llm::ProviderRegistry> {
-    if let Some(registry) = boot_provider_registry {
-        // Ordinary boot selected its provider from this exact registry.
-        registry
-    } else {
-        // Injection constructors keep their independent provider/registry.
-        match bamboo_llm::ProviderRegistry::from_config(
-            config_snapshot,
-            bamboo_home_dir.to_path_buf(),
-        )
+    match bamboo_llm::ProviderRegistry::from_config(config_snapshot, bamboo_home_dir.to_path_buf())
         .await
-        {
-            Ok(registry) => Arc::new(registry),
-            Err(e) => {
-                tracing::error!("Failed to create provider registry: {}", e);
-                Arc::new(
-                    bamboo_llm::ProviderRegistry::from_config(
-                        &Config::default(),
-                        bamboo_home_dir.to_path_buf(),
-                    )
-                    .await
-                    .expect("Cannot create even an empty provider registry"),
+    {
+        Ok(registry) => Arc::new(registry),
+        Err(e) => {
+            tracing::error!("Failed to create provider registry: {}", e);
+            Arc::new(
+                bamboo_llm::ProviderRegistry::from_config(
+                    &Config::default(),
+                    bamboo_home_dir.to_path_buf(),
                 )
-            }
+                .await
+                .expect("Cannot create even an empty provider registry"),
+            )
         }
     }
 }

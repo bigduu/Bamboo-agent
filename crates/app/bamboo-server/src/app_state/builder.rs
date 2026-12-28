@@ -133,21 +133,102 @@ struct HostInputs {
     bamboo_home_dir: PathBuf,
     config: Config,
     provider: Arc<dyn LLMProvider>,
-    boot_provider_handle_available: bool,
-    boot_provider_registry: Option<Arc<bamboo_llm::ProviderRegistry>>,
+    registry: BootRegistry,
     config_facade: Option<Arc<bamboo_config::ConfigFacade>>,
     tool_event_publisher: Arc<dyn ToolEventPublisher>,
     memory_store: bamboo_memory::memory_store::MemoryStore,
     startup: HostStartup,
 }
 
-/// Only successful storage initialization permits service assembly.
+// A configured registry owns the exact provider selected at boot. A single
+// provider host owns a private registry. Injection keeps the supplied handle
+// independent from the registry later built from configuration.
+enum BootRegistry {
+    Configured {
+        registry: Arc<bamboo_llm::ProviderRegistry>,
+        provider_available: bool,
+    },
+    Single(Arc<bamboo_llm::ProviderRegistry>),
+    Injected,
+}
+
+impl HostInputs {
+    fn injected(
+        bamboo_home_dir: PathBuf,
+        config: Config,
+        provider: Arc<dyn LLMProvider>,
+        memory_store: bamboo_memory::memory_store::MemoryStore,
+        startup: HostStartup,
+    ) -> Self {
+        Self {
+            bamboo_home_dir,
+            config,
+            provider,
+            memory_store,
+            startup,
+            registry: BootRegistry::Injected,
+            config_facade: None,
+            tool_event_publisher: Arc::new(NoopToolEventPublisher),
+        }
+    }
+
+    fn start(self) -> impl std::future::Future<Output = Result<AppState, AppError>> {
+        // Only the current phase is polled. Dropping the caller still cancels startup.
+        Box::pin(AppState::build_host(Box::new(self)))
+    }
+}
+
+struct BootApplication {
+    inputs: super::config_application::ApplicationInputs,
+    state: Arc<std::sync::RwLock<super::config_application::ConfigApplicationState>>,
+}
+
+impl BootApplication {
+    fn record(&self, consumer: super::config_application::ConfigConsumer) {
+        self.state
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .record_applied(consumer, &self.inputs);
+    }
+}
+
+impl BootRegistry {
+    async fn resolve(
+        self,
+        config: &RwLock<Config>,
+        data_dir: &std::path::Path,
+        boot: &BootApplication,
+    ) -> Arc<bamboo_llm::ProviderRegistry> {
+        let snapshot = config.read().await;
+        match self {
+            Self::Configured {
+                registry,
+                provider_available,
+            } => {
+                if provider_available
+                    && super::config_application::boot_provider_is_complete(&snapshot, &registry)
+                {
+                    boot.record(super::config_application::ConfigConsumer::ProviderRuntime);
+                }
+                registry
+            }
+            Self::Single(registry) => registry,
+            Self::Injected => services::registry(&snapshot, data_dir).await,
+        }
+    }
+}
+
+/// Open the stores and prune receipts before assembling runtime services.
 struct StorageReady {
     inputs: Box<HostInputs>,
     session_store: Arc<SessionStoreV2>,
     storage: Arc<dyn Storage>,
-    boot_application_inputs: super::config_application::ApplicationInputs,
-    config_application: Arc<std::sync::RwLock<super::config_application::ConfigApplicationState>>,
+    session_create_operations: Arc<super::session_create_operations::SessionCreateOperationStore>,
+    mutation_idempotency: Arc<super::mutation_idempotency::MutationIdempotencyStore>,
+    project_store: Arc<bamboo_projects::ProjectStore>,
+    persistence: Arc<LockedSessionStore>,
+    file_session_inbox: Arc<bamboo_storage::FileSessionInbox>,
+    boot: BootApplication,
 }
 
 impl AppState {
@@ -337,25 +418,10 @@ impl AppState {
             super::config_runtime::warn_plugin_trust_enforcement_off();
         }
 
-        let provider_registry =
-            match bamboo_llm::ProviderRegistry::from_config(&config, bamboo_home_dir.clone()).await
-            {
-                Ok(registry) => Arc::new(registry),
-                Err(e) => {
-                    tracing::error!("Failed to create provider registry: {}", e);
-                    Arc::new(
-                        bamboo_llm::ProviderRegistry::from_config(
-                            &Config::default(),
-                            bamboo_home_dir.clone(),
-                        )
-                        .await
-                        .expect("Cannot create even an empty provider registry"),
-                    )
-                }
-            };
-
-        let boot_provider_handle_available = provider_registry.get_default().is_some();
-        let provider = provider_registry.get_default().unwrap_or_else(|| {
+        let provider_registry = services::registry(&config, &bamboo_home_dir).await;
+        let selected = provider_registry.get_default();
+        let provider_available = selected.is_some();
+        let provider = selected.unwrap_or_else(|| {
             let default_provider_name = provider_registry.default_provider_name();
             let message = if config.has_provider_instances() {
                 format!(
@@ -371,17 +437,20 @@ impl AppState {
             Arc::new(UnconfiguredProvider { message }) as Arc<dyn LLMProvider>
         });
 
-        Self::new_with_provider_and_facade(
+        HostInputs {
             bamboo_home_dir,
             config,
             provider,
-            boot_provider_handle_available,
-            Some(provider_registry),
             config_facade,
-            Arc::new(NoopToolEventPublisher),
             memory_store,
             startup,
-        )
+            registry: BootRegistry::Configured {
+                registry: provider_registry,
+                provider_available,
+            },
+            tool_event_publisher: Arc::new(NoopToolEventPublisher),
+        }
+        .start()
         .await
     }
 
@@ -440,17 +509,17 @@ impl AppState {
             std::collections::HashMap::from([(provider_name.clone(), provider.clone())]),
             provider_name,
         ));
-        Self::new_with_provider_and_facade(
-            bamboo_home_dir,
-            config,
-            provider,
-            false,
-            Some(registry),
-            None,
-            Arc::new(NoopToolEventPublisher),
-            memory_store,
-            HostStartup::Normal,
-        )
+        HostInputs {
+            registry: BootRegistry::Single(registry),
+            ..HostInputs::injected(
+                bamboo_home_dir,
+                config,
+                provider,
+                memory_store,
+                HostStartup::Normal,
+            )
+        }
+        .start()
         .await
     }
 
@@ -463,17 +532,14 @@ impl AppState {
         provider: Arc<dyn LLMProvider>,
     ) -> Result<Self, AppError> {
         let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
-        Self::new_with_provider_and_facade(
+        HostInputs::injected(
             bamboo_home_dir,
             config,
             provider,
-            false,
-            None,
-            None,
-            Arc::new(NoopToolEventPublisher),
             memory_store,
             HostStartup::LegacyIngress,
         )
+        .start()
         .await
     }
 
@@ -484,17 +550,14 @@ impl AppState {
         provider: Arc<dyn LLMProvider>,
     ) -> Result<Self, AppError> {
         let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
-        Self::new_with_provider_and_facade(
+        HostInputs::injected(
             bamboo_home_dir,
             config,
             provider,
-            false,
-            None,
-            None,
-            Arc::new(NoopToolEventPublisher),
             memory_store,
             HostStartup::ManagedUpdate,
         )
+        .start()
         .await
     }
 
@@ -505,17 +568,14 @@ impl AppState {
         provider: Arc<dyn LLMProvider>,
         memory_store: bamboo_memory::memory_store::MemoryStore,
     ) -> Result<Self, AppError> {
-        Self::new_with_provider_and_facade(
+        HostInputs::injected(
             bamboo_home_dir,
             config,
             provider,
-            false,
-            None,
-            None,
-            Arc::new(NoopToolEventPublisher),
             memory_store,
             HostStartup::Normal,
         )
+        .start()
         .await
     }
 
@@ -528,44 +588,18 @@ impl AppState {
         tool_event_publisher: Arc<dyn ToolEventPublisher>,
     ) -> Result<Self, AppError> {
         let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
-        Self::new_with_provider_and_facade(
-            bamboo_home_dir,
-            config,
-            provider,
-            false,
-            None,
-            None,
+        HostInputs {
             tool_event_publisher,
-            memory_store,
-            HostStartup::Normal,
-        )
+            ..HostInputs::injected(
+                bamboo_home_dir,
+                config,
+                provider,
+                memory_store,
+                HostStartup::Normal,
+            )
+        }
+        .start()
         .await
-    }
-
-    fn new_with_provider_and_facade(
-        bamboo_home_dir: PathBuf,
-        config: Config,
-        provider: Arc<dyn LLMProvider>,
-        boot_provider_handle_available: bool,
-        boot_provider_registry: Option<Arc<bamboo_llm::ProviderRegistry>>,
-        config_facade: Option<Arc<bamboo_config::ConfigFacade>>,
-        tool_event_publisher: Arc<dyn ToolEventPublisher>,
-        memory_store: bamboo_memory::memory_store::MemoryStore,
-        startup: HostStartup,
-    ) -> impl std::future::Future<Output = Result<Self, AppError>> {
-        // Only the current phase is polled. Dropping the caller still cancels startup.
-        let inputs = HostInputs {
-            bamboo_home_dir,
-            config,
-            provider,
-            boot_provider_handle_available,
-            boot_provider_registry,
-            config_facade,
-            tool_event_publisher,
-            memory_store,
-            startup,
-        };
-        Box::pin(Self::build_host(Box::new(inputs)))
     }
 
     async fn build_host(inputs: Box<HostInputs>) -> Result<Self, AppError> {
@@ -576,20 +610,50 @@ impl AppState {
         let config_application = Arc::new(std::sync::RwLock::new(
             super::config_application::ConfigApplicationState::new(&boot_application_inputs),
         ));
+        let boot = BootApplication {
+            inputs: boot_application_inputs,
+            state: config_application,
+        };
+        let subagents = inputs.config.subagents();
         let root_child_budget = bamboo_storage::RootChildBudget {
-            max_descendants: inputs.config.subagents().max_descendants_per_root,
-            max_active: inputs.config.subagents().max_admitted_per_root,
-            max_births: inputs.config.subagents().max_child_births_per_root,
-            max_activations: inputs.config.subagents().max_child_activations_per_root,
+            max_descendants: subagents.max_descendants_per_root,
+            max_active: subagents.max_admitted_per_root,
+            max_births: subagents.max_child_births_per_root,
+            max_activations: subagents.max_child_activations_per_root,
         };
         let (session_store, storage) =
             init_storage_with_root_child_budget(&inputs.bamboo_home_dir, root_child_budget).await?;
+        let session_create_operations = Arc::new(
+            super::session_create_operations::SessionCreateOperationStore::new(
+                &inputs.bamboo_home_dir,
+            ),
+        );
+        let mutation_idempotency =
+            Arc::new(super::mutation_idempotency::MutationIdempotencyStore::default());
+
+        services::prune_session_receipts(&session_create_operations).await;
+        let project_store = Arc::new(
+            bamboo_projects::ProjectStore::open(&inputs.bamboo_home_dir).map_err(|error| {
+                AppError::InternalError(anyhow::anyhow!(
+                    "failed to initialize Project registry: {error}"
+                ))
+            })?,
+        );
+        let persistence = Arc::new(LockedSessionStore::new(storage.clone()));
+        let file_session_inbox = Arc::new(bamboo_storage::FileSessionInbox::new(
+            session_store.clone(),
+            bamboo_domain::SessionInboxLimits::default(),
+        ));
         Self::start_assembly(StorageReady {
             inputs,
             session_store,
             storage,
-            boot_application_inputs,
-            config_application,
+            session_create_operations,
+            mutation_idempotency,
+            project_store,
+            persistence,
+            file_session_inbox,
+            boot,
         })
         .await
     }
@@ -606,39 +670,23 @@ impl AppState {
             inputs,
             session_store,
             storage,
-            boot_application_inputs,
-            config_application,
+            session_create_operations,
+            mutation_idempotency,
+            project_store,
+            persistence,
+            file_session_inbox,
+            boot,
         } = ready;
         let HostInputs {
-            bamboo_home_dir,
+            bamboo_home_dir: data_dir,
             config,
             provider,
-            boot_provider_handle_available,
-            boot_provider_registry,
+            registry,
             config_facade,
             tool_event_publisher,
             memory_store,
             startup,
         } = *inputs;
-        let data_dir = bamboo_home_dir.clone();
-        let session_create_operations =
-            Arc::new(super::session_create_operations::SessionCreateOperationStore::new(&data_dir));
-        let mutation_idempotency =
-            Arc::new(super::mutation_idempotency::MutationIdempotencyStore::default());
-
-        services::prune_session_receipts(&session_create_operations).await;
-        let project_store = Arc::new(bamboo_projects::ProjectStore::open(&data_dir).map_err(
-            |error| {
-                AppError::InternalError(anyhow::anyhow!(
-                    "failed to initialize Project registry: {error}"
-                ))
-            },
-        )?);
-        let persistence = Arc::new(LockedSessionStore::new(storage.clone()));
-        let file_session_inbox = Arc::new(bamboo_storage::FileSessionInbox::new(
-            session_store.clone(),
-            bamboo_domain::SessionInboxLimits::default(),
-        ));
         let session_inbox: Arc<dyn bamboo_domain::SessionInboxPort> = file_session_inbox.clone();
         let session_activation_router = if startup.manages_updates() {
             bamboo_engine::SessionActivationRouter::new_for_managed_update()
@@ -667,7 +715,7 @@ impl AppState {
 
         let config = Arc::new(RwLock::new(config));
         let memory_store = memory_store
-            .with_plugin_home(bamboo_home_dir.clone(), config.clone())
+            .with_plugin_home(data_dir.clone(), config.clone())
             .with_plugin_authority(config_facade.clone());
         let tickets = Arc::new(
             super::ticket_application::TicketApplication::open(
@@ -685,11 +733,10 @@ impl AppState {
 
         let workspace_resolver = services::install_workspaces(&config, &data_dir);
 
-        let (permission_checker, permission_section) =
-            load_permission_checker(&bamboo_home_dir).await?;
+        let (permission_checker, permission_section) = load_permission_checker(&data_dir).await?;
         let permission_io_lock = Arc::new(tokio::sync::Mutex::new(()));
         let notification_service = Arc::new(bamboo_notification::NotificationService::new(
-            bamboo_home_dir.join("notification_preferences.json"),
+            data_dir.join("notification_preferences.json"),
         ));
         let managed_lifecycle_hooks = startup
             .manages_updates()
@@ -697,8 +744,7 @@ impl AppState {
         let session_watchers = super::watchers::SessionWatchers::with_lifecycle_hook_admission(
             managed_lifecycle_hooks.clone(),
         );
-        let (mcp_manager, _legacy_mcp_bootstrap) =
-            init_mcp_manager(config.clone(), &bamboo_home_dir);
+        let (mcp_manager, _legacy_mcp_bootstrap) = init_mcp_manager(config.clone(), &data_dir);
         let skill_manager = init_skill_manager(&data_dir).await;
         let metrics_service = init_metrics_service(&data_dir).await?;
 
@@ -728,31 +774,13 @@ impl AppState {
         // Only the explicit injection constructors have no boot registry.
         // Keep the exact supplied Arc as a Host-side source tag; a neighboring
         // managed registry must not turn this injected provider into a Host route.
-        let initial_injected_provider = boot_provider_registry.is_none().then(|| provider.clone());
+        let initial_injected_provider =
+            matches!(registry, BootRegistry::Injected).then(|| provider.clone());
         let (provider_lock, provider_handle) =
             build_provider_handles_with_injected(provider, initial_injected_provider.clone());
 
         // Initialize multi-provider registry (for features.provider_model_ref).
-        let config_snapshot = config.read().await;
-
-        let provider_registry =
-            services::registry(&config_snapshot, boot_provider_registry, &bamboo_home_dir).await;
-        if boot_provider_handle_available
-            && super::config_application::boot_provider_is_complete(
-                &config_snapshot,
-                &provider_registry,
-            )
-        {
-            config_application
-                .write()
-                .unwrap_or_else(|p| p.into_inner())
-                .record_applied(
-                    super::config_application::ConfigConsumer::ProviderRuntime,
-                    &boot_application_inputs,
-                );
-        }
-        drop(config_snapshot);
-
+        let provider_registry = registry.resolve(&config, &data_dir, &boot).await;
         let provider_router = Arc::new(bamboo_llm::ProviderModelRouter::new(
             provider_registry.clone(),
         ));
@@ -854,7 +882,7 @@ impl AppState {
                 .with_actor_directory(session_store.clone()),
         );
         let discussions = crate::discussions::Discussions::new(
-            &bamboo_home_dir,
+            &data_dir,
             storage.clone(),
             session_inbox.clone(),
             session_activation_router.clone(),
@@ -869,7 +897,7 @@ impl AppState {
             session_repo: session_repo.clone(),
             session_store: session_store.clone(),
             storage: storage.clone(),
-            app_data_dir: bamboo_home_dir.clone(),
+            app_data_dir: data_dir.clone(),
             notification_service: notification_service.clone(),
             session_event_senders: session_event_senders.clone(),
             session_watchers: session_watchers.clone(),
@@ -1185,7 +1213,7 @@ impl AppState {
         let (credential_store, fabric_deployer) = services::deployer(
             &config,
             &config_io_lock,
-            &bamboo_home_dir,
+            &data_dir,
             config_facade.clone(),
             &account_sink,
             &config_snapshot,
@@ -1400,13 +1428,8 @@ impl AppState {
             .map_err(|error| AppError::InternalError(anyhow::anyhow!(error)))?,
         );
         // Connect starts from the boot platform snapshot before config watching begins.
-        config_application
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .record_applied(
-                super::config_application::ConfigConsumer::ConnectManager,
-                &boot_application_inputs,
-            );
+        boot.record(super::config_application::ConfigConsumer::ConnectManager);
+        let config_application = boot.state;
         // Dedicated adapter shared by Guardian, Workflow and native Work.
         // Guardian passes an explicit model and registers its own terminal wait;
         // native Work uses the same saved role resolver as the Root tools.
@@ -1455,13 +1478,12 @@ impl AppState {
         // Never stall boot on plugin startup. Tests can wait for the locked
         // reconciliation pass via AppState::wait_for_boot_reconcile_services (#486).
         let boot_reconcile_services_handle = services::reconcile_services(
-            bamboo_home_dir.clone(),
+            data_dir.clone(),
             service_manager.clone(),
             tool_event_router.clone(),
         );
 
-        let local_chats =
-            crate::handlers::agent::local_chat::LocalChats::new(&bamboo_home_dir).await;
+        let local_chats = crate::handlers::agent::local_chat::LocalChats::new(&data_dir).await;
 
         // Publish the persisted retry policy before the watcher starts, so the
         // first request already uses the operator's values rather than the
@@ -1470,7 +1492,7 @@ impl AppState {
 
         let (config_watcher, config_live_health, mcp_config_live_health) =
             super::config_runtime::ConfigWatcherRuntime::start(
-                bamboo_home_dir.clone(),
+                data_dir.clone(),
                 config.clone(),
                 config_facade.clone(),
                 config_io_lock.clone(),
@@ -1493,7 +1515,7 @@ impl AppState {
             browser,
             local_chats,
             child_adapter,
-            app_data_dir: bamboo_home_dir,
+            app_data_dir: data_dir,
             discussions,
             official_plugins,
             memory_store,
@@ -2158,17 +2180,20 @@ mod boot_gold_identity_tests {
                 .unwrap(),
         );
         let selected = registry.get_default().unwrap();
-        let state = AppState::new_with_provider_and_facade(
-            dir.path().into(),
-            config,
-            selected.clone(),
-            true,
-            Some(registry.clone()),
-            None,
-            Arc::new(NoopToolEventPublisher),
-            bamboo_memory::memory_store::MemoryStore::new(dir.path().join("jiandu")),
-            HostStartup::LegacyIngress,
-        )
+        let state = HostInputs {
+            registry: BootRegistry::Configured {
+                registry: registry.clone(),
+                provider_available: true,
+            },
+            ..HostInputs::injected(
+                dir.path().into(),
+                config,
+                selected.clone(),
+                bamboo_memory::memory_store::MemoryStore::new(dir.path().join("jiandu")),
+                HostStartup::LegacyIngress,
+            )
+        }
+        .start()
         .await
         .unwrap();
         assert!(Arc::ptr_eq(&state.provider_registry, &registry));
