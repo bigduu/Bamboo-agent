@@ -81,11 +81,8 @@ use std::time::Duration;
 use colored::Colorize;
 
 use crate::admin_cli::{
-    confirm, guard_id_segment, server_error_message, truncate, unreachable, ConnArgs,
+    confirm, guard_id_segment, read_json, send_json, server_error_message, truncate, ConnArgs,
 };
-
-/// Plain reads (`list`) get the ordinary admin-CLI budget.
-const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Install/update can copy a local archive, unpack a `.tar.gz`/`.zip`, or
 /// download over the network — give it a generous budget vs. the plain reads,
@@ -261,15 +258,11 @@ pub async fn install(
     )?;
     let base = conn.api_base();
     let url = format!("{base}/plugins/install");
-    let resp = reqwest::Client::new()
+
+    let request = reqwest::Client::new()
         .post(&url)
-        .timeout(PLUGIN_MUTATE_TIMEOUT)
-        .json(&serde_json::json!({ "source": source }))
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
-    let status = resp.status();
-    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+        .json(&serde_json::json!({"source":source}));
+    let (status, body) = send_json(&base, request, PLUGIN_MUTATE_TIMEOUT).await?;
     if status.is_success() {
         let id_suffix = body
             .get("id")
@@ -313,16 +306,8 @@ pub async fn install(
 pub async fn list(conn: ConnArgs, json: bool) -> anyhow::Result<()> {
     let base = conn.api_base();
     let url = format!("{base}/plugins");
-    let resp = reqwest::Client::new()
-        .get(&url)
-        .timeout(REQUEST_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
-    if !resp.status().is_success() {
-        anyhow::bail!("GET {url} -> HTTP {}", resp.status());
-    }
-    let v: serde_json::Value = resp.json().await?;
+
+    let v = read_json(&reqwest::Client::new(), &base, &url, None).await?;
     if json {
         println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(());
@@ -418,14 +403,13 @@ pub async fn remove(conn: ConnArgs, id: &str, yes: bool) -> anyhow::Result<()> {
     }
     let base = conn.api_base();
     let url = format!("{base}/plugins/{id}");
-    let resp = reqwest::Client::new()
-        .delete(&url)
-        .timeout(PLUGIN_MUTATE_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
-    let status = resp.status();
-    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+
+    let (status, body) = send_json(
+        &base,
+        reqwest::Client::new().delete(&url),
+        PLUGIN_MUTATE_TIMEOUT,
+    )
+    .await?;
     if status.is_success() {
         println!("{} plugin '{id}' removed", "✓".green());
         Ok(())
@@ -466,15 +450,11 @@ pub async fn update(
     )?;
     let base = conn.api_base();
     let url = format!("{base}/plugins/{id}/update");
-    let resp = reqwest::Client::new()
+
+    let request = reqwest::Client::new()
         .post(&url)
-        .timeout(PLUGIN_MUTATE_TIMEOUT)
-        .json(&serde_json::json!({ "source": source }))
-        .send()
-        .await
-        .map_err(|e| unreachable(&base, e))?;
-    let status = resp.status();
-    let body: serde_json::Value = resp.json().await.unwrap_or(serde_json::Value::Null);
+        .json(&serde_json::json!({"source":source}));
+    let (status, body) = send_json(&base, request, PLUGIN_MUTATE_TIMEOUT).await?;
     if status.is_success() {
         println!("{} plugin '{id}' updated from '{source_spec}'", "✓".green());
         Ok(())
