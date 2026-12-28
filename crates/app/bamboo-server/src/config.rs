@@ -57,12 +57,6 @@ pub struct ClientIpKeyExtractor {
 }
 
 impl ClientIpKeyExtractor {
-    /// The default, non-spoofable peer-IP extractor.
-    #[cfg(test)]
-    fn peer_ip() -> Self {
-        Self { trusted_hops: None }
-    }
-
     fn client_ip_from_xff(&self, req: &ServiceRequest) -> Option<IpAddr> {
         let hops = self.trusted_hops?;
         req.headers()
@@ -121,16 +115,19 @@ fn parse_forwarded_ip(s: &str) -> Option<IpAddr> {
 fn rate_limiter_config(
     per_second: u64,
     burst: u32,
-    key_extractor: ClientIpKeyExtractor,
+    trusted_hops: Option<NonZeroUsize>,
+    serve_frontend_assets: bool,
 ) -> RateLimiterConfig<ClientIpKeyExtractor> {
-    // One cell replenishes every `1000 / per_second` ms (>=1), allowing `per_second`
-    // sustained req/s with a `burst` bucket. Clamp to >=1 so a bad env value can't
-    // produce a zero period/burst (which `RateLimiterConfig::new` would panic on).
-    RateLimiterConfig::new(rate_limit_period(per_second), burst.max(1), key_extractor)
-}
-
-fn rate_limit_period(per_second: u64) -> std::time::Duration {
-    std::time::Duration::from_millis((1000 / per_second.max(1)).max(1))
+    // Governor needs a nonzero period and burst, even for invalid operator settings.
+    let period = std::time::Duration::from_millis((1000 / per_second.max(1)).max(1));
+    let limiter =
+        RateLimiterConfig::new(period, burst.max(1), ClientIpKeyExtractor { trusted_hops });
+    if serve_frontend_assets {
+        // Cold page loads must not consume the API and login budget.
+        limiter.with_frontend_asset_quota(period, 256)
+    } else {
+        limiter
+    }
 }
 
 /// Build the per-IP rate-limiter config applied to the PRODUCTION (network-bound)
@@ -169,14 +166,7 @@ pub(crate) fn production_rate_limiter(
         );
     }
 
-    let limiter = rate_limiter_config(per_second, burst, ClientIpKeyExtractor { trusted_hops });
-    if serve_frontend_assets {
-        // A cold Lotus page loads many asset chunks together. Give these reads
-        // their own finite burst so they cannot exhaust the API/login budget.
-        limiter.with_frontend_asset_quota(rate_limit_period(per_second), 256)
-    } else {
-        limiter
-    }
+    rate_limiter_config(per_second, burst, trusted_hops, serve_frontend_assets)
 }
 
 /// True when `bind` is a loopback/desktop address, for which the per-IP DoS
@@ -646,8 +636,8 @@ mod tests {
     fn rate_limiter_config_clamps_degenerate_values() {
         // 0 per_second / 0 burst would make finish() reject; the clamps keep it
         // valid (no panic).
-        let _ = rate_limiter_config(0, 0, ClientIpKeyExtractor::peer_ip());
-        let _ = rate_limiter_config(1000, 1, ClientIpKeyExtractor::peer_ip());
+        let _ = rate_limiter_config(0, 0, None, false);
+        let _ = rate_limiter_config(1000, 1, None, true);
     }
 
     #[test]
@@ -724,7 +714,7 @@ mod tests {
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
         // burst=2: the first two requests from an IP pass, the rest are throttled.
-        let conf = rate_limiter_config(1, 2, ClientIpKeyExtractor::peer_ip());
+        let conf = rate_limiter_config(1, 2, None, false);
         let app = test::init_service(
             App::new()
                 .wrap(RateLimit::new(&conf))
@@ -765,7 +755,7 @@ mod tests {
         use actix_web::test;
         use std::net::{Ipv4Addr, SocketAddr};
 
-        let ke = ClientIpKeyExtractor::peer_ip();
+        let ke = ClientIpKeyExtractor { trusted_hops: None };
         let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 5000);
         let req = test::TestRequest::get()
             .peer_addr(peer)
@@ -1127,7 +1117,7 @@ mod tests {
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
         // burst=1: the 2nd GET from an IP is throttled.
-        let conf = rate_limiter_config(1, 1, ClientIpKeyExtractor::peer_ip());
+        let conf = rate_limiter_config(1, 1, None, false);
         let app = test::init_service(
             wrap_governor_and_cors(
                 App::new(),
@@ -1176,7 +1166,7 @@ mod tests {
         use actix_web::{test, web, App, HttpResponse};
         use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-        let conf = rate_limiter_config(1, 1, ClientIpKeyExtractor::peer_ip());
+        let conf = rate_limiter_config(1, 1, None, false);
         let app = test::init_service(
             App::new()
                 .wrap(build_cors("0.0.0.0", 9562)) // inner (WRONG)
