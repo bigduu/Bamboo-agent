@@ -6,7 +6,6 @@ use cron::Schedule as CronSchedule;
 
 use crate::app_state::AppState;
 use crate::handlers::agent::schedules::types::{CreateScheduleRequest, PatchScheduleRequest};
-use crate::project_context::ProjectWorkspaceValidationError;
 use crate::schedule_app::run_config::{validate_run_config, RunConfigError};
 use crate::schedule_app::store::ScheduleDefinitionChanges;
 use crate::schedule_app::{ScheduleRunConfig, ScheduleTrigger};
@@ -233,47 +232,13 @@ fn run_config_error(error: RunConfigError) -> HttpResponse {
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("failed to validate run_config.project_id: {source}"),
         ),
-        RunConfigError::Workspace(ProjectWorkspaceValidationError::Invalid {
-            code,
-            workspace,
-            message,
-        }) => {
-            let status = if code.starts_with("project_path_") {
-                StatusCode::CONFLICT
-            } else {
-                StatusCode::BAD_REQUEST
-            };
-            HttpResponse::build(status).json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": code,
-                    "message": message
-                },
-                "workspace": workspace,
-            }))
-        }
-        RunConfigError::Workspace(ProjectWorkspaceValidationError::Conflict {
-            workspace,
-            owner_project_id,
-            session_project_id,
-        }) => HttpResponse::Conflict().json(serde_json::json!({
-            "error": {
-                "type": "api_error",
-                "code": "project_workspace_conflict",
-                "message": "Workspace belongs to another Project"
-            },
-            "workspace": workspace,
-            "owner_project_id": owner_project_id,
-            "session_project_id": session_project_id,
-        })),
-        RunConfigError::Workspace(ProjectWorkspaceValidationError::Store(
-            bamboo_projects::ProjectStoreError::AmbiguousWorkspace(error),
-        )) => crate::project_context::workspace_ambiguity_response(error),
-        RunConfigError::Workspace(ProjectWorkspaceValidationError::Store(error)) => {
-            crate::error::json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("failed to validate run_config.workspace_path: {error}"),
-            )
+        RunConfigError::Workspace(error) => {
+            error.into_assignment_response().unwrap_or_else(|error| {
+                crate::error::json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("failed to validate run_config.workspace_path: {error}"),
+                )
+            })
         }
     }
 }

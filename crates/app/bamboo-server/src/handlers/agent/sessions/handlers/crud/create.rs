@@ -956,57 +956,21 @@ async fn create_session_once(
         &state.workspace_resolver,
     ) {
         Ok(workspace) => workspace,
-        Err(error) => {
-            return match error {
-                crate::project_context::ProjectWorkspaceValidationError::Invalid {
-                    code,
-                    workspace,
-                    message,
-                } => {
-                    let project_path_error = code.starts_with("project_path_");
-                    let mut response = if project_path_error {
-                        HttpResponse::Conflict()
-                    } else {
-                        HttpResponse::BadRequest()
-                    };
-                    let mut body = serde_json::json!({
-                        "error": {
-                            "type": "api_error",
-                            "code": code,
-                            "message": message
-                        },
-                        "workspace": workspace,
-                    });
-                    if project_path_error {
-                        body["project_id"] = serde_json::json!(req.project_id);
-                        body["project_path"] = body["workspace"].clone();
-                    }
-                    Ok(response.json(body))
-                }
-                crate::project_context::ProjectWorkspaceValidationError::Conflict {
-                    workspace,
-                    owner_project_id,
-                    session_project_id,
-                } => Ok(HttpResponse::Conflict().json(serde_json::json!({
-                    "error": {
-                        "type": "api_error",
-                        "code": "project_workspace_conflict",
-                        "message": "Workspace belongs to another Project"
-                    },
-                    "workspace": workspace,
-                    "owner_project_id": owner_project_id,
-                    "session_project_id": session_project_id,
-                }))),
-                crate::project_context::ProjectWorkspaceValidationError::Store(
-                    bamboo_projects::ProjectStoreError::AmbiguousWorkspace(error),
-                ) => Ok(crate::project_context::workspace_ambiguity_response(error)),
-                crate::project_context::ProjectWorkspaceValidationError::Store(error) => {
-                    Err(crate::error::json_internal_server_error(format!(
-                        "Failed to validate workspace Project ownership: {error}"
-                    )))
-                }
-            };
+        // This endpoint also reports the requested Project and the missing
+        // or inaccessible path. The ordinary assignment response omits both.
+        Err(crate::project_context::ProjectWorkspaceValidationError::Invalid {
+            code,
+            workspace,
+            message,
+        }) if code.starts_with("project_path_") => {
+            return Ok(HttpResponse::Conflict().json(serde_json::json!({
+                "error": { "type": "api_error", "code": code, "message": message },
+                "workspace": workspace,
+                "project_id": req.project_id,
+                "project_path": workspace,
+            })));
         }
+        Err(error) => return error.into_session_response(),
     };
     let category = match req
         .category
@@ -1086,77 +1050,22 @@ async fn create_session_once(
         .refresh_session_prompt_read_only(&mut session)
         .await
     {
-        return Ok(match error {
-            bamboo_engine::project_context::ProjectContextError::WorkspaceConflict {
-                workspace,
-                owner_project_id,
-                session_project_id,
-            } => HttpResponse::Conflict().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "project_workspace_conflict",
-                    "message": "Workspace belongs to another Project"
-                },
-                "workspace": workspace,
-                "owner_project_id": owner_project_id,
-                "session_project_id": session_project_id,
-            })),
-            bamboo_engine::project_context::ProjectContextError::AmbiguousWorkspace(error) => {
-                crate::project_context::workspace_ambiguity_response(error)
-            }
-            bamboo_engine::project_context::ProjectContextError::UnassignedWorkspaceConflict {
-                workspace,
-                owner_project_id,
-            } => HttpResponse::Conflict().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "project_workspace_conflict",
-                    "message": "Workspace belongs to another Project"
-                },
-                "workspace": workspace,
-                "owner_project_id": owner_project_id,
-                "session_project_id": "unassigned",
-            })),
-            bamboo_engine::project_context::ProjectContextError::WorkspaceInvalid {
-                workspace,
-                message,
-            } => HttpResponse::BadRequest().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "workspace_invalid",
-                    "message": message
-                },
-                "workspace": workspace,
-            })),
-            bamboo_engine::project_context::ProjectContextError::ProjectPathMissing {
-                project_id,
-            } => HttpResponse::Conflict().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "project_path_missing",
-                    "message": "Assigned Project has no configured project_path"
-                },
-                "project_id": project_id,
-            })),
-            bamboo_engine::project_context::ProjectContextError::ProjectPathUnavailable {
-                project_id,
-                project_path,
-                message,
-            } => HttpResponse::Conflict().json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": "project_path_unavailable",
-                    "message": message
-                },
-                "project_id": project_id,
-                "project_path": project_path,
-            })),
-            error => {
-                return Err(crate::error::json_internal_server_error(format!(
-                    "Failed to initialize Project prompt context: {error}"
-                )));
-            }
-        });
+        use bamboo_engine::project_context::ProjectContextError;
+        // A new session has no persisted identity to repair. Retain the
+        // creation-specific initialization error for all other failures.
+        return match error {
+            ProjectContextError::WorkspaceConflict { .. }
+            | ProjectContextError::AmbiguousWorkspace(_)
+            | ProjectContextError::UnassignedWorkspaceConflict { .. }
+            | ProjectContextError::WorkspaceInvalid { .. }
+            | ProjectContextError::ProjectPathMissing { .. }
+            | ProjectContextError::ProjectPathUnavailable { .. } => Ok(
+                crate::project_context::project_context_error_response(error),
+            ),
+            error => Err(crate::error::json_internal_server_error(format!(
+                "Failed to initialize Project prompt context: {error}"
+            ))),
+        };
     }
 
     let save_started = Instant::now();

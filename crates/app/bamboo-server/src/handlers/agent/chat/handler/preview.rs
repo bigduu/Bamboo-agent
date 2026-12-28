@@ -50,52 +50,13 @@ struct Membership {
 }
 
 fn workspace_error(error: crate::project_context::ProjectWorkspaceValidationError) -> HttpResponse {
-    use crate::project_context::{
-        ProjectWorkspaceValidationError as Error, SessionWorkspaceValidationError,
-    };
-    match error {
-        Error::Invalid {
-            code,
-            workspace,
-            message,
-        } => {
-            let mut response = if code.starts_with("project_path_") {
-                HttpResponse::Conflict()
-            } else {
-                HttpResponse::BadRequest()
-            };
-            response.json(serde_json::json!({
-                "error": {
-                    "type": "api_error",
-                    "code": code,
-                    "message": message
-                },
-                "workspace": workspace,
-            }))
-        }
-
-        Error::Conflict {
-            workspace,
-            owner_project_id,
-            session_project_id,
-        } => crate::project_context::session_workspace_error_response(
-            SessionWorkspaceValidationError::Conflict {
-                workspace,
-                owner_project_id,
-                session_project_id,
-            },
-        ),
-        Error::Store(bamboo_projects::ProjectStoreError::AmbiguousWorkspace(error)) => {
-            crate::project_context::workspace_ambiguity_response(error)
-        }
-        Error::Store(error) => {
-            tracing::error!(%error, "failed to validate workspace Project ownership");
-            crate::error::json_error(
-                actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
-                "Failed to validate workspace Project ownership",
-            )
-        }
-    }
+    error.into_assignment_response().unwrap_or_else(|error| {
+        tracing::error!(%error, "failed to validate workspace Project ownership");
+        crate::error::json_error(
+            actix_web::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "Failed to validate workspace Project ownership",
+        )
+    })
 }
 
 impl Chat<'_> {
