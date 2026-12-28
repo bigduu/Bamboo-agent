@@ -23,27 +23,26 @@ pub async fn create_schedule(
     state: web::Data<AppState>,
     req: web::Json<CreateScheduleRequest>,
 ) -> Result<HttpResponse> {
+    let req = req.into_inner();
     let name = match validate_schedule_name(&req.name) {
         Ok(name) => name,
         Err(response) => return Ok(*response),
     };
-    let resolved = match resolve_create_schedule_definition(&req) {
+    let definition = match resolve_create_schedule_definition(&req) {
         Ok(value) => value,
         Err(response) => return Ok(*response),
     };
     if let Err(response) = validate_workflow_target(&req.trigger, &req.run_config) {
         return Ok(*response);
     }
-    let enabled = req.enabled;
-    let run_config =
-        match validate_auto_execute_run_config(&state, req.into_inner().run_config).await {
-            Ok(run_config) => run_config,
-            Err(response) => return Ok(*response),
-        };
+    let run_config = match validate_auto_execute_run_config(&state, req.run_config).await {
+        Ok(run_config) => run_config,
+        Err(response) => return Ok(*response),
+    };
 
     let created = state
         .schedule_store
-        .create_schedule_with_definition(name, enabled, run_config, resolved.definition)
+        .create_schedule_with_definition(name, req.enabled, run_config, definition)
         .await
         .map_err(|error| internal_server_error("create schedule", error))?;
 
@@ -86,14 +85,14 @@ pub async fn patch_schedule(
         None => None,
     };
 
-    let resolved = match resolve_patch_schedule_definition(&req) {
+    let definition = match resolve_patch_schedule_definition(&req) {
         Ok(value) => value,
         Err(response) => return Ok(*response),
     };
 
     match state
         .schedule_store
-        .patch_schedule_with_definition(&id, name, req.enabled, run_config, resolved.definition)
+        .patch_schedule_with_definition(&id, name, req.enabled, run_config, definition)
         .await
     {
         Ok(Some(schedule)) => Ok(HttpResponse::Ok().json(ScheduleView::from(schedule))),

@@ -32,8 +32,6 @@ pub async fn preview_schedule(req: web::Json<PreviewScheduleRequest>) -> Result<
         req.timezone.as_deref(),
         req.start_at,
         req.end_at,
-        None,
-        None,
     ) {
         return Ok(*response);
     }
