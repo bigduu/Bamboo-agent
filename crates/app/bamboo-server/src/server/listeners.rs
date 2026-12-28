@@ -139,19 +139,12 @@ pub(super) fn build_bind_listeners(bind: &str, port: u16) -> Result<Vec<TcpListe
                 }
             }
         }
-    } else if bind.contains(':') {
-        // Treat as IPv6 literal.
-        let addr = if bind.starts_with('[') {
-            format!("{bind}:{port}")
-        } else {
-            format!("[{bind}]:{port}")
-        };
-        listeners.push(
-            try_make_listener(&addr).map_err(|e| format!("Failed to bind listener {addr}: {e}"))?,
-        );
     } else {
-        // IPv4 literal or hostname.
-        let addr = format!("{bind}:{port}");
+        let addr = if bind.contains(':') && !bind.starts_with('[') {
+            format!("[{bind}]:{port}")
+        } else {
+            format!("{bind}:{port}")
+        };
         listeners.push(
             try_make_listener(&addr).map_err(|e| format!("Failed to bind listener {addr}: {e}"))?,
         );
