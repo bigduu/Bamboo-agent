@@ -7,10 +7,66 @@ use bamboo_memory::memory_store::{
     DurableMemoryStatus, DurableMemoryType, MemoryScope, TemporalGranularity,
 };
 
-use super::args::{FilterTypeSet, QueryFilters};
+use super::args::{FilterTypeSet, MemoryArgs, QueryFilters};
 use super::{MemoryTool, MAX_MEMORY_QUERY_CHARS, MAX_QUERY_ALIASES};
 
 impl MemoryTool {
+    pub(super) fn parse_arguments(
+        args: serde_json::Value,
+        plan_read_only: bool,
+    ) -> Result<MemoryArgs, ToolError> {
+        if args.get("section_id").is_some() {
+            return Err(ToolError::InvalidArguments(
+                "section_id comes from Bamboo's server-side assignment. Select the scope with scope=section."
+                    .to_string(),
+            ));
+        }
+        if plan_read_only
+            && !args
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|action| {
+                    matches!(
+                        action,
+                        "session_read"
+                            | "session_append"
+                            | "session_replace"
+                            | "session_clear"
+                            | "session_list_topics"
+                    )
+                })
+        {
+            return Err(ToolError::Execution(
+                "Plan Mode permits only Session note operations through memory".into(),
+            ));
+        }
+        if let Some(action @ ("reflect" | "lessons")) = args["action"].as_str() {
+            let fields: &[&str] = if action == "reflect" {
+                &["action", "scope", "kind", "title", "content", "triggers"]
+            } else {
+                &["action", "scope", "query"]
+            };
+            if args
+                .as_object()
+                .is_some_and(|obj| obj.keys().any(|key| !fields.contains(&key.as_str())))
+            {
+                return Err(ToolError::InvalidArguments("Unexpected learning argument; only the host may provide evidence or identities".into()));
+            }
+        }
+        serde_json::from_value(args)
+            .map_err(|error| ToolError::InvalidArguments(format!("Invalid memory args: {error}")))
+    }
+
+    pub(super) fn durable_scope(
+        scope: Option<&str>,
+        session_error: &'static str,
+    ) -> Result<MemoryScope, ToolError> {
+        match Self::parse_scope(scope)? {
+            MemoryScope::Session => Err(ToolError::InvalidArguments(session_error.into())),
+            scope => Ok(scope),
+        }
+    }
+
     // Keep the native query contract in sync with Jiandu MCP.
     pub(super) fn query_with_aliases(
         query: Option<String>,

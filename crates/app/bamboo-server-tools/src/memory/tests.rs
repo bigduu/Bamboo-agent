@@ -1000,6 +1000,41 @@ fn memory_schema_teaches_the_llm_native_recall_and_authority_contract() {
 }
 
 #[tokio::test]
+async fn memory_dispatch_keeps_action_specific_validation_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let tool = build_memory_tool(dir.path());
+    for (args, reason) in [
+        (
+            json!({"action":"write","scope":"project","type":"bad","title":"t","content":"c"}),
+            "Project memory requires an assigned Project",
+        ),
+        (
+            json!({"action":"find_duplicates","scope":"project","type":"bad","title":"t"}),
+            "invalid type 'bad'",
+        ),
+        // An ID still uses the legacy locator even when a stale scope was sent.
+        (
+            json!({"action":"purge","id":"example","scope":"obsolete","project_key":"p"}),
+            "project_key requires",
+        ),
+        (
+            json!({"action":"purge","id":" ","scope":"obsolete","project_key":"p"}),
+            "invalid scope 'obsolete'",
+        ),
+        (
+            json!({"action":"purge","id":"example","scope":" SECTION "}),
+            SECTION_UNAVAILABLE,
+        ),
+    ] {
+        let result = tool.invoke(args, test_context("unassigned")).await;
+        assert!(
+            matches!(result, Err(ToolError::InvalidArguments(ref error)) if error.starts_with(reason)),
+            "expected {reason}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn memory_lookup_requires_scope_or_selected_id_and_respects_plan_mode() {
     let dir = tempfile::tempdir().unwrap();
     let tool = build_memory_tool(dir.path());
