@@ -76,22 +76,13 @@ impl Pipeline<'_> {
                 // The Supervisor's tagged Planner wait has the same
                 // bounded journal need; ordinary tagged/Guardian
                 // final-message deferral remains unchanged.
-                let reasoning = (!stream_output.reasoning_content.trim().is_empty())
-                    .then_some(stream_output.reasoning_content);
-                let reasoning_signature = reasoning
-                    .as_ref()
-                    .and_then(|_| stream_output.reasoning_signature.clone());
-                let message = assistant_with_visible_identity(
-                    Message::assistant_with_reasoning(stream_output.content, None, reasoning)
-                        .with_reasoning_signature(reasoning_signature),
-                    stream_output.visible_message,
-                );
+
+                let (message, items) = stream_assistant(stream_output, None);
                 let buffered_message = (self.config.features_final_evidence_check
                     || round.acceptance_stage.buffers_reply())
                 .then(|| message.clone());
-                let mut native_items = Some(stream_output.provider_transcript_items);
 
-                commit_assistant_message(self.session, message, &mut native_items)?;
+                commit_assistant_message(self.session, message, &mut Some(items))?;
                 if let Some(message) = buffered_message.as_ref() {
                     publish_buffered_message(self.event_tx, message).await;
                 }
@@ -146,11 +137,6 @@ impl Pipeline<'_> {
             stream_output.reasoning_content = reasoning;
             stream_output.reasoning_signature = signature;
         }
-        let reasoning = (!stream_output.reasoning_content.trim().is_empty())
-            .then_some(stream_output.reasoning_content);
-        let reasoning_signature = reasoning
-            .as_ref()
-            .and_then(|_| stream_output.reasoning_signature.clone());
         let eval_model = self
             .state
             .auxiliary_models
@@ -162,11 +148,8 @@ impl Pipeline<'_> {
             &self.llm,
             self.state.auxiliary_models.fast_model_provider.as_ref(),
         );
-        let mut assistant = assistant_with_visible_identity(
-            Message::assistant_with_reasoning(stream_output.content, None, reasoning)
-                .with_reasoning_signature(reasoning_signature),
-            stream_output.visible_message,
-        );
+
+        let (mut assistant, items) = stream_assistant(stream_output, None);
         // Worker transcripts and private drafts have separate delivery contracts.
         if self.session.kind == bamboo_domain::SessionKind::Root
             && !self.delivery.private_reply
@@ -197,7 +180,7 @@ impl Pipeline<'_> {
                 self.turn_counter + 1,
                 self.llm.clone(),
                 gold_provider,
-                stream_output.provider_transcript_items,
+                items,
                 self.state
                     .auxiliary_models
                     .fast_model_provider

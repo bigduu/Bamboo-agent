@@ -1054,46 +1054,58 @@ async fn ensure_discovery_allowed(
     Ok(())
 }
 
+async fn checkpoint_discovery(
+    session: &mut Session,
+    config: &AgentLoopConfig,
+    step: &str,
+) -> Result<(), AgentError> {
+    if let Some(persistence) = &config.persistence {
+        persistence
+            .save_runtime_session(session)
+            .await
+            .map_err(|error| {
+                AgentError::Tool(format!("{step} checkpoint could not be persisted: {error}"))
+            })?;
+    }
+    Ok(())
+}
+
+// Ordinary, tool and discovery replies share the same visible identity.
+// A provider signature covers only its retained reasoning block. The split
+// recovery checkpoint has a different contract and is handled at that site.
+fn stream_assistant(
+    output: StreamHandlingOutput,
+    calls: Option<Vec<bamboo_domain::ToolCall>>,
+) -> (Message, Vec<ProviderTranscriptItem>) {
+    let reasoning =
+        (!output.reasoning_content.trim().is_empty()).then_some(output.reasoning_content);
+    let signature = reasoning.as_ref().and(output.reasoning_signature);
+    let assistant = Message::assistant_with_reasoning(output.content, calls, reasoning)
+        .with_reasoning_signature(signature);
+    (
+        assistant_with_visible_identity(assistant, output.visible_message),
+        output.provider_transcript_items,
+    )
+}
+
 async fn commit_sticky_fallback_discovery_round(
-    stream_output: StreamHandlingOutput,
+    mut stream_output: StreamHandlingOutput,
     session: &mut Session,
     config: &AgentLoopConfig,
     tool_schemas: &[bamboo_agent_core::tools::ToolSchema],
 ) -> Result<Option<[u8; 32]>, AgentError> {
     ensure_discovery_allowed(session, config).await?;
-    let reasoning = (!stream_output.reasoning_content.trim().is_empty())
-        .then_some(stream_output.reasoning_content);
-    let reasoning_signature = reasoning
-        .as_ref()
-        .and_then(|_| stream_output.reasoning_signature.clone());
-    let tool_calls = stream_output.tool_calls;
-    let mut assistant = assistant_with_visible_identity(
-        Message::assistant_with_reasoning(
-            stream_output.content,
-            Some(tool_calls.clone()),
-            reasoning,
-        )
-        .with_reasoning_signature(reasoning_signature),
-        stream_output.visible_message,
-    );
+
+    let tool_calls = std::mem::take(&mut stream_output.tool_calls);
+    let (mut assistant, items) = stream_assistant(stream_output, Some(tool_calls.clone()));
     assistant.never_compress = true;
     assistant.metadata = Some(serde_json::json!({
         "runtime_kind": STICKY_DISCOVERY_RUNTIME_KIND,
         "version": STICKY_DISCOVERY_RUNTIME_VERSION,
     }));
-    let mut native_items = Some(stream_output.provider_transcript_items);
-    commit_assistant_message(session, assistant, &mut native_items)?;
 
-    if let Some(persistence) = config.persistence.as_ref() {
-        persistence
-            .save_runtime_session(session)
-            .await
-            .map_err(|error| {
-                AgentError::Tool(format!(
-                    "sticky discovery assistant checkpoint could not be persisted: {error}"
-                ))
-            })?;
-    }
+    commit_assistant_message(session, assistant, &mut Some(items))?;
+    checkpoint_discovery(session, config, "sticky discovery assistant").await?;
 
     let discovery_is_alone = tool_calls.len() == 1
         && tool_calls[0].function.name == bamboo_domain::DISCOVERY_CONTROL_FALLBACK_TOOL_NAME;
@@ -1205,16 +1217,7 @@ async fn commit_sticky_fallback_discovery_round(
         session.add_message(result);
     }
 
-    if let Some(persistence) = config.persistence.as_ref() {
-        persistence
-            .save_runtime_session(session)
-            .await
-            .map_err(|error| {
-                AgentError::Tool(format!(
-                    "sticky discovery result checkpoint could not be persisted: {error}"
-                ))
-            })?;
-    }
+    checkpoint_discovery(session, config, "sticky discovery result").await?;
     Ok(fingerprint)
 }
 
@@ -1285,19 +1288,10 @@ async fn commit_openai_client_tool_search_round(
         &stream_output.provider_transcript_items,
     )
     .await?;
-    let reasoning = (!stream_output.reasoning_content.trim().is_empty())
-        .then_some(stream_output.reasoning_content);
-    let reasoning_signature = reasoning
-        .as_ref()
-        .and_then(|_| stream_output.reasoning_signature.clone());
-    let message = assistant_with_visible_identity(
-        Message::assistant_with_reasoning(stream_output.content, None, reasoning)
-            .with_reasoning_signature(reasoning_signature),
-        stream_output.visible_message,
-    );
+
+    let (message, items) = stream_assistant(stream_output, None);
     let anchor = message.id.clone();
-    let mut provider_items = Some(stream_output.provider_transcript_items);
-    commit_assistant_message(session, message.clone(), &mut provider_items)?;
+    commit_assistant_message(session, message.clone(), &mut Some(items))?;
     let mut fingerprints = Vec::with_capacity(host_outputs.len());
     for ClientToolSearchOutput { item, fingerprint } in host_outputs {
         session
@@ -1309,16 +1303,8 @@ async fn commit_openai_client_tool_search_round(
             })?;
         fingerprints.push(fingerprint);
     }
-    if let Some(persistence) = config.persistence.as_ref() {
-        persistence
-            .save_runtime_session(session)
-            .await
-            .map_err(|error| {
-                AgentError::Tool(format!(
-                    "OpenAI client tool-search checkpoint could not be persisted: {error}"
-                ))
-            })?;
-    }
+
+    checkpoint_discovery(session, config, "OpenAI client tool-search").await?;
     Ok((message, fingerprints))
 }
 
@@ -1614,28 +1600,10 @@ async fn suspend_to_wait_for_children(
         wait_for,
         now,
     ));
-    state_bridge::write_runtime_state(session, runtime_state);
-    session.metadata.insert(
-        "runtime.suspend_reason".to_string(),
-        "waiting_for_children".to_string(),
-    );
-    session.updated_at = now;
 
-    if let Some(persistence) = persistence {
-        if let Err(error) = persistence.save_runtime_session(session).await {
-            tracing::warn!(
-                "[{}] suspend-to-wait failed to persist parent wait on {} child(ren): {}",
-                session.id,
-                count,
-                error
-            );
-        }
-    }
-
-    TurnOutcome {
-        should_break: true,
-        sent_complete: false,
-    }
+    boundary::DurableWait::Children
+        .suspend(session, runtime_state, persistence, now, count)
+        .await
 }
 
 /// End-of-turn safety net for the spawn/wait model.
@@ -1864,28 +1832,10 @@ async fn suspend_to_wait_for_bash(
     let now = Utc::now();
     let count = bash_ids.len();
     runtime_state.waiting_for_bash = Some(WaitingForBashState::for_bash(bash_ids, now));
-    state_bridge::write_runtime_state(session, runtime_state);
-    session.metadata.insert(
-        "runtime.suspend_reason".to_string(),
-        "waiting_for_bash".to_string(),
-    );
-    session.updated_at = now;
 
-    if let Some(persistence) = persistence {
-        if let Err(error) = persistence.save_runtime_session(session).await {
-            tracing::warn!(
-                "[{}] suspend-to-wait-bash failed to persist bash wait on {} shell(s): {}",
-                session.id,
-                count,
-                error
-            );
-        }
-    }
-
-    TurnOutcome {
-        should_break: true,
-        sent_complete: false,
-    }
+    boundary::DurableWait::Bash
+        .suspend(session, runtime_state, persistence, now, count)
+        .await
 }
 
 /// End-of-turn safety net for background Bash shells (issue #84 Phase 2b).
@@ -2264,6 +2214,20 @@ fn record_harvested_task_evaluation_metrics(
     );
 }
 
+impl InFlightTaskEvaluation {
+    fn record_stop(&self, state: &LoopRunState, status: MetricsRoundStatus, reason: String) {
+        record_task_evaluation_terminal_metrics(
+            state.metrics_collector.as_ref(),
+            &self.request.metrics_round_id,
+            self.metrics_started.as_ref(),
+            self.metrics_terminal.as_ref(),
+            Utc::now(),
+            status,
+            MetricsTokenUsage::default(),
+            Some(reason),
+        );
+    }
+}
 async fn poll_completed_task_evaluation(state: &mut LoopRunState) {
     let finished = state
         .task_evaluation
@@ -2274,11 +2238,11 @@ async fn poll_completed_task_evaluation(state: &mut LoopRunState) {
         return;
     }
 
-    let Some(in_flight) = state.task_evaluation.in_flight.take() else {
+    let Some(mut in_flight) = state.task_evaluation.in_flight.take() else {
         return;
     };
 
-    match in_flight.join_handle.await {
+    match (&mut in_flight.join_handle).await {
         Ok(Some(result)) => {
             state.task_evaluation.completed = Some(result);
         }
@@ -2291,15 +2255,10 @@ async fn poll_completed_task_evaluation(state: &mut LoopRunState) {
                 state.session_id,
                 in_flight.request.round_number
             );
-            record_task_evaluation_terminal_metrics(
-                state.metrics_collector.as_ref(),
-                &in_flight.request.metrics_round_id,
-                in_flight.metrics_started.as_ref(),
-                in_flight.metrics_terminal.as_ref(),
-                Utc::now(),
+            in_flight.record_stop(
+                state,
                 MetricsRoundStatus::Cancelled,
-                MetricsTokenUsage::default(),
-                Some("task evaluation cancelled".to_string()),
+                "task evaluation cancelled".into(),
             );
         }
         Err(error) => {
@@ -2309,15 +2268,10 @@ async fn poll_completed_task_evaluation(state: &mut LoopRunState) {
                 in_flight.request.round_number,
                 error
             );
-            record_task_evaluation_terminal_metrics(
-                state.metrics_collector.as_ref(),
-                &in_flight.request.metrics_round_id,
-                in_flight.metrics_started.as_ref(),
-                in_flight.metrics_terminal.as_ref(),
-                Utc::now(),
+            in_flight.record_stop(
+                state,
                 MetricsRoundStatus::Error,
-                MetricsTokenUsage::default(),
-                Some(format!("task evaluation join failed: {error}")),
+                format!("task evaluation join failed: {error}"),
             );
         }
     }
@@ -2505,69 +2459,38 @@ async fn abort_in_flight_evaluations(
     let mut task_was_cancelled = false;
     let mut task_generation = None;
     let mut gold_cancelled_terminal = None;
-    if let Some(in_flight) = state.task_evaluation.in_flight.take() {
+    if let Some(mut in_flight) = state.task_evaluation.in_flight.take() {
         task_generation = Some(in_flight.request.based_on_task_context_version);
         let was_finished = in_flight.join_handle.is_finished();
         if !was_finished {
             in_flight.join_handle.abort();
         }
-        let metrics_round_id = in_flight.request.metrics_round_id.clone();
-        let metrics_started = in_flight.metrics_started.clone();
-        let metrics_terminal = in_flight.metrics_terminal.clone();
         // Awaiting a handle that was already finished is an immediate harvest,
         // not a provider drain. For an active handle this wait only lets Tokio
         // observe the abort. In either case the actual join outcome wins the
         // is_finished/abort race: a completed result must never be rewritten as
         // Cancelled or followed by a duplicate cancellation event.
-        match in_flight.join_handle.await {
+
+        match (&mut in_flight.join_handle).await {
             Ok(Some(result)) => {
-                record_harvested_task_evaluation_metrics(state.metrics_collector.as_ref(), &result);
+                record_harvested_task_evaluation_metrics(state.metrics_collector.as_ref(), &result)
             }
-            Ok(None) => {
-                task_was_cancelled = true;
-                record_task_evaluation_terminal_metrics(
-                    state.metrics_collector.as_ref(),
-                    &metrics_round_id,
-                    metrics_started.as_ref(),
-                    metrics_terminal.as_ref(),
-                    Utc::now(),
-                    MetricsRoundStatus::Cancelled,
-                    MetricsTokenUsage::default(),
-                    Some(reason.to_string()),
-                );
-            }
-            Err(error) if error.is_cancelled() => {
-                task_was_cancelled = true;
-                record_task_evaluation_terminal_metrics(
-                    state.metrics_collector.as_ref(),
-                    &metrics_round_id,
-                    metrics_started.as_ref(),
-                    metrics_terminal.as_ref(),
-                    Utc::now(),
-                    MetricsRoundStatus::Cancelled,
-                    MetricsTokenUsage::default(),
-                    Some(reason.to_string()),
-                );
-            }
-            Err(error) => {
+            Err(error) if !error.is_cancelled() => {
                 tracing::warn!(
                     "[{}] Async task evaluation join failed during cleanup for round {}: {}",
                     state.session_id,
                     in_flight.request.round_number,
                     error
                 );
-                record_task_evaluation_terminal_metrics(
-                    state.metrics_collector.as_ref(),
-                    &metrics_round_id,
-                    metrics_started.as_ref(),
-                    metrics_terminal.as_ref(),
-                    Utc::now(),
+                in_flight.record_stop(
+                    state,
                     MetricsRoundStatus::Error,
-                    MetricsTokenUsage::default(),
-                    Some(format!("task evaluation join failed: {error}")),
+                    format!("task evaluation join failed: {error}"),
                 );
-                // A panic/failure is harvested as Error and must not receive a
-                // fabricated cancellation lifecycle event.
+            }
+            Ok(None) | Err(_) => {
+                task_was_cancelled = true;
+                in_flight.record_stop(state, MetricsRoundStatus::Cancelled, reason.to_owned());
             }
         }
     }
@@ -3660,7 +3583,7 @@ fn unloaded_fallback_batch(
 #[allow(clippy::too_many_arguments)]
 async fn handle_tool_calls_path(
     frame: &crate::runtime::runner::round_frame::RoundFrame<'_>,
-    stream_output: StreamHandlingOutput,
+    mut stream_output: StreamHandlingOutput,
     mut round_usage: MetricsTokenUsage,
     session: &mut Session,
     runtime_state: &mut AgentRuntimeState,
@@ -3692,16 +3615,11 @@ async fn handle_tool_calls_path(
             receipt.settle().await?;
         }
     }
-    let reasoning = (!stream_output.reasoning_content.trim().is_empty())
-        .then_some(stream_output.reasoning_content);
-    // The signature only ever covers the reasoning text, so it rides along only
-    // when the reasoning itself is persisted (#520).
-    let reasoning_signature = reasoning
-        .as_ref()
-        .and_then(|_| stream_output.reasoning_signature.clone());
-    let mut usable = Vec::with_capacity(stream_output.tool_calls.len());
+
+    let tool_calls = std::mem::take(&mut stream_output.tool_calls);
+    let mut usable = Vec::with_capacity(tool_calls.len());
     let mut rejected = Vec::new();
-    for call in &stream_output.tool_calls {
+    for call in &tool_calls {
         // Admission already checked the exact argument bytes for every sibling.
         if admission.is_some()
             || crate::runtime::runner::tool_execution::streamed_arguments_are_executable(
@@ -3713,16 +3631,10 @@ async fn handle_tool_calls_path(
             rejected.push(call);
         }
     }
-    let mut native_items = Some(stream_output.provider_transcript_items);
-    let assistant = assistant_with_visible_identity(
-        Message::assistant_with_reasoning(
-            stream_output.content,
-            (!usable.is_empty()).then_some(usable),
-            reasoning,
-        )
-        .with_reasoning_signature(reasoning_signature),
-        stream_output.visible_message,
-    );
+
+    let (assistant, items) =
+        stream_assistant(stream_output, (!usable.is_empty()).then_some(usable));
+    let mut native_items = Some(items);
     let hosted_anchor = if native_items.iter().flatten().any(|item| {
         item.kind() == ProviderTranscriptItemKind::OpenAiToolSearchOutput
             && item.origin() == ProviderTranscriptOrigin::Provider
@@ -3738,7 +3650,7 @@ async fn handle_tool_calls_path(
     // the in-memory append. A durable write can adopt other control fields.
     let (boundary, recoverable) = if let Some((boundary, round)) = admission {
         tracing::debug!(target:"bamboo.session_persistence",phase="observation_intent_deferred",
-            calls=stream_output.tool_calls.len(), "Deferring native observation until paired");
+            calls=tool_calls.len(), "Deferring native observation until paired");
         (boundary, Some(round))
     } else {
         if let Some(persistence) = frame.config.persistence.as_ref() {
@@ -3767,13 +3679,7 @@ async fn handle_tool_calls_path(
             .any(|offered| offered.function.name == live.function.name)
     });
     if uses_sticky_fallback(tool_dispatch.mode) {
-        scope_sticky_dispatch(
-            session,
-            frame.config,
-            &mut tool_schemas,
-            &stream_output.tool_calls,
-        )
-        .await;
+        scope_sticky_dispatch(session, frame.config, &mut tool_schemas, &tool_calls).await;
     }
     let mut effective_callable_set = effective_callable_set_with_response(
         session,
@@ -3818,7 +3724,7 @@ async fn handle_tool_calls_path(
     // `execute_round_tool_calls` is left untouched — cancel is strictly an
     // additional early-exit, the timeout is preserved. (issue #30)
     use crate::runtime::runner::tool_execution::mcp_tasks::{dispatch_tool_round, McpTaskRound};
-    let mcp_round = if stream_output.tool_calls.len() == 1 {
+    let mcp_round = if tool_calls.len() == 1 {
         McpTaskRound::for_root(session, frame.config, cancel_token)
     } else {
         None
@@ -3827,7 +3733,7 @@ async fn handle_tool_calls_path(
     let dispatch = crate::runtime::runner::tool_execution::execute_admitted_tool_calls(
         boundary,
         crate::runtime::runner::tool_execution::RoundToolExecution {
-            tool_calls: &stream_output.tool_calls,
+            tool_calls: &tool_calls,
             frame,
             session,
             runtime_state,
@@ -3845,13 +3751,13 @@ async fn handle_tool_calls_path(
     let dispatch = bamboo_tools::tools::read::PreparedRead::scope(
         &tool_dispatch.reads,
         &caller,
-        &stream_output.tool_calls,
+        &tool_calls,
         dispatch,
     );
     let tool_execution = match dispatch_tool_round(mcp_round, cancel_token, dispatch).await {
         Err(error) => {
             if let Some(observation) = recoverable {
-                observation.discard_incomplete(session, &stream_output.tool_calls);
+                observation.discard_incomplete(session, &tool_calls);
             }
             return Err(error);
         }
@@ -3972,7 +3878,7 @@ async fn handle_tool_calls_path(
     // metadata for downstream consumers (subagents, scheduling, etc.).
     let _complexity = if frame.config.features_dynamic_model_routing {
         // Collect tool call names from this round for classification.
-        let round_tool_calls = &stream_output.tool_calls;
+        let round_tool_calls = &tool_calls;
 
         // Use the fast model for classification.
         let classifier_model = auxiliary_models
@@ -4030,7 +3936,7 @@ async fn handle_tool_calls_path(
 
     let unloaded =
         if rejected.is_empty() && !output_limit_recovery && tool_dispatch.fallback_discovery {
-            unloaded_fallback_batch(session, &effective_callable_set, &stream_output.tool_calls)
+            unloaded_fallback_batch(session, &effective_callable_set, &tool_calls)
         } else {
             None
         };
@@ -4631,6 +4537,24 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
     use tokio::sync::RwLock;
+
+    #[test]
+    fn stream_commit_retains_only_signatures_with_reasoning_and_selected_calls() {
+        for reasoning in ["", " \n", "thought"] {
+            let mut output = stream_output_with_tool_call(activation_call("call-1", "Read", "{}"));
+            output.reasoning_content = reasoning.into();
+            output.reasoning_signature = Some("signature".into());
+            let (message, items) = super::stream_assistant(output, None);
+            assert!(items.is_empty());
+            assert!(message.tool_calls.is_none());
+            let signed = !reasoning.trim().is_empty();
+            assert_eq!(message.reasoning.as_deref(), signed.then_some(reasoning));
+            assert_eq!(
+                message.reasoning_signature.as_deref(),
+                signed.then_some("signature")
+            );
+        }
+    }
 
     #[test]
     fn visible_identity_is_reused_by_persisted_assistant_message() {

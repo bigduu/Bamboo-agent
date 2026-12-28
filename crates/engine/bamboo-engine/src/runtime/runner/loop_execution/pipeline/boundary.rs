@@ -46,12 +46,53 @@ fn mark_suspended(runtime: &mut AgentRuntimeState, reason: &str, point: &str) {
 }
 
 #[derive(Clone, Copy)]
-enum DurableWait {
+pub(super) enum DurableWait {
     Children,
     Bash,
 }
 
 impl DurableWait {
+    pub(super) async fn suspend(
+        self,
+        session: &mut Session,
+        runtime_state: &AgentRuntimeState,
+        persistence: Option<&Arc<dyn bamboo_domain::RuntimeSessionPersistence>>,
+        now: chrono::DateTime<Utc>,
+        count: usize,
+    ) -> TurnOutcome {
+        state_bridge::write_runtime_state(session, runtime_state);
+        let reason = match self {
+            Self::Children => "waiting_for_children",
+            Self::Bash => "waiting_for_bash",
+        };
+        session
+            .metadata
+            .insert("runtime.suspend_reason".into(), reason.into());
+        session.updated_at = now;
+        if let Some(persistence) = persistence {
+            if let Err(error) = persistence.save_runtime_session(session).await {
+                match self {
+                    Self::Children => tracing::warn!(
+                        "[{}] suspend-to-wait failed to persist parent wait on {} child(ren): {}",
+                        session.id,
+                        count,
+                        error
+                    ),
+                    Self::Bash => tracing::warn!(
+                        "[{}] suspend-to-wait-bash failed to persist bash wait on {} shell(s): {}",
+                        session.id,
+                        count,
+                        error
+                    ),
+                }
+            }
+        }
+        TurnOutcome {
+            should_break: true,
+            sent_complete: false,
+        }
+    }
+
     fn admits(self, message: &Message) -> bool {
         let Some(kind) = message
             .metadata
