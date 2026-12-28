@@ -133,135 +133,43 @@ fn run_cluster_after_commit_before_adoption_test_hook(data_dir: &Path, expected_
 }
 
 #[cfg(test)]
-type CredentialCommitTestHook = Box<dyn FnOnce() + Send + 'static>;
-#[cfg(test)]
-type CredentialCommitTestHooks =
-    std::sync::Mutex<std::collections::HashMap<(PathBuf, SectionId), CredentialCommitTestHook>>;
+mod test_hooks {
+    use super::{PathBuf, SectionId};
+    use std::collections::HashMap;
+    use std::hash::Hash;
+    use std::sync::{LazyLock, Mutex, MutexGuard};
 
-#[cfg(test)]
-fn credential_after_commit_before_live_test_hooks() -> &'static CredentialCommitTestHooks {
-    static HOOKS: std::sync::OnceLock<CredentialCommitTestHooks> = std::sync::OnceLock::new();
-    HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
+    type Callback = Box<dyn FnOnce() + Send>;
+    pub(super) struct Hooks<K>(LazyLock<Mutex<HashMap<K, Callback>>>);
 
-#[cfg(test)]
-fn set_credential_after_commit_before_live_test_hook(
-    data_dir: &Path,
-    section: SectionId,
-    hook: impl FnOnce() + Send + 'static,
-) {
-    credential_after_commit_before_live_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert((data_dir.to_path_buf(), section), Box::new(hook));
-}
+    impl<K: Eq + Hash> Hooks<K> {
+        const fn new() -> Self {
+            Self(LazyLock::new(|| Mutex::new(HashMap::new())))
+        }
 
-#[cfg(test)]
-fn run_credential_after_commit_before_live_test_hook(data_dir: &Path, section: SectionId) {
-    let hook = credential_after_commit_before_live_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(&(data_dir.to_path_buf(), section));
-    if let Some(hook) = hook {
-        hook();
+        fn lock(&self) -> MutexGuard<'_, HashMap<K, Callback>> {
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        }
+
+        pub(super) fn set(&self, key: impl Into<K>, hook: impl FnOnce() + Send + 'static) {
+            self.lock().insert(key.into(), Box::new(hook));
+        }
+
+        pub(super) fn run(&self, key: &K) {
+            // Release the lock before running a potentially blocking callback.
+            let hook = self.lock().remove(key);
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
     }
-}
 
-#[cfg(test)]
-type GenericBeforeEventTestHook = Box<dyn FnOnce() + Send + 'static>;
-#[cfg(test)]
-type GenericBeforeEventTestHooks =
-    std::sync::Mutex<std::collections::HashMap<PathBuf, GenericBeforeEventTestHook>>;
-
-#[cfg(test)]
-fn generic_before_event_test_hooks() -> &'static GenericBeforeEventTestHooks {
-    static HOOKS: std::sync::OnceLock<GenericBeforeEventTestHooks> = std::sync::OnceLock::new();
-    HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-#[cfg(test)]
-fn set_generic_before_event_test_hook(data_dir: &Path, hook: impl FnOnce() + Send + 'static) {
-    generic_before_event_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(data_dir.to_path_buf(), Box::new(hook));
-}
-
-#[cfg(test)]
-fn run_generic_before_event_test_hook(data_dir: &Path) {
-    let hook = generic_before_event_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(data_dir);
-    if let Some(hook) = hook {
-        hook();
-    }
-}
-
-#[cfg(test)]
-type GenericBeforeProviderPublishTestHook = Box<dyn FnOnce() + Send + 'static>;
-#[cfg(test)]
-type GenericBeforeProviderPublishTestHooks =
-    std::sync::Mutex<std::collections::HashMap<PathBuf, GenericBeforeProviderPublishTestHook>>;
-
-#[cfg(test)]
-fn generic_before_provider_publish_test_hooks() -> &'static GenericBeforeProviderPublishTestHooks {
-    static HOOKS: std::sync::OnceLock<GenericBeforeProviderPublishTestHooks> =
-        std::sync::OnceLock::new();
-    HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-#[cfg(test)]
-fn set_generic_before_provider_publish_test_hook(
-    data_dir: &Path,
-    hook: impl FnOnce() + Send + 'static,
-) {
-    generic_before_provider_publish_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(data_dir.to_path_buf(), Box::new(hook));
-}
-
-#[cfg(test)]
-fn run_generic_before_provider_publish_test_hook(data_dir: &Path) {
-    let hook = generic_before_provider_publish_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(data_dir);
-    if let Some(hook) = hook {
-        hook();
-    }
-}
-
-#[cfg(test)]
-type ResetAfterDeleteTestHook = Box<dyn FnOnce() + Send + 'static>;
-#[cfg(test)]
-type ResetAfterDeleteTestHooks =
-    std::sync::Mutex<std::collections::HashMap<PathBuf, ResetAfterDeleteTestHook>>;
-
-#[cfg(test)]
-fn reset_after_delete_test_hooks() -> &'static ResetAfterDeleteTestHooks {
-    static HOOKS: std::sync::OnceLock<ResetAfterDeleteTestHooks> = std::sync::OnceLock::new();
-    HOOKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
-
-#[cfg(test)]
-fn set_reset_after_delete_test_hook(data_dir: &Path, hook: impl FnOnce() + Send + 'static) {
-    reset_after_delete_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(data_dir.to_path_buf(), Box::new(hook));
-}
-
-#[cfg(test)]
-fn run_reset_after_delete_test_hook(data_dir: &Path) {
-    let hook = reset_after_delete_test_hooks()
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .remove(data_dir);
-    if let Some(hook) = hook {
-        hook();
-    }
+    pub(super) static CREDENTIAL_AFTER_COMMIT: Hooks<(PathBuf, SectionId)> = Hooks::new();
+    pub(super) static GENERIC_BEFORE_EVENT: Hooks<PathBuf> = Hooks::new();
+    pub(super) static GENERIC_BEFORE_PROVIDER_PUBLISH: Hooks<PathBuf> = Hooks::new();
+    pub(super) static RESET_AFTER_DELETE: Hooks<PathBuf> = Hooks::new();
 }
 
 struct FacadeRuntimeMaterialization {
@@ -600,7 +508,7 @@ async fn publish_dependent_config<T>(
             }
         }
         #[cfg(test)]
-        run_generic_before_provider_publish_test_hook(&context.app_data_dir);
+        test_hooks::GENERIC_BEFORE_PROVIDER_PUBLISH.run(&context.app_data_dir);
         *live_config = candidate.clone();
         // The registry suppresses self-write echoes, so the watcher will not
         // repair this omission: an accepted Core write must publish the policy
@@ -4315,10 +4223,7 @@ impl McpEditor {
                             match commit {
                                 Ok(Ok((mut committed, commit))) => {
                                     #[cfg(test)]
-                                    run_credential_after_commit_before_live_test_hook(
-                                        &app_data_dir,
-                                        SectionId::Mcp,
-                                    );
+                                    test_hooks::CREDENTIAL_AFTER_COMMIT.run(&(app_data_dir.clone(), SectionId::Mcp));
                                     match install_credential_section_commit(commit, &mut committed, &config_application, SectionId::Mcp) {
                                         Ok(installed) => {
                                             inputs.bind_committed_credentials(&committed, installed.metadata.credential_health.revision, Some(facade.as_ref()));
@@ -5504,7 +5409,7 @@ impl AppState {
             })?;
 
         #[cfg(test)]
-        run_generic_before_provider_publish_test_hook(&self.app_data_dir);
+        test_hooks::GENERIC_BEFORE_PROVIDER_PUBLISH.run(&self.app_data_dir);
         let mut provider = self.provider.write().await;
         self.provider_registry.replace_with(candidate_registry);
         *provider = new_provider;
@@ -5726,7 +5631,7 @@ impl AppState {
                 }
             }
             #[cfg(test)]
-            run_reset_after_delete_test_hook(&app_data_dir);
+            test_hooks::RESET_AFTER_DELETE.run(&app_data_dir);
 
             let mut new_config = Config::from_data_dir_without_publish(Some(app_data_dir.clone()));
             {
@@ -5780,7 +5685,7 @@ impl AppState {
                 );
                 #[cfg(test)]
                 if result.is_ok() {
-                    run_generic_before_event_test_hook(&data_dir);
+                    test_hooks::GENERIC_BEFORE_EVENT.run(&data_dir);
                 }
                 result
             })
@@ -5795,7 +5700,7 @@ impl AppState {
                 let result = config.save_to_dir(data_dir.clone());
                 #[cfg(test)]
                 if result.is_ok() {
-                    run_generic_before_event_test_hook(&data_dir);
+                    test_hooks::GENERIC_BEFORE_EVENT.run(&data_dir);
                 }
                 result
             })
@@ -6257,7 +6162,7 @@ impl AppState {
                         Ok((load_committed_effective_config(&data_dir)?, None))
                     };
                     #[cfg(test)]
-                    run_generic_before_event_test_hook(&data_dir);
+                    test_hooks::GENERIC_BEFORE_EVENT.run(&data_dir);
                     result
                 })
                 .await
@@ -6393,10 +6298,7 @@ impl AppState {
                             facade.as_ref(),
                         )?;
                     #[cfg(test)]
-                    run_credential_after_commit_before_live_test_hook(
-                        &transaction_dir,
-                        SectionId::Env,
-                    );
+                    test_hooks::CREDENTIAL_AFTER_COMMIT.run(&(transaction_dir.clone(), SectionId::Env));
                     let revision = commit.revision;
                     Ok::<_, ConfigStoreError>((candidate, revision, Some(commit)))
                 } else {
@@ -7503,7 +7405,7 @@ impl AppState {
                     let mut provider_inputs = inputs.clone();
                     provider_inputs.verify_provider_registry(&new_config, &candidate_registry);
                     #[cfg(test)]
-                    run_generic_before_provider_publish_test_hook(&app_data_dir);
+                    test_hooks::GENERIC_BEFORE_PROVIDER_PUBLISH.run(&app_data_dir);
                     {
                         // Never hold the provider guard while acquiring the MCP
                         // reconcile guard below.
@@ -9042,10 +8944,13 @@ for line in sys.stdin:
 
         let (reached_tx, reached_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        set_credential_after_commit_before_live_test_hook(dir.path(), SectionId::Env, move || {
-            reached_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        });
+        test_hooks::CREDENTIAL_AFTER_COMMIT.set(
+            (dir.path().to_owned(), SectionId::Env),
+            move || {
+                reached_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            },
+        );
         let baseline_seq = state.account_sink.latest_seq();
         let mut credential_feed = state.account_sink.subscribe();
         let mut env_feed = state.account_sink.subscribe();
@@ -9186,10 +9091,13 @@ for line in sys.stdin:
 
         let (reached_tx, reached_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
-        set_credential_after_commit_before_live_test_hook(dir.path(), SectionId::Env, move || {
-            reached_tx.send(()).unwrap();
-            release_rx.recv().unwrap();
-        });
+        test_hooks::CREDENTIAL_AFTER_COMMIT.set(
+            (dir.path().to_owned(), SectionId::Env),
+            move || {
+                reached_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+            },
+        );
         let updating = {
             let state = state.clone();
             tokio::spawn(async move {
@@ -9701,7 +9609,7 @@ for line in sys.stdin:
         let baseline_seq = state.account_sink.latest_seq();
         let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(0);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_event_test_hook(dir.path(), move || {
+        test_hooks::GENERIC_BEFORE_EVENT.set(dir.path(), move || {
             reached_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
@@ -9844,7 +9752,7 @@ for line in sys.stdin:
         let state = Arc::new(state);
         let held_provider = state.provider.write().await;
         let (provider_ready_tx, provider_ready_rx) = std::sync::mpsc::channel();
-        set_generic_before_provider_publish_test_hook(dir.path(), move || {
+        test_hooks::GENERIC_BEFORE_PROVIDER_PUBLISH.set(dir.path(), move || {
             provider_ready_tx.send(()).unwrap();
         });
 
@@ -9963,7 +9871,7 @@ for line in sys.stdin:
         drop(quiesced);
         let (reload_ready_tx, reload_ready_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_provider_publish_test_hook(dir.path(), move || {
+        test_hooks::GENERIC_BEFORE_PROVIDER_PUBLISH.set(dir.path(), move || {
             let _ = reload_ready_tx.send(());
             release_rx.recv().unwrap();
         });
@@ -10082,7 +9990,7 @@ for line in sys.stdin:
         let state = Arc::new(state);
         let (reload_ready_tx, reload_ready_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_provider_publish_test_hook(dir.path(), move || {
+        test_hooks::GENERIC_BEFORE_PROVIDER_PUBLISH.set(dir.path(), move || {
             let _ = reload_ready_tx.send(());
             release_rx.recv().unwrap();
         });
@@ -10295,10 +10203,13 @@ for line in sys.stdin:
             bamboo_config::credential_ref("mcp", "cancelled-start", "env_TOKEN").unwrap();
         let (commit_tx, commit_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_credential_after_commit_before_live_test_hook(dir.path(), SectionId::Mcp, move || {
-            let _ = commit_tx.send(());
-            release_rx.recv().unwrap();
-        });
+        test_hooks::CREDENTIAL_AFTER_COMMIT.set(
+            (dir.path().to_owned(), SectionId::Mcp),
+            move || {
+                let _ = commit_tx.send(());
+                release_rx.recv().unwrap();
+            },
+        );
 
         let operation = {
             let state = state.clone();
@@ -10778,7 +10689,7 @@ for line in sys.stdin:
         let state = Arc::new(state);
         let (deleted_tx, deleted_rx) = tokio::sync::oneshot::channel();
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_reset_after_delete_test_hook(dir.path(), move || {
+        test_hooks::RESET_AFTER_DELETE.set(dir.path(), move || {
             let _ = deleted_tx.send(());
             release_rx.recv().unwrap();
         });
@@ -10871,7 +10782,7 @@ for line in sys.stdin:
         let mut feed = state.account_sink.subscribe();
         let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(0);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_event_test_hook(dir.path(), move || {
+        test_hooks::GENERIC_BEFORE_EVENT.set(dir.path(), move || {
             reached_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
@@ -10941,7 +10852,7 @@ for line in sys.stdin:
         let mut feed = state.account_sink.subscribe();
         let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(0);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_event_test_hook(dir.path(), move || {
+        test_hooks::GENERIC_BEFORE_EVENT.set(dir.path(), move || {
             reached_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
@@ -11058,7 +10969,7 @@ for line in sys.stdin:
         let mut feed = state.account_sink.subscribe();
         let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(0);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_event_test_hook(dir.path(), move || {
+        test_hooks::GENERIC_BEFORE_EVENT.set(dir.path(), move || {
             reached_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
@@ -11133,7 +11044,7 @@ for line in sys.stdin:
         let mut feed = state.account_sink.subscribe();
         let (reached_tx, reached_rx) = std::sync::mpsc::sync_channel(0);
         let (release_tx, release_rx) = std::sync::mpsc::sync_channel(0);
-        set_generic_before_event_test_hook(dir.path(), move || {
+        test_hooks::GENERIC_BEFORE_EVENT.set(dir.path(), move || {
             reached_tx.send(()).unwrap();
             release_rx.recv().unwrap();
         });
