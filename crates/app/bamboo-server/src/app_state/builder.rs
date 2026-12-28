@@ -50,6 +50,16 @@ impl HostStartup {
         AppState::new_with_memory_store_and_startup(home, memory, self, discovery).await
     }
 
+    fn with_provider(
+        self,
+        home: PathBuf,
+        config: Config,
+        provider: Arc<dyn LLMProvider>,
+    ) -> Result<HostInputs, AppError> {
+        let memory = default_app_state_memory_store(&home)?;
+        Ok(HostInputs::injected(home, config, provider, memory, self))
+    }
+
     fn start_inbox_reconciler(self) -> bool {
         match self {
             Self::Normal | Self::ManagedUpdate => true,
@@ -293,7 +303,7 @@ impl AppState {
     /// prompt, Dream, gardener, metrics, and maintenance paths.
     pub async fn new_with_memory_store(
         bamboo_home_dir: PathBuf,
-        memory_store: MemoryStore,
+        memory_store: bamboo_memory::memory_store::MemoryStore,
     ) -> Result<Self, AppError> {
         Self::new_with_memory_store_and_startup(
             bamboo_home_dir,
@@ -444,8 +454,9 @@ impl AppState {
         config: Config,
         provider: Arc<dyn LLMProvider>,
     ) -> Result<Self, AppError> {
-        let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
-        Self::new_with_provider_and_memory_store(bamboo_home_dir, config, provider, memory_store)
+        HostStartup::Normal
+            .with_provider(bamboo_home_dir, config, provider)?
+            .start()
             .await
     }
 
@@ -473,7 +484,7 @@ impl AppState {
         bamboo_home_dir: PathBuf,
         config: Config,
         provider: Arc<dyn LLMProvider>,
-        memory_store: MemoryStore,
+        memory_store: bamboo_memory::memory_store::MemoryStore,
     ) -> Result<Self, AppError> {
         let provider_name = config.provider.clone();
         let registry = Arc::new(bamboo_llm::ProviderRegistry::new(
@@ -502,16 +513,10 @@ impl AppState {
         config: Config,
         provider: Arc<dyn LLMProvider>,
     ) -> Result<Self, AppError> {
-        let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
-        HostInputs::injected(
-            bamboo_home_dir,
-            config,
-            provider,
-            memory_store,
-            HostStartup::LegacyIngress,
-        )
-        .start()
-        .await
+        HostStartup::LegacyIngress
+            .with_provider(bamboo_home_dir, config, provider)?
+            .start()
+            .await
     }
 
     #[cfg(test)]
@@ -520,16 +525,10 @@ impl AppState {
         config: Config,
         provider: Arc<dyn LLMProvider>,
     ) -> Result<Self, AppError> {
-        let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
-        HostInputs::injected(
-            bamboo_home_dir,
-            config,
-            provider,
-            memory_store,
-            HostStartup::ManagedUpdate,
-        )
-        .start()
-        .await
+        HostStartup::ManagedUpdate
+            .with_provider(bamboo_home_dir, config, provider)?
+            .start()
+            .await
     }
 
     /// Inject both provider and memory explicitly for isolated Host embeddings.
@@ -537,7 +536,7 @@ impl AppState {
         bamboo_home_dir: PathBuf,
         config: Config,
         provider: Arc<dyn LLMProvider>,
-        memory_store: MemoryStore,
+        memory_store: bamboo_memory::memory_store::MemoryStore,
     ) -> Result<Self, AppError> {
         HostInputs::injected(
             bamboo_home_dir,
@@ -558,16 +557,9 @@ impl AppState {
         provider: Arc<dyn LLMProvider>,
         tool_event_publisher: Arc<dyn ToolEventPublisher>,
     ) -> Result<Self, AppError> {
-        let memory_store = default_app_state_memory_store(&bamboo_home_dir)?;
         HostInputs {
             tool_event_publisher,
-            ..HostInputs::injected(
-                bamboo_home_dir,
-                config,
-                provider,
-                memory_store,
-                HostStartup::Normal,
-            )
+            ..HostStartup::Normal.with_provider(bamboo_home_dir, config, provider)?
         }
         .start()
         .await
@@ -926,14 +918,8 @@ impl AppState {
 
         let approval_registry = services::restore_child_approvals(&data_dir, &account_sink)?;
 
-        // Sub-agents are full agents with the full toolset (no per-role tool
-        // trimming): the child tool surface is the plain base tools.
-        let child_tools: Arc<dyn bamboo_agent_core::tools::ToolExecutor> = base_tools.clone();
-
-        // Unified agent runtime (shared resources for all execution paths).
-        // default_tools = base_tools (builtin + MCP + memory + skills) as a safe fallback.
-        // Interactive execution paths pass an explicit tool surface override:
-        // root sessions use ToolSurface::Root; child sessions use ToolSurface::Child.
+        // Child execution and schedules share the base surface. Interactive
+        // Root dispatch supplies the additional Root-only tools explicitly.
         let mut agent_builder = bamboo_engine::Agent::builder()
             .storage(storage.clone())
             .persistence(Arc::new(session_repo.clone()))
@@ -1059,7 +1045,7 @@ impl AppState {
         external_runner.set_local_task_runtime(Some(
             bamboo_engine::external_agents::local_task::LocalTaskRuntime {
                 agent: agent.clone(),
-                tools: child_tools.clone(),
+                tools: base_tools.clone(),
                 provider_router: Some(provider_router.clone()),
                 app_data_dir: Some(data_dir.clone()),
                 sessions_cache: sessions.clone(),
@@ -1084,7 +1070,7 @@ impl AppState {
         .await;
         let spawn_scheduler = build_spawn_scheduler(
             agent.clone(),
-            child_tools,
+            base_tools.clone(),
             sessions.clone(),
             agent_runners.clone(),
             session_event_senders.clone(),
@@ -1221,8 +1207,8 @@ impl AppState {
                 config: config.clone(),
                 project_store: Some(project_store.clone()),
                 workspace_resolver: workspace_resolver.clone(),
-                parent_wait_slots: Arc::new(dashmap::DashMap::new()),
-                recovered_launches: Arc::new(dashmap::DashMap::new()),
+                parent_wait_slots: Arc::default(),
+                recovered_launches: Arc::default(),
             })
         };
 
@@ -1259,15 +1245,12 @@ impl AppState {
             session_inbox.clone(),
             child_completion_coordinator.clone(),
         ));
+        use super::paced_loop::{ScheduleLoopWakeupTool, SessionLoopTool};
         let tools = with_tools(
             tools,
             [
-                Arc::new(super::paced_loop::SessionLoopTool::new(Arc::downgrade(
-                    &paced_loops,
-                ))),
-                Arc::new(super::paced_loop::ScheduleLoopWakeupTool::new(
-                    Arc::downgrade(&paced_loops),
-                )),
+                Arc::new(SessionLoopTool::new(Arc::downgrade(&paced_loops))),
+                Arc::new(ScheduleLoopWakeupTool::new(Arc::downgrade(&paced_loops))),
             ],
         );
 
