@@ -539,6 +539,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use actix_web::{http::StatusCode, HttpResponse};
 
     #[test]
     fn rate_limiter_config_clamps_degenerate_values() {
@@ -727,52 +728,6 @@ mod tests {
         );
     }
 
-    // --- #169 part 2: preflight/CORS-safe 429 -----------------------------------
-    //
-    // These build the REAL production wrap order (Governor registered *before*
-    // CORS, i.e. Governor is the INNER wrap and CORS is OUTER) and a browser
-    // request, then assert what a browser actually receives. `probe!` drains the
-    // burst with `gets` GETs (allowed Origin) then sends one CORS preflight,
-    // yielding `(last_get_status, last_get_has_acao, preflight_status)`.
-    macro_rules! probe_cors_and_preflight {
-        ($app:expr, $ip:expr, $origin:expr, $gets:expr) => {{
-            use actix_web::http::header;
-            use actix_web::test;
-
-            let mut status = actix_web::http::StatusCode::OK;
-            let mut has_acao = false;
-            for _ in 0..$gets {
-                let res = test::call_service(
-                    &$app,
-                    test::TestRequest::get()
-                        .uri("/")
-                        .peer_addr($ip)
-                        .insert_header((header::ORIGIN, $origin))
-                        .to_request(),
-                )
-                .await;
-                status = res.status();
-                has_acao = res
-                    .headers()
-                    .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN);
-            }
-
-            let pre = test::call_service(
-                &$app,
-                test::TestRequest::default()
-                    .method(actix_web::http::Method::OPTIONS)
-                    .uri("/")
-                    .peer_addr($ip)
-                    .insert_header((header::ORIGIN, $origin))
-                    .insert_header((header::ACCESS_CONTROL_REQUEST_METHOD, "GET"))
-                    .to_request(),
-            )
-            .await;
-
-            (status, has_acao, pre.status())
-        }};
-    }
-
     /// A browser can only read the session CAS token and frame metadata when
     /// CORS explicitly exposes their headers. Exercise the real session route behind the production
     /// CORS middleware for every bind-mode branch, while keeping the existing
@@ -911,100 +866,61 @@ mod tests {
         state.shutdown().await;
     }
 
-    /// The production order — enforced by the shared [`wrap_governor_and_cors`]
-    /// helper (Governor inner, CORS outer) and used by BOTH the real app
-    /// factories (`entrypoints.rs`, `web_service.rs`) and this test — must give
-    /// a browser a READABLE 429: the throttled response carries
-    /// `Access-Control-Allow-Origin`, and a CORS preflight is NOT counted
-    /// against the bucket (CORS answers it before it reaches Governor).
-    ///
-    /// Because this test calls the SAME helper the production factories call
-    /// (rather than hand-rolling the wrap order itself, #428), a future edit
-    /// that swaps the wrap order in `wrap_governor_and_cors` — the only place
-    /// production spells the order out — fails this test.
-    #[actix_web::test]
-    async fn governor_inside_cors_makes_429_cors_readable_and_exempts_preflight() {
-        use actix_web::http::StatusCode;
-        use actix_web::{test, web, App, HttpResponse};
-        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    async fn probe_cors_and_preflight<B>(
+        app: &impl actix_web::dev::Service<
+            actix_http::Request,
+            Response = ServiceResponse<B>,
+            Error = actix_web::Error,
+        >,
+    ) -> (bool, StatusCode) {
+        use actix_web::test;
 
-        // burst=1: the 2nd GET from an IP is throttled.
-        let conf = rate_limiter_config(1, 1, None, false);
-        let app = test::init_service(
-            wrap_governor_and_cors(
-                App::new(),
-                &conf,
-                /* apply_rate_limit */ true,
-                "0.0.0.0",
-                9562,
-            )
-            .route("/", web::get().to(|| async { HttpResponse::Ok().finish() })),
-        )
-        .await;
+        let request = || {
+            test::TestRequest::default()
+                .peer_addr(([203, 0, 113, 7], 9999).into())
+                .insert_header((header::ORIGIN, "http://localhost:5173"))
+        };
+        let first = test::call_service(app, request().to_request()).await;
+        assert_eq!(first.status(), StatusCode::OK);
+        let throttled = test::call_service(app, request().to_request()).await;
+        assert_eq!(throttled.status(), StatusCode::TOO_MANY_REQUESTS);
+        let readable = throttled
+            .headers()
+            .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN);
 
-        let ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7)), 9999);
-        let (get_status, get_has_acao, preflight_status) =
-            probe_cors_and_preflight!(app, ip, "http://localhost:5173", 2);
-
-        assert_eq!(
-            get_status,
-            StatusCode::TOO_MANY_REQUESTS,
-            "the 2nd GET past the burst must be throttled (#13 guarantee intact)"
-        );
-        assert!(
-            get_has_acao,
-            "a 429 must carry Access-Control-Allow-Origin so a browser sees a readable 429, \
-             not an opaque network error (#169 part 2)"
-        );
-        assert_ne!(
-            preflight_status,
-            StatusCode::TOO_MANY_REQUESTS,
-            "a CORS preflight must NOT be throttled — it never reaches Governor (#169 part 2)"
-        );
+        let preflight = request()
+            .method(actix_web::http::Method::OPTIONS)
+            .insert_header((header::ACCESS_CONTROL_REQUEST_METHOD, "GET"))
+            .to_request();
+        (readable, test::call_service(app, preflight).await.status())
     }
 
-    /// Guards the ordering as load-bearing: the REVERSED order
-    /// (`.wrap(build_cors).wrap(Governor)` → Governor OUTSIDE CORS) is the pre-fix
-    /// state that motivated #169 — a 429 escapes without CORS headers and the
-    /// preflight is throttled. If a refactor ever flips the wrap order back
-    /// inside [`wrap_governor_and_cors`], the positive test above breaks; this
-    /// test intentionally does NOT use that helper — it hand-rolls the WRONG
-    /// order to document *why* the order matters, by asserting the broken
-    /// behavior that would result.
     #[actix_web::test]
-    async fn governor_outside_cors_regression_drops_cors_and_throttles_preflight() {
-        use crate::rate_limit::RateLimit;
-        use actix_web::http::StatusCode;
-        use actix_web::{test, web, App, HttpResponse};
-        use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-
+    async fn governor_inside_cors_makes_429_cors_readable_and_exempts_preflight() {
         let conf = rate_limiter_config(1, 1, None, false);
-        let app = test::init_service(
-            App::new()
-                .wrap(build_cors("0.0.0.0", 9562)) // inner (WRONG)
-                .wrap(RateLimit::new(&conf)) // outer (WRONG)
-                .route("/", web::get().to(|| async { HttpResponse::Ok().finish() })),
+        let app = actix_web::test::init_service(
+            wrap_governor_and_cors(App::new(), &conf, true, "0.0.0.0", 9562)
+                .route("/", web::get().to(HttpResponse::Ok)),
         )
         .await;
+        let (readable, preflight) = probe_cors_and_preflight(&app).await;
+        assert!(readable);
+        assert_eq!(preflight, StatusCode::OK);
+    }
 
-        let ip = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8)), 9999);
-        let (get_status, get_has_acao, preflight_status) =
-            probe_cors_and_preflight!(app, ip, "http://localhost:5173", 2);
-
-        assert_eq!(
-            get_status,
-            StatusCode::TOO_MANY_REQUESTS,
-            "still a 429 in the wrong order..."
-        );
-        assert!(
-            !get_has_acao,
-            "...but WITHOUT CORS headers — the browser-opaque failure #169 part 2 fixes"
-        );
-        assert_eq!(
-            preflight_status,
-            StatusCode::TOO_MANY_REQUESTS,
-            "and the preflight IS throttled in the wrong order (counted against the bucket)"
-        );
+    #[actix_web::test]
+    async fn governor_outside_cors_regression_drops_cors_and_throttles_preflight() {
+        let conf = rate_limiter_config(1, 1, None, false);
+        let app = actix_web::test::init_service(
+            App::new()
+                .wrap(build_cors("0.0.0.0", 9562))
+                .wrap(RateLimit::new(&conf))
+                .route("/", web::get().to(HttpResponse::Ok)),
+        )
+        .await;
+        let (readable, preflight) = probe_cors_and_preflight(&app).await;
+        assert!(!readable);
+        assert_eq!(preflight, StatusCode::TOO_MANY_REQUESTS);
     }
 
     // --- #169 part 3: bind-aware limiter guard ----------------------------------
