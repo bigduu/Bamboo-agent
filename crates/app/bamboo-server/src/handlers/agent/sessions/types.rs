@@ -116,28 +116,6 @@ impl SessionActiveWorkflow {
     }
 }
 
-/// Deserialize an explicitly-present nullable Project id while preserving the
-/// distinction between an absent field (`None`, no-op) and JSON `null`
-/// (`Some(None)`, explicit unassign).
-fn deserialize_project_reassignment<'de, D>(
-    deserializer: D,
-) -> Result<Option<Option<String>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer).map(Some)
-}
-
-/// Preserve explicit JSON null for PATCH fields where presence matters.
-fn deserialize_present_json_value<'de, D>(
-    deserializer: D,
-) -> Result<Option<serde_json::Value>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    serde_json::Value::deserialize(deserializer).map(Some)
-}
-
 #[derive(Debug, Serialize)]
 pub struct SessionSummary {
     pub id: String,
@@ -697,7 +675,7 @@ pub struct PatchSessionRequest {
     pub pinned: Option<bool>,
     /// Explicit Project reassignment: absent = no-op, string = validate+assign,
     /// JSON null = unassign. Empty strings are rejected.
-    #[serde(default, deserialize_with = "deserialize_project_reassignment")]
+    #[serde(default, deserialize_with = "crate::handlers::deserialize_present")]
     pub project_id: Option<Option<String>>,
     /// Immediately switch the session's persisted execution workspace.
     ///
@@ -715,7 +693,7 @@ pub struct PatchSessionRequest {
     pub reasoning_effort: Option<ReasoningEffort>,
     #[serde(default)]
     pub clear_reasoning_effort: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_present_json_value")]
+    #[serde(default, deserialize_with = "crate::handlers::deserialize_present")]
     pub thinking_mode: Option<serde_json::Value>,
     #[serde(default)]
     pub gold_config: Option<serde_json::Value>,
@@ -732,7 +710,7 @@ pub struct PatchSessionRequest {
     pub expected_supervisor_dispatch_inheritance: Option<bool>,
     // Preserve key presence to reject malformed category-only requests.
     // Keep it after the legacy fields so sequence input retains its positions.
-    #[serde(default, deserialize_with = "deserialize_present_json_value")]
+    #[serde(default, deserialize_with = "crate::handlers::deserialize_present")]
     pub category: Option<serde_json::Value>,
 }
 

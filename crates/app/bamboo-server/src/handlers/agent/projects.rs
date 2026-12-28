@@ -42,25 +42,6 @@ pub struct CreateProjectRequest {
     pub workspace_bindings: Vec<WorkspaceBinding>,
 }
 
-/// Explicitly-present nullable string: absent leaves it unchanged, null clears it.
-fn deserialize_nullable_string<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<Option<String>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Option::<String>::deserialize(deserializer).map(Some)
-}
-
-fn deserialize_sidebar_snapshot<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<ProjectSidebarSnapshotRequest>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    ProjectSidebarSnapshotRequest::deserialize(deserializer).map(Some)
-}
-
 #[derive(Debug, Deserialize, Serialize)]
 pub struct ProjectSidebarSnapshotRequest {
     sections: Vec<ProjectSidebarSectionRequest>,
@@ -74,7 +55,7 @@ struct ProjectSidebarSectionRequest {
     name: String,
     #[serde(
         default,
-        deserialize_with = "deserialize_nullable_string",
+        deserialize_with = "crate::handlers::deserialize_present",
         skip_serializing_if = "Option::is_none"
     )]
     description: Option<Option<String>>,
@@ -118,11 +99,11 @@ impl ProjectSidebarSnapshotRequest {
 pub struct PatchProjectRequest {
     #[serde(default)]
     pub name: Option<String>,
-    #[serde(default, deserialize_with = "deserialize_nullable_string")]
+    #[serde(default, deserialize_with = "crate::handlers::deserialize_present")]
     pub description: Option<Option<String>>,
     /// Optional user-defined sidebar grouping. `null` removes the Project from
     /// its Section while an absent field leaves the current value unchanged.
-    #[serde(default, deserialize_with = "deserialize_nullable_string")]
+    #[serde(default, deserialize_with = "crate::handlers::deserialize_present")]
     pub section: Option<Option<String>>,
     /// Select a new authoritative Project folder using the same Project CAS
     /// revision as name/description updates.
@@ -133,10 +114,10 @@ pub struct PatchProjectRequest {
     pub new_chat_worktree: Option<bool>,
     /// Complete Project-owned sidebar snapshot. Explicit null is invalid;
     /// clearing the sidebar uses an empty snapshot, which remains durable.
-    #[serde(default, deserialize_with = "deserialize_sidebar_snapshot")]
+    #[serde(default, deserialize_with = "crate::handlers::deserialize_present")]
     pub sidebar: Option<ProjectSidebarSnapshotRequest>,
     /// One-time browser migration. It cannot overwrite an existing snapshot.
-    #[serde(default, deserialize_with = "deserialize_sidebar_snapshot")]
+    #[serde(default, deserialize_with = "crate::handlers::deserialize_present")]
     pub import_sidebar: Option<ProjectSidebarSnapshotRequest>,
 }
 
