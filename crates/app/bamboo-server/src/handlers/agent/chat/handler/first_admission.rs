@@ -66,7 +66,7 @@ pub(crate) async fn recover_first_chat(
                 )
                 .await
             }
-            Ok(None) => typed_error(
+            Ok(None) => json_error_with_code(
                 StatusCode::BAD_REQUEST,
                 "first_chat_key_required",
                 "First chat recovery requires the original Idempotency-Key.",
@@ -74,7 +74,7 @@ pub(crate) async fn recover_first_chat(
             Err(response) => *response,
         }
     } else {
-        typed_error(
+        json_error_with_code(
             StatusCode::BAD_REQUEST,
             "invalid_first_chat_recovery",
             "Use the body of the original first chat request.",
@@ -375,7 +375,7 @@ fn committed_response(
 
 fn failed_response(action: Action, error: &StoredOperationError) -> HttpResponse {
     match action {
-        Action::Admit => typed_error(
+        Action::Admit => json_error_with_code(
             StatusCode::from_u16(error.http_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
             &error.code,
             &error.message,
@@ -395,13 +395,9 @@ fn failed_response(action: Action, error: &StoredOperationError) -> HttpResponse
     }
 }
 
-fn typed_error(status: StatusCode, code: &str, message: &str) -> HttpResponse {
-    json_error_with_code(status, code, message)
-}
-
 fn unconfirmed(error: impl std::fmt::Display) -> HttpResponse {
     tracing::warn!(%error, "first chat operation is indeterminate");
-    typed_error(
+    json_error_with_code(
         StatusCode::SERVICE_UNAVAILABLE,
         "first_chat_indeterminate",
         "The first chat result is unconfirmed. Retry with the same Idempotency-Key.",
