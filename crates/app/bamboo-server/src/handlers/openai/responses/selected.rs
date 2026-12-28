@@ -113,7 +113,10 @@ impl Projection {
                 code: "server_error",
                 message: error.message,
             });
-            return frame(lifecycle("response.failed", body), sequence);
+            return frame(
+                ResponsesStreamEvent::lifecycle("response.failed", body),
+                sequence,
+            );
         }
         // Report cancellation and observation errors as typed Responses error events.
         events::raw_event_to_sse_bytes(
@@ -174,14 +177,6 @@ impl Projection {
     }
 }
 
-fn lifecycle(event_type: &str, body: SelectedResponse) -> ResponsesStreamEvent<SelectedResponse> {
-    ResponsesStreamEvent {
-        event_type: event_type.into(),
-        response: Some(body),
-        ..Default::default()
-    }
-}
-
 fn frame<T: Serialize>(mut event: ResponsesStreamEvent<T>, sequence: &mut u64) -> Bytes {
     if matches!(
         event.event_type.as_str(),
@@ -200,7 +195,7 @@ fn stream(
         let mut sequence = 0;
         for kind in ["response.created", "response.in_progress"] {
             let started = projection.body("in_progress", Vec::new());
-            yield Ok(frame(lifecycle(kind, started), &mut sequence));
+            yield Ok(frame(ResponsesStreamEvent::lifecycle(kind, started), &mut sequence));
         }
         let mut updates = Box::pin(observation.updates(true));
         let mut sent = String::new();
@@ -250,7 +245,7 @@ fn stream(
                     }
                 }
                 let completed = projection.completed(output, &snapshot);
-                yield Ok(frame(lifecycle("response.completed", completed), &mut sequence));
+                yield Ok(frame(ResponsesStreamEvent::lifecycle("response.completed", completed), &mut sequence));
                 yield Ok(events::done_sse_bytes());
                 return;
             }

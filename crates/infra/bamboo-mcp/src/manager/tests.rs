@@ -2539,3 +2539,129 @@ async fn rejected_staged_runtime_drops_transport_without_snapshot_retention() {
     .expect("SDK closes the rejected runtime asynchronously");
     assert_eq!(controls.drops.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn startup_isolates_failed_servers_and_forces_only_the_selected_retry() {
+    let directory = tempfile::tempdir().unwrap();
+    let Some(good) = fixture_config(&directory, &["healthy", "unavailable"]) else {
+        return;
+    };
+    let mut config = good.clone();
+    let TransportConfig::Stdio(transport) = &mut config.servers[1].transport else {
+        unreachable!()
+    };
+    transport.command = "missing-mcp-PRIVATE_ENDPOINT".into();
+
+    for _ in 0..2 {
+        config.servers.reverse();
+        let manager = McpServerManager::new();
+        manager.initialize_from_config(&config).await;
+        let startup = manager.snapshot();
+        let failed = startup.server_info("unavailable").unwrap();
+        assert_eq!(failed.status, ServerStatus::Error);
+        assert_eq!(failed.tool_count, 0);
+        assert!(!failed.last_error.unwrap().contains("PRIVATE_ENDPOINT"));
+        assert!(!manager.is_server_running("unavailable"));
+        assert_eq!(startup.server_ids(), ["healthy"]);
+        assert_eq!(
+            startup.server_info("healthy").unwrap().status,
+            ServerStatus::Ready
+        );
+        assert_eq!(startup.aliases().len(), 1);
+        assert!(startup.tool("healthy", "echo").is_some());
+        let original = manager.current_expected("healthy").unwrap().publication;
+
+        // A failed explicit retry must not execute the durable callback or
+        // evict any part of the currently visible runtime and tool catalog.
+        manager
+            .reconcile_from_config_transactional_after_forcing(
+                &config,
+                &std::collections::HashSet::from(["unavailable".into()]),
+                || async { panic!("retry failed before commit") },
+            )
+            .await
+            .unwrap_err();
+        assert!(Arc::ptr_eq(
+            &original,
+            &manager.current_expected("healthy").unwrap().publication
+        ));
+        assert_eq!(manager.snapshot().aliases(), startup.aliases());
+
+        manager
+            .reconcile_from_config_transactional_after_forcing(
+                &config,
+                &std::collections::HashSet::from(["healthy".into()]),
+                || async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        let replacement = manager.current_expected("healthy").unwrap().publication;
+        assert!(!Arc::ptr_eq(&original, &replacement));
+        assert_eq!(
+            manager.get_server_info("unavailable").unwrap().status,
+            ServerStatus::Error
+        );
+
+        // A changed endpoint must be staged, even without an explicit force.
+        let mut changed = config.clone();
+        changed
+            .servers
+            .iter_mut()
+            .find(|s| s.id == "unavailable")
+            .unwrap()
+            .request_timeout_ms += 1;
+        manager
+            .reconcile_from_config_transactional(&changed)
+            .await
+            .unwrap_err();
+        manager
+            .reconcile_from_config_transactional(&good)
+            .await
+            .unwrap();
+        assert_eq!(
+            manager.get_server_info("unavailable").unwrap().status,
+            ServerStatus::Ready
+        );
+        assert_eq!(manager.snapshot().aliases().len(), 2);
+        assert!(Arc::ptr_eq(
+            &replacement,
+            &manager.current_expected("healthy").unwrap().publication
+        ));
+        assert_eq!(
+            startup.server_info("unavailable").unwrap().status,
+            ServerStatus::Error
+        );
+        manager.shutdown_all().await;
+    }
+}
+
+#[tokio::test]
+async fn startup_failure_clears_on_disable_and_does_not_bypass_future_enable_validation() {
+    let manager = McpServerManager::new();
+    let mut config = McpConfig {
+        version: 1,
+        servers: vec![test_config("offline")],
+    };
+    let TransportConfig::Stdio(transport) = &mut config.servers[0].transport else {
+        unreachable!()
+    };
+    transport.command = "missing-mcp-startup-102".into();
+    manager.initialize_from_config(&config).await;
+    assert_eq!(
+        manager.get_server_info("offline").unwrap().status,
+        ServerStatus::Error
+    );
+    assert!(manager.snapshot().aliases().is_empty());
+    config.servers[0].enabled = false;
+    manager
+        .reconcile_from_config_transactional(&config)
+        .await
+        .unwrap();
+    assert!(manager.get_server_info("offline").is_none());
+    config.servers[0].enabled = true;
+    manager
+        .reconcile_from_config_transactional(&config)
+        .await
+        .unwrap_err();
+    assert!(manager.get_server_info("offline").is_none());
+}

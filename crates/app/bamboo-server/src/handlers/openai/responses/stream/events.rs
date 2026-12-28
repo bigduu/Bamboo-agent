@@ -23,9 +23,9 @@ pub(super) fn created_event(
     model: String,
     created_at: u64,
 ) -> ResponsesStreamEvent<ResponsesCreateResponse> {
-    ResponsesStreamEvent {
-        event_type: "response.created".to_string(),
-        response: Some(ResponsesCreateResponse {
+    ResponsesStreamEvent::lifecycle(
+        "response.created",
+        ResponsesCreateResponse {
             id: response_id,
             object: "response".to_string(),
             created_at,
@@ -33,9 +33,8 @@ pub(super) fn created_event(
             status: "in_progress".to_string(),
             output: Vec::new(),
             usage: None,
-        }),
-        ..Default::default()
-    }
+        },
+    )
 }
 
 pub(in crate::handlers::openai::responses) fn output_text_delta_event(
@@ -43,25 +42,16 @@ pub(in crate::handlers::openai::responses) fn output_text_delta_event(
     item_id: &str,
     delta: String,
 ) -> ResponsesStreamEvent<ResponsesCreateResponse> {
-    ResponsesStreamEvent {
-        event_type: "response.output_text.delta".to_string(),
-        response_id: Some(response_id.to_string()),
-        item_id: Some(item_id.to_string()),
-        output_index: Some(0),
-        content_index: Some(0),
-        delta: Some(delta),
-        ..Default::default()
-    }
+    let mut event = item_event("response.output_text.delta", response_id, item_id, 0);
+    event.content_index = Some(0);
+    event.delta = Some(delta);
+    event
 }
 
 pub(super) fn completed_event(
     response: ResponsesCreateResponse,
 ) -> ResponsesStreamEvent<ResponsesCreateResponse> {
-    ResponsesStreamEvent {
-        event_type: "response.completed".to_string(),
-        response: Some(response),
-        ..Default::default()
-    }
+    ResponsesStreamEvent::lifecycle("response.completed", response)
 }
 
 /// A bare event skeleton for the per-item events below.
@@ -105,11 +95,7 @@ pub(in crate::handlers::openai::responses) fn message_content_part_added_event(
 ) -> ResponsesStreamEvent<ResponsesCreateResponse> {
     let mut event = item_event("response.content_part.added", response_id, message_id, 0);
     event.content_index = Some(0);
-    event.part = Some(ResponsesTextContent {
-        content_type: "output_text".to_string(),
-        text: String::new(),
-        annotations: Vec::new(),
-    });
+    event.part = Some(ResponsesTextContent::output_text(String::new()));
     event
 }
 
@@ -122,11 +108,7 @@ pub(in crate::handlers::openai::responses) fn message_item_done_events(
         .content
         .first()
         .cloned()
-        .unwrap_or(ResponsesTextContent {
-            content_type: "output_text".to_string(),
-            text: String::new(),
-            annotations: Vec::new(),
-        });
+        .unwrap_or_else(|| ResponsesTextContent::output_text(String::new()));
 
     let mut text_done = item_event("response.output_text.done", response_id, &item.id, 0);
     text_done.content_index = Some(0);

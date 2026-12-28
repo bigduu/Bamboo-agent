@@ -24,20 +24,14 @@ struct Preview {
     text: String,
     #[serde(default, deserialize_with = "draft")]
     entries: Option<Vec<KeywordEntry>>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "crate::handlers::deserialize_present")]
     presets_v2: Option<bamboo_config::presets::Presets>,
-    #[serde(default, deserialize_with = "present")]
+    #[serde(default, deserialize_with = "crate::handlers::deserialize_present")]
     has_media: Option<bool>,
 }
 
 fn legacy() -> u8 {
     1
-}
-
-fn present<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
-    input: D,
-) -> Result<Option<T>, D::Error> {
-    T::deserialize(input).map(Some)
 }
 
 // Only omission selects the published list. Reject nulls and unsupported rule
