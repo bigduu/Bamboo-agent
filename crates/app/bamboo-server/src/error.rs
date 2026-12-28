@@ -141,8 +141,12 @@ pub fn json_error(status: StatusCode, message: impl Into<String>) -> HttpRespons
 
 /// Preserve the message as the Actix error cause and return a JSON 500 response.
 pub fn json_internal_server_error(message: impl Into<String>) -> actix_web::Error {
+    request_error(StatusCode::INTERNAL_SERVER_ERROR, message)
+}
+
+pub(crate) fn request_error(status: StatusCode, message: impl Into<String>) -> actix_web::Error {
     let message = message.into();
-    let response = JsonError::new(&message, None).response(StatusCode::INTERNAL_SERVER_ERROR);
+    let response = JsonError::new(&message, None).response(status);
     actix_web::error::InternalError::from_response(message, response).into()
 }
 

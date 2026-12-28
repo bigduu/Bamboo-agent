@@ -1,6 +1,6 @@
 use std::{collections::HashMap, io, sync::Mutex, time::Duration};
 
-use actix_web::{error::InternalError, http::StatusCode, web, HttpResponse, Result};
+use actix_web::{http::StatusCode, web, HttpResponse, Result};
 use bamboo_agent_core::AgentEvent;
 use bamboo_compression::{TiktokenTokenCounter, TokenCounter};
 use bamboo_domain::{
@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use crate::{
     app_state::{update_admission::TrackedUpdateAdmission, AppState},
-    error::{json_error, json_internal_server_error},
+    error::{json_internal_server_error, request_error},
 };
 
 mod source_runtime;
@@ -355,11 +355,6 @@ fn conflict() -> io::Error {
         io::ErrorKind::WouldBlock,
         "Side chat changed. Refresh and try again.",
     )
-}
-
-fn request_error(status: StatusCode, message: impl Into<String>) -> actix_web::Error {
-    let message = message.into();
-    InternalError::from_response(message.clone(), json_error(status, message)).into()
 }
 
 fn request_body<T>(body: Result<web::Json<T>>) -> Result<T> {
