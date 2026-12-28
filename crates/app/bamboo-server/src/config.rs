@@ -476,32 +476,27 @@ pub async fn add_asset_cache_headers<B: MessageBody + 'static>(
 pub fn build_cors(bind_addr: &str, _port: u16) -> Cors {
     let configured = std::env::var("BAMBOO_CORS_ALLOW_ORIGINS").unwrap_or_default();
     let allowlist = CorsAllowlist::for_bind(bind_addr, &configured);
-    let cors = Cors::default()
+    Cors::default()
         .allowed_origin_fn(move |origin, _| {
             origin.to_str().is_ok_and(|value| allowlist.allows(value))
         })
         .allow_any_method()
         .allow_any_header()
         .supports_credentials()
-        .max_age(3600);
-
-    // Session metadata mutations use ETag as their If-Match CAS token. The
-    // browser workbench also needs active tab, frame sequence, epoch, and geometry headers
-    // when its frontend and Bamboo use different local origins. Native activation
-    // receipts must also be readable by the supported cross-origin clients.
-    cors.expose_headers([
-        header::ETAG,
-        header::HeaderName::from_static("x-frame-seq"),
-        header::HeaderName::from_static("x-tab-id"),
-        header::HeaderName::from_static("x-page-epoch"),
-        header::HeaderName::from_static("x-viewport-width"),
-        header::HeaderName::from_static("x-viewport-height"),
-        header::HeaderName::from_static("bamboo-input-id"),
-        header::HeaderName::from_static("bamboo-ingress-seq"),
-        header::HeaderName::from_static("bamboo-session-created-at"),
-        header::HeaderName::from_static("bamboo-output-scope"),
-        header::HeaderName::from_static("bamboo-run-id"),
-    ])
+        .max_age(3600)
+        .expose_headers([
+            "etag",
+            "x-frame-seq",
+            "x-tab-id",
+            "x-page-epoch",
+            "x-viewport-width",
+            "x-viewport-height",
+            "bamboo-input-id",
+            "bamboo-ingress-seq",
+            "bamboo-session-created-at",
+            "bamboo-output-scope",
+            "bamboo-run-id",
+        ])
 }
 
 /// Keep CORS outside the rate limiter so preflight requests do not consume
