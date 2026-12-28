@@ -34,8 +34,12 @@ impl App {
     }
 
     pub(super) fn handle_sse_event(&mut self, event: AgentEvent) -> Result<()> {
-        if self.reduce_task_event(&event, None, false) {
-            return Ok(());
+        // The first stream event, including a non-task event, starts tracking
+        // the session. Subsequent tokens need no task dispatch or id clone.
+        if self.chat.task_progress.requested_session_id.is_none() {
+            if let Some(id) = self.chat.session_id.as_deref() {
+                self.chat.task_progress.begin_refresh(id);
+            }
         }
         match event {
             AgentEvent::Token { content } => self.on_model_token(&content, false),
@@ -276,20 +280,18 @@ impl App {
                 if !identity_matches {
                     return Ok(());
                 }
-                self.reduce_task_event(&event, Some(&child_session_id), true);
                 if let Some((parent, tree)) = self.active_session_tree() {
                     tree.apply_started(parent, &child_session_id, None, false);
                     tree.apply_forwarded_event(&child_session_id, &event);
                 }
+                self.apply_task_event(*event, Some(&child_session_id));
             }
-            AgentEvent::TaskListUpdated { .. }
+            task @ (AgentEvent::TaskListUpdated { .. }
             | AgentEvent::TaskListItemProgress { .. }
             | AgentEvent::TaskListCompleted { .. }
             | AgentEvent::TaskEvaluationStarted { .. }
             | AgentEvent::TaskEvaluationCompleted { .. }
-            | AgentEvent::TaskEvaluationCancelled { .. } => {
-                unreachable!("task events are reduced before the main event match")
-            }
+            | AgentEvent::TaskEvaluationCancelled { .. }) => self.apply_task_event(task, None),
             AgentEvent::SubAgentStarted {
                 child_session_id,
                 title,
@@ -307,6 +309,78 @@ impl App {
             } => self.on_subagent_completed(child_session_id, status, error),
         }
         Ok(())
+    }
+
+    /// A forwarded delta can refer to a shared task list only when its
+    /// session id matches the child named by the envelope. Full lists carry
+    /// their own owner and use the stricter list replacement rules.
+    fn apply_task_event(&mut self, event: AgentEvent, envelope: Option<&str>) {
+        let Some(active) = self.chat.session_id.as_deref() else {
+            return;
+        };
+        let shared = envelope.is_some();
+        let from_source = |id: &str| envelope.is_none_or(|source| source == id);
+        let progress = &mut self.chat.task_progress;
+        let result = match event {
+            AgentEvent::TaskListUpdated { task_list, version } => {
+                progress.apply_list(envelope.unwrap_or(active), task_list, version)
+            }
+            AgentEvent::TaskListItemProgress {
+                session_id,
+                item_id,
+                status,
+                version,
+                item,
+                ..
+            } if from_source(&session_id) => {
+                progress.apply_item(&session_id, item_id, status, version, item, shared)
+            }
+            AgentEvent::TaskListCompleted {
+                session_id,
+                total_rounds,
+                total_tool_calls,
+                version,
+                ..
+            } if from_source(&session_id) => progress.apply_completed(
+                &session_id,
+                version,
+                total_rounds,
+                total_tool_calls,
+                shared,
+            ),
+            AgentEvent::TaskEvaluationStarted {
+                session_id,
+                items_count,
+                generation,
+            } if from_source(&session_id) => {
+                progress.evaluation_started(&session_id, items_count, generation, shared)
+            }
+            AgentEvent::TaskEvaluationCompleted {
+                session_id,
+                updates_count,
+                reasoning,
+                generation,
+            } if from_source(&session_id) => progress.evaluation_finished(
+                &session_id,
+                format!("evaluation applied {updates_count} updates · {reasoning}"),
+                generation,
+                shared,
+            ),
+            AgentEvent::TaskEvaluationCancelled {
+                session_id,
+                reason,
+                generation,
+            } if from_source(&session_id) => progress.evaluation_finished(
+                &session_id,
+                format!("evaluation cancelled · {reason}"),
+                generation,
+                shared,
+            ),
+            _ => return,
+        };
+        if matches!(result, crate::task_plan::ApplyResult::Applied) {
+            self.chat.note_update();
+        }
     }
 
     fn on_runner_progress(&mut self, session_id: &str, round_count: u32) {

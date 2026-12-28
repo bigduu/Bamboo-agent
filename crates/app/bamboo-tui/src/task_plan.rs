@@ -61,14 +61,25 @@ impl TaskProgressState {
         };
         let version = snapshot.version;
         let task_list = TaskList {
-            session_id: owner.clone(),
+            session_id: owner,
             title: snapshot.title.unwrap_or_else(|| "Agent Tasks".to_string()),
             items: snapshot.items,
             created_at: snapshot.created_at.unwrap_or_default(),
             updated_at: snapshot.updated_at.unwrap_or_default(),
         };
-        self.owner_session_id = Some(owner);
-        self.progress = snapshot.progress;
+        self.replace_list(task_list, version, snapshot.progress)
+    }
+
+    // Snapshot progress comes from the server. Live list events derive it
+    // locally. The same version must stamp every item in either case.
+    fn replace_list(
+        &mut self,
+        task_list: TaskList,
+        version: u64,
+        progress: TaskProgress,
+    ) -> ApplyResult {
+        self.owner_session_id = Some(task_list.session_id.clone());
+        self.progress = progress;
         self.version = version;
         self.item_versions = task_list
             .items
@@ -101,7 +112,6 @@ impl TaskProgressState {
         source_session_id: &str,
         task_list: TaskList,
         version: Option<u64>,
-        _shared_source: bool,
     ) -> ApplyResult {
         let belongs_to_view = self.accepts_source(source_session_id, false)
             || self.requested_session_id.as_deref() == Some(task_list.session_id.as_str())
@@ -122,20 +132,8 @@ impl TaskProgressState {
         }
 
         let incoming_version = version.unwrap_or(self.version.saturating_add(1));
-        self.owner_session_id = Some(task_list.session_id.clone());
-        self.version = incoming_version;
-        self.item_versions = task_list
-            .items
-            .iter()
-            .map(|item| (item.id.clone(), incoming_version))
-            .collect();
-        self.progress = calculate_progress(&task_list.items);
-        self.completed = self.progress.total > 0 && self.progress.completed == self.progress.total;
-        self.completion_summary = None;
-        self.task_list = Some(task_list);
-        self.loading = false;
-        self.error = None;
-        ApplyResult::Applied
+        let progress = calculate_progress(&task_list.items);
+        self.replace_list(task_list, incoming_version, progress)
     }
 
     pub(crate) fn apply_item(
@@ -162,13 +160,13 @@ impl TaskProgressState {
             return ApplyResult::WrongSession;
         }
 
-        let owner = self
-            .owner_session_id
-            .clone()
-            .or_else(|| self.requested_session_id.clone())
-            .unwrap_or_else(|| source_session_id.to_string());
         let list = self.task_list.get_or_insert_with(|| TaskList {
-            session_id: owner,
+            session_id: self
+                .owner_session_id
+                .as_deref()
+                .or(self.requested_session_id.as_deref())
+                .unwrap_or(source_session_id)
+                .to_owned(),
             title: "Agent Tasks".to_string(),
             ..TaskList::default()
         });
