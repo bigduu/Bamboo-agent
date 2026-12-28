@@ -1159,6 +1159,54 @@ async fn save_continued_chat(
         .ok_or_else(|| "scheduled conversation deleted during preparation".to_string())
 }
 
+/// Stage the visible outcome before the engine persists the final session.
+/// Check the terminal marker against the full answer, before excerpting it.
+fn ordinary_completion(
+    job: ScheduleRunJob,
+    ordinary_run: Option<OrdinaryRunRegistration>,
+    execution: &SessionExecutionReservation,
+    schedule_store: Arc<ScheduleStore>,
+    relay: crate::app_state::session_events::NotificationRelayDeps,
+) -> SessionCompletionHook {
+    let execution_run_id = execution.run_id().to_owned();
+    let log_session_id = execution.session_id().to_owned();
+    let ScheduleRunJob {
+        schedule_id,
+        run_id,
+        schedule_name,
+        run_config,
+        ..
+    } = job;
+    let terminal_marker = run_config.terminal_marker;
+    Box::new(move |outcome, session| {
+        Box::pin(async move {
+            let _ordinary_run = ordinary_run;
+            let status = stage_ordinary_schedule_outcome(session, &outcome);
+            let matched = status == ScheduleRunStatus::Success
+                && matches_terminal_marker(session, &execution_run_id, terminal_marker.as_deref());
+            let stopped = schedule_store
+                .finish_chat_occurrence(&schedule_id, &run_id, status, matched)
+                .await
+                .unwrap_or_else(|error| {
+                    tracing::warn!(
+                        schedule_id = %schedule_id, run_id = %run_id,
+                        session_id = %log_session_id, %error, "failed to publish schedule outcome"
+                    );
+                    false
+                });
+            notify_ordinary_schedule_outcome(
+                &relay,
+                &schedule_name,
+                &session.id,
+                status,
+                final_assistant_excerpt(&session.messages),
+                stopped,
+            )
+            .await;
+        })
+    })
+}
+
 async fn run_schedule_job_with_owners(
     ctx: ScheduleContext,
     job: ScheduleRunJob,
@@ -1549,12 +1597,8 @@ async fn run_schedule_job_with_owners(
         )
     });
 
-    // Always-on relay (the critical gap this closes): a scheduled/headless
-    // run has no SSE/WS client subscribed at start — often ever — so nothing
-    // used to spawn a notification relay for it, and approval/clarification/
-    // context/completion events for scheduled sessions never classified into
-    // notifications. Idempotent (`try_begin_relay`), so this harmlessly races
-    // a client that later opens the session's live stream.
+    // A scheduled run may never have a live subscriber. Starting the relay
+    // here is idempotent with a later SSE or WebSocket connection.
     crate::app_state::session_events::ensure_notification_relay(
         &ctx.notification_relay,
         &session_id,
@@ -1565,44 +1609,13 @@ async fn run_schedule_job_with_owners(
         create_event_forwarder_with_root_actor(
             session_id.clone(),
             execution_reservation.run_id().to_string(),
-            session_tx.clone(),
+            session_tx,
             ctx.agent_runners.clone(),
-            ctx.account_feed_inbox.clone(),
+            ctx.account_feed_inbox,
             root_publication,
         );
 
-    // Run the agent loop in the background via the single canonical execution
-    // path (`spawn_session_execution`), the same one the HTTP execute handler
-    // and the child-completion coordinator use. Schedule-specific finalization
-    // (marking the run terminal, and writing a visible failure marker) is
-    // carried by the `on_complete` hook after the execution result is known
-    // and before the session is persisted, so the marker is saved.
-    // Unmodified custom contexts retain their roster snapshot. The standard
-    // builder's Agent factory replaces this with a live resolver for this run.
-    let aux_fast_model = resolved.model_roster.fast_model();
-    let aux_fast_provider = resolved.model_roster.fast_model_provider();
-    let aux_background_model = resolved.model_roster.background_model();
-    let aux_background_provider = resolved.model_roster.background_model_provider();
-    let aux_summarization_model = resolved.model_roster.summarization_model();
-    let aux_summarization_provider = resolved.model_roster.summarization_model_provider();
-    let auxiliary_model_resolver = Arc::new(move || AuxiliaryModelConfig {
-        fast_model_name: aux_fast_model.clone(),
-        fast_model_provider: aux_fast_provider.clone(),
-        background_model_name: aux_background_model.clone(),
-        background_model_provider: aux_background_provider.clone(),
-        summarization_model_name: aux_summarization_model.clone(),
-        summarization_model_provider: aux_summarization_provider.clone(),
-        ..Default::default()
-    });
-
-    let schedule_store = ctx.schedule_store.clone();
-    let schedule_id_for_state = job.schedule_id.clone();
-    let run_id_for_state = job.run_id.clone();
-    let log_session_id = session_id.clone();
-    let schedule_name_for_notify = job.schedule_name.clone();
-    let terminal_marker = job.run_config.terminal_marker.clone();
-    let execution_run_id = execution_reservation.run_id().to_owned();
-    let notification_relay_for_hook = ctx.notification_relay.clone();
+    // Keep the occurrence registered through its completion callback.
     let ordinary_run = if session_bound {
         OrdinaryRunRegistration::new(
             ordinary_run_owners,
@@ -1614,75 +1627,63 @@ async fn run_schedule_job_with_owners(
         None
     };
 
-    let (on_complete, bash_resume_hook): (SessionCompletionHook, _) = if let Some(native) =
-        native_execution
-    {
-        let Some(registration) = ordinary_run else {
-            execution_reservation.abandon().await;
-            return Err("native Schedule has no exact occurrence owner".into());
-        };
-        let hook = match native.hook() {
-            Ok(hook) => hook,
-            Err(error) => {
+    let (on_complete, bash_resume_hook): (SessionCompletionHook, _) =
+        if let Some(native) = native_execution {
+            let Some(registration) = ordinary_run else {
+                execution_reservation.abandon().await;
+                return Err("native Schedule has no exact occurrence owner".into());
+            };
+            let hook = match native.hook() {
+                Ok(hook) => hook,
+                Err(error) => {
+                    execution_reservation.abandon().await;
+                    return Err(error.to_string());
+                }
+            };
+            let (before, after) = native.completion_hooks(registration, hook.clone(), None);
+            if let Err(error) = execution_reservation.set_history_committed_hook(after) {
                 execution_reservation.abandon().await;
                 return Err(error.to_string());
             }
+            (before, Some(hook as Arc<dyn bamboo_engine::BashResumeHook>))
+        } else {
+            let completion = ordinary_completion(
+                job,
+                ordinary_run,
+                &execution_reservation,
+                ctx.schedule_store,
+                ctx.notification_relay,
+            );
+            (completion, None)
         };
-        let (before, after) = native.completion_hooks(registration, hook.clone(), None);
-        if let Err(error) = execution_reservation.set_history_committed_hook(after) {
-            execution_reservation.abandon().await;
-            return Err(error.to_string());
-        }
-        (before, Some(hook as Arc<dyn bamboo_engine::BashResumeHook>))
-    } else {
-        let completion: SessionCompletionHook = Box::new(move |outcome, session| {
-            Box::pin(async move {
-                let _ordinary_run = ordinary_run;
-                let status = stage_ordinary_schedule_outcome(session, &outcome);
-                let matched = status == ScheduleRunStatus::Success
-                    && matches_terminal_marker(
-                        session,
-                        &execution_run_id,
-                        terminal_marker.as_deref(),
-                    );
-                let stopped = schedule_store
-                    .finish_chat_occurrence(&schedule_id_for_state, &run_id_for_state, status, matched)
-                    .await.unwrap_or_else(|error| {
-                        tracing::warn!(
-                            schedule_id = %schedule_id_for_state, run_id = %run_id_for_state,
-                            session_id = %log_session_id, %error, "failed to publish schedule outcome"
-                        );
-                        false
-                    });
-                notify_ordinary_schedule_outcome(
-                    &notification_relay_for_hook,
-                    &schedule_name_for_notify,
-                    &session.id,
-                    status,
-                    final_assistant_excerpt(&session.messages),
-                    stopped,
-                )
-                .await;
-            })
-        });
-        (completion, None)
-    };
 
-    let agent = match resolved.model_gold_resolver.clone() {
+    // Custom contexts use this fixed snapshot. The standard Agent factory
+    // supplies its own live resolver for each run.
+    let roster = resolved.model_roster;
+    let auxiliary = AuxiliaryModelConfig {
+        fast_model_name: roster.fast_model(),
+        fast_model_provider: roster.fast_model_provider(),
+        background_model_name: roster.background_model(),
+        background_model_provider: roster.background_model_provider(),
+        summarization_model_name: roster.summarization_model(),
+        summarization_model_provider: roster.summarization_model_provider(),
+        ..Default::default()
+    };
+    let agent = match resolved.model_gold_resolver {
         Some(policy) => Arc::new(ctx.agent.with_composed_gold_target_resolver(policy)),
-        None => ctx.agent.clone(),
+        None => ctx.agent,
     };
     spawn_session_execution(SessionExecutionArgs {
         agent,
         session_id,
         session,
         execution_reservation,
-        tools_override: Some(ctx.tools.clone()),
-        provider_override: resolved.model_provider.clone(),
-        model_roster: resolved.model_roster.clone(),
+        tools_override: Some(ctx.tools),
+        provider_override: resolved.model_provider,
+        model_roster: roster,
         reasoning_effort: resolved.reasoning_effort,
         reasoning_effort_source: "schedule".to_string(),
-        auxiliary_model_resolver: Some(auxiliary_model_resolver),
+        auxiliary_model_resolver: Some(Arc::new(move || auxiliary.clone())),
         // Scheduled runs use the per-run disabled snapshot (#136 lives on the
         // interactive agent path; a scheduled task is a discrete run).
         disabled_filter_resolver: None,
@@ -1693,18 +1694,18 @@ async fn run_schedule_job_with_owners(
         mpsc_tx,
         history_commit_barrier,
         image_fallback: None,
-        gold_config: resolved.gold_config.clone(),
+        gold_config: resolved.gold_config,
         // Guardian review is not wired into the schedule path for now.
         guardian_config: None,
         guardian_spawner: None,
         bash_resume_hook,
         bash_completion_sink: None,
-        app_data_dir: ctx.app_data_dir.clone(),
+        app_data_dir: ctx.app_data_dir,
         // Scheduled runs have no per-request override channel; the
         // config-level default (issue #221) still applies.
         run_budget: None,
-        runners: ctx.agent_runners.clone(),
-        sessions_cache: ctx.sessions_cache.clone(),
+        runners: ctx.agent_runners,
+        sessions_cache: ctx.sessions_cache,
         on_complete: Some(on_complete),
         // Scheduled runs are root sessions — no parent to wake.
         child_completion_handler: None,
