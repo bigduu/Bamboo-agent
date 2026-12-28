@@ -105,11 +105,7 @@ pub(in crate::handlers::openai::responses) fn message_content_part_added_event(
 ) -> ResponsesStreamEvent<ResponsesCreateResponse> {
     let mut event = item_event("response.content_part.added", response_id, message_id, 0);
     event.content_index = Some(0);
-    event.part = Some(ResponsesTextContent {
-        content_type: "output_text".to_string(),
-        text: String::new(),
-        annotations: Vec::new(),
-    });
+    event.part = Some(ResponsesTextContent::output_text(String::new()));
     event
 }
 
@@ -122,11 +118,7 @@ pub(in crate::handlers::openai::responses) fn message_item_done_events(
         .content
         .first()
         .cloned()
-        .unwrap_or(ResponsesTextContent {
-            content_type: "output_text".to_string(),
-            text: String::new(),
-            annotations: Vec::new(),
-        });
+        .unwrap_or_else(|| ResponsesTextContent::output_text(String::new()));
 
     let mut text_done = item_event("response.output_text.done", response_id, &item.id, 0);
     text_done.content_index = Some(0);

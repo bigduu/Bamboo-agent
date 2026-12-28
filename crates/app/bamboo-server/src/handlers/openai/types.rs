@@ -133,6 +133,16 @@ pub(super) struct ResponsesTextContent {
     pub(super) annotations: Vec<serde_json::Value>,
 }
 
+impl ResponsesTextContent {
+    pub(super) fn output_text(text: String) -> Self {
+        Self {
+            content_type: "output_text".to_string(),
+            text,
+            annotations: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Clone)]
 pub(super) struct ResponsesMessageOutputItem {
     pub(super) id: String,

@@ -19,11 +19,7 @@ pub(super) fn build_output_items(
             id: message_id.to_string(),
             item_type: "message".to_string(),
             role: "assistant".to_string(),
-            content: vec![ResponsesTextContent {
-                content_type: "output_text".to_string(),
-                text: content,
-                annotations: Vec::new(),
-            }],
+            content: vec![ResponsesTextContent::output_text(content)],
             status: Some("completed".to_string()),
         }));
     }
