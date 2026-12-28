@@ -12,4 +12,5 @@ pub(crate) use reasoning::parse_reasoning_effort;
 
 pub(crate) mod activation;
 pub(crate) mod forward_headers;
+pub(crate) mod models;
 pub(crate) mod selected_output;

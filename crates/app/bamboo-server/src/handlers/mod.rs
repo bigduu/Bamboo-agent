@@ -45,3 +45,11 @@ pub mod skill;
 pub mod tools;
 pub mod workflow_runs;
 pub mod workspace;
+
+fn deserialize_present<'de, D, T>(input: D) -> Result<Option<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::Deserialize<'de>,
+{
+    T::deserialize(input).map(Some)
+}

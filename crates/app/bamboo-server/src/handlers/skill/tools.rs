@@ -7,9 +7,7 @@ use tracing::{debug, info};
 use crate::app_state::AppState;
 use crate::error::AppError;
 
-use super::types::{
-    AvailableToolsResponse, FilteredToolsQuery, FilteredToolsResponse, OpenAiFunction, OpenAiTool,
-};
+use super::types::{AvailableToolsResponse, FilteredToolsQuery, FilteredToolsResponse};
 
 /// GET /skills/available-tools - Get available built-in tools
 pub async fn get_available_tools(_state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
@@ -119,8 +117,8 @@ pub async fn get_filtered_tools(
         .collect();
     debug!("Built-in tools discovered: {:?}", all_tool_names);
 
-    let tools = to_openai_tools(select_tools_by_allowlist(all_tools, &allowed_tools));
-    Ok(HttpResponse::Ok().json(FilteredToolsResponse { tools }))
+    let tools = select_tools_by_allowlist(all_tools, &allowed_tools);
+    Ok(HttpResponse::Ok().json(FilteredToolsResponse::new(tools)))
 }
 
 pub(super) fn resolve_session_identifier(query: &FilteredToolsQuery) -> Option<&str> {
@@ -150,18 +148,4 @@ pub(super) fn select_tools_by_allowlist(
         filtered.len()
     );
     filtered
-}
-
-pub(super) fn to_openai_tools(tools: Vec<ToolSchema>) -> Vec<OpenAiTool> {
-    tools
-        .into_iter()
-        .map(|tool| OpenAiTool {
-            tool_type: "function".to_string(),
-            function: OpenAiFunction {
-                name: tool.function.name,
-                description: tool.function.description,
-                parameters: tool.function.parameters,
-            },
-        })
-        .collect()
 }

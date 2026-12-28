@@ -1,7 +1,32 @@
-use super::fingerprint::{effective_server_config, proxy_fingerprint};
+use super::fingerprint::{effective_server_config, proxy_fingerprint, startup_fingerprint};
+use super::generation::StartupFailure;
 use super::lifecycle::RetiredRuntimeCleanup;
 use super::*;
 use std::collections::HashSet;
+
+enum ReconcileMode<'a> {
+    Startup,
+    Transaction { force: &'a HashSet<String> },
+}
+
+// Only isolate failures local to one endpoint. Structural errors (including
+// catalog conflicts and exhausted identities) must still abort publication.
+fn startup_message(error: &McpError) -> Option<String> {
+    Some(match error {
+        McpError::HttpStatus { status, .. } | McpError::HttpProtocol { status, .. } => {
+            format!("HTTP {status}")
+        }
+        McpError::Timeout(_) => "Timeout error: MCP startup".into(),
+        McpError::InvalidConfig(_) => "Invalid configuration: MCP startup".into(),
+        McpError::Transport(_) | McpError::Connection(_) | McpError::Disconnected => {
+            "Connection error: MCP startup".into()
+        }
+        McpError::Protocol(_) | McpError::RemoteProtocol { .. } | McpError::Serialization(_) => {
+            "Protocol error: MCP startup".into()
+        }
+        _ => return None,
+    })
+}
 
 impl McpServerManager {
     /// Reconcile running MCP servers with the desired configuration.
@@ -57,10 +82,12 @@ impl McpServerManager {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        self.reconcile_with_runtime_config_after_forcing(
+        self.reconcile_generation(
             config,
             None,
-            force_replacements,
+            ReconcileMode::Transaction {
+                force: force_replacements,
+            },
             before_publish,
         )
         .await
@@ -78,20 +105,38 @@ impl McpServerManager {
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = Result<()>>,
     {
-        self.reconcile_with_runtime_config_after_forcing(
+        self.reconcile_generation(
             config,
             Some(runtime_config),
-            &HashSet::new(),
+            ReconcileMode::Transaction {
+                force: &HashSet::new(),
+            },
             before_publish,
         )
         .await
     }
 
-    async fn reconcile_with_runtime_config_after_forcing<F, Fut>(
+    /// Restore an already persisted configuration. Publish healthy runtimes
+    /// and per-server startup errors together, never a server-by-server prefix.
+    /// New writes and replacements must use the strict transactional methods.
+    pub async fn initialize_from_config_after<F, Fut>(
+        &self,
+        config: &McpConfig,
+        before_publish: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<()>>,
+    {
+        self.reconcile_generation(config, None, ReconcileMode::Startup, before_publish)
+            .await
+    }
+
+    async fn reconcile_generation<F, Fut>(
         &self,
         config: &McpConfig,
         runtime_config: Option<&Config>,
-        force_replacements: &HashSet<String>,
+        mode: ReconcileMode<'_>,
         before_publish: F,
     ) -> Result<()>
     where
@@ -126,9 +171,26 @@ impl McpServerManager {
 
         let base = self.authority.generation();
         let desired_proxy_fingerprint = runtime_config.and_then(proxy_fingerprint);
+        let startup = matches!(mode, ReconcileMode::Startup)
+            && base.servers.is_empty()
+            && base.startup_failures.is_empty();
+        let mut failures = Vec::new();
         let mut prepared = Vec::new();
         for desired in config.servers.iter().filter(|server| server.enabled) {
-            let needs_replacement = force_replacements.contains(&desired.id)
+            let forced =
+                matches!(mode, ReconcileMode::Transaction { force } if force.contains(&desired.id));
+            // A failed peer must not veto an unrelated edit. Changed settings,
+            // HTTP proxy changes and explicit retries still stage strictly.
+            if !forced {
+                if let Some(previous) = base.startup_failures.get(&desired.id) {
+                    if previous.fingerprint
+                        == startup_fingerprint(desired, desired_proxy_fingerprint.as_deref())?
+                    {
+                        continue;
+                    }
+                }
+            }
+            let needs_replacement = forced
                 || base
                     .servers
                     .get(&desired.id)
@@ -142,15 +204,33 @@ impl McpServerManager {
                     })
                     .unwrap_or(true);
             if needs_replacement {
-                prepared.push(
-                    self.prepare_server_runtime_with_snapshot(
+                match self
+                    .prepare_server_runtime_with_snapshot(
                         desired.clone(),
-                        "config reload",
+                        if startup { "startup" } else { "config reload" },
                         0,
                         runtime_config,
                     )
-                    .await?,
-                );
+                    .await
+                {
+                    Ok(runtime) => prepared.push(runtime),
+                    Err(error) if startup => {
+                        let Some(message) = startup_message(&error) else {
+                            return Err(error);
+                        };
+                        failures.push((
+                            desired.id.clone(),
+                            StartupFailure {
+                                fingerprint: startup_fingerprint(
+                                    desired,
+                                    desired_proxy_fingerprint.as_deref(),
+                                )?,
+                                message,
+                            },
+                        ));
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
 
@@ -163,6 +243,7 @@ impl McpServerManager {
         let removals = base
             .servers
             .keys()
+            .chain(base.startup_failures.keys())
             .filter(|server_id| !desired_enabled.contains(server_id.as_str()))
             .cloned()
             .collect::<Vec<_>>();
@@ -173,7 +254,7 @@ impl McpServerManager {
 
         // Collision/history/capacity/schema/revision validation and full next
         // generation allocation all precede the durable callback.
-        let next = McpRuntimeGeneration::plan(
+        let mut next = McpRuntimeGeneration::plan(
             &base,
             &replacements,
             &removals,
@@ -183,12 +264,11 @@ impl McpServerManager {
         let retirements = base
             .servers
             .values()
-            .filter_map(|publication| {
-                let replaced = replacements
-                    .iter()
-                    .any(|replacement| replacement.server_id == publication.server_id);
-                let removed = removals.contains(&publication.server_id);
-                (replaced || removed).then(|| (publication.clone(), removed))
+            .filter(|publication| {
+                removals.contains(&publication.server_id)
+                    || replacements
+                        .iter()
+                        .any(|replacement| replacement.server_id == publication.server_id)
             })
             .collect::<Vec<_>>();
         if !self.authority.is_current(&base) {
@@ -201,18 +281,26 @@ impl McpServerManager {
         for publication in &replacements {
             events.extend(self.runtime_ready_events(publication));
         }
-        for (publication, removed) in &retirements {
-            if *removed {
-                events.push(McpEvent::ServerStatusChanged {
-                    server_id: publication.server_id.clone(),
-                    status: ServerStatus::Stopped,
-                    error: None,
-                });
-            }
+        for (server_id, failure) in failures {
+            events.push(McpEvent::ServerStatusChanged {
+                server_id: server_id.clone(),
+                status: ServerStatus::Error,
+                error: Some(failure.message.clone()),
+            });
+            Arc::make_mut(&mut next)
+                .startup_failures
+                .insert(server_id, failure);
+        }
+        for server_id in removals {
+            events.push(McpEvent::ServerStatusChanged {
+                server_id,
+                status: ServerStatus::Stopped,
+                error: None,
+            });
         }
         let retired = retirements
             .iter()
-            .map(|(publication, _)| RetiredRuntimeCleanup {
+            .map(|publication| RetiredRuntimeCleanup {
                 runtime: publication.runtime.clone(),
             })
             .collect();
@@ -229,7 +317,7 @@ impl McpServerManager {
         #[cfg(test)]
         self.observe_publish(PublishProbePhase::BeforeFenceAndSwap);
         self.authority.replace_prevalidated_with(&base, next, || {
-            for (publication, _) in &retirements {
+            for publication in &retirements {
                 publication.retire_with_runtime();
             }
             #[cfg(test)]
@@ -252,7 +340,10 @@ impl McpServerManager {
     /// Initialize the enabled configuration as one generation instead of
     /// exposing a partial server-by-server prefix.
     pub async fn initialize_from_config(&self, config: &McpConfig) {
-        if let Err(error) = self.reconcile_from_config_transactional(config).await {
+        if let Err(error) = self
+            .initialize_from_config_after(config, || async { Ok(()) })
+            .await
+        {
             error!(
                 phase = "config_initialize",
                 error_kind = error_kind(&error),

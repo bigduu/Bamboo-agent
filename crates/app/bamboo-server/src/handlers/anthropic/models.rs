@@ -1,58 +1,33 @@
 use actix_web::{web, HttpResponse};
 
+use crate::handlers::llm_compat::models::{finish_model_list, start_model_list};
 use crate::{app_state::AppState, error::AppError};
 use bamboo_llm::providers::anthropic::{
     api_types::{AnthropicListModelsResponse, AnthropicModel},
     format_model_display_name,
 };
-use bamboo_metrics::types::ForwardStatus;
 
 pub async fn get_models(app_state: web::Data<AppState>) -> Result<HttpResponse, AppError> {
-    let forward_id = uuid::Uuid::new_v4().to_string();
-    app_state.metrics_service.collector().forward_started(
-        forward_id.clone(),
-        "anthropic.models",
-        "models",
-        false,
-        chrono::Utc::now(),
-    );
+    let forward_id = start_model_list(&app_state, "anthropic.models");
 
-    // Get Anthropic provider and fetch models.
     let provider = app_state.get_provider_for_endpoint("anthropic").await?;
     let model_ids = match provider.list_models().await {
         Ok(model_ids) => {
-            app_state.metrics_service.collector().forward_completed(
-                forward_id.clone(),
-                chrono::Utc::now(),
-                Some(200),
-                ForwardStatus::Success,
-                None,
-                None,
-            );
+            finish_model_list(&app_state, forward_id, None);
             model_ids
         }
         Err(error) => {
-            app_state.metrics_service.collector().forward_completed(
-                forward_id,
-                chrono::Utc::now(),
-                None,
-                ForwardStatus::Error,
-                None,
-                Some(error.to_string()),
-            );
-            // Check if error is related to proxy auth.
-            let err_msg = error.to_string();
-            if err_msg.contains("proxy") || err_msg.contains("407") {
-                return Err(AppError::ProxyAuthRequired);
-            }
-            return Err(AppError::InternalError(anyhow::anyhow!(
-                "Failed to fetch models: {}",
-                error
-            )));
+            let message = error.to_string();
+            let failure = if message.contains("proxy") || message.contains("407") {
+                AppError::ProxyAuthRequired
+            } else {
+                AppError::InternalError(anyhow::anyhow!("Failed to fetch models: {message}"))
+            };
+            finish_model_list(&app_state, forward_id, Some(message));
+            return Err(failure);
         }
     };
 
-    // Convert model IDs to Anthropic-compatible format.
     let models: Vec<AnthropicModel> = model_ids
         .into_iter()
         .map(|id| {
@@ -61,7 +36,7 @@ pub async fn get_models(app_state: web::Data<AppState>) -> Result<HttpResponse, 
                 model_type: "model".to_string(),
                 id,
                 display_name,
-                created_at: "2024-01-01T00:00:00Z".to_string(), // Use a fixed timestamp.
+                created_at: "2024-01-01T00:00:00Z".to_string(),
             }
         })
         .collect();
