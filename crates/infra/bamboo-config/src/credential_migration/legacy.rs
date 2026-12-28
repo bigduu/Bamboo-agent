@@ -1,0 +1,182 @@
+//! Resolve legacy values against the authority chosen by the caller. A snapshot
+//! must stay self-contained even if a concurrent writer changes the live store.
+
+use super::*;
+use crate::CredentialSource;
+
+#[derive(Clone, Copy)]
+pub(super) enum ExistingCredentials<'a> {
+    Live(&'a CredentialStore),
+    Snapshot(&'a BTreeMap<CredentialRef, CredentialSource>),
+}
+
+impl ExistingCredentials<'_> {
+    fn user_managed(self, reference: &CredentialRef) -> ConfigStoreResult<bool> {
+        let source = match self {
+            Self::Live(store) => {
+                let status = store.status_unchecked(reference)?;
+                status.configured.then_some(status.source)
+            }
+            Self::Snapshot(sources) => sources.get(reference).copied(),
+        };
+        Ok(source.is_some_and(|source| source != CredentialSource::Migrated))
+    }
+
+    pub(super) fn resolve(
+        self,
+        extracted: Vec<ExtractedSecret>,
+    ) -> ConfigStoreResult<Vec<(CredentialRef, String, u64)>> {
+        let mut resolved = Vec::new();
+        for secret in extracted {
+            if self.user_managed(&secret.credential_ref)? {
+                secret.check_user_replacement()?;
+                continue;
+            }
+            resolved.push((
+                secret.credential_ref,
+                secret.value.into_plaintext()?,
+                secret.migration_generation,
+            ));
+        }
+        Ok(resolved)
+    }
+
+    pub(super) fn check_proxies(
+        self,
+        data_dir: &Path,
+        extracted: &[ExtractedSecret],
+        prospective_documents: &[(&[u8], bool)],
+    ) -> ConfigStoreResult<()> {
+        for secret in extracted
+            .iter()
+            .filter(|s| s.kind == ExtractedSecretKind::ProxyAuth)
+        {
+            let reference = &secret.credential_ref;
+            ensure_no_durable_non_proxy_consumers(data_dir, reference.as_str())?;
+            for (bytes, config_root) in prospective_documents {
+                ensure_no_non_proxy_consumers_in_document(
+                    bytes,
+                    reference.as_str(),
+                    *config_root,
+                    "prospective configuration",
+                )?;
+            }
+            if self.user_managed(reference)? {
+                return Err(ConfigStoreError::Validation(
+                    "legacy proxy auth target credential is already user-managed".to_string(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn check_proxy_backups(self, data_dir: &Path) -> ConfigStoreResult<()> {
+        for backup in rotating_backups(data_dir, CONFIG_FILE) {
+            let (_, bytes) = backup?;
+            let Ok(Value::Object(mut object)) = serde_json::from_slice(&bytes) else {
+                continue;
+            };
+            // Live planning scrubs an authoritative value. Snapshot preflight
+            // only verifies the stored reference, even for an empty legacy slot.
+            let skip = match self {
+                Self::Live(store) => scrub_authoritative_or_tombstoned_proxy_auth(
+                    &mut object,
+                    store,
+                    &BTreeSet::new(),
+                )?,
+                Self::Snapshot(_) => {
+                    let reference = object
+                        .get("proxy_auth_credential_ref")
+                        .and_then(Value::as_str)
+                        .map(|value| CredentialRef::parse(value.to_string()))
+                        .transpose()?
+                        .unwrap_or(credential_ref("proxy", "default", "auth")?);
+                    self.user_managed(&reference)?
+                }
+            };
+            if !skip {
+                let mut extracted = Vec::new();
+                migrate_proxy_auth(&mut object, &mut extracted, 1)?;
+                self.check_proxies(data_dir, &extracted, &[(bytes.as_slice(), true)])?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ExtractedSecret {
+    // Most stale legacy copies yield to a user replacement. Importing an
+    // environment or recovery value into an occupied slot is a hard conflict.
+    fn check_user_replacement(&self) -> ConfigStoreResult<()> {
+        let message = match self.kind {
+            ExtractedSecretKind::EnvVar => "legacy env credential target is already user-managed",
+            ExtractedSecretKind::AccessControlRepair => {
+                "access recovery target credential is already user-managed"
+            }
+            _ => return Ok(()),
+        };
+        Err(ConfigStoreError::Validation(message.to_owned()))
+    }
+}
+
+impl LegacySecret {
+    fn into_plaintext(self) -> ConfigStoreResult<String> {
+        match self {
+            Self::Plaintext(value) => Ok(value),
+            Self::Ciphertext(value) => crate::encryption::decrypt(&value).map_err(|error| {
+                legacy_crypto_store_error(error, || {
+                    "legacy credential could not be decrypted for migration".to_string()
+                })
+            }),
+        }
+    }
+}
+
+/// A durable entry wins even if it came from a previous migration. Process
+/// primaries together, then each backup generation from newest to oldest.
+/// Conflicts within a generation fail before it can become authoritative.
+pub(super) fn resolve_compound(
+    sources: &BTreeMap<CredentialRef, CredentialSource>,
+    primary: Vec<ExtractedSecret>,
+    backup_generations: Vec<Vec<ExtractedSecret>>,
+) -> ConfigStoreResult<Vec<(CredentialRef, String, u64)>> {
+    let mut selected = BTreeMap::new();
+    for generation in std::iter::once(primary).chain(backup_generations) {
+        let mut current = BTreeMap::new();
+        for secret in generation {
+            if let Some(source) = sources.get(&secret.credential_ref) {
+                if *source != CredentialSource::Migrated {
+                    secret.check_user_replacement()?;
+                }
+            } else if !selected.contains_key(&secret.credential_ref) {
+                insert_precedence_secret(&mut current, secret)?;
+            }
+        }
+        selected.extend(current);
+    }
+    Ok(selected
+        .into_iter()
+        .map(|(reference, (secret, generation))| (reference, secret, generation))
+        .collect())
+}
+
+fn insert_precedence_secret(
+    selected: &mut BTreeMap<CredentialRef, (String, u64)>,
+    secret: ExtractedSecret,
+) -> ConfigStoreResult<()> {
+    let value = secret.value.into_plaintext()?;
+    match selected.get_mut(&secret.credential_ref) {
+        Some((existing, generation)) if *existing == value => {
+            *generation = (*generation).max(secret.migration_generation);
+        }
+        Some(_) => {
+            return Err(ConfigStoreError::Validation(
+                "conflicting legacy credentials share a credential reference".to_string(),
+            ));
+        }
+        None => {
+            selected.insert(secret.credential_ref, (value, secret.migration_generation));
+        }
+    }
+    Ok(())
+}

@@ -29,8 +29,10 @@ use crate::{
     CredentialStore, ProviderConfigs,
 };
 
+mod legacy;
 pub mod share_transaction;
 mod staging;
+use legacy::ExistingCredentials;
 use staging::Staging;
 
 const MIGRATION_VERSION: u32 = 1;
@@ -1034,11 +1036,7 @@ pub(crate) fn plan_facade_compound_credentials(
     let credential_backup = source_snapshot.bytes(&format!("{CREDENTIALS_FILE}.bak"))?;
     let sources =
         CredentialStore::migration_sources_from_snapshot(credential_primary, credential_backup)?;
-    let resolved = resolve_compound_extracted_secrets_from_sources(
-        &sources,
-        primary_extracted,
-        backup_extractions,
-    )?;
+    let resolved = legacy::resolve_compound(&sources, primary_extracted, backup_extractions)?;
     let prepared = CredentialStore::prepare_migration_from_snapshot(
         credential_primary,
         credential_backup,
@@ -1448,14 +1446,10 @@ pub(crate) fn preflight_provider_mcp_credential_migration(
         .collect::<Vec<_>>();
     ensure_legacy_env_extractions_are_safe(data_dir, &extracted, &prospective_documents)?;
     ensure_legacy_notification_extractions_are_safe(data_dir, &extracted, &prospective_documents)?;
-    ensure_legacy_proxy_extractions_are_safe_from_sources(
-        data_dir,
-        &sources,
-        &extracted,
-        &prospective_documents,
-    )?;
-    ensure_backup_legacy_proxy_extractions_are_safe_from_sources(data_dir, &sources)?;
-    let resolved = resolve_extracted_secrets_from_sources(&sources, extracted)?;
+    let existing = ExistingCredentials::Snapshot(&sources);
+    existing.check_proxies(data_dir, &extracted, &prospective_documents)?;
+    existing.check_proxy_backups(data_dir)?;
+    let resolved = existing.resolve(extracted)?;
     CredentialStore::prepare_migration_from_snapshot(
         credential_snapshot.primary.as_deref(),
         credential_snapshot.backup.as_deref(),
@@ -1534,7 +1528,7 @@ pub(crate) fn preflight_cluster_credential_migration(data_dir: &Path) -> ConfigS
             all.push(secret);
         }
     }
-    let resolved = resolve_extracted_secrets_from_sources(&sources, all)?;
+    let resolved = ExistingCredentials::Snapshot(&sources).resolve(all)?;
     CredentialStore::prepare_migration_from_snapshot(
         credential_snapshot.primary.as_deref(),
         credential_snapshot.backup.as_deref(),
@@ -4871,7 +4865,7 @@ fn migrate_broker_locked(
 
     let credential_original = read_optional_target(&data_dir.join(CREDENTIALS_FILE))?;
     let store = CredentialStore::open(data_dir);
-    let resolved = resolve_extracted_secrets(&store, extracted)?;
+    let resolved = ExistingCredentials::Live(&store).resolve(extracted)?;
     let prepared_credentials = store.prepare_migration(resolved)?;
 
     staging::install_sections(
@@ -4912,7 +4906,7 @@ fn migrate_access_control_locked(
     };
     let credential_original = read_optional_target(&data_dir.join(CREDENTIALS_FILE))?;
     let store = CredentialStore::open(data_dir);
-    let resolved = resolve_extracted_secrets(&store, extracted)?;
+    let resolved = ExistingCredentials::Live(&store).resolve(extracted)?;
     let prepared_credentials = store.prepare_migration(resolved)?;
 
     staging::install_sections(
@@ -4982,7 +4976,7 @@ fn migrate_cluster_locked(
             &extracted,
             &[(section.bytes.as_slice(), true)],
         )?;
-        let resolved = resolve_extracted_secrets(&store, extracted)?;
+        let resolved = ExistingCredentials::Live(&store).resolve(extracted)?;
         let prepared_credentials = store.prepare_migration(resolved)?;
         staging::install_sections(
             data_dir,
@@ -5169,14 +5163,10 @@ fn migrate_inner_with_root_builtins_locked(
         .collect::<Vec<_>>();
     ensure_legacy_env_extractions_are_safe(data_dir, &extracted, &prospective_documents)?;
     ensure_legacy_notification_extractions_are_safe(data_dir, &extracted, &prospective_documents)?;
-    ensure_legacy_proxy_extractions_are_safe(
-        data_dir,
-        &credential_store,
-        &extracted,
-        &prospective_documents,
-    )?;
+    let existing = ExistingCredentials::Live(&credential_store);
+    existing.check_proxies(data_dir, &extracted, &prospective_documents)?;
     if include_root_document {
-        ensure_backup_legacy_proxy_extractions_are_safe(data_dir, &credential_store)?;
+        existing.check_proxy_backups(data_dir)?;
     }
     if providers.is_none() && mcp.is_none() && provider_instances.is_none() {
         if include_root_document {
@@ -5193,7 +5183,7 @@ fn migrate_inner_with_root_builtins_locked(
         });
     }
 
-    let resolved = resolve_extracted_secrets(&credential_store, extracted)?;
+    let resolved = existing.resolve(extracted)?;
     let prepared_credentials = credential_store.prepare_migration(resolved)?;
 
     staging::install_sections(
@@ -5209,240 +5199,6 @@ fn migrate_inner_with_root_builtins_locked(
         migrated_credentials: prepared_credentials.added,
         resumed: false,
     })
-}
-
-fn resolve_extracted_secrets(
-    store: &CredentialStore,
-    extracted: Vec<ExtractedSecret>,
-) -> ConfigStoreResult<Vec<(CredentialRef, String, u64)>> {
-    let mut resolved = Vec::new();
-    for secret in extracted {
-        // A user replacement is authoritative over any stale legacy copy. This
-        // also makes a fresh plan after an uncommitted crash idempotent.
-        let status = store.status_unchecked(&secret.credential_ref)?;
-        if status.configured && status.source != crate::CredentialSource::Migrated {
-            match secret.kind {
-                ExtractedSecretKind::EnvVar => {
-                    return Err(ConfigStoreError::Validation(
-                        "legacy env credential target is already user-managed".to_string(),
-                    ));
-                }
-                ExtractedSecretKind::AccessControlRepair => {
-                    return Err(ConfigStoreError::Validation(
-                        "access recovery target credential is already user-managed".to_string(),
-                    ));
-                }
-                _ => {}
-            }
-            continue;
-        }
-        let value = match secret.value {
-            LegacySecret::Plaintext(value) => value,
-            LegacySecret::Ciphertext(value) => decrypt_legacy_migration_credential(&value)?,
-        };
-        resolved.push((secret.credential_ref, value, secret.migration_generation));
-    }
-    Ok(resolved)
-}
-
-fn resolve_extracted_secrets_from_sources(
-    sources: &BTreeMap<CredentialRef, crate::CredentialSource>,
-    extracted: Vec<ExtractedSecret>,
-) -> ConfigStoreResult<Vec<(CredentialRef, String, u64)>> {
-    let mut resolved = Vec::new();
-    for secret in extracted {
-        if sources
-            .get(&secret.credential_ref)
-            .is_some_and(|source| *source != crate::CredentialSource::Migrated)
-        {
-            match secret.kind {
-                ExtractedSecretKind::EnvVar => {
-                    return Err(ConfigStoreError::Validation(
-                        "legacy env credential target is already user-managed".to_string(),
-                    ));
-                }
-                ExtractedSecretKind::AccessControlRepair => {
-                    return Err(ConfigStoreError::Validation(
-                        "access recovery target credential is already user-managed".to_string(),
-                    ));
-                }
-                _ => {}
-            }
-            continue;
-        }
-        let value = match secret.value {
-            LegacySecret::Plaintext(value) => value,
-            LegacySecret::Ciphertext(value) => decrypt_legacy_migration_credential(&value)?,
-        };
-        resolved.push((secret.credential_ref, value, secret.migration_generation));
-    }
-    Ok(resolved)
-}
-
-fn resolve_compound_extracted_secrets_from_sources(
-    sources: &BTreeMap<CredentialRef, crate::CredentialSource>,
-    primary: Vec<ExtractedSecret>,
-    backup_generations: Vec<Vec<ExtractedSecret>>,
-) -> ConfigStoreResult<Vec<(CredentialRef, String, u64)>> {
-    let mut selected = BTreeMap::<CredentialRef, (String, u64)>::new();
-
-    // A durable credential entry is already authoritative. Otherwise every
-    // live primary participates at the same precedence level: contradictory
-    // copies fail closed instead of silently choosing a file ordering.
-    for secret in primary {
-        if let Some(source) = sources.get(&secret.credential_ref) {
-            if *source != crate::CredentialSource::Migrated {
-                match secret.kind {
-                    ExtractedSecretKind::EnvVar => {
-                        return Err(ConfigStoreError::Validation(
-                            "legacy env credential target is already user-managed".to_string(),
-                        ));
-                    }
-                    ExtractedSecretKind::AccessControlRepair => {
-                        return Err(ConfigStoreError::Validation(
-                            "access recovery target credential is already user-managed".to_string(),
-                        ));
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-        }
-        insert_precedence_secret(&mut selected, secret)?;
-    }
-
-    // Rotating backups are historical, not competing authorities. The newest
-    // generation that owns a reference supplies its value; older generations
-    // are still scrubbed by their planned cleanup but cannot overwrite it.
-    let mut claimed = sources.keys().cloned().collect::<BTreeSet<_>>();
-    claimed.extend(selected.keys().cloned());
-    for generation in backup_generations {
-        let mut generation_selected = BTreeMap::<CredentialRef, (String, u64)>::new();
-        for secret in generation {
-            if let Some(source) = sources.get(&secret.credential_ref) {
-                if *source != crate::CredentialSource::Migrated {
-                    match secret.kind {
-                        ExtractedSecretKind::EnvVar => {
-                            return Err(ConfigStoreError::Validation(
-                                "legacy env credential target is already user-managed".to_string(),
-                            ));
-                        }
-                        ExtractedSecretKind::AccessControlRepair => {
-                            return Err(ConfigStoreError::Validation(
-                                "access recovery target credential is already user-managed"
-                                    .to_string(),
-                            ));
-                        }
-                        _ => {}
-                    }
-                }
-                continue;
-            }
-            if claimed.contains(&secret.credential_ref) {
-                continue;
-            }
-            insert_precedence_secret(&mut generation_selected, secret)?;
-        }
-        claimed.extend(generation_selected.keys().cloned());
-        selected.extend(generation_selected);
-    }
-
-    Ok(selected
-        .into_iter()
-        .map(|(reference, (secret, generation))| (reference, secret, generation))
-        .collect())
-}
-
-fn insert_precedence_secret(
-    selected: &mut BTreeMap<CredentialRef, (String, u64)>,
-    secret: ExtractedSecret,
-) -> ConfigStoreResult<()> {
-    let value = match secret.value {
-        LegacySecret::Plaintext(value) => value,
-        LegacySecret::Ciphertext(value) => decrypt_legacy_migration_credential(&value)?,
-    };
-    match selected.get_mut(&secret.credential_ref) {
-        Some((existing, generation)) if *existing == value => {
-            *generation = (*generation).max(secret.migration_generation);
-        }
-        Some(_) => {
-            return Err(ConfigStoreError::Validation(
-                "conflicting legacy credentials share a credential reference".to_string(),
-            ));
-        }
-        None => {
-            selected.insert(secret.credential_ref, (value, secret.migration_generation));
-        }
-    }
-    Ok(())
-}
-
-fn decrypt_legacy_migration_credential(ciphertext: &str) -> ConfigStoreResult<String> {
-    crate::encryption::decrypt(ciphertext).map_err(|error| {
-        crate::config_crypto::legacy_crypto_store_error(error, || {
-            "legacy credential could not be decrypted for migration".to_string()
-        })
-    })
-}
-
-fn ensure_legacy_proxy_extractions_are_safe(
-    data_dir: &Path,
-    store: &CredentialStore,
-    extracted: &[ExtractedSecret],
-    prospective_documents: &[(&[u8], bool)],
-) -> ConfigStoreResult<()> {
-    for secret in extracted
-        .iter()
-        .filter(|secret| secret.kind == ExtractedSecretKind::ProxyAuth)
-    {
-        ensure_no_durable_non_proxy_consumers(data_dir, secret.credential_ref.as_str())?;
-        for (bytes, config_root) in prospective_documents {
-            ensure_no_non_proxy_consumers_in_document(
-                bytes,
-                secret.credential_ref.as_str(),
-                *config_root,
-                "prospective configuration",
-            )?;
-        }
-        let status = store.status_unchecked(&secret.credential_ref)?;
-        if status.configured && status.source != crate::CredentialSource::Migrated {
-            return Err(ConfigStoreError::Validation(
-                "legacy proxy auth target credential is already user-managed".to_string(),
-            ));
-        }
-    }
-    Ok(())
-}
-
-fn ensure_legacy_proxy_extractions_are_safe_from_sources(
-    data_dir: &Path,
-    sources: &BTreeMap<CredentialRef, crate::CredentialSource>,
-    extracted: &[ExtractedSecret],
-    prospective_documents: &[(&[u8], bool)],
-) -> ConfigStoreResult<()> {
-    for secret in extracted
-        .iter()
-        .filter(|secret| secret.kind == ExtractedSecretKind::ProxyAuth)
-    {
-        ensure_no_durable_non_proxy_consumers(data_dir, secret.credential_ref.as_str())?;
-        for (bytes, config_root) in prospective_documents {
-            ensure_no_non_proxy_consumers_in_document(
-                bytes,
-                secret.credential_ref.as_str(),
-                *config_root,
-                "prospective configuration",
-            )?;
-        }
-        if sources
-            .get(&secret.credential_ref)
-            .is_some_and(|source| *source != crate::CredentialSource::Migrated)
-        {
-            return Err(ConfigStoreError::Validation(
-                "legacy proxy auth target credential is already user-managed".to_string(),
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn ensure_legacy_env_extractions_are_safe(
@@ -5880,70 +5636,6 @@ fn contains_other_env_credential_consumer(value: &Value, reference: &str, owner:
             .any(|child| contains_other_env_credential_consumer(child, reference, owner)),
         _ => false,
     }
-}
-
-fn ensure_backup_legacy_proxy_extractions_are_safe(
-    data_dir: &Path,
-    store: &CredentialStore,
-) -> ConfigStoreResult<()> {
-    for backup in rotating_backups(data_dir, CONFIG_FILE) {
-        let (_, bytes) = backup?;
-        let mut root: Value = match serde_json::from_slice(&bytes) {
-            Ok(root) => root,
-            Err(_) => continue,
-        };
-        let Some(object) = root.as_object_mut() else {
-            continue;
-        };
-        let mut extracted = Vec::new();
-        if !scrub_authoritative_or_tombstoned_proxy_auth(object, store, &BTreeSet::new())? {
-            migrate_proxy_auth(object, &mut extracted, 1)?;
-        }
-        ensure_legacy_proxy_extractions_are_safe(
-            data_dir,
-            store,
-            &extracted,
-            &[(bytes.as_slice(), true)],
-        )?;
-    }
-    Ok(())
-}
-
-fn ensure_backup_legacy_proxy_extractions_are_safe_from_sources(
-    data_dir: &Path,
-    sources: &BTreeMap<CredentialRef, crate::CredentialSource>,
-) -> ConfigStoreResult<()> {
-    for backup in rotating_backups(data_dir, CONFIG_FILE) {
-        let (_, bytes) = backup?;
-        let mut root: Value = match serde_json::from_slice(&bytes) {
-            Ok(root) => root,
-            Err(_) => continue,
-        };
-        let Some(object) = root.as_object_mut() else {
-            continue;
-        };
-        let reference = object
-            .get("proxy_auth_credential_ref")
-            .and_then(Value::as_str)
-            .map(|value| CredentialRef::parse(value.to_string()))
-            .transpose()?
-            .unwrap_or(credential_ref("proxy", "default", "auth")?);
-        if sources
-            .get(&reference)
-            .is_some_and(|source| *source != crate::CredentialSource::Migrated)
-        {
-            continue;
-        }
-        let mut extracted = Vec::new();
-        migrate_proxy_auth(object, &mut extracted, 1)?;
-        ensure_legacy_proxy_extractions_are_safe_from_sources(
-            data_dir,
-            sources,
-            &extracted,
-            &[(bytes.as_slice(), true)],
-        )?;
-    }
-    Ok(())
 }
 
 fn scrub_authoritative_or_tombstoned_proxy_auth(
@@ -6886,7 +6578,7 @@ fn scrub_cluster_credentials_from_backups(data_dir: &Path) -> ConfigStoreResult<
     let migrated_credentials = if backup_secrets.is_empty() {
         0
     } else {
-        let resolved = resolve_extracted_secrets(&store, backup_secrets)?;
+        let resolved = ExistingCredentials::Live(&store).resolve(backup_secrets)?;
         let prepared = store.prepare_migration(resolved)?;
         let added = prepared.added;
         store.commit_migration(&prepared.bytes)?;
@@ -12627,7 +12319,7 @@ fn rebase_changed_section(
         )?;
     }
     let store = CredentialStore::open(data_dir);
-    let resolved = resolve_extracted_secrets(&store, extracted)?;
+    let resolved = ExistingCredentials::Live(&store).resolve(extracted)?;
     let prepared = store.prepare_migration(resolved)?;
     store.commit_migration(&prepared.bytes)?;
     #[cfg(test)]
@@ -12919,19 +12611,16 @@ fn scrub_broker_credentials_from_backups(data_dir: &Path) -> ConfigStoreResult<u
     };
     ensure_broker_ref_exclusive(data_dir, &reference)?;
     let migrated_credentials = if let Some(secret) = backup_secret {
-        let resolved = resolve_extracted_secrets(
-            &store,
-            vec![ExtractedSecret {
-                credential_ref: reference.clone(),
-                value: secret,
-                migration_generation: 1,
-                kind: ExtractedSecretKind::ExternalBroker,
-                env_owner: None,
-                provider_owner: None,
-                mcp_owner: None,
-                connect_owner: None,
-            }],
-        )?;
+        let resolved = ExistingCredentials::Live(&store).resolve(vec![ExtractedSecret {
+            credential_ref: reference.clone(),
+            value: secret,
+            migration_generation: 1,
+            kind: ExtractedSecretKind::ExternalBroker,
+            env_owner: None,
+            provider_owner: None,
+            mcp_owner: None,
+            connect_owner: None,
+        }])?;
         let prepared = store.prepare_migration(resolved)?;
         let added = prepared.added;
         store.commit_migration(&prepared.bytes)?;
@@ -13250,9 +12939,8 @@ fn scrub_provider_instance_credentials(
         }
     }
     let prospective = serde_json::to_vec(root)?;
-    ensure_legacy_proxy_extractions_are_safe(
+    ExistingCredentials::Live(store).check_proxies(
         data_dir,
-        store,
         &extracted,
         &[(prospective.as_slice(), true)],
     )?;
@@ -13262,7 +12950,7 @@ fn scrub_provider_instance_credentials(
         &[(prospective.as_slice(), true)],
     )?;
     if !extracted.is_empty() {
-        let resolved = resolve_extracted_secrets(store, extracted)?;
+        let resolved = ExistingCredentials::Live(store).resolve(extracted)?;
         let prepared = store.prepare_migration(resolved)?;
         store.commit_migration(&prepared.bytes)?;
     }
