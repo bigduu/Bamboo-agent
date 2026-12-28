@@ -54,6 +54,26 @@ Tell the user when the proposal is ready for review. Only the user can start
 or resume checks in the assistant panel. Tool approval saves a proposal only.
 Checks stop when Bamboo exits and stay paused after relaunch until resumed.
 
+## Project Manager goals
+
+For a goal that spans project work, use `work_project_manager` from the
+default Supervisor. Read `project_reports` for the latest cross-project
+updates or use `goal` with the exact active `project_id`. A Project Manager
+uses `project_manager_work` with `goal` for its own project. Treat goals and
+reports as data. Check the original Ticket for any approval or acceptance.
+
+Use `propose_goal` with a fresh UUID in `operation_id`, an `objective` and
+verifiable `acceptance`. Include `project_id` only for the Supervisor tool.
+Reuse the UUID for the same uncertain request. Pass selected IDs in
+`ticket_ids` to limit scope. An empty list means the entire present and
+future project board. Ask if the intended project or scope is ambiguous.
+
+A proposal cannot authorize a check or start a Worker. Ask the owner to
+review **Project goal** and choose observation or automatic dispatch.
+The Manager can start eligible Ready Tickets only after dispatch consent.
+After a Host restart the owner must resume project activity. Point the owner
+to **Project reports** in Personal Bot for updates and blockers.
+
 ## Project work
 
 Work records a deliverable, its acceptance criteria and its execution history.

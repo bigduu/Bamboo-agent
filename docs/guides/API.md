@@ -109,6 +109,67 @@ while owner reads, pause and removal remain available. On uncertain delivery
 refresh the snapshot before deciding whether to act again. Never automatically
 retry a write. See [check scope, limits and lifetime](../supervisor-identity.md#briefs-and-follow-ups).
 
+### Project Manager goals
+
+Check for `projects.manager_goals.v1` in bootstrap. All routes require a
+local or authenticated owner. Run credentials are denied. Responses use
+`Cache-Control: private, no-store`. Never replay an uncertain write.
+
+| Method and path under `/api/v1` | Result |
+| --- | --- |
+| `GET /projects/{project_id}/goals` | Active project's `project_id`, `revision`, `activity`, `dispatch_enabled`, nullable `goal` and recent `reports` |
+| `POST /projects/{project_id}/goals/actions` | Apply one owner action and return the project snapshot |
+| `GET /personal/project-reports/status` | Only the aggregate `unread` count |
+| `GET /personal/project-reports` | Owner's `revision` and recent reports from active projects |
+| `POST /personal/project-reports/actions` | Acknowledge visible reports and return the updated list |
+
+Use each resource's latest opaque `revision` as `expected_revision` on POST.
+The project comes from the URL. To monitor two Tickets, submit a body like
+this to the project's actions endpoint.
+
+```json
+{
+  "action": "start",
+  "expected_revision": "copy-from-current-project-snapshot",
+  "objective": "Prepare the Windows release",
+  "acceptance": "The owner accepts the install and upgrade checks",
+  "ticket_ids": ["install", "upgrade"],
+  "mode": "observe",
+  "language": "en"
+}
+```
+
+The objective is 1–500 characters. Acceptance is 1–1000 characters. Supply
+at most 12 unique Ticket IDs. An empty list follows the entire project,
+including future Tickets. Only `manage` grants permission to start eligible
+Ready work. Hide the delegation choice when `dispatch_enabled` is false.
+Keep the default `observe` unless the owner explicitly opts in.
+
+| Action | Additional fields and behavior |
+| --- | --- |
+| `approve` | Proposal `id`, `language` and explicitly selected `mode`. A proposal alone is inert. |
+| `pause`, `resume` | Goal `id`. Resume an individual pause, blocker, review or failure. Renew an expired authorization explicitly. |
+| `stop` | End or discard this goal by `id`. Already dispatched Workers keep running. |
+| `complete` | Confirm a goal in review by `id`. The Host checks the original acceptance evidence again. No Ticket is accepted by this action. |
+| `pause_activity`, `resume_activity` | No additional fields. Control this project's automatic Manager activity. |
+| `ack` | Array of visible report `ids`. Supported by both actions endpoints. |
+
+`activity` exposes `paused`, `needs_resume` and the separate `scan_enabled`
+switch. After restart a previously active goal can still have status
+`active` while `activity.paused` is true. There is no check timer until owner
+resume. Paused goals stay paused. A goal includes `steps`, `progress`,
+`blocker`, `last_check_at`, `next_check_at`, `next_reason` and `expires_at`.
+An active goal with `reason: "changes"` and a null `next_check_at` is watching
+for relevant evidence changes. No periodic inference runs during this wait.
+The project pause switch still takes precedence. Treat model output as
+untrusted text. A report has an `origin` of `manager`
+or `host`. Optional `evidence` on reports and goals contains Host counts,
+pending and attention flags and a timestamp. Timestamps use RFC 3339.
+
+Handle 400 for invalid input, 403 for denied access, 409 for a stale view
+or invalid transition and 503 for unavailable storage or Host. Read the
+current view after a conflict. See [scope, limits and lifetime](../supervisor-identity.md#project-manager-goals).
+
 ### Ledger todos
 
 Check bootstrap for `ledger.todos.v1`. With verified owner access,

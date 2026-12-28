@@ -38,6 +38,8 @@ fn managed_work_home() -> tempfile::TempDir {
 mod managed_root;
 #[path = "native_work_acceptance/model_route.rs"]
 mod model_route;
+#[path = "native_work_acceptance/project_goals.rs"]
+mod project_goals;
 #[path = "native_work_acceptance/project_scan.rs"]
 mod project_scan;
 

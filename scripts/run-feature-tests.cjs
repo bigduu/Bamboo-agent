@@ -691,7 +691,10 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // #5198 keeps section staging tests in default Config (packages-4) and
 // wait and checkpoint tests in default Storage (packages-0). The four
 // feature contexts and 22 additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "2b4dced77820550e4a7e5f1650480d1469ffd53597fe6f8855634e2335afb8ce";
+// #5194 adds unconditional Manager goal and activation paths to ticket_application
+// and agent_spawn. Tests stay with server-app-state, server-other, server-tests-1
+// and packages-2/3. All four feature contexts and 22 additive cases are unchanged.
+const FEATURE_SOURCE_SHA256 = "260eec84aeb0fcd8c8549bcb77cceae3c5767be7b0ff633b877b1e045f5dfdf1";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature

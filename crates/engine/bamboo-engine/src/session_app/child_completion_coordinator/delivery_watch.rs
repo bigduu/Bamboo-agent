@@ -126,6 +126,15 @@ impl ChildCompletionCoordinator {
             }
             // Foreground waits own resumption, but must not prevent an
             // independent observer from sampling a short-lived result.
+            if let Some(mut hold) = self.project_activity_hold(&session) {
+                if !matches!(
+                    tokio::time::timeout(remaining, hold.changed()).await,
+                    Ok(Ok(()))
+                ) {
+                    return;
+                }
+                continue;
+            }
             if (result.is_some() && session.has_runtime_wait())
                 || progress::pending_input(&session).is_some()
                 || session.is_parked_for_planned_update()

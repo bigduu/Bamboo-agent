@@ -802,7 +802,10 @@ impl PacedLoops {
             }
             return Ok(false);
         }
-        if !supported_root(&initial) || self.waiting_for_existing_turn(&initial, &state).await {
+        if !supported_root(&initial)
+            || !self.coordinator.allows_paced_loop_turn(&initial)
+            || self.waiting_for_existing_turn(&initial, &state).await
+        {
             return Ok(true);
         }
         // An unrelated in-progress router handoff must not pin the Host's
@@ -852,6 +855,7 @@ impl PacedLoops {
             };
             if state.iteration != previous_iteration
                 || !supported_root(&session)
+                || !self.coordinator.allows_paced_loop_turn(&session)
                 || self.waiting_for_existing_turn(&session, &state).await
             {
                 return Ok(None);
@@ -887,6 +891,14 @@ impl PacedLoops {
             drop(reservation);
             return Ok(false);
         }
+        if !self.coordinator.allows_paced_loop_turn(&session) {
+            return Ok(true);
+        }
+        let before = if session.is_project_manager_session() {
+            PacedLoopState::read(&session)?
+        } else {
+            None
+        };
         let previous = state.last_run_status(&session).unwrap_or("none");
         state.advance(now);
         state.last_run_id = Some(reservation.run_id().to_owned());
@@ -903,7 +915,7 @@ impl PacedLoops {
             "{instructions}\n\nScheduled iteration {}. Previous scheduled turn status: {previous}.",
             state.iteration
         );
-        if let Err(error) = self
+        match self
             .coordinator
             .dispatch_paced_loop_turn(
                 reservation,
@@ -916,9 +928,21 @@ impl PacedLoops {
             )
             .await
         {
-            tracing::warn!(session_id = id, %error, "session loop dispatch failed; future iterations stay scheduled");
-            state.dispatch_failed = true;
-            self.commit(saved, &state, None).await?;
+            Ok(true) => (),
+            Ok(false) => {
+                // The Manager paused during commit. No message was published.
+                // Restore the exact due item under the same session lock.
+                if let Some(before) = before {
+                    self.commit(saved, &before, None).await?;
+                    self.schedule(id, &before, now);
+                }
+                return Ok(true);
+            }
+            Err(error) => {
+                tracing::warn!(session_id = id, %error, "session loop dispatch failed; future iterations stay scheduled");
+                state.dispatch_failed = true;
+                self.commit(saved, &state, None).await?;
+            }
         }
         Ok(false)
     }

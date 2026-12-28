@@ -1,11 +1,11 @@
 //! Serialize the small, bounded owner file separately from runtime admission.
 //! No on-disk value is sufficient to start a worker when the Host is created.
+use super::super::proactive::{lock, save};
 use super::{Book, Error, Owner};
 use chrono::Utc;
-use fs2::FileExt;
 use std::{
-    fs::{self, File, OpenOptions},
-    io::{self, Write},
+    fs::{self, File},
+    io,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -19,17 +19,6 @@ pub(super) struct Local {
     // Keep other Hosts sharing this data directory from claiming a copy of
     // the same follow-ups while this one is active.
     lock: Option<File>,
-}
-
-fn lock(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(path.with_extension("lock"))?;
-    FileExt::try_lock_exclusive(&file)?;
-    Ok(file)
 }
 
 fn open(path: &Path, owner: Owner) -> io::Result<Local> {
@@ -59,24 +48,6 @@ fn open(path: &Path, owner: Owner) -> io::Result<Local> {
         book,
         lock: Some(file),
     })
-}
-
-fn save(path: &Path, book: &Book) -> io::Result<()> {
-    let bytes = serde_json::to_vec(book)?;
-    if bytes.len() > MAX_BYTES {
-        return Err(io::Error::other("Oversized follow-up storage"));
-    }
-    let directory = path
-        .parent()
-        .ok_or_else(|| io::Error::other("Missing directory"))?;
-    let mut temp = tempfile::NamedTempFile::new_in(directory)?;
-    temp.write_all(&bytes)?;
-    temp.as_file().sync_all()?;
-    temp.persist(path)?;
-    if let Ok(parent) = File::open(directory) {
-        let _ = parent.sync_all();
-    }
-    Ok(())
 }
 
 pub(super) type Guard = OwnedMutexGuard<Option<Local>>;
@@ -140,7 +111,7 @@ impl Store {
             if shutdown.is_cancelled() {
                 return Err(Error::Unavailable);
             }
-            if let Err(error) = save(&path, &next) {
+            if let Err(error) = save(&path, &next, MAX_BYTES) {
                 local.book.suspend();
                 // Even a normally silent acknowledgement or proposal must
                 // interrupt any in-flight check if we have disarmed the Host.

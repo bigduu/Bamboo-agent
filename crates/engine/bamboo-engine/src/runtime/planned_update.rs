@@ -84,6 +84,9 @@ impl<'a> StreamInterruption<'a> {
 fn checkpoint_model(session: &Session, config: &AgentLoopConfig) -> Option<ProviderModelRef> {
     if session.kind != SessionKind::Root
         || !session.authority_identity.is_ordinary()
+        // A Manager must finish or stop on its current Host. Its replacement
+        // cannot promise the desktop an unattended continuation.
+        || session.is_project_manager_session()
         || crate::ticket_runtime::is_managed_work_root(session)
         || session.has_runtime_wait()
         || config.run_budget != Default::default()
@@ -203,6 +206,8 @@ pub(crate) fn mark_suspended(session: &mut Session, runtime: &mut AgentRuntimeSt
 /// Match the persisted history against the planned update controller's exact
 /// prepared member. The successor still needs to acquire the genuine writer.
 impl ParkedUpdateRoot {
+    // This authenticity check must still recognize Manager checkpoints from
+    // older Hosts, even though checkpoint_model no longer creates them.
     pub fn matches_checkpoint(&self, session: &Session) -> bool {
         session.kind == SessionKind::Root
             && session.authority_identity.is_ordinary()
@@ -349,6 +354,18 @@ mod tests {
         let result = Message::tool_result("tool-1", "durable tool result");
         let result_id = result.id.clone();
         session.add_message(result);
+
+        let mut manager = session.clone();
+        manager.set_project_id_meta(bamboo_domain::ProjectId::new().to_string());
+        manager.metadata.insert(
+            bamboo_domain::PROJECT_MANAGER_SESSION_HINT.into(),
+            manager.id.clone(),
+        );
+        assert!(checkpoint_model(&session, &config).is_some());
+        assert!(checkpoint_model(&manager, &config).is_none());
+        assert!(
+            StreamInterruption::for_session(&manager, &config, &AtomicBool::new(false)).is_none()
+        );
 
         let update = router.hold_admissions_for_update().await.unwrap();
         let task = tokio::spawn(async move {
