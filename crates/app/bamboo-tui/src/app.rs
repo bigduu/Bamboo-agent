@@ -1287,6 +1287,23 @@ impl<T> ScheduleUpdate<T> {
     }
 }
 
+impl ScheduleUpdate<String> {
+    /// Ignore an unrelated response before comparing the server echo.
+    fn finish_text(
+        &mut self,
+        generation: u64,
+        id: &str,
+        result: Result<String, String>,
+        invalid: &'static str,
+    ) -> Option<Result<String, String>> {
+        let expected = self.finish(generation, id)?;
+        Some(match result {
+            Ok(value) if value != expected => Err(invalid.into()),
+            other => other,
+        })
+    }
+}
+
 pub(crate) struct ScheduleRename {
     schedule_id: String,
     pub(crate) draft: String,
@@ -1307,6 +1324,76 @@ enum ScheduleCadenceValue {
     Clock(ScheduleClockKind, ScheduleClockTime),
     OnceAt(DateTime<Utc>),
     CronExpression(String),
+}
+
+impl ScheduleCadenceValue {
+    // A refresh may have removed this row or changed its trigger. Validate
+    // the response even then, and patch only fields owned by this edit.
+    fn apply_reply(
+        self,
+        id: &str,
+        mut reply: Schedule,
+        rows: &mut [Schedule],
+    ) -> Result<String, String> {
+        let same_id = reply.id == id;
+        let mut matching = rows.iter_mut().filter(|row| row.id == id);
+        let details = reply.cadence_detail.take();
+        let update_details = |row: &mut Schedule| {
+            row.cadence_detail = details;
+            row.next_run = reply.next_run;
+        };
+        match self {
+            Self::Interval(seconds) => {
+                if !same_id || reply.interval_seconds != Some(seconds) {
+                    return Err("Invalid schedule interval response".into());
+                }
+                if let Some(row) = matching.find(|row| row.interval_seconds.is_some()) {
+                    row.interval_seconds = Some(seconds);
+                    update_details(row);
+                }
+                Ok("Schedule interval saved".into())
+            }
+            Self::Clock(kind, time) => {
+                let label = kind.label();
+                if !same_id || reply.clock_time(kind) != Some(time) {
+                    return Err(format!("Invalid {label} time response"));
+                }
+                if let Some(row) = matching.find(|row| row.clock_time(kind).is_some()) {
+                    row.daily_time = reply.daily_time;
+                    row.weekly_time = reply.weekly_time;
+                    row.monthly_time = reply.monthly_time;
+                    row.timezone = reply.timezone;
+                    update_details(row);
+                }
+                Ok(format!("{label} schedule time saved"))
+            }
+            Self::OnceAt(at) => {
+                if !same_id || reply.once_at != Some(at) || reply.next_run != Some(at) {
+                    return Err("Invalid Once time response".into());
+                }
+                if let Some(row) = matching.find(|row| row.once_at.is_some()) {
+                    row.once_at = Some(at);
+                    row.timezone = reply.timezone;
+                    update_details(row);
+                }
+                Ok("Once schedule time saved".into())
+            }
+            Self::CronExpression(expression) => {
+                if !same_id
+                    || reply.cron_expression.as_deref().map(str::trim) != Some(expression.as_str())
+                {
+                    return Err("Invalid Cron expression response".into());
+                }
+                if let Some(row) = matching.find(|row| row.cron_expression.is_some()) {
+                    row.cron = reply.cron;
+                    row.cron_expression = reply.cron_expression;
+                    row.timezone = reply.timezone;
+                    update_details(row);
+                }
+                Ok("Cron schedule expression saved".into())
+            }
+        }
+    }
 }
 
 const INTERVAL_INPUT_ERROR: &str = "Enter a positive whole number of seconds";
@@ -5262,7 +5349,7 @@ impl App {
             }
         }
         for (session_id, level, text) in notices {
-            self.notify_background_session(&session_id, level, text);
+            self.notify_background_session(session_id, level, text);
         }
     }
 
@@ -6067,7 +6154,7 @@ impl App {
             }
         }
         for (session_id, level, text) in notices {
-            self.notify_background_session(&session_id, level, text);
+            self.notify_background_session(session_id, level, text);
         }
     }
 
@@ -10233,11 +10320,16 @@ impl App {
         schedule_id: String,
         result: Result<String, String>,
     ) {
-        let Some(expected_name) = self.rename_update.finish(generation, &schedule_id) else {
+        let Some(result) = self.rename_update.finish_text(
+            generation,
+            &schedule_id,
+            result,
+            "Invalid schedule rename response",
+        ) else {
             return;
         };
         match result {
-            Ok(name) if name == expected_name => {
+            Ok(name) => {
                 if let Some(row) = self
                     .schedules
                     .schedules
@@ -10251,13 +10343,9 @@ impl App {
                 }
                 self.refresh_schedule_catalog_after_change();
             }
-            result => {
+            Err(error) => {
                 if let Some(rename) = self.schedule_rename.as_mut() {
-                    rename.error = Some(
-                        result
-                            .err()
-                            .unwrap_or_else(|| "Invalid schedule rename response".into()),
-                    );
+                    rename.error = Some(error);
                 }
             }
         }
@@ -10432,88 +10520,17 @@ impl App {
         let Some(value) = self.cadence_update.finish(generation, &schedule_id) else {
             return;
         };
-        let (invalid_response, saved_status) = match value {
-            ScheduleCadenceValue::Interval(_) => (
-                "Invalid schedule interval response",
-                "Schedule interval saved",
-            ),
-            ScheduleCadenceValue::Clock(ScheduleClockKind::Daily, _) => {
-                ("Invalid Daily time response", "Daily schedule time saved")
-            }
-            ScheduleCadenceValue::Clock(ScheduleClockKind::Weekly, _) => {
-                ("Invalid Weekly time response", "Weekly schedule time saved")
-            }
-            ScheduleCadenceValue::Clock(ScheduleClockKind::Monthly, _) => (
-                "Invalid Monthly time response",
-                "Monthly schedule time saved",
-            ),
-            ScheduleCadenceValue::OnceAt(_) => {
-                ("Invalid Once time response", "Once schedule time saved")
-            }
-            ScheduleCadenceValue::CronExpression(_) => (
-                "Invalid Cron expression response",
-                "Cron schedule expression saved",
-            ),
-        };
-        let correct_value = |schedule: &Schedule| match &value {
-            ScheduleCadenceValue::Interval(seconds) => schedule.interval_seconds == Some(*seconds),
-            ScheduleCadenceValue::Clock(kind, time) => schedule.clock_time(*kind) == Some(*time),
-            ScheduleCadenceValue::OnceAt(at) => {
-                schedule.once_at == Some(*at) && schedule.next_run == Some(*at)
-            }
-            ScheduleCadenceValue::CronExpression(expression) => {
-                schedule.cron_expression.as_deref().map(str::trim) == Some(expression.as_str())
-            }
-        };
         let result = result.and_then(|schedule| {
-            if schedule.id == schedule_id && correct_value(&schedule) {
-                Ok(schedule)
-            } else {
-                Err(invalid_response.into())
-            }
+            value.apply_reply(&schedule_id, schedule, &mut self.schedules.schedules)
         });
         match result {
-            Ok(schedule) => {
-                if let Some(row) = self.schedules.schedules.iter_mut().find(|row| {
-                    row.id == schedule_id
-                        && match &value {
-                            ScheduleCadenceValue::Interval(_) => row.interval_seconds.is_some(),
-                            ScheduleCadenceValue::Clock(kind, _) => row.clock_time(*kind).is_some(),
-                            ScheduleCadenceValue::OnceAt(_) => row.once_at.is_some(),
-                            ScheduleCadenceValue::CronExpression(_) => {
-                                row.cron_expression.is_some()
-                            }
-                        }
-                }) {
-                    match value {
-                        ScheduleCadenceValue::Interval(seconds) => {
-                            row.interval_seconds = Some(seconds);
-                        }
-                        ScheduleCadenceValue::Clock(..) => {
-                            row.daily_time = schedule.daily_time;
-                            row.weekly_time = schedule.weekly_time;
-                            row.monthly_time = schedule.monthly_time;
-                            row.timezone = schedule.timezone;
-                        }
-                        ScheduleCadenceValue::OnceAt(at) => {
-                            row.once_at = Some(at);
-                            row.timezone = schedule.timezone;
-                        }
-                        ScheduleCadenceValue::CronExpression(_) => {
-                            row.cron = schedule.cron;
-                            row.cron_expression = schedule.cron_expression;
-                            row.timezone = schedule.timezone;
-                        }
-                    }
-                    row.cadence_detail = schedule.cadence_detail;
-                    row.next_run = schedule.next_run;
-                }
+            Ok(saved_status) => {
                 if self
                     .schedule_cadence
                     .take_if(|edit| edit.schedule_id == schedule_id)
                     .is_some()
                 {
-                    self.status_message = saved_status.into();
+                    self.status_message = saved_status;
                 }
                 self.refresh_schedule_catalog_after_change();
             }
@@ -10610,16 +10627,14 @@ impl App {
         schedule_id: String,
         result: Result<String, String>,
     ) {
-        let Some(expected_message) = self.prompt_update.finish(generation, &schedule_id) else {
+        let Some(result) = self.prompt_update.finish_text(
+            generation,
+            &schedule_id,
+            result,
+            "Invalid schedule prompt response",
+        ) else {
             return;
         };
-        let result = result.and_then(|task_message| {
-            if task_message == expected_message {
-                Ok(task_message)
-            } else {
-                Err("Invalid schedule prompt response".into())
-            }
-        });
         match result {
             Ok(task_message) => {
                 if let Some(row) = self
@@ -11107,43 +11122,25 @@ impl App {
     /// until the log is opened. The log is capped so it can't grow unbounded.
     fn notify_background_session(
         &mut self,
-        session_key: &str,
+        session_key: impl Into<String>,
         level: NoticeLevel,
         text: impl Into<String>,
     ) {
-        let previous = self
-            .routing_background_session
-            .replace(session_key.to_string());
-        self.notify(level, text);
-        self.routing_background_session = previous;
+        // An explicit session does not have to replace the active routing context.
+        let session = session_key.into();
+        let label = short_session_id(&session);
+        let text = format!("[{label}] {}", text.into());
+        self.append_notification(ActivityKind::Notice, level, text, Some(session), None);
     }
 
     fn notify(&mut self, level: NoticeLevel, text: impl Into<String>) {
-        let mut text = text.into();
-        if let Some(session) = &self.routing_background_session {
-            text = format!("[{}] {text}", short_session_id(session));
+        if let Some(session) = self.routing_background_session.clone() {
+            self.notify_background_session(session, level, text);
+            return;
         }
-        if matches!(level, NoticeLevel::Warn | NoticeLevel::Error) {
-            self.unseen_alerts = self.unseen_alerts.saturating_add(1);
-        }
-        // Background work belongs in the durable notification log, but must
-        // never overwrite the transient status of the session on screen.
-        if self.routing_background_session.is_none() {
-            self.status_message = text.clone();
-        }
-        self.notifications.push(Notification {
-            level,
-            text,
-            at: Utc::now(),
-            session_id: self.routing_background_session.clone(),
-            kind: ActivityKind::Notice,
-            run_id: None,
-        });
-        const CAP: usize = 200;
-        if self.notifications.len() > CAP {
-            let excess = self.notifications.len() - CAP;
-            self.notifications.drain(0..excess);
-        }
+        let text = text.into();
+        self.status_message.clone_from(&text);
+        self.append_notification(ActivityKind::Notice, level, text, None, None);
     }
 
     fn record_activity(&mut self, kind: ActivityKind, level: NoticeLevel, text: impl Into<String>) {
@@ -11162,6 +11159,17 @@ impl App {
         }) {
             return;
         }
+        self.append_notification(kind, level, text, session_id, run_id);
+    }
+
+    fn append_notification(
+        &mut self,
+        kind: ActivityKind,
+        level: NoticeLevel,
+        text: String,
+        session_id: Option<String>,
+        run_id: Option<String>,
+    ) {
         if matches!(level, NoticeLevel::Warn | NoticeLevel::Error) {
             self.unseen_alerts = self.unseen_alerts.saturating_add(1);
         }
