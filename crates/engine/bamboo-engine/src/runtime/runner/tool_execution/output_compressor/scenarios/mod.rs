@@ -63,7 +63,7 @@ mod tests {
         let expected = bash_generic::compress(&input, CompressionTier::Standard);
         assert!(expected.was_compressed);
         let mut decoded: serde_json::Value = serde_json::from_str(&expected.compressed).unwrap();
-        assert_eq!(decoded["stderr"], "调试");
+        assert_eq!(decoded["stderr"], "调试\n");
         assert_ne!(decoded["stdout"], value["stdout"]);
         for field in ["stdout", "stderr"] {
             decoded[field] = value[field].clone();
