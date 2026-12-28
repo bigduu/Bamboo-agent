@@ -1,59 +1,6 @@
 use super::*;
 
 impl App {
-    pub(super) fn on_child_approval_requested(
-        &mut self,
-        child_session_id: String,
-        request_id: String,
-        tool_name: String,
-        permission: String,
-        resource: String,
-    ) {
-        if self.chat.run_status.phase.is_terminal() {
-            return;
-        }
-        self.chat
-            .run_status
-            .wait_for(RunPhase::WaitingForPermission);
-        self.record_activity(
-            ActivityKind::Permission,
-            NoticeLevel::Warn,
-            format!(
-                "Child {child_session_id} requires permission for {}",
-                tool_name_for_display(&tool_name)
-            ),
-        );
-        let Some(parent_session_id) = self.chat.session_id.clone() else {
-            self.notify(
-                NoticeLevel::Warn,
-                "Ignored child approval without an active parent session",
-            );
-            return;
-        };
-        // This legacy event intentionally lacks the durable attempt
-        // and version. Queue it without making it actionable, then
-        // hydrate from the authoritative account snapshot.
-        self.upsert_child_approval(QueuedChildApproval {
-            record: ChildApprovalRecord {
-                parent_session_id: parent_session_id.clone(),
-                child_session_id,
-                child_attempt: 0,
-                request_id,
-                tool_name,
-                permission,
-                resource,
-                created_at: String::new(),
-                updated_at: String::new(),
-                version: 0,
-                state: ChildApprovalState::Pending,
-                approved: None,
-                reason: None,
-            },
-            authoritative: false,
-        });
-        self.refresh_child_approvals(parent_session_id);
-    }
-
     pub(super) fn on_subagent_started(&mut self, child_session_id: String, title: Option<String>) {
         let tree_title = title.clone();
         let replay_expected = self

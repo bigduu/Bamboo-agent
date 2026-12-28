@@ -226,13 +226,7 @@ impl App {
                 }
                 if child_delivered {
                     if let Some(child) = &submitted_child {
-                        self.remove_child_approval_generation(
-                            &child.parent_session_id,
-                            &child.child_session_id,
-                            child.child_attempt,
-                            &child.request_id,
-                            u64::MAX,
-                        );
+                        self.remove_child_approval_generation(child.key(), u64::MAX);
                     }
                     self.status_message = format!("{answer} — decision delivered");
                     self.chat.note_update();

@@ -43,6 +43,7 @@ use crate::ui::workspace::{SettingsMenu, TerminalSetting, Workspace, WorkspaceAc
 
 mod catalog_results;
 mod chat_stream;
+mod child_approvals;
 mod child_stream;
 mod events;
 mod permission_results;
@@ -8492,227 +8493,6 @@ impl App {
         ActiveQuestion::from_pending(ui_id, session_id, pending, draft)
     }
 
-    fn invalidate_child_approval_snapshot(&mut self) {
-        self.child_approval_snapshot_epoch = self.child_approval_snapshot_epoch.wrapping_add(1);
-    }
-
-    fn clear_child_approval_context(&mut self) {
-        self.invalidate_child_approval_snapshot();
-        self.child_approval_revision = 0;
-        self.pending_child_approvals.clear();
-        let active_is_child = self
-            .pending_question
-            .as_ref()
-            .is_some_and(|question| matches!(question.kind, ActiveQuestionKind::ChildApproval(_)));
-        let dismissed_is_child = self
-            .dismissed_question
-            .as_ref()
-            .is_some_and(|question| matches!(question.kind, ActiveQuestionKind::ChildApproval(_)));
-        if active_is_child {
-            self.supersede_pending_answer();
-            self.pending_question = None;
-        }
-        if dismissed_is_child {
-            self.dismissed_question = None;
-        }
-    }
-
-    fn refresh_child_approvals(&mut self, session_id: String) {
-        if self.chat.session_id.as_deref() != Some(session_id.as_str()) {
-            return;
-        }
-        self.invalidate_child_approval_snapshot();
-        let epoch = self.child_approval_snapshot_epoch;
-        let Some(tx) = self.event_tx.clone() else {
-            return;
-        };
-        let client = self.client.clone();
-        tokio::spawn(async move {
-            let result = client
-                .get_subagent_snapshot()
-                .await
-                .map_err(|error| error.to_string());
-            let _ = tx.send(AppEvent::ChildApprovalSnapshotLoaded {
-                epoch,
-                session_id,
-                result,
-            });
-        });
-    }
-
-    fn child_question_matches_record(
-        question: &ActiveQuestion,
-        record: &ChildApprovalRecord,
-    ) -> bool {
-        matches!(
-            &question.kind,
-            ActiveQuestionKind::ChildApproval(child)
-                if child.parent_session_id == record.parent_session_id
-                    && child.child_session_id == record.child_session_id
-                    && child.request_id == record.request_id
-                    && (question.identity_syncing
-                        || child.child_attempt == record.child_attempt)
-        )
-    }
-
-    fn refresh_child_question(question: &mut ActiveQuestion, queued: &QueuedChildApproval) {
-        let record = &queued.record;
-        let ActiveQuestionKind::ChildApproval(child) = &mut question.kind else {
-            return;
-        };
-        if child.parent_session_id != record.parent_session_id
-            || child.child_session_id != record.child_session_id
-            || child.request_id != record.request_id
-            || (!question.identity_syncing && child.child_attempt != record.child_attempt)
-            || (!question.identity_syncing && child.version > record.version)
-        {
-            return;
-        }
-        let exact_identity_changed = child.child_attempt != record.child_attempt
-            || child.version != record.version
-            || child.tool_name != record.tool_name
-            || child.permission != record.permission
-            || child.resource != record.resource;
-        child.child_attempt = record.child_attempt;
-        child.version = record.version;
-        child.tool_name.clone_from(&record.tool_name);
-        child.permission.clone_from(&record.permission);
-        child.resource.clone_from(&record.resource);
-        if exact_identity_changed {
-            child.exact_reviewed = false;
-            question.inspecting = false;
-            question.inspect_scroll = 0;
-        }
-        question.tool_name = Some(record.tool_name.clone());
-        question.question = format!(
-            "Child {} requests {}",
-            record.child_session_id, record.permission
-        );
-        question.identity_syncing = !queued.authoritative;
-        if queued.authoritative {
-            question.error = None;
-        }
-    }
-
-    fn upsert_child_approval(&mut self, mut queued: QueuedChildApproval) {
-        queued.record.tool_name = tool_name_for_display(&queued.record.tool_name);
-        let record = &queued.record;
-        if self.chat.session_id.as_deref() != Some(record.parent_session_id.as_str())
-            || record.state != ChildApprovalState::Pending
-        {
-            return;
-        }
-
-        if queued.authoritative {
-            self.pending_child_approvals.retain(|existing| {
-                existing.authoritative
-                    || existing.record.parent_session_id != record.parent_session_id
-                    || existing.record.child_session_id != record.child_session_id
-                    || existing.record.request_id != record.request_id
-            });
-        } else if self.pending_child_approvals.iter().any(|existing| {
-            existing.record.parent_session_id == record.parent_session_id
-                && existing.record.child_session_id == record.child_session_id
-                && existing.record.request_id == record.request_id
-        }) {
-            return;
-        }
-
-        let exact_index = self.pending_child_approvals.iter().position(|existing| {
-            existing.record.parent_session_id == record.parent_session_id
-                && existing.record.child_session_id == record.child_session_id
-                && existing.record.child_attempt == record.child_attempt
-                && existing.record.request_id == record.request_id
-        });
-        if let Some(index) = exact_index {
-            if self.pending_child_approvals[index].record.version > record.version {
-                return;
-            }
-            self.pending_child_approvals[index] = queued.clone();
-        } else {
-            self.pending_child_approvals.push_back(queued.clone());
-        }
-
-        if let Some(question) = self.pending_question.as_mut().filter(|question| {
-            !question.submitting && Self::child_question_matches_record(question, record)
-        }) {
-            Self::refresh_child_question(question, &queued);
-        }
-        if let Some(question) = self
-            .dismissed_question
-            .as_mut()
-            .filter(|question| Self::child_question_matches_record(question, record))
-        {
-            Self::refresh_child_question(question, &queued);
-        }
-        self.sync_subagent_tree_permissions();
-        self.show_next_child_approval();
-    }
-
-    fn show_next_child_approval(&mut self) {
-        if self.pending_question.is_some() || self.dismissed_question.is_some() {
-            return;
-        }
-        let Some(parent_session_id) = self.chat.session_id.as_deref() else {
-            return;
-        };
-        while self.pending_child_approvals.front().is_some_and(|queued| {
-            queued.record.parent_session_id != parent_session_id
-                || queued.record.state != ChildApprovalState::Pending
-        }) {
-            self.pending_child_approvals.pop_front();
-        }
-        let Some(queued) = self.pending_child_approvals.front().cloned() else {
-            return;
-        };
-        self.supersede_pending_answer();
-        let ui_id = self.chat.allocate_ui_id("child-approval");
-        self.pending_question = Some(ActiveQuestion::child_approval(ui_id, &queued));
-        self.status_message = if queued.authoritative {
-            "Child agent requires an approval decision".to_string()
-        } else {
-            "Synchronizing child approval identity...".to_string()
-        };
-        self.chat.note_update();
-    }
-
-    fn remove_child_approval_generation(
-        &mut self,
-        parent_session_id: &str,
-        child_session_id: &str,
-        child_attempt: u32,
-        request_id: &str,
-        terminal_version: u64,
-    ) {
-        self.pending_child_approvals.retain(|queued| {
-            queued.record.parent_session_id != parent_session_id
-                || queued.record.child_session_id != child_session_id
-                || queued.record.child_attempt != child_attempt
-                || queued.record.request_id != request_id
-                || queued.record.version > terminal_version
-        });
-        self.sync_subagent_tree_permissions();
-    }
-
-    fn retire_parent_question_context(&mut self) {
-        let active_is_child = self
-            .pending_question
-            .as_ref()
-            .is_some_and(|question| matches!(question.kind, ActiveQuestionKind::ChildApproval(_)));
-        let dismissed_is_child = self
-            .dismissed_question
-            .as_ref()
-            .is_some_and(|question| matches!(question.kind, ActiveQuestionKind::ChildApproval(_)));
-        if !active_is_child && self.pending_question.is_some() {
-            self.supersede_pending_answer();
-            self.pending_question = None;
-        }
-        if !dismissed_is_child {
-            self.dismissed_question = None;
-        }
-        self.show_next_child_approval();
-    }
-
     /// Invalidate any in-flight answer POST by bumping `answer_epoch`. Called
     /// from every site that changes the pending-question context (a new
     /// question arriving, a session switch/resume, the run finalizing, the
@@ -10517,7 +10297,7 @@ impl App {
                 permission,
                 resource,
                 created_at,
-                resolved_at,
+                resolved_at: _,
             } => {
                 if self.chat.session_id.as_deref() != Some(parent_session_id.as_str()) {
                     return Ok(());
@@ -10560,9 +10340,9 @@ impl App {
                     self.upsert_child_approval(QueuedChildApproval {
                         record: ChildApprovalRecord {
                             parent_session_id: parent_session_id.clone(),
-                            child_session_id: child_session_id.clone(),
+                            child_session_id,
                             child_attempt,
-                            request_id: request_id.clone(),
+                            request_id,
                             tool_name,
                             permission,
                             resource,
@@ -10571,75 +10351,22 @@ impl App {
                             version,
                             state: ChildApprovalState::Pending,
                             approved: None,
-                            reason: reason.clone(),
+                            reason,
                         },
                         authoritative: authoritative_identity,
                     });
                 } else if authoritative_identity {
-                    self.remove_child_approval_generation(
-                        &parent_session_id,
-                        &child_session_id,
-                        child_attempt,
-                        &request_id,
+                    self.resolve_child_approval(
+                        child_approvals::ChildApprovalKey {
+                            parent: &parent_session_id,
+                            child: &child_session_id,
+                            request: &request_id,
+                            attempt: child_attempt,
+                        },
                         version,
+                        &status,
+                        reason,
                     );
-                    let matches_terminal = |question: &ActiveQuestion| {
-                        matches!(
-                            &question.kind,
-                            ActiveQuestionKind::ChildApproval(child)
-                                if !question.identity_syncing
-                                    && child.parent_session_id == parent_session_id
-                                    && child.child_session_id == child_session_id
-                                    && child.child_attempt == child_attempt
-                                    && child.request_id == request_id
-                                    && child.version <= version
-                        )
-                    };
-                    if self.pending_question.as_ref().is_some_and(matches_terminal) {
-                        self.supersede_pending_answer();
-                        self.pending_question = None;
-                    }
-                    if self
-                        .dismissed_question
-                        .as_ref()
-                        .is_some_and(matches_terminal)
-                    {
-                        self.dismissed_question = None;
-                    }
-                    let detail = reason
-                        .filter(|value| !value.is_empty())
-                        .map(|value| format!(": {value}"))
-                        .unwrap_or_default();
-                    self.notify(
-                        if matches!(status.as_str(), "delivery_failed" | "expired") {
-                            NoticeLevel::Warn
-                        } else {
-                            NoticeLevel::Info
-                        },
-                        format!("Child approval {status}{detail}"),
-                    );
-                    self.record_activity(
-                        ActivityKind::Permission,
-                        if matches!(status.as_str(), "delivery_failed" | "expired") {
-                            NoticeLevel::Warn
-                        } else {
-                            NoticeLevel::Info
-                        },
-                        format!("Child {child_session_id} approval {status}{detail}"),
-                    );
-                    let _ = resolved_at;
-                    self.show_next_child_approval();
-                    if self.pending_question.is_none()
-                        && self.pending_child_approvals.is_empty()
-                        && self.chat.run_status.phase == RunPhase::WaitingForPermission
-                    {
-                        self.chat.run_status.resolve_wait();
-                    }
-                } else {
-                    // A terminal compatibility event with no durable identity
-                    // cannot prove which generation it resolved. Reconcile
-                    // from the snapshot instead of guessing.
-                    let _ = (reason, resolved_at);
                 }
                 self.chat.note_update();
                 self.refresh_child_approvals(parent_session_id);
