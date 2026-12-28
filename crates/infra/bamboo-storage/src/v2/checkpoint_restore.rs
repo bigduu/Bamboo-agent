@@ -35,10 +35,9 @@ impl SessionStoreV2 {
             .as_ref()
             .and_then(|meta| meta.supervised_root_outcomes.as_ref())
         {
-            let mut candidate = session.clone();
-            candidate.messages.truncate(keep);
-            rebase_supervised_input_transcript(&mut candidate, session, outcomes)?;
-            if candidate.messages.len() != keep {
+            if !supervised_input_insertions(&session.messages[..keep], session, outcomes)?
+                .is_empty()
+            {
                 return Err(io::Error::other("cannot discard admitted Root inputs"));
             }
         }
@@ -78,14 +77,13 @@ impl SessionStoreV2 {
         current.messages.truncate(keep);
         current.clear_derived_context_state();
         current.updated_at = Utc::now();
+        let prefix = current.messages.clone();
         let mut save = boxed_for_debug(|| {
-            self.read_full_save_state(Box::new(current.clone()), &guards, None, None, None)
+            self.read_full_save_state(Box::new(current), &guards, None, None, None)
         })
         .await?;
         boxed_for_debug(|| Self::reconcile_full_save(&mut save, &guards)).await?;
-        if serde_json::to_value(&save.candidate.messages)?
-            != serde_json::to_value(&current.messages)?
-        {
+        if serde_json::to_value(&save.candidate.messages)? != serde_json::to_value(&prefix)? {
             return Err(io::Error::other(
                 "checkpoint prefix changed during reconciliation",
             ));

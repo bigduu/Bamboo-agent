@@ -888,6 +888,130 @@ fn overlay_runtime_sidecar(main: Session, sidecar: Option<Session>) -> Session {
     }
 }
 
+/// Validate tracked inputs against both transcripts, then borrow only the
+/// messages that would be inserted. A restore preview uses the same plan
+/// without making or mutating a copy of the Session.
+fn supervised_input_insertions<'a>(
+    incoming: &[Message],
+    durable: &'a Session,
+    outcomes: &bamboo_domain::SupervisedRootOutcomes,
+) -> io::Result<Vec<(usize, &'a Message)>> {
+    let conflict = |message: &str| {
+        io::Error::new(
+            io::ErrorKind::WouldBlock,
+            bamboo_domain::SessionAuthorityConflict(message.into()),
+        )
+    };
+    let mut tracked: HashMap<&str, Vec<_>> = HashMap::new();
+    for input in outcomes.facts.iter().flat_map(|fact| &fact.inputs) {
+        tracked
+            .entry(input.receipt_id.as_str())
+            .or_default()
+            .push(input);
+    }
+    let mut durable_tracked = HashMap::new();
+    for message in &durable.messages {
+        if tracked.contains_key(message.id.as_str())
+            && durable_tracked
+                .insert(message.id.as_str(), message)
+                .is_some()
+        {
+            return Err(conflict("tracked Root input is ambiguous"));
+        }
+    }
+    let mut existing = HashMap::new();
+    for (index, message) in incoming.iter().enumerate() {
+        match existing.entry(message.id.as_str()) {
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                entry.insert(index);
+            }
+            std::collections::hash_map::Entry::Occupied(_)
+                if tracked.contains_key(message.id.as_str()) =>
+            {
+                return Err(conflict("tracked Root input changed"));
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {}
+        }
+    }
+    for (id, inputs) in &tracked {
+        let message = durable_tracked
+            .get(id)
+            .ok_or_else(|| conflict("tracked Root input is missing"))?;
+        let envelope: SessionMessageEnvelope = serde_json::from_value(
+            message
+                .metadata
+                .as_ref()
+                .and_then(|metadata| metadata.get("session_message"))
+                .cloned()
+                .ok_or_else(|| conflict("tracked Root input marker is missing"))?,
+        )
+        .map_err(|_| conflict("invalid tracked Root input"))?;
+        if envelope.target_session_id != durable.id
+            || !bamboo_domain::is_matching_session_message(message, &envelope)
+            || inputs.iter().any(|input| {
+                input
+                    .supervisor_origin
+                    .as_ref()
+                    .is_some_and(|origin| !origin.matches_input_envelope(&envelope))
+            })
+        {
+            return Err(conflict("tracked Root input marker differs"));
+        }
+        if let Some(index) = existing.get(id) {
+            if !bamboo_domain::is_matching_session_message(&incoming[*index], &envelope) {
+                return Err(conflict("tracked Root input changed"));
+            }
+        }
+    }
+
+    // Reproduce the ordinary admitted-input rebase without its repeated
+    // transcript scans. Existing neighbours anchor missing messages in
+    // durable order; a contradictory anchor order fails closed.
+    let admission = durable.session_inbox_admission();
+    let is_admitted = |message: &bamboo_domain::Message| {
+        let typed = message
+            .metadata
+            .as_ref()
+            .and_then(|metadata| metadata.get("session_message"))
+            .is_some_and(|marker| {
+                marker.get("id").and_then(serde_json::Value::as_str) == Some(message.id.as_str())
+                    && marker
+                        .get("target_session_id")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(durable.id.as_str())
+                    && bamboo_domain::SessionMessageId::parse(message.id.clone()).is_ok()
+            });
+        typed || admission.is_some_and(|state| state.contains_str(&message.id))
+    };
+
+    // Before the first shared message there is no left anchor. Initially
+    // append those inputs, then move the entire prefix before the first
+    // shared message if we encounter one. Later inputs follow their left
+    // anchor. Preserve durable order within each group.
+    let mut previous = None;
+    let mut reordered = false;
+    let mut restored = HashSet::new();
+    let mut insertions: Vec<(usize, &Message)> = Vec::new();
+    for message in &durable.messages {
+        if let Some(&position) = existing.get(message.id.as_str()) {
+            if let Some(prior) = previous {
+                reordered |= prior > position;
+            } else {
+                for (anchor, _) in &mut insertions {
+                    *anchor = position;
+                }
+            }
+            previous = Some(position);
+        } else if is_admitted(message) && restored.insert(message.id.as_str()) {
+            insertions.push((previous.map_or(incoming.len(), |prior| prior + 1), message));
+        }
+    }
+    if reordered && !insertions.is_empty() {
+        return Err(conflict("Root transcript anchor order changed"));
+    }
+    Ok(insertions)
+}
+
 /// A same-owner full save may race another Store's Main+Inbox checkpoint.
 /// Retain each already tracked typed input and its admission cursor under the
 /// physical Root lock; a conflicting same-ID message must never be rebased.
@@ -896,130 +1020,7 @@ fn rebase_supervised_input_transcript(
     durable: &Session,
     outcomes: &bamboo_domain::SupervisedRootOutcomes,
 ) -> io::Result<()> {
-    let conflict = |message: &str| {
-        io::Error::new(
-            io::ErrorKind::WouldBlock,
-            bamboo_domain::SessionAuthorityConflict(message.into()),
-        )
-    };
-    let insertions = {
-        let mut tracked: std::collections::HashMap<&str, Vec<_>> = std::collections::HashMap::new();
-        for input in outcomes.facts.iter().flat_map(|fact| &fact.inputs) {
-            tracked
-                .entry(input.receipt_id.as_str())
-                .or_default()
-                .push(input);
-        }
-        let mut durable_tracked = std::collections::HashMap::new();
-        for message in &durable.messages {
-            if tracked.contains_key(message.id.as_str())
-                && durable_tracked
-                    .insert(message.id.as_str(), message)
-                    .is_some()
-            {
-                return Err(conflict("tracked Root input is ambiguous"));
-            }
-        }
-        let mut existing = std::collections::HashMap::new();
-        for (index, message) in incoming.messages.iter().enumerate() {
-            match existing.entry(message.id.as_str()) {
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    entry.insert(index);
-                }
-                std::collections::hash_map::Entry::Occupied(_)
-                    if tracked.contains_key(message.id.as_str()) =>
-                {
-                    return Err(conflict("tracked Root input changed"));
-                }
-                std::collections::hash_map::Entry::Occupied(_) => {}
-            }
-        }
-        for (id, inputs) in &tracked {
-            let message = durable_tracked
-                .get(id)
-                .ok_or_else(|| conflict("tracked Root input is missing"))?;
-            let envelope: SessionMessageEnvelope = serde_json::from_value(
-                message
-                    .metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.get("session_message"))
-                    .cloned()
-                    .ok_or_else(|| conflict("tracked Root input marker is missing"))?,
-            )
-            .map_err(|_| conflict("invalid tracked Root input"))?;
-            if envelope.target_session_id != durable.id
-                || !bamboo_domain::is_matching_session_message(message, &envelope)
-                || inputs.iter().any(|input| {
-                    input
-                        .supervisor_origin
-                        .as_ref()
-                        .is_some_and(|origin| !origin.matches_input_envelope(&envelope))
-                })
-            {
-                return Err(conflict("tracked Root input marker differs"));
-            }
-            if let Some(index) = existing.get(id) {
-                if !bamboo_domain::is_matching_session_message(
-                    &incoming.messages[*index],
-                    &envelope,
-                ) {
-                    return Err(conflict("tracked Root input changed"));
-                }
-            }
-        }
-
-        // Reproduce the ordinary admitted-input rebase without its repeated
-        // transcript scans. Existing neighbours anchor missing messages in
-        // durable order; a contradictory anchor order fails closed.
-        let admission = durable.session_inbox_admission();
-        let is_admitted = |message: &bamboo_domain::Message| {
-            let typed = message
-                .metadata
-                .as_ref()
-                .and_then(|metadata| metadata.get("session_message"))
-                .is_some_and(|marker| {
-                    marker.get("id").and_then(serde_json::Value::as_str)
-                        == Some(message.id.as_str())
-                        && marker
-                            .get("target_session_id")
-                            .and_then(serde_json::Value::as_str)
-                            == Some(durable.id.as_str())
-                        && bamboo_domain::SessionMessageId::parse(message.id.clone()).is_ok()
-                });
-            typed || admission.is_some_and(|state| state.contains_str(&message.id))
-        };
-        let mut next = None;
-        let mut next_anchor = std::collections::HashMap::new();
-        for (index, message) in durable.messages.iter().enumerate().rev() {
-            if let Some(position) = existing.get(message.id.as_str()) {
-                next = Some(*position);
-            } else if is_admitted(message) {
-                next_anchor.insert(index, next);
-            }
-        }
-        let mut previous = None;
-        let mut anchors_reordered = false;
-        let mut restored = std::collections::HashSet::new();
-        let mut insertions = Vec::new();
-        for (index, message) in durable.messages.iter().enumerate() {
-            if let Some(position) = existing.get(message.id.as_str()) {
-                if previous.is_some_and(|prior| prior > *position) {
-                    anchors_reordered = true;
-                }
-                previous = Some(*position);
-            } else if is_admitted(message) && restored.insert(message.id.as_str()) {
-                let position = previous
-                    .map(|prior| prior + 1)
-                    .or_else(|| next_anchor.get(&index).copied().flatten())
-                    .unwrap_or(incoming.messages.len());
-                insertions.push((position, index, message.clone()));
-            }
-        }
-        if anchors_reordered && !insertions.is_empty() {
-            return Err(conflict("Root transcript anchor order changed"));
-        }
-        insertions
-    };
+    let insertions = supervised_input_insertions(&incoming.messages, durable, outcomes)?;
     if !insertions.is_empty() {
         let original = std::mem::take(&mut incoming.messages);
         let mut merged = Vec::with_capacity(original.len() + insertions.len());
@@ -1027,13 +1028,13 @@ fn rebase_supervised_input_transcript(
         for (index, message) in original.into_iter().enumerate() {
             while pending
                 .peek()
-                .is_some_and(|(position, _, _)| *position == index)
+                .is_some_and(|(position, _)| *position == index)
             {
-                merged.push(pending.next().expect("checked insertion").2);
+                merged.push(pending.next().expect("checked insertion").1.clone());
             }
             merged.push(message);
         }
-        merged.extend(pending.map(|(_, _, message)| message));
+        merged.extend(pending.map(|(_, message)| message.clone()));
         incoming.messages = merged;
     }
     bamboo_domain::merge_session_inbox_admission(incoming, durable);
@@ -11151,6 +11152,69 @@ mod tests {
             assert_eq!(error.kind(), read_error.kind());
         }
         Ok(())
+    }
+
+    #[test]
+    fn admitted_input_prefix_follows_the_first_shared_anchor_or_appends() {
+        let mut durable = Session::new("root-anchor", "model");
+        let outcomes =
+            bamboo_domain::SupervisedRootOutcomes::new(&durable.id, durable.created_at).unwrap();
+        let first = SessionMessageEnvelope::user_input(&durable.id, "first")
+            .to_provider_message()
+            .unwrap();
+        let second = SessionMessageEnvelope::user_input(&durable.id, "second")
+            .to_provider_message()
+            .unwrap();
+        let middle = Message::user("shared anchor");
+        let last = SessionMessageEnvelope::user_input(&durable.id, "last")
+            .to_provider_message()
+            .unwrap();
+        durable.messages = vec![
+            first.clone(),
+            second.clone(),
+            first.clone(),
+            middle.clone(),
+            last.clone(),
+        ];
+        let private = Message::user("local");
+        let mut incoming = durable.clone_without_transcript();
+        for (messages, expected) in [
+            (
+                vec![private.clone(), middle.clone()],
+                vec![&private, &first, &second, &middle, &last],
+            ),
+            (
+                vec![private.clone()],
+                vec![&private, &first, &second, &last],
+            ),
+            (vec![], vec![&first, &second, &last]),
+        ] {
+            incoming.messages = messages;
+            rebase_supervised_input_transcript(&mut incoming, &durable, &outcomes).unwrap();
+            assert_eq!(
+                incoming.messages.iter().map(|m| &m.id).collect::<Vec<_>>(),
+                expected.iter().map(|m| &m.id).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn reordered_anchors_fail_only_if_rebase_needs_an_insertion() {
+        let mut durable = Session::new("root-order", "model");
+        let outcomes =
+            bamboo_domain::SupervisedRootOutcomes::new(&durable.id, durable.created_at).unwrap();
+        let input = SessionMessageEnvelope::user_input(&durable.id, "input")
+            .to_provider_message()
+            .unwrap();
+        let (left, right) = (Message::user("left"), Message::user("right"));
+        durable.messages = vec![left.clone(), input.clone(), right.clone()];
+        let mut incoming = vec![right.clone(), left];
+        let result = supervised_input_insertions(&incoming, &durable, &outcomes);
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        incoming.push(input);
+        assert!(supervised_input_insertions(&incoming, &durable, &outcomes)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
