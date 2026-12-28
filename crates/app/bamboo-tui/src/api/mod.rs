@@ -2096,6 +2096,7 @@ mod tests {
     }
 
     async fn schedule_action_reply<T, F>(
+        base_path: &str,
         request_line: &str,
         request_body: Option<serde_json::Value>,
         status: &str,
@@ -2108,7 +2109,10 @@ mod tests {
         use tokio::{net::TcpListener, time::timeout};
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = BambooClient::new(&format!("http://{}", listener.local_addr().unwrap()));
+        let client = BambooClient::new(&format!(
+            "http://{}{base_path}",
+            listener.local_addr().unwrap()
+        ));
         let serve = async {
             let (mut socket, _) = listener.accept().await.unwrap();
             let request = read_request(&mut socket).await;
@@ -2133,7 +2137,7 @@ mod tests {
         const GET: &str = "GET /api/v1/schedules HTTP/1.1";
         for body in [r#"{"schedules":[]}"#, "{}"] {
             assert!(
-                schedule_action_reply(GET, None, "200 OK", body, |client| async move {
+                schedule_action_reply("", GET, None, "200 OK", body, |client| async move {
                     client.list_schedules().await
                 })
                 .await
@@ -2164,7 +2168,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                schedule_action_reply(GET, None, status, body, |client| async move {
+                schedule_action_reply("", GET, None, status, body, |client| async move {
                     client.list_schedules().await
                 })
                 .await
@@ -2177,6 +2181,7 @@ mod tests {
 
     async fn create_schedule_action_reply(expr: &str, status: &str, body: &str) -> Result<()> {
         schedule_action_reply(
+            "",
             "POST /api/v1/schedules HTTP/1.1",
             Some(serde_json::json!({
                 "name":"Review results",
@@ -2263,7 +2268,7 @@ mod tests {
         const POST: &str = "POST /api/v1/schedules/schedule-17/run HTTP/1.1";
         let run =
             |client: BambooClient| async move { client.run_schedule_now("schedule-17").await };
-        schedule_action_reply(POST, None, "202 Accepted", "", run)
+        schedule_action_reply("", POST, None, "202 Accepted", "", run)
             .await
             .unwrap();
         for (status, body, expected) in [
@@ -2294,7 +2299,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                schedule_action_reply(POST, None, status, body, run)
+                schedule_action_reply("", POST, None, status, body, run)
                     .await
                     .unwrap_err()
                     .to_string(),
@@ -2308,7 +2313,7 @@ mod tests {
         const DELETE: &str = "DELETE /api/v1/schedules/schedule-17 HTTP/1.1";
         let delete =
             |client: BambooClient| async move { client.delete_schedule("schedule-17").await };
-        schedule_action_reply(DELETE, None, "204 No Content", "", delete)
+        schedule_action_reply("", DELETE, None, "204 No Content", "", delete)
             .await
             .unwrap();
         for (status, expected) in [
@@ -2323,7 +2328,7 @@ mod tests {
             ("403 Forbidden", "The Host refused to delete the schedule."),
         ] {
             assert_eq!(
-                schedule_action_reply(DELETE, None, status, "RAW_HOST_BODY", delete)
+                schedule_action_reply("", DELETE, None, status, "RAW_HOST_BODY", delete)
                     .await
                     .unwrap_err()
                     .to_string(),
@@ -2632,30 +2637,15 @@ mod tests {
     }
 
     async fn schedule_sessions_reply(status: &str, body: &str) -> Result<Vec<SessionSummary>> {
-        use tokio::{net::TcpListener, time::timeout};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = BambooClient::new(&format!(
-            "http://{}/gateway/",
-            listener.local_addr().unwrap()
-        ));
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
-            let (head, body_sent) = request.split_once("\r\n\r\n").unwrap();
-            assert_eq!(
-                head.lines().next(),
-                Some("GET /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/sessions HTTP/1.1")
-            );
-            assert!(body_sent.is_empty());
-            respond(&mut socket, status, "1", body).await;
-        };
-        let (result, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(client.list_schedule_sessions(SESSIONS_SCHEDULE_ID), serve)
-        })
+        schedule_action_reply(
+            "/gateway/",
+            "GET /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/sessions HTTP/1.1",
+            None,
+            status,
+            body,
+            |client| async move { client.list_schedule_sessions(SESSIONS_SCHEDULE_ID).await },
+        )
         .await
-        .unwrap();
-        result
     }
 
     #[tokio::test]
@@ -2736,28 +2726,15 @@ mod tests {
     }
 
     async fn schedule_runs_reply(status: &str, body: &str) -> Result<Vec<ScheduleRunView>> {
-        use std::time::Duration;
-        use tokio::{net::TcpListener, time::timeout};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = BambooClient::new(&format!("http://{}", listener.local_addr().unwrap()));
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
-            let (head, body_sent) = request.split_once("\r\n\r\n").unwrap();
-            assert_eq!(
-                head.lines().next(),
-                Some("GET /api/v1/schedules/schedule-17/runs HTTP/1.1")
-            );
-            assert_eq!(body_sent, "");
-            respond(&mut socket, status, "1", body).await;
-        };
-        let (result, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(client.list_schedule_runs("schedule-17"), serve)
-        })
+        schedule_action_reply(
+            "",
+            "GET /api/v1/schedules/schedule-17/runs HTTP/1.1",
+            None,
+            status,
+            body,
+            |client| async move { client.list_schedule_runs("schedule-17").await },
+        )
         .await
-        .unwrap();
-        result
     }
 
     const TOGGLE_SCHEDULE_ID: &str = "schedule/17 ?#%";
@@ -3259,12 +3236,18 @@ mod tests {
         }
     }
 
-    async fn schedule_clock_time_reply(
-        kind: ScheduleClockKind,
+    // The expected path is independent of the production route builder.
+    async fn schedule_patch_reply<T, F>(
+        field: &str,
+        expected: serde_json::Value,
         status: &str,
         extra: &str,
         body: &str,
-    ) -> Result<Schedule> {
+        request: impl FnOnce(BambooClient) -> F,
+    ) -> Result<T>
+    where
+        F: std::future::Future<Output = Result<T>>,
+    {
         use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3274,41 +3257,80 @@ mod tests {
         ));
         let serve = async {
             let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
-            assert_eq!(
-                request.lines().next(),
-                Some(match kind {
-                    ScheduleClockKind::Daily => "PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/daily-time HTTP/1.1",
-                    ScheduleClockKind::Weekly => "PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/weekly-time HTTP/1.1",
-                    ScheduleClockKind::Monthly => "PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/monthly-time HTTP/1.1",
-                })
+            let incoming = read_request(&mut socket).await;
+            let expected_line = format!(
+                "PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/{field} HTTP/1.1"
             );
-            assert_eq!(
-                request_json(&request),
-                serde_json::json!({"hour":8,"minute":15,"second":0})
-            );
+            assert_eq!(incoming.lines().next(), Some(expected_line.as_str()));
+            assert_eq!(request_json(&incoming), expected);
+            let content_type = if field == "prompt" {
+                "Content-Type: application/json\r\n"
+            } else {
+                ""
+            };
             let response = format!(
-                "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\n{extra}{content_type}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
             socket.write_all(response.as_bytes()).await.unwrap();
             socket.shutdown().await.unwrap();
-            if status.starts_with("404") || status.starts_with("405") || status.starts_with("307") {
-                assert!(timeout(Duration::from_millis(100), listener.accept())
-                    .await
-                    .is_err());
-            }
+            // Preserve each fixture's original no-fallback observation window.
+            let wait_ms = match field {
+                "interval" => return,
+                "prompt"
+                    if matches!(
+                        status,
+                        "404 Not Found" | "405 Method Not Allowed" | "307 Temporary Redirect"
+                    ) =>
+                {
+                    120
+                }
+                "prompt" => return,
+                _ if status.starts_with("404")
+                    || status.starts_with("405")
+                    || status.starts_with("307") =>
+                {
+                    100
+                }
+                _ => return,
+            };
+            assert!(timeout(Duration::from_millis(wait_ms), listener.accept())
+                .await
+                .is_err());
         };
-        let time = ScheduleClockTime::new(8, 15, 0).unwrap();
         let (result, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                client.update_schedule_clock_time(TOGGLE_SCHEDULE_ID, kind, time),
-                serve
-            )
+            tokio::join!(request(client), serve)
         })
         .await
         .unwrap();
         result
+    }
+
+    async fn schedule_clock_time_reply(
+        kind: ScheduleClockKind,
+        status: &str,
+        extra: &str,
+        body: &str,
+    ) -> Result<Schedule> {
+        let field = match kind {
+            ScheduleClockKind::Daily => "daily-time",
+            ScheduleClockKind::Weekly => "weekly-time",
+            ScheduleClockKind::Monthly => "monthly-time",
+        };
+        let time = ScheduleClockTime::new(8, 15, 0).unwrap();
+        schedule_patch_reply(
+            field,
+            serde_json::json!({"hour":8,"minute":15,"second":0}),
+            status,
+            extra,
+            body,
+            |client| async move {
+                client
+                    .update_schedule_clock_time(TOGGLE_SCHEDULE_ID, kind, time)
+                    .await
+            },
+        )
+        .await
     }
 
     #[tokio::test]
@@ -3473,45 +3495,18 @@ mod tests {
         extra: &str,
         body: &str,
     ) -> Result<Schedule> {
-        use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = BambooClient::new(&format!(
-            "http://{}/gateway/",
-            listener.local_addr().unwrap()
-        ));
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
-            assert_eq!(
-                request.lines().next(),
-                Some("PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/once-at HTTP/1.1")
-            );
-            assert_eq!(request_json(&request), serde_json::json!({"at":wire_at}));
-            let response = format!(
-                "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            socket.shutdown().await.unwrap();
-            if status.starts_with("404") || status.starts_with("405") || status.starts_with("307") {
-                assert!(timeout(Duration::from_millis(100), listener.accept())
-                    .await
-                    .is_err());
-            }
-        };
         let at = chrono::DateTime::parse_from_rfc3339(wire_at)
             .unwrap()
             .to_utc();
-        let (result, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                client.update_schedule_once_at(TOGGLE_SCHEDULE_ID, at),
-                serve
-            )
-        })
+        schedule_patch_reply(
+            "once-at",
+            serde_json::json!({"at":wire_at}),
+            status,
+            extra,
+            body,
+            |client| async move { client.update_schedule_once_at(TOGGLE_SCHEDULE_ID, at).await },
+        )
         .await
-        .unwrap();
-        result
     }
 
     const CRON_EXPRESSION: &str = "0  30 8 * * MON-FRI";
@@ -3684,45 +3679,19 @@ mod tests {
         extra: &str,
         body: &str,
     ) -> Result<Schedule> {
-        use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = BambooClient::new(&format!(
-            "http://{}/gateway/",
-            listener.local_addr().unwrap()
-        ));
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
-            assert_eq!(
-                request.lines().next(),
-                Some("PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/cron-expression HTTP/1.1")
-            );
-            assert_eq!(
-                request_json(&request),
-                serde_json::json!({"expr": CRON_EXPRESSION})
-            );
-            let response = format!(
-                "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            socket.shutdown().await.unwrap();
-            if status.starts_with("404") || status.starts_with("405") || status.starts_with("307") {
-                assert!(timeout(Duration::from_millis(100), listener.accept())
+        schedule_patch_reply(
+            "cron-expression",
+            serde_json::json!({"expr":CRON_EXPRESSION}),
+            status,
+            extra,
+            body,
+            |client| async move {
+                client
+                    .update_schedule_cron_expression(TOGGLE_SCHEDULE_ID, input)
                     .await
-                    .is_err());
-            }
-        };
-        let (result, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                client.update_schedule_cron_expression(TOGGLE_SCHEDULE_ID, input),
-                serve
-            )
-        })
+            },
+        )
         .await
-        .unwrap();
-        result
     }
 
     #[tokio::test]
@@ -3858,40 +3827,19 @@ mod tests {
     }
 
     async fn schedule_interval_reply(status: &str, extra: &str, body: &str) -> Result<Schedule> {
-        use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = BambooClient::new(&format!(
-            "http://{}/gateway/",
-            listener.local_addr().unwrap()
-        ));
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
-            assert_eq!(
-                request.lines().next(),
-                Some("PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/interval HTTP/1.1")
-            );
-            assert_eq!(
-                request_json(&request),
-                serde_json::json!({"every_seconds":120})
-            );
-            let response = format!(
-                "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            socket.shutdown().await.unwrap();
-        };
-        let (result, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                client.update_schedule_interval(TOGGLE_SCHEDULE_ID, 120),
-                serve
-            )
-        })
+        schedule_patch_reply(
+            "interval",
+            serde_json::json!({"every_seconds":120}),
+            status,
+            extra,
+            body,
+            |client| async move {
+                client
+                    .update_schedule_interval(TOGGLE_SCHEDULE_ID, 120)
+                    .await
+            },
+        )
         .await
-        .unwrap();
-        result
     }
 
     const SCHEDULE_TASK_PROMPT: &str =
@@ -4023,48 +3971,19 @@ mod tests {
     }
 
     async fn schedule_prompt_reply(status: &str, extra: &str, body: &str) -> Result<String> {
-        use tokio::{io::AsyncWriteExt, net::TcpListener, time::timeout};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = BambooClient::new(&format!(
-            "http://{}/gateway/",
-            listener.local_addr().unwrap()
-        ));
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
-            assert_eq!(
-                request.lines().next(),
-                Some("PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25/prompt HTTP/1.1")
-            );
-            assert_eq!(
-                request_json(&request),
-                serde_json::json!({"task_message": SCHEDULE_TASK_PROMPT})
-            );
-            let response = format!(
-                "HTTP/1.1 {status}\r\n{extra}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            socket.write_all(response.as_bytes()).await.unwrap();
-            socket.shutdown().await.unwrap();
-            if matches!(
-                status,
-                "404 Not Found" | "405 Method Not Allowed" | "307 Temporary Redirect"
-            ) {
-                assert!(timeout(Duration::from_millis(120), listener.accept())
+        schedule_patch_reply(
+            "prompt",
+            serde_json::json!({"task_message":SCHEDULE_TASK_PROMPT}),
+            status,
+            extra,
+            body,
+            |client| async move {
+                client
+                    .set_schedule_prompt(TOGGLE_SCHEDULE_ID, SCHEDULE_TASK_PROMPT)
                     .await
-                    .is_err());
-            }
-        };
-        let (result, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                client.set_schedule_prompt(TOGGLE_SCHEDULE_ID, SCHEDULE_TASK_PROMPT),
-                serve
-            )
-        })
+            },
+        )
         .await
-        .unwrap();
-        result
     }
 
     #[tokio::test]
@@ -4240,36 +4159,19 @@ mod tests {
     }
 
     async fn schedule_toggle_reply(enabled: bool, status: &str, body: &str) -> Result<Schedule> {
-        use std::time::Duration;
-        use tokio::{net::TcpListener, time::timeout};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = BambooClient::new(&format!(
-            "http://{}/gateway/",
-            listener.local_addr().unwrap()
-        ));
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
-            assert_eq!(
-                request.lines().next(),
-                Some("PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25 HTTP/1.1")
-            );
-            assert_eq!(
-                request_json(&request),
-                serde_json::json!({ "enabled": enabled })
-            );
-            respond(&mut socket, status, "1", body).await;
-        };
-        let (result, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                client.set_schedule_enabled(TOGGLE_SCHEDULE_ID, enabled),
-                serve
-            )
-        })
+        schedule_action_reply(
+            "/gateway/",
+            "PATCH /gateway/api/v1/schedules/schedule%2F17%20%3F%23%25 HTTP/1.1",
+            Some(serde_json::json!({ "enabled":enabled })),
+            status,
+            body,
+            |client| async move {
+                client
+                    .set_schedule_enabled(TOGGLE_SCHEDULE_ID, enabled)
+                    .await
+            },
+        )
         .await
-        .unwrap();
-        result
     }
 
     #[tokio::test]
@@ -4429,28 +4331,15 @@ mod tests {
     }
 
     async fn schedule_cancel_reply(status: &str, body: &str) -> Result<CancelScheduleRunOutcome> {
-        use std::time::Duration;
-        use tokio::{net::TcpListener, time::timeout};
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let client = BambooClient::new(&format!("http://{}", listener.local_addr().unwrap()));
-        let serve = async {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let request = read_request(&mut socket).await;
-            let (head, body_sent) = request.split_once("\r\n\r\n").unwrap();
-            assert_eq!(
-                head.lines().next(),
-                Some("POST /api/v1/schedules/schedule-17/runs/run-42/cancel HTTP/1.1")
-            );
-            assert!(body_sent.is_empty());
-            respond(&mut socket, status, "1", body).await;
-        };
-        let (result, ()) = timeout(Duration::from_secs(5), async {
-            tokio::join!(client.cancel_schedule_run("schedule-17", "run-42"), serve)
-        })
+        schedule_action_reply(
+            "",
+            "POST /api/v1/schedules/schedule-17/runs/run-42/cancel HTTP/1.1",
+            None,
+            status,
+            body,
+            |client| async move { client.cancel_schedule_run("schedule-17", "run-42").await },
+        )
         .await
-        .unwrap();
-        result
     }
 
     async fn read_request(stream: &mut tokio::net::TcpStream) -> String {
