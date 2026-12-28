@@ -30,6 +30,7 @@ pub enum Blocker {
     ReadOnly,
     DepthLimit,
     RoleLimit,
+    ParentQuestionLimit,
     ProjectBinding,
     HostScope,
     ProjectWorkspace,
@@ -65,6 +66,18 @@ pub struct SessionCapabilities {
     pub depth: u32,
     pub max_depth: Option<u32>,
     host: HostObservations,
+}
+
+/// The canonical Child checkpoint admits only an exact replay once either
+/// record exists. Reuse does not clear those records. Their presence alone
+/// can block a new ask, never prove an answer or authorize a replay.
+pub fn has_parent_question_record(session: &Session) -> bool {
+    session
+        .metadata
+        .contains_key(bamboo_domain::PARENT_QUESTION_REQUEST_KEY)
+        || session
+            .metadata
+            .contains_key(bamboo_domain::PARENT_QUESTION_RESOLUTION_KEY)
 }
 
 impl SessionCapabilities {
@@ -224,15 +237,20 @@ impl SessionCapabilities {
 
     pub fn ask_parent(&self, session: &Session, exposure: Availability) -> Availability {
         let route = self.suspending_child_action(exposure);
-        if matches!(route, Availability::Callable | Availability::Discoverable)
-            && (session.pending_question.is_some()
-                || session.parent_session_id.is_none()
-                || matches!(
-                    session.subagent_type().as_deref(),
-                    Some("planner" | "guardian")
-                ))
+        if !matches!(route, Availability::Callable | Availability::Discoverable) {
+            return route;
+        }
+        if session.pending_question.is_some()
+            || session.parent_session_id.is_none()
+            || matches!(
+                session.subagent_type().as_deref(),
+                Some("planner" | "guardian")
+            )
         {
             return Availability::Blocked(Blocker::RoleLimit);
+        }
+        if has_parent_question_record(session) {
+            return Availability::Blocked(Blocker::ParentQuestionLimit);
         }
         route
     }
@@ -279,6 +297,43 @@ mod role_tests {
         ProjectId, SessionAuthorityIdentity, DEFAULT_SUPERVISOR_SESSION_ID,
         PROJECT_MANAGER_SESSION_HINT,
     };
+
+    #[test]
+    fn parent_question_slot_survives_reuse_without_blocking_other_routes() {
+        use Availability::*;
+        let root = Session::new("root", "model");
+        let mut child = Session::new_child_of("member", &root, "model", "review");
+        let other = Session::new_child_of("other", &root, "model", "review");
+        let policy = SessionCapabilities::observe(
+            &child,
+            Default::default(),
+            Default::default(),
+            None,
+            false,
+            false,
+        );
+        assert_eq!(policy.ask_parent(&child, Callable), Callable);
+        for key in [
+            bamboo_domain::PARENT_QUESTION_REQUEST_KEY,
+            bamboo_domain::PARENT_QUESTION_RESOLUTION_KEY,
+        ] {
+            // Neither a torn record nor a new launch frees a durable slot.
+            child.metadata.insert(key.into(), "invalid".into());
+            child.advance_child_launch_generation().unwrap();
+            for route in [Callable, Discoverable] {
+                assert_eq!(
+                    policy.ask_parent(&child, route),
+                    Blocked(Blocker::ParentQuestionLimit)
+                );
+                assert_eq!(policy.ask_parent(&other, route), route);
+                assert_eq!(policy.suspending_child_action(route), route);
+            }
+            assert_eq!(policy.ask_parent(&child, Unavailable), Unavailable);
+            let blocked = Blocked(Blocker::ReadOnly);
+            assert_eq!(policy.ask_parent(&child, blocked), blocked);
+            child.metadata.remove(key);
+        }
+    }
 
     #[test]
     fn seven_roles_distinguish_waiting_from_creation_and_delivery() {
