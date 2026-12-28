@@ -368,7 +368,123 @@ impl CredentialCommitAuthority<'_> {
     }
 }
 
+/// A private candidate, with no writer or commit authority. Each domain
+/// chooses its references and retention policy before staging this document.
+struct CredentialEdit {
+    document: CredentialDocument,
+    expected_revision: u64,
+    changed: bool,
+}
+
+impl CredentialEdit {
+    fn contains(&self, reference: &CredentialRef) -> bool {
+        self.document.entries.contains_key(reference)
+    }
+
+    fn remove(&mut self, reference: &CredentialRef) {
+        self.changed |= self.document.entries.remove(reference).is_some();
+    }
+
+    fn replace(&mut self, reference: &CredentialRef, secret: &str) -> ConfigStoreResult<()> {
+        let ciphertext = encrypt_credential(secret)?;
+        self.document.entries.insert(
+            reference.clone(),
+            CredentialEntry {
+                ciphertext,
+                source: CredentialSource::User,
+                updated_at: Utc::now(),
+                key_version: ENCRYPTION_KEY_VERSION,
+                key_id: None,
+                migration_generation: None,
+            },
+        );
+        self.changed = true;
+        Ok(())
+    }
+
+    /// Access verifiers and cluster values preserve the original entry on
+    /// exact matches. Explicit replacements elsewhere always write a new entry.
+    fn replace_if_different(
+        &mut self,
+        reference: &CredentialRef,
+        secret: &str,
+    ) -> ConfigStoreResult<()> {
+        if let Some(entry) = self.document.entries.get(reference) {
+            if entry.validates(|current| current == secret)? {
+                return Ok(());
+            }
+        }
+        self.replace(reference, secret)
+    }
+
+    fn stage(
+        self,
+        touched_refs: Vec<CredentialRef>,
+        required_refs: Vec<CredentialRef>,
+    ) -> ConfigStoreResult<PreparedProviderCredentialUpdate> {
+        validate_document(&self.document).map_err(ConfigStoreError::Validation)?;
+        ensure_required_entries(&self.document, &required_refs)?;
+        let revision = candidate_revision(self.expected_revision, self.changed)?;
+        let bytes = self.document.envelope_bytes(revision)?;
+        Ok(PreparedProviderCredentialUpdate {
+            bytes,
+            expected_revision: self.expected_revision,
+            revision,
+            touched_refs,
+            required_refs,
+        })
+    }
+
+    /// Validate *all* retained consumers first. The transaction only owns
+    /// the intersection with this domain's sorted set of touched references.
+    fn stage_touched(
+        self,
+        touched: BTreeSet<CredentialRef>,
+        required: BTreeSet<CredentialRef>,
+    ) -> ConfigStoreResult<PreparedProviderCredentialUpdate> {
+        let mut update = self.stage(
+            touched.into_iter().collect(),
+            required.into_iter().collect(),
+        )?;
+        update
+            .required_refs
+            .retain(|reference| update.touched_refs.binary_search(reference).is_ok());
+        Ok(update)
+    }
+}
+
+impl CredentialDocument {
+    fn envelope_bytes(&self, revision: u64) -> ConfigStoreResult<Vec<u8>> {
+        Ok(serde_json::to_vec_pretty(&serde_json::json!({
+            "schema_version": CREDENTIAL_SCHEMA_VERSION,
+            "revision": revision,
+            "data": self,
+        }))?)
+    }
+}
+
+fn candidate_revision(current: u64, changed: bool) -> ConfigStoreResult<u64> {
+    if !changed {
+        return Ok(current);
+    }
+    current.checked_add(1).ok_or_else(|| {
+        ConfigStoreError::Validation("configuration revision counter exhausted".to_string())
+    })
+}
+
 impl CredentialStore {
+    fn edit(&self, unavailable: &'static str) -> ConfigStoreResult<CredentialEdit> {
+        let (document, health) = self.load_document_with_health()?;
+        if health.status == SectionStatus::Degraded {
+            return Err(ConfigStoreError::Validation(unavailable.to_string()));
+        }
+        Ok(CredentialEdit {
+            document,
+            expected_revision: health.revision,
+            changed: false,
+        })
+    }
+
     /// Prepare an unchanged credential document so a provider-metadata-only
     /// exact transaction can still use the provider section revision as its
     /// CAS authority. The transaction layer advances this revision only when
@@ -382,11 +498,7 @@ impl CredentialStore {
                 "credential document is unavailable for provider update".to_string(),
             ));
         }
-        let bytes = serde_json::to_vec_pretty(&serde_json::json!({
-            "schema_version": CREDENTIAL_SCHEMA_VERSION,
-            "revision": health.revision,
-            "data": document,
-        }))?;
+        let bytes = document.envelope_bytes(health.revision)?;
         Ok(PreparedProviderCredentialUpdate {
             bytes,
             expected_revision: health.revision,
@@ -799,41 +911,16 @@ impl CredentialStore {
         references: &BTreeSet<CredentialRef>,
     ) -> ConfigStoreResult<PreparedProviderCredentialUpdate> {
         let candidate_counts = config_credential_ref_counts(config)?;
-        let (mut document, health) = self.load_document_with_health()?;
-        if health.status == SectionStatus::Degraded {
-            return Err(ConfigStoreError::Validation(
-                "credential document is unavailable for section reset".to_string(),
-            ));
-        }
-        let mut changed = false;
+        let mut edit = self.edit("credential document is unavailable for section reset")?;
         let mut required_refs = Vec::new();
         for reference in references {
             if candidate_counts.get(reference).copied().unwrap_or(0) == 0 {
-                changed |= document.entries.remove(reference).is_some();
+                edit.remove(reference);
             } else {
                 required_refs.push(reference.clone());
             }
         }
-        validate_document(&document).map_err(ConfigStoreError::Validation)?;
-        ensure_required_entries(&document, &required_refs)?;
-        let revision = if changed {
-            health.revision.checked_add(1).ok_or_else(|| {
-                ConfigStoreError::Validation("configuration revision counter exhausted".to_string())
-            })?
-        } else {
-            health.revision
-        };
-        Ok(PreparedProviderCredentialUpdate {
-            bytes: serde_json::to_vec_pretty(&serde_json::json!({
-                "schema_version": CREDENTIAL_SCHEMA_VERSION,
-                "revision": revision,
-                "data": document,
-            }))?,
-            expected_revision: health.revision,
-            revision,
-            touched_refs: references.iter().cloned().collect(),
-            required_refs,
-        })
+        edit.stage(references.iter().cloned().collect(), required_refs)
     }
 
     /// Clear an internally managed rotating credential at the latest durable
@@ -1076,32 +1163,14 @@ impl CredentialStore {
             .cloned()
             .collect::<Vec<_>>();
 
-        let (mut document, health) = self.load_document_with_health()?;
-        if health.status == SectionStatus::Degraded {
-            return Err(ConfigStoreError::Validation(
-                "credential document is unavailable for provider update".to_string(),
-            ));
-        }
-        let mut changed = false;
+        let mut edit = self.edit("credential document is unavailable for provider update")?;
         for reference in &touched_refs {
             match secrets_by_ref.get(reference).map(String::as_str) {
                 Some(secret) => {
-                    let ciphertext = encrypt_credential(secret)?;
-                    document.entries.insert(
-                        reference.clone(),
-                        CredentialEntry {
-                            ciphertext,
-                            source: CredentialSource::User,
-                            updated_at: Utc::now(),
-                            key_version: ENCRYPTION_KEY_VERSION,
-                            key_id: None,
-                            migration_generation: None,
-                        },
-                    );
-                    changed = true;
+                    edit.replace(reference, secret)?;
                 }
                 None if !retained_after_update(reference) => {
-                    changed |= document.entries.remove(reference).is_some();
+                    edit.remove(reference);
                 }
                 None => {}
             }
@@ -1132,27 +1201,8 @@ impl CredentialStore {
                 instance.api_key_encrypted = None;
             }
         }
-        validate_document(&document).map_err(ConfigStoreError::Validation)?;
-        ensure_required_entries(&document, &required_refs)?;
-        let revision = if changed {
-            health.revision.checked_add(1).ok_or_else(|| {
-                ConfigStoreError::Validation("configuration revision counter exhausted".to_string())
-            })?
-        } else {
-            health.revision
-        };
-        let bytes = serde_json::to_vec_pretty(&serde_json::json!({
-            "schema_version": CREDENTIAL_SCHEMA_VERSION,
-            "revision": revision,
-            "data": document,
-        }))?;
-        Ok(Some(PreparedProviderCredentialUpdate {
-            bytes,
-            expected_revision: health.revision,
-            revision,
-            touched_refs: touched_refs.into_iter().collect(),
-            required_refs,
-        }))
+        edit.stage(touched_refs.into_iter().collect(), required_refs)
+            .map(Some)
     }
 
     /// Prepare explicitly touched MCP environment/header secrets without
@@ -1224,31 +1274,13 @@ impl CredentialStore {
             })
             .cloned()
             .collect::<Vec<_>>();
-        let (mut document, health) = self.load_document_with_health()?;
-        if health.status == SectionStatus::Degraded {
-            return Err(ConfigStoreError::Validation(
-                "credential document is unavailable for MCP update".to_string(),
-            ));
-        }
+        let mut edit = self.edit("credential document is unavailable for MCP update")?;
 
-        let mut changed = false;
         for reference in intents {
             if let Some(secret) = secrets_by_ref.get(reference) {
-                let ciphertext = encrypt_credential(secret)?;
-                document.entries.insert(
-                    reference.clone(),
-                    CredentialEntry {
-                        ciphertext,
-                        source: CredentialSource::User,
-                        updated_at: Utc::now(),
-                        key_version: ENCRYPTION_KEY_VERSION,
-                        key_id: None,
-                        migration_generation: None,
-                    },
-                );
-                changed = true;
+                edit.replace(reference, secret)?;
             } else if candidate_ref_counts.get(reference).copied().unwrap_or(0) == 0 {
-                changed |= document.entries.remove(reference).is_some();
+                edit.remove(reference);
             }
         }
 
@@ -1269,27 +1301,8 @@ impl CredentialStore {
             }
         }
 
-        validate_document(&document).map_err(ConfigStoreError::Validation)?;
-        ensure_required_entries(&document, &required_refs)?;
-        let revision = if changed {
-            health.revision.checked_add(1).ok_or_else(|| {
-                ConfigStoreError::Validation("configuration revision counter exhausted".to_string())
-            })?
-        } else {
-            health.revision
-        };
-        let bytes = serde_json::to_vec_pretty(&serde_json::json!({
-            "schema_version": CREDENTIAL_SCHEMA_VERSION,
-            "revision": revision,
-            "data": document,
-        }))?;
-        Ok(Some(PreparedProviderCredentialUpdate {
-            bytes,
-            expected_revision: health.revision,
-            revision,
-            touched_refs: intents.iter().cloned().collect(),
-            required_refs,
-        }))
+        edit.stage(intents.iter().cloned().collect(), required_refs)
+            .map(Some)
     }
 
     /// Prepare the fixed proxy-auth credential update without publishing it.
@@ -1325,57 +1338,20 @@ impl CredentialStore {
         } else {
             current_reference
         };
-        let (mut document, health) = self.load_document_with_health()?;
-        if health.status == SectionStatus::Degraded {
-            return Err(ConfigStoreError::Validation(
-                "credential document is unavailable for proxy auth update".to_string(),
-            ));
-        }
-        let changed = if let Some(secret) = secret.as_deref() {
-            let ciphertext = encrypt_credential(secret)?;
-            document.entries.insert(
-                reference.clone(),
-                CredentialEntry {
-                    ciphertext,
-                    source: CredentialSource::User,
-                    updated_at: Utc::now(),
-                    key_version: ENCRYPTION_KEY_VERSION,
-                    key_id: None,
-                    migration_generation: None,
-                },
-            );
-            true
+        let mut edit = self.edit("credential document is unavailable for proxy auth update")?;
+        if let Some(secret) = secret.as_deref() {
+            edit.replace(&reference, secret)?;
         } else {
-            document.entries.remove(&reference).is_some()
-        };
+            edit.remove(&reference);
+        }
         config.proxy_auth_credential_ref = Some(reference.clone());
         config.proxy_auth_encrypted = None;
-        validate_document(&document).map_err(ConfigStoreError::Validation)?;
         let required_refs = if secret.is_some() {
             vec![reference.clone()]
         } else {
             Vec::new()
         };
-        ensure_required_entries(&document, &required_refs)?;
-        let revision = if changed {
-            health.revision.checked_add(1).ok_or_else(|| {
-                ConfigStoreError::Validation("configuration revision counter exhausted".to_string())
-            })?
-        } else {
-            health.revision
-        };
-        let bytes = serde_json::to_vec_pretty(&serde_json::json!({
-            "schema_version": CREDENTIAL_SCHEMA_VERSION,
-            "revision": revision,
-            "data": document,
-        }))?;
-        Ok(PreparedProviderCredentialUpdate {
-            bytes,
-            expected_revision: health.revision,
-            revision,
-            touched_refs: vec![reference],
-            required_refs,
-        })
+        edit.stage(vec![reference], required_refs)
     }
 
     /// Prepare an exact env credential update. `env_intents` is the complete
@@ -1402,15 +1378,9 @@ impl CredentialStore {
             ));
         }
         let candidate_counts = config_credential_ref_counts(config)?;
-        let (mut document, health) = self.load_document_with_health()?;
-        if health.status == SectionStatus::Degraded {
-            return Err(ConfigStoreError::Validation(
-                "credential document is unavailable for env update".to_string(),
-            ));
-        }
+        let mut edit = self.edit("credential document is unavailable for env update")?;
         let mut touched_refs = BTreeSet::new();
         let mut required_refs = BTreeSet::new();
-        let mut changed = false;
         for name in env_intents {
             let existing_ref = persisted_refs.get(name).cloned();
             let canonical = crate::credential_ref("env", name, "value")?;
@@ -1441,15 +1411,13 @@ impl CredentialStore {
                 let entry = &config.env_vars[index];
                 entry.secret && entry.configured && entry.value.is_empty()
             });
-            if existing_ref.is_none()
-                && (document.entries.contains_key(&reference) || retained_consumers > 0)
-            {
+            if existing_ref.is_none() && (edit.contains(&reference) || retained_consumers > 0) {
                 return Err(ConfigStoreError::Validation(
                     "canonical env credential reference is already in use".to_string(),
                 ));
             }
             if keep_existing {
-                if !document.entries.contains_key(&reference) {
+                if !edit.contains(&reference) {
                     return Err(ConfigStoreError::Validation(
                         "configured env credential is unavailable".to_string(),
                     ));
@@ -1461,22 +1429,10 @@ impl CredentialStore {
                         "env credential value must not be a mask".to_string(),
                     ));
                 }
-                let ciphertext = encrypt_credential(secret)?;
-                document.entries.insert(
-                    reference.clone(),
-                    CredentialEntry {
-                        ciphertext,
-                        source: CredentialSource::User,
-                        updated_at: Utc::now(),
-                        key_version: ENCRYPTION_KEY_VERSION,
-                        key_id: None,
-                        migration_generation: None,
-                    },
-                );
-                changed = true;
+                edit.replace(&reference, secret)?;
                 required_refs.insert(reference.clone());
             } else if retained_consumers == 0 {
-                changed |= document.entries.remove(&reference).is_some();
+                edit.remove(&reference);
             }
 
             if let Some(index) = entry_index {
@@ -1491,30 +1447,11 @@ impl CredentialStore {
                 }
             }
         }
-        validate_document(&document).map_err(ConfigStoreError::Validation)?;
-        ensure_required_entries(
-            &document,
-            &required_refs.iter().cloned().collect::<Vec<_>>(),
-        )?;
-        let revision = if changed {
-            health.revision.checked_add(1).ok_or_else(|| {
-                ConfigStoreError::Validation("configuration revision counter exhausted".to_string())
-            })?
-        } else {
-            health.revision
-        };
-        let bytes = serde_json::to_vec_pretty(&serde_json::json!({
-            "schema_version": CREDENTIAL_SCHEMA_VERSION,
-            "revision": revision,
-            "data": document,
-        }))?;
-        Ok(Some(PreparedProviderCredentialUpdate {
-            bytes,
-            expected_revision: health.revision,
-            revision,
-            touched_refs: touched_refs.into_iter().collect(),
-            required_refs: required_refs.into_iter().collect(),
-        }))
+        edit.stage(
+            touched_refs.into_iter().collect(),
+            required_refs.into_iter().collect(),
+        )
+        .map(Some)
     }
 
     /// Prepare an exact notification update. Metadata for both channels is
@@ -1536,15 +1473,9 @@ impl CredentialStore {
             ));
         }
         let candidate_counts = config_credential_ref_counts(config)?;
-        let (mut document, health) = self.load_document_with_health()?;
-        if health.status == SectionStatus::Degraded {
-            return Err(ConfigStoreError::Validation(
-                "credential document is unavailable for notification update".to_string(),
-            ));
-        }
+        let mut edit = self.edit("credential document is unavailable for notification update")?;
         let mut touched_refs = BTreeSet::new();
         let mut required_refs = BTreeSet::new();
-        let mut changed = false;
         for channel in ["ntfy", "bark"] {
             let existing_ref = persisted_refs.get(channel).cloned();
             let canonical = credential_ref(
@@ -1592,7 +1523,7 @@ impl CredentialStore {
             }
             let reference = existing_ref.clone().unwrap_or(canonical);
             if existing_ref.is_none()
-                && (document.entries.contains_key(&reference)
+                && (edit.contains(&reference)
                     || candidate_counts.get(&reference).copied().unwrap_or(0) > 0)
             {
                 return Err(ConfigStoreError::Validation(
@@ -1611,19 +1542,7 @@ impl CredentialStore {
                             "notification credential value must not be a mask".to_string(),
                         ));
                     }
-                    let ciphertext = encrypt_credential(value)?;
-                    document.entries.insert(
-                        reference.clone(),
-                        CredentialEntry {
-                            ciphertext,
-                            source: CredentialSource::User,
-                            updated_at: Utc::now(),
-                            key_version: ENCRYPTION_KEY_VERSION,
-                            key_id: None,
-                            migration_generation: None,
-                        },
-                    );
-                    changed = true;
+                    edit.replace(&reference, value)?;
                 } else if !configured {
                     let self_consumers = usize::from(candidate_ref.as_ref() == Some(&reference));
                     let other_consumers = candidate_counts
@@ -1632,7 +1551,7 @@ impl CredentialStore {
                         .unwrap_or(0)
                         .saturating_sub(self_consumers);
                     if other_consumers == 0 {
-                        changed |= document.entries.remove(&reference).is_some();
+                        edit.remove(&reference);
                     }
                 }
             }
@@ -1657,35 +1576,7 @@ impl CredentialStore {
                 config.notifications.bark.configured = configured;
             }
         }
-        validate_document(&document).map_err(ConfigStoreError::Validation)?;
-        ensure_required_entries(
-            &document,
-            &required_refs.iter().cloned().collect::<Vec<_>>(),
-        )?;
-        let revision = if changed {
-            health.revision.checked_add(1).ok_or_else(|| {
-                ConfigStoreError::Validation("configuration revision counter exhausted".to_string())
-            })?
-        } else {
-            health.revision
-        };
-        let bytes = serde_json::to_vec_pretty(&serde_json::json!({
-            "schema_version": CREDENTIAL_SCHEMA_VERSION,
-            "revision": revision,
-            "data": document,
-        }))?;
-        let touched_refs = touched_refs.into_iter().collect::<Vec<_>>();
-        let required_refs = required_refs
-            .into_iter()
-            .filter(|reference| touched_refs.contains(reference))
-            .collect();
-        Ok(Some(PreparedProviderCredentialUpdate {
-            bytes,
-            expected_revision: health.revision,
-            revision,
-            touched_refs,
-            required_refs,
-        }))
+        edit.stage_touched(touched_refs, required_refs).map(Some)
     }
 
     /// Prepare a complete connect metadata replacement plus the explicitly
@@ -1721,15 +1612,9 @@ impl CredentialStore {
         }
 
         let candidate_counts = config_credential_ref_counts(config)?;
-        let (mut document, health) = self.load_document_with_health()?;
-        if health.status == SectionStatus::Degraded {
-            return Err(ConfigStoreError::Validation(
-                "credential document is unavailable for connect update".to_string(),
-            ));
-        }
+        let mut edit = self.edit("credential document is unavailable for connect update")?;
         let mut touched_refs = BTreeSet::new();
         let mut required_refs = BTreeSet::new();
-        let mut changed = false;
 
         // A full-array connect replacement deletes any platform id absent from
         // the candidate. Clear its credentials unless another durable consumer
@@ -1741,7 +1626,7 @@ impl CredentialStore {
             for reference in token_ref.iter().chain(app_secret_ref.iter()) {
                 touched_refs.insert(reference.clone());
                 if candidate_counts.get(reference).copied().unwrap_or(0) == 0 {
-                    changed |= document.entries.remove(reference).is_some();
+                    edit.remove(reference);
                 }
             }
         }
@@ -1810,7 +1695,7 @@ impl CredentialStore {
                     .saturating_sub(self_consumer);
                 if existing_ref.is_none()
                     && intent
-                    && (document.entries.contains_key(&reference) || other_consumers > 0)
+                    && (edit.contains(&reference) || other_consumers > 0)
                 {
                     return Err(ConfigStoreError::Validation(
                         "canonical connect credential reference is already in use".to_string(),
@@ -1829,31 +1714,19 @@ impl CredentialStore {
                                 "connect credential value must not be a mask".to_string(),
                             ));
                         }
-                        let encrypted = encrypt_credential(secret)?;
-                        document.entries.insert(
-                            reference.clone(),
-                            CredentialEntry {
-                                ciphertext: encrypted,
-                                source: CredentialSource::User,
-                                updated_at: Utc::now(),
-                                key_version: ENCRYPTION_KEY_VERSION,
-                                key_id: None,
-                                migration_generation: None,
-                            },
-                        );
-                        changed = true;
+                        edit.replace(&reference, secret)?;
                         *metadata_ref = Some(reference.clone());
                         *configured = true;
                         required_refs.insert(reference);
                     } else {
                         if other_consumers == 0 {
-                            changed |= document.entries.remove(&reference).is_some();
+                            edit.remove(&reference);
                         }
                         *metadata_ref = None;
                         *configured = false;
                     }
                 } else if let Some(existing_ref) = existing_ref {
-                    if !document.entries.contains_key(&existing_ref) {
+                    if !edit.contains(&existing_ref) {
                         return Err(ConfigStoreError::Validation(
                             "configured connect credential is unavailable".to_string(),
                         ));
@@ -1870,35 +1743,7 @@ impl CredentialStore {
             }
         }
 
-        validate_document(&document).map_err(ConfigStoreError::Validation)?;
-        ensure_required_entries(
-            &document,
-            &required_refs.iter().cloned().collect::<Vec<_>>(),
-        )?;
-        let revision = if changed {
-            health.revision.checked_add(1).ok_or_else(|| {
-                ConfigStoreError::Validation("configuration revision counter exhausted".to_string())
-            })?
-        } else {
-            health.revision
-        };
-        let bytes = serde_json::to_vec_pretty(&serde_json::json!({
-            "schema_version": CREDENTIAL_SCHEMA_VERSION,
-            "revision": revision,
-            "data": document,
-        }))?;
-        let touched_refs = touched_refs.into_iter().collect::<Vec<_>>();
-        let required_refs = required_refs
-            .into_iter()
-            .filter(|reference| touched_refs.contains(reference))
-            .collect();
-        Ok(Some(PreparedProviderCredentialUpdate {
-            bytes,
-            expected_revision: health.revision,
-            revision,
-            touched_refs,
-            required_refs,
-        }))
+        edit.stage_touched(touched_refs, required_refs).map(Some)
     }
 
     /// Prepare access-control password/device verifier mutations. Verifiers are
@@ -1930,15 +1775,9 @@ impl CredentialStore {
                 "access-control credential intent is invalid".to_string(),
             ));
         }
-        let (mut document, health) = self.load_document_with_health()?;
-        if health.status == SectionStatus::Degraded {
-            return Err(ConfigStoreError::Validation(
-                "credential document is unavailable for access-control update".to_string(),
-            ));
-        }
+        let mut edit = self.edit("credential document is unavailable for access-control update")?;
         let mut touched_refs = BTreeSet::new();
         let mut required_refs = BTreeSet::new();
-        let mut changed = false;
 
         let password_ref = persisted
             .password
@@ -1960,25 +1799,7 @@ impl CredentialStore {
             match (&access.password_hash, &access.password_salt) {
                 (Some(hash), Some(salt)) => {
                     let encoded = crate::config_crypto::encode_access_verifier(hash, salt)?;
-                    let same = match document.entries.get(&password_ref) {
-                        Some(entry) => entry.validates(|current| current == encoded)?,
-                        None => false,
-                    };
-                    if !same {
-                        let ciphertext = encrypt_credential(&encoded)?;
-                        document.entries.insert(
-                            password_ref.clone(),
-                            CredentialEntry {
-                                ciphertext,
-                                source: CredentialSource::User,
-                                updated_at: Utc::now(),
-                                key_version: ENCRYPTION_KEY_VERSION,
-                                key_id: None,
-                                migration_generation: None,
-                            },
-                        );
-                        changed = true;
-                    }
+                    edit.replace_if_different(&password_ref, &encoded)?;
                     access.password_credential_ref = Some(password_ref.clone());
                     access.password_configured = true;
                     required_refs.insert(password_ref.clone());
@@ -1993,7 +1814,7 @@ impl CredentialStore {
                         .saturating_sub(self_consumers)
                         == 0
                     {
-                        changed |= document.entries.remove(&password_ref).is_some();
+                        edit.remove(&password_ref);
                     }
                     access.password_credential_ref = None;
                     access.password_configured = false;
@@ -2005,7 +1826,7 @@ impl CredentialStore {
                 }
             }
         } else if let Some(reference) = persisted.password.as_ref() {
-            if !document.entries.contains_key(reference) {
+            if !edit.contains(reference) {
                 return Err(ConfigStoreError::Validation(
                     "configured access-control password verifier is unavailable".to_string(),
                 ));
@@ -2028,7 +1849,7 @@ impl CredentialStore {
             let reference = persisted.devices.get(removed_id).expect("known access ref");
             touched_refs.insert(reference.clone());
             if candidate_counts.get(reference).copied().unwrap_or(0) == 0 {
-                changed |= document.entries.remove(reference).is_some();
+                edit.remove(reference);
             }
         }
         for device in &mut access.devices {
@@ -2058,7 +1879,7 @@ impl CredentialStore {
                     ));
                 }
                 if existing.is_none()
-                    && (document.entries.contains_key(&reference)
+                    && (edit.contains(&reference)
                         || candidate_counts.get(&reference).copied().unwrap_or(0) > 0)
                 {
                     return Err(ConfigStoreError::Validation(
@@ -2070,26 +1891,8 @@ impl CredentialStore {
                     &device.token_hash,
                     &device.token_salt,
                 )?;
-                let same = match document.entries.get(&reference) {
-                    Some(entry) => entry.validates(|current| current == encoded)?,
-                    None => false,
-                };
-                if !same {
-                    let ciphertext = encrypt_credential(&encoded)?;
-                    document.entries.insert(
-                        reference.clone(),
-                        CredentialEntry {
-                            ciphertext,
-                            source: CredentialSource::User,
-                            updated_at: Utc::now(),
-                            key_version: ENCRYPTION_KEY_VERSION,
-                            key_id: None,
-                            migration_generation: None,
-                        },
-                    );
-                    changed = true;
-                }
-            } else if !document.entries.contains_key(&reference) {
+                edit.replace_if_different(&reference, &encoded)?;
+            } else if !edit.contains(&reference) {
                 return Err(ConfigStoreError::Validation(
                     "configured access-control device verifier is unavailable".to_string(),
                 ));
@@ -2101,34 +1904,7 @@ impl CredentialStore {
             required_refs.insert(reference);
         }
 
-        validate_document(&document).map_err(ConfigStoreError::Validation)?;
-        ensure_required_entries(
-            &document,
-            &required_refs.iter().cloned().collect::<Vec<_>>(),
-        )?;
-        let revision = if changed {
-            health.revision.checked_add(1).ok_or_else(|| {
-                ConfigStoreError::Validation("configuration revision counter exhausted".to_string())
-            })?
-        } else {
-            health.revision
-        };
-        let bytes = serde_json::to_vec_pretty(&serde_json::json!({
-            "schema_version": CREDENTIAL_SCHEMA_VERSION,
-            "revision": revision,
-            "data": document,
-        }))?;
-        let touched_refs = touched_refs.into_iter().collect::<Vec<_>>();
-        let prepared = PreparedProviderCredentialUpdate {
-            bytes,
-            expected_revision: health.revision,
-            revision,
-            touched_refs: touched_refs.clone(),
-            required_refs: required_refs
-                .into_iter()
-                .filter(|reference| touched_refs.contains(reference))
-                .collect(),
-        };
+        let prepared = edit.stage_touched(touched_refs, required_refs)?;
         if reset_domain {
             config.access_control = None;
         }
@@ -2160,15 +1936,9 @@ impl CredentialStore {
                 "cluster node ids must be nonempty and unique".to_string(),
             ));
         }
-        let (mut document, health) = self.load_document_with_health()?;
-        if health.status == SectionStatus::Degraded {
-            return Err(ConfigStoreError::Validation(
-                "credential document is unavailable for cluster update".to_string(),
-            ));
-        }
+        let mut edit = self.edit("credential document is unavailable for cluster update")?;
         let mut touched_refs = BTreeSet::new();
         let mut required_refs = BTreeSet::new();
-        let mut changed = false;
 
         for (node_id, intents) in node_intents {
             let password_ref = crate::cluster_password_credential_ref(node_id)?;
@@ -2357,7 +2127,7 @@ impl CredentialStore {
                 let reference = existing.clone().unwrap_or(canonical);
                 match action {
                     crate::ClusterCredentialAction::Keep => {
-                        if !was_configured || !document.entries.contains_key(&reference) {
+                        if !was_configured || !edit.contains(&reference) {
                             return Err(ConfigStoreError::Validation(
                                 "configured cluster credential is unavailable".to_string(),
                             ));
@@ -2368,31 +2138,13 @@ impl CredentialStore {
                         *configured_slot = true;
                     }
                     crate::ClusterCredentialAction::Replace(value) => {
-                        if existing.is_none() && document.entries.contains_key(&reference) {
+                        if existing.is_none() && edit.contains(&reference) {
                             return Err(ConfigStoreError::Validation(
                                 "canonical cluster credential reference is already in use"
                                     .to_string(),
                             ));
                         }
-                        let same_value = match document.entries.get(&reference) {
-                            Some(entry) => entry.validates(|current| current == value)?,
-                            None => false,
-                        };
-                        if !same_value {
-                            let ciphertext = encrypt_credential(&value)?;
-                            document.entries.insert(
-                                reference.clone(),
-                                CredentialEntry {
-                                    ciphertext,
-                                    source: CredentialSource::User,
-                                    updated_at: Utc::now(),
-                                    key_version: ENCRYPTION_KEY_VERSION,
-                                    key_id: None,
-                                    migration_generation: None,
-                                },
-                            );
-                            changed = true;
-                        }
+                        edit.replace_if_different(&reference, &value)?;
                         touched_refs.insert(reference.clone());
                         required_refs.insert(reference.clone());
                         *reference_slot = Some(reference);
@@ -2401,7 +2153,7 @@ impl CredentialStore {
                     crate::ClusterCredentialAction::Clear => {
                         if let Some(reference) = existing {
                             touched_refs.insert(reference.clone());
-                            changed |= document.entries.remove(&reference).is_some();
+                            edit.remove(&reference);
                         }
                     }
                 }
@@ -2434,30 +2186,11 @@ impl CredentialStore {
             }
         }
 
-        validate_document(&document).map_err(ConfigStoreError::Validation)?;
-        ensure_required_entries(
-            &document,
-            &required_refs.iter().cloned().collect::<Vec<_>>(),
-        )?;
-        let revision = if changed {
-            health.revision.checked_add(1).ok_or_else(|| {
-                ConfigStoreError::Validation("configuration revision counter exhausted".to_string())
-            })?
-        } else {
-            health.revision
-        };
-        let bytes = serde_json::to_vec_pretty(&serde_json::json!({
-            "schema_version": CREDENTIAL_SCHEMA_VERSION,
-            "revision": revision,
-            "data": document,
-        }))?;
-        Ok(Some(PreparedProviderCredentialUpdate {
-            bytes,
-            expected_revision: health.revision,
-            revision,
-            touched_refs: touched_refs.into_iter().collect(),
-            required_refs: required_refs.into_iter().collect(),
-        }))
+        edit.stage(
+            touched_refs.into_iter().collect(),
+            required_refs.into_iter().collect(),
+        )
+        .map(Some)
     }
 
     pub fn resolve(
@@ -2660,18 +2393,8 @@ impl CredentialStore {
             changed = true;
         }
         validate_document(&document).map_err(ConfigStoreError::Validation)?;
-        let revision = if changed {
-            health.revision.checked_add(1).ok_or_else(|| {
-                ConfigStoreError::Validation("configuration revision counter exhausted".to_string())
-            })?
-        } else {
-            health.revision
-        };
-        let bytes = serde_json::to_vec_pretty(&serde_json::json!({
-            "schema_version": CREDENTIAL_SCHEMA_VERSION,
-            "revision": revision,
-            "data": document,
-        }))?;
+        let revision = candidate_revision(health.revision, changed)?;
+        let bytes = document.envelope_bytes(revision)?;
         Ok(PreparedCredentialMigration { bytes, added })
     }
 
@@ -3301,6 +3024,142 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
     use tempfile::TempDir;
+
+    #[test]
+    fn staged_reset_keeps_noop_bytes_and_rejects_revision_overflow_before_writing() {
+        let dir = TempDir::new().unwrap();
+        let store = CredentialStore::open(dir.path());
+        let missing = CredentialRef::parse("unused").unwrap();
+        let file = credentials_path(dir.path());
+        let document = serde_json::json!({
+            "schema_version": CREDENTIAL_SCHEMA_VERSION,
+            "revision": u64::MAX,
+            "data": { "entries": {} }
+        });
+        let original = serde_json::to_vec_pretty(&document).unwrap();
+        std::fs::write(&file, &original).unwrap();
+        let config = crate::Config::default();
+        let candidate = store
+            .prepare_clear_owned_references(&config, &BTreeSet::from([missing.clone()]))
+            .unwrap();
+        assert_eq!(candidate.expected_revision, u64::MAX);
+        assert_eq!(candidate.revision, u64::MAX);
+        assert_eq!(candidate.bytes, original);
+        assert_eq!(candidate.touched_refs, vec![missing.clone()]);
+        assert!(candidate.required_refs.is_empty());
+
+        let _key = crate::encryption::set_test_encryption_key([0x37; 32]);
+        let mut config = config;
+        config.notifications.ntfy.token = Some("local-test-token".into());
+        let result = store.prepare_notification_intents(
+            &mut config,
+            &BTreeSet::from(["ntfy".into()]),
+            &BTreeMap::new(),
+            false,
+        );
+        assert!(
+            matches!(result, Err(ConfigStoreError::Validation(ref message)) if message == "configuration revision counter exhausted")
+        );
+        assert_eq!(std::fs::read(file).unwrap(), original);
+    }
+
+    #[test]
+    fn notification_staging_validates_untouched_consumers_before_narrowing_the_receipt() {
+        let _key = crate::encryption::set_test_encryption_key([0x43; 32]);
+        let dir = TempDir::new().unwrap();
+        let store = CredentialStore::open(dir.path());
+        let kept = CredentialRef::parse("shared.ntfy.token").unwrap();
+        let persisted = BTreeMap::from([("ntfy".into(), kept.clone())]);
+        let intents = BTreeSet::from(["bark".into()]);
+        let mut config = crate::Config::default();
+        config.notifications.ntfy.credential_ref = Some(kept.clone());
+        config.notifications.ntfy.configured = true;
+        config.notifications.bark.device_key = Some("test-notification-key".into());
+
+        let result =
+            store.prepare_notification_intents(&mut config.clone(), &intents, &persisted, false);
+        assert!(
+            matches!(result, Err(ConfigStoreError::Validation(ref message)) if message == "provider transaction credential is unavailable")
+        );
+
+        let (revision, _) = store
+            .replace(
+                kept.clone(),
+                "retained-test-token",
+                CredentialSource::User,
+                0,
+            )
+            .unwrap();
+        let original = std::fs::read(credentials_path(dir.path())).unwrap();
+        let candidate = store
+            .prepare_notification_intents(&mut config, &intents, &persisted, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(candidate.expected_revision, revision);
+        assert_eq!(candidate.revision, revision + 1);
+        assert_eq!(
+            candidate.touched_refs,
+            vec![config.notifications.bark.credential_ref.clone().unwrap()]
+        );
+        assert_eq!(candidate.required_refs, candidate.touched_refs);
+        let staged: Value = serde_json::from_slice(&candidate.bytes).unwrap();
+        let prior: Value = serde_json::from_slice(&original).unwrap();
+        assert!(staged["data"]["entries"][kept.as_str()].is_object());
+        assert_eq!(
+            staged["data"]["entries"][kept.as_str()],
+            prior["data"]["entries"][kept.as_str()]
+        );
+        assert_eq!(
+            std::fs::read(credentials_path(dir.path())).unwrap(),
+            original
+        );
+    }
+
+    #[test]
+    fn owned_reset_only_removes_references_without_a_surviving_consumer() {
+        let _key = crate::encryption::set_test_encryption_key([0x58; 32]);
+        let dir = TempDir::new().unwrap();
+        let store = CredentialStore::open(dir.path());
+        let kept = CredentialRef::parse("retained.in.config").unwrap();
+        let removed = CredentialRef::parse("removed.from.config").unwrap();
+        let (revision, _) = store
+            .replace(
+                kept.clone(),
+                "retained-test-token",
+                CredentialSource::User,
+                0,
+            )
+            .unwrap();
+        let (revision, _) = store
+            .replace(
+                removed.clone(),
+                "removed-test-token",
+                CredentialSource::User,
+                revision,
+            )
+            .unwrap();
+        let mut config = crate::Config::default();
+        config.notifications.ntfy.credential_ref = Some(kept.clone());
+        config.notifications.ntfy.configured = true;
+        let original = std::fs::read(credentials_path(dir.path())).unwrap();
+        let candidate = store
+            .prepare_clear_owned_references(
+                &config,
+                &BTreeSet::from([kept.clone(), removed.clone()]),
+            )
+            .unwrap();
+        assert_eq!(candidate.expected_revision, revision);
+        assert_eq!(candidate.revision, revision + 1);
+        assert_eq!(candidate.required_refs, vec![kept.clone()]);
+        let staged: Value = serde_json::from_slice(&candidate.bytes).unwrap();
+        let entries = staged["data"]["entries"].as_object().unwrap();
+        assert!(entries.contains_key(kept.as_str()));
+        assert!(!entries.contains_key(removed.as_str()));
+        assert_eq!(
+            std::fs::read(credentials_path(dir.path())).unwrap(),
+            original
+        );
+    }
 
     #[test]
     fn pure_migration_snapshot_matches_primary_and_backup_authority_matrix() {
