@@ -105,9 +105,8 @@ impl App {
                 existing.error = None;
                 belongs_to_current_generation
             } else {
-                let turn_id = self.chat.ensure_current_turn_id();
-                self.chat
-                    .register_block(subagent_block_id(&turn_id, &child_session_id));
+                let id = subagent_block_id(self.chat.ensure_current_turn_id(), &child_session_id);
+                self.chat.register_block(id);
                 self.chat.sub_agents.push(SubAgentDisplay {
                     child_session_id: child_session_id.clone(),
                     title,
@@ -189,9 +188,8 @@ impl App {
             sa.status = status;
             sa.error = error;
         } else {
-            let turn_id = self.chat.ensure_current_turn_id();
-            self.chat
-                .register_block(subagent_block_id(&turn_id, &child_session_id));
+            let id = subagent_block_id(self.chat.ensure_current_turn_id(), &child_session_id);
+            self.chat.register_block(id);
             self.chat.sub_agents.push(SubAgentDisplay {
                 child_session_id,
                 title: None,

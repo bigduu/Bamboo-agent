@@ -149,6 +149,10 @@ pub struct ToolCallDisplay {
 }
 
 impl ToolCallDisplay {
+    fn is_terminal(&self) -> bool {
+        matches!(self.phase.as_str(), "complete" | "error")
+    }
+
     pub(crate) fn display_output(&self) -> &str {
         if self.phase == "complete" {
             self.result
@@ -727,18 +731,18 @@ impl ChatState {
         chat
     }
 
-    fn allocate_ui_id(&mut self, kind: &str) -> String {
-        self.next_ui_id = self.next_ui_id.wrapping_add(1);
-        format!("live:{kind}:{}", self.next_ui_id)
+    fn next_id(counter: &mut u64, kind: &str) -> String {
+        *counter = counter.wrapping_add(1);
+        format!("live:{kind}:{counter}")
     }
 
-    fn ensure_current_turn_id(&mut self) -> String {
-        if let Some(id) = &self.current_turn_id {
-            return id.clone();
-        }
-        let id = self.allocate_ui_id("assistant");
-        self.current_turn_id = Some(id.clone());
-        id
+    fn allocate_ui_id(&mut self, kind: &str) -> String {
+        Self::next_id(&mut self.next_ui_id, kind)
+    }
+
+    fn ensure_current_turn_id(&mut self) -> &str {
+        self.current_turn_id
+            .get_or_insert_with(|| Self::next_id(&mut self.next_ui_id, "assistant"))
     }
 
     fn register_block(&mut self, id: String) {
@@ -846,7 +850,7 @@ impl ChatState {
                 message
                     .tool_calls
                     .iter()
-                    .filter(|tool| !matches!(tool.phase.as_str(), "complete" | "error"))
+                    .filter(|tool| !tool.is_terminal())
                     .map(|tool| tool.id.clone())
             })
             .collect();
@@ -867,13 +871,8 @@ impl ChatState {
             .flat_map(|message| message.tool_calls.iter())
             .filter(|tool| tool.phase != "error")
             .filter_map(|tool| {
-                historical_child_start_intent(tool).map(|intent| {
-                    (
-                        tool.id.clone(),
-                        intent,
-                        !matches!(tool.phase.as_str(), "complete" | "error"),
-                    )
-                })
+                historical_child_start_intent(tool)
+                    .map(|intent| (tool.id.clone(), intent, !tool.is_terminal()))
             })
             .collect::<Vec<_>>();
         // Only an unfinished call can still own an unseen Start. Completed
@@ -4574,7 +4573,6 @@ struct TerminalToolDisplay {
     activity_name: String,
     private_download: bool,
     unresolved_browser: bool,
-    typed_known: bool,
 }
 
 pub struct App {
@@ -10036,7 +10034,17 @@ impl App {
             .filter(|name| *name != "unknown")
     }
 
-    fn terminal_tool_display(&mut self, tool_call_id: &str) -> TerminalToolDisplay {
+    fn terminal_tool_display(&mut self, tool_call_id: &str) -> Option<TerminalToolDisplay> {
+        if self.chat.run_status.phase.is_terminal()
+            && !self
+                .chat
+                .run_status
+                .tools
+                .iter()
+                .any(|tool| tool.id == tool_call_id)
+        {
+            return None;
+        }
         let activity_name = self
             .terminal_tool_name(tool_call_id)
             .unwrap_or(tool_call_id)
@@ -10051,17 +10059,11 @@ impl App {
                 ))
             })
             .unwrap_or_default();
-        TerminalToolDisplay {
+        Some(TerminalToolDisplay {
             private_download,
             unresolved_browser: is_browser_display_tool_name(&activity_name) && !action_known,
-            typed_known: self
-                .chat
-                .run_status
-                .tools
-                .iter()
-                .any(|tool| tool.id == tool_call_id),
             activity_name,
-        }
+        })
     }
 
     fn retire_terminal_tool(&mut self, tool_call_id: &str) {
@@ -10078,9 +10080,7 @@ impl App {
         include_terminal_current: bool,
     ) -> Option<&mut ToolCallDisplay> {
         if let Some(index) = self.chat.current_tool_calls.iter().position(|tool| {
-            tool.id == tool_call_id
-                && (include_terminal_current
-                    || !matches!(tool.phase.as_str(), "complete" | "error"))
+            tool.id == tool_call_id && (include_terminal_current || !tool.is_terminal())
         }) {
             return self.chat.current_tool_calls.get_mut(index);
         }
@@ -10088,9 +10088,10 @@ impl App {
             return None;
         }
         self.chat.messages.iter_mut().rev().find_map(|message| {
-            message.tool_calls.iter_mut().find(|tool| {
-                tool.id == tool_call_id && !matches!(tool.phase.as_str(), "complete" | "error")
-            })
+            message
+                .tool_calls
+                .iter_mut()
+                .find(|tool| tool.id == tool_call_id && !tool.is_terminal())
         })
     }
 
@@ -10459,16 +10460,7 @@ impl App {
             return Ok(());
         }
         match event {
-            AgentEvent::Token { content } => {
-                if self.chat.run_status.phase.is_terminal() {
-                    return Ok(());
-                }
-                self.chat.run_status.mark_running();
-                self.begin_next_model_round_after_tools();
-                self.chat.ensure_current_turn_id();
-                self.chat.current_response.push_str(&content);
-                self.chat.note_update();
-            }
+            AgentEvent::Token { content } => self.on_model_token(&content, false),
             AgentEvent::ExecutionStarted {
                 run_id,
                 session_id,
@@ -10495,17 +10487,7 @@ impl App {
                     tree.apply_runner_progress(&session_id, round_count);
                 }
             }
-            AgentEvent::ReasoningToken { content } => {
-                if self.chat.run_status.phase.is_terminal() {
-                    return Ok(());
-                }
-                self.chat.run_status.mark_running();
-                self.begin_next_model_round_after_tools();
-                let turn_id = self.chat.ensure_current_turn_id();
-                self.chat.register_block(format!("{turn_id}:reasoning"));
-                self.chat.current_reasoning.push_str(&content);
-                self.chat.note_update();
-            }
+            AgentEvent::ReasoningToken { content } => self.on_model_token(&content, true),
             AgentEvent::ToolStart {
                 tool_call_id,
                 tool_name,
@@ -10514,11 +10496,11 @@ impl App {
             AgentEvent::ToolComplete {
                 tool_call_id,
                 result,
-            } => self.on_tool_complete(tool_call_id, result),
+            } => self.on_tool_end(tool_call_id, Ok(result)),
             AgentEvent::ToolError {
                 tool_call_id,
                 error,
-            } => self.on_tool_error(tool_call_id, error),
+            } => self.on_tool_end(tool_call_id, Err(error)),
             AgentEvent::ToolLifecycle {
                 tool_call_id,
                 tool_name,
@@ -11354,7 +11336,7 @@ impl App {
             self.chat
                 .current_tool_calls
                 .iter()
-                .filter(|tool| !matches!(tool.phase.as_str(), "complete" | "error"))
+                .filter(|tool| !tool.is_terminal())
                 .map(|tool| tool.id.clone()),
         );
         self.chat.replay_child_ids.extend(
@@ -11369,7 +11351,11 @@ impl App {
             || !self.chat.sub_agents.is_empty()
             || self.chat.current_terminal_status.is_some()
         {
-            let id = self.chat.ensure_current_turn_id();
+            let id = self
+                .chat
+                .current_turn_id
+                .take()
+                .unwrap_or_else(|| self.chat.allocate_ui_id("assistant"));
             self.chat.messages.push(ChatMessage {
                 id,
                 role: MessageRole::Assistant,
@@ -11438,7 +11424,7 @@ impl App {
         self.status_message = "Stopping...".to_string();
         let client = self.client.clone();
         let stream_epoch = self.sse_epoch;
-        let turn_id = self.chat.ensure_current_turn_id();
+        let turn_id = self.chat.ensure_current_turn_id().to_owned();
         self.chat.stop_requested_turn_id = Some(turn_id.clone());
         tokio::spawn(async move {
             let r = client

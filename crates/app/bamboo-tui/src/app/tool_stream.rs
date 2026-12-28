@@ -47,15 +47,12 @@ impl App {
             } else {
                 tool.stream_output.push_str(&buffered_tokens);
             }
-            if tool.phase != "complete" && tool.phase != "error" {
+            if !tool.is_terminal() {
                 tool.phase = "running".to_string();
             }
         } else {
             self.begin_next_round_after_tools();
-            let turn_id = self.chat.ensure_current_turn_id();
-            self.chat
-                .register_block(tool_block_id(&turn_id, &tool_call_id));
-            self.chat.current_tool_calls.push(ToolCallDisplay {
+            self.chat.push_tool(ToolCallDisplay {
                 id: tool_call_id,
                 tool_name: display_tool_name,
                 arguments,
@@ -70,164 +67,6 @@ impl App {
             });
         }
         self.chat.note_update();
-    }
-
-    pub(super) fn on_tool_complete(&mut self, tool_call_id: String, result: ToolResult) {
-        self.chat.unclassified_tool_tokens.remove(&tool_call_id);
-        let success = result.success;
-        let TerminalToolDisplay {
-            activity_name,
-            private_download,
-            unresolved_browser,
-            typed_known,
-        } = self.terminal_tool_display(&tool_call_id);
-        let result = if private_download {
-            browser_download_result_for_display(&result.result, success)
-        } else if unresolved_browser {
-            if success {
-                "Browser result unavailable".to_string()
-            } else {
-                "Browser action failed".to_string()
-            }
-        } else if !success && is_browser_eval_tool_name(&activity_name) {
-            "Browser page JavaScript failed".to_string()
-        } else if !success && activity_name == tool_call_id {
-            match tool_complete_result_for_display(&activity_name, &result.result, true).as_str() {
-                "Browser options selected" | "Browser result unavailable" => {
-                    "Browser result unavailable".to_string()
-                }
-                "Tool awaiting permission approval" => {
-                    "Tool awaiting permission approval".to_string()
-                }
-                _ => "Tool failed".to_string(),
-            }
-        } else {
-            tool_complete_result_for_display(
-                &activity_name,
-                &result.result,
-                activity_name == tool_call_id,
-            )
-        };
-        if self.chat.run_status.phase.is_terminal() && !typed_known {
-            return;
-        }
-        if self
-            .chat
-            .run_status
-            .tool_finished(tool_call_id.clone(), success, Some(result.clone()))
-        {
-            self.record_activity(
-                ActivityKind::Tool,
-                if success {
-                    NoticeLevel::Info
-                } else {
-                    NoticeLevel::Error
-                },
-                if success {
-                    format!("Tool {activity_name} [{tool_call_id}] completed")
-                } else {
-                    format!("Tool {activity_name} [{tool_call_id}] failed: {result}")
-                },
-            );
-        }
-        match self.find_tool_mut(&tool_call_id, true) {
-            Some(tc) => {
-                if matches!(tc.phase.as_str(), "complete" | "error") {
-                    // A lifecycle error has already projected its
-                    // diagnostic. The next terminal event may also
-                    // reuse an old provider ID, so never copy its
-                    // new payload into a terminal card.
-                } else if success {
-                    tc.result = Some(result);
-                    tc.error = None;
-                    tc.phase = "complete".to_string();
-                } else {
-                    tc.result = None;
-                    tc.error = Some(result);
-                    tc.phase = "error".to_string();
-                }
-            }
-            None => {
-                // No matching ToolStart (dropped/out-of-order) — surface it
-                // defensively instead of silently losing the result.
-                let (stored_result, stored_error, phase) = if success {
-                    (Some(result), None, "complete")
-                } else {
-                    (None, Some(result), "error")
-                };
-                let turn_id = self.chat.ensure_current_turn_id();
-                self.chat.current_tool_calls.push(ToolCallDisplay {
-                    id: tool_call_id.clone(),
-                    tool_name: "unknown".to_string(),
-                    arguments: String::new(),
-                    result: stored_result,
-                    stream_output: String::new(),
-                    error: stored_error,
-                    phase: phase.to_string(),
-                });
-                self.chat
-                    .register_block(tool_block_id(&turn_id, &tool_call_id));
-            }
-        }
-        self.retire_terminal_tool(&tool_call_id);
-    }
-
-    pub(super) fn on_tool_error(&mut self, tool_call_id: String, error: String) {
-        self.chat.unclassified_tool_tokens.remove(&tool_call_id);
-        let TerminalToolDisplay {
-            activity_name,
-            private_download,
-            unresolved_browser,
-            typed_known,
-        } = self.terminal_tool_display(&tool_call_id);
-        if self.chat.run_status.phase.is_terminal() && !typed_known {
-            return;
-        }
-        let error = if private_download {
-            "Browser download failed".to_string()
-        } else if unresolved_browser {
-            "Browser action failed".to_string()
-        } else if is_browser_eval_tool_name(&activity_name) {
-            "Browser page JavaScript failed".to_string()
-        } else if activity_name == tool_call_id {
-            "Tool failed".to_string()
-        } else {
-            error
-        };
-        if self
-            .chat
-            .run_status
-            .tool_finished(tool_call_id.clone(), false, Some(error.clone()))
-        {
-            self.record_activity(
-                ActivityKind::Tool,
-                NoticeLevel::Error,
-                format!("Tool {activity_name} [{tool_call_id}] failed: {error}"),
-            );
-        }
-        match self.find_tool_mut(&tool_call_id, true) {
-            Some(tc) => {
-                if !matches!(tc.phase.as_str(), "complete" | "error") {
-                    tc.error = Some(error);
-                    tc.phase = "error".to_string();
-                }
-            }
-            None => {
-                let turn_id = self.chat.ensure_current_turn_id();
-                self.chat.current_tool_calls.push(ToolCallDisplay {
-                    id: tool_call_id.clone(),
-                    tool_name: "unknown".to_string(),
-                    arguments: String::new(),
-                    result: None,
-                    stream_output: String::new(),
-                    error: Some(error),
-                    phase: "error".to_string(),
-                });
-                self.chat
-                    .register_block(tool_block_id(&turn_id, &tool_call_id));
-            }
-        }
-        self.retire_terminal_tool(&tool_call_id);
     }
 
     pub(super) fn on_tool_token(&mut self, tool_call_id: String, content: String) {
@@ -275,9 +114,8 @@ impl App {
         }
         if self.find_tool_mut(&tool_call_id, false).is_none() {
             self.begin_next_round_after_tools();
-            let turn_id = self.chat.ensure_current_turn_id();
-            self.chat.current_tool_calls.push(ToolCallDisplay {
-                id: tool_call_id.clone(),
+            self.chat.push_tool(ToolCallDisplay {
+                id: tool_call_id,
                 tool_name: known_name.unwrap_or_else(|| "unknown".to_string()),
                 arguments: String::new(),
                 result: None,
@@ -289,9 +127,122 @@ impl App {
                 error: None,
                 phase: "streaming".to_string(),
             });
-            self.chat
-                .register_block(tool_block_id(&turn_id, &tool_call_id));
         }
         self.chat.note_update();
+    }
+}
+
+impl ChatState {
+    fn push_tool(&mut self, tool: ToolCallDisplay) {
+        let block_id = tool_block_id(self.ensure_current_turn_id(), &tool.id);
+        self.register_block(block_id);
+        self.current_tool_calls.push(tool);
+    }
+}
+
+impl TerminalToolDisplay {
+    fn result_text(&self, id: &str, result: ToolResult) -> String {
+        let name = self.activity_name.as_str();
+        if self.private_download {
+            browser_download_result_for_display(&result.result, result.success)
+        } else if self.unresolved_browser {
+            if result.success {
+                "Browser result unavailable".into()
+            } else {
+                "Browser action failed".into()
+            }
+        } else if !result.success && is_browser_eval_tool_name(name) {
+            "Browser page JavaScript failed".into()
+        } else if !result.success && name == id {
+            match tool_complete_result_for_display(name, &result.result, true).as_str() {
+                "Browser options selected" | "Browser result unavailable" => {
+                    "Browser result unavailable".into()
+                }
+                "Tool awaiting permission approval" => "Tool awaiting permission approval".into(),
+                _ => "Tool failed".into(),
+            }
+        } else {
+            tool_complete_result_for_display(name, &result.result, name == id)
+        }
+    }
+    fn error_text(&self, id: &str, error: String) -> String {
+        if self.private_download {
+            "Browser download failed".into()
+        } else if self.unresolved_browser {
+            "Browser action failed".into()
+        } else if is_browser_eval_tool_name(&self.activity_name) {
+            "Browser page JavaScript failed".into()
+        } else if self.activity_name == id {
+            "Tool failed".into()
+        } else {
+            error
+        }
+    }
+}
+
+impl App {
+    /// A failed ToolComplete replaces any provisional summary. ToolError
+    /// supplies a diagnostic alongside the summary the UI already has.
+    pub(super) fn on_tool_end(&mut self, id: String, outcome: Result<ToolResult, String>) {
+        self.chat.unclassified_tool_tokens.remove(&id);
+        let Some(display) = self.terminal_tool_display(&id) else {
+            return;
+        };
+        let succeeded = outcome.as_ref().is_ok_and(|r| r.success);
+        let completed = outcome.is_ok();
+        let text = match outcome {
+            Ok(result) => display.result_text(&id, result),
+            Err(error) => display.error_text(&id, error),
+        };
+        if self
+            .chat
+            .run_status
+            .tool_finished(id.clone(), succeeded, Some(text.clone()))
+        {
+            let name = display.activity_name;
+            let (level, message) = if succeeded {
+                (NoticeLevel::Info, format!("Tool {name} [{id}] completed"))
+            } else {
+                (
+                    NoticeLevel::Error,
+                    format!("Tool {name} [{id}] failed: {text}"),
+                )
+            };
+            self.record_activity(ActivityKind::Tool, level, message);
+        }
+        let phase = if succeeded { "complete" } else { "error" };
+        if let Some(tool) = self.find_tool_mut(&id, true) {
+            // A lifecycle diagnostic or a reused provider id can arrive after
+            // a terminal card. Never attach the next payload to that card.
+            if !tool.is_terminal() {
+                if succeeded {
+                    tool.result = Some(text);
+                    tool.error = None;
+                } else {
+                    if completed {
+                        tool.result = None;
+                    }
+                    tool.error = Some(text);
+                }
+                tool.phase = phase.to_owned();
+            }
+        } else {
+            // Out-of-order completion without a corresponding ToolStart.
+            let (result, error) = if succeeded {
+                (Some(text), None)
+            } else {
+                (None, Some(text))
+            };
+            self.chat.push_tool(ToolCallDisplay {
+                id: id.clone(),
+                tool_name: "unknown".into(),
+                arguments: String::new(),
+                result,
+                error,
+                stream_output: String::new(),
+                phase: phase.into(),
+            });
+        }
+        self.retire_terminal_tool(&id);
     }
 }

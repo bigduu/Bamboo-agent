@@ -1,6 +1,23 @@
 use super::*;
 
 impl App {
+    pub(super) fn on_model_token(&mut self, content: &str, reasoning: bool) {
+        if self.chat.run_status.phase.is_terminal() {
+            return;
+        }
+        self.chat.run_status.mark_running();
+        self.begin_next_model_round_after_tools();
+        let turn_id = self.chat.ensure_current_turn_id();
+        if reasoning {
+            let id = format!("{turn_id}:reasoning");
+            self.chat.register_block(id);
+            self.chat.current_reasoning.push_str(content);
+        } else {
+            self.chat.current_response.push_str(content);
+        }
+        self.chat.note_update();
+    }
+
     pub(super) fn on_execution_started(
         &mut self,
         run_id: String,
