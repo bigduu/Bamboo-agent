@@ -73,21 +73,80 @@ fn followup(session: &Value, message: &str) -> Value {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreviousActivity {
+    ScanWithReceipt,
+    IdleScan,
+    IdleGoal,
+}
+
+async fn queue_manager_report(
+    state: &AppState,
+    binding: &bamboo_domain::ProjectManagerBinding,
+) -> u64 {
+    use bamboo_domain::{
+        SessionMessageBody, SessionMessageContent, SessionMessageEnvelope, SessionMessageId,
+        SessionMessageKind, SessionMessageSource, SessionRuntimeInstruction,
+    };
+    let manager = binding.session_id.to_string();
+    state
+        .session_inbox
+        .trigger_runtime_for_target(
+            &SessionMessageEnvelope {
+                id: SessionMessageId::stable("project_scan_dispatched_v1", &json!(manager)),
+                target_session_id: manager,
+                source: SessionMessageSource::Runtime {
+                    subsystem: "project_scan".into(),
+                },
+                kind: SessionMessageKind::RuntimeInstruction,
+                body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
+                    instruction: "project_scan_dispatched_v1".into(),
+                    content: Some(SessionMessageContent::text(
+                        "Prior project dispatch report.",
+                    )),
+                    data: None,
+                    provider_message: None,
+                }),
+                created_at: chrono::Utc::now(),
+                thread_id: None,
+                in_reply_to: None,
+                attempt: None,
+                correlation_id: None,
+            },
+            binding.created_at,
+        )
+        .await
+        .unwrap()
+        .generation
+}
+
 #[actix_web::test]
 async fn restarting_a_scan_does_not_release_an_existing_manager_inbox() {
-    use bamboo_domain::{
-        SessionActivationPort, SessionMessageBody, SessionMessageContent, SessionMessageEnvelope,
-        SessionMessageId, SessionMessageKind, SessionMessageSource, SessionRuntimeInstruction,
-    };
+    Box::pin(verify_manager_hold(PreviousActivity::ScanWithReceipt)).await;
+}
+
+#[actix_web::test]
+async fn an_idle_manager_with_prior_scan_holds_new_inbox_after_reading_goals() {
+    Box::pin(verify_manager_hold(PreviousActivity::IdleScan)).await;
+}
+
+#[actix_web::test]
+async fn an_idle_manager_with_prior_goal_holds_new_inbox_without_a_scan() {
+    Box::pin(verify_manager_hold(PreviousActivity::IdleGoal)).await;
+}
+
+async fn verify_manager_hold(previous: PreviousActivity) {
+    use bamboo_domain::SessionActivationPort;
+    let scan_enabled = previous != PreviousActivity::IdleGoal;
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path().canonicalize().unwrap();
     let (requests, mut received) = mpsc::unbounded_channel();
     let provider = Arc::new(LocalProvider {
         requests,
         calls: AtomicUsize::new(0),
-        max_requests: 2,
+        max_requests: if scan_enabled { 2 } else { 3 },
     });
-    let (project, manager, generation) = {
+    let (project, binding, prior_receipt, other) = {
         let state = web::Data::new(Box::pin(host(&root, provider.clone())).await);
         let app = test::init_service(
             App::new()
@@ -100,52 +159,73 @@ async fn restarting_a_scan_does_not_release_an_existing_manager_inbox() {
             .create("Old manager receipt", None)
             .unwrap()
             .id;
+        let other = state.project_store.create("Idle project", None).unwrap().id;
         owner_post!(
             app,
-            &format!("/api/v1/projects/{project}/scan"),
-            &json!({"action":"enable"}),
+            &format!("/api/v1/projects/{other}/manager"),
+            &json!({}),
             StatusCode::OK
         );
+        if scan_enabled {
+            owner_post!(
+                app,
+                &format!("/api/v1/projects/{project}/scan"),
+                &json!({"action":"enable"}),
+                StatusCode::OK
+            );
+        } else {
+            let route = format!("/api/v1/projects/{project}/goals");
+            let initial = read_goals!(app, &route);
+            owner_post!(
+                app,
+                &format!("{route}/actions"),
+                &json!({"action":"start","expected_revision":initial["revision"],
+                    "objective":"Track delivery","acceptance":"Owner checks the release","language":"en"}),
+                StatusCode::OK
+            );
+            // Complete one real private check. Its cooldown keeps the next
+            // model turn attributable to the new Inbox receipt alone.
+            let check = next(&mut received).await;
+            assert!(check.tools.is_empty());
+            check
+                .reply
+                .send(LLMChunk::Token(
+                    json!({
+                        "action":"progress","progress":"Review pending","next_minutes":30,
+                        "next_reason":"Check delivery"
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            tokio::time::timeout(WAIT, async {
+                loop {
+                    let goal = read_goals!(app, &route);
+                    assert_eq!(goal["goal"]["status"], "active", "{goal}");
+                    if goal["goal"]["progress"] == "Review pending" {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            })
+            .await
+            .expect("the active goal recorded its private check");
+        }
         let binding = state
             .project_store
             .get(&project)
             .unwrap()
             .project_manager
             .unwrap();
-        let manager = binding.session_id.to_string();
         state.shutdown().await;
-        // Model a crash after the runtime receipt became durable but before
-        // the router learned about it. No foreground send is involved.
-        let receipt = state
-            .session_inbox
-            .trigger_runtime_for_target(
-                &SessionMessageEnvelope {
-                    id: SessionMessageId::stable("project_scan_dispatched_v1", &json!(manager)),
-                    target_session_id: manager.clone(),
-                    source: SessionMessageSource::Runtime {
-                        subsystem: "project_scan".into(),
-                    },
-                    kind: SessionMessageKind::RuntimeInstruction,
-                    body: SessionMessageBody::RuntimeInstruction(SessionRuntimeInstruction {
-                        instruction: "project_scan_dispatched_v1".into(),
-                        content: Some(SessionMessageContent::text(
-                            "Prior project dispatch report.",
-                        )),
-                        data: None,
-                        provider_message: None,
-                    }),
-                    created_at: chrono::Utc::now(),
-                    thread_id: None,
-                    in_reply_to: None,
-                    attempt: None,
-                    correlation_id: None,
-                },
-                binding.created_at,
-            )
-            .await
-            .unwrap();
-        (project, manager, receipt.generation)
+        let prior_receipt = if previous == PreviousActivity::ScanWithReceipt {
+            // A crash after durable admission but before router activation.
+            Some(queue_manager_report(&state, &binding).await)
+        } else {
+            None
+        };
+        (project, binding, prior_receipt, other)
     };
+    let manager = binding.session_id.to_string();
     let state = web::Data::new(Box::pin(host(&root, provider)).await);
     let app = test::init_service(
         App::new()
@@ -154,18 +234,35 @@ async fn restarting_a_scan_does_not_release_an_existing_manager_inbox() {
     )
     .await;
     let route = format!("/api/v1/projects/{project}/goals");
+    let ordinary = read_goals!(app, &format!("/api/v1/projects/{other}/goals"));
+    assert_eq!(ordinary["activity"]["paused"], false, "{ordinary}");
+    if prior_receipt.is_none() {
+        assert_eq!(
+            state.session_inbox.inspect(&manager).await.unwrap().pending,
+            0
+        );
+    }
     let old = read_goals!(app, &route);
-    assert_eq!(old["activity"]["scan_enabled"], true);
+    assert_eq!(old["activity"]["scan_enabled"], scan_enabled);
+    assert_eq!(old["activity"]["paused"], true);
     assert_eq!(old["activity"]["needs_resume"], true);
-    let scan = owner_post!(
-        app,
-        &format!("/api/v1/projects/{project}/scan"),
-        &json!({"action":"resume"}),
-        StatusCode::OK
-    );
-    assert_eq!(scan["mode"], "enabled");
+    if scan_enabled {
+        let scan = owner_post!(
+            app,
+            &format!("/api/v1/projects/{project}/scan"),
+            &json!({"action":"resume"}),
+            StatusCode::OK
+        );
+        assert_eq!(scan["mode"], "enabled");
+    } else {
+        assert_eq!(old["goal"]["status"], "active");
+    }
     let held = read_goals!(app, &route);
     assert_eq!(held["activity"]["needs_resume"], true);
+    let generation = match prior_receipt {
+        Some(generation) => generation,
+        None => queue_manager_report(&state, &binding).await,
+    };
     state
         .session_activation_router
         .request_activation(&manager, generation)

@@ -183,15 +183,19 @@ fn has_unfinished_manager_turn(manager: &Session) -> bool {
 }
 
 impl TicketApplication {
-    /// Install closed gates before attaching any activation spawner. Only
-    /// inspect manifests here. Existing Manager control planes are checked
-    /// on demand by their normal observer or by a Project status request.
+    /// Install closed gates before attaching any activation spawner. Read
+    /// saved scan and goal grants once. Inspect Manager control planes only
+    /// on demand for projects that have no previous grant to renew.
     pub(in crate::app_state) async fn initialize_project_activity(&self) {
         let Ok(host) = self.project_work_host() else {
             return;
         };
         let projects = host.creator.projects.clone();
         let root = self.root.clone();
+        let held_for_goal = self.project_goals.startup_holds().await.ok();
+        if held_for_goal.is_none() {
+            tracing::warn!("Could not verify prior Project goals; existing Managers remain paused");
+        }
         let inventory = tokio::task::spawn_blocking(move || -> Result<_> {
             let mut managers = BTreeMap::new();
             // ProjectStore::list skips unavailable manifests. A missing proof
@@ -201,7 +205,10 @@ impl TicketApplication {
                 .map_err(|e| Error::AuthorityUnavailable(e.to_string()))?;
             for id in index.projects.into_keys() {
                 let gate = match projects.get_read_only(&id) {
-                    Ok(project) if project.status != bamboo_domain::ProjectStatus::Active => {
+                    Ok(project)
+                        if project.status != bamboo_domain::ProjectStatus::Active
+                            || held_for_goal.as_ref().is_none_or(|held| held(&project)) =>
+                    {
                         ManagerGate::Cold
                     }
                     Ok(project) => match project.project_manager {
@@ -215,6 +222,10 @@ impl TicketApplication {
             for (project, entry) in Saved::load(&ScanFile::path(&root))?.projects {
                 if entry.activity_paused {
                     managers.insert(project, ManagerGate::Paused);
+                } else if entry.mode == Mode::Enabled {
+                    // A stand-alone scan resume updates only the scan grant.
+                    // An idle Manager still needs a separate activity resume.
+                    managers.insert(project, ManagerGate::Cold);
                 }
             }
             Ok(managers)
@@ -313,19 +324,32 @@ impl TicketApplication {
         })
     }
 
-    pub(crate) async fn pause_project_activity(&self, project: &ProjectId) -> Result<()> {
+    pub(crate) async fn pause_project_activity(&self, project: &ProjectManifest) -> Result<()> {
         self.set_project_activity(project, true).await
     }
 
-    pub(crate) async fn resume_project_activity(&self, project: &ProjectId) -> Result<()> {
+    pub(crate) async fn resume_project_activity(&self, project: &ProjectManifest) -> Result<()> {
         self.set_project_activity(project, false).await
     }
 
-    async fn set_project_activity(&self, project: &ProjectId, paused: bool) -> Result<()> {
+    async fn set_project_activity(&self, expected: &ProjectManifest, paused: bool) -> Result<()> {
         let host = self.project_work_host()?;
-        let manifest = {
+        let project = &expected.id;
+        {
             let _guard = self.project_scan_lock.lock().await;
-            let manifest = project_manager::active_project(&host.creator.projects, project)?;
+            // The owner approved a particular Project and Manager lifetime.
+            // Retain the existing nonblocking admission fence from this
+            // post-lock comparison through publication of both permissions.
+            let lease = host
+                .creator
+                .projects
+                .retain_for_manager_admission(project)
+                .map_err(|_| Error::RevisionConflict)?;
+            if lease.manifest.status != bamboo_domain::ProjectStatus::Active
+                || &lease.manifest != expected
+            {
+                return Err(Error::RevisionConflict);
+            }
             let mut file = ScanFile::open(&self.root)?;
             let entry = file.saved.projects.entry(project.clone()).or_default();
             entry.activity_paused = paused;
@@ -337,17 +361,16 @@ impl TicketApplication {
                 if paused {
                     ManagerGate::Paused
                 } else {
-                    ManagerGate::Active(manifest.project_manager.clone())
+                    ManagerGate::Active(expected.project_manager.clone())
                 },
             );
             if !paused {
                 state.release_waits(project);
             }
-            manifest
-        };
+        }
         if !paused {
             self.project_scan_wake.notify_one();
-            if let Some(binding) = manifest.project_manager {
+            if let Some(binding) = &expected.project_manager {
                 let id = binding.session_id.to_string();
                 let _ = self.worker_events.send(id.clone());
                 if let (Some(runs), Ok(backlog)) = (host.runs.get(), host.inbox.inspect(&id).await)
@@ -2174,7 +2197,9 @@ mod tests {
         app.project_scan_control(&project, Some(Action::Enable))
             .await
             .unwrap();
-        app.pause_project_activity(&project).await.unwrap();
+        app.pause_project_activity(&state.project_store.get(&project).unwrap())
+            .await
+            .unwrap();
         assert!(!app.project_activity(&other).await.unwrap().paused);
         app.project_scan_control(&other, Some(Action::Enable))
             .await
@@ -2211,17 +2236,18 @@ mod tests {
                 Err(Error::ResourceBlocked(_))
             ));
         }
-        app.resume_project_activity(&project).await.unwrap();
+        let approved = state.project_store.get(&project).unwrap();
+        app.resume_project_activity(&approved).await.unwrap();
         assert_eq!(
             app.project_scan_control(&project, None).await.unwrap()["mode"],
             "enabled"
         );
         for (action, mode) in [(Action::Pause, "paused"), (Action::Disable, "off")] {
-            app.pause_project_activity(&project).await.unwrap();
+            app.pause_project_activity(&approved).await.unwrap();
             app.project_scan_control(&project, Some(action))
                 .await
                 .unwrap();
-            app.resume_project_activity(&project).await.unwrap();
+            app.resume_project_activity(&approved).await.unwrap();
             assert_eq!(
                 app.project_scan_control(&project, None).await.unwrap()["mode"],
                 mode
@@ -2249,6 +2275,79 @@ mod tests {
             assert!(has_unfinished_manager_turn(&manager), "{key}");
             manager.metadata.remove(key);
         }
+    }
+
+    #[tokio::test]
+    async fn activity_resume_waiting_for_scan_lock_cannot_grant_a_replacement_manager() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path().canonicalize().unwrap();
+        let state = Box::pin(activity_host(&root)).await;
+        let app = &state.tickets;
+        let id = state.project_store.create("Owner grant", None).unwrap().id;
+        app.project_scan_control(&id, Some(Action::Enable))
+            .await
+            .unwrap();
+        let approved = state.project_store.get(&id).unwrap();
+        app.pause_project_activity(&approved).await.unwrap();
+        let previous = approved
+            .project_manager
+            .as_ref()
+            .unwrap()
+            .session_id
+            .to_string();
+        let manager = state
+            .storage
+            .load_session(&previous)
+            .await
+            .unwrap()
+            .unwrap();
+        let held = app.project_admission.hold(&manager).unwrap();
+
+        // An owner action has already validated the displayed revision, but
+        // an in-progress scan is ahead of it in the publication queue.
+        let writer = app.project_scan_lock.lock().await;
+        let resume = app.resume_project_activity(&approved);
+        tokio::pin!(resume);
+        assert!(futures::poll!(&mut resume).is_pending());
+        let replacement = state
+            .project_store
+            .update(&id, approved.revision, |project| {
+                project.project_manager = Some(ProjectManagerBinding {
+                    session_id: Uuid::new_v4(),
+                    created_at: Utc::now(),
+                });
+                Ok(())
+            })
+            .unwrap();
+        drop(writer);
+        assert!(matches!(resume.await, Err(Error::RevisionConflict)));
+        // Even at the new revision, the old Manager lifetime is not the
+        // binding for which this Host may publish a grant.
+        let mut stale_binding = replacement.clone();
+        stale_binding.project_manager = approved.project_manager.clone();
+        assert!(matches!(
+            app.resume_project_activity(&stale_binding).await,
+            Err(Error::RevisionConflict)
+        ));
+        let mut stale_birth = replacement;
+        stale_birth.created_at -= Duration::seconds(1);
+        assert!(matches!(
+            app.resume_project_activity(&stale_birth).await,
+            Err(Error::RevisionConflict)
+        ));
+        assert!(matches!(held.has_changed(), Ok(false)));
+        assert_eq!(
+            app.project_activity(&id).await.unwrap(),
+            ProjectActivity {
+                paused: true,
+                needs_resume: false,
+                scan_enabled: true
+            }
+        );
+        let scan = app.project_scan_control(&id, None).await.unwrap();
+        assert_eq!(scan["activity_paused"], true);
+        assert_eq!(scan["mode"], "paused");
+        state.shutdown().await;
     }
 
     #[tokio::test]
@@ -2304,7 +2403,7 @@ mod tests {
         assert!(!state.tickets.project_admission.manager_allowed(&manager));
         state
             .tickets
-            .resume_project_activity(&project)
+            .resume_project_activity(&state.project_store.get(&project).unwrap())
             .await
             .unwrap();
         assert!(state.tickets.project_admission.manager_allowed(&manager));

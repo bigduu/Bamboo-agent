@@ -762,10 +762,11 @@ async fn host_paced_loop_keeps_a_paused_manager_due_until_resume_without_revivin
     let project =
         bamboo_domain::ProjectId::parse(fixture.session().await.project_id_meta().unwrap())
             .unwrap();
+    let manifest = || state.project_store.get(&project).unwrap();
     let original = fixture.start().await;
     state
         .tickets
-        .pause_project_activity(&project)
+        .pause_project_activity(&manifest())
         .await
         .unwrap();
     state.paced_loops.tick(original.next_fire_at).await;
@@ -785,7 +786,7 @@ async fn host_paced_loop_keeps_a_paused_manager_due_until_resume_without_revivin
     assert_eq!(fixture.loop_state().await.iteration, 0);
     state
         .tickets
-        .resume_project_activity(&project)
+        .resume_project_activity(&manifest())
         .await
         .unwrap();
     state
@@ -799,7 +800,7 @@ async fn host_paced_loop_keeps_a_paused_manager_due_until_resume_without_revivin
 
     state
         .tickets
-        .pause_project_activity(&project)
+        .pause_project_activity(&manifest())
         .await
         .unwrap();
     state.paced_loops.tick(fired.next_fire_at).await;
@@ -809,7 +810,7 @@ async fn host_paced_loop_keeps_a_paused_manager_due_until_resume_without_revivin
         .unwrap();
     state
         .tickets
-        .resume_project_activity(&project)
+        .resume_project_activity(&manifest())
         .await
         .unwrap();
     state

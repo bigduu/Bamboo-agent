@@ -75,6 +75,34 @@ impl Service {
             .ok_or(Error::Unavailable)
     }
 
+    /// Snapshot only the scopes that need a new owner grant. Take this once,
+    /// before activation starts: ordinary goal reads already hold the book
+    /// while consulting project activity, so the reverse lock order is unsafe.
+    pub(in crate::app_state::ticket_application) async fn startup_holds(
+        &self,
+    ) -> Result<impl Fn(&ProjectManifest) -> bool + Send + 'static, Error> {
+        let mut held = BTreeMap::new();
+        // Keep a fresh profile lazy. There is no reason to create a goal
+        // store or acquire its file lock for a Host with no saved goals.
+        if tokio::fs::try_exists(&self.path).await? {
+            let guard = self.access().await?;
+            let book = &guard.as_ref().ok_or(Error::Unavailable)?.book;
+            let now = Utc::now();
+            for (id, entry) in &book.projects {
+                if entry.goal.status == Status::Active
+                    && !entry.running()
+                    && !entry.goal.expired(now)
+                {
+                    held.insert(id.clone(), entry.scope.clone());
+                }
+            }
+        }
+        Ok(move |project: &ProjectManifest| {
+            held.get(&project.id)
+                .is_some_and(|saved| *saved == scope(project))
+        })
+    }
+
     pub(super) async fn access(&self) -> Result<Guard, Error> {
         let mut guard = self.state.clone().lock_owned().await;
         if guard.is_none() {

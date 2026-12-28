@@ -86,6 +86,13 @@ impl Portfolio {
     }
 }
 
+fn activity_error(error: bamboo_tickets::Error) -> Error {
+    match error {
+        bamboo_tickets::Error::RevisionConflict => Error::Conflict,
+        _ => Error::Unavailable,
+    }
+}
+
 impl TicketApplication {
     async fn enable_goal(&self, project: &ProjectManifest, entry: &mut Entry) -> Result<(), Error> {
         if !valid_language(&entry.goal.language) {
@@ -112,13 +119,15 @@ impl TicketApplication {
                 if view.activity.paused {
                     return Err(Error::Conflict);
                 }
+                self.pause_project_activity(project)
+                    .await
+                    .map_err(activity_error)?;
+                // A cloned portfolio still shares its lease with the live
+                // entry. Do not revoke that lease on a stale owner request.
                 if let Some(entry) = book.projects.get_mut(key) {
                     entry.revoke();
                     entry.revision = Uuid::new_v4();
                 }
-                self.pause_project_activity(key)
-                    .await
-                    .map_err(|_| Error::Unavailable)?;
                 return Ok(());
             }
             ResumeActivity {} => {
@@ -142,9 +151,9 @@ impl TicketApplication {
                     entry.unchanged_since = Utc::now();
                     entry.revision = Uuid::new_v4();
                 }
-                self.resume_project_activity(key)
+                self.resume_project_activity(project)
                     .await
-                    .map_err(|_| Error::Unavailable)?;
+                    .map_err(activity_error)?;
                 return Ok(());
             }
             Start {
