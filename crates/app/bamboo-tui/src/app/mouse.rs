@@ -177,6 +177,8 @@ impl App {
             || self.permission_mode_confirm.is_some()
     }
 
+    /// Route a gesture to the topmost receiver. A modal can consume it even
+    /// when it has no action for that button or wheel direction.
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent) {
         if self.chat.pressed_block.is_some() && !self.workspace_controls_enabled() {
             self.chat.pressed_block = None;
@@ -397,6 +399,9 @@ impl App {
     }
 }
 
+/// Move a list selection by `delta` (positive = down, negative = up),
+/// clamped to `[0, len-1]` (or `0` when the list is empty). Shared by every
+/// list tab's mouse-wheel handling in `App::handle_mouse`.
 fn scroll_selection(selected: usize, len: usize, delta: i32) -> usize {
     if len == 0 {
         return 0;

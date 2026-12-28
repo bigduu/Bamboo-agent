@@ -611,9 +611,6 @@ impl Drop for App {
     }
 }
 
-/// Move a list selection by `delta` (positive = down, negative = up),
-/// clamped to `[0, len-1]` (or `0` when the list is empty). Shared by every
-/// list tab's mouse-wheel handling in `App::handle_mouse`.
 fn short_session_id(session_id: &str) -> String {
     session_id
         .strip_prefix("@local:")
