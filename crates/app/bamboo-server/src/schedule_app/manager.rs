@@ -1996,38 +1996,42 @@ pub fn build_schedule_context(
     config: std::sync::Arc<tokio::sync::RwLock<bamboo_llm::Config>>,
     provider_registry: Arc<bamboo_llm::ProviderRegistry>,
 ) -> ScheduleContext {
-    // Each execution supplies its own roster key to this shared immutable
-    // resolver. The Agent clone is scoped to Schedule; the caller's Agent and
-    // the public ScheduleContext/ResolvedRunConfig layout remain unchanged.
-    let injected_agent = base.agent.clone();
-    let schedule_agent = Arc::new(base.agent.with_auxiliary_model_resolver_factory(
-        schedule_auxiliary_model_resolver_factory(config.clone(), provider_registry.clone()),
-    ));
+    let runtime = ScheduleRuntime::new(base.agent, config, provider_registry);
     ScheduleContext {
-        schedule_store: base.schedule_store,
-        workflow_runs: base.workflow_runs,
-        agent: schedule_agent,
-        tools: base.tools,
-        permission_config: base.permission_config,
-        sessions_cache: base.sessions_cache,
-        agent_runners: base.agent_runners,
-        session_event_senders: base.session_event_senders,
-        account_feed_inbox: base.account_feed_inbox,
-        root_account_sink: base.root_account_sink,
-        app_data_dir: base.app_data_dir,
-        trigger_engine: base.trigger_engine,
-        project_store: base.project_store,
-        workspace_resolver: base.workspace_resolver,
-        persistence: base.persistence,
-        notification_relay: base.notification_relay,
-        resolve_run_config: std::sync::Arc::new(move |job: &ScheduleRunJob| {
+        agent: runtime.agent,
+        resolve_run_config: runtime.resolve_run_config,
+        ..base
+    }
+}
+
+/// Bind both resolvers together. Only the schedule Agent gets the roster
+/// resolver, while run defaults still consult the original injected Agent.
+pub(crate) struct ScheduleRuntime {
+    pub(crate) agent: Arc<bamboo_engine::Agent>,
+    pub(crate) resolve_run_config: Arc<dyn Fn(&ScheduleRunJob) -> ResolvedRunConfig + Send + Sync>,
+}
+
+impl ScheduleRuntime {
+    pub(crate) fn new(
+        injected_agent: Arc<bamboo_engine::Agent>,
+        config: Arc<RwLock<bamboo_llm::Config>>,
+        provider_registry: Arc<bamboo_llm::ProviderRegistry>,
+    ) -> Self {
+        let agent = Arc::new(injected_agent.with_auxiliary_model_resolver_factory(
+            schedule_auxiliary_model_resolver_factory(config.clone(), provider_registry.clone()),
+        ));
+        let resolve_run_config = Arc::new(move |job: &ScheduleRunJob| {
             resolve_run_config_from_config(
                 job,
                 &config,
                 &provider_registry,
                 Some(injected_agent.as_ref()),
             )
-        }),
+        });
+        Self {
+            agent,
+            resolve_run_config,
+        }
     }
 }
 
