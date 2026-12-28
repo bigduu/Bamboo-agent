@@ -1188,115 +1188,96 @@ impl PermissionChecker for ModeAwarePermissionChecker {
     }
 }
 
+// The checker owns the policy and may already have recorded a grant.
+// Only an explicit refusal gets translated here. Propagate checker errors unchanged.
+async fn require_permission<C: PermissionChecker + ?Sized>(
+    checker: &C,
+    kind: PermissionType,
+    resource: &str,
+    operation: &str,
+    refusal: &str,
+) -> Result<(), PermissionError> {
+    let ctx = PermissionContext::new(kind, resource, format!("{operation}: {resource}"));
+    if checker.check_or_request(ctx).await? {
+        Ok(())
+    } else {
+        Err(PermissionError::Denied(format!("{refusal}: {resource}")))
+    }
+}
+
 /// Extension trait for PermissionChecker with convenience methods
 #[async_trait]
 pub trait PermissionCheckerExt: PermissionChecker {
     /// Check if file write is allowed
     async fn check_write_file(&self, path: &str) -> Result<(), PermissionError> {
-        let ctx = PermissionContext::new(
+        require_permission(
+            self,
             PermissionType::WriteFile,
             path,
-            format!("Write file: {}", path),
-        );
-
-        if self.check_or_request(ctx).await? {
-            Ok(())
-        } else {
-            Err(PermissionError::Denied(format!(
-                "Write permission denied for: {}",
-                path
-            )))
-        }
+            "Write file",
+            "Write permission denied for",
+        )
+        .await
     }
 
     /// Check if command execution is allowed
     async fn check_execute_command(&self, command: &str) -> Result<(), PermissionError> {
-        let ctx = PermissionContext::new(
+        require_permission(
+            self,
             PermissionType::ExecuteCommand,
             command,
-            format!("Execute command: {}", command),
-        );
-
-        if self.check_or_request(ctx).await? {
-            Ok(())
-        } else {
-            Err(PermissionError::Denied(format!(
-                "Command execution denied for: {}",
-                command
-            )))
-        }
+            "Execute command",
+            "Command execution denied for",
+        )
+        .await
     }
 
     /// Check if HTTP request is allowed
     async fn check_http_request(&self, url: &str) -> Result<(), PermissionError> {
-        let ctx = PermissionContext::new(
+        require_permission(
+            self,
             PermissionType::HttpRequest,
             url,
-            format!("HTTP request to: {}", url),
-        );
-
-        if self.check_or_request(ctx).await? {
-            Ok(())
-        } else {
-            Err(PermissionError::Denied(format!(
-                "HTTP request denied for: {}",
-                url
-            )))
-        }
+            "HTTP request to",
+            "HTTP request denied for",
+        )
+        .await
     }
 
     /// Check if delete operation is allowed
     async fn check_delete(&self, path: &str) -> Result<(), PermissionError> {
-        let ctx = PermissionContext::new(
+        require_permission(
+            self,
             PermissionType::DeleteOperation,
             path,
-            format!("Delete: {}", path),
-        );
-
-        if self.check_or_request(ctx).await? {
-            Ok(())
-        } else {
-            Err(PermissionError::Denied(format!(
-                "Delete permission denied for: {}",
-                path
-            )))
-        }
+            "Delete",
+            "Delete permission denied for",
+        )
+        .await
     }
 
     /// Check if Git write operation is allowed
     async fn check_git_write(&self, operation: &str) -> Result<(), PermissionError> {
-        let ctx = PermissionContext::new(
+        require_permission(
+            self,
             PermissionType::GitWrite,
             operation,
-            format!("Git operation: {}", operation),
-        );
-
-        if self.check_or_request(ctx).await? {
-            Ok(())
-        } else {
-            Err(PermissionError::Denied(format!(
-                "Git write denied for: {}",
-                operation
-            )))
-        }
+            "Git operation",
+            "Git write denied for",
+        )
+        .await
     }
 
     /// Check if terminal session is allowed
     async fn check_terminal_session(&self, command: &str) -> Result<(), PermissionError> {
-        let ctx = PermissionContext::new(
+        require_permission(
+            self,
             PermissionType::TerminalSession,
             command,
-            format!("Terminal session: {}", command),
-        );
-
-        if self.check_or_request(ctx).await? {
-            Ok(())
-        } else {
-            Err(PermissionError::Denied(format!(
-                "Terminal session denied for: {}",
-                command
-            )))
-        }
+            "Terminal session",
+            "Terminal session denied for",
+        )
+        .await
     }
 }
 
