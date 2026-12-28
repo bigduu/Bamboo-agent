@@ -162,36 +162,21 @@ impl BambooServer {
         Self { config, data_dir }
     }
 
-    /// Start the HTTP server (blocking).
-    ///
-    /// Delegates to the appropriate server entrypoint based on the configuration:
-    /// - If `static_dir` is set, serves static files alongside the API (Docker mode).
-    /// - Otherwise, runs the API server with the configured bind address and port.
-    ///
-    /// This method blocks until the server shuts down.
+    /// Run the HTTP server until shutdown, using TLS when configured.
+    /// Only `127.0.0.1` without an explicit static directory uses desktop mode.
     pub async fn start(self) -> Result<()> {
         bamboo_config::paths::init_bamboo_dir(self.data_dir.clone());
 
-        // v2-P1 (#181): when `server.tls` is set, terminate TLS in-process
-        // (fail-fast on bad/missing certs). When absent, the plaintext paths
-        // below are unchanged.
-        let tls = self.config.server.tls.clone();
-        let result = if self.config.server.static_dir.is_some() {
+        let config = &self.config.server;
+        let tls = config.tls.clone();
+        let result = if config.static_dir.is_none() && config.bind == "127.0.0.1" {
+            server::run_with_tls(self.data_dir, config.port, tls).await
+        } else {
             server::run_with_bind_and_static_tls(
                 self.data_dir,
-                self.config.server.port,
-                &self.config.server.bind,
-                self.config.server.static_dir.clone(),
-                tls,
-            )
-            .await
-        } else if self.config.server.bind == "127.0.0.1" {
-            server::run_with_tls(self.data_dir, self.config.server.port, tls).await
-        } else {
-            server::run_with_bind_tls(
-                self.data_dir,
-                self.config.server.port,
-                &self.config.server.bind,
+                config.port,
+                &config.bind,
+                config.static_dir.clone(),
                 tls,
             )
             .await
