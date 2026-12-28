@@ -26,6 +26,7 @@ const targetedPaths = {
   ],
   "root-birth-lint": [
     "crates/infra/bamboo-storage/src/v2.rs",
+    "crates/infra/bamboo-storage/src/v2/full_save/**",
     "crates/infra/bamboo-storage/src/v2/default_actor_context.rs",
     "crates/infra/bamboo-storage/src/v2/host_session_scope.rs",
     "crates/infra/bamboo-storage/src/v2/host_root_create.rs",
@@ -47,6 +48,7 @@ const targetedPaths = {
     "crates/core/bamboo-domain/src/session/supervisor_management.rs",
     "crates/core/bamboo-domain/src/storage.rs",
     "crates/infra/bamboo-storage/src/v2.rs",
+    "crates/infra/bamboo-storage/src/v2/full_save/**",
     "crates/infra/bamboo-storage/src/v2/supervisor*.rs",
     "crates/infra/bamboo-storage/src/v2/child_wait_control_plane.rs",
     "crates/engine/bamboo-engine/src/external_agents/**",
