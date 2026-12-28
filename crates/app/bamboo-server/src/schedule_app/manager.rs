@@ -1432,13 +1432,61 @@ fn schedule_target(
     Some(target)
 }
 
+/// A missing account on a configured Host must never fall back to injection.
+/// Keep the admitted provider and its managed origin together.
+enum ScheduleProvider {
+    Configured(bamboo_engine::model_config_helper::ResolvedPrimaryModel),
+    Injected(Arc<dyn bamboo_llm::LLMProvider>),
+    Rejected(String),
+    Unbound,
+}
+
+fn select_provider(
+    run: &ScheduleRunConfig,
+    config: &bamboo_llm::Config,
+    registry: &Arc<bamboo_llm::ProviderRegistry>,
+    requested: &bamboo_domain::ProviderModelRef,
+    injected_agent: Option<&bamboo_engine::Agent>,
+) -> ScheduleProvider {
+    let error = match bamboo_engine::model_config_helper::try_resolve_primary_model(
+        config, registry, requested,
+    ) {
+        Ok(selected) => return ScheduleProvider::Configured(selected),
+        Err(error) => error,
+    };
+    let providers = config.providers();
+    let model_only = schedule_override(run.model.as_deref()).is_some()
+        && !config.features.provider_model_ref
+        && config.defaults.is_none()
+        && config.default_provider_instance.is_none()
+        && config.provider_instances.is_empty()
+        && config.provider == bamboo_llm::Config::default().provider
+        && providers.openai.is_none()
+        && providers.anthropic.is_none()
+        && providers.gemini.is_none()
+        && providers.bodhi.is_none()
+        && providers.extra.is_empty();
+    if !model_only {
+        return ScheduleProvider::Rejected(error.to_string());
+    }
+    if !run.auto_execute {
+        // The legacy model-only path may create an inert session without a call.
+        return ScheduleProvider::Unbound;
+    }
+    match unconfigured_injected_schedule_provider(config, registry, requested, injected_agent) {
+        Ok(Some(provider)) => ScheduleProvider::Injected(provider),
+        Ok(None) => ScheduleProvider::Rejected(error.to_string()),
+        Err(reason) => ScheduleProvider::Rejected(reason.to_string()),
+    }
+}
+
 fn resolve_run_config_from_config(
     job: &ScheduleRunJob,
     config: &Arc<RwLock<bamboo_llm::Config>>,
-    provider_registry: &Arc<bamboo_llm::ProviderRegistry>,
+    registry: &Arc<bamboo_llm::ProviderRegistry>,
     injected_agent: Option<&bamboo_engine::Agent>,
 ) -> ResolvedRunConfig {
-    let (config_snapshot, snapshot_error) = match config.try_read() {
+    let (snapshot, snapshot_error) = match config.try_read() {
         Ok(snapshot) => (snapshot.clone(), None),
         Err(_) => (
             bamboo_llm::Config::default(),
@@ -1448,80 +1496,33 @@ fn resolve_run_config_from_config(
 
     let run = &job.run_config;
     let requested_model = schedule_override(run.model.as_deref());
-    let mut target = schedule_target(&config_snapshot, requested_model, run.reasoning_effort)
+    let mut target = schedule_target(&snapshot, requested_model, run.reasoning_effort)
         .filter(|_| snapshot_error.is_none());
-    let (model_provider, model_origin, model_error, model_is_injected) = if run
-        .workflow_target
-        .is_some()
-    {
-        // Tool-only workflows do not need an admitted model/provider pair.
-        (None, None, snapshot_error, false)
-    } else {
-        match target.as_ref() {
-            Some(requested) => match bamboo_engine::model_config_helper::try_resolve_primary_model(
-                &config_snapshot,
-                provider_registry,
-                requested,
-            ) {
-                Ok(selected) => {
-                    target = Some(selected.target);
-                    (
-                        Some(selected.provider),
-                        selected.managed_origin,
-                        snapshot_error,
-                        false,
-                    )
-                }
-                Err(error) => {
-                    // Preserve the explicit Host injection only for an entirely
-                    // unconfigured legacy model-only schedule. Never use it to
-                    // replace a missing or rejected configured account.
-                    let providers = config_snapshot.providers();
-                    let legacy_injected = requested_model.is_some()
-                        && !config_snapshot.features.provider_model_ref
-                        && config_snapshot.defaults.is_none()
-                        && config_snapshot.default_provider_instance.is_none()
-                        && config_snapshot.provider_instances.is_empty()
-                        && config_snapshot.provider == bamboo_llm::Config::default().provider
-                        && providers.openai.is_none()
-                        && providers.anthropic.is_none()
-                        && providers.gemini.is_none()
-                        && providers.bodhi.is_none()
-                        && providers.extra.is_empty();
-                    if legacy_injected && !run.auto_execute {
-                        // A model-only legacy schedule can create an inert
-                        // session before any provider has been configured.
-                        // No model call or provider binding is claimed here.
-                        (None, None, snapshot_error, false)
-                    } else if legacy_injected {
-                        match unconfigured_injected_schedule_provider(
-                            &config_snapshot,
-                            provider_registry,
-                            requested,
-                            injected_agent,
-                        ) {
-                            Ok(Some(provider)) => (Some(provider), None, None, true),
-                            Ok(None) => (None, None, Some(error.to_string()), false),
-                            Err(snapshot_error) => {
-                                (None, None, Some(snapshot_error.to_string()), false)
-                            }
-                        }
-                    } else {
-                        (None, None, Some(error.to_string()), false)
-                    }
-                }
-            },
-            None => (None, None, snapshot_error, false),
+    let route = match target.as_ref() {
+        Some(requested) if run.workflow_target.is_none() => {
+            select_provider(run, &snapshot, registry, requested, injected_agent)
         }
+        // Tool-only workflows do not require provider admission.
+        _ => ScheduleProvider::Unbound,
+    };
+    let (model_provider, model_origin, model_error, model_is_injected) = match route {
+        ScheduleProvider::Configured(selected) => {
+            target = Some(selected.target);
+            (
+                Some(selected.provider),
+                selected.managed_origin,
+                None,
+                false,
+            )
+        }
+        ScheduleProvider::Injected(provider) => (Some(provider), None, None, true),
+        ScheduleProvider::Rejected(reason) => (None, None, Some(reason), false),
+        ScheduleProvider::Unbound => (None, None, snapshot_error, false),
     };
     // Use the resolved account key even if the global default has changed.
     let (model, provider_name, default_effort) = match target {
         Some(target) => (Some(target.model), target.provider, target.reasoning_effort),
-        None => (
-            None,
-            config_snapshot.effective_default_provider().to_owned(),
-            None,
-        ),
+        None => (None, snapshot.effective_default_provider().to_owned(), None),
     };
     let model_gold_resolver = crate::app_state::host_gold_origin::managed_selection_resolver(
         config.clone(),
@@ -1530,21 +1531,18 @@ fn resolve_run_config_from_config(
         model_origin.as_ref(),
     );
     let provider_type = bamboo_engine::model_config_helper::resolve_provider_type(
-        &config_snapshot,
+        &snapshot,
         &provider_name,
-        provider_registry,
+        registry,
     );
     // Auxiliary models are global, never session-bound.
-    let areas = bamboo_engine::model_areas::resolve_global_area_models(
-        &config_snapshot,
-        &provider_name,
-        provider_registry,
-    );
+    let areas =
+        bamboo_engine::model_areas::resolve_global_area_models(&snapshot, &provider_name, registry);
     let reasoning_effort = run.reasoning_effort.or(default_effort).or_else(|| {
         if model.is_some() {
-            config_snapshot.reasoning_effort_for_key(&provider_name)
+            snapshot.reasoning_effort_for_key(&provider_name)
         } else {
-            config_snapshot.get_reasoning_effort()
+            snapshot.get_reasoning_effort()
         }
     });
 
@@ -1557,7 +1555,7 @@ fn resolve_run_config_from_config(
     let workspace_path = schedule_override(run.workspace_path.as_deref())
         .map(str::to_owned)
         .or_else(|| {
-            config_snapshot
+            snapshot
                 .get_default_work_area_path()
                 .map(|path| bamboo_config::paths::path_to_display_string(&path))
         });
@@ -1578,14 +1576,11 @@ fn resolve_run_config_from_config(
         model_is_injected,
         model_error,
         reasoning_effort,
-        gold_config: bamboo_engine::model_config_helper::resolve_gold_config(
-            &config_snapshot,
-            None,
-        ),
+        gold_config: bamboo_engine::model_config_helper::resolve_gold_config(&snapshot, None),
         system_prompt,
         base_system_prompt,
         workspace_path,
-        lifecycle_hooks: config_snapshot.lifecycle_hooks,
+        lifecycle_hooks: snapshot.lifecycle_hooks,
     }
 }
 
