@@ -123,9 +123,7 @@ pub(crate) fn merge_token_into(pending: &mut AgentEvent, incoming: AgentEvent) {
 /// event; any other event (or a token of a different channel) flushes the
 /// pending event first so that **stream order is strictly preserved**.
 ///
-/// With `batch_ms == 0` the caller never buffers (it calls [`Coalescer::push`]
-/// and emits the returned events, but a `batch_ms == 0` window means the
-/// deadline fires immediately so nothing accumulates — see `live_stream_response`).
+/// The zero-window live stream bypasses the coalescer altogether.
 #[derive(Default)]
 pub(crate) struct Coalescer {
     pending: Option<AgentEvent>,
@@ -187,6 +185,10 @@ impl Coalescer {
         self.pending.take()
     }
 
+    fn take_frame(&mut self, session_id: &str) -> Option<String> {
+        event_sse_data(&self.take_pending()?, session_id, None)
+    }
+
     /// Whether a merged event is currently buffered.
     pub(crate) fn has_pending(&self) -> bool {
         self.pending.is_some()
@@ -204,6 +206,28 @@ fn event_sse_data(
         .map(|event_json| format!("data: {}\n\n", event_json))
 }
 
+fn sse_response() -> actix_web::HttpResponseBuilder {
+    let mut response = HttpResponse::Ok();
+    response
+        .append_header((header::CONTENT_TYPE, "text/event-stream; charset=utf-8"))
+        .append_header((header::CACHE_CONTROL, "no-cache, no-transform"))
+        .append_header((header::CONNECTION, "keep-alive"))
+        .append_header(("X-Accel-Buffering", "no"));
+    response
+}
+
+/// Critical state always precedes the latest budget update.
+fn replay_frames<'a>(
+    critical: &'a [AgentEvent],
+    budget: Option<&'a AgentEvent>,
+    session_id: &'a str,
+) -> impl Iterator<Item = web::Bytes> + 'a {
+    critical
+        .iter()
+        .chain(budget)
+        .filter_map(move |event| event_sse_data(event, session_id, None).map(web::Bytes::from))
+}
+
 pub(super) fn terminal_response(
     budget_event_to_replay: Option<AgentEvent>,
     critical_events_to_replay: Vec<AgentEvent>,
@@ -211,26 +235,25 @@ pub(super) fn terminal_response(
     session_id: String,
     diagnostic: Option<bamboo_domain::LlmRequestDiagnostic>,
 ) -> HttpResponse {
-    HttpResponse::Ok()
-        .append_header((header::CONTENT_TYPE, "text/event-stream; charset=utf-8"))
-        .append_header((header::CACHE_CONTROL, "no-cache, no-transform"))
-        .append_header((header::CONNECTION, "keep-alive"))
-        .append_header(("X-Accel-Buffering", "no"))
+    sse_response()
         .streaming(async_stream::stream! {
-            // Replay cached critical state events first (task list, sub-sessions, …).
-            for event in &critical_events_to_replay {
-                if let Some(sse_data) = as_sse_data(Some(event), &session_id) {
-                    yield Ok::<_, actix_web::Error>(web::Bytes::from(sse_data));
-                }
-            }
-            if let Some(sse_data) = as_sse_data(budget_event_to_replay.as_ref(), &session_id) {
-                yield Ok::<_, actix_web::Error>(web::Bytes::from(sse_data));
+            for frame in replay_frames(&critical_events_to_replay, budget_event_to_replay.as_ref(), &session_id) {
+                yield Ok::<_, actix_web::Error>(frame);
             }
             if let Some(sse_data) = event_sse_data(&terminal_event, &session_id, diagnostic.as_ref()) {
                 yield Ok::<_, actix_web::Error>(web::Bytes::from(sse_data));
             }
             yield Ok::<_, actix_web::Error>(web::Bytes::from(done_sse_data()));
         })
+}
+
+// Preserve the three-way select on the unbuffered path, without an extra
+// timer or allocation. Both modes share the ordering and close decisions.
+enum StreamInput<T> {
+    Reconcile,
+    Flush,
+    Heartbeat,
+    Received(T),
 }
 
 pub(super) fn live_stream_response(
@@ -242,11 +265,7 @@ pub(super) fn live_stream_response(
     batch_ms: u64,
     watcher_guard: crate::app_state::watchers::WatcherGuard,
 ) -> HttpResponse {
-    HttpResponse::Ok()
-        .append_header((header::CONTENT_TYPE, "text/event-stream; charset=utf-8"))
-        .append_header((header::CACHE_CONTROL, "no-cache, no-transform"))
-        .append_header((header::CONNECTION, "keep-alive"))
-        .append_header(("X-Accel-Buffering", "no"))
+    sse_response()
         .streaming(async_stream::stream! {
             // Held for the whole generator's lifetime: dropped when this
             // stream ends (naturally or via early client disconnect),
@@ -255,14 +274,8 @@ pub(super) fn live_stream_response(
             let _watcher_guard = watcher_guard;
             let mut clarification_boundary =
                 ClarificationBoundary::from_replay(&critical_events_to_replay);
-            // Replay cached critical state events first (task list, sub-sessions, …).
-            for event in &critical_events_to_replay {
-                if let Some(sse_data) = as_sse_data(Some(event), &session_id) {
-                    yield Ok::<_, actix_web::Error>(web::Bytes::from(sse_data));
-                }
-            }
-            if let Some(sse_data) = as_sse_data(budget_event_to_replay.as_ref(), &session_id) {
-                yield Ok::<_, actix_web::Error>(web::Bytes::from(sse_data));
+            for frame in replay_frames(&critical_events_to_replay, budget_event_to_replay.as_ref(), &session_id) {
+                yield Ok::<_, actix_web::Error>(frame);
             }
 
             // Some platforms (notably desktop/webview stacks in release mode) can terminate idle
@@ -288,256 +301,105 @@ pub(super) fn live_stream_response(
             let startup_reconcile = tokio::time::sleep(initial_reconcile_delay);
             tokio::pin!(startup_reconcile);
 
-            // Token coalescing (v2-P0). When `batch_ms == 0` we take the legacy
-            // fast path below — every event is emitted immediately, byte-for-byte
-            // unchanged, with no buffering and no added latency (desktop default).
-            //
-            // When `batch_ms > 0` consecutive token-class events of the same
-            // channel are merged into a single SSE frame, flushed when a
-            // different event arrives, the `batch_ms` deadline elapses, a
-            // heartbeat ticks, a terminal event is forwarded, or the stream
-            // closes. This cuts per-token frame overhead on mobile.
-            if batch_ms == 0 {
-                loop {
+            let mut coalescer = Coalescer::default();
+            let flush_window = Duration::from_millis(batch_ms);
+            let mut flush_deadline: Option<tokio::time::Instant> = None;
+            loop {
+                let input = if batch_ms == 0 {
                     tokio::select! {
-                        _ = &mut startup_reconcile => {
-                            if reconcile_abandoned_startup(
-                                &state,
-                                &session_id,
-                                &receiver,
-                            )
-                            .await
-                            {
-                                // The durable CAS queued one broadcast Error;
-                                // receive it through the normal ordered path.
-                                let delay = startup_reconcile_delay(&state, &session_id).await;
-                                startup_reconcile.as_mut().reset(tokio::time::Instant::now() + delay);
-                                continue;
+                        _ = &mut startup_reconcile => StreamInput::Reconcile,
+                        _ = heartbeat.tick() => StreamInput::Heartbeat,
+                        recv = receiver.recv() => StreamInput::Received(recv),
+                    }
+                } else {
+                    tokio::select! {
+                        _ = &mut startup_reconcile => StreamInput::Reconcile,
+                        _ = async {
+                            if let Some(at) = flush_deadline {
+                                tokio::time::sleep_until(at).await;
                             }
-                            let delay = startup_reconcile_delay(&state, &session_id).await;
-                            startup_reconcile.as_mut().reset(tokio::time::Instant::now() + delay);
-                            #[cfg(test)]
-                            coalesce_tests::startup_rearmed();
+                        }, if flush_deadline.is_some() => StreamInput::Flush,
+                        _ = heartbeat.tick() => StreamInput::Heartbeat,
+                        recv = receiver.recv() => StreamInput::Received(recv),
+                    }
+                };
+
+                if matches!(input, StreamInput::Flush | StreamInput::Heartbeat | StreamInput::Received(Err(_))) {
+                    if let Some(frame) = coalescer.take_frame(&session_id) {
+                        yield Ok(web::Bytes::from(frame));
+                    }
+                    flush_deadline = None;
+                }
+
+                let event = match input {
+                    StreamInput::Reconcile => {
+                        // A successful transition only queues an Error. Receive it through
+                        // the normal broadcast path, after all previously buffered tokens.
+                        let queued = reconcile_abandoned_startup(&state, &session_id, &receiver).await;
+                        let delay = startup_reconcile_delay(&state, &session_id).await;
+                        startup_reconcile.as_mut().reset(tokio::time::Instant::now() + delay);
+                        if queued {
+                            continue;
                         }
-                        _ = heartbeat.tick() => {
-                            if awaiting_children && !has_running_child(&state, &session_id).await {
-                                yield Ok::<_, actix_web::Error>(web::Bytes::from(done_sse_data()));
-                                break;
-                            }
-                            yield Ok::<_, actix_web::Error>(web::Bytes::from(keepalive_sse_data()));
+                        #[cfg(test)]
+                        coalesce_tests::startup_rearmed();
+                        continue;
+                    }
+                    StreamInput::Received(Ok(event)) => event,
+                    StreamInput::Flush => continue,
+                    StreamInput::Heartbeat => {
+                        if awaiting_children && !has_running_child(&state, &session_id).await {
+                            yield Ok(web::Bytes::from(done_sse_data()));
+                            break;
                         }
-                        recv = receiver.recv() => {
-                            match recv {
-                                Ok(event) => {
-                                    let disposition = clarification_boundary.classify(&event);
-                                    if disposition == StreamEventDisposition::SuppressPauseComplete {
-                                        // Do not forward a pause activation's Complete: clients
-                                        // classify Complete as transport-terminal and would drop
-                                        // the fresh answer subscriber before the successor starts.
-                                        continue;
-                                    }
-                                    let is_terminal =
-                                        disposition == StreamEventDisposition::ForwardAndClose;
-                                    let is_child_completed =
-                                        matches!(event, AgentEvent::SubAgentCompleted { .. });
-                                    let Ok(event_json) = super::super::llm_diagnostics::event_json(&event, &session_id, None) else {
-                                        continue;
-                                    };
-                                    let sse_data = format!("data: {}\n\n", event_json);
-                                    yield Ok::<_, actix_web::Error>(web::Bytes::from(sse_data));
-                                    if is_terminal {
-                                        // Forward the parent terminal, but keep the stream
-                                        // alive while child actors are still running.
-                                        if has_running_child(&state, &session_id).await {
-                                            awaiting_children = true;
-                                            continue;
-                                        }
-                                        yield Ok::<_, actix_web::Error>(web::Bytes::from(done_sse_data()));
-                                        break;
-                                    }
-                                    // A child just finished: if it was the last running
-                                    // child after the parent already terminated, close now.
-                                    if awaiting_children
-                                        && is_child_completed
-                                        && !has_running_child(&state, &session_id).await
-                                    {
-                                        yield Ok::<_, actix_web::Error>(web::Bytes::from(done_sse_data()));
-                                        break;
-                                    }
-                                }
-                                Err(broadcast::error::RecvError::Lagged(_skipped)) => {
-                                    // A lag gap may include a one-shot modal gate such as
-                                    // NeedClarification. Close this response so clients
-                                    // reconnect and reconcile authoritative pending state.
-                                    break;
-                                }
-                                Err(broadcast::error::RecvError::Closed) => {
-                                    // Should not happen for long-lived session senders, but exit cleanly.
-                                    break;
-                                }
-                            }
+                        yield Ok(web::Bytes::from(keepalive_sse_data()));
+                        continue;
+                    }
+                    // Lag can hide a one-shot modal. Like a closed channel,
+                    // end without DONE so clients reconnect and resynchronize.
+                    StreamInput::Received(Err(_)) => break,
+                };
+                let disposition = clarification_boundary.classify(&event);
+                if disposition == StreamEventDisposition::SuppressPauseComplete {
+                    if let Some(frame) = coalescer.take_frame(&session_id) {
+                        yield Ok(web::Bytes::from(frame));
+                    }
+                    flush_deadline = None;
+                    continue;
+                }
+
+                let terminal = disposition == StreamEventDisposition::ForwardAndClose;
+                let child_completed = matches!(event, AgentEvent::SubAgentCompleted { .. });
+                if batch_ms == 0 {
+                    // Preserve the immediate path's serialization failure behavior.
+                    let Some(frame) = event_sse_data(&event, &session_id, None) else {
+                        continue;
+                    };
+                    yield Ok(web::Bytes::from(frame));
+                } else {
+                    for out in coalescer.push(event) {
+                        if let Some(frame) = event_sse_data(&out, &session_id, None) {
+                            yield Ok(web::Bytes::from(frame));
                         }
                     }
+                    // Never extend an armed deadline as more tokens arrive.
+                    if !coalescer.has_pending() {
+                        flush_deadline = None;
+                    } else if flush_deadline.is_none() {
+                        flush_deadline = Some(tokio::time::Instant::now() + flush_window);
+                    }
                 }
-            } else {
-                // Coalescing path (`batch_ms > 0`).
-                let mut coalescer = Coalescer::default();
-                // Bound buffering latency: when something is pending, flush no
-                // later than `batch_ms` after it was first buffered. We arm the
-                // deadline lazily (only while a buffer is pending) so an idle
-                // stream never busy-loops on the flush timer.
-                let flush_window = Duration::from_millis(batch_ms);
-                let mut flush_deadline: Option<tokio::time::Instant> = None;
 
-                loop {
-                    // A far-future sleep keeps the `select!` arm well-typed when
-                    // no buffer is pending; it is only polled to completion when
-                    // a real deadline is armed.
-                    let sleep_until = flush_deadline
-                        .unwrap_or_else(|| tokio::time::Instant::now() + Duration::from_secs(86_400));
-
-                    tokio::select! {
-                        _ = &mut startup_reconcile => {
-                            if reconcile_abandoned_startup(
-                                &state,
-                                &session_id,
-                                &receiver,
-                            )
-                            .await
-                            {
-                                // The Error is now queued after any existing
-                                // broadcast frames; normal coalescing preserves
-                                // buffered-token ordering before terminal close.
-                                let delay = startup_reconcile_delay(&state, &session_id).await;
-                                startup_reconcile.as_mut().reset(tokio::time::Instant::now() + delay);
-                                continue;
-                            }
-                            let delay = startup_reconcile_delay(&state, &session_id).await;
-                            startup_reconcile.as_mut().reset(tokio::time::Instant::now() + delay);
-                            #[cfg(test)]
-                            coalesce_tests::startup_rearmed();
-                        }
-                        _ = tokio::time::sleep_until(sleep_until), if flush_deadline.is_some() => {
-                            if let Some(pending) = coalescer.take_pending() {
-                                if let Some(sse_data) = event_sse_data(&pending, &session_id, None) {
-                                    yield Ok::<_, actix_web::Error>(web::Bytes::from(sse_data));
-                                }
-                            }
-                            flush_deadline = None;
-                        }
-                        _ = heartbeat.tick() => {
-                            // Flush any buffered tokens before the keepalive so
-                            // ordering is preserved relative to the heartbeat.
-                            if let Some(pending) = coalescer.take_pending() {
-                                if let Some(sse_data) = event_sse_data(&pending, &session_id, None) {
-                                    yield Ok::<_, actix_web::Error>(web::Bytes::from(sse_data));
-                                }
-                                flush_deadline = None;
-                            }
-                            if awaiting_children && !has_running_child(&state, &session_id).await {
-                                yield Ok::<_, actix_web::Error>(web::Bytes::from(done_sse_data()));
-                                break;
-                            }
-                            yield Ok::<_, actix_web::Error>(web::Bytes::from(keepalive_sse_data()));
-                        }
-                        recv = receiver.recv() => {
-                            match recv {
-                                Ok(event) => {
-                                    let disposition = clarification_boundary.classify(&event);
-                                    if disposition == StreamEventDisposition::SuppressPauseComplete {
-                                        // Preserve any token buffered before the pause boundary,
-                                        // but keep the connection open and omit the boundary
-                                        // Complete itself.
-                                        if let Some(pending) = coalescer.take_pending() {
-                                            if let Some(sse_data) = event_sse_data(&pending, &session_id, None) {
-                                                yield Ok::<_, actix_web::Error>(web::Bytes::from(sse_data));
-                                            }
-                                        }
-                                        flush_deadline = None;
-                                        continue;
-                                    }
-                                    let is_terminal =
-                                        disposition == StreamEventDisposition::ForwardAndClose;
-                                    let is_child_completed =
-                                        matches!(event, AgentEvent::SubAgentCompleted { .. });
-
-                                    // Feed the event through the coalescer. This
-                                    // returns the ordered events to emit now: a
-                                    // flushed pending buffer (if the new event is a
-                                    // different kind / channel) followed by the new
-                                    // event itself when it is non-coalescible. A
-                                    // coalescible event that merges/starts the buffer
-                                    // returns nothing and stays buffered.
-                                    for out in coalescer.push(event) {
-                                        if let Some(sse_data) = event_sse_data(&out, &session_id, None) {
-                                            yield Ok::<_, actix_web::Error>(web::Bytes::from(sse_data));
-                                        }
-                                    }
-
-                                    // Maintain the flush deadline: arm it when a
-                                    // buffer becomes pending, clear it when drained.
-                                    if coalescer.has_pending() {
-                                        if flush_deadline.is_none() {
-                                            flush_deadline =
-                                                Some(tokio::time::Instant::now() + flush_window);
-                                        }
-                                    } else {
-                                        flush_deadline = None;
-                                    }
-
-                                    if is_terminal {
-                                        // Pending tokens were already flushed by
-                                        // `push` (a terminal event is non-coalescible),
-                                        // so the terminal frame is emitted in order.
-                                        if has_running_child(&state, &session_id).await {
-                                            awaiting_children = true;
-                                            continue;
-                                        }
-                                        yield Ok::<_, actix_web::Error>(web::Bytes::from(done_sse_data()));
-                                        break;
-                                    }
-                                    if awaiting_children
-                                        && is_child_completed
-                                        && !has_running_child(&state, &session_id).await
-                                    {
-                                        yield Ok::<_, actix_web::Error>(web::Bytes::from(done_sse_data()));
-                                        break;
-                                    }
-                                }
-                                Err(broadcast::error::RecvError::Lagged(_skipped)) => {
-                                    // A lag gap means intervening events were
-                                    // dropped. Flush the pending buffer so we do
-                                    // not merge tokens across the gap and fabricate
-                                    // adjacency the producer never emitted.
-                                    if let Some(pending) = coalescer.take_pending() {
-                                        if let Some(sse_data) = event_sse_data(&pending, &session_id, None) {
-                                            yield Ok::<_, actix_web::Error>(web::Bytes::from(sse_data));
-                                        }
-                                    }
-                                    // Do not keep a healthy-looking stream after an
-                                    // unknown event gap: closing forces client resync.
-                                    break;
-                                }
-                                Err(broadcast::error::RecvError::Closed) => {
-                                    // Flush any buffered tokens before closing so
-                                    // content is never lost.
-                                    if let Some(pending) = coalescer.take_pending() {
-                                        if let Some(sse_data) = event_sse_data(&pending, &session_id, None) {
-                                            yield Ok::<_, actix_web::Error>(web::Bytes::from(sse_data));
-                                        }
-                                    }
-                                    break;
-                                }
-                            }
-                        }
+                if terminal || (awaiting_children && child_completed) {
+                    if has_running_child(&state, &session_id).await {
+                        awaiting_children = true;
+                    } else {
+                        yield Ok(web::Bytes::from(done_sse_data()));
+                        break;
                     }
                 }
             }
         })
-}
-
-fn as_sse_data(event: Option<&AgentEvent>, session_id: &str) -> Option<String> {
-    event_sse_data(event?, session_id, None)
 }
 
 fn done_sse_data() -> &'static str {
@@ -952,6 +814,52 @@ mod coalesce_tests {
         let value = serde_json::to_value(&merged).unwrap();
         assert_eq!(value["type"], "token");
         assert_eq!(value["content"], "foobar");
+    }
+
+    #[actix_web::test]
+    async fn stream_disconnect_preserves_replay_and_pending_tokens_without_done() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = web::Data::new(AppState::new(dir.path().into()).await.unwrap());
+        let id = "disconnect-replay";
+        for batch_ms in [0, 60_000] {
+            for lagged in [false, true] {
+                let (sender, receiver) = broadcast::channel(if lagged { 1 } else { 4 });
+                sender.send(token("a")).unwrap();
+                sender.send(token("b")).unwrap();
+                drop(sender);
+                let guard = crate::app_state::watchers::WatcherGuard::new(
+                    state.session_watchers.clone(),
+                    id,
+                );
+                let response = live_stream_response(
+                    Some(token("budget")),
+                    vec![token("replay")],
+                    receiver,
+                    state.clone(),
+                    id.into(),
+                    batch_ms,
+                    guard,
+                );
+                assert!(state.session_watchers.has_watcher(id));
+                let body = actix_web::body::to_bytes(response.into_body())
+                    .await
+                    .unwrap();
+                let mut expected = vec![token("replay"), token("budget")];
+                if !lagged {
+                    if batch_ms == 0 {
+                        expected.extend([token("a"), token("b")]);
+                    } else {
+                        expected.push(token("ab"));
+                    }
+                }
+                let frames: String = expected
+                    .iter()
+                    .map(|event| event_sse_data(event, id, None).unwrap())
+                    .collect();
+                assert_eq!(body.as_ref(), frames.as_bytes());
+                assert!(!state.session_watchers.has_watcher(id));
+            }
+        }
     }
 
     async fn abandoned_startup_stream_body(batch_ms: u64) -> String {
