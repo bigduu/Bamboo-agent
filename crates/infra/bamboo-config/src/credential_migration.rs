@@ -2216,33 +2216,17 @@ pub fn persist_proxy_auth_credential_transaction_at_revision(
     config: &mut crate::Config,
     expected_revision: u64,
 ) -> ConfigStoreResult<u64> {
-    #[cfg(test)]
-    return persist_provider_credential_transaction_with_instances_inner(
+    persist_exact_credential_transaction_inner(
         data_dir.as_ref(),
         config,
-        &BTreeSet::from(["__proxy_auth".to_string()]),
-        &BTreeSet::new(),
-        Some(expected_revision),
-        &BTreeSet::new(),
-        None,
-        false,
-        &BTreeSet::new(),
-        false,
+        ExactChanges {
+            provider_intents: &BTreeSet::from(["__proxy_auth".to_string()]),
+            proxy_expected_revision: Some(expected_revision),
+            ..ExactChanges::default()
+        },
         None,
         None,
-    );
-    #[cfg(not(test))]
-    persist_provider_credential_transaction_with_instances_inner(
-        data_dir.as_ref(),
-        config,
-        &BTreeSet::from(["__proxy_auth".to_string()]),
-        &BTreeSet::new(),
-        Some(expected_revision),
-        &BTreeSet::new(),
-        None,
-        false,
-        &BTreeSet::new(),
-        false,
+        #[cfg(test)]
         None,
     )
 }
@@ -2256,33 +2240,17 @@ pub fn persist_env_var_credential_transaction_at_revision(
     env_intents: &BTreeSet<String>,
     expected_revision: u64,
 ) -> ConfigStoreResult<u64> {
-    #[cfg(test)]
-    return persist_provider_credential_transaction_with_instances_inner(
+    persist_exact_credential_transaction_inner(
         data_dir.as_ref(),
         config,
-        &BTreeSet::new(),
-        &BTreeSet::new(),
-        None,
-        env_intents,
-        Some(expected_revision),
-        false,
-        &BTreeSet::new(),
-        false,
+        ExactChanges {
+            env_intents,
+            env_expected_revision: Some(expected_revision),
+            ..ExactChanges::default()
+        },
         None,
         None,
-    );
-    #[cfg(not(test))]
-    persist_provider_credential_transaction_with_instances_inner(
-        data_dir.as_ref(),
-        config,
-        &BTreeSet::new(),
-        &BTreeSet::new(),
-        None,
-        env_intents,
-        Some(expected_revision),
-        false,
-        &BTreeSet::new(),
-        false,
+        #[cfg(test)]
         None,
     )
 }
@@ -2313,34 +2281,20 @@ pub fn persist_notification_credential_transaction_at_revision_with_reset(
     reset_domain: bool,
     expected_revision: u64,
 ) -> ConfigStoreResult<u64> {
-    #[cfg(test)]
-    return persist_provider_credential_transaction_with_instances_inner(
+    persist_exact_credential_transaction_inner(
         data_dir.as_ref(),
         config,
-        &BTreeSet::new(),
-        &BTreeSet::new(),
+        ExactChanges {
+            notification_transaction: true,
+            notification_intents: secret_intents,
+            notification_reset: reset_domain,
+            notification_expected_revision: Some(expected_revision),
+            ..ExactChanges::default()
+        },
         None,
-        &BTreeSet::new(),
         None,
-        true,
-        secret_intents,
-        reset_domain,
-        Some(expected_revision),
+        #[cfg(test)]
         None,
-    );
-    #[cfg(not(test))]
-    persist_provider_credential_transaction_with_instances_inner(
-        data_dir.as_ref(),
-        config,
-        &BTreeSet::new(),
-        &BTreeSet::new(),
-        None,
-        &BTreeSet::new(),
-        None,
-        true,
-        secret_intents,
-        reset_domain,
-        Some(expected_revision),
     )
 }
 
@@ -2363,21 +2317,10 @@ pub fn persist_connect_credential_transaction_at_revision(
     persist_exact_credential_transaction_inner(
         data_dir.as_ref(),
         config,
-        &BTreeSet::new(),
-        &BTreeSet::new(),
-        None,
-        &BTreeSet::new(),
-        None,
-        false,
-        &BTreeSet::new(),
-        false,
-        None,
-        None,
-        Some((secret_intents, expected_revision)),
-        None,
-        None,
-        None,
-        None,
+        ExactChanges {
+            connect_transaction: Some((secret_intents, expected_revision)),
+            ..ExactChanges::default()
+        },
         None,
         None,
         #[cfg(test)]
@@ -2403,21 +2346,10 @@ pub fn persist_access_control_credential_transaction_at_revision(
     persist_exact_credential_transaction_inner(
         data_dir.as_ref(),
         config,
-        &BTreeSet::new(),
-        &BTreeSet::new(),
-        None,
-        &BTreeSet::new(),
-        None,
-        false,
-        &BTreeSet::new(),
-        false,
-        None,
-        None,
-        None,
-        Some((password_intent, device_intents, expected_revision)),
-        None,
-        None,
-        None,
+        ExactChanges {
+            access_transaction: Some((password_intent, device_intents, expected_revision)),
+            ..ExactChanges::default()
+        },
         None,
         None,
         #[cfg(test)]
@@ -3333,21 +3265,10 @@ fn persist_cluster_fabric_credential_transaction_inner(
     persist_exact_credential_transaction_inner(
         data_dir,
         config,
-        &BTreeSet::new(),
-        &BTreeSet::new(),
-        None,
-        &BTreeSet::new(),
-        None,
-        false,
-        &BTreeSet::new(),
-        false,
-        None,
-        Some((node_intents, expected_revision)),
-        None,
-        None,
-        None,
-        None,
-        None,
+        ExactChanges {
+            cluster_transaction: Some((node_intents, expected_revision)),
+            ..ExactChanges::default()
+        },
         None,
         cluster_post_commit,
         #[cfg(test)]
@@ -3370,34 +3291,18 @@ pub fn persist_provider_instance_credential_transaction(
             "proxy auth requires the dedicated revisioned credential transaction".to_string(),
         ));
     }
-    #[cfg(test)]
-    return persist_provider_credential_transaction_with_instances_inner(
+
+    persist_exact_credential_transaction_inner(
         data_dir.as_ref(),
         config,
-        provider_intents,
-        provider_instance_intents,
-        None,
-        &BTreeSet::new(),
-        None,
-        false,
-        &BTreeSet::new(),
-        false,
+        ExactChanges {
+            provider_intents,
+            provider_instance_intents,
+            ..ExactChanges::default()
+        },
         None,
         None,
-    )
-    .map(|_| ());
-    #[cfg(not(test))]
-    persist_provider_credential_transaction_with_instances_inner(
-        data_dir.as_ref(),
-        config,
-        provider_intents,
-        provider_instance_intents,
-        None,
-        &BTreeSet::new(),
-        None,
-        false,
-        &BTreeSet::new(),
-        false,
+        #[cfg(test)]
         None,
     )
     .map(|_| ())
@@ -3414,19 +3319,17 @@ pub fn persist_provider_credential_transaction_at_revision(
     provider_instance_intents: &BTreeSet<String>,
     expected_revision: u64,
 ) -> ConfigStoreResult<u64> {
-    persist_provider_credential_transaction_with_instances_at_revision_inner(
+    persist_exact_credential_transaction_inner(
         data_dir.as_ref(),
         config,
-        provider_intents,
-        provider_instance_intents,
+        ExactChanges {
+            provider_intents,
+            provider_instance_intents,
+            provider_base: Some(ProviderTransactionBase::Revision(expected_revision)),
+            ..ExactChanges::default()
+        },
         None,
-        &BTreeSet::new(),
         None,
-        false,
-        &BTreeSet::new(),
-        false,
-        None,
-        Some(expected_revision),
         #[cfg(test)]
         None,
     )
@@ -3442,19 +3345,17 @@ pub fn persist_provider_reset_credential_transaction_at_revision(
     provider_instance_intents: &BTreeSet<String>,
     expected_revision: u64,
 ) -> ConfigStoreResult<u64> {
-    persist_provider_credential_transaction_with_instances_at_revision_inner(
+    persist_exact_credential_transaction_inner(
         data_dir.as_ref(),
         config,
-        provider_intents,
-        provider_instance_intents,
+        ExactChanges {
+            provider_intents,
+            provider_instance_intents,
+            provider_base: Some(ProviderTransactionBase::Revision(expected_revision)),
+            ..ExactChanges::default()
+        },
         None,
-        &BTreeSet::new(),
         None,
-        false,
-        &BTreeSet::new(),
-        false,
-        None,
-        Some(expected_revision),
         #[cfg(test)]
         None,
     )
@@ -3471,21 +3372,10 @@ pub fn persist_mcp_reset_credential_transaction_at_revision(
     persist_exact_credential_transaction_inner(
         data_dir.as_ref(),
         config,
-        &BTreeSet::new(),
-        &BTreeSet::new(),
-        None,
-        &BTreeSet::new(),
-        None,
-        false,
-        &BTreeSet::new(),
-        false,
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some((&intents, expected_revision)),
-        None,
+        ExactChanges {
+            mcp_transaction: Some((&intents, expected_revision)),
+            ..ExactChanges::default()
+        },
         None,
         None,
         #[cfg(test)]
@@ -3526,21 +3416,10 @@ fn persist_mcp_credential_transaction_inner(
     persist_exact_credential_transaction_inner(
         data_dir,
         config,
-        &BTreeSet::new(),
-        &BTreeSet::new(),
-        None,
-        &BTreeSet::new(),
-        None,
-        false,
-        &BTreeSet::new(),
-        false,
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some((intents, expected_revision)),
-        None,
+        ExactChanges {
+            mcp_transaction: Some((intents, expected_revision)),
+            ..ExactChanges::default()
+        },
         None,
         None,
         #[cfg(test)]
@@ -3574,21 +3453,10 @@ pub fn persist_credential_backed_section_reset_at_revision(
     persist_exact_credential_transaction_inner(
         data_dir.as_ref(),
         config,
-        &BTreeSet::new(),
-        &BTreeSet::new(),
-        None,
-        &BTreeSet::new(),
-        None,
-        false,
-        &BTreeSet::new(),
-        false,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some((scope, expected_revision)),
+        ExactChanges {
+            reset_scope: Some((scope, expected_revision)),
+            ..ExactChanges::default()
+        },
         None,
         None,
         #[cfg(test)]
@@ -3693,20 +3561,10 @@ impl ProviderTransactionBase<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn persist_provider_family_with_adoption(
     data_dir: &Path,
     config: &mut crate::Config,
-    provider_intents: &BTreeSet<String>,
-    provider_instance_intents: &BTreeSet<String>,
-    proxy_expected_revision: Option<u64>,
-    env_intents: &BTreeSet<String>,
-    env_expected_revision: Option<u64>,
-    notification_transaction: bool,
-    notification_intents: &BTreeSet<String>,
-    notification_reset: bool,
-    notification_expected_revision: Option<u64>,
-    provider_base: Option<ProviderTransactionBase<'_>>,
+    changes: ExactChanges<'_>,
     facade: &crate::ConfigFacade,
 ) -> ConfigStoreResult<CredentialSectionTransactionCommit> {
     require_modular_exact_adoption(data_dir)?;
@@ -3714,21 +3572,7 @@ fn persist_provider_family_with_adoption(
         persist_exact_credential_transaction_inner(
             data_dir,
             config,
-            provider_intents,
-            provider_instance_intents,
-            proxy_expected_revision,
-            env_intents,
-            env_expected_revision,
-            notification_transaction,
-            notification_intents,
-            notification_reset,
-            notification_expected_revision,
-            None,
-            None,
-            None,
-            provider_base,
-            None,
-            None,
+            changes,
             Some(post_commit),
             None,
             #[cfg(test)]
@@ -3752,16 +3596,11 @@ pub fn persist_provider_instance_credential_transaction_with_adoption(
     persist_provider_family_with_adoption(
         data_dir.as_ref(),
         config,
-        provider_intents,
-        provider_instance_intents,
-        None,
-        &BTreeSet::new(),
-        None,
-        false,
-        &BTreeSet::new(),
-        false,
-        None,
-        None,
+        ExactChanges {
+            provider_intents,
+            provider_instance_intents,
+            ..ExactChanges::default()
+        },
         facade,
     )
 }
@@ -3777,16 +3616,12 @@ pub fn persist_provider_credential_transaction_at_revision_with_adoption(
     persist_provider_family_with_adoption(
         data_dir.as_ref(),
         config,
-        provider_intents,
-        provider_instance_intents,
-        None,
-        &BTreeSet::new(),
-        None,
-        false,
-        &BTreeSet::new(),
-        false,
-        None,
-        Some(ProviderTransactionBase::Revision(expected_revision)),
+        ExactChanges {
+            provider_intents,
+            provider_instance_intents,
+            provider_base: Some(ProviderTransactionBase::Revision(expected_revision)),
+            ..ExactChanges::default()
+        },
         facade,
     )
 }
@@ -3800,16 +3635,11 @@ pub fn persist_provider_instance_deletion_with_adoption(
     persist_provider_family_with_adoption(
         data_dir.as_ref(),
         config,
-        &BTreeSet::new(),
-        &BTreeSet::from([base.instance_id.clone()]),
-        None,
-        &BTreeSet::new(),
-        None,
-        false,
-        &BTreeSet::new(),
-        false,
-        None,
-        Some(ProviderTransactionBase::InstanceDeletion(base)),
+        ExactChanges {
+            provider_instance_intents: &BTreeSet::from([base.instance_id.clone()]),
+            provider_base: Some(ProviderTransactionBase::InstanceDeletion(base)),
+            ..ExactChanges::default()
+        },
         facade,
     )
 }
@@ -3841,16 +3671,11 @@ pub fn persist_proxy_auth_credential_transaction_at_revision_with_adoption(
     persist_provider_family_with_adoption(
         data_dir.as_ref(),
         config,
-        &BTreeSet::from(["__proxy_auth".to_string()]),
-        &BTreeSet::new(),
-        Some(expected_revision),
-        &BTreeSet::new(),
-        None,
-        false,
-        &BTreeSet::new(),
-        false,
-        None,
-        None,
+        ExactChanges {
+            provider_intents: &BTreeSet::from(["__proxy_auth".to_string()]),
+            proxy_expected_revision: Some(expected_revision),
+            ..ExactChanges::default()
+        },
         facade,
     )
 }
@@ -3865,16 +3690,11 @@ pub fn persist_env_var_credential_transaction_at_revision_with_adoption(
     persist_provider_family_with_adoption(
         data_dir.as_ref(),
         config,
-        &BTreeSet::new(),
-        &BTreeSet::new(),
-        None,
-        env_intents,
-        Some(expected_revision),
-        false,
-        &BTreeSet::new(),
-        false,
-        None,
-        None,
+        ExactChanges {
+            env_intents,
+            env_expected_revision: Some(expected_revision),
+            ..ExactChanges::default()
+        },
         facade,
     )
 }
@@ -3890,16 +3710,13 @@ pub fn persist_notification_credential_transaction_at_revision_with_reset_and_ad
     persist_provider_family_with_adoption(
         data_dir.as_ref(),
         config,
-        &BTreeSet::new(),
-        &BTreeSet::new(),
-        None,
-        &BTreeSet::new(),
-        None,
-        true,
-        secret_intents,
-        reset_domain,
-        Some(expected_revision),
-        None,
+        ExactChanges {
+            notification_transaction: true,
+            notification_intents: secret_intents,
+            notification_reset: reset_domain,
+            notification_expected_revision: Some(expected_revision),
+            ..ExactChanges::default()
+        },
         facade,
     )
 }
@@ -3935,23 +3752,16 @@ fn persist_scoped_section_with_adoption(
         persist_exact_credential_transaction_inner(
             data_dir,
             config,
-            &BTreeSet::new(),
-            &BTreeSet::new(),
-            None,
-            &BTreeSet::new(),
-            None,
-            false,
-            &BTreeSet::new(),
-            false,
-            None,
-            None,
-            connect_transaction.map(|intents| (intents, expected_revision)),
-            access_transaction
-                .as_ref()
-                .map(|(password, devices)| (*password, *devices, expected_revision)),
-            None,
-            mcp_transaction.map(|intents| (intents, expected_revision)),
-            reset.then_some((scope, expected_revision)),
+            ExactChanges {
+                connect_transaction: connect_transaction
+                    .map(|intents| (intents, expected_revision)),
+                access_transaction: access_transaction
+                    .as_ref()
+                    .map(|(password, devices)| (*password, *devices, expected_revision)),
+                mcp_transaction: mcp_transaction.map(|intents| (intents, expected_revision)),
+                reset_scope: reset.then_some((scope, expected_revision)),
+                ..ExactChanges::default()
+            },
             Some(post_commit),
             None,
             #[cfg(test)]
@@ -4107,21 +3917,10 @@ where
     let revision = persist_exact_credential_transaction_inner(
         data_dir.as_ref(),
         config,
-        &BTreeSet::new(),
-        &BTreeSet::new(),
-        None,
-        &BTreeSet::new(),
-        None,
-        false,
-        &BTreeSet::new(),
-        false,
-        None,
-        None,
-        None,
-        None,
-        None,
-        None,
-        Some((ExactTransactionScope::ClusterFabric, expected_revision)),
+        ExactChanges {
+            reset_scope: Some((ExactTransactionScope::ClusterFabric, expected_revision)),
+            ..ExactChanges::default()
+        },
         None,
         Some(&mut callback),
         #[cfg(test)]
@@ -4163,192 +3962,108 @@ fn persist_provider_credential_transaction_inner(
     provider_intents: &BTreeSet<String>,
     fault: Option<MigrationFault>,
 ) -> ConfigStoreResult<()> {
-    persist_provider_credential_transaction_with_instances_inner(
+    persist_exact_credential_transaction_inner(
         data_dir,
         config,
-        provider_intents,
-        &BTreeSet::new(),
-        provider_intents
-            .contains("__proxy_auth")
-            .then(|| CredentialStore::open(data_dir).revision_unchecked())
-            .transpose()?,
-        &BTreeSet::new(),
+        ExactChanges {
+            provider_intents,
+            proxy_expected_revision: provider_intents
+                .contains("__proxy_auth")
+                .then(|| CredentialStore::open(data_dir).revision_unchecked())
+                .transpose()?,
+            ..ExactChanges::default()
+        },
         None,
-        false,
-        &BTreeSet::new(),
-        false,
         None,
+        #[cfg(test)]
         fault,
     )
     .map(|_| ())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn persist_provider_credential_transaction_with_instances_inner(
-    data_dir: &Path,
-    config: &mut crate::Config,
-    provider_intents: &BTreeSet<String>,
-    provider_instance_intents: &BTreeSet<String>,
+mod exact;
+use exact::{Domains, SectionPreflight};
+
+/// Inputs are named at each caller. An empty set means no changes for that
+/// domain; notifications retain a separate flag for metadata-only updates.
+#[derive(Clone, Copy)]
+struct ExactChanges<'a> {
+    provider_intents: &'a BTreeSet<String>,
+    provider_instance_intents: &'a BTreeSet<String>,
     proxy_expected_revision: Option<u64>,
-    env_intents: &BTreeSet<String>,
+    env_intents: &'a BTreeSet<String>,
     env_expected_revision: Option<u64>,
     notification_transaction: bool,
-    notification_intents: &BTreeSet<String>,
+    notification_intents: &'a BTreeSet<String>,
     notification_reset: bool,
     notification_expected_revision: Option<u64>,
-    #[cfg(test)] fault: Option<MigrationFault>,
-) -> ConfigStoreResult<u64> {
-    persist_provider_credential_transaction_with_instances_at_revision_inner(
-        data_dir,
-        config,
-        provider_intents,
-        provider_instance_intents,
-        proxy_expected_revision,
-        env_intents,
-        env_expected_revision,
-        notification_transaction,
-        notification_intents,
-        notification_reset,
-        notification_expected_revision,
-        None,
-        #[cfg(test)]
-        fault,
-    )
+    cluster_transaction: Option<(
+        &'a BTreeMap<String, crate::ClusterNodeCredentialIntents>,
+        u64,
+    )>,
+    connect_transaction: Option<(&'a crate::patch::ConnectSecretIntents, u64)>,
+    access_transaction: Option<(bool, &'a BTreeSet<String>, u64)>,
+    provider_base: Option<ProviderTransactionBase<'a>>,
+    mcp_transaction: Option<(&'a BTreeSet<CredentialRef>, u64)>,
+    reset_scope: Option<(ExactTransactionScope, u64)>,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn persist_provider_credential_transaction_with_instances_at_revision_inner(
-    data_dir: &Path,
-    config: &mut crate::Config,
-    provider_intents: &BTreeSet<String>,
-    provider_instance_intents: &BTreeSet<String>,
-    proxy_expected_revision: Option<u64>,
-    env_intents: &BTreeSet<String>,
-    env_expected_revision: Option<u64>,
-    notification_transaction: bool,
-    notification_intents: &BTreeSet<String>,
-    notification_reset: bool,
-    notification_expected_revision: Option<u64>,
-    provider_expected_revision: Option<u64>,
-    #[cfg(test)] fault: Option<MigrationFault>,
-) -> ConfigStoreResult<u64> {
-    persist_exact_credential_transaction_inner(
-        data_dir,
-        config,
-        provider_intents,
-        provider_instance_intents,
-        proxy_expected_revision,
-        env_intents,
-        env_expected_revision,
-        notification_transaction,
-        notification_intents,
-        notification_reset,
-        notification_expected_revision,
-        None,
-        None,
-        None,
-        provider_expected_revision.map(ProviderTransactionBase::Revision),
-        None,
-        None,
-        None,
-        None,
-        #[cfg(test)]
-        fault,
-    )
+impl Default for ExactChanges<'_> {
+    fn default() -> Self {
+        static EMPTY: BTreeSet<String> = BTreeSet::new();
+        Self {
+            provider_intents: &EMPTY,
+            provider_instance_intents: &EMPTY,
+            proxy_expected_revision: None,
+            env_intents: &EMPTY,
+            env_expected_revision: None,
+            notification_transaction: false,
+            notification_intents: &EMPTY,
+            notification_reset: false,
+            notification_expected_revision: None,
+            cluster_transaction: None,
+            connect_transaction: None,
+            access_transaction: None,
+            provider_base: None,
+            mcp_transaction: None,
+            reset_scope: None,
+        }
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn persist_exact_credential_transaction_inner(
     data_dir: &Path,
     config: &mut crate::Config,
-    provider_intents: &BTreeSet<String>,
-    provider_instance_intents: &BTreeSet<String>,
-    proxy_expected_revision: Option<u64>,
-    env_intents: &BTreeSet<String>,
-    env_expected_revision: Option<u64>,
-    notification_transaction: bool,
-    notification_intents: &BTreeSet<String>,
-    notification_reset: bool,
-    notification_expected_revision: Option<u64>,
-    cluster_transaction: Option<(&BTreeMap<String, crate::ClusterNodeCredentialIntents>, u64)>,
-    connect_transaction: Option<(&crate::patch::ConnectSecretIntents, u64)>,
-    access_transaction: Option<(bool, &BTreeSet<String>, u64)>,
-    provider_base: Option<ProviderTransactionBase<'_>>,
-    mcp_transaction: Option<(&BTreeSet<CredentialRef>, u64)>,
-    reset_scope: Option<(ExactTransactionScope, u64)>,
+    changes: ExactChanges<'_>,
     mut section_post_commit: Option<SectionPostCommit<'_>>,
     mut cluster_post_commit: Option<ClusterPostCommit<'_>>,
     #[cfg(test)] fault: Option<MigrationFault>,
 ) -> ConfigStoreResult<u64> {
+    let domains = changes.classify()?;
+    let Domains {
+        proxy_only,
+        env_only,
+        notification_only,
+        cluster_only,
+        connect_only,
+        access_only,
+        mcp_only,
+    } = domains;
+    let ExactChanges {
+        provider_base,
+        cluster_transaction,
+        reset_scope,
+        proxy_expected_revision,
+        env_expected_revision,
+        notification_expected_revision,
+        connect_transaction,
+        access_transaction,
+        notification_reset,
+        env_intents,
+        ..
+    } = changes;
     let reset_is = |scope| reset_scope.is_some_and(|(reset, _)| reset == scope);
-    let proxy_only = (provider_intents.len() == 1
-        && provider_intents.contains("__proxy_auth")
-        && provider_instance_intents.is_empty())
-        || reset_is(ExactTransactionScope::ProxyAuth);
-    let env_only = provider_intents.is_empty()
-        && provider_instance_intents.is_empty()
-        && (!env_intents.is_empty() || reset_is(ExactTransactionScope::EnvVars));
-    let notification_only = provider_intents.is_empty()
-        && provider_instance_intents.is_empty()
-        && env_intents.is_empty()
-        && (notification_transaction || reset_is(ExactTransactionScope::Notifications))
-        && cluster_transaction.is_none()
-        && connect_transaction.is_none()
-        && access_transaction.is_none();
-    let cluster_only = provider_intents.is_empty()
-        && provider_instance_intents.is_empty()
-        && env_intents.is_empty()
-        && !notification_transaction
-        && (cluster_transaction.is_some() || reset_is(ExactTransactionScope::ClusterFabric))
-        && connect_transaction.is_none()
-        && access_transaction.is_none();
-    let connect_only = provider_intents.is_empty()
-        && provider_instance_intents.is_empty()
-        && env_intents.is_empty()
-        && !notification_transaction
-        && cluster_transaction.is_none()
-        && (connect_transaction.is_some() || reset_is(ExactTransactionScope::Connect))
-        && access_transaction.is_none();
-    let access_only = provider_intents.is_empty()
-        && provider_instance_intents.is_empty()
-        && env_intents.is_empty()
-        && !notification_transaction
-        && cluster_transaction.is_none()
-        && connect_transaction.is_none()
-        && (access_transaction.is_some() || reset_is(ExactTransactionScope::AccessControl));
-    let mcp_only = mcp_transaction.is_some()
-        && provider_intents.is_empty()
-        && provider_instance_intents.is_empty()
-        && env_intents.is_empty()
-        && !notification_transaction
-        && cluster_transaction.is_none()
-        && connect_transaction.is_none()
-        && access_transaction.is_none();
-    if !env_intents.is_empty() && !env_only {
-        return Err(ConfigStoreError::Validation(
-            "env credentials must be updated in their own transaction".to_string(),
-        ));
-    }
-    if !notification_intents.is_empty() && !notification_only {
-        return Err(ConfigStoreError::Validation(
-            "notification credentials must be updated in their own transaction".to_string(),
-        ));
-    }
-    if cluster_transaction.is_some() && !cluster_only {
-        return Err(ConfigStoreError::Validation(
-            "cluster credentials must be updated in their own transaction".to_string(),
-        ));
-    }
-    if connect_transaction.is_some() && !connect_only {
-        return Err(ConfigStoreError::Validation(
-            "connect credentials must be updated in their own transaction".to_string(),
-        ));
-    }
-    if access_transaction.is_some() && !access_only {
-        return Err(ConfigStoreError::Validation(
-            "access-control credentials must be updated in their own transaction".to_string(),
-        ));
-    }
+
     std::fs::create_dir_all(data_dir)?;
     let lock = open_migration_lock(&data_dir.join(LOCK_FILE))?;
     lock.lock()?;
@@ -4362,158 +4077,13 @@ fn persist_exact_credential_transaction_inner(
     )?;
     discard_uncommitted(data_dir)?;
 
-    if crate::modular_authority_boundary_present(data_dir)? {
-        if !crate::has_completed_section_layout_marker(data_dir)? {
-            return Err(ConfigStoreError::Validation(
-                "modular configuration authority evidence is incomplete; credential mutation is forbidden"
-                    .to_string(),
-            ));
-        }
-        if !crate::section_layout_is_active(data_dir)? {
-            return Err(ConfigStoreError::Validation(
-                "completed modular configuration requires legacy-root reconciliation before credential mutation"
-                    .to_string(),
-            ));
-        }
-    }
-
-    let exact_scope = if let Some((scope, _)) = reset_scope {
-        Some(scope)
-    } else if proxy_only {
-        Some(ExactTransactionScope::ProxyAuth)
-    } else if env_only {
-        Some(ExactTransactionScope::EnvVars)
-    } else if notification_only {
-        Some(ExactTransactionScope::Notifications)
-    } else if connect_only {
-        Some(ExactTransactionScope::Connect)
-    } else if access_only {
-        Some(ExactTransactionScope::AccessControl)
-    } else if cluster_only {
-        Some(ExactTransactionScope::ClusterFabric)
-    } else if mcp_only {
-        Some(ExactTransactionScope::Mcp)
-    } else if crate::section_layout_is_active(data_dir)? {
-        Some(ExactTransactionScope::Providers)
-    } else {
-        None
-    };
-    let active_section = if let Some(scope) = exact_scope {
-        crate::section_layout_is_active(data_dir)?
-            .then(|| load_active_exact_section(data_dir, scope))
-            .transpose()?
-    } else {
-        None
-    };
-    if let Some(section) = active_section
-        .as_ref()
-        .filter(|_| exact_scope == Some(ExactTransactionScope::Providers))
-    {
-        let old: Value = serde_json::from_slice(&section.legacy_root)?;
-        let guard = |before: &Value, kind: &str, url: Option<&str>| {
-            if (before["credential_ref"].is_string() || before["api_key_from_env"] == true)
-                && (before["provider_type"]
-                    .as_str()
-                    .is_some_and(|old| old != kind)
-                    || !crate::same_provider_origin(before["base_url"].as_str(), url))
-            {
-                return Err(ConfigStoreError::Validation(
-                    "Changing provider origin requires a new API key".into(),
-                ));
-            }
-            Ok(())
-        };
-        for (id, instance) in &config.provider_instances {
-            if !provider_instance_intents.contains(id) {
-                guard(
-                    &old["provider_instances"][id],
-                    &instance.provider_type,
-                    instance.base_url.as_deref(),
-                )?;
-            }
-        }
-        let providers = serde_json::to_value(config.providers())?;
-        for kind in ["openai", "anthropic", "gemini", "bodhi"] {
-            if !provider_intents.contains(kind) && providers[kind].is_object() {
-                guard(&old[kind], kind, providers[kind]["base_url"].as_str())?;
-            }
-        }
-    }
-    let provider_instance_deletion = if let Some(ProviderTransactionBase::InstanceDeletion(base)) =
-        provider_base
-    {
-        let section = active_section
-            .as_ref()
-            .filter(|_| exact_scope == Some(ExactTransactionScope::Providers))
-            .ok_or_else(|| {
-                ConfigStoreError::Validation("durable Providers section is unavailable".to_string())
-            })?;
-        if section.original != base.original {
-            return Err(ConfigStoreError::Conflict {
-                expected: base.revision,
-                actual: section.expected_revision,
-            });
-        }
-        if !base
-            .providers
-            .provider_instances
-            .contains_key(&base.instance_id)
-            || config.provider_instances.contains_key(&base.instance_id)
-        {
-            return Err(ConfigStoreError::Validation(
-                "provider deletion candidate must remove the selected instance".to_string(),
-            ));
-        }
-        if base.providers.defaults != config.defaults
-            || config.default_provider_instance.as_deref() == Some(base.instance_id.as_str())
-            || config.defaults.as_ref().is_some_and(|defaults| {
-                !crate::model_default_reference_paths(defaults, &base.instance_id).is_empty()
-            })
-        {
-            return Err(ConfigStoreError::Validation(
-                "provider deletion must preserve model defaults and remove the instance from routing".to_string(),
-            ));
-        }
-        Some(base.instance_id.clone())
-    } else {
-        None
-    };
-    let client_section_revision = match exact_scope {
-        Some(ExactTransactionScope::Providers) => {
-            provider_base.map(ProviderTransactionBase::revision)
-        }
-        Some(ExactTransactionScope::Mcp) => {
-            mcp_transaction.map(|(_, expected_revision)| expected_revision)
-        }
-        Some(ExactTransactionScope::ProxyAuth) => proxy_expected_revision,
-        Some(ExactTransactionScope::EnvVars) => env_expected_revision,
-        Some(ExactTransactionScope::Notifications) => notification_expected_revision,
-        Some(ExactTransactionScope::Connect) => {
-            connect_transaction.map(|(_, expected_revision)| expected_revision)
-        }
-        Some(ExactTransactionScope::AccessControl) => {
-            access_transaction.map(|(_, _, expected_revision)| expected_revision)
-        }
-        Some(ExactTransactionScope::ClusterFabric) => {
-            cluster_transaction.map(|(_, expected_revision)| expected_revision)
-        }
-        None => None,
-    }
-    .or_else(|| reset_scope.map(|(_, expected_revision)| expected_revision));
-    if let Some(section) = active_section.as_ref() {
-        if let Some(expected) = client_section_revision {
-            if section.expected_revision != expected {
-                return Err(ConfigStoreError::Conflict {
-                    expected,
-                    actual: section.expected_revision,
-                });
-            }
-        } else if !matches!(exact_scope, Some(ExactTransactionScope::Providers)) {
-            return Err(ConfigStoreError::Validation(
-                "owned section revision precondition is required".to_string(),
-            ));
-        }
-    }
+    // All authority and revision checks follow recovery while the migration
+    // lock is held. The lock continues to fence staging, publication and adoption.
+    let SectionPreflight {
+        exact_scope,
+        active_section,
+        provider_instance_deletion,
+    } = changes.check_section(data_dir, config, domains)?;
 
     let credentials_original = read_target_or_empty(&data_dir.join(CREDENTIALS_FILE))?;
     let providers_original = read_target_or_empty(&data_dir.join(PROVIDERS_FILE))?;
@@ -4522,209 +4092,14 @@ fn persist_exact_credential_transaction_inner(
         .as_ref()
         .map(|section| section.legacy_root.as_slice())
         .unwrap_or(config_original.as_slice());
-    if access_only
-        && !reset_is(ExactTransactionScope::AccessControl)
-        && access_repair_required_from_document(domain_original)?
-        && !config
-            .access_control
-            .as_ref()
-            .is_some_and(|access| access.repair_required)
-    {
-        return Err(ConfigStoreError::Validation(
-            "access-control repair state is server-owned and requires an explicit reset"
-                .to_string(),
-        ));
-    }
-    let persisted_instance_refs = provider_instance_refs_from_document(
-        if exact_scope == Some(ExactTransactionScope::Providers) {
-            domain_original
-        } else {
-            &config_original
-        },
+    let (store, prepared) = changes.prepare_document(
+        data_dir,
+        config,
+        domains,
+        exact_scope,
+        domain_original,
+        &config_original,
     )?;
-    let persisted_provider_refs =
-        provider_refs_from_document(if exact_scope == Some(ExactTransactionScope::Providers) {
-            domain_original
-        } else {
-            &config_original
-        })?;
-    let persisted_mcp_refs = if mcp_only {
-        mcp_refs_from_document(domain_original)?
-    } else {
-        BTreeSet::new()
-    };
-    let persisted_env_refs = env_refs_from_document(domain_original)?;
-    let persisted_notification_refs = notification_refs_from_document(domain_original)?;
-    let persisted_connect_refs = if connect_only {
-        connect_refs_from_document(domain_original)?
-    } else {
-        BTreeMap::new()
-    };
-    let persisted_access_refs = if access_only {
-        access_refs_from_document(domain_original)?
-    } else {
-        crate::credential_store::PersistedAccessCredentialRefs::default()
-    };
-    let persisted_cluster_refs = if cluster_only {
-        cluster_node_refs_from_document(domain_original)?
-    } else {
-        BTreeMap::new()
-    };
-    let reset_refs = if let Some((scope, _)) = reset_scope {
-        let mut references = BTreeSet::new();
-        match scope {
-            ExactTransactionScope::ProxyAuth => {
-                let root: Value = serde_json::from_slice(domain_original)?;
-                let reference = root
-                    .get("proxy_auth_credential_ref")
-                    .and_then(Value::as_str)
-                    .map(|value| CredentialRef::parse(value.to_string()))
-                    .transpose()?
-                    .unwrap_or(credential_ref("proxy", "default", "auth")?);
-                references.insert(reference);
-            }
-            ExactTransactionScope::EnvVars => {
-                references.extend(persisted_env_refs.values().cloned());
-            }
-            ExactTransactionScope::Notifications => {
-                references.extend(persisted_notification_refs.values().cloned());
-            }
-            ExactTransactionScope::Connect => {
-                for (token, app_secret) in persisted_connect_refs.values() {
-                    references.extend(token.iter().chain(app_secret.iter()).cloned());
-                }
-            }
-            ExactTransactionScope::AccessControl => {
-                references.extend(persisted_access_refs.password.iter().cloned());
-                references.extend(persisted_access_refs.devices.values().cloned());
-                references.extend(access_repair_credential_refs()?);
-            }
-            ExactTransactionScope::ClusterFabric => {
-                for metadata in persisted_cluster_refs.values() {
-                    references.extend(metadata.references().cloned());
-                }
-            }
-            ExactTransactionScope::Providers | ExactTransactionScope::Mcp => {
-                unreachable!("provider and MCP resets use their runtime-staged exact transactions")
-            }
-        }
-        references
-    } else {
-        BTreeSet::new()
-    };
-    if env_only {
-        for name in env_intents {
-            if let Some(reference) = persisted_env_refs.get(name) {
-                ensure_env_ref_exclusive(data_dir, reference.as_str(), name)?;
-            }
-        }
-    }
-    if notification_only {
-        for channel in ["ntfy", "bark"] {
-            let configured = if channel == "ntfy" {
-                config.notifications.ntfy.configured
-            } else {
-                config.notifications.bark.configured
-            };
-            if !persisted_notification_refs.contains_key(channel)
-                && !notification_intents.contains(channel)
-                && !configured
-            {
-                continue;
-            }
-            let reference =
-                persisted_notification_refs
-                    .get(channel)
-                    .cloned()
-                    .unwrap_or(credential_ref(
-                        "notification",
-                        channel,
-                        if channel == "ntfy" {
-                            "token"
-                        } else {
-                            "device_key"
-                        },
-                    )?);
-            ensure_notification_ref_exclusive(data_dir, reference.as_str(), channel)?;
-        }
-    }
-    if let Some((node_intents, _)) = cluster_transaction {
-        let mut refs = BTreeSet::new();
-        for node_id in node_intents.keys() {
-            refs.insert(crate::cluster_password_credential_ref(node_id)?);
-            refs.insert(crate::cluster_private_key_credential_ref(node_id)?);
-            refs.insert(crate::cluster_passphrase_credential_ref(node_id)?);
-            if let Some(metadata) = persisted_cluster_refs.get(node_id) {
-                refs.extend(metadata.references().cloned());
-            }
-        }
-        ensure_cluster_refs_are_safe(data_dir, &refs, &[])?;
-    }
-    if connect_only {
-        for (id, (token_ref, app_secret_ref)) in &persisted_connect_refs {
-            if let Some(reference) = token_ref {
-                ensure_connect_ref_exclusive(data_dir, reference.as_str(), id, "token")?;
-            }
-            if let Some(reference) = app_secret_ref {
-                ensure_connect_ref_exclusive(data_dir, reference.as_str(), id, "app_secret")?;
-            }
-        }
-    }
-    if let Some((password_intent, device_intents, _)) = access_transaction {
-        if let Some(reference) = persisted_access_refs.password.as_ref() {
-            ensure_access_ref_exclusive(data_dir, reference.as_str(), None)?;
-        } else if password_intent {
-            let reference = crate::config_crypto::access_password_credential_ref()?;
-            ensure_access_ref_exclusive(data_dir, reference.as_str(), None)?;
-        }
-        for device_id in device_intents {
-            let reference = persisted_access_refs
-                .devices
-                .get(device_id)
-                .cloned()
-                .map(Ok)
-                .unwrap_or_else(|| crate::config_crypto::access_device_credential_ref(device_id))?;
-            ensure_access_ref_exclusive(data_dir, reference.as_str(), Some(device_id))?;
-        }
-    }
-    let store = CredentialStore::open(data_dir);
-    let prepared = if reset_scope.is_some() {
-        Some(store.prepare_clear_owned_references(config, &reset_refs)?)
-    } else if env_only {
-        store.prepare_env_var_intents(config, env_intents, &persisted_env_refs)?
-    } else if notification_only {
-        store.prepare_notification_intents(
-            config,
-            notification_intents,
-            &persisted_notification_refs,
-            notification_reset,
-        )?
-    } else if let Some((node_intents, _)) = cluster_transaction {
-        store.prepare_cluster_node_intents(config, node_intents, &persisted_cluster_refs)?
-    } else if let Some((connect_intents, _)) = connect_transaction {
-        store.prepare_connect_intents(config, connect_intents, &persisted_connect_refs)?
-    } else if let Some((password_intent, device_intents, _)) = access_transaction {
-        store.prepare_access_control_intents(
-            config,
-            password_intent,
-            device_intents,
-            &persisted_access_refs,
-        )?
-    } else if let Some((intents, _)) = mcp_transaction {
-        if intents.is_empty() {
-            Some(store.prepare_clear_owned_references(config, &persisted_mcp_refs)?)
-        } else {
-            store.prepare_mcp_intents(config, intents, &persisted_mcp_refs)?
-        }
-    } else {
-        store.prepare_provider_api_key_intents(
-            config,
-            provider_intents,
-            &persisted_provider_refs,
-            provider_instance_intents,
-            &persisted_instance_refs,
-        )?
-    };
     let mut prepared = match prepared {
         Some(prepared) => prepared,
         None if provider_base.is_some() || cluster_transaction.is_some() => {
@@ -18094,21 +17469,14 @@ mod tests {
                 persist_exact_credential_transaction_inner(
                     data_dir,
                     config,
-                    &providers,
-                    &empty,
-                    Some(expected_revision),
-                    &empty,
-                    None,
-                    false,
-                    &empty,
-                    false,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
+                    ExactChanges {
+                        provider_intents: &providers,
+                        provider_instance_intents: &empty,
+                        proxy_expected_revision: Some(expected_revision),
+                        env_intents: &empty,
+                        notification_intents: &empty,
+                        ..ExactChanges::default()
+                    },
                     None,
                     None,
                     Some(fault),
@@ -18123,21 +17491,14 @@ mod tests {
                 persist_exact_credential_transaction_inner(
                     data_dir,
                     config,
-                    &empty,
-                    &empty,
-                    None,
-                    &intents,
-                    Some(expected_revision),
-                    false,
-                    &empty,
-                    false,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
+                    ExactChanges {
+                        provider_intents: &empty,
+                        provider_instance_intents: &empty,
+                        env_intents: &intents,
+                        env_expected_revision: Some(expected_revision),
+                        notification_intents: &empty,
+                        ..ExactChanges::default()
+                    },
                     None,
                     None,
                     Some(fault),
@@ -18148,21 +17509,15 @@ mod tests {
                 persist_exact_credential_transaction_inner(
                     data_dir,
                     config,
-                    &empty,
-                    &empty,
-                    None,
-                    &empty,
-                    None,
-                    true,
-                    &intents,
-                    false,
-                    Some(expected_revision),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
+                    ExactChanges {
+                        provider_intents: &empty,
+                        provider_instance_intents: &empty,
+                        env_intents: &empty,
+                        notification_transaction: true,
+                        notification_intents: &intents,
+                        notification_expected_revision: Some(expected_revision),
+                        ..ExactChanges::default()
+                    },
                     None,
                     None,
                     Some(fault),
@@ -18174,21 +17529,14 @@ mod tests {
                 persist_exact_credential_transaction_inner(
                     data_dir,
                     config,
-                    &empty,
-                    &empty,
-                    None,
-                    &empty,
-                    None,
-                    false,
-                    &empty,
-                    false,
-                    None,
-                    None,
-                    Some((&intents, expected_revision)),
-                    None,
-                    None,
-                    None,
-                    None,
+                    ExactChanges {
+                        provider_intents: &empty,
+                        provider_instance_intents: &empty,
+                        env_intents: &empty,
+                        notification_intents: &empty,
+                        connect_transaction: Some((&intents, expected_revision)),
+                        ..ExactChanges::default()
+                    },
                     None,
                     None,
                     Some(fault),
@@ -18197,21 +17545,14 @@ mod tests {
             ExactTransactionScope::AccessControl => persist_exact_credential_transaction_inner(
                 data_dir,
                 config,
-                &empty,
-                &empty,
-                None,
-                &empty,
-                None,
-                false,
-                &empty,
-                false,
-                None,
-                None,
-                None,
-                Some((true, &empty, expected_revision)),
-                None,
-                None,
-                None,
+                ExactChanges {
+                    provider_intents: &empty,
+                    provider_instance_intents: &empty,
+                    env_intents: &empty,
+                    notification_intents: &empty,
+                    access_transaction: Some((true, &empty, expected_revision)),
+                    ..ExactChanges::default()
+                },
                 None,
                 None,
                 Some(fault),
@@ -21592,17 +20933,15 @@ mod tests {
                 description: None,
             });
             let intents = BTreeSet::from(["RECOVER_TOKEN".to_string()]);
-            let error = persist_provider_credential_transaction_with_instances_inner(
+            let error = persist_exact_credential_transaction_inner(
                 dir.path(),
                 &mut candidate,
-                &BTreeSet::new(),
-                &BTreeSet::new(),
+                ExactChanges {
+                    env_intents: &intents,
+                    env_expected_revision: Some(revision),
+                    ..ExactChanges::default()
+                },
                 None,
-                &intents,
-                Some(revision),
-                false,
-                &BTreeSet::new(),
-                false,
                 None,
                 Some(fault),
             )
@@ -21644,17 +20983,15 @@ mod tests {
             configured: true,
             description: Some(description.to_string()),
         });
-        let error = persist_provider_credential_transaction_with_instances_inner(
+        let error = persist_exact_credential_transaction_inner(
             data_dir,
             &mut candidate,
-            &BTreeSet::new(),
-            &BTreeSet::new(),
+            ExactChanges {
+                env_intents: &BTreeSet::from(["RACE_TOKEN".to_string()]),
+                env_expected_revision: Some(revision),
+                ..ExactChanges::default()
+            },
             None,
-            &BTreeSet::from(["RACE_TOKEN".to_string()]),
-            Some(revision),
-            false,
-            &BTreeSet::new(),
-            false,
             None,
             Some(MigrationFault::AfterCredentials),
         )
@@ -22263,17 +21600,14 @@ mod tests {
             .unwrap();
         let (mut candidate, instance_intents) =
             provider_instance_transaction_candidate("work", "sk-instance-transaction");
-        persist_provider_credential_transaction_with_instances_inner(
+        persist_exact_credential_transaction_inner(
             dir.path(),
             &mut candidate,
-            &BTreeSet::new(),
-            &instance_intents,
+            ExactChanges {
+                provider_instance_intents: &instance_intents,
+                ..ExactChanges::default()
+            },
             None,
-            &BTreeSet::new(),
-            None,
-            false,
-            &BTreeSet::new(),
-            false,
             None,
             None,
         )
@@ -22365,21 +21699,11 @@ mod tests {
             let error = persist_exact_credential_transaction_inner(
                 data_dir,
                 &mut config,
-                &BTreeSet::new(),
-                &intents,
-                None,
-                &BTreeSet::new(),
-                None,
-                false,
-                &BTreeSet::new(),
-                false,
-                None,
-                None,
-                None,
-                None,
-                Some(ProviderTransactionBase::InstanceDeletion(&base)),
-                None,
-                None,
+                ExactChanges {
+                    provider_instance_intents: &intents,
+                    provider_base: Some(ProviderTransactionBase::InstanceDeletion(&base)),
+                    ..ExactChanges::default()
+                },
                 None,
                 None,
                 Some(fault),
@@ -22495,17 +21819,14 @@ mod tests {
 
         let mut candidate = current.clone();
         candidate.provider_instances.remove("work");
-        persist_provider_credential_transaction_with_instances_inner(
+        persist_exact_credential_transaction_inner(
             dir.path(),
             &mut candidate,
-            &BTreeSet::new(),
-            &BTreeSet::from(["work".to_string()]),
+            ExactChanges {
+                provider_instance_intents: &BTreeSet::from(["work".to_string()]),
+                ..ExactChanges::default()
+            },
             None,
-            &BTreeSet::new(),
-            None,
-            false,
-            &BTreeSet::new(),
-            false,
             None,
             Some(MigrationFault::AfterExactCommitCredentialClearRace),
         )
@@ -23253,17 +22574,15 @@ mod tests {
             description: None,
         });
         let intents = BTreeSet::from(["TOKEN".to_string()]);
-        let error = persist_provider_credential_transaction_with_instances_inner(
+        let error = persist_exact_credential_transaction_inner(
             dir.path(),
             &mut candidate,
-            &BTreeSet::new(),
-            &BTreeSet::new(),
+            ExactChanges {
+                env_intents: &intents,
+                env_expected_revision: Some(0),
+                ..ExactChanges::default()
+            },
             None,
-            &intents,
-            Some(0),
-            false,
-            &BTreeSet::new(),
-            false,
             None,
             Some(MigrationFault::AfterManifest),
         )
@@ -23425,17 +22744,15 @@ mod tests {
             configured: true,
             description: None,
         });
-        let error = persist_provider_credential_transaction_with_instances_inner(
+        let error = persist_exact_credential_transaction_inner(
             dir,
             &mut candidate,
-            &BTreeSet::new(),
-            &BTreeSet::new(),
+            ExactChanges {
+                env_intents: &BTreeSet::from([name.to_string()]),
+                env_expected_revision: Some(0),
+                ..ExactChanges::default()
+            },
             None,
-            &BTreeSet::from([name.to_string()]),
-            Some(0),
-            false,
-            &BTreeSet::new(),
-            false,
             None,
             Some(MigrationFault::AfterCredentials),
         )
@@ -23582,17 +22899,15 @@ mod tests {
                 candidate.env_vars[0].configured = false;
                 candidate.env_vars[0].description = Some("transaction-clear".to_string());
             }
-            let error = persist_provider_credential_transaction_with_instances_inner(
+            let error = persist_exact_credential_transaction_inner(
                 dir.path(),
                 &mut candidate,
-                &BTreeSet::new(),
-                &BTreeSet::new(),
+                ExactChanges {
+                    env_intents: &BTreeSet::from(["TOKEN".to_string()]),
+                    env_expected_revision: Some(1),
+                    ..ExactChanges::default()
+                },
                 None,
-                &BTreeSet::from(["TOKEN".to_string()]),
-                Some(1),
-                false,
-                &BTreeSet::new(),
-                false,
                 None,
                 Some(MigrationFault::AfterCredentials),
             )
@@ -24128,18 +23443,16 @@ mod tests {
             crate::Config::from_data_dir_without_publish(Some(dir.path().to_path_buf()));
         candidate.notifications.ntfy.topic = "metadata-after-race".to_string();
 
-        let revision = persist_provider_credential_transaction_with_instances_inner(
+        let revision = persist_exact_credential_transaction_inner(
             dir.path(),
             &mut candidate,
-            &BTreeSet::new(),
-            &BTreeSet::new(),
+            ExactChanges {
+                notification_transaction: true,
+                notification_expected_revision: Some(0),
+                ..ExactChanges::default()
+            },
             None,
-            &BTreeSet::new(),
             None,
-            true,
-            &BTreeSet::new(),
-            false,
-            Some(0),
             Some(MigrationFault::AfterExactCommitUnrelatedCredentialRace),
         )
         .unwrap();
@@ -24169,18 +23482,17 @@ mod tests {
         candidate.notifications.bark.enabled = true;
         candidate.notifications.bark.device_key = Some("bark-transaction-secret".to_string());
         candidate.notifications.bark.configured = true;
-        let error = persist_provider_credential_transaction_with_instances_inner(
+        let error = persist_exact_credential_transaction_inner(
             dir.path(),
             &mut candidate,
-            &BTreeSet::new(),
-            &BTreeSet::new(),
+            ExactChanges {
+                notification_transaction: true,
+                notification_intents: &BTreeSet::from(["bark".to_string()]),
+                notification_expected_revision: Some(0),
+                ..ExactChanges::default()
+            },
             None,
-            &BTreeSet::new(),
             None,
-            true,
-            &BTreeSet::from(["bark".to_string()]),
-            false,
-            Some(0),
             Some(MigrationFault::AfterManifest),
         )
         .unwrap_err();
