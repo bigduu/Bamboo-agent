@@ -80,6 +80,18 @@ enum PreviousActivity {
     IdleGoal,
 }
 
+fn restart_project(state: &AppState, root: &Path, name: &str) -> bamboo_domain::ProjectId {
+    // These Managers wake before any chat has supplied an explicit workspace.
+    // Root execution must resolve a configured Project folder on both Hosts.
+    let workspace = root.join("project");
+    std::fs::create_dir(&workspace).unwrap();
+    state
+        .project_store
+        .create_with_project_path(name, None, workspace.to_string_lossy(), vec![])
+        .unwrap()
+        .id
+}
+
 async fn queue_manager_report(
     state: &AppState,
     binding: &bamboo_domain::ProjectManagerBinding,
@@ -154,11 +166,7 @@ async fn verify_manager_hold(previous: PreviousActivity) {
                 .configure(bamboo_server::configure_routes),
         )
         .await;
-        let project = state
-            .project_store
-            .create("Old manager receipt", None)
-            .unwrap()
-            .id;
+        let project = restart_project(&state, &root, "Old manager receipt");
         let other = state.project_store.create("Idle project", None).unwrap().id;
         owner_post!(
             app,
@@ -346,11 +354,7 @@ async fn a_saved_manager_condition_remains_armed_until_explicit_project_resume()
                 .configure(bamboo_server::configure_routes),
         )
         .await;
-        let project = state
-            .project_store
-            .create("Old condition", None)
-            .unwrap()
-            .id;
+        let project = restart_project(&state, &root, "Old condition");
         let opened = owner_post!(
             app,
             &format!("/api/v1/projects/{project}/manager"),
