@@ -8165,11 +8165,11 @@ Use this skill for testing.
                 reader_observed_n.notify_one();
                 writer_published_n1.notified().await;
                 let after = store
-                    .get_pinned_skill_with_root("session-n", "revision-demo")
+                    .get_pinned_skill_with_root_and_descriptor("session-n", "revision-demo")
                     .await
                     .expect("reader retains N after replacement");
                 let resource = store
-                    .read_pinned_skill_resource(
+                    .read_pinned_skill_resource_with_descriptor(
                         "session-n",
                         "revision-demo",
                         Path::new("references/value.txt"),
@@ -8233,7 +8233,8 @@ Use this skill for testing.
         assert_eq!(after.0.prompt, "prompt N");
         assert_eq!(before.2, pinned_revision_n);
         assert_eq!(after.2, pinned_revision_n);
-        assert_eq!(active_resource, b"resource N");
+        assert_eq!(after.4, revision_n);
+        assert_eq!(active_resource, (b"resource N".to_vec(), revision_n));
         assert_eq!(new_activation.0.prompt, "prompt N+1");
         assert!(new_activation.2 > after.2);
         assert_eq!(
@@ -8241,6 +8242,23 @@ Use this skill for testing.
             new_activation.2
         );
         assert_eq!(new_resource, b"resource N+1");
+        let missing = store
+            .read_pinned_skill_resource_with_descriptor(
+                "session-n",
+                "revision-demo",
+                Path::new("missing"),
+            )
+            .await;
+        assert!(
+            matches!(missing, Err(super::SkillError::NotFound(key)) if key == "revision-demo/missing")
+        );
+        store.release_activation("session-n").await;
+        let released = store
+            .get_pinned_skill_with_root_and_descriptor("session-n", "revision-demo")
+            .await;
+        assert!(
+            matches!(released, Err(super::SkillError::NotFound(key)) if key == "revision-demo")
+        );
     }
 
     #[tokio::test]
