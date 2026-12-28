@@ -558,6 +558,39 @@ bamboo plugin remove nova
 registering the new set — nothing from the old version lingers after an
 upgrade that removes a capability.
 
+### Inspect retained bundles
+
+Use `bamboo plugin retained` on the machine that stores the plugins. Run it
+between installations, ideally with the Host stopped. On Windows an open
+directory handle can prevent a concurrent rename. This local command needs
+no server and never deletes or moves files.
+
+```bash
+bamboo plugin retained
+bamboo plugin retained --data-dir /path/to/bamboo-data --json
+```
+
+`plugin list` reports installed plugins. The offline report examines only
+transaction directories under `plugins/`. An upgrade can leave a retired
+version. A refused install may leave a candidate or rejected staging
+directory. Backups and rollback directories may be needed for recovery.
+Staging may still be active. A name or plugin ID hint alone cannot prove
+ownership or a transaction outcome. Preserve these entries for recovery.
+
+The report counts logical file bytes, including each hard-linked name.
+It excludes disk allocation overhead. Only fully measured rows contribute
+to the total. A null size means the entry could not be verified, changed
+during inspection or exceeded a scan limit. A scan marked `complete: false`
+is partial. Check the row statuses and the unrecognized name count.
+The command checks at most 4,096 top-level names and reports up to 512
+matching entries, with a shared budget of 65,536 descendants and a depth
+limit of 32. It reads directory metadata only. Concurrent changes to file
+contents can affect the observed sizes.
+
+A malformed or non-UTF-8 plugin manifest returns HTTP 400. Correct the
+bundle before retrying. Repeated submissions can leave additional rejected
+staging directories.
+
 ## After installing
 
 A plugin's registered MCP servers/prompt presets/skills/workflows are live

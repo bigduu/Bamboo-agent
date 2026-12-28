@@ -201,6 +201,7 @@ use crate::tool_event_policy::{resolve_event_sink_grants, EventSinkGrantRequest}
 
 mod npm;
 pub(crate) mod official_npm;
+pub mod retained;
 pub use npm::parse_npm_spec;
 pub(crate) use npm::NpmRemoval;
 
@@ -325,8 +326,6 @@ impl BundleTransactionFailure {
 
 #[cfg(unix)]
 fn capture_bundle_directory(path: &Path) -> std::io::Result<(std::fs::File, BundleIdentity)> {
-    use std::os::unix::fs::MetadataExt;
-
     let handle: std::fs::File = rustix::fs::open(
         path,
         rustix::fs::OFlags::RDONLY
@@ -337,6 +336,14 @@ fn capture_bundle_directory(path: &Path) -> std::io::Result<(std::fs::File, Bund
     )
     .map_err(std::io::Error::from)?
     .into();
+    let identity = bundle_handle_identity(&handle)?;
+    Ok((handle, identity))
+}
+
+#[cfg(unix)]
+fn bundle_handle_identity(handle: &std::fs::File) -> std::io::Result<BundleIdentity> {
+    use std::os::unix::fs::MetadataExt;
+
     let metadata = handle.metadata()?;
     if !metadata.is_dir() {
         return Err(std::io::Error::new(
@@ -350,17 +357,14 @@ fn capture_bundle_directory(path: &Path) -> std::io::Result<(std::fs::File, Bund
         volume: metadata.dev(),
         file_id,
     };
-    Ok((handle, identity))
+    Ok(identity)
 }
 
 #[cfg(windows)]
 fn capture_bundle_directory(path: &Path) -> std::io::Result<(std::fs::File, BundleIdentity)> {
-    use std::mem::{size_of, MaybeUninit};
-    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        FileIdInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_SHARE_DELETE,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE,
         FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
@@ -369,6 +373,19 @@ fn capture_bundle_directory(path: &Path) -> std::io::Result<(std::fs::File, Bund
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
+    let identity = bundle_handle_identity(&file)?;
+    Ok((file, identity))
+}
+
+#[cfg(windows)]
+fn bundle_handle_identity(file: &std::fs::File) -> std::io::Result<BundleIdentity> {
+    use std::mem::{size_of, MaybeUninit};
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ID_INFO,
+    };
+
     let metadata = file.metadata()?;
     if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
         return Err(std::io::Error::new(
@@ -398,7 +415,12 @@ fn capture_bundle_directory(path: &Path) -> std::io::Result<(std::fs::File, Bund
         volume: identity.VolumeSerialNumber,
         file_id: identity.FileId.Identifier,
     };
-    Ok((file, identity))
+    Ok(identity)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn bundle_handle_identity(_: &std::fs::File) -> std::io::Result<BundleIdentity> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 #[cfg(not(any(unix, windows)))]
