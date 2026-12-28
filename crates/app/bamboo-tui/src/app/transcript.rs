@@ -1,6 +1,110 @@
 //! Viewport, focus and activation for conversation blocks.
 use super::*;
 
+pub(crate) struct FenceCopyEntry {
+    pub(crate) language: Option<String>,
+    pub(crate) source: String,
+}
+
+pub(crate) struct FenceSourcePreview {
+    pub(crate) line_count: usize,
+    widest_line: usize,
+    first_line: Cell<usize>,
+    first_column: Cell<usize>,
+    rows_per_page: Cell<usize>,
+    columns_per_page: Cell<usize>,
+}
+
+impl FenceSourcePreview {
+    pub(crate) fn new(source: &str) -> Self {
+        let mut line_count = 0;
+        let mut widest_line = 0;
+        for line in source.lines() {
+            line_count += 1;
+            let line = crate::text::code_source_line(line);
+            widest_line = widest_line.max(crate::text::grapheme_cell_width(&line));
+        }
+        Self {
+            line_count,
+            widest_line,
+            first_line: Cell::new(0),
+            first_column: Cell::new(0),
+            rows_per_page: Cell::new(1),
+            columns_per_page: Cell::new(1),
+        }
+    }
+
+    pub(crate) fn set_viewport(&self, rows: usize, cols: usize) {
+        self.rows_per_page.set(rows.max(1));
+        self.columns_per_page.set(cols.max(1));
+        self.move_by(0, 0);
+    }
+
+    pub(crate) fn first_line(&self) -> usize {
+        self.first_line.get()
+    }
+
+    pub(crate) fn first_column(&self) -> usize {
+        self.first_column.get()
+    }
+
+    pub(crate) fn move_by(&self, lines: isize, columns: isize) {
+        self.first_line.set(
+            self.first_line()
+                .saturating_add_signed(lines)
+                .min(self.line_count.saturating_sub(self.rows_per_page.get())),
+        );
+        self.first_column.set(
+            self.first_column()
+                .saturating_add_signed(columns)
+                .min(self.widest_line.saturating_sub(self.columns_per_page.get())),
+        );
+    }
+}
+
+pub(crate) struct FenceCopyPicker {
+    pub(super) context_id: u64,
+    block_id: String,
+    original_len: usize,
+    seen_source: String,
+    pub(crate) entries: Vec<FenceCopyEntry>,
+    pub(crate) selected: usize,
+    pub(crate) rows_per_page: Cell<usize>,
+    pub(crate) preview: Option<FenceSourcePreview>,
+}
+
+impl FenceCopyPicker {
+    pub(crate) fn new(
+        context_id: u64,
+        block_id: String,
+        original_len: usize,
+        seen_source: String,
+        entries: Vec<FenceCopyEntry>,
+    ) -> Self {
+        Self {
+            context_id,
+            block_id,
+            original_len,
+            seen_source,
+            entries,
+            selected: 0,
+            rows_per_page: Cell::new(1),
+            preview: None,
+        }
+    }
+
+    pub(super) fn move_vertical(&mut self, distance: isize) {
+        if let Some(preview) = &self.preview {
+            preview.move_by(distance, 0);
+        } else {
+            self.selected = self
+                .selected
+                .saturating_add_signed(distance)
+                .min(self.entries.len().saturating_sub(1));
+        }
+    }
+}
+
 impl App {
     /// Scroll the chat transcript down by `delta` lines, clamped to
     /// `chat.max_scroll` (see its doc comment) so repeated presses past the

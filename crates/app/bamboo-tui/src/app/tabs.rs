@@ -1,6 +1,181 @@
 //! Load the top-level tabs and handle session, MCP, skill and config commands.
 use super::*;
 
+pub(crate) enum SessionListLoopStatus {
+    Loading,
+    Available(Option<SessionLoopPreview>),
+    Unavailable,
+}
+
+pub(super) struct SessionLoopLookup {
+    pub(super) session_id: String,
+    pub(super) status: SessionListLoopStatus,
+}
+
+pub struct SessionsState {
+    pub sessions: Vec<SessionSummary>,
+    pub selected: usize,
+    pub loading: bool,
+    pub error: Option<String>,
+    /// Total sessions across all pages, as reported by the server envelope
+    /// (#421). Used to render `page X/Y · total N`.
+    pub total: usize,
+    /// Offset of the currently-loaded page. Advanced/retreated by `]`/`[`.
+    pub offset: usize,
+    /// The page size the server actually applied (its clamped default, or the
+    /// client-requested value echoed back) — used both to render the page
+    /// number and to step `offset` by a full page on `[`. `0` until the first
+    /// page loads, at which point `list_sessions` is asked for the server's
+    /// own default instead of an arbitrary client guess.
+    pub page_limit: usize,
+    /// Offset to request for the next page, or `None` on the last page —
+    /// gates whether `]` does anything.
+    pub next_offset: Option<usize>,
+    /// Newest list request issued for this tab. A slower prior page must not
+    /// replace newer rows after a rapid refresh.
+    pub(super) summary_observation_epoch: u64,
+    pub(super) loop_status_generation: u64,
+    pub(super) loop_lookup: Option<SessionLoopLookup>,
+}
+
+impl SessionsState {
+    pub fn new() -> Self {
+        Self {
+            sessions: Vec::new(),
+            selected: 0,
+            loading: false,
+            error: None,
+            total: 0,
+            offset: 0,
+            page_limit: 0,
+            next_offset: None,
+            summary_observation_epoch: 0,
+            loop_status_generation: 0,
+            loop_lookup: None,
+        }
+    }
+
+    pub(super) fn selected_id(&self) -> Option<&str> {
+        self.sessions.get(self.selected).map(|row| row.id.as_str())
+    }
+
+    pub(super) fn select(&mut self, index: usize) {
+        if self.selected != index {
+            self.selected = index;
+            self.loop_lookup = None;
+        }
+    }
+}
+
+pub struct McpState {
+    pub servers: Vec<McpServer>,
+    pub selected: usize,
+    pub tools: Vec<ToolInfo>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+impl McpState {
+    pub fn new() -> Self {
+        Self {
+            servers: Vec::new(),
+            selected: 0,
+            tools: Vec::new(),
+            loading: false,
+            error: None,
+        }
+    }
+}
+
+pub struct SkillsState {
+    pub skills: Vec<Skill>,
+    pub selected: usize,
+    pub detail: Option<SkillDetail>,
+    pub loading: bool,
+    pub error: Option<String>,
+}
+
+impl SkillsState {
+    pub fn new() -> Self {
+        Self {
+            skills: Vec::new(),
+            selected: 0,
+            detail: None,
+            loading: false,
+            error: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigView {
+    Raw,
+    Permissions,
+}
+
+pub struct PermissionPolicyState {
+    pub snapshot: Option<PermissionPolicyResponse>,
+    pub selected: usize,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub diagnosis: Option<serde_json::Value>,
+}
+
+impl PermissionPolicyState {
+    pub fn new() -> Self {
+        Self {
+            snapshot: None,
+            selected: 0,
+            loading: false,
+            error: None,
+            diagnosis: None,
+        }
+    }
+
+    pub fn selected_rule(&self) -> Option<&DurablePermissionRule> {
+        self.snapshot
+            .as_ref()?
+            .policy
+            .durable_rules
+            .get(self.selected)
+    }
+}
+
+pub struct ConfigState {
+    pub config: Option<serde_json::Value>,
+    pub view: ConfigView,
+    pub permissions: PermissionPolicyState,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub scroll_offset: u16,
+    /// Largest meaningful `scroll_offset` for the raw config view as last
+    /// rendered; see `ChatState::max_scroll` for the `Cell`-through-`&App`
+    /// rationale.
+    pub max_scroll: Cell<u16>,
+}
+
+impl ConfigState {
+    pub fn new() -> Self {
+        Self {
+            config: None,
+            view: ConfigView::Raw,
+            permissions: PermissionPolicyState::new(),
+            loading: false,
+            error: None,
+            scroll_offset: 0,
+            max_scroll: Cell::new(0),
+        }
+    }
+}
+
+/// In-place editor for the raw config JSON (opened with `e` on the Config tab).
+/// The buffer is a multi-line `TextArea`; on save it must parse as JSON before
+/// it is PATCHed to the server.
+pub struct ConfigEditor {
+    pub textarea: TextArea<'static>,
+    pub error: Option<String>,
+}
+
 impl App {
     /// Scroll the raw config view down by `delta` lines, clamped to
     /// `config.max_scroll` — same rationale as `chat_scroll_down`.

@@ -1,6 +1,107 @@
 //! Browse, rename and pin sessions in the contextual picker.
 use super::*;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionPickerIntent {
+    Rename,
+    Pin(bool),
+}
+
+#[derive(Debug)]
+pub enum SessionPickerMode {
+    Browse,
+    Rename {
+        session_id: String,
+        draft: String,
+        /// Title represented by the ETag preparation snapshot. A fresh GET
+        /// must reconcile this baseline before its version can authorize the
+        /// draft, otherwise a stale list row could silently revert a rename.
+        base_title: String,
+        draft_dirty: bool,
+        metadata_version: Option<u64>,
+        loading_version: bool,
+        submitting: bool,
+        error: Option<String>,
+    },
+    Pinning {
+        session_id: String,
+        target: bool,
+        loading_version: bool,
+        submitting: bool,
+        error: Option<String>,
+    },
+}
+
+impl SessionPickerMode {
+    pub(super) fn matches(&self, session_id: &str, intent: &SessionPickerIntent) -> bool {
+        match (self, intent) {
+            (Self::Rename { session_id: id, .. }, SessionPickerIntent::Rename) => id == session_id,
+            (
+                Self::Pinning {
+                    session_id: id,
+                    target,
+                    ..
+                },
+                SessionPickerIntent::Pin(expected),
+            ) => id == session_id && target == expected,
+            _ => false,
+        }
+    }
+}
+
+pub struct SessionPicker {
+    pub epoch: u64,
+    pub sessions: Vec<SessionSummary>,
+    pub visible: Vec<usize>,
+    pub query: String,
+    pub selected: usize,
+    /// Once the operator moves or filters the cursor, later lazy pages must
+    /// preserve that choice instead of jumping back to the active session.
+    pub selection_touched: bool,
+    pub loading: bool,
+    pub error: Option<String>,
+    pub total: usize,
+    pub page_limit: usize,
+    pub next_offset: Option<usize>,
+    pub mode: SessionPickerMode,
+    pub(crate) session_rows: SessionRows,
+}
+
+impl SessionPicker {
+    pub(crate) fn selected_session(&self) -> Option<&SessionSummary> {
+        self.visible
+            .get(self.selected)
+            .and_then(|index| self.sessions.get(*index))
+    }
+
+    pub(super) fn refresh_filter(&mut self, preserve_id: Option<String>) {
+        self.visible = ranked_indices(&self.sessions, &self.query, session_search_text);
+        self.selected = selected_index(&self.sessions, &self.visible, preserve_id, |s, id| {
+            &s.id == id
+        });
+    }
+}
+
+pub(super) const MAX_SESSION_PICKER_SESSIONS: usize = 1_000;
+
+fn session_search_text(session: &SessionSummary) -> String {
+    let status = if session.is_running {
+        "running"
+    } else if session.has_pending_question {
+        "question awaiting"
+    } else {
+        session.last_run_status.as_deref().unwrap_or("idle")
+    };
+    format!(
+        "{} {} {} {} {}",
+        session.title,
+        session.model,
+        session.id,
+        status,
+        if session.pinned { "pinned" } else { "" }
+    )
+}
+
 impl App {
     // ── Contextual session picker (Ctrl+P) ──
 

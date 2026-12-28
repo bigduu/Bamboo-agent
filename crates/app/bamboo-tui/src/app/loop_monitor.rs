@@ -1,6 +1,103 @@
 //! Watch active loops and reconcile questions that may have arrived while detached.
 use super::*;
 
+pub(super) struct LoopWatch {
+    pub(super) id: String,
+    pub(super) token: String,
+    pub(super) pending: bool,
+    pub(super) displayed_run: Option<String>,
+    pub(super) attached_run: Option<String>,
+    pub(super) draining: bool,
+    pub(super) question_recovery: LoopQuestionRecovery,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum LoopQuestionRecovery {
+    #[default]
+    None,
+    Requested,
+    Retry,
+}
+
+pub(crate) enum LoopObservation {
+    Inactive,
+    Waiting,
+    Active {
+        run_id: String,
+        has_pending_question: bool,
+        draining: bool,
+    },
+    History {
+        run_id: String,
+        history: HistoryResponse,
+        last_run_status: Option<String>,
+        draining: bool,
+    },
+}
+
+async fn observe_loop(
+    client: &BambooClient,
+    session_id: &str,
+    loop_id: &str,
+    displayed_run: Option<&str>,
+    attached_run: Option<&str>,
+    draining: bool,
+) -> Result<LoopObservation> {
+    let Some(record) = client
+        .session_loop_status(session_id)
+        .await?
+        .filter(|record| record.id.as_deref() == Some(loop_id))
+    else {
+        return Ok(LoopObservation::Inactive);
+    };
+    let draining = draining || record.state != "scheduled";
+    let Some(run_id) = record.last_run_id.filter(|id| {
+        let id = Some(id.as_str());
+        id != displayed_run && (!draining || id == attached_run)
+    }) else {
+        return Ok(if draining {
+            LoopObservation::Inactive
+        } else {
+            LoopObservation::Waiting
+        });
+    };
+    let before = client.get_session(session_id).await?;
+    anyhow::ensure!(before.id == session_id, "Invalid loop Session summary");
+    if before.is_running || before.has_pending_question {
+        return Ok(match record.last_run_status.as_deref() {
+            Some("running" | "unconfirmed" | "suspended") => LoopObservation::Active {
+                run_id,
+                has_pending_question: before.has_pending_question,
+                draining,
+            },
+            _ => LoopObservation::Waiting,
+        });
+    }
+    // Between reservation and launch the loop has a new run ID while the
+    // Session is still idle. Wait for either activity or a confirmed outcome.
+    if !matches!(
+        record.last_run_status.as_deref(),
+        Some("completed" | "failed" | "cancelled" | "dispatch_failed")
+    ) {
+        return Ok(LoopObservation::Waiting);
+    }
+    let history = client.get_history(session_id).await?;
+    anyhow::ensure!(
+        history.session_id == session_id,
+        "Invalid loop Session history"
+    );
+    let after = client.get_session(session_id).await?;
+    if !same_history_snapshot(&before, &after) {
+        return Ok(LoopObservation::Waiting);
+    }
+    Ok(LoopObservation::History {
+        run_id,
+        history,
+        last_run_status: after.last_run_status,
+        draining,
+    })
+}
+
 impl App {
     pub(super) fn discover_active_loop(&mut self) {
         if self.chat.loop_watch.is_some() {

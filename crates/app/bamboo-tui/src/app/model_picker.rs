@@ -1,6 +1,206 @@
 //! Model catalog selection and reasoning preferences.
 use super::*;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ModelPickerHitboxKind {
+    Model(usize),
+    Reasoning(Option<ReasoningEffort>),
+    Apply,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct ModelPickerHitbox {
+    pub(crate) kind: ModelPickerHitboxKind,
+    pub(crate) x: u16,
+    pub(crate) y: u16,
+    pub(crate) width: u16,
+}
+
+impl ModelPickerHitbox {
+    pub(crate) fn contains(&self, column: u16, row: u16) -> bool {
+        row == self.y && column >= self.x && column < self.x.saturating_add(self.width)
+    }
+}
+
+/// In-progress execution-profile picker (`Ctrl+O` on the Chat tab). Opens
+/// immediately with `loading: true`; catalog capabilities and the active
+/// session's versioned profile are fetched together off the event loop.
+pub struct ModelPicker {
+    pub epoch: u64,
+    pub session_id: Option<String>,
+    pub metadata_version: Option<u64>,
+    pub models: Vec<CatalogModel>,
+    pub visible: Vec<usize>,
+    pub query: String,
+    pub selected: usize,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// Preserve an explicit draft across a conflict-triggered catalog/session
+    /// refresh instead of replacing it with the newly-fetched stored value.
+    pub reasoning_touched: bool,
+    pub loading: bool,
+    pub applying: bool,
+    pub error: Option<String>,
+    pub(crate) hitboxes: RefCell<Vec<ModelPickerHitbox>>,
+    pub(crate) mouse_pressed: Option<ModelPickerHitboxKind>,
+}
+
+impl ModelPicker {
+    pub(crate) fn selected_model(&self) -> Option<&CatalogModel> {
+        self.visible
+            .get(self.selected)
+            .and_then(|index| self.models.get(*index))
+    }
+
+    pub(crate) fn selected_supports_reasoning(&self) -> bool {
+        self.selected_model()
+            .is_some_and(|model| model.capabilities.supports_reasoning)
+    }
+
+    pub(super) fn set_reasoning_effort(&mut self, effort: Option<ReasoningEffort>) {
+        if effort.is_none() || self.selected_supports_reasoning() {
+            self.reasoning_effort = effort;
+            self.reasoning_touched = true;
+            self.error = None;
+        }
+    }
+
+    fn cycle_reasoning_effort(&mut self, delta: i32) {
+        // An unsupported model can only resolve an existing override back to
+        // provider default. This is deliberate and visible; model navigation
+        // never clears the override behind the operator's back.
+        if !self.selected_supports_reasoning() {
+            self.set_reasoning_effort(None);
+            return;
+        }
+        let choices = [
+            None,
+            Some(ReasoningEffort::Disabled),
+            Some(ReasoningEffort::Low),
+            Some(ReasoningEffort::Medium),
+            Some(ReasoningEffort::High),
+            Some(ReasoningEffort::Xhigh),
+            Some(ReasoningEffort::Max),
+        ];
+        let current = choices
+            .iter()
+            .position(|candidate| *candidate == self.reasoning_effort)
+            .unwrap_or_default();
+        let next = if delta < 0 {
+            current.saturating_sub(1)
+        } else {
+            current.saturating_add(1).min(choices.len() - 1)
+        };
+        self.set_reasoning_effort(choices[next]);
+    }
+
+    pub(crate) fn reasoning_label(&self) -> String {
+        self.reasoning_effort
+            .map(ReasoningEffort::as_str)
+            .unwrap_or("provider default")
+            .to_string()
+    }
+
+    pub(super) fn refresh_filter(&mut self, preserve: Option<(String, String)>) {
+        // Provider groups already have their own order, independent of the fuzzy score.
+        self.visible = matching_indices(&self.models, &self.query, model_search_text);
+        self.selected = selected_index(
+            &self.models,
+            &self.visible,
+            preserve,
+            |m, (provider, name)| &m.reference.provider == provider && &m.reference.model == name,
+        );
+    }
+}
+
+const MAX_RECENT_MODELS: usize = 8;
+
+pub(super) fn model_key(model: &CatalogModel) -> (String, String) {
+    (
+        model.reference.provider.clone(),
+        model.reference.model.clone(),
+    )
+}
+
+fn model_search_text(model: &CatalogModel) -> String {
+    format!(
+        "{} {} {} {} {} {} {} {} {}",
+        model.display_name,
+        model.provider_display_name,
+        model.reference.provider,
+        model.reference.model,
+        if model.capabilities.supports_tools {
+            "tools"
+        } else {
+            ""
+        },
+        if model.capabilities.supports_vision {
+            "vision"
+        } else {
+            ""
+        },
+        if model.capabilities.supports_reasoning {
+            "reasoning"
+        } else {
+            ""
+        },
+        if model.capabilities.supports_streaming == Some(true) {
+            "streaming"
+        } else {
+            ""
+        },
+        model
+            .source
+            .map(CatalogModelSource::label)
+            .unwrap_or_default(),
+    )
+}
+
+pub(super) fn current_model_key(
+    models: &[CatalogModel],
+    current_provider: Option<&str>,
+    current_model: &str,
+) -> Option<(String, String)> {
+    if current_model.trim().is_empty() {
+        return None;
+    }
+    if let Some(provider) = current_provider.filter(|provider| !provider.trim().is_empty()) {
+        return Some((provider.to_string(), current_model.to_string()));
+    }
+
+    // Legacy sessions expose only a bare model id. Treat it as Current only
+    // when the catalog maps that id to exactly one provider; duplicate ids are
+    // deliberately left unmarked rather than claiming several providers are
+    // simultaneously active.
+    let mut matches = models
+        .iter()
+        .filter(|model| model.reference.model == current_model)
+        .map(model_key);
+    let first = matches.next()?;
+    matches.next().is_none().then_some(first)
+}
+
+pub(super) fn sort_catalog_models(
+    models: &mut [CatalogModel],
+    current: Option<&(String, String)>,
+    recent: &VecDeque<(String, String)>,
+) {
+    models.sort_by_key(|model| {
+        let key = model_key(model);
+        let current_rank = usize::from(current != Some(&key));
+        let recent_rank = recent
+            .iter()
+            .position(|candidate| candidate == &key)
+            .unwrap_or(usize::MAX);
+        (
+            current_rank,
+            recent_rank,
+            model.provider_display_name.to_lowercase(),
+            model.display_name.to_lowercase(),
+            key,
+        )
+    });
+}
+
 impl App {
     // ── Searchable model picker (Ctrl+O) ──
 

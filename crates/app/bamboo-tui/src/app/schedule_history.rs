@@ -1,6 +1,207 @@
 //! Run history and related sessions share the session opening lifecycle.
 use super::*;
 
+pub(crate) type ScheduleRunsContent = ScheduleRows<ScheduleRunView>;
+pub(crate) type ScheduleSessionsContent = ScheduleRows<SessionSummary>;
+
+pub(crate) enum ScheduleRows<T> {
+    Loading,
+    Loaded(Vec<T>),
+    Failed(String),
+}
+
+impl<T> ScheduleRows<T> {
+    fn get(&self, index: usize) -> Option<&T> {
+        match self {
+            Self::Loaded(rows) => rows.get(index),
+            _ => None,
+        }
+    }
+
+    fn navigate(&self, action: Option<ActionId>, page: usize, selected: &mut usize) -> bool {
+        let Some(distance) = navigation_delta(action, page as isize) else {
+            return false;
+        };
+        let Self::Loaded(rows) = self else {
+            return false;
+        };
+        let next = selected
+            .saturating_add_signed(distance)
+            .min(rows.len().saturating_sub(1));
+        let changed = next != *selected;
+        *selected = next;
+        changed
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ScheduleRunCancelState {
+    Sending,
+    Requested,
+    Failed(String),
+}
+
+pub(crate) struct ScheduleRunsPane {
+    pub(super) schedule_id: String,
+    pub(super) request_id: u64,
+    pub name: String,
+    pub selected: usize,
+    pub rows_per_page: Cell<usize>,
+    pub content: ScheduleRunsContent,
+    pub session_open_error: Option<&'static str>,
+    pub(crate) cancellations: HashMap<String, ScheduleRunCancelState>,
+    pub(crate) refreshing: bool,
+    pub(crate) refresh_error: Option<String>,
+}
+
+impl ScheduleRunsPane {
+    pub(crate) fn new(schedule_id: String, name: String, request_id: u64) -> Self {
+        Self {
+            schedule_id,
+            request_id,
+            name,
+            selected: 0,
+            rows_per_page: Cell::new(1),
+            content: ScheduleRunsContent::Loading,
+            session_open_error: None,
+            cancellations: HashMap::new(),
+            refreshing: false,
+            refresh_error: None,
+        }
+    }
+
+    pub(super) fn selected_run(&self) -> Option<&ScheduleRunView> {
+        self.content.get(self.selected)
+    }
+
+    pub(crate) fn selected_session_id(&self) -> Option<&str> {
+        self.selected_run()?
+            .session_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+    }
+
+    pub(crate) fn selected_run_can_request_cancel(&self) -> bool {
+        self.selected_run().is_some_and(|run| {
+            run.status == "running"
+                && run.workflow_run_id.is_none()
+                && self.selected_session_id().is_some()
+                && !matches!(
+                    self.cancellations.get(&run.run_id),
+                    Some(ScheduleRunCancelState::Sending | ScheduleRunCancelState::Requested)
+                )
+        })
+    }
+
+    pub(crate) fn selected_cancel_state(&self) -> Option<&ScheduleRunCancelState> {
+        self.cancellations.get(&self.selected_run()?.run_id)
+    }
+
+    pub(super) fn install_refreshed_runs(&mut self, mut runs: Vec<ScheduleRunView>) {
+        let selected = self
+            .selected_run()
+            .map(|run| (run.run_id.as_str(), run.session_id.as_deref()));
+        if let ScheduleRunsContent::Loaded(previous) = &self.content {
+            // A History GET sampled before cancellation can finish after the
+            // exact POST receipt. Keep any terminal outcome already observed.
+            let terminal: HashMap<_, _> = previous
+                .iter()
+                .filter(|run| run.is_terminal())
+                .map(|run| (run.run_id.as_str(), run))
+                .collect();
+            for run in &mut runs {
+                if let Some(previous) = terminal
+                    .get(run.run_id.as_str())
+                    .copied()
+                    .filter(|_| !run.is_terminal())
+                {
+                    *run = previous.clone();
+                }
+            }
+        }
+        let selection = selected
+            .and_then(|(run_id, _)| runs.iter().position(|run| run.run_id == run_id))
+            .unwrap_or_else(|| self.selected.min(runs.len().saturating_sub(1)));
+        let new_selected = runs
+            .get(selection)
+            .map(|run| (run.run_id.as_str(), run.session_id.as_deref()));
+        if new_selected != selected {
+            self.session_open_error = None;
+        }
+        self.selected = selection;
+        self.cancellations.retain(|run_id, _| {
+            runs.iter()
+                .any(|run| &run.run_id == run_id && !run.is_terminal())
+        });
+        self.content = ScheduleRunsContent::Loaded(runs);
+    }
+
+    pub(super) fn finish_cancellation(
+        &mut self,
+        run_id: String,
+        result: Result<CancelScheduleRunOutcome, String>,
+    ) {
+        if self.cancellations.get(&run_id) != Some(&ScheduleRunCancelState::Sending) {
+            return;
+        }
+        let next = match result {
+            Ok(CancelScheduleRunOutcome::Requested) => ScheduleRunCancelState::Requested,
+            Ok(CancelScheduleRunOutcome::Terminal(run))
+                if run.run_id == run_id && run.is_terminal() =>
+            {
+                if let ScheduleRunsContent::Loaded(runs) = &mut self.content {
+                    if let Some(current) = runs
+                        .iter_mut()
+                        .find(|item| item.run_id == run_id && !item.is_terminal())
+                    {
+                        *current = run;
+                    }
+                }
+                self.cancellations.remove(&run_id);
+                return;
+            }
+            Ok(CancelScheduleRunOutcome::Terminal(_)) => {
+                ScheduleRunCancelState::Failed("Invalid schedule cancellation response".into())
+            }
+            Err(error) => ScheduleRunCancelState::Failed(error),
+        };
+        self.cancellations.insert(run_id, next);
+    }
+}
+
+pub(crate) struct ScheduleSessionsPane {
+    pub(super) schedule_id: String,
+    pub(super) request_id: u64,
+    pub(crate) name: String,
+    pub(crate) selected: usize,
+    pub(crate) rows_per_page: Cell<usize>,
+    pub(crate) content: ScheduleSessionsContent,
+    pub(crate) session_open_error: Option<&'static str>,
+}
+
+impl ScheduleSessionsPane {
+    pub(crate) fn new(schedule_id: String, name: String, request_id: u64) -> Self {
+        Self {
+            schedule_id,
+            request_id,
+            name,
+            selected: 0,
+            rows_per_page: Cell::new(1),
+            content: ScheduleSessionsContent::Loading,
+            session_open_error: None,
+        }
+    }
+
+    pub(crate) fn selected_session(&self) -> Option<&SessionSummary> {
+        self.content.get(self.selected)
+    }
+}
+
+pub(super) enum ScheduleSessionOpenOrigin {
+    Run { request_id: u64, run_id: String },
+    SessionList { request_id: u64 },
+}
+
 impl App {
     pub(super) fn open_schedule_runs(&mut self) {
         let (Some(schedule), Some(tx)) = (

@@ -1,6 +1,64 @@
 //! Policy, rule and mode editors and their confirmation steps.
 use super::*;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermissionEditorMode {
+    Create,
+    Edit { rule_id: String },
+    Diagnose,
+}
+
+/// Raw JSON is deliberate here: permission rules are typed at the API
+/// boundary, while an exact editor avoids hiding less-common matcher variants.
+/// Parse/validation errors never close or replace the draft.
+pub struct PermissionEditor {
+    pub epoch: u64,
+    pub mode: PermissionEditorMode,
+    pub expected_revision: u64,
+    pub textarea: TextArea<'static>,
+    pub error: Option<String>,
+    pub submitting: bool,
+    /// Set only after a 409. The next authoritative policy load rebases the
+    /// CAS token while preserving the draft; saving again remains explicit.
+    pub refresh_revision_on_load: bool,
+}
+
+pub struct PermissionRuleConfirm {
+    pub epoch: u64,
+    pub mode: PermissionEditorMode,
+    pub expected_revision: u64,
+    pub rule: DurablePermissionRule,
+    pub scroll: u16,
+    pub max_scroll: Cell<u16>,
+    pub error: Option<String>,
+    pub submitting: bool,
+}
+
+impl PermissionRuleConfirm {
+    pub fn exact_text(&self) -> String {
+        serde_json::to_string_pretty(&self.rule)
+            .unwrap_or_else(|error| format!("<failed to render exact rule: {error}>"))
+    }
+}
+
+pub struct PermissionDeleteConfirm {
+    pub rule_id: String,
+    pub rule: DurablePermissionRule,
+    pub expected_revision: u64,
+    pub error: Option<String>,
+    pub submitting: bool,
+}
+
+pub struct PermissionModeConfirm {
+    pub epoch: u64,
+    pub session_id: String,
+    pub from: SessionPermissionMode,
+    pub to: SessionPermissionMode,
+    pub metadata_version: u64,
+    pub error: Option<String>,
+    pub submitting: bool,
+}
+
 impl App {
     pub(super) fn open_permission_policy(&mut self) {
         self.set_tab(Tab::Config);

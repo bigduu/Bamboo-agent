@@ -1,6 +1,240 @@
 //! Command discovery and exact insertion into the active composer.
 use super::*;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommandPaletteTrigger {
+    Slash,
+    Global,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CommandPaletteEntry {
+    Builtin(ActionId),
+    Server(Box<CommandItem>),
+}
+
+impl CommandPaletteEntry {
+    pub(crate) fn key(&self) -> String {
+        match self {
+            Self::Builtin(action) => format!("builtin:{}", action.key()),
+            Self::Server(command) => format!(
+                "server:{}:{}",
+                command.command_type.to_lowercase(),
+                command.name
+            ),
+        }
+    }
+
+    pub(crate) fn display_name(&self) -> &str {
+        match self {
+            Self::Builtin(action) => action.label(),
+            Self::Server(command) if command.display_name.trim().is_empty() => &command.name,
+            Self::Server(command) => &command.display_name,
+        }
+    }
+
+    pub(crate) fn description(&self) -> &str {
+        match self {
+            Self::Builtin(action) => action.description(),
+            Self::Server(command) => &command.description,
+        }
+    }
+
+    pub(crate) fn type_label(&self) -> &str {
+        match self {
+            Self::Builtin(_) => "ui",
+            Self::Server(command) => &command.command_type,
+        }
+    }
+
+    pub(crate) fn source_label(&self) -> &str {
+        match self {
+            Self::Builtin(_) => "builtin",
+            Self::Server(command) => command
+                .metadata
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+                .or_else(|| {
+                    command
+                        .metadata
+                        .get("serverId")
+                        .and_then(serde_json::Value::as_str)
+                })
+                .filter(|source| !source.trim().is_empty())
+                .unwrap_or("server"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ComposerSnapshot {
+    pub(super) lines: Vec<String>,
+    cursor: (usize, usize),
+    pub(super) attachments: Vec<ComposerAttachment>,
+}
+
+impl ComposerSnapshot {
+    pub(super) fn capture(chat: &ChatState) -> Self {
+        Self {
+            lines: chat.textarea.lines().to_vec(),
+            cursor: chat.textarea.cursor(),
+            attachments: chat.composer_attachments.clone(),
+        }
+    }
+
+    pub(super) fn still_matches(&self, chat: &ChatState) -> bool {
+        self.lines == chat.textarea.lines()
+            && self.cursor == chat.textarea.cursor()
+            && self.attachments == chat.composer_attachments
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandPaletteHitbox {
+    pub index: usize,
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+}
+
+impl CommandPaletteHitbox {
+    pub(super) fn contains(&self, column: u16, row: u16) -> bool {
+        column >= self.x
+            && column < self.x.saturating_add(self.width)
+            && row >= self.y
+            && row < self.y.saturating_add(self.height)
+    }
+}
+
+pub struct CommandPalette {
+    pub epoch: u64,
+    pub session_id: Option<String>,
+    pub trigger: CommandPaletteTrigger,
+    /// Search text without the leading slash. For slash invocation, the first
+    /// whitespace-delimited token filters commands and the remainder is kept
+    /// as command arguments.
+    pub input: String,
+    pub entries: Vec<CommandPaletteEntry>,
+    pub visible: Vec<usize>,
+    pub selected: usize,
+    pub loading: bool,
+    pub resolving: bool,
+    pub resolving_key: Option<String>,
+    pub error: Option<String>,
+    pub original_composer: ComposerSnapshot,
+    pub hitboxes: RefCell<Vec<CommandPaletteHitbox>>,
+    pub mouse_pressed_item: Option<usize>,
+}
+
+impl CommandPalette {
+    pub(super) fn selected_entry(&self) -> Option<&CommandPaletteEntry> {
+        self.visible
+            .get(self.selected)
+            .and_then(|index| self.entries.get(*index))
+    }
+
+    pub(super) fn search_query(&self) -> &str {
+        match self.trigger {
+            CommandPaletteTrigger::Slash => slash_input_parts(&self.input).0,
+            CommandPaletteTrigger::Global => self.input.as_str(),
+        }
+    }
+
+    pub(super) fn arguments(&self) -> &str {
+        match self.trigger {
+            CommandPaletteTrigger::Slash => slash_input_parts(&self.input).1,
+            CommandPaletteTrigger::Global => "",
+        }
+    }
+
+    pub(super) fn refresh_filter(&mut self, preserve_key: Option<String>) {
+        // A pointer press is tied to the exact rendered result set. Any
+        // catalog or query change invalidates those visible indices before a
+        // later mouse-up can activate a different command in the same row.
+        self.mouse_pressed_item = None;
+        self.visible = ranked_indices(&self.entries, self.search_query(), command_search_text);
+        self.selected = selected_index(&self.entries, &self.visible, preserve_key, |entry, key| {
+            entry.key() == *key
+        });
+    }
+}
+
+fn slash_input_parts(input: &str) -> (&str, &str) {
+    let query_end = input
+        .char_indices()
+        .find_map(|(index, character)| character.is_whitespace().then_some(index))
+        .unwrap_or(input.len());
+    let arguments = input[query_end..].trim_start_matches(char::is_whitespace);
+    (&input[..query_end], arguments)
+}
+
+pub(super) fn command_search_text(entry: &CommandPaletteEntry) -> String {
+    match entry {
+        CommandPaletteEntry::Builtin(action) => {
+            let alias = if *action == ActionId::OpenModelPicker {
+                " effort"
+            } else {
+                ""
+            };
+            format!(
+                "{} {} ui builtin {}{alias}",
+                action.label(),
+                action.description(),
+                action.key()
+            )
+        }
+        CommandPaletteEntry::Server(command) => format!(
+            "{} {} {} {} {} {} {} {} {}",
+            command.name,
+            command.display_name,
+            command.description,
+            command.command_type,
+            command
+                .metadata
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+            command
+                .metadata
+                .get("serverId")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+            command
+                .metadata
+                .get("originalName")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default(),
+            command.category.as_deref().unwrap_or_default(),
+            command.tags.as_deref().unwrap_or_default().join(" ")
+        ),
+    }
+}
+
+pub(super) fn builtin_command_palette_entries() -> Vec<CommandPaletteEntry> {
+    ActionId::palette_actions()
+        .map(CommandPaletteEntry::Builtin)
+        .collect()
+}
+
+/// Merge defensively while preserving the server's first-wins order. The
+/// server already applies workspace > Project > global > preset > catalog >
+/// MCP precedence; keeping the first `(type, name)` prevents a malformed or
+/// mixed-version response from undoing that choice in the TUI.
+pub(super) fn merged_command_palette_entries(
+    commands: Vec<CommandItem>,
+) -> Vec<CommandPaletteEntry> {
+    let mut entries = builtin_command_palette_entries();
+    let mut seen = HashSet::new();
+    for command in commands {
+        let key = (command.command_type.to_lowercase(), command.name.clone());
+        if seen.insert(key) {
+            entries.push(CommandPaletteEntry::Server(Box::new(command)));
+        }
+    }
+    entries
+}
+
 impl App {
     // ── Discoverable command palette (Ctrl+K or leading slash) ──
 

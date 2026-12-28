@@ -1,6 +1,64 @@
 //! Transient status and the bounded notification history have different lifetimes.
 use super::*;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeLevel {
+    Info,
+    Warn,
+    Error,
+}
+
+/// One entry in the notification scrollback (viewed with `Ctrl+L`). Errors and
+/// warnings would otherwise be lost when the next status message overwrites the
+/// single status line.
+#[derive(Debug, Clone)]
+pub struct Notification {
+    pub level: NoticeLevel,
+    pub text: String,
+    pub at: DateTime<Utc>,
+    /// Background session that produced the notice. `Enter` in the log jumps
+    /// to the most recent linked session.
+    pub session_id: Option<String>,
+    /// Structured activity category. Ordinary notices retain `Notice`, while
+    /// run lifecycle entries let the Activity overlay group and label durable
+    /// execution state without parsing display text.
+    pub kind: ActivityKind,
+    /// Server run identity when the event contract exposes one. Entries that
+    /// arrive before `ExecutionStarted` remain grouped under the session.
+    pub run_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivityKind {
+    Notice,
+    Run,
+    Tool,
+    Input,
+    Permission,
+    Connection,
+    Compression,
+    Plan,
+    Budget,
+    SubAgent,
+}
+
+impl ActivityKind {
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::Notice => "notice",
+            Self::Run => "run",
+            Self::Tool => "tool",
+            Self::Input => "input",
+            Self::Permission => "permission",
+            Self::Connection => "connection",
+            Self::Compression => "compression",
+            Self::Plan => "plan",
+            Self::Budget => "budget",
+            Self::SubAgent => "sub-agent",
+        }
+    }
+}
+
 impl App {
     /// Record a notification in the scrollback log and mirror it to the
     /// transient status line. Warn/error entries bump the unseen-alert badge

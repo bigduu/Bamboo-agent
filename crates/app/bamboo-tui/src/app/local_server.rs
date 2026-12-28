@@ -1,6 +1,123 @@
 //! Offer and start a local server after the initial connection check.
 use super::*;
 
+/// Startup-only "start a local server?" y/n prompt (`AutoServeMode::Prompt`).
+/// Exists ONLY before `App::run`'s main loop starts driving any other
+/// modal — nothing after startup ever sets it again — which is why it is
+/// checked first in `handle_key`'s modal-precedence chain.
+pub struct ServeOffer {
+    pub url: String,
+}
+
+/// The `serve` subcommand's own compiled-in defaults (`bamboo-config`'s
+/// `default_port`/`default_bind`). Duplicated here rather than imported —
+/// `bamboo-tui` intentionally has no dependency on the server crates (see
+/// `Cargo.toml`) — and used only to decide whether the auto-spawned server
+/// needs explicit `--port`/`--bind` overrides at all.
+const DEFAULT_SERVER_PORT: u16 = 9562;
+const DEFAULT_SERVER_BIND: &str = "127.0.0.1";
+
+/// Split an http(s) URL's authority into `(host, port)`. Pure string
+/// parsing — no new deps, no DNS resolution. Handles a bracketed IPv6 host
+/// (`[::1]:9562`), userinfo (`user:pass@host`), and a missing port (`None`,
+/// meaning the server's own default applies).
+fn parse_authority(url: &str) -> (String, Option<u16>) {
+    let without_scheme = url.split_once("://").map(|(_, rest)| rest).unwrap_or(url);
+    // Drop any path/query/fragment after the authority.
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    // Drop userinfo, if present.
+    let authority = authority
+        .rsplit_once('@')
+        .map(|(_, host)| host)
+        .unwrap_or(authority);
+
+    if let Some(rest) = authority.strip_prefix('[') {
+        // Bracketed IPv6: `[::1]:9562` or bare `[::1]`.
+        let mut parts = rest.splitn(2, ']');
+        let host = parts.next().unwrap_or(rest).to_string();
+        let port = parts
+            .next()
+            .and_then(|tail| tail.strip_prefix(':'))
+            .and_then(|p| p.parse().ok());
+        (host, port)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host.to_string(), port.parse().ok()),
+            None => (authority.to_string(), None),
+        }
+    }
+}
+
+/// Whether `url`'s host is loopback (`127.0.0.1`/`127.x.x.x`, `localhost`,
+/// `::1` — bracketed or not) — i.e. safe to offer auto-starting a local
+/// `bamboo serve` for. A hostname other than the literal `localhost` is
+/// never resolved/DNS-checked; this is a syntactic check only, matching
+/// `parse_authority`'s no-new-deps string parsing. The `127.x.x.x` case
+/// parses `host` as a strict `Ipv4Addr` literal (std, no new dep) rather
+/// than `starts_with("127.")` — the latter would also match a non-loopback
+/// hostname like `127.0.0.1.evil.example.com`, wrongly offering/auto-
+/// starting a local server for what the operator meant as a remote URL.
+pub fn is_loopback_url(url: &str) -> bool {
+    let (host, _) = parse_authority(url);
+    host == "localhost"
+        || host == "::1"
+        || host
+            .parse::<std::net::Ipv4Addr>()
+            .is_ok_and(|ip| ip.octets()[0] == 127)
+}
+
+/// `bamboo`'s platform binary name, used both by `discover_bamboo_bin` and
+/// its tests.
+pub(super) fn bamboo_bin_name() -> &'static str {
+    if cfg!(windows) {
+        "bamboo.exe"
+    } else {
+        "bamboo"
+    }
+}
+
+/// Resolve the `bamboo` binary to spawn for auto-serve, in precedence order:
+/// (a) `$BAMBOO_BIN`, if set — even when the path doesn't exist, so a
+///     typo'd override fails loudly at spawn time instead of silently
+///     falling through to a different binary; (b) a `bamboo`/`bamboo.exe`
+///     binary sitting next to the running `bamboo-tui` executable (the
+///     layout when both ship together, e.g. bodhi's sidecar bundle); (c) the
+///     first `bamboo` found on `$PATH`.
+///
+/// Takes its inputs as plain parameters instead of reading
+/// `std::env`/`std::env::current_exe` itself — the caller
+/// (`App::spawn_local_server`) snapshots the environment once, which keeps
+/// this function pure and its tests parallel-safe (no process-global env
+/// mutation to serialize against).
+pub fn discover_bamboo_bin(
+    env_override: Option<PathBuf>,
+    exe_dir: Option<&Path>,
+    path_var: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(path) = env_override {
+        return Some(path);
+    }
+    let name = bamboo_bin_name();
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join(name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    if let Some(path_var) = path_var {
+        for dir in std::env::split_paths(path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
 impl App {
     /// Drive the startup "start a local server?" offer (`ServeOffer`):
     /// `y`/Enter starts the spawn flow (`spawn_local_server`); `n`/Esc

@@ -1,6 +1,40 @@
 //! Retain and restore session contexts and project their latest activity.
 use super::*;
 
+/// Result of a session resume (history + summary + pending question fetched
+/// off the event loop), posted back as `AppEvent::SessionOpened`. Kept
+/// separate from `ChatState` since it's a one-shot transfer object, not
+/// long-lived UI state.
+pub struct OpenedSession {
+    pub messages: Vec<ChatMessage>,
+    pub parent_session_id: Option<String>,
+    pub model: String,
+    pub provider: Option<String>,
+    pub reasoning_effort: Option<ReasoningEffort>,
+    pub project_id: Option<String>,
+    pub permission_mode: SessionPermissionMode,
+    pub bypass_permissions: bool,
+    pub is_running: bool,
+    pub running_child_count: u32,
+    pub last_run_status: Option<String>,
+    pub pending: Option<PendingQuestion>,
+    /// The server dropped older messages to stay under its cold-fetch cap.
+    pub truncated: bool,
+    /// Pre-cap message count, for the "showing last N of M" notice.
+    pub total_message_count: usize,
+}
+
+pub(super) fn same_history_snapshot(before: &SessionSummary, after: &SessionSummary) -> bool {
+    before.id == after.id
+        && before.parent_session_id == after.parent_session_id
+        && before.is_running == after.is_running
+        && before.has_pending_question == after.has_pending_question
+        && before.running_child_count == after.running_child_count
+        && before.last_run_status == after.last_run_status
+        && before.message_count == after.message_count
+        && before.updated_at == after.updated_at
+}
+
 impl App {
     pub(super) fn allocate_context_id(&mut self) -> u64 {
         self.next_context_id = self.next_context_id.wrapping_add(1).max(1);
