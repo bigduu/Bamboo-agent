@@ -861,7 +861,7 @@ pub(crate) fn plan_facade_compound_credentials(
         }
     }
 
-    for suffix in ["bak", "bak.1", "bak.2"] {
+    for suffix in BACKUP_GENERATIONS {
         let mut generation_extracted = Vec::new();
         let providers_name = format!("{PROVIDERS_FILE}.{suffix}");
         let mut generation_authority = primary_authority.clone();
@@ -5055,13 +5055,8 @@ fn pending_cluster_refs_are_exclusive(data_dir: &Path) -> ConfigStoreResult<bool
     refs.extend(cluster_refs_from_document(&read_target_or_empty(
         &data_dir.join(CONFIG_FILE),
     )?)?);
-    for suffix in ["bak", "bak.1", "bak.2"] {
-        let bytes =
-            match read_file_reject_symlink(&data_dir.join(format!("{CONFIG_FILE}.{suffix}"))) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
+    for backup in rotating_backups(data_dir, CONFIG_FILE) {
+        let (_, bytes) = backup?;
         if serde_json::from_slice::<Value>(&bytes).is_err() {
             continue;
         }
@@ -5084,13 +5079,8 @@ fn provider_mcp_documents_are_migration_free(data_dir: &Path) -> ConfigStoreResu
     if providers.is_some() || mcp.is_some() || root.is_some() || !extracted.is_empty() {
         return Ok(false);
     }
-    for suffix in ["bak", "bak.1", "bak.2"] {
-        let bytes =
-            match read_file_reject_symlink(&data_dir.join(format!("{CONFIG_FILE}.{suffix}"))) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
+    for backup in rotating_backups(data_dir, CONFIG_FILE) {
+        let (_, bytes) = backup?;
         if serde_json::from_slice::<Value>(&bytes).is_err() {
             continue;
         }
@@ -5568,13 +5558,8 @@ fn ensure_broker_backup_ownership(
     data_dir: &Path,
     preferred_ref: &CredentialRef,
 ) -> ConfigStoreResult<()> {
-    for suffix in ["bak", "bak.1", "bak.2"] {
-        let bytes =
-            match read_file_reject_symlink(&data_dir.join(format!("{BROKER_FILE}.{suffix}"))) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
+    for backup in rotating_backups(data_dir, BROKER_FILE) {
+        let (_, bytes) = backup?;
         broker_backup_candidate(&bytes, Some(preferred_ref))?;
         let mut value: Value = match serde_json::from_slice(&bytes) {
             Ok(value) => value,
@@ -5901,13 +5886,8 @@ fn ensure_backup_legacy_proxy_extractions_are_safe(
     data_dir: &Path,
     store: &CredentialStore,
 ) -> ConfigStoreResult<()> {
-    for suffix in ["bak", "bak.1", "bak.2"] {
-        let bytes =
-            match read_file_reject_symlink(&data_dir.join(format!("{CONFIG_FILE}.{suffix}"))) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
+    for backup in rotating_backups(data_dir, CONFIG_FILE) {
+        let (_, bytes) = backup?;
         let mut root: Value = match serde_json::from_slice(&bytes) {
             Ok(root) => root,
             Err(_) => continue,
@@ -5933,13 +5913,8 @@ fn ensure_backup_legacy_proxy_extractions_are_safe_from_sources(
     data_dir: &Path,
     sources: &BTreeMap<CredentialRef, crate::CredentialSource>,
 ) -> ConfigStoreResult<()> {
-    for suffix in ["bak", "bak.1", "bak.2"] {
-        let bytes =
-            match read_file_reject_symlink(&data_dir.join(format!("{CONFIG_FILE}.{suffix}"))) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
+    for backup in rotating_backups(data_dir, CONFIG_FILE) {
+        let (_, bytes) = backup?;
         let mut root: Value = match serde_json::from_slice(&bytes) {
             Ok(root) => root,
             Err(_) => continue,
@@ -6846,13 +6821,8 @@ fn preflight_cluster_backups(
     data_dir: &Path,
     refs: &mut BTreeSet<CredentialRef>,
 ) -> ConfigStoreResult<()> {
-    for suffix in ["bak", "bak.1", "bak.2"] {
-        let bytes =
-            match read_file_reject_symlink(&data_dir.join(format!("{CONFIG_FILE}.{suffix}"))) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
+    for backup in rotating_backups(data_dir, CONFIG_FILE) {
+        let (_, bytes) = backup?;
         if serde_json::from_slice::<Value>(&bytes).is_err() {
             continue;
         }
@@ -6871,13 +6841,8 @@ fn preflight_cluster_backups(
 
 fn collect_cluster_backup_extractions(data_dir: &Path) -> ConfigStoreResult<Vec<ExtractedSecret>> {
     let mut all = Vec::new();
-    for suffix in ["bak", "bak.1", "bak.2"] {
-        let bytes =
-            match read_file_reject_symlink(&data_dir.join(format!("{CONFIG_FILE}.{suffix}"))) {
-                Ok(bytes) => bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => return Err(error.into()),
-            };
+    for backup in rotating_backups(data_dir, CONFIG_FILE) {
+        let (_, bytes) = backup?;
         if serde_json::from_slice::<Value>(&bytes).is_err() {
             continue;
         }
@@ -6892,13 +6857,8 @@ fn scrub_cluster_credentials_from_backups(data_dir: &Path) -> ConfigStoreResult<
     let store = CredentialStore::open(data_dir);
     let mut plans = Vec::<(PathBuf, Vec<u8>, Vec<ExtractedSecret>)>::new();
     let mut refs = cluster_refs_from_document(&read_target_or_empty(&data_dir.join(CONFIG_FILE))?)?;
-    for suffix in ["bak", "bak.1", "bak.2"] {
-        let path = data_dir.join(format!("{CONFIG_FILE}.{suffix}"));
-        let bytes = match read_file_reject_symlink(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
+    for backup in rotating_backups(data_dir, CONFIG_FILE) {
+        let (path, bytes) = backup?;
         if serde_json::from_slice::<Value>(&bytes).is_err() {
             continue;
         }
@@ -12925,13 +12885,8 @@ fn scrub_broker_credentials_from_backups(data_dir: &Path) -> ConfigStoreResult<u
     };
     let store = CredentialStore::open(data_dir);
     let mut backup_secret = None;
-    for suffix in ["bak", "bak.1", "bak.2"] {
-        let path = data_dir.join(format!("{BROKER_FILE}.{suffix}"));
-        let bytes = match read_file_reject_symlink(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
+    for backup in rotating_backups(data_dir, BROKER_FILE) {
+        let (_, bytes) = backup?;
         let (candidate_ref, candidate_secret) =
             broker_backup_candidate(&bytes, reference.as_ref())?;
         if reference.is_none() {
@@ -12985,13 +12940,8 @@ fn scrub_broker_credentials_from_backups(data_dir: &Path) -> ConfigStoreResult<u
         0
     };
     let configured = store.status_unchecked(&reference)?.configured;
-    for suffix in ["bak", "bak.1", "bak.2"] {
-        let path = data_dir.join(format!("{BROKER_FILE}.{suffix}"));
-        let bytes = match read_file_reject_symlink(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
+    for backup in rotating_backups(data_dir, BROKER_FILE) {
+        let (path, bytes) = backup?;
         let mut root: Value = match serde_json::from_slice(&bytes) {
             Ok(root) => root,
             Err(_) => continue,
@@ -13140,13 +13090,8 @@ fn scrub_provider_instance_credentials_from_backups(
     notification_clear_tombstones: &BTreeSet<String>,
 ) -> ConfigStoreResult<()> {
     let store = CredentialStore::open(data_dir);
-    for suffix in ["bak", "bak.1", "bak.2"] {
-        let path = data_dir.join(format!("{CONFIG_FILE}.{suffix}"));
-        let bytes = match read_file_reject_symlink(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
+    for backup in rotating_backups(data_dir, CONFIG_FILE) {
+        let (path, bytes) = backup?;
         let mut root: Value = match serde_json::from_slice(&bytes) {
             Ok(root) => root,
             Err(_) => continue,
@@ -13411,6 +13356,21 @@ fn read_optional_migration_file(path: &Path) -> ConfigStoreResult<Option<Vec<u8>
             "credential migration metadata is unavailable".to_string(),
         )),
     }
+}
+
+const BACKUP_GENERATIONS: [&str; 3] = ["bak", "bak.1", "bak.2"];
+
+/// Read newest first. Open one file at a time so an earlier validation
+/// failure takes precedence over a later I/O error. Only missing files vanish.
+fn rotating_backups<'a>(
+    data_dir: &'a Path,
+    file: &'static str,
+) -> impl Iterator<Item = ConfigStoreResult<(PathBuf, Vec<u8>)>> + 'a {
+    BACKUP_GENERATIONS.into_iter().filter_map(move |suffix| {
+        let path = data_dir.join(format!("{file}.{suffix}"));
+        let bytes = read_optional_target(&path).transpose()?;
+        Some(bytes.map(|bytes| (path, bytes)))
+    })
 }
 
 fn read_target_or_empty(path: &Path) -> ConfigStoreResult<Vec<u8>> {
@@ -14327,6 +14287,34 @@ impl Drop for MigrationLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn backup_iteration_is_lazy_and_distinguishes_missing_empty_and_unreadable() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::write(home.join("config.json.bak"), []).unwrap();
+        std::fs::create_dir(home.join("config.json.bak.2")).unwrap();
+
+        let mut backups = rotating_backups(home, CONFIG_FILE);
+        assert_eq!(
+            backups.next().unwrap().unwrap(),
+            (home.join("config.json.bak"), Vec::new())
+        );
+        let next = home.join("config.json.bak.1");
+        std::fs::write(&next, b"second").unwrap();
+        assert_eq!(
+            backups.next().unwrap().unwrap(),
+            (next.clone(), b"second".to_vec())
+        );
+        assert!(backups.next().unwrap().is_err());
+        assert!(backups.next().is_none());
+
+        std::fs::remove_file(home.join("config.json.bak")).unwrap();
+        let mut remaining = rotating_backups(home, CONFIG_FILE);
+        assert_eq!(remaining.next().unwrap().unwrap().0, next);
+        assert!(remaining.next().unwrap().is_err());
+        assert!(rotating_backups(home, BROKER_FILE).next().is_none());
+    }
 
     #[test]
     fn migration_lock_excludes_other_writers_and_releases_on_operation_error() {
