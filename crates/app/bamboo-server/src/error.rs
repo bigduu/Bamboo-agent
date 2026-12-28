@@ -525,86 +525,64 @@ mod tests {
         .unwrap();
         let mut violations = Vec::new();
 
-        for entry in walkdir::WalkDir::new(source_root.join("handlers"))
+        let sources = walkdir::WalkDir::new(source_root.join("handlers"))
             .into_iter()
             .filter_map(Result::ok)
-            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "rs"))
-        {
-            let relative = entry.path().strip_prefix(&source_root).unwrap();
-            let relative = relative.to_string_lossy().replace('\\', "/");
-            if relative.starts_with("handlers/openai/")
-                || relative.starts_with("handlers/anthropic/")
-                || relative.starts_with("handlers/gemini/")
-                || relative.starts_with("handlers/agent/ws_v2/")
+            .map(walkdir::DirEntry::into_path)
+            .chain(std::iter::once(source_root.join("rate_limit.rs")))
+            .filter(|path| path.extension().is_some_and(|ext| ext == "rs"));
+
+        for path in sources {
+            let relative = path
+                .strip_prefix(&source_root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if [
+                "handlers/openai/",
+                "handlers/anthropic/",
+                "handlers/gemini/",
+                "handlers/agent/ws_v2/",
+            ]
+            .iter()
+            .any(|prefix| relative.starts_with(prefix))
             {
                 continue;
             }
-            inspect_native_error_source(
-                entry.path(),
-                &relative,
-                &flat_error,
-                &actix_convenience_error,
-                &mut violations,
-            );
+
+            let source = std::fs::read_to_string(path).unwrap();
+            let location = |start: usize| {
+                let line = source[..start].matches('\n').count() + 1;
+                format!("{relative}:{line}")
+            };
+            for capture in flat_error.captures_iter(&source) {
+                let start = capture.get(0).unwrap().start();
+                let prefix = source[..start].rsplit('\n').next().unwrap();
+                let value = capture[1].trim_start();
+                if prefix.trim_start().starts_with("//")
+                    || value.starts_with("crate::error::error_value(")
+                    || value.starts_with("error_value(")
+                    || value.starts_with('{')
+                {
+                    continue;
+                }
+                violations.push(format!(
+                    "{}: flat error value starts with `{value}`",
+                    location(start)
+                ));
+            }
+            for matched in actix_convenience_error.find_iter(&source) {
+                violations.push(format!(
+                    "{}: Actix convenience error renders text/plain",
+                    location(matched.start())
+                ));
+            }
         }
-        inspect_native_error_source(
-            &source_root.join("rate_limit.rs"),
-            "rate_limit.rs",
-            &flat_error,
-            &actix_convenience_error,
-            &mut violations,
-        );
 
         assert!(
             violations.is_empty(),
             "native HTTP errors must use AppError/error_value/json_error; vendor SSE and WS frames are excluded:\n{}",
             violations.join("\n")
         );
-    }
-
-    fn inspect_native_error_source(
-        path: &std::path::Path,
-        relative: &str,
-        flat_error: &regex::Regex,
-        actix_convenience_error: &regex::Regex,
-        violations: &mut Vec<String>,
-    ) {
-        let source = std::fs::read_to_string(path).unwrap();
-        for capture in flat_error.captures_iter(&source) {
-            let matched = capture.get(0).unwrap();
-            let line_number = source[..matched.start()]
-                .bytes()
-                .filter(|byte| *byte == b'\n')
-                .count()
-                + 1;
-            let line_start = source[..matched.start()]
-                .rfind('\n')
-                .map_or(0, |position| position + 1);
-            let line_end = source[matched.start()..]
-                .find('\n')
-                .map_or(source.len(), |position| matched.start() + position);
-            if source[line_start..line_end].trim_start().starts_with("//") {
-                continue;
-            }
-            let value = capture.get(1).unwrap().as_str().trim_start();
-            if !value.starts_with("crate::error::error_value(")
-                && !value.starts_with("error_value(")
-                && !value.starts_with('{')
-            {
-                violations.push(format!(
-                    "{relative}:{line_number}: flat error value starts with `{value}`"
-                ));
-            }
-        }
-        for matched in actix_convenience_error.find_iter(&source) {
-            let line_number = source[..matched.start()]
-                .bytes()
-                .filter(|byte| *byte == b'\n')
-                .count()
-                + 1;
-            violations.push(format!(
-                "{relative}:{line_number}: Actix convenience error renders text/plain"
-            ));
-        }
     }
 }
