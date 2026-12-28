@@ -222,22 +222,11 @@ const DEFAULT_CSP: &str = concat!(
     "form-action 'self';"
 );
 
-fn normalize_csp_source_token(token: &str) -> Option<String> {
-    let trimmed = token.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    if trimmed.starts_with("'") {
-        return Some(trimmed.to_string());
-    }
-
-    normalize_origin(trimmed).or_else(|| Some(trimmed.to_string()))
-}
-
 fn parse_csp_connect_src_append(raw: &str) -> Vec<String> {
     raw.split(|c: char| c == ',' || c.is_ascii_whitespace())
-        .filter_map(normalize_csp_source_token)
+        .map(str::trim)
+        .filter(|token| !token.is_empty())
+        .map(|token| normalize_origin(token).unwrap_or_else(|| token.to_owned()))
         .collect()
 }
 
@@ -269,10 +258,9 @@ fn append_connect_src_sources(base_csp: &str, extra_sources: &[String]) -> Strin
 fn resolve_default_csp() -> String {
     const ENV_KEY: &str = "BAMBOO_CSP_CONNECT_SRC";
 
-    let extra_sources = match std::env::var(ENV_KEY) {
-        Ok(raw) => parse_csp_connect_src_append(&raw),
-        Err(_) => Vec::new(),
-    };
+    let extra_sources = std::env::var(ENV_KEY)
+        .map(|raw| parse_csp_connect_src_append(&raw))
+        .unwrap_or_default();
 
     if !extra_sources.is_empty() {
         info!(
