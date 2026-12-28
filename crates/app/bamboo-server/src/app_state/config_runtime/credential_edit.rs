@@ -57,11 +57,22 @@ impl CredentialEdit {
         revision: u64,
         facade: &ConfigFacade,
     ) -> Result<CredentialSectionTransactionCommit, ConfigStoreError> {
-        match self{
-            Self::Env{names,..}=>bamboo_config::persist_env_var_credential_transaction_at_revision_with_adoption(dir,config,names,revision,facade),
-            Self::Notification{names,reset_domain}=>bamboo_config::persist_notification_credential_transaction_at_revision_with_reset_and_adoption(dir,config,names,*reset_domain,revision,facade),
-            Self::Connect(intents)=>bamboo_config::persist_connect_credential_transaction_at_revision_with_adoption(dir,config,intents,revision,facade),
-            Self::Access{password,devices}=>bamboo_config::persist_access_control_credential_transaction_at_revision_with_adoption(dir,config,*password,devices,revision,facade),
+        use bamboo_config::{
+            persist_access_control_credential_transaction_at_revision_with_adoption as access,
+            persist_connect_credential_transaction_at_revision_with_adoption as connect,
+            persist_env_var_credential_transaction_at_revision_with_adoption as env,
+            persist_notification_credential_transaction_at_revision_with_reset_and_adoption as notification,
+        };
+        match self {
+            Self::Env { names, .. } => env(dir, config, names, revision, facade),
+            Self::Notification {
+                names,
+                reset_domain,
+            } => notification(dir, config, names, *reset_domain, revision, facade),
+            Self::Connect(intents) => connect(dir, config, intents, revision, facade),
+            Self::Access { password, devices } => {
+                access(dir, config, *password, devices, revision, facade)
+            }
         }
     }
 
@@ -164,7 +175,7 @@ impl AppState {
             .await
             .map_err(task_error)?
             .map_err(map_exact_credential_store_error)?;
-            let (published, installed) = match commit {
+            let (published, metadata, section, events) = match commit {
                 Some(commit) => {
                     // Adopt the exact committed section on the prior live base.
                     // Unrelated candidate edits must not leak into the process.
@@ -180,29 +191,29 @@ impl AppState {
                             "{label} process adoption failed: {error}"
                         ))
                     })?;
-                    (published, installed)
+                    (
+                        published,
+                        installed.metadata,
+                        Some(installed.section),
+                        installed.events,
+                    )
                 }
-                None => (
-                    candidate,
-                    InstalledCredentialSectionCommit {
-                        events: Vec::new(),
-                        metadata: read_credential_runtime_metadata(&app_data_dir).map_err(
-                            |error| {
-                                AppError::InternalError(anyhow::anyhow!(
-                                    "{label} credential status unavailable after commit: {error}"
-                                ))
-                            },
-                        )?,
-                        section: None,
-                    },
-                ),
+                None => {
+                    let metadata =
+                        read_credential_runtime_metadata(&app_data_dir).map_err(|error| {
+                            AppError::InternalError(anyhow::anyhow!(
+                                "{label} credential status unavailable after commit: {error}"
+                            ))
+                        })?;
+                    (candidate, metadata, None, Vec::new())
+                }
             };
             if id == SectionId::Env {
                 published.publish_env_vars();
             }
             *config.write().await = published.clone();
-            publish_exact_facade_events(&account_sink, &installed.events).await?;
-            Ok::<_, AppError>((published, revision, installed.metadata, installed.section))
+            publish_exact_facade_events(&account_sink, &events).await?;
+            Ok::<_, AppError>((published, revision, metadata, section))
         });
         transaction.await.map_err(task_error)?
     }

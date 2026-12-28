@@ -1302,7 +1302,7 @@ async fn publish_exact_facade_events(
 struct InstalledCredentialSectionCommit {
     events: Vec<ConfigSectionEvent>,
     metadata: bamboo_config::CredentialSectionRuntimeMetadata,
-    section: Option<bamboo_config::SectionEnvelope<Value>>,
+    section: bamboo_config::SectionEnvelope<Value>,
 }
 
 pub(crate) struct ExactCredentialSectionSnapshot {
@@ -1398,7 +1398,7 @@ fn install_credential_section_commit(
     Ok(InstalledCredentialSectionCommit {
         events,
         metadata,
-        section: Some(section),
+        section,
     })
 }
 
@@ -2757,14 +2757,7 @@ impl AppState {
                 installed.metadata.credential_health.revision,
                 Some(facade.as_ref()),
             );
-            inputs.set_revision(
-                SectionId::Providers,
-                installed
-                    .section
-                    .as_ref()
-                    .expect("provider commit section")
-                    .revision,
-            );
+            inputs.set_revision(SectionId::Providers, installed.section.revision);
             committed.publish_env_vars();
             *live_config = committed;
             provider_registry.replace_with(registry);
@@ -3148,7 +3141,7 @@ impl AppState {
                                     }
                                 };
                             inputs.bind_committed_credentials(&committed, installed.metadata.credential_health.revision, Some(facade.as_ref()));
-                            inputs.set_revision(SectionId::Mcp, installed.section.as_ref().expect("MCP commit section").revision);
+                            inputs.set_revision(SectionId::Mcp, installed.section.revision);
                             *live_config = committed;
                             commit_events = installed.events;
                             Ok(())
@@ -3418,7 +3411,7 @@ impl McpEditor {
                                     match install_credential_section_commit(commit, &mut committed, &config_application, SectionId::Mcp) {
                                         Ok(installed) => {
                                             inputs.bind_committed_credentials(&committed, installed.metadata.credential_health.revision, Some(facade.as_ref()));
-                                            committed_mcp_revision = Some(installed.section.as_ref().expect("MCP commit section").revision);
+                                            committed_mcp_revision = Some(installed.section.revision);
                                     *live_config = committed.clone();
                                             commit_events = installed.events;
                                             published_config = Some(committed);
@@ -3571,7 +3564,7 @@ impl AppState {
                         match install_credential_section_commit(commit, &mut candidate_config, &config_application, SectionId::Mcp) {
                             Ok(installed) => {
                                 inputs.bind_committed_credentials(&candidate_config, installed.metadata.credential_health.revision, Some(facade.as_ref()));
-                                inputs.set_revision(SectionId::Mcp, installed.section.as_ref().expect("MCP reset section").revision);
+                                inputs.set_revision(SectionId::Mcp, installed.section.revision);
                                 *live_config = candidate_config.clone();
                                 commit_events = installed.events;
                                 committed = true;
@@ -3773,7 +3766,7 @@ impl AppState {
                         id,
                     )
                     .map_err(ConfigSectionMutationError::Store)?;
-                    (installed.events, installed.section)
+                    (installed.events, Some(installed.section))
                 }
                 None => (Vec::new(), None),
             };
@@ -5968,7 +5961,7 @@ impl AppState {
             };
             let section = installed
                 .as_ref()
-                .and_then(|installed| installed.section.clone());
+                .map(|installed| installed.section.clone());
 
             // No fallible metadata read occurs before publication. Once the
             // transaction commits, a response error can no longer leave live
