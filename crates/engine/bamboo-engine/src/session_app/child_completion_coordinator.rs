@@ -742,31 +742,21 @@ impl Drop for SessionResumeLock {
 fn wait_policy_satisfied(
     policy: ChildWaitPolicy,
     wait_child_ids: &[String],
-    completed_child_ids: &[String],
+    completed_child_ids: &HashSet<&str>,
     latest_child_id: &str,
     latest_status: &str,
 ) -> bool {
     if wait_child_ids.is_empty() {
         return false;
     }
-
+    let complete = |id: &String| completed_child_ids.contains(id.as_str());
     match policy {
-        ChildWaitPolicy::All => wait_child_ids
-            .iter()
-            .all(|id| completed_child_ids.iter().any(|completed| completed == id)),
-        ChildWaitPolicy::Any => completed_child_ids
-            .iter()
-            .any(|id| wait_child_ids.iter().any(|wait_id| wait_id == id)),
+        ChildWaitPolicy::All => wait_child_ids.iter().all(complete),
+        ChildWaitPolicy::Any => wait_child_ids.iter().any(complete),
+        // A stale error from a previous wait cannot release the current one.
         ChildWaitPolicy::FirstError => {
-            // The error short-circuit only counts a completion from a child
-            // this wait actually tracks (issue #546): a stray/duplicate
-            // completion from an untracked child — e.g. a frozen runner's
-            // task waking up after the watchdog already synthesized its
-            // timeout, in a later run's wait — must not resume the parent.
             (is_error_like(latest_status) && wait_child_ids.iter().any(|id| id == latest_child_id))
-                || wait_child_ids
-                    .iter()
-                    .all(|id| completed_child_ids.iter().any(|completed| completed == id))
+                || wait_child_ids.iter().all(complete)
         }
     }
 }
@@ -2148,7 +2138,7 @@ impl ChildCompletionCoordinator {
         // A sibling can finish or enter the parent's transcript while this
         // callback projects a result. Recompute at most once for either race.
         let mut refreshed_batch = false;
-        let (parent, should_resume, messenger, child_admission, child_admissions) = 'check_wait: loop {
+        let (parent, should_resume, messenger, child_admissions) = 'check_wait: loop {
             let Some(mut parent) = self.load_session(&completion.parent_session_id).await else {
                 tracing::warn!(
                     parent_session_id = %completion.parent_session_id,
@@ -2176,8 +2166,6 @@ impl ChildCompletionCoordinator {
                 return;
             }
 
-            let mut should_resume = false;
-            let mut remaining_children = 0usize;
             let active_wait = runtime_state.waiting_for_children.clone();
             let tracked_wait = active_wait.as_ref().is_some_and(|wait| {
                 wait.child_session_ids
@@ -2198,288 +2186,44 @@ impl ChildCompletionCoordinator {
                 // Registration owns the physical writer while it fresh-checks
                 // Child terminality. Our no-wait decision must use that same
                 // boundary, so a callback cannot disappear before its arm lands.
-                let mut unchanged = parent.clone();
+
                 match self
-                    .persistence
-                    .compare_exchange_child_wait_and_publish(
-                        &parent,
-                        &mut unchanged,
-                        true,
-                        Arc::new(|_| {}),
-                    )
+                    .confirm_parent(&parent, recovering_released_wait, Observation::Untracked)
                     .await
                 {
                     Ok(false) => continue,
                     Ok(true) if completion.source.is_none() => return,
-                    Ok(true)
-                        if recovering_released_wait && !can_replay_after_child_wait(&unchanged) =>
-                    {
-                        return;
-                    }
                     Ok(true) => {}
-                    Err(error) => {
-                        tracing::warn!(parent_session_id = %parent.id, %error,
-                            "child completion could not settle no-wait observation");
-                        return;
-                    }
+                    Err(_) => return,
                 }
-            }
-            // Use the terminal callback for its own child and read the durable
-            // state of its waited siblings. An independent Store's index can lag.
-            let mut completed_child_ids = Vec::new();
-            let mut unfinished_targets = Vec::new();
-            if let Some(wait) = active_wait.as_ref() {
-                if tracked_wait {
-                    completed_child_ids.push(completion.child_session_id.clone());
-                }
-                for id in &wait.child_session_ids {
-                    if id == &completion.child_session_id || unavailable_siblings.contains(id) {
-                        continue;
-                    }
-                    // A later observation replaces an earlier one for a repeated ID.
-                    completed_child_ids.retain(|completed| completed != id);
-                    if let Ok(Some(child)) = self
-                        .storage
-                        .load_child_wait_session(&parent, id, false)
-                        .await
-                    {
-                        if waited_child_matches_parent(&child, &parent)
-                            && child
-                                .last_run_status()
-                                .as_deref()
-                                .is_some_and(is_terminal_child_status)
-                            && UnconfirmedChildStop::observe(&parent, &child).is_none()
-                        {
-                            if repaired_child_requires_source(&child)
-                                || (self.agent.session_messenger().is_none()
-                                    && child_requires_completion_source(&child))
-                            {
-                                let confirmed = self
-                                    .storage
-                                    .load_child_wait_session(&parent, id, true)
-                                    .await
-                                    .ok()
-                                    .flatten();
-                                let Some(full) = confirmed.as_ref() else {
-                                    continue;
-                                };
-                                if !self
-                                    .current_child_wait_source(full, &parent, Some(wait))
-                                    .await
-                                    .is_some_and(|source| source.matches_parent(full, &parent))
-                                {
-                                    continue;
-                                }
-                            }
-                            completed_child_ids.push(id.clone());
-                        } else if tracked_wait
-                            && unfinished_targets.len() < 8
-                            && child.id == *id
-                            && waited_child_matches_parent(&child, &parent)
-                            && bamboo_domain::validate_supervisor_target_id(id).is_ok()
-                            && child
-                                .last_run_status()
-                                .as_deref()
-                                .is_some_and(|s| !is_terminal_child_status(s))
-                        {
-                            unfinished_targets.push(id.as_str());
-                        }
-                    }
-                }
-                remaining_children = wait
-                    .child_session_ids
-                    .iter()
-                    .filter(|id| !completed_child_ids.iter().any(|completed| completed == *id))
-                    .count();
-                should_resume = tracked_wait
-                    && wait_policy_satisfied(
-                        wait.wait_for,
-                        &wait.child_session_ids,
-                        &completed_child_ids,
-                        &completion.child_session_id,
-                        &completion.status,
-                    );
             }
 
-            // READ-SIDE OWNERSHIP GUARD (issue #546): `SubAgent.wait` ids are
-            // model-provided and unvalidated, and the watchdog unstrands a wait
-            // over a FOREIGN/unknown id by publishing a synthetic completion
-            // here. We must resume the parent (so it is not stranded) but MUST
-            // NOT fold that foreign session's transcript into the parent — that
-            // would be a cross-session disclosure primitive. Decide ownership
-            // from the child's OWN parent linkage (control-plane only, no
-            // messages loaded), and only load its full content when it is truly
-            // this parent's child. An unowned id resumes with the neutral/error
-            // message (`runtime_resume_message` falls back to `completion.error`
-            // when no child content is supplied).
-            let reported_control = match self
-                .storage
-                .load_child_wait_session(&parent, &completion.child_session_id, false)
-                .await
-            {
-                Ok(child) => child,
-                Err(error) => {
-                    tracing::warn!(child_session_id = %completion.child_session_id, %error, "Child control plane unavailable; leaving wait armed");
-                    return;
-                }
-            };
-            let reported_child_owned = reported_control.as_ref().is_some_and(|child| {
-                completion_child_is_owned(
-                    &completion.parent_session_id,
-                    child.parent_session_id.as_deref(),
+            let progress = self
+                .wait_progress(
+                    &parent,
+                    &completion,
+                    active_wait.as_ref(),
+                    tracked_wait,
+                    &unavailable_siblings,
                 )
-            });
-            if reported_control
-                .as_ref()
-                .is_some_and(|child| UnconfirmedChildStop::observe(&parent, child).is_some())
-            {
-                return;
-            }
-            if completion.source.is_none()
-                && reported_control
-                    .as_ref()
-                    .is_some_and(repaired_child_requires_source)
-            {
-                return;
-            }
+                .await;
+            let should_resume = progress.resume;
+            let remaining_children = progress.remaining;
+            let unfinished_targets = &progress.unfinished;
 
-            // Load the completed child once, ONLY when owned. The guardian
-            // branch inspects its subagent_type + final verdict; the generic
-            // path folds its final assistant content into the hidden resume
-            // message (avoiding an extra `SubAgent.get` round trip after resume).
-            let loaded_child = if reported_child_owned {
-                match self
-                    .storage
-                    .load_child_wait_session(&parent, &completion.child_session_id, true)
-                    .await
-                {
-                    Ok(Some(child)) => Some(child),
-                    Ok(None) => return,
-                    Err(error) => {
-                        tracing::warn!(child_session_id = %completion.child_session_id, %error,
-                            "owned Child snapshot unavailable; leaving wait armed");
-                        return;
-                    }
-                }
-            } else {
-                tracing::debug!(
-                    parent_session_id = %completion.parent_session_id,
-                    child_session_id = %completion.child_session_id,
-                    "completion child is not a child of this parent; resuming with a neutral \
-                     message and NOT folding its content"
-                );
-                None
+            let Ok(loaded_child) = self
+                .reported_child(
+                    &parent,
+                    &completion,
+                    active_wait.as_ref(),
+                    cancelled_child,
+                    released_replay.as_deref_mut(),
+                    tracked_wait,
+                )
+                .await
+            else {
+                return;
             };
-
-            // A repeated cancel can race a relaunch or a replacement parent.
-            // Recheck even a source-less legacy receipt under the resume lock.
-            if let Some(expected) = cancelled_child {
-                let Some(child) = loaded_child.as_ref() else {
-                    return;
-                };
-                if !waited_child_matches_parent(child, &parent)
-                    || ChildReplayObservation::read(child, "cancelled") != *expected
-                {
-                    return;
-                }
-            }
-            if loaded_child
-                .as_ref()
-                .is_some_and(|child| UnconfirmedChildStop::observe(&parent, child).is_some())
-            {
-                return;
-            }
-
-            if completion.source.is_none()
-                && loaded_child.as_ref().is_some_and(|child| {
-                    if repaired_child_requires_source(child) {
-                        return true;
-                    }
-                    if queued_child_launch_ended_before_run(child) {
-                        return !waited_child_matches_parent(child, &parent)
-                            || child.last_run_status().as_deref()
-                                != Some(completion.status.as_str())
-                            || child.last_run_error() != completion.error;
-                    }
-                    ChildCompletionSource::has_source_record(child)
-                        && !ChildCompletionSource::from_committed_session(child).is_some_and(
-                            |source| {
-                                source.matches_completion(&completion)
-                                    && source.matches_parent(child, &parent)
-                            },
-                        )
-                })
-            {
-                return;
-            }
-
-            // An old committed callback cannot count a successor, stage another
-            // outcome, or clear a newer wait. Source-less synthetic completions may
-            // unblock recovery, but never borrow the latest transcript answer.
-            if let Some(source) = completion.source.as_ref() {
-                let Some(child) = loaded_child.as_ref() else {
-                    return;
-                };
-                if self
-                    .current_child_wait_source(child, &parent, active_wait.as_ref())
-                    .await
-                    .as_ref()
-                    != Some(source)
-                    || !source.matches_completion(&completion)
-                    || !source.matches_parent(child, &parent)
-                {
-                    tracing::warn!(child_session_id = %completion.child_session_id,
-                    "stale/unavailable committed child completion source; leaving wait armed");
-                    return;
-                }
-            }
-            if let Some(disposition) = released_replay.as_deref_mut() {
-                let Some(child) = loaded_child.as_ref().filter(|child| {
-                    ordinary_child_replay_candidate(child)
-                        && child.created_at >= parent.created_at
-                        && child
-                            .parent_created_at
-                            .is_none_or(|birth| birth == parent.created_at)
-                }) else {
-                    *disposition = ReleasedChildReplay::Settled;
-                    return;
-                };
-                match self
-                    .released_wait_evidence(&parent, child, &completion)
-                    .await
-                {
-                    Ok(ReleasedWaitEvidence::Confirmed) => {}
-                    Ok(ReleasedWaitEvidence::Absent) => {
-                        *disposition = ReleasedChildReplay::Settled;
-                        return;
-                    }
-                    Ok(ReleasedWaitEvidence::Pending) => return,
-                    Err(error) => {
-                        tracing::warn!(parent_session_id = %parent.id, %error,
-                            "short-circuit Child wait release not yet confirmed");
-                        return;
-                    }
-                }
-            }
-            // Workflow reads its own Child result. An untracked completion
-            // must not schedule a separate conversation turn.
-            let workflow_owned = loaded_child.as_ref().is_some_and(|child| {
-                child
-                    .metadata
-                    .get(bamboo_subagent::proto::WORKFLOW_USAGE_REQUESTED_KEY)
-                    .is_some_and(|value| value == "true")
-            });
-            if !tracked_wait
-                && (workflow_owned
-                    || crate::ticket_runtime::is_independent_ticket_child(
-                        self.storage.as_ref(),
-                        &parent,
-                        &completion.child_session_id,
-                    )
-                    .await)
-            {
-                return;
-            }
             let previous_delivery = match self.legacy_child_delivery(&parent, &completion).await {
                 Ok(envelope) => envelope,
                 Err(error) => {
@@ -2499,70 +2243,15 @@ impl ChildCompletionCoordinator {
             // metadata, so the canonical path is semantically identical to the
             // rolling-upgrade transcript fallback.
             let guardian_resume = if completion.source.is_some() || should_resume {
-                let reviewed_round = runtime_state.round.current_round;
                 loaded_child.as_ref().and_then(|child| {
-                if child.subagent_type().as_deref() != Some("guardian") {
-                    return None;
-                }
-                let mut guardian_state = read_guardian_state(&parent)?;
-                if guardian_state.guardian_child_id.as_deref()
-                    != Some(completion.child_session_id.as_str())
-                {
-                    // A *different* guardian is legitimately still in flight —
-                    // leave its Pending state intact and use the generic resume.
-                    tracing::warn!(
-                        parent_session_id = %completion.parent_session_id,
-                        child_session_id = %completion.child_session_id,
-                        expected = ?guardian_state.guardian_child_id,
-                        "guardian completion does not match recorded guardian_child_id; using generic resume"
-                    );
-                    return None;
-                }
-                if guardian_state.phase.is_reviewed() {
-                    // Replaying the same sealed completion must not mutate a
-                    // newer reasoning round or repeat the control transition.
-                    return guardian_state.last_verdict.as_ref()
-                        .map(|verdict| guardian_resume_message(&completion, verdict));
-                }
-                // This IS the guardian we dispatched, so we MUST advance the
-                // phase out of `Pending` — otherwise the next terminal gate's
-                // `Pending => return None` would let the run complete unreviewed.
-                // A reviewer that errored or produced unparseable output is
-                // treated as a SYNTHETIC REJECT (never a silent pass), so the
-                // budgeted re-review loop governs the outcome: fail-closed, but
-                // still bounded by `max_reviews`.
-                let verdict = child_final_response.clone()
-                    .and_then(|text| match parse_guardian_verdict(&text) {
-                        Ok(verdict) => Some(verdict),
-                        Err(error) => {
-                            tracing::warn!(
-                                child_session_id = %completion.child_session_id,
-                                %error,
-                                "guardian verdict unparseable; recording a synthetic reject"
-                            );
-                            None
-                        }
-                    })
-                    .unwrap_or_else(|| {
-                        GuardianVerdict::rejected(vec![
-                            "The guardian reviewer did not return a usable verdict (it errored or \
-                             emitted unparseable output); the work has NOT been independently \
-                             verified."
-                                .to_string(),
-                        ])
-                    });
-                let approved = verdict.approve;
-                let message = guardian_resume_message(&completion, &verdict);
-                guardian_state.record_verdict(verdict, reviewed_round);
-                write_guardian_state(&mut parent, guardian_state);
-                tracing::info!(
-                    parent_session_id = %completion.parent_session_id,
-                    child_session_id = %completion.child_session_id,
-                    approved,
-                    "guardian verdict recorded; resuming parent"
-                );
-                Some(message)
-            })
+                    observation::apply_guardian(
+                        &mut parent,
+                        &completion,
+                        child,
+                        child_final_response.as_deref(),
+                        runtime_state.round.current_round,
+                    )
+                })
             } else {
                 None
             };
@@ -2636,7 +2325,7 @@ impl ChildCompletionCoordinator {
             }
             if typed_result.is_some() && !fits_child_result_budget(&resume_message) {
                 tracing::warn!(child_session_id = %completion.child_session_id,
-                "typed child resume identity exceeds budget; leaving wait armed");
+                    "typed child resume identity exceeds budget; leaving wait armed");
                 return;
             }
 
@@ -2647,7 +2336,6 @@ impl ChildCompletionCoordinator {
             if recovering_released_wait && messenger.is_none() {
                 return;
             }
-            let mut sibling_envelopes = Vec::new();
             // A Root already reasoning on this All wait may consume the last
             // sealed result at a safe point. Each sibling must be admitted
             // or independently ready for that turn under this same wait.
@@ -2669,10 +2357,8 @@ impl ChildCompletionCoordinator {
                 && active_wait
                     .as_ref()
                     .is_some_and(|wait| wait.child_session_ids.len() > 1);
-            let mut join_siblings = should_resume && ordinary_all;
-            let mut ready_generation = None;
             // Ticket draft publication has its own authority and side effects.
-            let mut may_refresh = ordinary_all
+            let may_refresh = ordinary_all
                 && !refreshed_batch
                 && previous_delivery.is_none()
                 && replay.is_none()
@@ -2681,221 +2367,38 @@ impl ChildCompletionCoordinator {
                     .as_ref()
                     .is_some_and(super::child_session::named_profile::is_ticket_creator);
 
-            // A waited sibling can commit its terminal state before its
-            // completion callback acquires this parent lock. Clearing an already
-            // satisfied wait after staging only the current callback would drop
-            // every later callback at the no-wait guard above. Stage those exact
-            // waited-for terminal siblings first, using the same wait identity and
-            // Inbox protocol. Any/FirstError still do not wait for running siblings.
+            let mut batch = siblings::Siblings {
+                join_siblings: should_resume && ordinary_all,
+                may_refresh,
+                ..Default::default()
+            };
             if should_resume {
                 if let (Some(wait), Some(sender)) = (active_wait.as_ref(), messenger.as_ref()) {
-                    let mut parent_run_id = None;
-                    for child_id in &wait.child_session_ids {
-                        if child_id == &completion.child_session_id
-                            || !completed_child_ids.contains(child_id)
-                        {
-                            continue;
-                        }
-                        // Recheck the child's durable lineage before loading its transcript.
-                        let owned = match self
-                            .storage
-                            .load_child_wait_session(&parent, child_id, false)
-                            .await
-                        {
-                            Ok(Some(child)) => waited_child_matches_parent(&child, &parent),
-                            _ => false,
-                        };
-                        let sibling = if owned {
-                            self.storage
-                                .load_child_wait_session(&parent, child_id, true)
-                                .await
-                        } else {
-                            unavailable_siblings.insert(child_id.clone());
-                            continue 'check_wait;
-                        };
-                        let sibling = match sibling {
-                            Ok(Some(child))
-                                if waited_child_matches_parent(&child, &parent)
-                                    && child
-                                        .last_run_status()
-                                        .as_deref()
-                                        .is_some_and(is_terminal_child_status) =>
-                            {
-                                child
-                            }
-                            _ => {
-                                unavailable_siblings.insert(child_id.clone());
-                                continue 'check_wait;
-                            }
-                        };
-                        if UnconfirmedChildStop::observe(&parent, &sibling).is_some() {
-                            unavailable_siblings.insert(child_id.clone());
+                    match self
+                        .stage_siblings(&parent, &completion, wait, sender, &progress, &mut batch)
+                        .await
+                    {
+                        Ok(()) => {}
+                        Err(BatchIssue::Unavailable(id)) => {
+                            unavailable_siblings.insert(id);
                             continue 'check_wait;
                         }
-                        let source = self
-                            .current_child_wait_source(&sibling, &parent, Some(wait))
-                            .await;
-                        let mut sibling_completion = ChildCompletion {
-                            parent_session_id: completion.parent_session_id.clone(),
-                            child_session_id: child_id.clone(),
-                            status: sibling.last_run_status().expect("terminal status checked"),
-                            error: sibling.last_run_error(),
-                            completed_at: sibling.updated_at,
-                            source: None,
-                        };
-                        let source_required =
-                            source.is_some() || child_requires_completion_source(&sibling);
-                        set_replayed_child_source(
-                            &mut sibling_completion,
-                            source,
-                            &sibling,
-                            &parent,
-                        );
-                        if source_required && sibling_completion.source.is_none() {
-                            unavailable_siblings.insert(child_id.clone());
-                            continue 'check_wait;
-                        }
-                        let result = sibling_completion
-                            .source
-                            .as_ref()
-                            .and_then(|source| source.result(&sibling, &parent));
-                        let mut typed_result = match self
-                            .project_child_completion(&sibling_completion, &sibling, &parent)
-                            .await
-                        {
-                            Ok(projection) => projection,
-                            Err(error) => {
-                                tracing::warn!(%error, %child_id,
-                                    "Sibling result publication failed; leaving wait armed");
-                                return;
-                            }
-                        };
-                        let mut presentation = completed_child_notice(
-                            &parent,
-                            Some(&sibling),
-                            &sibling_completion,
-                            remaining_children,
-                            result.as_deref(),
-                            typed_result.as_ref(),
-                        );
-                        let previous_delivery = match self
-                            .legacy_child_delivery(&parent, &sibling_completion)
-                            .await
-                        {
-                            Ok(delivery) => delivery,
-                            Err(error) => {
-                                tracing::warn!(%child_id, %error,
-                                    "cannot verify historical sibling delivery; leaving wait armed");
-                                return;
-                            }
-                        };
-                        let mut envelope = child_completion_envelope(
-                            &sibling_completion,
-                            wait.registered_at,
-                            result.clone(),
-                            &presentation,
-                        );
-                        join_siblings &= sibling_completion.status == "completed"
-                            && ordinary_child_replay_candidate(&sibling);
-                        may_refresh = may_refresh
-                            && !super::child_session::named_profile::is_ticket_creator(&sibling);
-                        // A concurrent ACK can remove the pending envelope after
-                        // we loaded the parent. Its receipt only prompts a fresh
-                        // read. The transcript, source and wait still have to match.
-                        if may_refresh
-                            && join_siblings
-                            && sibling_completion.source.is_some()
-                            && !matches!(previous_delivery, Some((_, true)))
-                            && sender
-                                .inbox()
-                                .was_admitted(&parent.id, &envelope.id)
-                                .await
-                                .unwrap_or(false)
-                        {
+                        Err(BatchIssue::Refresh) => {
                             refreshed_batch = true;
                             continue 'check_wait;
                         }
-                        join_siblings = join_siblings
-                            && match &previous_delivery {
-                                Some((previous, admitted))
-                                    if previous.created_at >= wait.registered_at =>
-                                {
-                                    if *admitted {
-                                        true
-                                    } else if may_refresh && sibling_completion.source.is_some() {
-                                        ready_generation = Self::ready_partial_generation(
-                                            sender.inbox().as_ref(),
-                                            previous,
-                                            &envelope,
-                                        )
-                                        .await;
-                                        ready_generation.is_some()
-                                    } else {
-                                        false
-                                    }
-                                }
-                                _ => false,
-                            };
-                        if !join_siblings && parent_run_id.is_none() {
-                            if let Some(router) = self.agent.activation_router() {
-                                parent_run_id = router
-                                    .child_completion_successor_run(
-                                        &completion.parent_session_id,
-                                        ChildCompletionBoundary::ControlTransition,
-                                        None,
-                                    )
-                                    .await;
-                            }
-                        }
-                        if let Some(run_id) = parent_run_id.as_ref() {
-                            envelope.correlation_id =
-                                Some(format!("child_completion_after_run:{run_id}"));
-                        }
-                        if let Some(projection) = typed_result.as_mut() {
-                            if !bound_typed_child_delivery(
-                                &mut envelope,
-                                &mut presentation,
-                                projection,
-                                &sibling_completion,
-                                remaining_children,
-                            ) {
-                                tracing::warn!(%child_id, "typed terminal sibling wrapper exceeds budget; leaving wait armed");
-                                return;
-                            }
-                        }
-                        if previous_delivery.is_none() {
-                            let budget = bamboo_storage::ChildOutcomeBudget::from_inbox(
-                                sender.inbox().as_ref(),
-                            );
-                            child_completion_recovery::bind_child_launch(
-                                &mut envelope,
-                                &sibling,
-                                &sibling_completion,
-                                budget.max_payload_bytes(),
-                            );
-                        }
-                        if let Some((previous, _)) = previous_delivery {
-                            envelope = previous;
-                        } else if let Err(error) = self
-                            .reuse_legacy_child_delivery(
-                                &mut envelope,
-                                &sibling_completion,
-                                Some(wait),
-                                result.as_deref(),
-                            )
-                            .await
-                        {
-                            tracing::warn!(%child_id, %error,
-                                "cannot verify existing sibling delivery; leaving wait armed");
-                            return;
-                        }
-                        let sample = child_result_sample(&sibling, typed_result.as_ref());
-                        sibling_envelopes.push((child_id.clone(), envelope, sample));
+                        Err(BatchIssue::Defer) => return,
                     }
                 }
             }
+            let siblings::Siblings {
+                join_siblings,
+                ready_generation,
+                may_refresh,
+                ..
+            } = batch;
 
-            let mut child_admission = if let Some(messenger) = messenger.as_ref() {
+            let child_admission = if let Some(messenger) = messenger.as_ref() {
                 let mut envelope = child_completion_envelope(
                     &completion,
                     active_wait
@@ -2970,7 +2473,7 @@ impl ChildCompletionCoordinator {
                         remaining_children,
                     ) {
                         tracing::warn!(child_session_id = %completion.child_session_id,
-                        "typed child outcome wrapper exceeds budget; leaving wait armed");
+                            "typed child outcome wrapper exceeds budget; leaving wait armed");
                         return;
                     }
                 }
@@ -2983,7 +2486,7 @@ impl ChildCompletionCoordinator {
                         bamboo_storage::ChildOutcomeBudget::from_inbox(messenger.inbox().as_ref());
                     add_unfinished_targets(
                         &mut envelope,
-                        &unfinished_targets,
+                        unfinished_targets,
                         budget.max_payload_bytes(),
                     );
                 }
@@ -3021,7 +2524,7 @@ impl ChildCompletionCoordinator {
                     && !should_resume
                     && remaining_children == 1
                     && self
-                        .last_sibling_finished(&parent, &unfinished_targets)
+                        .last_sibling_finished(&parent, unfinished_targets)
                         .await
                 {
                     refreshed_batch = true;
@@ -3056,30 +2559,17 @@ impl ChildCompletionCoordinator {
                 match messenger.admit_child_outcome(envelope, sample).await {
                     Ok(admission) => {
                         if !should_resume && !guardian_control_changed {
-                            let mut observed = expected_parent.clone();
                             match self
-                                .persistence
-                                .compare_exchange_child_wait_and_publish(
+                                .confirm_parent(
                                     &expected_parent,
-                                    &mut observed,
-                                    true,
-                                    Arc::new(|_| {}),
+                                    recovering_released_wait,
+                                    Observation::Partial,
                                 )
                                 .await
                             {
                                 Ok(false) => continue,
-                                Ok(true)
-                                    if recovering_released_wait
-                                        && !can_replay_after_child_wait(&observed) =>
-                                {
-                                    return;
-                                }
                                 Ok(true) => {}
-                                Err(error) => {
-                                    tracing::warn!(parent_session_id = %parent.id, %error,
-                                        "partial Child delivery lost its parent authority; leaving staged outcome inert");
-                                    return;
-                                }
+                                Err(_) => return,
                             }
                         }
                         // A partial Guardian verdict must commit before any
@@ -3091,8 +2581,8 @@ impl ChildCompletionCoordinator {
                                 .await
                             {
                                 tracing::warn!(parent_session_id = %completion.parent_session_id,
-                                    child_session_id = %completion.child_session_id, %error,
-                                    "child outcome notification permission failed; leaving wait armed");
+                        child_session_id = %completion.child_session_id, %error,
+                        "child outcome notification permission failed; leaving wait armed");
                                 return;
                             }
                             if let Some(disposition) = released_replay.as_deref_mut() {
@@ -3119,45 +2609,18 @@ impl ChildCompletionCoordinator {
                 None
             };
 
-            let mut child_admissions = child_admission.iter().cloned().collect::<Vec<_>>();
+            let mut child_admissions = child_admission.into_iter().collect::<Vec<_>>();
 
             if let Some(messenger) = messenger.as_ref() {
-                for (child_id, envelope, sample) in sibling_envelopes {
-                    match messenger.admit_child_outcome(envelope, sample).await {
-                        Ok(admission) => {
-                            if let Err(error) = messenger
-                                .prepare_message_activation(
-                                    &admission,
-                                    SessionActivationPolicy::RespectSpecificWait,
-                                )
-                                .await
-                            {
-                                tracing::warn!(%child_id, %error,
-                                        "terminal sibling notification permission failed; leaving wait armed");
-                                return;
-                            }
-                            child_admissions.push(admission.clone());
-                            // Keep every permission separately, while one
-                            // request coalesces the batch's activation.
-                            if child_admission.as_ref().is_none_or(|current| {
-                                admission.delivery.generation > current.delivery.generation
-                            }) {
-                                child_admission = Some(admission);
-                            }
-                        }
-                        Err(error) => {
-                            tracing::warn!(%child_id, %error, "terminal sibling admission failed; leaving parent wait armed");
-                            return;
-                        }
-                    }
+                if batch.admit(messenger, &mut child_admissions).await.is_err() {
+                    return;
                 }
             }
-
             // Partial notifications do not own status/suspension writes. In
             // particular, do not stamp Suspended over a parent already reasoning
             // on an earlier result. The original wait is left byte-for-byte intact.
-            if !should_resume && !guardian_control_changed && child_admission.is_some() {
-                break (parent, true, messenger, child_admission, child_admissions);
+            if !should_resume && !guardian_control_changed && !child_admissions.is_empty() {
+                break (parent, true, messenger, child_admissions);
             }
 
             if should_resume {
@@ -3166,7 +2629,7 @@ impl ChildCompletionCoordinator {
                 runtime_state.suspension = None;
                 parent.metadata.remove("runtime.suspend_reason");
 
-                if child_admission.is_none() {
+                if child_admissions.is_empty() {
                     // Rolling-upgrade fallback only. The canonical path keeps the
                     // child outcome solely in SessionInbox until the next safe
                     // reasoning boundary.
@@ -3182,69 +2645,17 @@ impl ChildCompletionCoordinator {
             // ledger, so use the control-plane writer, which adopts that durable
             // ledger under the session lock. The rolling-upgrade fallback above
             // appends a message and still requires an append-safe checkpoint.
-            let runtime_only = child_admission.is_some();
+            let runtime_only = !child_admissions.is_empty();
             let sessions = self.sessions.clone();
-            let history = expected_parent.clone();
+
+            let history = runtime_only.then(|| expected_parent.clone());
             let save = self
                 .persistence
                 .compare_exchange_child_wait_and_publish(
                     &expected_parent,
                     &mut parent,
                     runtime_only,
-                    Arc::new(move |saved| {
-                        if runtime_only {
-                            if let Some(cached) = sessions.get(&saved.id) {
-                                cached.update(|current| {
-                                    if current.created_at != saved.created_at {
-                                        *current = saved.clone();
-                                        current.messages = history.messages.clone();
-                                        current.provider_transcript =
-                                            history.provider_transcript.clone();
-                                        current
-                                            .runtime_metadata
-                                            .get_or_insert_with(Default::default)
-                                            .session_inbox_admission =
-                                            history.session_inbox_admission().cloned();
-                                        return;
-                                    }
-
-                                    let messages = current.messages.clone();
-                                    let provider_transcript = current.provider_transcript.clone();
-                                    let admission =
-                                        current.runtime_metadata.as_ref().and_then(|metadata| {
-                                            metadata.session_inbox_admission.clone()
-                                        });
-                                    *current = saved.clone();
-                                    current.messages = messages;
-                                    current.provider_transcript = provider_transcript;
-                                    current
-                                        .runtime_metadata
-                                        .get_or_insert_with(Default::default)
-                                        .session_inbox_admission = admission;
-                                });
-                            } else {
-                                let mut snapshot = saved.clone();
-                                snapshot.messages = history.messages.clone();
-                                snapshot.provider_transcript = history.provider_transcript.clone();
-                                snapshot
-                                    .runtime_metadata
-                                    .get_or_insert_with(Default::default)
-                                    .session_inbox_admission = history
-                                    .runtime_metadata
-                                    .as_ref()
-                                    .and_then(|metadata| metadata.session_inbox_admission.clone());
-                                sessions.insert(
-                                    snapshot.id.clone(),
-                                    Arc::new(crate::SessionSnapshot::new(snapshot)),
-                                );
-                            }
-                        } else {
-                            sessions.insert(
-                                saved.id.clone(),
-                                Arc::new(crate::SessionSnapshot::new(saved.clone())),
-                            );
-                        }
-                    }),
+                    Arc::new(move |saved| wait_cache::publish(&sessions, saved, history.as_ref())),
                 )
                 .await;
             match save {
@@ -3258,7 +2669,6 @@ impl ChildCompletionCoordinator {
                         parent,
                         should_resume || (guardian_control_changed && !previously_admitted),
                         messenger,
-                        child_admission,
                         child_admissions,
                     )
                 }
@@ -3279,7 +2689,9 @@ impl ChildCompletionCoordinator {
         drop(_per_parent_guard);
 
         if should_resume {
-            if let (Some(messenger), Some(admission)) = (messenger, child_admission) {
+            if let (Some(messenger), Some(admission)) =
+                (messenger, siblings::activation(&child_admissions))
+            {
                 // Control transitions have now committed. Upgrade each exact
                 // outcome, including a lower generation below an ACKed sibling,
                 // so a concurrently rearmed wait cannot suppress this batch.
@@ -3298,7 +2710,7 @@ impl ChildCompletionCoordinator {
                         }
                     }
                 }
-                if let Err(error) = messenger.activate_prepared(&admission).await {
+                if let Err(error) = messenger.activate_prepared(admission).await {
                     tracing::warn!(
                         parent_session_id = %resume_parent_id,
                         %error,
@@ -3311,6 +2723,12 @@ impl ChildCompletionCoordinator {
         }
     }
 }
+
+mod observation;
+mod siblings;
+mod wait_cache;
+use observation::Observation;
+use siblings::BatchIssue;
 
 #[async_trait]
 impl ResumeExecutionPort for ChildCompletionCoordinator {
@@ -12497,14 +11915,14 @@ mod tests {
         assert!(!wait_policy_satisfied(
             ChildWaitPolicy::All,
             &waited,
-            &["a".to_string()],
+            &HashSet::from(["a"]),
             "a",
             "completed"
         ));
         assert!(wait_policy_satisfied(
             ChildWaitPolicy::All,
             &waited,
-            &["a".to_string(), "b".to_string()],
+            &HashSet::from(["a", "b"]),
             "b",
             "completed"
         ));
@@ -12517,7 +11935,7 @@ mod tests {
         assert!(wait_policy_satisfied(
             ChildWaitPolicy::FirstError,
             &waited,
-            &["a".to_string()],
+            &HashSet::from(["a"]),
             "a",
             "error"
         ));
@@ -12526,7 +11944,7 @@ mod tests {
         assert!(!wait_policy_satisfied(
             ChildWaitPolicy::FirstError,
             &waited,
-            &["a".to_string()],
+            &HashSet::from(["a"]),
             "stray-child",
             "timeout"
         ));
@@ -12534,7 +11952,7 @@ mod tests {
         assert!(wait_policy_satisfied(
             ChildWaitPolicy::FirstError,
             &waited,
-            &["a".to_string(), "b".to_string()],
+            &HashSet::from(["a", "b"]),
             "stray-child",
             "completed"
         ));
