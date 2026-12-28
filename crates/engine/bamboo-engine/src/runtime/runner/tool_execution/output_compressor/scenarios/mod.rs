@@ -1,5 +1,6 @@
 //! Scenario-specific compression strategies.
 
+mod bash;
 pub(crate) mod bash_build;
 pub(crate) mod bash_generic;
 pub(crate) mod bash_git;
@@ -8,33 +9,6 @@ pub(crate) mod bash_test;
 pub(crate) mod grep_results;
 pub(crate) mod read_code;
 pub(crate) mod web_fetch;
-
-use super::CompressionResult;
-
-fn rebuild_json(
-    original: &serde_json::Value,
-    new_stdout: &str,
-    new_stderr: &str,
-) -> CompressionResult {
-    let mut obj = original.clone();
-    if let Some(map) = obj.as_object_mut() {
-        map.insert(
-            "stdout".to_string(),
-            serde_json::Value::String(new_stdout.to_string()),
-        );
-        map.insert(
-            "stderr".to_string(),
-            serde_json::Value::String(new_stderr.to_string()),
-        );
-    }
-
-    let compressed = serde_json::to_string(&obj).unwrap_or_else(|_| new_stdout.to_string());
-
-    CompressionResult {
-        compressed,
-        was_compressed: true,
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -76,6 +50,39 @@ mod tests {
             input.push(' ');
             assert!(compress(&input, CompressionTier::Standard).was_compressed, "{cmd}");
         }
+    }
+
+    #[test]
+    fn generic_fallback_preserves_the_envelope_and_only_edits_streams() {
+        let value = serde_json::json!({
+            "command": "unrecognized tool", "exit_code": 7, "timed_out": true,
+            "stdout": "first\n\n\n\nlast\n".repeat(120),
+            "stderr": "\u{1b}[33m调试\u{1b}[0m", "extra": {"nested": [1, true]},
+        });
+        let input = value.to_string();
+        let expected = bash_generic::compress(&input, CompressionTier::Standard);
+        assert!(expected.was_compressed);
+        let mut decoded: serde_json::Value = serde_json::from_str(&expected.compressed).unwrap();
+        assert_eq!(decoded["stderr"], "调试");
+        assert_ne!(decoded["stdout"], value["stdout"]);
+        for field in ["stdout", "stderr"] {
+            decoded[field] = value[field].clone();
+        }
+        assert_eq!(decoded, value);
+        for compress in [bash_build::compress as Compress, bash_package::compress] {
+            let result = compress(&input, CompressionTier::Standard);
+            assert!(result.was_compressed);
+            assert_eq!(result.compressed, expected.compressed);
+        }
+    }
+
+    #[test]
+    fn malformed_test_result_stays_raw_while_plain_build_text_can_be_capped() {
+        let raw = "raw line\n".repeat(300);
+        assert_unchanged("cargo test", bash_test::compress, &raw);
+        let build = bash_build::compress(&raw, CompressionTier::Standard);
+        assert!(build.was_compressed);
+        assert!(build.compressed.len() < raw.len());
     }
 
     #[test]

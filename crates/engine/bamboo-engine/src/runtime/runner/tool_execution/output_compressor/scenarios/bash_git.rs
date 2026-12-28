@@ -6,7 +6,6 @@
 //! - `git diff` → keep diff stats + hunks, drop redundant context lines
 //! - `git log` → cap entries, keep summary
 
-use super::rebuild_json;
 use regex::Regex;
 use std::sync::LazyLock;
 
@@ -14,8 +13,8 @@ use crate::runtime::runner::tool_execution::output_compressor::filters;
 use crate::runtime::runner::tool_execution::output_compressor::CompressionResult;
 use crate::runtime::runner::tool_execution::output_compressor::CompressionTier;
 
-/// Minimum result length (chars) before compression kicks in.
-const MIN_COMPRESS_LEN: usize = 1500;
+use super::bash::MIN_COMPRESS_LEN;
+use super::bash::{self, BashOutput};
 
 /// Max lines for compressed git diff output.
 const MAX_DIFF_LINES: usize = 200;
@@ -58,73 +57,48 @@ static LOG_COMMIT_RE: LazyLock<Regex> =
 
 // ── Public Entry Point ─────────────────────────────────────────────────────
 
-pub(crate) fn compress(raw_result: &str, tier: CompressionTier) -> CompressionResult {
-    let _ = tier;
-    if raw_result.len() < MIN_COMPRESS_LEN {
-        return CompressionResult {
-            compressed: raw_result.to_string(),
-            was_compressed: false,
-        };
-    }
+pub(crate) fn compress(raw_result: &str, _tier: CompressionTier) -> CompressionResult {
+    bash::compress(raw_result, compress_plain_git_text, compress_json)
+}
 
-    // Parse the Bash JSON envelope
-    let parsed: serde_json::Value = match serde_json::from_str(raw_result) {
-        Ok(v) => v,
-        Err(_) => return compress_plain_git_text(raw_result),
-    };
-
-    let stdout = parsed.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
-    let stderr = parsed.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
-    let command = parsed.get("command").and_then(|v| v.as_str()).unwrap_or("");
-
-    let clean_stdout = filters::strip_ansi(stdout);
-    let clean_stderr = filters::strip_ansi(stderr);
-
-    // Dispatch by git subcommand
-    if command.contains("git status") {
-        if let Some(result) = compress_git_status(&clean_stdout, &parsed) {
-            return result;
+fn compress_json(output: BashOutput<'_>) -> CompressionResult {
+    let command = output.original("command");
+    let stdout = &output.stdout;
+    // Prefer the command, then fall back to evidence in the output.
+    type Handler = fn(&str) -> Option<String>;
+    let handlers: [(bool, Handler); 3] = [
+        (command.contains("git status"), compress_git_status),
+        (command.contains("git diff"), compress_git_diff),
+        (
+            command.contains("git log") || command.contains("git show"),
+            compress_git_log,
+        ),
+    ];
+    for (_, handler) in handlers.into_iter().filter(|(enabled, _)| *enabled) {
+        if let Some(summary) = handler(stdout) {
+            return output.replace((summary, String::new()));
         }
     }
-    if command.contains("git diff") {
-        if let Some(result) = compress_git_diff(&clean_stdout, &parsed) {
-            return result;
+    if GIT_BRANCH_RE.is_match(stdout) && stdout.contains("Changes") {
+        if let Some(summary) = compress_git_status(stdout) {
+            return output.replace((summary, String::new()));
         }
     }
-    if command.contains("git log") || command.contains("git show") {
-        if let Some(result) = compress_git_log(&clean_stdout, &parsed) {
-            return result;
+    if DIFF_FILE_HEADER_RE.is_match(stdout) {
+        if let Some(summary) = compress_git_diff(stdout) {
+            return output.replace((summary, String::new()));
         }
     }
-
-    // Also auto-detect from output content if command wasn't parsed
-    if GIT_BRANCH_RE.is_match(&clean_stdout) && clean_stdout.contains("Changes") {
-        if let Some(result) = compress_git_status(&clean_stdout, &parsed) {
-            return result;
-        }
-    }
-    if DIFF_FILE_HEADER_RE.is_match(&clean_stdout) {
-        if let Some(result) = compress_git_diff(&clean_stdout, &parsed) {
-            return result;
-        }
-    }
-
-    // Fallback: generic compression
-    let combined = format!("{}\n{}", clean_stdout, clean_stderr);
-    let (capped, was_capped) = filters::cap_lines(&combined, MAX_DIFF_LINES);
+    let (capped, was_capped) = filters::cap_lines(&output.combined(), MAX_DIFF_LINES);
     if !was_capped {
-        return CompressionResult {
-            compressed: raw_result.to_string(),
-            was_compressed: false,
-        };
+        return bash::unchanged(output.raw);
     }
-
-    rebuild_json(&parsed, &capped, "")
+    output.replace((capped, String::new()))
 }
 
 // ── Git Status ──────────────────────────────────────────────────────────────
 
-fn compress_git_status(stdout: &str, original: &serde_json::Value) -> Option<CompressionResult> {
+fn compress_git_status(stdout: &str) -> Option<String> {
     let branch = GIT_BRANCH_RE
         .captures(stdout)
         .map(|c| c[1].to_string())
@@ -132,11 +106,7 @@ fn compress_git_status(stdout: &str, original: &serde_json::Value) -> Option<Com
 
     // Clean working tree
     if GIT_CLEAN_RE.is_match(stdout) {
-        return Some(rebuild_json(
-            original,
-            &format!("✅ On branch {} — working tree clean", branch),
-            "",
-        ));
+        return Some(format!("✅ On branch {} — working tree clean", branch));
     }
 
     // Dirty: count file statuses
@@ -224,12 +194,12 @@ fn compress_git_status(stdout: &str, original: &serde_json::Value) -> Option<Com
         }
     }
 
-    Some(rebuild_json(original, &summary, ""))
+    Some(summary)
 }
 
 // ── Git Diff ────────────────────────────────────────────────────────────────
 
-fn compress_git_diff(stdout: &str, original: &serde_json::Value) -> Option<CompressionResult> {
+fn compress_git_diff(stdout: &str) -> Option<String> {
     let lines: Vec<&str> = stdout.lines().collect();
     if lines.is_empty() {
         return None;
@@ -241,7 +211,7 @@ fn compress_git_diff(stdout: &str, original: &serde_json::Value) -> Option<Compr
         if !was_capped && stdout.len() < MIN_COMPRESS_LEN {
             return None;
         }
-        return Some(rebuild_json(original, &capped, ""));
+        return Some(capped);
     }
 
     // Full diff: keep file headers, hunk headers, and +/- lines; reduce context
@@ -293,12 +263,12 @@ fn compress_git_diff(stdout: &str, original: &serde_json::Value) -> Option<Compr
     }
 
     let (capped, _) = filters::cap_lines(&result, MAX_DIFF_LINES);
-    Some(rebuild_json(original, &capped, ""))
+    Some(capped)
 }
 
 // ── Git Log ─────────────────────────────────────────────────────────────────
 
-fn compress_git_log(stdout: &str, original: &serde_json::Value) -> Option<CompressionResult> {
+fn compress_git_log(stdout: &str) -> Option<String> {
     let (capped, was_capped) = filters::cap_lines(stdout, MAX_LOG_LINES);
 
     if !was_capped {
@@ -317,22 +287,14 @@ fn compress_git_log(stdout: &str, original: &serde_json::Value) -> Option<Compre
         ));
     }
 
-    Some(rebuild_json(original, &result, ""))
+    Some(result)
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 fn compress_plain_git_text(text: &str) -> CompressionResult {
     let clean = filters::strip_ansi(text);
-    let (capped, was_capped) = filters::cap_lines(&clean, MAX_DIFF_LINES);
-    let (final_text, was_byte_capped) = filters::cap_bytes(&capped, filters::DEFAULT_MAX_BYTES);
-
-    let any_change = was_capped || was_byte_capped || final_text.len() != text.len();
-
-    CompressionResult {
-        compressed: final_text,
-        was_compressed: any_change,
-    }
+    bash::cap_text(text, &clean, MAX_DIFF_LINES)
 }
 
 // ── Tests ──────────────────────────────────────────────────────────────────
