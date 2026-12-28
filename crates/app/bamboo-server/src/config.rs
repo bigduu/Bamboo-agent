@@ -77,24 +77,20 @@ impl KeyExtractor for ClientIpKeyExtractor {
     fn extract(&self, req: &ServiceRequest) -> Result<Self::Key, Self::KeyExtractionError> {
         self.client_ip_from_xff(req)
             .or_else(|| req.peer_addr().map(|socket| socket.ip()))
-            .map(mask_ipv6_prefix)
+            .map(mask_ipv6_to_56_bits)
             .ok_or_else(|| {
                 SimpleKeyExtractionError::new("Could not extract peer IP address from request")
             })
     }
 }
 
-/// Rate-limit IPv6 clients per /56 prefix rather than per address (customers are
-/// often handed a whole prefix), mirroring `PeerIpKeyExtractor`. IPv4 is unchanged.
-fn mask_ipv6_prefix(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => {
-            let mut octets = v6.octets();
-            octets[7..16].fill(0);
-            IpAddr::V6(octets.into())
-        }
-        v4 => v4,
-    }
+fn mask_ipv6_to_56_bits(ip: IpAddr) -> IpAddr {
+    let IpAddr::V6(address) = ip else {
+        return ip;
+    };
+    let mut bytes = address.octets();
+    bytes[7..].fill(0);
+    IpAddr::V6(bytes.into())
 }
 
 fn unbracket(host: &str) -> &str {
@@ -708,18 +704,12 @@ mod tests {
     }
 
     #[test]
-    fn mask_ipv6_prefix_zeroes_lower_bytes_and_leaves_ipv4() {
-        use std::net::{Ipv4Addr, Ipv6Addr};
-
-        let v4 = IpAddr::V4(Ipv4Addr::new(1, 2, 3, 4));
-        assert_eq!(mask_ipv6_prefix(v4), v4);
-
-        let v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0x1, 0x2, 0x3, 0x4, 0x5, 0x6));
-        // /56: first 7 bytes preserved, remaining 9 zeroed.
-        assert_eq!(
-            mask_ipv6_prefix(v6),
-            IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0x1, 0x0, 0x0, 0x0, 0x0, 0x0))
-        );
+    fn rate_limit_keys_preserve_ipv4_and_the_first_56_bits_of_ipv6() {
+        let v4 = IpAddr::from([1, 2, 3, 4]);
+        assert_eq!(mask_ipv6_to_56_bits(v4), v4);
+        let v6 = "2001:db8:1:ab02:3:4:5:6".parse().unwrap();
+        let prefix: IpAddr = "2001:db8:1:ab00::".parse().unwrap();
+        assert_eq!(mask_ipv6_to_56_bits(v6), prefix);
     }
 
     /// A browser can only read the session CAS token and frame metadata when
