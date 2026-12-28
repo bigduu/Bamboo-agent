@@ -1,13 +1,18 @@
 use crate::error::ResponseResult;
-use actix_web::{web, HttpResponse};
+use actix_web::{http::StatusCode, web, HttpResponse};
 use chrono::{DateTime, Utc};
 use chrono_tz::Tz;
 use cron::Schedule as CronSchedule;
 
 use crate::app_state::AppState;
 use crate::handlers::agent::schedules::types::{CreateScheduleRequest, PatchScheduleRequest};
+use crate::project_context::ProjectWorkspaceValidationError;
+use crate::schedule_app::run_config::{validate_run_config, RunConfigError};
 use crate::schedule_app::{MisFirePolicy, OverlapPolicy, ScheduleRunConfig, ScheduleTrigger};
-use bamboo_engine::model_config_helper::get_schedule_model_from_config;
+
+fn bad_request(message: impl Into<String>) -> Box<HttpResponse> {
+    crate::error::json_error(StatusCode::BAD_REQUEST, message).into()
+}
 
 pub(super) fn validate_schedule_name(name: &str) -> ResponseResult<String> {
     let trimmed = name.trim();
@@ -266,169 +271,88 @@ pub(super) fn validate_workflow_target(
 
 pub(super) async fn validate_auto_execute_run_config(
     state: &web::Data<AppState>,
-    run_config: &ScheduleRunConfig,
+    run_config: ScheduleRunConfig,
 ) -> ResponseResult<ScheduleRunConfig> {
-    if let Err(message) = run_config.validate_terminal_marker() {
-        return Err(HttpResponse::BadRequest()
-            .json(serde_json::json!({
-                "error": crate::error::error_value(message)
+    run_config.validate_terminal_marker().map_err(bad_request)?;
+    validate_run_config(
+        run_config,
+        &state.project_store,
+        &state.workspace_resolver,
+        &state.config,
+    )
+    .await
+    .map_err(|error| Box::new(run_config_error(error)))
+}
+
+fn run_config_error(error: RunConfigError) -> HttpResponse {
+    match error {
+        RunConfigError::Invalid(message) => {
+            crate::error::json_error(StatusCode::BAD_REQUEST, message)
+        }
+        RunConfigError::Archived(id) => HttpResponse::Conflict().json(serde_json::json!({
+            "error": {
+                "type": "api_error",
+                "code": "project_archived",
+                "message": "run_config.project_id must reference an active Project"
+            },
+            "project_id": id,
+        })),
+        RunConfigError::Project {
+            id,
+            source: bamboo_projects::ProjectStoreError::NotFound(_),
+        } => HttpResponse::BadRequest().json(serde_json::json!({
+            "error": crate::error::error_value(
+                "run_config.project_id references a Project that does not exist"
+            ),
+            "project_id": id,
+        })),
+        RunConfigError::Project { source, .. } => crate::error::json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to validate run_config.project_id: {source}"),
+        ),
+        RunConfigError::Workspace(ProjectWorkspaceValidationError::Invalid {
+            code,
+            workspace,
+            message,
+        }) => {
+            let status = if code.starts_with("project_path_") {
+                StatusCode::CONFLICT
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            HttpResponse::build(status).json(serde_json::json!({
+                "error": {
+                    "type": "api_error",
+                    "code": code,
+                    "message": message
+                },
+                "workspace": workspace,
             }))
-            .into());
-    }
-    let mut normalized = run_config.clone();
-    if let Some(project_id) = run_config.project_id.as_ref() {
-        match state.project_store.get(project_id) {
-            Ok(project) if project.status == bamboo_domain::ProjectStatus::Active => {}
-            Ok(_) => {
-                return Err(HttpResponse::Conflict()
-                    .json(serde_json::json!({
-                        "error": {
-                            "type": "api_error",
-                            "code": "project_archived",
-                            "message": "run_config.project_id must reference an active Project"
-                        },
-                        "project_id": project_id,
-                    }))
-                    .into());
-            }
-            Err(bamboo_projects::ProjectStoreError::NotFound(_)) => {
-                return Err(HttpResponse::BadRequest()
-                    .json(serde_json::json!({
-                        "error": crate::error::error_value(
-                            "run_config.project_id references a Project that does not exist"
-                        ),
-                        "project_id": project_id,
-                    }))
-                    .into());
-            }
-            Err(error) => {
-                return Err(HttpResponse::InternalServerError()
-                    .json(serde_json::json!({
-                        "error": crate::error::error_value(format!(
-                            "failed to validate run_config.project_id: {error}"
-                        ))
-                    }))
-                    .into());
-            }
+        }
+        RunConfigError::Workspace(ProjectWorkspaceValidationError::Conflict {
+            workspace,
+            owner_project_id,
+            session_project_id,
+        }) => HttpResponse::Conflict().json(serde_json::json!({
+            "error": {
+                "type": "api_error",
+                "code": "project_workspace_conflict",
+                "message": "Workspace belongs to another Project"
+            },
+            "workspace": workspace,
+            "owner_project_id": owner_project_id,
+            "session_project_id": session_project_id,
+        })),
+        RunConfigError::Workspace(ProjectWorkspaceValidationError::Store(
+            bamboo_projects::ProjectStoreError::AmbiguousWorkspace(error),
+        )) => crate::project_context::workspace_ambiguity_response(error),
+        RunConfigError::Workspace(ProjectWorkspaceValidationError::Store(error)) => {
+            crate::error::json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("failed to validate run_config.workspace_path: {error}"),
+            )
         }
     }
-    let validated_workspace =
-        match crate::project_context::validate_workspace_assignment_with_resolver(
-            &state.project_store,
-            run_config.project_id.as_ref(),
-            run_config.workspace_path.as_deref(),
-            &state.workspace_resolver,
-        ) {
-            Ok(workspace) => workspace,
-            Err(crate::project_context::ProjectWorkspaceValidationError::Invalid {
-                code,
-                workspace,
-                message,
-            }) => {
-                let mut response = if code.starts_with("project_path_") {
-                    HttpResponse::Conflict()
-                } else {
-                    HttpResponse::BadRequest()
-                };
-                return Err(response
-                    .json(serde_json::json!({
-                        "error": {
-                            "type": "api_error",
-                            "code": code,
-                            "message": message
-                        },
-                        "workspace": workspace,
-                    }))
-                    .into());
-            }
-            Err(crate::project_context::ProjectWorkspaceValidationError::Conflict {
-                workspace,
-                owner_project_id,
-                session_project_id,
-            }) => {
-                return Err(HttpResponse::Conflict()
-                    .json(serde_json::json!({
-                        "error": {
-                            "type": "api_error",
-                            "code": "project_workspace_conflict",
-                            "message": "Workspace belongs to another Project"
-                        },
-                        "workspace": workspace,
-                        "owner_project_id": owner_project_id,
-                        "session_project_id": session_project_id,
-                    }))
-                    .into());
-            }
-            Err(crate::project_context::ProjectWorkspaceValidationError::Store(
-                bamboo_projects::ProjectStoreError::AmbiguousWorkspace(error),
-            )) => return Err(crate::project_context::workspace_ambiguity_response(error).into()),
-            Err(crate::project_context::ProjectWorkspaceValidationError::Store(error)) => {
-                return Err(HttpResponse::InternalServerError()
-                    .json(serde_json::json!({
-                        "error": crate::error::error_value(format!(
-                            "failed to validate run_config.workspace_path: {error}"
-                        ))
-                    }))
-                    .into());
-            }
-        };
-    // Keep omission durable so execution resolves the current Project path.
-    // Persisting the validated fallback here would turn a Project default into
-    // an explicit path and make later Project path CAS updates ineffective.
-    normalized.workspace_path = run_config
-        .workspace_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|workspace| !workspace.is_empty())
-        .and(
-            validated_workspace
-                .as_deref()
-                .map(bamboo_config::paths::path_to_display_string),
-        );
-    if run_config.workflow_target.is_some() {
-        if !run_config.auto_execute || run_config.task_message.is_some() {
-            return Err(HttpResponse::BadRequest().json(serde_json::json!({
-                "error": crate::error::error_value("workflow_target requires auto_execute: true and no task_message")
-            })).into());
-        }
-    } else if !run_config.auto_execute {
-        return Ok(normalized);
-    }
-
-    let has_task = run_config
-        .task_message
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .is_some();
-
-    if !has_task && run_config.workflow_target.is_none() {
-        return Err(HttpResponse::BadRequest().json(serde_json::json!({
-            "error": crate::error::error_value("run_config.task_message is required when auto_execute is true")
-        })).into());
-    }
-
-    let has_explicit_model = run_config
-        .model
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .is_some();
-    if has_explicit_model {
-        return Ok(normalized);
-    }
-
-    let snapshot = state.config.read().await.clone();
-    if let Err(error) = get_schedule_model_from_config(&snapshot) {
-        return Err(HttpResponse::BadRequest().json(serde_json::json!({
-            "error": crate::error::error_value(format!(
-                "run_config.model not provided and no fast/default model configured for provider {}: {}",
-                snapshot.provider, error
-            ))
-        })).into());
-    }
-
-    Ok(normalized)
 }
 
 #[cfg(test)]

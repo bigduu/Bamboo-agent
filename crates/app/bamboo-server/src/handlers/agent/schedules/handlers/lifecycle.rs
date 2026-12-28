@@ -34,14 +34,16 @@ pub async fn create_schedule(
     if let Err(response) = validate_workflow_target(&req.trigger, &req.run_config) {
         return Ok(*response);
     }
-    let run_config = match validate_auto_execute_run_config(&state, &req.run_config).await {
-        Ok(run_config) => run_config,
-        Err(response) => return Ok(*response),
-    };
+    let enabled = req.enabled;
+    let run_config =
+        match validate_auto_execute_run_config(&state, req.into_inner().run_config).await {
+            Ok(run_config) => run_config,
+            Err(response) => return Ok(*response),
+        };
 
     let created = state
         .schedule_store
-        .create_schedule_with_definition(name, req.enabled, run_config, resolved.definition)
+        .create_schedule_with_definition(name, enabled, run_config, resolved.definition)
         .await
         .map_err(|error| internal_server_error("create schedule", error))?;
 
@@ -66,9 +68,9 @@ pub async fn patch_schedule(
         return Ok(*response);
     }
 
-    let run_config = match req.run_config.as_ref() {
-        Some(run_config) => {
-            let mut run_config = run_config.clone();
+    let mut req = req.into_inner();
+    let run_config = match req.run_config.take() {
+        Some(mut run_config) => {
             // `project_id` predates many PATCH clients. Its serde default is
             // `None`, so an omitted nested field is indistinguishable from
             // explicit null in the legacy DTO. Preserve membership until the
@@ -76,7 +78,7 @@ pub async fn patch_schedule(
             if run_config.project_id.is_none() {
                 run_config.project_id = existing.run_config.project_id;
             }
-            match validate_auto_execute_run_config(&state, &run_config).await {
+            match validate_auto_execute_run_config(&state, run_config).await {
                 Ok(run_config) => Some(run_config),
                 Err(response) => return Ok(*response),
             }
@@ -435,7 +437,9 @@ pub async fn run_now(state: web::Data<AppState>, path: web::Path<String>) -> Res
     if let Err(response) = validate_workflow_target(&schedule.trigger, &schedule.run_config) {
         return Ok(*response);
     }
-    if let Err(response) = validate_auto_execute_run_config(&state, &schedule.run_config).await {
+    if let Err(response) =
+        validate_auto_execute_run_config(&state, schedule.run_config.clone()).await
+    {
         return Ok(*response);
     }
     let submitted = match state

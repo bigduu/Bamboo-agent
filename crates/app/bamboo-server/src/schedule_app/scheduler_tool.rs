@@ -8,7 +8,6 @@ use crate::handlers::agent::schedules::ScheduleView;
 use bamboo_agent_core::storage::Storage;
 use bamboo_agent_core::tools::{Tool, ToolCtx, ToolError, ToolOutcome, ToolResult};
 use bamboo_agent_core::{Session, SessionKind};
-use bamboo_engine::model_config_helper::get_schedule_model_from_config;
 use bamboo_llm::Config;
 use bamboo_storage::SessionStoreV2;
 use tokio::sync::RwLock;
@@ -62,87 +61,21 @@ impl ScheduleTasksTool {
 
     async fn validate_auto_execute_run_config(
         &self,
-        run_config: &ScheduleRunConfig,
+        run_config: ScheduleRunConfig,
     ) -> Result<ScheduleRunConfig, ToolError> {
         if run_config.workflow_target.is_some() {
             return Err(ToolError::InvalidArguments(
                 "Workflow schedule targets require explicit human HTTP configuration".to_string(),
             ));
         }
-        let mut normalized = run_config.clone();
-        if let Some(project_id) = run_config.project_id.as_ref() {
-            match self.project_store.get(project_id) {
-                Ok(project) if project.status == bamboo_domain::ProjectStatus::Active => {}
-                Ok(_) => {
-                    return Err(ToolError::InvalidArguments(format!(
-                        "run_config.project_id references archived Project {project_id}"
-                    )));
-                }
-                Err(error) => {
-                    return Err(ToolError::InvalidArguments(format!(
-                        "run_config.project_id is unavailable: {error}"
-                    )));
-                }
-            }
-        }
-        let validated_workspace =
-            crate::project_context::validate_workspace_assignment_with_resolver(
-                &self.project_store,
-                run_config.project_id.as_ref(),
-                run_config.workspace_path.as_deref(),
-                &self.workspace_resolver,
-            )
-            .map_err(|error| ToolError::InvalidArguments(error.to_string()))?;
-        // Validate the Project default now, but preserve omission in the
-        // durable schedule. A missing explicit workspace means "resolve the
-        // current Project path when this job fires", not "pin today's path
-        // as an explicit override".
-        normalized.workspace_path = run_config
-            .workspace_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|workspace| !workspace.is_empty())
-            .and(
-                validated_workspace
-                    .as_deref()
-                    .map(bamboo_config::paths::path_to_display_string),
-            );
-        if !run_config.auto_execute {
-            return Ok(normalized);
-        }
-
-        let has_task = run_config
-            .task_message
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .is_some();
-        if !has_task {
-            return Err(ToolError::InvalidArguments(
-                "run_config.task_message is required when auto_execute is true".to_string(),
-            ));
-        }
-
-        let has_explicit_model = run_config
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .is_some();
-        if has_explicit_model {
-            return Ok(normalized);
-        }
-
-        let snapshot = self.config.read().await.clone();
-        let provider = snapshot.provider.clone();
-        get_schedule_model_from_config(&snapshot).map_err(|error| {
-            ToolError::InvalidArguments(format!(
-                "run_config.model not provided and no fast/default model configured for provider {}: {}",
-                provider, error
-            ))
-        })?;
-
-        Ok(normalized)
+        super::run_config::validate_run_config(
+            run_config,
+            &self.project_store,
+            &self.workspace_resolver,
+            &self.config,
+        )
+        .await
+        .map_err(|error| ToolError::InvalidArguments(error.to_string()))
     }
 
     fn caller_project_id(caller: &Session) -> Result<Option<bamboo_domain::ProjectId>, ToolError> {
@@ -425,7 +358,7 @@ impl Tool for ScheduleTasksTool {
                     caller_project_id.as_ref(),
                     run_config.unwrap_or_default(),
                 )?;
-                let run_config = self.validate_auto_execute_run_config(&run_config).await?;
+                let run_config = self.validate_auto_execute_run_config(run_config).await?;
 
                 let created = self
                     .schedule_store
@@ -488,7 +421,7 @@ impl Tool for ScheduleTasksTool {
                     Some(cfg) => {
                         let cfg =
                             Self::apply_caller_project_identity(caller_project_id.as_ref(), cfg)?;
-                        Some(self.validate_auto_execute_run_config(&cfg).await?)
+                        Some(self.validate_auto_execute_run_config(cfg).await?)
                     }
                     None => None,
                 };
@@ -587,7 +520,7 @@ impl Tool for ScheduleTasksTool {
                     )));
                 };
                 Self::require_schedule_in_caller_scope(caller_project_id.as_ref(), &schedule)?;
-                self.validate_auto_execute_run_config(&schedule.run_config)
+                self.validate_auto_execute_run_config(schedule.run_config.clone())
                     .await?;
                 let Some(submitted) = self
                     .schedule_manager

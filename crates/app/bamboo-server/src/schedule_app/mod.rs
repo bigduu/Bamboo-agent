@@ -9,6 +9,7 @@
 pub mod ledger_bridge;
 pub(crate) mod log_monitor;
 pub mod manager;
+pub(crate) mod run_config;
 pub mod scheduler_tool;
 pub mod session_factory;
 pub mod store;
