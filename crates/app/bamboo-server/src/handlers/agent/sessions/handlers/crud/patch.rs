@@ -245,7 +245,7 @@ pub async fn patch_session(
     // cache/index/prompt/event sequence is serialized by the session lock, so
     // a combined request cannot persist either half before both validate.
     if req.project_id.is_some() || req.workspace_path.is_some() {
-        let Some(expected_version) = precondition.take() else {
+        let Some(expected_version) = precondition else {
             return Ok(HttpResponse::build(
                 actix_web::http::StatusCode::PRECONDITION_REQUIRED,
             )
@@ -493,64 +493,24 @@ pub async fn patch_session(
             ))
             .await;
 
-            let commit_state = state.clone();
-            let commit_session_id = session_id.clone();
-            session = match tokio::spawn(async move {
-                // Once durable scope changes, caller cancellation must not leave
-                // old pins, cache or public workspace state in the prior scope.
-                let _guard = guard;
-                commit_state
-                    .persistence
-                    .storage()
-                    .save_session(&session)
-                    .await?;
-                #[cfg(test)]
-                patch_test_hooks::pause_after_authoritative_fields(&format!(
-                    "scope-saved:{commit_session_id}"
+            // Carry the actual committed version to later fields. A no-op
+            // leaves the already validated request precondition unchanged.
+            precondition = Some(
+                match tokio::spawn(publish_session_scope(
+                    state.clone(),
+                    session_id.clone(),
+                    session,
+                    workflow_scope_changed,
+                    guard,
                 ))
-                .await;
-                if workflow_scope_changed {
-                    commit_state
-                        .skill_manager
-                        .store()
-                        .release_activation_across_cached_scopes(&commit_session_id)
-                        .await;
-                }
-                let workspace = match session.workspace_path_meta().map(std::path::PathBuf::from) {
-                    Some(path) => Some(tokio::fs::canonicalize(&path).await.unwrap_or(path)),
-                    None => None,
-                };
-                commit_state.sessions.insert(
-                    commit_session_id.clone(),
-                    std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session.clone())),
-                );
-                if let Some(workspace) = workspace {
-                    commit_state.workspace_resolver.publish_resolved_workspace(
-                        &commit_session_id,
-                        workspace,
-                        "session_metadata_patch",
-                    );
-                }
-                commit_state.account_sink.record(
-                    Some(&commit_session_id),
-                    &bamboo_agent_core::AgentEvent::SessionProjectUpdated {
-                        session_id: commit_session_id.clone(),
-                        project_id: session.project_id_meta(),
-                        workspace_path: session.workspace_path_meta(),
-                        metadata_version: session.metadata_version,
-                    },
-                );
-                Ok::<_, std::io::Error>(session)
-            })
-            .await
-            {
-                Ok(Ok(session)) => session,
-                Ok(Err(error)) => {
-                    if error
-                        .get_ref()
-                        .is_some_and(|cause| cause.is::<bamboo_domain::SessionAuthorityConflict>())
-                    {
-                        return Ok(HttpResponse::Conflict().json(serde_json::json!({
+                .await
+                {
+                    Ok(Ok(version)) => version,
+                    Ok(Err(error)) => {
+                        if error.get_ref().is_some_and(|cause| {
+                            cause.is::<bamboo_domain::SessionAuthorityConflict>()
+                        }) {
+                            return Ok(HttpResponse::Conflict().json(serde_json::json!({
                         "error": {
                             "type": "api_error",
                             "code": "session_authority_conflict",
@@ -558,23 +518,20 @@ pub async fn patch_session(
                         },
                         "session_id": session_id,
                     })));
+                        }
+                        return Err(crate::error::json_internal_server_error(format!(
+                            "Failed to save Project/Workspace update: {error}"
+                        )));
                     }
-                    return Err(crate::error::json_internal_server_error(format!(
-                        "Failed to save Project/Workspace update: {error}"
-                    )));
-                }
-                Err(error) => {
-                    tracing::error!(%error, "Project/Workspace commit task failed");
-                    return Err(crate::error::json_internal_server_error(
-                        "Failed to commit Project/Workspace update",
-                    ));
-                }
-            };
+                    Err(error) => {
+                        tracing::error!(%error, "Project/Workspace commit task failed");
+                        return Err(crate::error::json_internal_server_error(
+                            "Failed to commit Project/Workspace update",
+                        ));
+                    }
+                },
+            );
         }
-        // Preserve a valid CAS token for any lower-risk fields included in the
-        // same PATCH. A real metadata change bumped it; an idempotent request
-        // leaves it unchanged.
-        precondition = Some(session.metadata_version);
     }
 
     if let Some(title) = req.title.as_ref() {
@@ -623,14 +580,11 @@ pub async fn patch_session(
         }
     }
 
-    let touches_non_metadata = req.model_ref.is_some()
-        || req.provider.is_some()
-        || req.model.is_some()
-        || req.reasoning_effort.is_some()
-        || req.clear_reasoning_effort.unwrap_or(false)
-        || requested_permission_mode.is_some();
-
-    if touches_non_metadata {
+    let selects_model = req.model_ref.is_some() || req.provider.is_some() || req.model.is_some();
+    let edits_reasoning =
+        req.reasoning_effort.is_some() || req.clear_reasoning_effort == Some(true);
+    let edits_model_profile = selects_model || edits_reasoning;
+    if edits_model_profile || requested_permission_mode.is_some() {
         let request_model_ref = derive_model_ref(
             req.model_ref.as_ref(),
             req.provider.as_deref(),
@@ -678,11 +632,6 @@ pub async fn patch_session(
             &patch_test_hooks::execution_profile_key(&state.app_data_dir, &session_id),
         )
         .await;
-        let edits_model_profile = req.model.is_some()
-            || req.model_ref.is_some()
-            || req.provider.is_some()
-            || req.reasoning_effort.is_some()
-            || req.clear_reasoning_effort == Some(true);
         let active_profile = edits_model_profile && is_session_running(&state, &session_id).await;
         let active_model_config = if active_profile {
             if !bamboo_engine::session_app::provider_model::supports_live_model_selection(&session)
@@ -692,7 +641,7 @@ pub async fn patch_session(
                     "session_id": session_id,
                 })));
             }
-            if req.model_ref.is_some() || req.model.is_some() || req.provider.is_some() {
+            if selects_model {
                 Some(state.config.read().await.clone())
             } else {
                 None
@@ -717,10 +666,7 @@ pub async fn patch_session(
                 return Err(ConfigPatchError::PermissionScopeChanged);
             }
 
-            if active_profile
-                && session.root_orchestration_only_enabled()
-                && (req.reasoning_effort.is_some() || req.clear_reasoning_effort == Some(true))
-            {
+            if active_profile && session.root_orchestration_only_enabled() && edits_reasoning {
                 return Err(ConfigPatchError::ActiveUltra);
             }
             let prev_model = session.model.clone();
@@ -901,9 +847,10 @@ pub async fn patch_session(
                 )));
             }
         };
+        let messages_preserved = session.messages.len();
         state.sessions.insert(
             session_id.clone(),
-            std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session.clone())),
+            std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session)),
         );
         drop(guard);
 
@@ -913,7 +860,7 @@ pub async fn patch_session(
             tracing::debug!(
                 "[{}] patch_session config update saved under lock: messages preserved={}, model_changed={}, reasoning_changed={}",
                 session_id,
-                session.messages.len(),
+                messages_preserved,
                 model_changed,
                 reasoning_changed,
             );
@@ -935,6 +882,55 @@ pub async fn patch_session(
 
     // Report the permission posture and its ETag from the same durable read.
     get_session(state, web::Path::from(session_id)).await
+}
+
+// The detached save keeps the session lock until pins, cache, workspace and
+// event describe the durable scope. The caller only needs the next revision.
+async fn publish_session_scope(
+    state: web::Data<AppState>,
+    session_id: String,
+    session: bamboo_domain::Session,
+    workflow_scope_changed: bool,
+    _guard: bamboo_storage::session_merge::SessionLockGuard,
+) -> std::io::Result<u64> {
+    state.persistence.storage().save_session(&session).await?;
+    #[cfg(test)]
+    patch_test_hooks::pause_after_authoritative_fields(&format!("scope-saved:{session_id}")).await;
+    if workflow_scope_changed {
+        state
+            .skill_manager
+            .store()
+            .release_activation_across_cached_scopes(&session_id)
+            .await;
+    }
+    let metadata_version = session.metadata_version;
+    let project_id = session.project_id_meta();
+    let workspace_path = session.workspace_path_meta();
+    let workspace = match workspace_path.as_deref().map(std::path::PathBuf::from) {
+        Some(path) => Some(tokio::fs::canonicalize(&path).await.unwrap_or(path)),
+        None => None,
+    };
+    state.sessions.insert(
+        session_id.clone(),
+        std::sync::Arc::new(bamboo_engine::SessionSnapshot::new(session)),
+    );
+    if let Some(workspace) = workspace {
+        state.workspace_resolver.publish_resolved_workspace(
+            &session_id,
+            workspace,
+            "session_metadata_patch",
+        );
+    }
+    state.account_sink.record(
+        Some(&session_id),
+        &bamboo_agent_core::AgentEvent::SessionProjectUpdated {
+            session_id: session_id.clone(),
+            project_id,
+            workspace_path,
+            metadata_version,
+        },
+    );
+    Ok(metadata_version)
 }
 
 async fn patch_category(
