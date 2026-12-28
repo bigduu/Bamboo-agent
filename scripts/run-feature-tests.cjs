@@ -686,7 +686,9 @@ const DEFAULT_TELEMETRY_CASE = "telemetry::config::tests::explicit_enable_withou
 // The test-utils gate and additive cases are unchanged.
 // #5126 keeps revocation tests in default Tickets (packages-0) and
 // Orchestration (packages-3). The test-utils gates and additive cases are unchanged.
-const FEATURE_SOURCE_SHA256 = "47ec3da5ec6d9cef18dae992f1f4a1f44795852d2788bde92df4b4e43cd44248";
+// Five existing test-utils guards moved with V2 full-save publication.
+// Storage and provider regressions retain their default test owners.
+const FEATURE_SOURCE_SHA256 = "5625f3e1f32be33c0761c3e07e84710e8cea434d9ebb410ac37e3e2c7a6f97ee";
 // Child Host admission and startup failure tests retain the existing default
 // Storage/Engine/Server owners and unchanged additive contexts.
 // Root terminal recovery keeps the existing default owners, four feature
