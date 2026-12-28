@@ -560,9 +560,7 @@ enum Commands {
         command: McpCommands,
     },
 
-    /// Manage plugins (bundled MCP servers/prompt presets/skills/workflows)
-    /// on a running server (`/api/v1/plugins`): `install`/`list`/`remove`/
-    /// `update`.
+    /// Manage plugins on a running server or inspect retained directories offline.
     Plugin {
         #[command(subcommand)]
         command: PluginCommands,
@@ -701,6 +699,16 @@ enum McpCommands {
 
 #[derive(Subcommand)]
 enum PluginCommands {
+    /// Inspect retained plugin directories offline. Never deletes or changes files.
+    Retained {
+        /// Local Bamboo data directory containing plugins/.
+        #[arg(long, value_name = "DIR")]
+        data_dir: Option<PathBuf>,
+        /// Emit a machine-readable report.
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Install a plugin from `npm:@scope/name@version`, a directory, a `.tar.gz`/`.tgz`/
     /// `.zip` archive, or an `http(s)://` URL (source kind auto-detected from
     /// the argument) — `POST /api/v1/plugins/install`. Fails if the plugin id
@@ -2538,6 +2546,10 @@ async fn run(telemetry: &mut bamboo_infrastructure::telemetry::TelemetryGuard) {
                     )
                     .await
                 }
+                PluginCommands::Retained { data_dir, json } => {
+                    let data = data_dir.unwrap_or_else(bamboo_config::paths::resolve_bamboo_dir);
+                    bamboo_agent::plugin_cli::retained(&data, json)
+                }
                 PluginCommands::List { conn, json } => {
                     bamboo_agent::plugin_cli::list(conn.into(), json).await
                 }
@@ -2882,7 +2894,7 @@ mod tests {
             .find_subcommand("plugin")
             .expect("`plugin` must be in the subcommand tree");
         let verbs: Vec<&str> = plugin.get_subcommands().map(|c| c.get_name()).collect();
-        for expected in ["install", "list", "remove", "update"] {
+        for expected in ["install", "list", "remove", "update", "retained"] {
             assert!(verbs.contains(&expected), "missing `plugin {expected}`");
         }
     }
@@ -2896,6 +2908,7 @@ mod tests {
             vec!["bamboo", "plugin", "--help"],
             vec!["bamboo", "plugin", "install", "--help"],
             vec!["bamboo", "plugin", "list", "--help"],
+            vec!["bamboo", "plugin", "retained", "--help"],
             vec!["bamboo", "plugin", "remove", "--help"],
             vec!["bamboo", "plugin", "update", "--help"],
         ] {

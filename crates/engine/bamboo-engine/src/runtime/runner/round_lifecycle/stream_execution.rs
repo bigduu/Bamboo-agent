@@ -1,6 +1,7 @@
 mod headless_receipts;
 mod prompt_frame;
 mod request_draft;
+mod team_timing;
 
 use request_draft::{CheckpointFit, RequestChange, RequestDraft};
 
@@ -3645,6 +3646,7 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
     }
     let call_uuid = uuid::Uuid::new_v4();
     let call_id = call_uuid.to_string();
+    let team_timing = team_timing::capture(session, config, &prepared_envelope.ir);
     observation.model_call_id(&call_id);
     let trace_ids = observation.trace_ids();
     let mut usage_guard = ModelUsageGuard {
@@ -3836,6 +3838,9 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
                     super::image_request::chat(&completion);
                     if desktop.is_some() {
                         tracing::debug!(target:"bamboo_engine::runtime::runner::desktop",%session_id,"Nova provider request");
+                    }
+                    if let Some(timing) = &team_timing {
+                        timing.request(call_uuid);
                     }
                     let request = llm.chat_stream_ir(
                         &prepared_envelope.ir,
@@ -4480,6 +4485,13 @@ pub(super) async fn execute_llm_stream_with_summary_deadline(
             finish_reason,
             task_split.is_some() || tools_disabled,
         );
+    if team_timing.is_some() {
+        team_timing::reply(
+            call_uuid,
+            &stream_output.tool_calls,
+            response_rejected || incomplete_recovery,
+        );
+    }
     // Receipt classification conveys no dispatch permission. The policy
     // pipeline rechecks the actual calls after any response transformations.
     let read_usage = frame

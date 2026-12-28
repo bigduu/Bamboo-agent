@@ -1067,6 +1067,15 @@ backend for the default route. Setting only `fabric_dir` leaves native execution
 in place. Named `externalAgents` profiles can serve individual roles via
 `subagentRouting` while unrelated roles keep the default route.
 
+In an ordinary Standard session, handle quick checks locally unless the user
+requests delegation. Reuse a suitable member for related work. Named local
+profiles such as `explorer` and `implementer` are leaf roles. If a branch needs
+its own team, start a default Worker with `SubAgent` and `intent=chat`.
+Omit `role` and `target` when creating this Worker.
+Explicitly authorize the scope and budget for further delegation in `message`.
+The Worker still needs permission and access to `SubAgent`. With the Root at
+depth 0, `subagents.max_spawn_depth` must be at least 2 for a grandchild.
+
 Set per-Root budgets on every Host sharing the store and restart them together.
 For example, set `max_admitted_per_root` to 2, `max_child_births_per_root` to 8
 and `max_child_activations_per_root` to 20 for two concurrent leases across up
