@@ -10,16 +10,16 @@ pub fn parameters() -> Value {
         "properties": {
             "max_total_secs":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"Shorten new local chat Worker runtime only. Idle timeout unchanged."},
             "write_paths":{"type":"array","minItems":1,"maxItems":16,"items":{"type":"string","maxLength":512},"description":"Omit for read-only tasks. New Worker write paths only, relative to workspace. Overlap defers launch. No permission grant."},
-            "intent": {"type":"string", "enum":["chat","inspect","control","ask_parent","wait"], "description":"Default chat. For ordinary child waits send only intent=wait and optionally target. Child ask_parent pauses for the direct parent to answer a bounded question in message."},
+            "intent": {"type":"string", "enum":["chat","inspect","control","ask_parent","wait"], "description":"Default chat. Child waits use only intent=wait and optional target. ask_parent pauses for a direct parent reply to the question in message."},
             "target": {"type":"string", "description":"Child ActorId. For related chat copy prior/... and omit role. Omit to create or wait for all. Control needs ID. Use write_stdin for exec_command session_id."},
             "role": {
                 "type": "string",
                 "description": concat!(
                     "New untargeted chat only. Omit for worker (no builtin role is implicitly selected). ",
-                    "Match exact name in Project, Global, builtin in order. Invalid or duplicate names fail closed. ",
+                    "Exact name, in Project, Global, builtin order. Invalid or duplicate names fail. ",
                     "explorer reads without editing or delegating, implementer edits, reviewer reviews independently. ",
-                    "Roles can use shell tools when permitted by the runtime. ",
-                    "Profiles fix model, prompt and tool/read-only limits. Respect what the runtime exposes to the child.",
+                    "Shell use requires runtime permission. ",
+                    "Profiles set model, prompt and tool/read-only limits. Respect what the runtime exposes to the child.",
                 )
             },
             "model": {"type":"string", "maxLength":256, "description":"New built-in Worker only. Omit target, role, reply_to. Copy provider:model from inspect message=models. Unavailable or profile-managed routes fail before launch. Keep choice on rejection."},
@@ -35,17 +35,17 @@ pub fn description() -> &'static str {
         "Delegate bounded parallel or context-heavy work to durable children. ",
         "Prefer matching reusable_targets for follow-ups. ",
         "For new children use role=explorer for independent read-only investigation. Handoffs use default workers (omit role) and a fresh team_board key when authorized. Pass assigned paths directly without directory probes or board setup. ",
-        "Ordinary Sessions do simple work directly. Trusted Supervisors delegate even simple execution, retaining orchestration and necessary read-only acquisition. ",
+        "Ordinary Sessions handle simple work. Trusted Supervisors delegate all execution, keeping orchestration and necessary reads. ",
         "Supervisors lacking authorized workers report blockers without self-execution or unchanged retries. ",
         "Each child uses only tools and permissions exposed to it by the runtime. Explicitly authorize nested delegation within scope. ",
         "Shared worktree. Missing or policy-redirected workspaces block creation. ",
         "Other checkouts/Roots need separate Host authorization. Never pass host, physical worker or mailbox IDs. ",
-        "Check each requested assignment has a receipt. For follow-ups verify actor_id matches the intended Child. ",
-        "Advance other work before intent=wait. Completions resume parent. ",
-        "Finished targets return immediately. Untargeted wait may signal work_available or results_available once per ready Task or new outcome, even without a plan. ",
+        "Check each assignment receipt and match follow-up actor_id to the intended Child. ",
+        "Work first. Wait only for unfinished work. Completion resumes parent. ",
+        "Untargeted waits may signal work_available/results_available once per ready Task/new result even without a plan. ",
         "Inspect failed_targets. Use assignments for distinct matches and another eligible Worker for null targets. ",
-        "Wait only for unfinished work. Use already_delivered without polling. Completion alone never proves delivery. ",
-        "If a finished Child reply is missing or cut off, go directly to intent=inspect with its target and message=result. Never guess missing values.",
+        "Finished targets return now. Never poll already_delivered. Verify delivery separately. ",
+        "For missing or clipped replies from a finished Child use intent=inspect with its target and message=result. Never guess.",
     )
 }
 
