@@ -558,6 +558,15 @@ bamboo plugin remove nova
 registering the new set — nothing from the old version lingers after an
 upgrade that removes a capability.
 
+### When another process is modifying plugins
+
+If Bamboo reports `Another Bamboo process is modifying plugins`, wait for the
+other install, update or removal to finish. Check `bamboo plugin list` before
+retrying. Keep the shared `.plugin-mutation.lock` file in the data directory.
+It remains there between operations. Its presence alone does not indicate
+an active writer. Removing it could allow two processes to lock different
+files and modify the same registry concurrently.
+
 ### Inspect retained bundles
 
 Use `bamboo plugin retained` on the machine that stores the plugins. Run it
