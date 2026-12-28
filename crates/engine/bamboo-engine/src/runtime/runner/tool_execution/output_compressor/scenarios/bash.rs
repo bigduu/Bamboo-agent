@@ -8,10 +8,10 @@ pub(super) const MIN_COMPRESS_LEN: usize = 1500;
 pub(super) type Streams = (String, String);
 
 pub(super) struct BashOutput<'a> {
-    pub raw: &'a str,
+    pub(super) raw: &'a str,
     parsed: Value,
-    pub stdout: String,
-    pub stderr: String,
+    pub(super) stdout: String,
+    pub(super) stderr: String,
 }
 
 pub(super) fn unchanged(raw: &str) -> CompressionResult {
@@ -45,27 +45,27 @@ fn field<'a>(parsed: &'a Value, name: &str) -> &'a str {
 }
 
 impl BashOutput<'_> {
-    pub fn original(&self, name: &str) -> &str {
+    pub(super) fn original(&self, name: &str) -> &str {
         field(&self.parsed, name)
     }
 
-    pub fn exit_code(&self) -> i64 {
+    pub(super) fn exit_code(&self) -> i64 {
         self.parsed
             .get("exit_code")
             .and_then(Value::as_i64)
             .unwrap_or(-1)
     }
 
-    pub fn combined(&self) -> String {
+    pub(super) fn combined(&self) -> String {
         format!("{}\n{}", self.stdout, self.stderr)
     }
 
-    pub fn replace(self, streams: Streams) -> CompressionResult {
+    pub(super) fn replace(self, streams: Streams) -> CompressionResult {
         self.replace_with(streams, |out, _| out.to_owned())
     }
 
     // Move the streams into the existing map. Extra metadata and key order survive.
-    pub fn replace_with(
+    pub(super) fn replace_with(
         mut self,
         (stdout, stderr): Streams,
         on_error: impl FnOnce(&str, &str) -> String,
