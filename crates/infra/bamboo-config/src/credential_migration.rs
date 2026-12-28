@@ -30,6 +30,8 @@ use crate::{
 };
 
 pub mod share_transaction;
+mod staging;
+use staging::Staging;
 
 const MIGRATION_VERSION: u32 = 1;
 const SECTION_LAYOUT_COMPLETION_LEDGER_VERSION: u32 = 1;
@@ -1687,31 +1689,10 @@ fn install_section_split_migration_locked_inner(
             (original, prepared.bytes)
         }
     };
-    let transaction_id = Uuid::new_v4().to_string();
-    let stage_dir_name = format!("{STAGE_PREFIX}{transaction_id}");
-    let stage_dir = data_dir.join(&stage_dir_name);
-    let backup_dir = data_dir.join(format!("{BACKUP_PREFIX}{transaction_id}"));
-    create_private_dir(&stage_dir)?;
-    create_private_dir(&backup_dir)?;
-    sync_dir(data_dir)?;
-
-    let mut staged = Vec::with_capacity(plan.files.len() + 2);
-    stage_file(
-        &stage_dir,
-        &backup_dir,
-        CREDENTIALS_FILE,
-        &credential_candidate,
-        credential_original.as_deref(),
-        true,
-        None,
-        InstallMode::Migration,
-        None,
-        &mut staged,
-    )?;
+    let mut staging = Staging::create(data_dir)?;
+    staging.credentials(&credential_candidate, credential_original.as_deref())?;
     for file in &plan.files {
-        stage_file(
-            &stage_dir,
-            &backup_dir,
+        staging.add(
             file.name,
             &file.candidate,
             file.original_present.then_some(file.original.as_slice()),
@@ -1719,7 +1700,6 @@ fn install_section_split_migration_locked_inner(
             Some(file.revision),
             InstallMode::Migration,
             None,
-            &mut staged,
         )?;
     }
     if let Some(compound) = plan.credential_plan.as_ref() {
@@ -1733,9 +1713,7 @@ fn install_section_split_migration_locked_inner(
                     "compound cleanup deletion is not implemented".to_string(),
                 ));
             };
-            stage_file(
-                &stage_dir,
-                &backup_dir,
+            staging.add(
                 &cleanup.name,
                 candidate,
                 original,
@@ -1743,13 +1721,9 @@ fn install_section_split_migration_locked_inner(
                 None,
                 InstallMode::LegacyCleanup,
                 None,
-                &mut staged,
             )?;
         }
-        let staged_names = staged
-            .iter()
-            .map(|file| file.name.clone())
-            .collect::<BTreeSet<_>>();
+        let staged_names = staging.names();
         for (name, state) in &compound.source_snapshot.files {
             if staged_names.contains(name)
                 || is_compound_internal_derivative_source(name)
@@ -1768,9 +1742,7 @@ fn install_section_split_migration_locked_inner(
                 FacadeSourceState::Missing => (&[][..], None),
                 FacadeSourceState::Regular(bytes) => (bytes.as_slice(), Some(bytes.as_slice())),
             };
-            stage_file(
-                &stage_dir,
-                &backup_dir,
+            staging.add(
                 name,
                 candidate,
                 original,
@@ -1778,14 +1750,11 @@ fn install_section_split_migration_locked_inner(
                 None,
                 InstallMode::SourceGuard,
                 None,
-                &mut staged,
             )?;
         }
     }
     let marker_original = read_optional_target(&data_dir.join(crate::SECTION_LAYOUT_FILE))?;
-    stage_file(
-        &stage_dir,
-        &backup_dir,
+    staging.add(
         crate::SECTION_LAYOUT_FILE,
         &plan.marker,
         marker_original.as_deref(),
@@ -1793,59 +1762,21 @@ fn install_section_split_migration_locked_inner(
         Some(crate::SECTION_LAYOUT_VERSION as u64),
         InstallMode::Migration,
         None,
-        &mut staged,
     )?;
-    restrict_directory_files_to_owner(&stage_dir)?;
-    restrict_directory_files_to_owner(&backup_dir)?;
-    sync_dir(&stage_dir)?;
-    sync_dir(&backup_dir)?;
-    #[cfg(test)]
-    if fault == MigrationFault::AfterStaging {
-        return Err(injected_fault());
-    }
 
-    let manifest = MigrationManifest {
-        version: MIGRATION_VERSION,
-        transaction_id,
-        stage_dir: stage_dir_name,
-        state: MigrationState::Pending,
-        exact_scope: None,
-        migration_scope: Some(if plan.credential_plan.is_some() {
-            MigrationScope::FacadeCompound
-        } else {
-            MigrationScope::SectionSplit
-        }),
-        provider_instance_deletion: None,
-        source_attestation: plan
-            .credential_plan
-            .as_ref()
-            .map(|compound| compound.source_snapshot.attestation())
-            .unwrap_or_default(),
-        files: staged,
-    };
-    write_manifest(data_dir.join(JOURNAL_FILE), &manifest)?;
-    #[cfg(test)]
-    if fault == MigrationFault::AfterJournal {
-        return Err(injected_fault());
-    }
-    write_manifest(data_dir.join(MANIFEST_FILE), &manifest)?;
-    #[cfg(test)]
-    if manifest.migration_scope == Some(MigrationScope::FacadeCompound) {
-        run_facade_compound_after_manifest_test_hook(data_dir);
-    }
-    #[cfg(test)]
-    if fault == MigrationFault::AfterManifest {
-        return Err(injected_fault());
-    }
-    let mut manifest = manifest;
-    install_pending(
+    let mut manifest = staging.seal()?;
+    manifest.migration_scope = Some(if let Some(compound) = &plan.credential_plan {
+        manifest.source_attestation = compound.source_snapshot.attestation();
+        MigrationScope::FacadeCompound
+    } else {
+        MigrationScope::SectionSplit
+    });
+    staging::install_migration(
         data_dir,
-        &mut manifest,
-        None,
+        manifest,
         #[cfg(test)]
         Some(fault),
     )?;
-    finish_transaction(data_dir, manifest)?;
     Ok(SectionMigrationOutcome {
         activated: true,
         resumed,
@@ -4414,17 +4345,8 @@ fn persist_exact_credential_transaction_inner(
         };
     }
 
-    let transaction_id = Uuid::new_v4().to_string();
-    let stage_dir_name = format!("{STAGE_PREFIX}{transaction_id}");
-    let stage_dir = data_dir.join(&stage_dir_name);
-    let backup_dir = data_dir.join(format!("{BACKUP_PREFIX}{transaction_id}"));
-    create_private_dir(&stage_dir)?;
-    create_private_dir(&backup_dir)?;
-    sync_dir(data_dir)?;
-    let mut staged = Vec::new();
-    stage_file(
-        &stage_dir,
-        &backup_dir,
+    let mut staging = Staging::create(data_dir)?;
+    let credential_file = staging.add(
         CREDENTIALS_FILE,
         &prepared.bytes,
         Some(&credentials_original),
@@ -4432,11 +4354,7 @@ fn persist_exact_credential_transaction_inner(
         None,
         InstallMode::Exact,
         Some(prepared.expected_revision),
-        &mut staged,
     )?;
-    let credential_file = staged
-        .last_mut()
-        .expect("credential transaction stages credentials first");
     credential_file.touched_credential_refs = prepared
         .touched_refs
         .iter()
@@ -4449,9 +4367,7 @@ fn persist_exact_credential_transaction_inner(
         .collect();
     credential_file.transaction_base_sha256 = credential_file.original_sha256.clone();
     if exact_scope.is_none() {
-        stage_file(
-            &stage_dir,
-            &backup_dir,
+        staging.add(
             PROVIDERS_FILE,
             &provider_bytes,
             Some(&providers_original),
@@ -4459,12 +4375,9 @@ fn persist_exact_credential_transaction_inner(
             None,
             InstallMode::Exact,
             None,
-            &mut staged,
         )?;
     }
-    stage_file(
-        &stage_dir,
-        &backup_dir,
+    let authority_file = staging.add(
         authority_name,
         &authority_bytes,
         Some(authority_original),
@@ -4472,34 +4385,18 @@ fn persist_exact_credential_transaction_inner(
         None,
         InstallMode::Exact,
         authority_expected_revision,
-        &mut staged,
     )?;
     if env_only {
-        staged
-            .last_mut()
-            .expect("env transaction stages its authority last")
-            .touched_env_names = env_intents.iter().cloned().collect();
+        authority_file.touched_env_names = env_intents.iter().cloned().collect();
     }
-    restrict_directory_files_to_owner(&stage_dir)?;
-    restrict_directory_files_to_owner(&backup_dir)?;
-    sync_dir(&stage_dir)?;
-    sync_dir(&backup_dir)?;
+
+    let mut manifest = staging.seal()?;
     #[cfg(test)]
     if fault == Some(MigrationFault::AfterStaging) {
         return Err(injected_fault());
     }
-
-    let manifest = MigrationManifest {
-        version: MIGRATION_VERSION,
-        transaction_id,
-        stage_dir: stage_dir_name,
-        state: MigrationState::Pending,
-        exact_scope,
-        migration_scope: None,
-        provider_instance_deletion,
-        source_attestation: BTreeMap::new(),
-        files: staged,
-    };
+    manifest.exact_scope = exact_scope;
+    manifest.provider_instance_deletion = provider_instance_deletion;
     write_manifest(data_dir.join(JOURNAL_FILE), &manifest)?;
 
     #[cfg(test)]
@@ -4682,7 +4579,6 @@ fn persist_exact_credential_transaction_inner(
     if fault == Some(MigrationFault::AfterManifest) {
         return Err(injected_fault());
     }
-    let mut manifest = manifest;
     let adopted_cluster_transaction =
         cluster_only && active_section.is_some() && cluster_post_commit.is_some();
     let cluster_install_tracker = adopted_cluster_transaction.then(ClusterInstallTracker::new);
@@ -4965,94 +4861,28 @@ fn migrate_broker_locked(
     discard_uncommitted(data_dir)?;
 
     let mut extracted = Vec::new();
-    let broker = plan_broker_section(data_dir, &mut extracted, 1)?;
-    if broker.is_none() {
+    let Some(broker) = plan_broker_section(data_dir, &mut extracted, 1)? else {
         let migrated_credentials = scrub_broker_credentials_from_backups(data_dir)?;
         return Ok(CredentialMigrationOutcome {
             migrated_credentials,
             resumed: false,
         });
-    }
+    };
 
     let credential_original = read_optional_target(&data_dir.join(CREDENTIALS_FILE))?;
     let store = CredentialStore::open(data_dir);
     let resolved = resolve_extracted_secrets(&store, extracted)?;
     let prepared_credentials = store.prepare_migration(resolved)?;
-    let broker = broker.expect("checked above");
 
-    let transaction_id = Uuid::new_v4().to_string();
-    let stage_dir_name = format!("{STAGE_PREFIX}{transaction_id}");
-    let stage_dir = data_dir.join(&stage_dir_name);
-    let backup_dir = data_dir.join(format!("{BACKUP_PREFIX}{transaction_id}"));
-    create_private_dir(&stage_dir)?;
-    create_private_dir(&backup_dir)?;
-    sync_dir(data_dir)?;
-
-    let mut staged = Vec::new();
-    stage_file(
-        &stage_dir,
-        &backup_dir,
-        CREDENTIALS_FILE,
+    staging::install_sections(
+        data_dir,
         &prepared_credentials.bytes,
         credential_original.as_deref(),
-        true,
-        None,
-        InstallMode::Migration,
-        None,
-        &mut staged,
-    )?;
-    stage_file(
-        &stage_dir,
-        &backup_dir,
-        broker.name,
-        &broker.bytes,
-        Some(&broker.original),
-        false,
-        Some(broker.migration_generation),
-        InstallMode::Migration,
-        None,
-        &mut staged,
-    )?;
-    restrict_directory_files_to_owner(&stage_dir)?;
-    restrict_directory_files_to_owner(&backup_dir)?;
-    sync_dir(&stage_dir)?;
-    sync_dir(&backup_dir)?;
-    #[cfg(test)]
-    if fault == Some(MigrationFault::AfterStaging) {
-        return Err(injected_fault());
-    }
-
-    let manifest = MigrationManifest {
-        version: MIGRATION_VERSION,
-        transaction_id,
-        stage_dir: stage_dir_name,
-        state: MigrationState::Pending,
-        exact_scope: None,
-        migration_scope: None,
-        provider_instance_deletion: None,
-        source_attestation: BTreeMap::new(),
-        files: staged,
-    };
-    write_manifest(data_dir.join(JOURNAL_FILE), &manifest)?;
-    #[cfg(test)]
-    if fault == Some(MigrationFault::AfterJournal) {
-        return Err(injected_fault());
-    }
-    write_manifest(data_dir.join(MANIFEST_FILE), &manifest)?;
-    #[cfg(test)]
-    if fault == Some(MigrationFault::AfterManifest) {
-        return Err(injected_fault());
-    }
-
-    let mut manifest = manifest;
-    install_pending(
-        data_dir,
-        &mut manifest,
+        [broker],
         None,
         #[cfg(test)]
         fault,
     )?;
-    finish_transaction(data_dir, manifest)?;
     Ok(CredentialMigrationOutcome {
         migrated_credentials: prepared_credentials.added,
         resumed: false,
@@ -5085,66 +4915,22 @@ fn migrate_access_control_locked(
     let resolved = resolve_extracted_secrets(&store, extracted)?;
     let prepared_credentials = store.prepare_migration(resolved)?;
 
-    let transaction_id = Uuid::new_v4().to_string();
-    let stage_dir_name = format!("{STAGE_PREFIX}{transaction_id}");
-    let stage_dir = data_dir.join(&stage_dir_name);
-    let backup_dir = data_dir.join(format!("{BACKUP_PREFIX}{transaction_id}"));
-    create_private_dir(&stage_dir)?;
-    create_private_dir(&backup_dir)?;
-    sync_dir(data_dir)?;
-
-    let mut staged = Vec::new();
-    stage_file(
-        &stage_dir,
-        &backup_dir,
-        CREDENTIALS_FILE,
+    staging::install_sections(
+        data_dir,
         &prepared_credentials.bytes,
         credential_original.as_deref(),
-        true,
-        None,
-        InstallMode::Migration,
-        None,
-        &mut staged,
-    )?;
-    stage_file(
-        &stage_dir,
-        &backup_dir,
-        ACCESS_CONTROL_FILE,
-        &section.bytes,
-        Some(&section.original),
-        false,
-        Some(section.migration_generation),
-        InstallMode::Migration,
-        None,
-        &mut staged,
-    )?;
-    restrict_directory_files_to_owner(&stage_dir)?;
-    restrict_directory_files_to_owner(&backup_dir)?;
-    sync_dir(&stage_dir)?;
-    sync_dir(&backup_dir)?;
-
-    let manifest = MigrationManifest {
-        version: MIGRATION_VERSION,
-        transaction_id,
-        stage_dir: stage_dir_name,
-        state: MigrationState::Pending,
-        exact_scope: None,
-        migration_scope: None,
-        provider_instance_deletion: None,
-        source_attestation: BTreeMap::new(),
-        files: staged,
-    };
-    write_manifest(data_dir.join(JOURNAL_FILE), &manifest)?;
-    write_manifest(data_dir.join(MANIFEST_FILE), &manifest)?;
-    let mut manifest = manifest;
-    install_pending(
-        data_dir,
-        &mut manifest,
+        [section],
         None,
         #[cfg(test)]
-        fault,
+        fault.filter(|f| {
+            !matches!(
+                f,
+                MigrationFault::AfterStaging
+                    | MigrationFault::AfterJournal
+                    | MigrationFault::AfterManifest
+            )
+        }),
     )?;
-    finish_transaction(data_dir, manifest)?;
     Ok(CredentialMigrationOutcome {
         migrated_credentials: prepared_credentials.added,
         resumed: false,
@@ -5198,73 +4984,22 @@ fn migrate_cluster_locked(
         )?;
         let resolved = resolve_extracted_secrets(&store, extracted)?;
         let prepared_credentials = store.prepare_migration(resolved)?;
-        let transaction_id = Uuid::new_v4().to_string();
-        let stage_dir_name = format!("{STAGE_PREFIX}{transaction_id}");
-        let stage_dir = data_dir.join(&stage_dir_name);
-        let backup_dir = data_dir.join(format!("{BACKUP_PREFIX}{transaction_id}"));
-        create_private_dir(&stage_dir)?;
-        create_private_dir(&backup_dir)?;
-        sync_dir(data_dir)?;
-
-        let mut staged = Vec::new();
-        stage_file(
-            &stage_dir,
-            &backup_dir,
-            CREDENTIALS_FILE,
+        staging::install_sections(
+            data_dir,
             &prepared_credentials.bytes,
             credential_original.as_deref(),
-            true,
-            None,
-            InstallMode::Migration,
-            None,
-            &mut staged,
-        )?;
-        stage_file(
-            &stage_dir,
-            &backup_dir,
-            CONFIG_FILE,
-            &section.bytes,
-            Some(&section.original),
-            false,
-            Some(section.migration_generation),
-            InstallMode::Migration,
-            None,
-            &mut staged,
-        )?;
-        restrict_directory_files_to_owner(&stage_dir)?;
-        restrict_directory_files_to_owner(&backup_dir)?;
-        sync_dir(&stage_dir)?;
-        sync_dir(&backup_dir)?;
-
-        let manifest = MigrationManifest {
-            version: MIGRATION_VERSION,
-            transaction_id,
-            stage_dir: stage_dir_name,
-            state: MigrationState::Pending,
-            exact_scope: None,
-            migration_scope: Some(MigrationScope::ClusterFabric),
-            provider_instance_deletion: None,
-            source_attestation: BTreeMap::new(),
-            files: staged,
-        };
-        write_manifest(data_dir.join(JOURNAL_FILE), &manifest)?;
-        write_manifest(data_dir.join(MANIFEST_FILE), &manifest)?;
-        #[cfg(test)]
-        if fault == Some(MigrationFault::AfterManifest) {
-            return Err(injected_fault());
-        }
-        let mut manifest = manifest;
-        install_pending(
-            data_dir,
-            &mut manifest,
-            None,
+            [section],
+            Some(MigrationScope::ClusterFabric),
             #[cfg(test)]
-            fault,
+            fault.filter(|f| {
+                !matches!(
+                    f,
+                    MigrationFault::AfterStaging | MigrationFault::AfterJournal
+                )
+            }),
         )?;
-        let added = prepared_credentials.added;
-        finish_transaction(data_dir, manifest)?;
         return Ok(CredentialMigrationOutcome {
-            migrated_credentials: added,
+            migrated_credentials: prepared_credentials.added,
             resumed,
         });
     }
@@ -5471,88 +5206,15 @@ fn migrate_inner_with_root_builtins_locked(
     let resolved = resolve_extracted_secrets(&credential_store, extracted)?;
     let prepared_credentials = credential_store.prepare_migration(resolved)?;
 
-    let transaction_id = Uuid::new_v4().to_string();
-    let stage_dir_name = format!("{STAGE_PREFIX}{transaction_id}");
-    let stage_dir = data_dir.join(&stage_dir_name);
-    let backup_dir = data_dir.join(format!("{BACKUP_PREFIX}{transaction_id}"));
-    create_private_dir(&stage_dir)?;
-    create_private_dir(&backup_dir)?;
-    sync_dir(data_dir)?;
-
-    let mut staged = Vec::new();
-    stage_file(
-        &stage_dir,
-        &backup_dir,
-        CREDENTIALS_FILE,
+    staging::install_sections(
+        data_dir,
         &prepared_credentials.bytes,
         credential_original.as_deref(),
-        true,
-        None,
-        InstallMode::Migration,
-        None,
-        &mut staged,
-    )?;
-    for section in providers.into_iter().chain(mcp).chain(provider_instances) {
-        stage_file(
-            &stage_dir,
-            &backup_dir,
-            section.name,
-            &section.bytes,
-            Some(&section.original),
-            false,
-            Some(section.migration_generation),
-            InstallMode::Migration,
-            None,
-            &mut staged,
-        )?;
-    }
-    restrict_directory_files_to_owner(&stage_dir)?;
-    restrict_directory_files_to_owner(&backup_dir)?;
-    sync_dir(&stage_dir)?;
-    sync_dir(&backup_dir)?;
-    #[cfg(test)]
-    if fault == Some(MigrationFault::AfterStaging) {
-        return Err(injected_fault());
-    }
-
-    let manifest = MigrationManifest {
-        version: MIGRATION_VERSION,
-        transaction_id,
-        stage_dir: stage_dir_name,
-        state: MigrationState::Pending,
-        exact_scope: None,
-        migration_scope: if provider_facade_scope {
-            Some(MigrationScope::ProviderFacade)
-        } else {
-            None
-        },
-        provider_instance_deletion: None,
-        source_attestation: BTreeMap::new(),
-        files: staged,
-    };
-    write_manifest(data_dir.join(JOURNAL_FILE), &manifest)?;
-    #[cfg(test)]
-    if fault == Some(MigrationFault::AfterJournal) {
-        return Err(injected_fault());
-    }
-
-    // Commit point. Every candidate and pre-migration backup is durable before
-    // this manifest becomes visible.
-    write_manifest(data_dir.join(MANIFEST_FILE), &manifest)?;
-    #[cfg(test)]
-    if fault == Some(MigrationFault::AfterManifest) {
-        return Err(injected_fault());
-    }
-
-    let mut manifest = manifest;
-    install_pending(
-        data_dir,
-        &mut manifest,
-        None,
+        providers.into_iter().chain(mcp).chain(provider_instances),
+        provider_facade_scope.then_some(MigrationScope::ProviderFacade),
         #[cfg(test)]
         fault,
     )?;
-    finish_transaction(data_dir, manifest)?;
     Ok(CredentialMigrationOutcome {
         migrated_credentials: prepared_credentials.added,
         resumed: false,
@@ -8740,57 +8402,6 @@ fn parse_string_map(value: &Value) -> ConfigStoreResult<BTreeMap<String, String>
                 })
         })
         .collect()
-}
-
-// The arguments mirror the durable manifest record at every call site; a
-// builder would obscure which original/candidate pair is covered by the hash.
-#[allow(clippy::too_many_arguments)]
-fn stage_file(
-    stage_dir: &Path,
-    backup_dir: &Path,
-    name: &str,
-    candidate: &[u8],
-    original: Option<&[u8]>,
-    sensitive: bool,
-    migration_generation: Option<u64>,
-    install_mode: InstallMode,
-    expected_revision: Option<u64>,
-    staged: &mut Vec<StagedFile>,
-) -> ConfigStoreResult<()> {
-    AtomicFileStore::new(stage_dir.join(name))
-        .sensitive(sensitive)
-        .write_bytes_without_backup(candidate)?;
-    if let Some(original) = original {
-        let plaintext = std::str::from_utf8(original).map_err(|_| {
-            ConfigStoreError::Validation("migration backup source is not valid UTF-8".to_string())
-        })?;
-        let encrypted = crate::encryption::encrypt(plaintext).map_err(|error| {
-            legacy_crypto_store_error(error, || "migration backup encryption failed".to_string())
-        })?;
-        let protected_backup = serde_json::to_vec_pretty(&serde_json::json!({
-            "version": 1,
-            "ciphertext": encrypted,
-        }))?;
-        AtomicFileStore::new(backup_dir.join(name))
-            .sensitive(true)
-            .write_bytes_without_backup(&protected_backup)?;
-    }
-    staged.push(StagedFile {
-        name: name.to_string(),
-        staged_name: name.to_string(),
-        sha256: sha256(candidate),
-        original_sha256: original.map(sha256),
-        original_present: Some(original.is_some()),
-        migration_generation,
-        sensitive,
-        install_mode,
-        expected_revision,
-        transaction_base_sha256: None,
-        touched_credential_refs: Vec::new(),
-        required_credential_refs: Vec::new(),
-        touched_env_names: Vec::new(),
-    });
-    Ok(())
 }
 
 #[derive(Debug)]
