@@ -107,37 +107,18 @@ pub async fn list_workflow_catalog(
             .load_session(session_id)
             .await?
             .ok_or_else(|| AppError::NotFound(format!("Session '{session_id}'")))?;
-        let project_id =
-            match bamboo_engine::project_context::ProjectContextResolver::session_project_identity(
-                &session,
-            ) {
-                bamboo_engine::project_context::SessionProjectIdentity::Assigned(project_id) => {
-                    Some(project_id)
-                }
-                bamboo_engine::project_context::SessionProjectIdentity::Unassigned => None,
-                bamboo_engine::project_context::SessionProjectIdentity::Invalid {
-                    raw,
-                    message,
-                } => {
-                    return Err(AppError::BadRequest(format!(
-                        "Session carries an invalid Project identity '{raw}': {message}"
-                    )));
-                }
-            };
-        let persisted_workspace = (session
-            .metadata
-            .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
-            .map(String::as_str)
-            != Some(bamboo_engine::project_context::WorkspaceSource::ProjectDefault.as_str()))
-        .then(|| {
+        let project_id = crate::project_context::resource_project_id(&session)?;
+        // Only legacy unassigned sessions may fall back to the old workspace field.
+        let persisted_workspace = if crate::project_context::inherits_project_workspace(&session) {
+            None
+        } else {
             session.workspace_path_meta().or_else(|| {
                 project_id
                     .is_none()
                     .then(|| session.workspace.clone())
                     .flatten()
             })
-        })
-        .flatten();
+        };
         let project = project_id
             .as_ref()
             .map(|id| app_state.project_store.get(id))
@@ -158,18 +139,7 @@ pub async fn list_workflow_catalog(
                 persisted_workspace.as_deref(),
                 &app_state.workspace_resolver,
             )
-            .map_err(|error| match error {
-                crate::project_context::ProjectWorkspaceValidationError::Invalid { .. }
-                | crate::project_context::ProjectWorkspaceValidationError::Store(
-                    bamboo_projects::ProjectStoreError::AmbiguousWorkspace(_),
-                )
-                | crate::project_context::ProjectWorkspaceValidationError::Conflict { .. } => {
-                    AppError::BadRequest(error.to_string())
-                }
-                crate::project_context::ProjectWorkspaceValidationError::Store(error) => {
-                    AppError::InternalError(anyhow::anyhow!(error))
-                }
-            })?
+            .map_err(crate::project_context::ProjectWorkspaceValidationError::into_resource_error)?
         };
         if let Some(project_id) = project_id {
             app_state.project_store.get(&project_id).map_err(|error| {
@@ -330,13 +300,7 @@ pub(super) async fn clone_target_scope(
                     ).into());
                 }
             };
-            let persisted_workspace = (session
-                .metadata
-                .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
-                .map(String::as_str)
-                != Some(bamboo_engine::project_context::WorkspaceSource::ProjectDefault.as_str()))
-            .then(|| session.workspace_path_meta())
-            .flatten();
+            let persisted_workspace = crate::project_context::session_workspace_override(&session);
             let project = app_state.project_store.get(&project_id).map_err(|error| {
                 tracing::warn!(%error, "assigned Project is unavailable for Workflow clone");
                 fixed_clone_error(StatusCode::CONFLICT, "Assigned Project is unavailable")
@@ -742,13 +706,7 @@ where
                 ));
             }
         };
-    let persisted_workspace = (session
-        .metadata
-        .get(bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY)
-        .map(String::as_str)
-        != Some(bamboo_engine::project_context::WorkspaceSource::ProjectDefault.as_str()))
-    .then(|| session.workspace_path_meta())
-    .flatten();
+    let persisted_workspace = crate::project_context::session_workspace_override(&session);
     let workspace = crate::project_context::validate_workspace_assignment_with_resolver(
         &app_state.project_store,
         project_id.as_ref(),

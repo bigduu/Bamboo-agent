@@ -91,6 +91,18 @@ fn invalid_workspace_response(
 }
 
 impl ProjectWorkspaceValidationError {
+    pub(crate) fn into_resource_error(self) -> crate::error::AppError {
+        use crate::error::AppError;
+        match self {
+            Self::Invalid { .. }
+            | Self::Conflict { .. }
+            | Self::Store(ProjectStoreError::AmbiguousWorkspace(_)) => {
+                AppError::BadRequest(self.to_string())
+            }
+            Self::Store(error) => AppError::InternalError(anyhow::anyhow!(error)),
+        }
+    }
+
     /// The caller decides how much of a storage failure may be disclosed.
     /// Ambiguity is a client-visible conflict, not an internal storage failure.
     pub(crate) fn into_assignment_response(
@@ -278,6 +290,42 @@ pub(crate) fn project_context_error_with_log(
                 "Failed to resolve Project context",
             )
         }
+    }
+}
+
+/// Commands and the Workflow catalog expose the same diagnostic for a bad
+/// Project identity. Clone and publish requests intentionally redact it.
+pub(crate) fn resource_project_id(
+    session: &Session,
+) -> Result<Option<ProjectId>, crate::error::AppError> {
+    use bamboo_engine::project_context::{ProjectContextResolver, SessionProjectIdentity};
+    match ProjectContextResolver::session_project_identity(session) {
+        SessionProjectIdentity::Assigned(id) => Ok(Some(id)),
+        SessionProjectIdentity::Unassigned => Ok(None),
+        SessionProjectIdentity::Invalid { raw, message } => {
+            Err(crate::error::AppError::BadRequest(format!(
+                "Session carries an invalid Project identity '{raw}': {message}"
+            )))
+        }
+    }
+}
+
+pub(crate) fn inherits_project_workspace(session: &Session) -> bool {
+    use bamboo_engine::project_context::{WorkspaceSource, WORKSPACE_SOURCE_METADATA_KEY};
+    session
+        .metadata
+        .get(WORKSPACE_SOURCE_METADATA_KEY)
+        .map(String::as_str)
+        == Some(WorkspaceSource::ProjectDefault.as_str())
+}
+
+/// A saved Project default is a snapshot. Only a session override takes
+/// precedence over the Project's current path.
+pub(crate) fn session_workspace_override(session: &Session) -> Option<String> {
+    if inherits_project_workspace(session) {
+        None
+    } else {
+        session.workspace_path_meta()
     }
 }
 

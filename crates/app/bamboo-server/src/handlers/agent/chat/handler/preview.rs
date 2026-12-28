@@ -2,7 +2,7 @@
 //! request fields. No session snapshot escapes to the locked write path.
 use super::*;
 use crate::handlers::agent::paced_loop::{self, LoopChatInput};
-use bamboo_domain::{ProjectId, Session};
+use bamboo_domain::ProjectId;
 use bamboo_engine::project_context::{
     ProjectContextResolver, SessionProjectIdentity, WorkspaceSource,
 };
@@ -29,19 +29,6 @@ pub(super) fn invalid_identity(session_id: &str, raw: &str, message: &str) -> Ht
         },
         "session_id": session_id,
     }))
-}
-
-// A Project default is re-resolved against current Project configuration.
-// Only a genuine session choice can win over it on a future request.
-pub(super) fn session_workspace(session: &Session) -> Option<String> {
-    use bamboo_engine::project_context::WORKSPACE_SOURCE_METADATA_KEY;
-    session.workspace_path_meta().filter(|_| {
-        session
-            .metadata
-            .get(WORKSPACE_SOURCE_METADATA_KEY)
-            .map(String::as_str)
-            != Some(WorkspaceSource::ProjectDefault.as_str())
-    })
 }
 
 struct Membership {
@@ -144,7 +131,7 @@ impl Chat<'_> {
         };
         Ok(Some(Membership {
             project,
-            workspace: session_workspace(&existing),
+            workspace: crate::project_context::session_workspace_override(&existing),
         }))
     }
 

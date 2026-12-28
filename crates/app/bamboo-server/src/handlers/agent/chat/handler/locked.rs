@@ -204,7 +204,7 @@ impl Chat<'_> {
     ) -> ResponseResult<&'static str> {
         let req = self.req;
         let authoritative_workspace_present = authoritative_session
-            .and_then(preview::session_workspace)
+            .and_then(crate::project_context::session_workspace_override)
             .is_some();
         if req.project_id.is_none() {
             use bamboo_engine::project_context::{ProjectContextResolver, SessionProjectIdentity};
@@ -574,7 +574,10 @@ mod tests {
     fn project_defaults_are_not_reused_as_session_overrides() {
         use bamboo_engine::project_context::{WorkspaceSource, WORKSPACE_SOURCE_METADATA_KEY};
         let mut session = Session::new("chat", "demo");
-        assert_eq!(preview::session_workspace(&session), None);
+        assert_eq!(
+            crate::project_context::session_workspace_override(&session),
+            None
+        );
         session.set_workspace_path_meta("/example");
         for source in [
             WorkspaceSource::ProjectDefault,
@@ -585,7 +588,10 @@ mod tests {
                 .metadata
                 .insert(WORKSPACE_SOURCE_METADATA_KEY.into(), source.as_str().into());
             let expected = (source != WorkspaceSource::ProjectDefault).then_some("/example");
-            assert_eq!(preview::session_workspace(&session).as_deref(), expected);
+            assert_eq!(
+                crate::project_context::session_workspace_override(&session).as_deref(),
+                expected
+            );
         }
     }
 }
